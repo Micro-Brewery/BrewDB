@@ -1,222 +1,194 @@
-//! SQL and direct table-function callers use the same file storage and work queue.
-use brew_common::{Error, Field, LogicalType, Result, Value};
-use brew_formats::DefaultFormatInspector;
-use brew_functions::file_bind::FileBinding;
-use brew_functions::file_scan::FileTableStorage;
+//! File declarations bind to immutable relations. Each execution opens a new scanner.
+pub(crate) mod bind;
+mod metadata;
+
+use crate::scan::FileTableStorage;
+use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
+use brew_functions::TableFunction as Declaration;
 use brew_functions::table::NamedParameter;
 use brew_functions::table_function::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+    ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{ScanRequest, TableScanner, TableStatistics};
 use std::sync::Arc;
 
-fn bind_reader(
-    function: brew_functions::TableFunction,
-    args: &TableFunctionArgs,
-) -> Result<Arc<FileTableStorage>> {
-    let inspector = &DefaultFormatInspector;
-    let mut named = Vec::with_capacity(args.named.len());
-    for (name, value) in &args.named {
-        let parameter = NamedParameter::lookup(function, function.name(), name)?;
-        let value = parameter.normalize(
-            inspector,
-            value.clone(),
-            &value.logical_type(),
-            false,
-            &mut LogicalType::parse,
-        )?;
-        named.push((parameter.name, value));
-    }
-    let types = args.positional.iter().map(Value::logical_type).collect::<Vec<_>>();
-    function.resolve(function.name(), &types)?;
-    let [argument] = args.positional.as_slice() else {
-        return Err(Error::internal("resolved file reader requires one argument"));
-    };
-    let binding = FileBinding::prepare(
-        inspector,
-        function,
-        argument.clone(),
-        named,
-        None,
-        &mut LogicalType::parse,
-    )?;
-    let (storage, _) = binding.finish(None, &mut LogicalType::parse)?;
-    Ok(Arc::new(storage))
-}
+#[derive(Debug)]
+struct Reader(Declaration);
 
-// Bind data retains the immutable relation, never a reader or a work queue.
-macro_rules! file_binding {
-    ($binding:ident) => {
-        #[derive(Debug)]
-        pub struct $binding(Arc<FileTableStorage>);
-
-        impl $binding {
-            /// Paths expanded by this invocation.
-            #[must_use]
-            pub fn paths(&self) -> &[String] {
-                self.0.paths()
+impl Reader {
+    fn storage(
+        &self,
+        args: &TableFunctionArgs,
+        sql: Option<&ReadBindArgs<'_>>,
+    ) -> Result<Arc<FileTableStorage>> {
+        let mut named = sql.map_or_else(Vec::new, |sql| sql.options.to_vec());
+        for (name, value) in &args.named {
+            let parameter = NamedParameter::lookup(self.0, self.name(), name)?;
+            let normalized = bind::normalize(
+                parameter,
+                value.clone(),
+                &value.logical_type(),
+                false,
+                &mut LogicalType::parse,
+            )?;
+            named.push((parameter.name, normalized));
+        }
+        if sql.is_none() {
+            let types = args.positional.iter().map(Value::logical_type).collect::<Vec<_>>();
+            self.0.resolve(self.name(), &types)?;
+        }
+        let [argument] = args.positional.as_slice() else {
+            return Err(Error::binder("file reader requires one path argument"));
+        };
+        let mut read = |text: &str| match sql.and_then(|s| s.catalog) {
+            Some(catalog) => catalog.read_type(text),
+            None => LogicalType::parse(text),
+        };
+        let target = sql.and_then(|s| s.target).map(<[Field]>::to_vec);
+        let binding =
+            bind::FileBinding::prepare(self.0, argument.clone(), named, target, &mut read)?;
+        let mut outline = None;
+        if let Some(sql) = sql
+            && let Some((paths @ [path], binary)) = binding.mirror_input()
+        {
+            if let Some(fields) =
+                sql.catalog.and_then(|catalog| catalog.mirror_schema(paths, binary))
+            {
+                return Ok(Arc::new(FileTableStorage::bind(
+                    bind::format_for(self.0),
+                    self.0.name(),
+                    None,
+                    paths.to_vec(),
+                    fields.to_vec(),
+                    sql.options,
+                )?));
+            }
+            if sql.outlined {
+                let candidate = brew_formats::file::PARQUET.parquet_outline(path)?;
+                if candidate.rows.is_known() {
+                    outline = Some(candidate);
+                }
             }
         }
-
-        impl TableFunctionBindData for $binding {
-            fn schema(&self) -> &[Field] {
-                self.0.schema()
-            }
-            fn storage(&self) -> Option<Arc<dyn TableStorage>> {
-                Some(self.0.clone())
-            }
-            fn statistics(&self) -> Option<&dyn TableStatistics> {
-                Some(self.0.statistics())
-            }
-        }
-    };
-}
-
-file_binding!(ParquetBindData);
-file_binding!(CsvBindData);
-file_binding!(JsonBindData);
-
-/// Built-in Parquet scan table function (`read_parquet`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ParquetTableFunction;
-
-impl TableFunction for ParquetTableFunction {
-    fn name(&self) -> &str {
-        "read_parquet"
-    }
-
-    fn aliases(&self) -> &[&str] {
-        brew_functions::TableFunction::ReadParquet.aliases()
-    }
-
-    fn description(&self) -> &str {
-        "Read one or more Parquet files"
-    }
-
-    fn supports_filter_pushdown(&self) -> bool {
-        // Footer statistics can exclude groups. A residual still checks individual rows.
-        true
-    }
-
-    fn supports_projection_pushdown(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        Ok(Arc::new(ParquetBindData(bind_reader(
-            brew_functions::TableFunction::ReadParquet,
-            args,
-        )?)))
-    }
-
-    fn create_scanner(
-        &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        let bound = bind_data.downcast_ref::<ParquetBindData>().ok_or_else(|| {
-            Error::internal("read_parquet received mismatched TableFunctionBindData")
-        })?;
-        Ok(Arc::new(bound.0.scan(request, None)?))
-    }
-}
-
-/// Built-in CSV scan table function (`read_csv`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CsvTableFunction;
-
-impl TableFunction for CsvTableFunction {
-    fn name(&self) -> &str {
-        "read_csv"
-    }
-
-    fn aliases(&self) -> &[&str] {
-        brew_functions::TableFunction::ReadCsv.aliases()
-    }
-
-    fn description(&self) -> &str {
-        "Read one or more CSV files"
-    }
-
-    fn supports_projection_pushdown(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        Ok(Arc::new(CsvBindData(bind_reader(brew_functions::TableFunction::ReadCsv, args)?)))
-    }
-
-    fn create_scanner(
-        &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        let bound = bind_data
-            .downcast_ref::<CsvBindData>()
-            .ok_or_else(|| Error::internal("read_csv received mismatched TableFunctionBindData"))?;
-        Ok(Arc::new(bound.0.scan(request, None)?))
+        Ok(Arc::new(binding.finish(outline, &mut read)?))
     }
 }
 
 #[derive(Debug)]
-struct JsonTableFunction(brew_functions::TableFunction);
+struct BoundFile(Arc<FileTableStorage>);
+impl TableFunctionBindData for BoundFile {
+    fn schema(&self) -> &[Field] {
+        self.0.schema()
+    }
+    fn storage(&self) -> Option<Arc<dyn TableStorage>> {
+        Some(self.0.clone())
+    }
+    fn statistics(&self) -> Option<&dyn TableStatistics> {
+        Some(self.0.as_ref())
+    }
+}
 
-impl TableFunction for JsonTableFunction {
+impl TableFunction for Reader {
     fn name(&self) -> &str {
         self.0.name()
     }
-
     fn aliases(&self) -> &[&str] {
         self.0.aliases()
     }
-
-    fn description(&self) -> &str {
-        "Read JSON documents from files"
+    fn format_keys(&self) -> &[&str] {
+        match self.0 {
+            Declaration::ReadParquet => &["parquet"],
+            Declaration::ReadCsv => &["csv", "tsv"],
+            Declaration::ReadJson => &["json", "jsonl", "ndjson"],
+            _ => &[],
+        }
     }
-
+    fn description(&self) -> &str {
+        match self.0 {
+            Declaration::ReadParquet => "Read one or more Parquet files",
+            Declaration::ReadCsv => "Read one or more CSV files",
+            _ => "Read JSON documents from files",
+        }
+    }
+    fn supports_filter_pushdown(&self) -> bool {
+        self.0 == Declaration::ReadParquet
+    }
     fn supports_projection_pushdown(&self) -> bool {
         true
     }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        Ok(Arc::new(JsonBindData(bind_reader(self.0, args)?)))
+    fn normalize_option(
+        &self,
+        parameter: NamedParameter,
+        value: Value,
+        given: &LogicalType,
+        copy: bool,
+        read: &mut dyn FnMut(&str) -> Result<LogicalType>,
+    ) -> Result<Value> {
+        bind::normalize(parameter, value, given, copy, read)
     }
-
+    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
+        Ok(Arc::new(BoundFile(self.storage(args, None)?)))
+    }
+    fn bind_read(self: Arc<Self>, args: &ReadBindArgs<'_>) -> Result<Arc<dyn TableStorage>> {
+        Ok(self.storage(args.arguments, Some(args))?)
+    }
+    fn restore_read(
+        self: Arc<Self>,
+        args: &[Value],
+        fields: &[Field],
+        settings: &[(&str, Value)],
+        _zone: SessionTimeZone,
+    ) -> Result<Arc<dyn TableStorage>> {
+        let paths = args
+            .iter()
+            .map(|value| match value {
+                Value::Varchar(path) => Ok(path.clone()),
+                _ => Err(Error::internal("file plan requires string paths")),
+            })
+            .collect::<Result<_>>()?;
+        Ok(Arc::new(FileTableStorage::bind(
+            bind::format_for(self.0),
+            self.0.name(),
+            self.0.json(),
+            paths,
+            fields.to_vec(),
+            settings,
+        )?))
+    }
     fn create_scanner(
         &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
+        data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>> {
-        let bound = bind_data
-            .downcast_ref::<JsonBindData>()
-            .ok_or_else(|| Error::internal("expected JSON binding"))?;
+        let bound = data
+            .downcast_ref::<BoundFile>()
+            .filter(|b| b.0.table_name() == self.name())
+            .ok_or_else(|| Error::internal("mismatched file binding"))?;
         Ok(Arc::new(bound.0.scan(request, None)?))
     }
 }
 
-/// Registers built-in external format table functions into the engine registry.
+/// Register SQL readers and the default implementation of each file format.
 ///
 /// # Errors
-/// Returns a registration error on a conflicting file reader.
-pub fn register_builtins(table_functions: &TableFunctionRegistry) -> Result<()> {
-    table_functions.register(Arc::new(ParquetTableFunction))?;
-    table_functions.register(Arc::new(CsvTableFunction))?;
-    for function in brew_functions::TableFunction::metadata_readers() {
-        table_functions.register(Arc::new(brew_functions::file_metadata::FileMetadataFunction(
-            function,
-            &DefaultFormatInspector,
-        )))?;
+/// Returns an error on conflicting declarations.
+pub fn register_builtins(registry: &TableFunctionRegistry) -> Result<()> {
+    for function in [Declaration::ReadParquet, Declaration::ReadCsv]
+        .into_iter()
+        .chain(Declaration::json_readers())
+    {
+        registry.register(Arc::new(Reader(function)))?;
     }
-    for reader in brew_functions::TableFunction::json_readers() {
-        table_functions.register(Arc::new(JsonTableFunction(reader)))?;
+    for function in Declaration::metadata_readers() {
+        registry.register(Arc::new(metadata::FileMetadataFunction(function)))?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use brew_storage::table_scanner::{ScanHints, ScanStatus};
+    use brew_storage::table_scanner::{PartitionScanner, ScanHints, ScanStatus};
     use brew_vector::Chunk;
     use std::collections::BTreeMap;
     use std::fs::File;
@@ -304,8 +276,9 @@ mod tests {
         }
 
         let files = FileTableStorage::bind(
-            &DefaultFormatInspector,
-            brew_functions::TableFunction::ReadParquet,
+            &brew_formats::file::PARQUET,
+            "read_parquet",
+            None,
             paths,
             schema,
             &[("union_by_name", Value::Boolean(true))],
@@ -322,8 +295,9 @@ mod tests {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../brew-formats/testdata/parquet/mixed.parquet");
         let missing = temp_path("missing.parquet").to_string_lossy().into_owned();
         let files = FileTableStorage::bind(
-            &DefaultFormatInspector,
-            brew_functions::TableFunction::ReadParquet,
+            &brew_formats::file::PARQUET,
+            "read_parquet",
+            None,
             vec![good.into(), missing.clone(), good.into()],
             vec![],
             &[],
@@ -366,7 +340,7 @@ mod tests {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],
             named: BTreeMap::new(),
         };
-        let bound = ParquetTableFunction.bind(&args)?;
+        let bound = Reader(Declaration::ReadParquet).bind(&args)?;
         assert_eq!(bound.schema().len(), 2);
         assert_eq!(
             bound.statistics().and_then(|s| s.row_count()).and_then(|s| s.value().copied()),
@@ -379,21 +353,21 @@ mod tests {
             filters: vec![Test { column: 0, op: Op::Greater, value: Bound::Int(1000) }],
             ..Default::default()
         };
-        let scanner = ParquetTableFunction.create_scanner(&bound, &req)?;
+        let scanner = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
         assert_eq!(
-            ParquetTableFunction.filter_pushdown(&req.filters[0]),
+            Reader(Declaration::ReadParquet).filter_pushdown(&req.filters[0]),
             brew_storage::table_scanner::FilterPushdown::Inexact
         );
         let mut out = Chunk::empty(&[]);
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::Finished);
         let req = ScanRequest { count_only: true, ..Default::default() };
-        let scanner = ParquetTableFunction.create_scanner(&bound, &req)?;
+        let scanner = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
         assert!(scanner.schema().is_empty());
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::HaveMore);
         assert_eq!(out.len(), 3);
 
         let req = ScanRequest { columns: vec![1, 0], limit: Some(2), ..ScanRequest::default() };
-        let source = ParquetTableFunction.create_scanner(&bound, &req)?;
+        let source = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
         assert_eq!(source.schema()[0].name, "name");
         assert_eq!(source.schema()[1].name, "id");
 
@@ -433,11 +407,11 @@ mod tests {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],
             named,
         };
-        let bound = CsvTableFunction.bind(&args)?;
+        let bound = Reader(Declaration::ReadCsv).bind(&args)?;
         assert_eq!(bound.schema().len(), 2);
 
         let req = ScanRequest { columns: vec![1], ..ScanRequest::default() };
-        let source = CsvTableFunction.create_scanner(&bound, &req)?;
+        let source = Reader(Declaration::ReadCsv).create_scanner(&bound, &req)?;
         source.prepare(&ScanHints::default())?;
         let mut cursor = source.init_local()?;
         let mut out = Chunk::empty(&[]);

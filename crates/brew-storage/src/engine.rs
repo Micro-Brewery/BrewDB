@@ -592,6 +592,16 @@ pub trait TableStorage: Debug + Send + Sync {
         Err(brew_common::Error::transaction("cannot write to a read-only table"))
     }
 
+    /// Expanded paths for serializing a bound scan without repeating discovery.
+    fn input_paths(&self) -> Option<&[String]> {
+        None
+    }
+
+    /// Optional partition scheduling and late materialization.
+    fn file_access(&self) -> Option<&dyn crate::table_scanner::FileAccess> {
+        None
+    }
+
     /// Optional random-access row lookup capability for late materialization.
     fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
         None

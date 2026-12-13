@@ -115,9 +115,7 @@ pub(super) fn try_prepare<'a>(
             }
         }
         TableScanSource::Bound { storage, request, arguments } => {
-            if let Some(file) =
-                storage.as_any().downcast_ref::<brew_functions::file_scan::FileTableStorage>()
-            {
+            if let Some(file) = storage.file_access() {
                 // File scans apply the join filter to decoded rows. They don't own the
                 // Cask-specific range, cutoff or predicate-fusion protocols.
                 Box::new(FileScanCursor::physical(

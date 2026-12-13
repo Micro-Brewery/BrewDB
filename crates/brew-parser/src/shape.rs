@@ -400,7 +400,7 @@ impl Shape<'_> {
             self.names(insert.columns),
             self.query(insert.source),
             insert.returning.map_or_else(|| "-".to_string(), |query| self.query(query)),
-            insert.copy,
+            insert.copy_format.map_or_else(|| "false".to_string(), |key| self.string(key)),
             insert.overriding,
             insert.truncate
         )

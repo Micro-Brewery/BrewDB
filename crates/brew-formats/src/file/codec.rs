@@ -35,10 +35,26 @@ pub enum FileReader {
     Json(String),
 }
 
+/// Physical format family. Several SQL readers may use the same family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatKind {
+    Csv,
+    Json,
+    Parquet,
+}
+
 /// Codec selected at bind time. The instance holds no open files.
 pub trait FileFormat: std::fmt::Debug + Send + Sync {
+    fn kind(&self) -> FormatKind;
+
     /// Canonical format name.
-    fn name(&self) -> &'static str;
+    fn name(&self) -> &'static str {
+        match self.kind() {
+            FormatKind::Csv => "csv",
+            FormatKind::Json => "json",
+            FormatKind::Parquet => "parquet",
+        }
+    }
 
     /// Open one decoder with the options chosen for the scan.
     ///
@@ -94,8 +110,8 @@ fn incompatible(format: &dyn FileFormat) -> Error {
 }
 
 impl FileFormat for CsvFormat {
-    fn name(&self) -> &'static str {
-        "csv"
+    fn kind(&self) -> FormatKind {
+        FormatKind::Csv
     }
 
     fn open_reader(&self, path: &str, options: ReadOptions<'_>) -> Result<FileReader> {
@@ -120,8 +136,8 @@ impl FileFormat for CsvFormat {
 }
 
 impl FileFormat for JsonFormat {
-    fn name(&self) -> &'static str {
-        "json"
+    fn kind(&self) -> FormatKind {
+        FormatKind::Json
     }
 
     fn open_reader(&self, path: &str, options: ReadOptions<'_>) -> Result<FileReader> {
@@ -146,8 +162,8 @@ impl FileFormat for JsonFormat {
 }
 
 impl FileFormat for ParquetFormat {
-    fn name(&self) -> &'static str {
-        "parquet"
+    fn kind(&self) -> FormatKind {
+        FormatKind::Parquet
     }
 
     fn open_reader(&self, path: &str, options: ReadOptions<'_>) -> Result<FileReader> {

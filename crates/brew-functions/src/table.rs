@@ -213,9 +213,9 @@ pub const FILE_ROW_NUMBER: &str = "file_row_number";
 /// A parameter looked up before folding the expression so unknown names fail first.
 #[derive(Debug, Clone, Copy)]
 pub struct NamedParameter {
-    pub(crate) function: TableFunction,
+    pub function: TableFunction,
     pub name: &'static str,
-    pub(crate) wanted: &'static LogicalType,
+    pub wanted: &'static LogicalType,
 }
 
 impl NamedParameter {

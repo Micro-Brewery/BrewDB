@@ -2759,26 +2759,6 @@ impl<'a> Building<'a, '_> {
                     columns,
                 )
             }
-            function if function.file_metadata() => {
-                use brew_functions::table_function::TableFunctionBindData;
-                let constants = op.exprs[..args.len as usize]
-                    .iter()
-                    .map(|&expr| {
-                        plan.expr_as::<ConstantExpr>(expr)
-                            .map(|constant| plan.value(constant.value).clone())
-                            .ok_or_else(|| Error::internal("expected folded metadata argument"))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let inspector = brew_storage::format::default_format_inspector();
-                let binding = brew_functions::file_metadata::FileMetadata::expanded(
-                    function,
-                    &constants,
-                    inspector,
-                    self.session.session_time_zone(),
-                )?;
-                let rows = binding.rows(inspector, plan.field_list(columns))?;
-                Metadata::new(function.name(), binding.schema(), &rows, plan, index, columns)
-            }
             TableFunction::BrewDeviceCard => device_card_table(plan, args, index, columns),
             function @ (TableFunction::BrewStrategies
             | TableFunction::BrewLinks

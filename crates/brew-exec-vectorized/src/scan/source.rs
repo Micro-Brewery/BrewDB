@@ -4247,7 +4247,7 @@ pub(crate) fn ordinals(first: u64, count: usize) -> Result<Vector> {
 /// execution engine applies runtime filters after row numbers have been assigned.
 #[derive(Debug)]
 pub(crate) struct FileScanCursor<'a> {
-    scanner: brew_functions::file_scan::FileTableScanner,
+    scanner: Box<dyn brew_storage::table_scanner::PartitionScanner>,
     sideways: Option<Arc<Sideways<'a>>>,
     index: u32,
     paying: Paying,
@@ -4255,7 +4255,7 @@ pub(crate) struct FileScanCursor<'a> {
 
 impl<'a> FileScanCursor<'a> {
     pub(crate) fn physical(
-        storage: &brew_functions::file_scan::FileTableStorage,
+        storage: &dyn brew_storage::table_scanner::FileAccess,
         request: &ScanRequest,
         index: u32,
         pruning: Vec<(usize, Op, Bound)>,
@@ -4271,7 +4271,7 @@ impl<'a> FileScanCursor<'a> {
                 request.filters.push(test);
             }
         }
-        let scanner = storage.scan(&request, counters)?;
+        let scanner = storage.partitions(&request, counters)?;
         Ok(Self { scanner, sideways, index, paying: Paying::default() })
     }
 
@@ -4841,9 +4841,10 @@ mod tests {
         let plan = Plan::parse(&text).expect("the plan text round trips");
         let call = plan.node(plan.root()).function_scan().unwrap();
         let paths = super::file_arguments(&plan, call.args, TableFunction::ReadParquet).unwrap();
-        let storage = brew_functions::file_scan::FileTableStorage::bind(
-            &brew_formats::DefaultFormatInspector,
-            TableFunction::ReadParquet,
+        let storage = brew_storage_file::scan::FileTableStorage::bind(
+            &brew_formats::file::PARQUET,
+            "read_parquet",
+            None,
             paths,
             plan.field_list(call.columns).to_vec(),
             &[],

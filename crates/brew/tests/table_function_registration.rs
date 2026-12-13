@@ -410,3 +410,26 @@ fn snapshot_includes_sql_only_declarations_and_shares_alias_identity() {
     assert!(view.extensions().next().is_none());
     assert_eq!(view.declarations().count(), view.len());
 }
+
+#[test]
+fn textual_file_scan_uses_the_database_snapshot_without_opening_the_file() -> Result<()> {
+    let db = Database::new();
+    let functions = db.table_functions();
+    let plan = brew_logical_planner::Plan::parse_with_table_functions(
+        "TableFunction read_parquet args=['absent.parquet'::VARCHAR] #0 [a::INTEGER, b::BIGINT]",
+        &functions,
+        Default::default(),
+    )?;
+    let scan = plan.bound_table_function(0).unwrap();
+    assert_eq!(scan.id, functions.id("read_parquet"));
+    assert_eq!(scan.request.columns, [0, 1]);
+    assert_eq!(scan.storage.input_paths().unwrap(), ["absent.parquet"]);
+    assert!(scan.storage.file_access().is_some());
+    let plan = brew_logical_planner::Plan::parse_with_table_functions(
+        "TableFunction read_text args=['absent.txt'::VARCHAR] #0 [size::BIGINT, filename::VARCHAR]",
+        &functions,
+        Default::default(),
+    )?;
+    assert_eq!(plan.bound_table_function(0).unwrap().request.columns, [2, 0]);
+    Ok(())
+}

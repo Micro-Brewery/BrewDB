@@ -1,203 +1,66 @@
-//! Shared file table storage and partitioned scanner. The format inspector supplies codecs,
-//! the execution backend owns scheduling and runtime join filters.
-use crate::common::cast;
-use crate::file_bind::enabled;
-use crate::kernels::json::scan;
-use crate::{FILE_ROW_NUMBER, TableFunction};
-use brew_common::bounds::{Bound, Op, Test, Zones};
+//! Parallel file decoding for standalone readers and file-backed table scans.
+//!
+//! The caller supplies physical column identities, virtual column origins and
+//! a codec chosen during binding. A scan owns one queue and one reader per
+//! in-flight partition. No SQL function lookup occurs here.
+use super::{CSV, FileFormat, FileReader as Decoder, FormatKind, ReadOptions};
+use crate::hive;
+use brew_common::bounds::{Bound, Op, Test};
 use brew_common::metrics::Counters;
 use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
-use brew_storage::engine::{TableStorage, TxnContext};
+use brew_functions::common::cast;
+use brew_functions::kernels::json::scan;
 use brew_storage::format::{
-    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, FormatInspector, Given,
-    ParquetFileReader,
+    CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
 };
 use brew_storage::table_scanner::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
-    TableScanner, TableStatistics,
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_vector::{Chunk, Data, Selection, Vector};
-use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Fully resolved file list, schema and options. No reader or worker state survives an execution.
+/// Physical input and column origins resolved before execution.
 #[derive(Debug, Clone)]
-pub struct FileTableStorage {
-    inspector: &'static dyn FormatInspector,
-    function: TableFunction,
-    paths: Vec<String>,
-    fields: Vec<Field>,
-    given: Given,
-    json: Option<Arc<(scan::Options, scan::Settled)>>,
-    slots: Vec<Slot>,
-    can_have_nan: bool,
-    pub rows: Stat<u64>,
-    pub distincts: Vec<(String, Stat<u64>)>,
-    pub zones: Option<Arc<dyn Zones>>,
+pub struct FileInput {
+    pub format: &'static dyn FileFormat,
+    pub paths: Vec<String>,
+    pub fields: Vec<Field>,
+    pub given: Given,
+    pub json: Option<Arc<(scan::Options, scan::Settled)>>,
+    pub slots: Vec<Slot>,
+    pub can_have_nan: bool,
 }
 
-impl FileTableStorage {
-    /// Restore a textual plan or standalone binding from settled settings without opening a reader.
+impl FileInput {
+    /// Build a fresh work queue for this execution and validate the first file.
     ///
     /// # Errors
-    /// Reports invalid format options or a missing JSON schema.
-    pub fn bind(
-        inspector: &'static dyn FormatInspector,
-        function: TableFunction,
-        paths: Vec<String>,
-        fields: Vec<Field>,
-        named: &[(&str, Value)],
-    ) -> Result<Self> {
-        let given = if function == TableFunction::ReadCsv {
-            inspector.csv_given(named)?
-        } else {
-            Given::default()
-        };
-        let json = function.json().map(|kind| json_options(kind, named)).transpose()?;
-        if json.is_none()
-            && !matches!(function, TableFunction::ReadCsv | TableFunction::ReadParquet)
-        {
-            return Err(Error::internal("a non-reader was bound as file storage"));
-        }
-        Ok(Self::resolved(inspector, function, paths, fields, named, given, json))
-    }
-
-    /// Keep the typed options and column origins chosen during inference. The settings in
-    /// the logical plan are for display and serialization, never replayed by a worker.
-    pub(crate) fn resolved(
-        inspector: &'static dyn FormatInspector,
-        function: TableFunction,
-        paths: Vec<String>,
-        fields: Vec<Field>,
-        named: &[(&str, Value)],
-        mut given: Given,
-        json: Option<(scan::Options, scan::Settled)>,
-    ) -> Self {
-        if function == TableFunction::ReadParquet {
-            given.union_by_name = enabled(named, "union_by_name");
-        }
-        // The JSON reader emits its own filename column.
-        let slots = slots(inspector, &fields, if json.is_some() { &[] } else { named }, &paths);
-        Self {
-            inspector,
-            function,
-            paths,
-            fields,
-            slots,
-            can_have_nan: enabled(named, "can_have_nan"),
-            given,
-            json: json.map(Arc::new),
-            rows: Stat::Unknown,
-            distincts: Vec::new(),
-            zones: None,
-        }
-    }
-
-    /// Bind a CSV for which the caller has already parsed format options.
-    ///
-    /// # Errors
-    /// Propagates invalid CSV options.
-    pub fn csv(
-        inspector: &'static dyn FormatInspector,
-        paths: Vec<String>,
-        fields: Vec<Field>,
-        given: Given,
-    ) -> Result<Self> {
-        Ok(Self::resolved(inspector, TableFunction::ReadCsv, paths, fields, &[], given, None))
-    }
-
-    /// The paths after glob expansion.
-    #[must_use]
-    pub fn paths(&self) -> &[String] {
-        &self.paths
-    }
-
-    /// Add the row ordinal used by a late fetch without changing the shared binding.
-    #[must_use]
-    pub fn with_row_number(&self) -> Self {
-        let mut storage = self.clone();
-        storage.fields.push(Field::required(FILE_ROW_NUMBER.to_owned(), LogicalType::BigInt));
-        storage.slots.push(Slot::Number);
-        storage
-    }
-
-    /// # Errors
-    /// Reports invalid projections or files that changed since binding.
+    /// Reports invalid column mappings and projections or a failed file open.
     pub fn scan(
         &self,
         request: &ScanRequest,
+        rows: Stat<u64>,
         counters: Option<Arc<Counters>>,
-    ) -> Result<FileTableScanner> {
-        let work = FileWork::new(self, request, counters)?;
-        Ok(FileTableScanner { work: Arc::new(work) })
-    }
-}
-
-impl TableStatistics for FileTableStorage {
-    fn row_count(&self) -> Option<Stat<u64>> {
-        self.rows.is_known().then_some(self.rows)
-    }
-    fn distincts(&self) -> Vec<(String, Stat<u64>)> {
-        self.distincts.clone()
-    }
-    fn zones(&self) -> Option<Arc<dyn Zones>> {
-        self.zones.clone()
-    }
-}
-
-impl TableStorage for FileTableStorage {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-    fn table_name(&self) -> &str {
-        self.function.name()
-    }
-    fn backend_name(&self) -> &'static str {
-        "file"
-    }
-    fn schema(&self) -> &[Field] {
-        &self.fields
-    }
-    fn revision(&self) -> u64 {
-        0
-    }
-    fn statistics(&self) -> &dyn TableStatistics {
-        self
-    }
-    fn capabilities(&self) -> ScanCapabilities {
-        file_capabilities(self.function)
-    }
-    fn create_scanner(
-        &self,
-        _txn: &TxnContext,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        Ok(Arc::new(self.scan(request, None)?))
-    }
-}
-
-fn file_capabilities(function: TableFunction) -> ScanCapabilities {
-    ScanCapabilities {
-        projection_pushdown: true,
-        filter_pushdown: function == TableFunction::ReadParquet,
-        ..ScanCapabilities::default()
+    ) -> Result<FileScan> {
+        if self.slots.len() != self.fields.len() {
+            return Err(Error::internal("file column origins do not match the scan schema"));
+        }
+        let work = FileWork::new(self, request, rows, counters)?;
+        Ok(FileScan { work: Arc::new(work) })
     }
 }
 
 /// Both execution modes share the same work queue. The SQL scheduler claims partitions
 /// explicitly while a standalone local cursor claims its next partition when drained.
 #[derive(Debug, Clone)]
-pub struct FileTableScanner {
+pub struct FileScan {
     work: Arc<FileWork>,
 }
 
-impl FileTableScanner {
+impl FileScan {
     pub fn partition(&self) -> Option<(u64, u64)> {
         self.work.partition()
     }
@@ -218,15 +81,19 @@ impl FileTableScanner {
     }
 }
 
-impl TableScanner for FileTableScanner {
+impl TableScanner for FileScan {
     fn name(&self) -> &'static str {
-        self.work.function.name()
+        self.work.format.name()
     }
     fn schema(&self) -> &[Field] {
         &self.work.schema
     }
     fn capabilities(&self) -> ScanCapabilities {
-        file_capabilities(self.work.function)
+        ScanCapabilities {
+            projection_pushdown: true,
+            filter_pushdown: self.work.format.kind() == FormatKind::Parquet,
+            ..ScanCapabilities::default()
+        }
     }
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
         self.gather(hints.target_morsel_rows);
@@ -245,7 +112,7 @@ impl TableScanner for FileTableScanner {
 
 #[derive(Debug)]
 struct FileCursor {
-    scanner: FileTableScanner,
+    scanner: FileScan,
     current: Option<u64>,
 }
 
@@ -290,13 +157,12 @@ fn apply_limit(chunk: Chunk, limit: Option<u64>, emitted: &AtomicU64) -> Result<
 /// Mutable work queue shared by the cursors of a single execution.
 #[derive(Debug)]
 struct FileWork {
-    inspector: &'static dyn FormatInspector,
+    format: &'static dyn FileFormat,
     schema: Vec<Field>,
     estimated_rows: Option<u64>,
     limit: Option<u64>,
     emitted: AtomicU64,
     preserve_order: bool,
-    function: TableFunction,
     paths: Vec<String>,
     given: Given,
     /// What a JSON read's parameters say and how its bind settled, and `None` for any other read.
@@ -365,7 +231,7 @@ const MORSEL_ROWS: usize = 32_768;
 /// load into a Cask file pays far more, because that sink never lets a stripe span two morsels.
 /// It writes eight thousand row stripes one at a time behind the writer's lock, and loading the
 /// sample took 73.6 s against 22.2 s for the same rows in 81 groups, with 1,203 writes waiting a
-/// summed 961 s. A sink requests larger partitions via [`FileTableScanner::gather`]. Groups
+/// summed 961 s. A sink requests larger partitions via [`FileScan::gather`]. Groups
 /// are gathered until the next would take the run past what it asked for, and never so far that
 /// there are fewer morsels than threads. A group that large or larger is handed out alone.
 ///
@@ -601,7 +467,7 @@ struct Piece {
     reader: Option<FileReader>,
     /// What went wrong cutting this morsel, if anything.
     ///
-    /// [`FileTableScanner::partition`] returns an `Option`. If a later file fails to open,
+    /// [`FileScan::partition`] returns an `Option`. If a later file fails to open,
     /// its partition carries the error until the worker reads it.
     failure: Option<Error>,
     /// The ordinal in the file of the next row this morsel produces.
@@ -620,12 +486,11 @@ impl Piece {
 
 impl FileWork {
     fn new(
-        storage: &FileTableStorage,
+        storage: &FileInput,
         request: &ScanRequest,
+        rows: Stat<u64>,
         counters: Option<Arc<Counters>>,
     ) -> Result<Self> {
-        let inspector = storage.inspector;
-        let function = storage.function;
         let paths = storage.paths.clone();
         let given = storage.given.clone();
         let json = storage.json.clone();
@@ -678,7 +543,6 @@ impl FileWork {
             .collect();
         let plain = slots.iter().enumerate().all(|(at, slot)| *slot == Slot::File(at));
         let scan = Self {
-            function,
             paths,
             given,
             json,
@@ -686,12 +550,11 @@ impl FileWork {
             numbered,
             slots: if plain { Vec::new() } else { slots },
             schema: produced,
-            inspector,
+            format: storage.format,
             limit: request.limit,
             emitted: AtomicU64::new(0),
             preserve_order: request.preserve_order,
-            estimated_rows: storage
-                .rows
+            estimated_rows: rows
                 .value()
                 .map(|&rows| request.limit.map_or(rows, |limit| rows.min(limit))),
             tests,
@@ -742,13 +605,7 @@ impl FileWork {
         cutting.skipping = Vec::new();
         cutting.missing = Vec::new();
         let Some(path) = self.paths.get(cutting.at) else { return Ok(()) };
-        let mut reader = FileReader::open(
-            self.inspector,
-            self.function,
-            path,
-            self.given.clone(),
-            self.json.as_ref(),
-        )?;
+        let mut reader = FileReader::open(self.format, path, &self.given, self.json.as_ref())?;
         let fields = reader.fields();
         // Where each wanted column is in the file, or `None` for one it does not have, which only
         // a read by name allows.
@@ -770,7 +627,7 @@ impl FileWork {
             // Other files in the glob can reorder columns, as can a replacement file.
             ids.into_iter().map(Some).collect()
         } else {
-            positions(self.inspector, self.function, &self.wanted, &fields, path, first)?
+            positions(self.format.kind() == FormatKind::Csv, &self.wanted, &fields, path, first)?
                 .into_iter()
                 .map(Some)
                 .collect()
@@ -814,7 +671,7 @@ impl FileWork {
         if cutting.threads <= 1 || self.numbered {
             return;
         }
-        let size = self.inspector.csv_split_size();
+        let size = CSV.csv_split_size();
         match cutting.reader.take() {
             Some(FileReader::Csv(reader)) if reader.ranges(size) > 1 => {
                 let ranges = reader.ranges(size);
@@ -971,7 +828,7 @@ impl FileWork {
         let rows = chunk.len();
         let path = self.paths.get(piece.file).map_or("", String::as_str);
         let found = if self.slots.iter().any(|slot| matches!(slot, Slot::Hive(_))) {
-            self.inspector.hive_partitions(path)
+            hive::partitions(path)
         } else {
             BTreeMap::new()
         };
@@ -991,7 +848,7 @@ impl FileWork {
                 Slot::Filename => Vector::constant(ty, Value::Varchar(path.to_string()), rows),
                 Slot::Hive(key) => {
                     let text = found.get(key).map_or("", String::as_str);
-                    let value = self.inspector.hive_value(key, text, &ty)?;
+                    let value = hive::hive_value(key, text, &ty)?;
                     Vector::constant(ty, value, rows)
                 }
             });
@@ -1166,20 +1023,34 @@ enum FileReader {
 }
 
 impl FileReader {
-    /// Opens `path` with the reader `function` names.
     fn open(
-        inspector: &dyn FormatInspector,
-        function: TableFunction,
+        format: &dyn FileFormat,
         path: &str,
-        given: Given,
+        given: &Given,
         json: Option<&Arc<(scan::Options, scan::Settled)>>,
     ) -> Result<Self> {
-        if let Some(json) = json {
-            return Ok(Self::Json(Box::new(JsonReader::open(inspector, path, Arc::clone(json))?)));
-        }
-        match function {
-            TableFunction::ReadCsv => Ok(Self::Csv(inspector.open_csv_reader(path, given)?)),
-            _ => Ok(Self::Parquet(inspector.open_parquet_reader(path)?)),
+        let options = match format.kind() {
+            FormatKind::Parquet => ReadOptions::Parquet,
+            FormatKind::Csv => ReadOptions::Csv(given),
+            FormatKind::Json => {
+                let json = json.ok_or_else(|| Error::internal("no bound JSON schema"))?;
+                ReadOptions::Json(json_compression(&json.0))
+            }
+        };
+        match format.open_reader(path, options)? {
+            Decoder::Csv(reader) => Ok(Self::Csv(reader)),
+            Decoder::Parquet(reader) => Ok(Self::Parquet(reader)),
+            Decoder::Json(text) => {
+                let json = Arc::clone(json.ok_or_else(|| Error::internal("no bound JSON schema"))?);
+                let bytes = text.len() as u64;
+                Ok(Self::Json(Box::new(JsonReader {
+                    path: path.to_owned(),
+                    text: Arc::from(text),
+                    json,
+                    reading: None,
+                    bytes,
+                })))
+            }
         }
     }
 
@@ -1284,31 +1155,7 @@ fn json_compression(options: &scan::Options) -> FileCompression {
     }
 }
 
-/// Infer the JSON columns and remember how to read them on every execution.
-///
-/// # Errors
-/// Reports invalid documents and sampling or I/O failures.
-pub(crate) fn json_schema(
-    inspector: &dyn FormatInspector,
-    options: &scan::Options,
-    paths: &[String],
-) -> Result<(Vec<Field>, scan::Settled)> {
-    let compression = json_compression(options);
-    scan::bind(options, paths, &mut |path| inspector.json_text(path, compression))
-}
-
 impl JsonReader {
-    fn open(
-        inspector: &dyn FormatInspector,
-        path: &str,
-        json: Arc<(scan::Options, scan::Settled)>,
-    ) -> Result<Self> {
-        let compression = json_compression(&json.0);
-        let text: Arc<str> = Arc::from(inspector.json_text(path, compression)?);
-        let bytes = text.len() as u64;
-        Ok(Self { path: path.to_string(), text, json, reading: None, bytes })
-    }
-
     /// The columns the bind settled on, by name, and the file's name when the call asked for it.
     /// Their types are the plan's to say.
     fn fields(&self) -> Vec<Field> {
@@ -1336,21 +1183,6 @@ impl JsonReader {
     }
 }
 
-fn json_options(
-    kind: scan::Function,
-    written: &[(&str, Value)],
-) -> Result<(scan::Options, scan::Settled)> {
-    let settled = written
-        .iter()
-        .find_map(|(name, value)| match value {
-            Value::Varchar(text) if *name == scan::SETTLED => Some(text.as_str()),
-            _ => None,
-        })
-        .ok_or_else(|| Error::internal("a JSON read planned without its settlement"))?;
-    let settled = scan::Settled::from_written(settled)?;
-    Ok((scan::Options::parse(kind, written, None)?, settled))
-}
-
 /// What asking a range of a CSV file to be something other than read comes to, which is a scan
 /// that cut a file before it finished opening it.
 fn cut_already() -> Error {
@@ -1358,8 +1190,8 @@ fn cut_already() -> Error {
 }
 /// Where each column a file scan produces comes from.
 #[derive(Debug, Clone, PartialEq)]
-enum Slot {
-    /// The file column at this place in [`FileWork::wanted`].
+pub enum Slot {
+    /// Stable position of a physical column in the input.
     File(usize),
     /// The row's ordinal inside its own file, which `file_row_number` asks for.
     Number,
@@ -1368,60 +1200,6 @@ enum Slot {
     /// The value of this partition key in the path of the file the row came out of.
     Hive(String),
 }
-
-/// Where each of the fields `produced` comes from, given the options the binder settled.
-///
-/// The binder writes `hive_partitioning=true` and `filename='<column>'` into the options when it
-/// adds those columns and leaves them out otherwise, see `brew_formats::hive`. A partition key
-/// is found by name whatever its place, since a key that is also a column of the file took that
-/// column's place. Only an explicit row-number option marks an ordinal.
-fn slots(
-    inspector: &dyn FormatInspector,
-    produced: &[Field],
-    named: &[(&str, Value)],
-    paths: &[String],
-) -> Vec<Slot> {
-    let numbered = enabled(named, FILE_ROW_NUMBER);
-    let mut filename = None;
-    let mut keys = Vec::new();
-    for (name, value) in named {
-        match (*name, value) {
-            ("filename", Value::Varchar(column)) => filename = Some(column.as_str()),
-            ("hive_partitioning", Value::Boolean(true)) => {
-                keys = paths
-                    .first()
-                    .map(|path| inspector.hive_partitions(path))
-                    .unwrap_or_default()
-                    .into_keys()
-                    .collect();
-            }
-            _ => {}
-        }
-    }
-    let mut slots: Vec<Slot> = produced
-        .iter()
-        .map(|field| {
-            if let Some(key) = keys.iter().find(|key| key.eq_ignore_ascii_case(&field.name)) {
-                Slot::Hive(key.clone())
-            } else if numbered && field.name == FILE_ROW_NUMBER {
-                Slot::Number
-            } else if filename.is_some_and(|column| column.eq_ignore_ascii_case(&field.name)) {
-                Slot::Filename
-            } else {
-                Slot::File(0)
-            }
-        })
-        .collect();
-    let mut next = 0;
-    for slot in &mut slots {
-        if *slot == Slot::File(0) {
-            *slot = Slot::File(next);
-            next += 1;
-        }
-    }
-    slots
-}
-
 fn named_column(
     fields: &[Field],
     name: &str,
@@ -1450,8 +1228,7 @@ fn named_column(
 /// output compares all of it. For CSV the binder only sniffed the first few files, so a file after
 /// those is where a read of files that do not agree finds out.
 pub fn positions(
-    inspector: &dyn FormatInspector,
-    function: TableFunction,
+    csv: bool,
     wanted: &[Field],
     held: &[Field],
     path: &str,
@@ -1459,10 +1236,8 @@ pub fn positions(
 ) -> Result<Vec<usize>> {
     // The pin holds a CSV file to the names and to types that go into the read's, and lists
     // everything that does not fit.
-    if matches!(function, TableFunction::ReadCsv)
-        && let Some(first) = first
-    {
-        inspector.csv_check_agreement(first, path, wanted, held)?;
+    if csv && let Some(first) = first {
+        CSV.csv_check_agreement(first, path, wanted, held)?;
     }
     let mut positions = Vec::with_capacity(wanted.len());
     for field in wanted {

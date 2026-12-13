@@ -29,18 +29,19 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_storage::RowAccess;
 use brew_storage::engine::TableStorage;
-use brew_storage::format::{ParquetFileReader, default_format_inspector};
+use brew_storage::table_scanner::FileRows;
 use brew_vector::{Chunk, Data};
 
 use crate::scan::source::file_arguments;
 use crate::schema::Schema;
-use brew_functions::file_scan::positions;
+
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
 #[derive(Debug)]
 pub(crate) struct Fetch {
     path: String,
+    storage: Arc<dyn TableStorage>,
     wanted: Vec<Field>,
     row: Prepared,
     schema: Schema,
@@ -55,7 +56,7 @@ pub(crate) struct Fetch {
 #[derive(Debug)]
 pub(crate) struct Fetching {
     scratch: Scratch,
-    reader: Option<Box<dyn ParquetFileReader>>,
+    reader: Option<Box<dyn FileRows>>,
 }
 
 /// Reads rows back from a catalog table after a top N selected their ordinals.
@@ -203,6 +204,12 @@ impl Fetch {
         let wanted = plan.field_list(columns).to_vec();
         Ok(Self {
             path: paths.remove(0),
+            storage: Arc::clone(
+                &plan
+                    .bound_table_function(index)
+                    .ok_or_else(|| Error::internal("missing bound file for late fetch"))?
+                    .storage,
+            ),
             schema: Schema::numbered(wanted.clone(), index),
             wanted,
             row: Prepared::one(plan, row, input)?,
@@ -222,21 +229,11 @@ impl Fetch {
     }
 
     /// Opens the file and narrows it to the columns this fetch produces.
-    fn open(&self) -> Result<Box<dyn ParquetFileReader>> {
-        let mut reader = default_format_inspector().open_parquet_reader(&self.path)?;
-        let held = reader.fields();
-        reader.project(&positions(
-            default_format_inspector(),
-            brew_functions::TableFunction::ReadParquet,
-            &self.wanted,
-            &held,
-            &self.path,
-            None,
-        )?)?;
-        let text: Vec<bool> =
-            self.wanted.iter().map(|field| field.ty == LogicalType::Varchar).collect();
-        reader.as_string(&text);
-        Ok(reader)
+    fn open(&self) -> Result<Box<dyn FileRows>> {
+        self.storage
+            .file_access()
+            .ok_or_else(|| Error::internal("file does not support late fetch"))?
+            .open_rows(&self.wanted)
     }
 
     /// The chunk with every column in the type the plan was bound against.

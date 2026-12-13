@@ -2,15 +2,43 @@
 
 use super::*;
 use brew_expr::function::FunctionId;
-use brew_functions::file_bind::{FileBinding, FileSettings};
-use brew_functions::file_scan::FileTableStorage;
 use brew_functions::table::NamedParameter;
 use brew_functions::table_function::TableDispatch;
+use brew_functions::table_function::{
+    ReadBindArgs, ReadCatalog, TableFunctionArgs, TableFunctionBindContext,
+};
 use brew_storage::engine::TableStorage;
 
-enum FileSource {
-    Mirror(QualifiedName),
-    Bound { storage: Arc<FileTableStorage>, settings: FileSettings },
+type FileSettings = Vec<(&'static str, Value)>;
+
+#[derive(Debug)]
+struct ReaderCatalog<'a> {
+    catalog: &'a Catalog,
+    mirror: std::cell::OnceCell<Mirror>,
+}
+
+#[derive(Debug)]
+enum Mirror {
+    Current(QualifiedName),
+    Missing(String, bool),
+}
+
+impl ReadCatalog for ReaderCatalog<'_> {
+    fn read_type(&self, text: &str) -> Result<LogicalType> {
+        crate::bind::statement::read_type(self.catalog, text)
+    }
+
+    fn mirror_schema(&self, paths: &[String], binary: bool) -> Option<&[Field]> {
+        let (path, stamp) = mirror_target(paths)?;
+        if let Some(name) = self.catalog.mirror(&path, binary, stamp) {
+            let fields = self.catalog.table(name).ok()?.columns();
+            self.mirror.set(Mirror::Current(name.clone())).ok()?;
+            Some(fields)
+        } else {
+            self.mirror.set(Mirror::Missing(path, binary)).ok()?;
+            None
+        }
+    }
 }
 
 struct BuiltinCall<'a> {
@@ -29,7 +57,7 @@ struct BuiltinCall<'a> {
 
 enum Read {
     Fixed(Vec<Field>),
-    File(Arc<FileTableStorage>),
+    File(Arc<dyn TableStorage>),
 }
 
 impl<'a> Binder<'a> {
@@ -62,14 +90,19 @@ impl<'a> Binder<'a> {
         // The column names written after the alias, kept under a name of their own because the
         // match on what the function's columns are below binds `columns` to something else.
         let renamed = columns;
-        if !pragma && let Some(bound) = self.table_macro(ast, name, args, alias, columns)? {
+        let copy = self.copy_reader.take();
+        if copy.is_none()
+            && !pragma
+            && let Some(bound) = self.table_macro(ast, name, args, alias, columns)?
+        {
             return numbered(bound);
         }
         let parts: Vec<&str> = ast.name(name).collect();
         // A qualified call names a schema, and the two schemas that exist are the ones every
         // built-in lives in. Anything else is a name that has to fail rather than fall through to
         // the unqualified lookup and be found somewhere it was not asked for.
-        let function_name = *parts.last().unwrap_or(&"");
+        let function_name =
+            copy.as_ref().map_or_else(|| *parts.last().unwrap_or(&""), |(_, reader)| reader.name());
         if let Some(schema) = parts.iter().rev().nth(1)
             && !schema.eq_ignore_ascii_case("main")
             && !schema.eq_ignore_ascii_case("system")
@@ -79,12 +112,16 @@ impl<'a> Binder<'a> {
                 parts.join(".")
             )));
         }
-        if !pragma
+        if copy.is_none()
+            && !pragma
             && let Some(bound) = self.query_function(ast, function_name, args, alias, columns)?
         {
             return numbered(bound);
         }
-        if !pragma && let Some(bound) = self.all_types(ast, function_name, args, alias, columns)? {
+        if copy.is_none()
+            && !pragma
+            && let Some(bound) = self.all_types(ast, function_name, args, alias, columns)?
+        {
             return numbered(bound);
         }
         if !pragma
@@ -237,45 +274,57 @@ impl<'a> Binder<'a> {
         }
         let names: Vec<&str> = ast.name(renamed).collect();
         let written = if ordinality { &[][..] } else { &names[..] };
-        let read = match resolved.columns {
-            // The whole file readers take their patterns the way the file readers do, and like
-            // them hand the executor one name per file, though their columns never change.
-            Columns::Fixed(fields) if resolved.function.lists_files() => {
-                let paths = resolved.function.metadata_paths(self.file_argument(cast[0])?)?;
-                cast = paths.iter().map(|path| self.path_constant(path)).collect();
-                Read::Fixed(fields)
+        let function = resolved.function;
+        let read = if function.scans_files() || function.file_metadata() {
+            let reader = self.table_functions.get(function.name()).ok_or_else(|| {
+                Error::binder(format!("file reader {} is not registered", function.name()))
+            })?;
+            let mut positional = vec![self.file_argument(cast[0])?];
+            for &expr in &cast[1..] {
+                positional.push(fold::value_of(&self.plan, expr)?.ok_or_else(|| {
+                    Error::not_implemented("a parquet_bloom_probe argument that is not a constant")
+                })?);
             }
-            Columns::Fixed(fields) if resolved.function == TableFunction::ParquetBloomProbe => {
-                cast = self.bloom_probe_arguments(&cast)?;
-                Read::Fixed(fields)
-            }
-            // The footer tables take their patterns the way the file readers do, a pattern that
-            // matches nothing included, which is an error here and no rows for `read_text`.
-            Columns::ParquetMetadata => {
-                let paths = resolved.function.metadata_paths(self.file_argument(cast[0])?)?;
-                cast = paths.iter().map(|path| self.path_constant(path)).collect();
-                let kind = resolved
-                    .function
-                    .parquet_metadata_kind()
-                    .ok_or_else(|| Error::internal("a parquet metadata call with no table kind"))?;
-                Read::Fixed(default_format_inspector().parquet_metadata_fields(kind))
-            }
-            Columns::Fixed(fields) => Read::Fixed(fields),
-            Columns::Csv | Columns::Parquet | Columns::Json => {
-                let argument = self.file_argument(cast[0])?;
-                let copy = self.copy_into.take();
-                match self.file_reader(resolved.function, argument, written_options, copy)? {
-                    FileSource::Mirror(name) => {
-                        return self.bind_catalog_table(ast, &name, label, renamed);
-                    }
-                    FileSource::Bound { storage, settings } => {
-                        cast =
-                            storage.paths().iter().map(|path| self.path_constant(path)).collect();
-                        written_options = settings;
-                        Read::File(storage)
+            let args = TableFunctionArgs { positional, named: Default::default() };
+            let catalog = ReaderCatalog { catalog: self.catalog, mirror: Default::default() };
+            let mut request = ReadBindArgs::new(&args, TableFunctionBindContext::new(self.session));
+            request.target = self.copy_into.as_deref();
+            request.options = &written_options;
+            request.catalog = Some(&catalog);
+            request.outlined = self.outlined;
+            let storage = reader.bind_read(&request)?;
+            let paths = storage
+                .input_paths()
+                .ok_or_else(|| Error::internal("file binding omitted its paths"))?;
+            match catalog.mirror.into_inner() {
+                Some(Mirror::Current(name)) => {
+                    return self.bind_catalog_table(ast, &name, label, renamed);
+                }
+                Some(Mirror::Missing(path, binary)) => {
+                    if let Some(rows) = storage.statistics().row_count()
+                        && let Some(&rows) = rows.value()
+                    {
+                        self.plan.want_mirror(&path, binary, rows);
                     }
                 }
+                None => {}
             }
+            if let Some(file) = storage.file_access() {
+                written_options = file.settings().to_vec();
+            }
+            let mut expanded = Vec::with_capacity(paths.len() + cast.len() - 1);
+            for (&expr, value) in cast[1..].iter().zip(args.positional.into_iter().skip(1)) {
+                let ty = self.plan.expr_type(expr).clone();
+                let value = self.plan.add_value(value);
+                expanded.push(self.plan.add_expression(ConstantExpr::new(value), ty));
+            }
+            expanded.extend(paths.iter().map(|path| self.path_constant(path)));
+            cast = expanded;
+            Read::File(storage)
+        } else if let Columns::Fixed(fields) = resolved.columns {
+            Read::Fixed(fields)
+        } else {
+            return Err(Error::internal("non-file function resolved a file schema"));
         };
         let (node, mut scope) = self.table_function_source(
             resolved.function,
@@ -522,8 +571,12 @@ impl<'a> Binder<'a> {
                 parameter.name
             )));
         };
-        let value = parameter.normalize(
-            default_format_inspector(),
+        let reader = self
+            .table_functions
+            .get(function.name())
+            .ok_or_else(|| Error::binder(format!("reader {spelled} is not registered")))?;
+        let value = reader.normalize_option(
+            parameter,
             value,
             self.plan.expr_type(expr),
             self.copy_into.is_some(),
@@ -584,9 +637,7 @@ impl<'a> Binder<'a> {
         label: &str,
         names: &[&str],
     ) -> Result<(NodeRef, Scope)> {
-        use brew_functions::table_function::{
-            TableFunctionArgs, TableFunctionBindContext, TableFunctionStorage, TableFunctionTypes,
-        };
+        use brew_functions::table_function::{TableFunctionStorage, TableFunctionTypes};
         let (id, function) = selected;
         let given = TableFunctionTypes {
             positional: positional.iter().map(|&e| self.plan.expr_type(e).clone()).collect(),
@@ -595,7 +646,9 @@ impl<'a> Binder<'a> {
                 .map(|(n, &e)| (n.clone(), self.plan.expr_type(e).clone()))
                 .collect(),
         };
-        let storage: Arc<dyn TableStorage> = if let Some(signature) = function.signature(&given)? {
+        let storage: Arc<dyn TableStorage> = if self.copy_into.is_none()
+            && let Some(signature) = function.signature(&given)?
+        {
             let wanted = signature.arguments;
             if wanted.positional.len() != positional.len() || !wanted.named.keys().eq(named.keys())
             {
@@ -624,9 +677,9 @@ impl<'a> Binder<'a> {
                     .map(|(key, expr)| Ok((key, constant(expr)?)))
                     .collect::<Result<_>>()?,
             };
-            let data =
-                function.bind_with_context(&args, TableFunctionBindContext::new(self.session))?;
-            data.storage().unwrap_or_else(|| Arc::new(TableFunctionStorage::new(function, data)))
+            let mut request = ReadBindArgs::new(&args, TableFunctionBindContext::new(self.session));
+            request.target = self.copy_into.as_deref();
+            function.bind_read(&request)?
         };
         let fields = storage.schema();
         let index = self.fresh_index();
@@ -740,7 +793,7 @@ impl<'a> Binder<'a> {
             }
         }
         let extension = path.rsplit_once('.').map(|(_, after)| after).unwrap_or_default();
-        let Some(function) = Self::reader_for(extension) else {
+        let Some((id, reader)) = self.table_functions.resolve_format(extension) else {
             if is_file(path) {
                 // A file that is really there and that nothing here can read is a different mistake
                 // from a name that is not a file, and DuckDB says so with both lines, the second of
@@ -770,6 +823,20 @@ impl<'a> Binder<'a> {
             ast.string(alias).to_string()
         };
         let argument = self.path_constant(path);
+        let Some(TableDispatch::Builtin(slot)) = self.table_functions.resolve(reader.name()) else {
+            let names = ast.name(columns).collect::<Vec<_>>();
+            let name = reader.name().to_owned();
+            return self.bind_registered_scan(
+                (id, reader),
+                &name,
+                vec![argument],
+                Default::default(),
+                &label,
+                &names,
+            );
+        };
+        let function = TableFunction::from_slot(slot)
+            .ok_or_else(|| Error::internal("unknown file declaration"))?;
         self.finish_builtin(
             ast,
             BuiltinCall {
@@ -788,103 +855,12 @@ impl<'a> Binder<'a> {
         )
     }
 
-    /// Explicit calls and replacement scans consult the same mirror and bind the same file relation.
-    fn file_reader(
-        &mut self,
-        function: TableFunction,
-        argument: Value,
-        settings: FileSettings,
-        copy: Option<Vec<Field>>,
-    ) -> Result<FileSource> {
-        let inspector = default_format_inspector();
-        let catalog = self.catalog;
-        let mut read = |text: &str| crate::bind::statement::read_type(catalog, text);
-        let binding =
-            FileBinding::prepare(inspector, function, argument, settings, copy, &mut read)?;
-        let mut mirror = None;
-        let mut outline = None;
-        if let Some((paths, binary)) = binding.mirror_input()
-            && let Some((path, stamp)) = mirror_target(paths)
-        {
-            if let Some(name) = catalog.mirror(&path, binary, stamp) {
-                return Ok(FileSource::Mirror(name.clone()));
-            }
-            // An outline without a row count cannot trigger a mirror rebind. Use the full footer.
-            if self.outlined {
-                let candidate = inspector.parquet_outline(&path)?;
-                if candidate.rows.is_known() {
-                    outline = Some(candidate);
-                }
-            }
-            mirror = Some((path, binary));
-        }
-        let (storage, settings) = binding.finish(outline, &mut read)?;
-        if let Some((path, binary)) = mirror
-            && let Some(&rows) = storage.rows.value()
-        {
-            self.plan.want_mirror(&path, binary, rows);
-        }
-        Ok(FileSource::Bound { storage: Arc::new(storage), settings })
-    }
-
-    /// The arguments of `parquet_bloom_probe` the way the executor takes them, the column name and
-    /// the value first and then one constant per file the pattern matches.
-    ///
-    /// Both are needed here as values, and a null in either is the pin's error before it looks
-    /// for a file, as is a null pattern, which it names the way it names its whole family.
-    pub(super) fn bloom_probe_arguments(&mut self, cast: &[ExprRef]) -> Result<Vec<ExprRef>> {
-        let [path, column, probe] = cast[..] else {
-            return Err(Error::internal("parquet_bloom_probe bound without its three arguments"));
-        };
-        let mut values = Vec::new();
-        for expr in [column, probe] {
-            let Some(value) = fold::value_of(&self.plan, expr)? else {
-                return Err(Error::not_implemented(
-                    "a parquet_bloom_probe argument that is not a constant",
-                ));
-            };
-            if value.is_null() {
-                return Err(Error::invalid_input(
-                    "Can't have NULL parameters for parquet_bloom_probe",
-                ));
-            }
-            let ty = self.plan.expr_type(expr).clone();
-            let value = self.plan.add_value(value);
-            values.push(self.plan.add_expression(ConstantExpr::new(value), ty));
-        }
-        for path in TableFunction::ParquetBloomProbe.metadata_paths(self.file_argument(path)?)? {
-            values.push(self.path_constant(&path));
-        }
-        Ok(values)
-    }
-
     /// One file name, as a constant expression in the plan.
     pub(super) fn path_constant(&mut self, path: &str) -> ExprRef {
         let value = self.plan.add_value(Value::Varchar(path.to_string()));
         self.plan.add_expression(ConstantExpr::new(value), LogicalType::Varchar)
     }
 
-    /// The table function a file with this extension is read by, and `None` for one nothing reads.
-    ///
-    /// Both spellings of a tab separated file go to the CSV reader, which is not a shortcut: the
-    /// extension picks the reader and the reader sniffs the punctuation, so a `.tsv` file that holds
-    /// commas is read as commas. That was measured rather than assumed. The comparison ignores case
-    /// because `UP.CSV` reads in duckdb v1.4.1.
-    pub(super) fn reader_for(extension: &str) -> Option<TableFunction> {
-        if extension.eq_ignore_ascii_case("parquet") {
-            return Some(TableFunction::ReadParquet);
-        }
-        if extension.eq_ignore_ascii_case("csv") || extension.eq_ignore_ascii_case("tsv") {
-            return Some(TableFunction::ReadCsv);
-        }
-        if ["json", "jsonl", "ndjson"].iter().any(|json| extension.eq_ignore_ascii_case(json)) {
-            return Some(TableFunction::ReadJson);
-        }
-        None
-    }
-
-    /// The node and the scope of a table function call whose arguments and columns are settled.
-    ///
     fn table_function_source(
         &mut self,
         function: TableFunction,
@@ -898,14 +874,14 @@ impl<'a> Binder<'a> {
         let fields = match read {
             Read::Fixed(fields) => fields,
             Read::File(storage) => {
-                if storage.rows.is_known() {
-                    self.plan.measure(index, storage.rows);
+                if let Some(rows) = storage.statistics().row_count().filter(Stat::is_known) {
+                    self.plan.measure(index, rows);
                 }
-                for (name, distinct) in &storage.distincts {
-                    self.plan.measure_distinct(index, name, *distinct);
+                for (name, distinct) in storage.statistics().distincts() {
+                    self.plan.measure_distinct(index, &name, distinct);
                 }
-                if let Some(zones) = &storage.zones {
-                    self.plan.set_zones(index, Arc::clone(zones));
+                if let Some(zones) = storage.statistics().zones() {
+                    self.plan.set_zones(index, zones);
                 }
                 let fields = storage.schema().to_vec();
                 self.plan.bind_scan(index, self.table_functions.id(function.name()), storage);

@@ -351,7 +351,7 @@ impl Ast {
             source,
             returning,
             conflict: None,
-            copy: false,
+            copy_format: None,
             overriding: Overriding::None,
             truncate,
             filter,

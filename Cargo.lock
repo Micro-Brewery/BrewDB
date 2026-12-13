@@ -152,6 +152,7 @@ dependencies = [
  "brew-pipeline",
  "brew-storage",
  "brew-storage-cask",
+ "brew-storage-file",
  "brew-system-tables",
  "brew-vector",
 ]

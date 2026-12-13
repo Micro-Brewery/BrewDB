@@ -203,9 +203,7 @@ impl PhysicalOperator for TableScan {
         match self.source {
             TableScanSource::Series(_) => "Series",
             TableScanSource::Metadata(_) => "Metadata",
-            TableScanSource::Bound { ref storage, .. }
-                if storage.as_any().is::<brew_functions::file_scan::FileTableStorage>() =>
-            {
+            TableScanSource::Bound { ref storage, .. } if storage.file_access().is_some() => {
                 "FileScan"
             }
             _ => "Scan",

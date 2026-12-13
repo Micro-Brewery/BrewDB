@@ -190,3 +190,44 @@ pub trait TableScanner: Debug + Send + Sync {
     /// Returns an error if worker cursor initialization fails.
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>>;
 }
+
+/// Partitioned files allow the scheduler to claim work and to gather late columns
+/// without knowing the format or the concrete storage implementation.
+pub trait FileAccess: Debug + Send + Sync {
+    /// Resolved options in plan order, including any schema inferred during binding.
+    fn settings(&self) -> &[(&'static str, Value)];
+
+    /// A single file whose physical ordinals are stable can support a late lookup.
+    fn with_row_number(&self) -> Option<Arc<dyn crate::engine::TableStorage>>;
+
+    /// # Errors
+    /// Reports a changed file or a projection that cannot be satisfied.
+    fn open_rows(&self, wanted: &[Field]) -> Result<Box<dyn FileRows>>;
+
+    /// # Errors
+    /// Reports invalid projections and inaccessible files.
+    fn partitions(
+        &self,
+        request: &ScanRequest,
+        counters: Option<Arc<brew_common::metrics::Counters>>,
+    ) -> Result<Box<dyn PartitionScanner>>;
+}
+
+/// A projected reader opened by one late materialization worker.
+pub trait FileRows: Debug + Send {
+    /// # Errors
+    /// Reports invalid row numbers and decoding errors.
+    fn rows_at(&mut self, rows: &[u64]) -> Result<Chunk>;
+    fn bytes_read(&self) -> u64;
+}
+
+/// The executor owns scheduling and runtime filters. The scanner owns partition state.
+pub trait PartitionScanner: TableScanner {
+    fn partition(&self) -> Option<(u64, u64)>;
+    fn partitions(&self, threads: usize) -> Option<usize>;
+    fn gather(&self, rows: usize);
+    /// # Errors
+    /// Reports any failure opening or decoding a partition.
+    fn read_partition(&self, index: u64, out: &mut Chunk) -> Result<ScanStatus>;
+    fn skipped_groups(&self) -> usize;
+}

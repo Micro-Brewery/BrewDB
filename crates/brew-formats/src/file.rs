@@ -24,10 +24,11 @@
 //!
 
 mod codec;
+pub mod work;
 
 pub use codec::{
-    CSV, CsvFormat, FileFormat, FileReader, FileWriter, JSON, JsonFormat, PARQUET, ParquetFormat,
-    ReadOptions, for_write,
+    CSV, CsvFormat, FileFormat, FileReader, FileWriter, FormatKind, JSON, JsonFormat, PARQUET,
+    ParquetFormat, ReadOptions, for_write,
 };
 
 use std::collections::BTreeMap;
