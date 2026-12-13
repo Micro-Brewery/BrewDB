@@ -532,6 +532,8 @@ fn morsels_of(rows: &[usize], target: usize, gather: usize) -> usize {
 /// for as long as that file has row groups left to hand out.
 #[derive(Debug)]
 struct Cutting {
+    /// A failed partition has been issued. Its worker owns the only copy of the error.
+    failed: bool,
     /// How many files have been opened, which is the next one to open.
     at: usize,
     /// The reader the file being cut is read through, `None` between files.
@@ -641,13 +643,13 @@ impl FileWork {
             })
             .collect::<Result<Vec<_>>>()?;
         // Project by stable source ID. Only physical columns consume positions in the reader.
-        let mut next = 0;
+        let mut physical = Vec::with_capacity(indices.len());
         let slots = indices
             .iter()
             .map(|&id| match &storage.slots[id] {
-                Slot::File(_) => {
-                    let slot = Slot::File(next);
-                    next += 1;
+                Slot::File(source) => {
+                    let slot = Slot::File(physical.len());
+                    physical.push(*source);
                     slot
                 }
                 virtual_column => virtual_column.clone(),
@@ -695,6 +697,7 @@ impl FileWork {
             tests,
             can_have_nan,
             cutting: Mutex::new(Cutting {
+                failed: false,
                 at: 0,
                 reader: None,
                 group: 0,
@@ -720,13 +723,13 @@ impl FileWork {
         // scan rather than in the middle of a result.
         {
             let mut cutting = scan.cutting.lock().map_err(poisoned)?;
-            scan.advance(&mut cutting)?;
+            scan.advance(&mut cutting, Some(physical))?;
         }
         Ok(scan)
     }
 
     /// Opens the next file and projects it, or leaves the reader empty at the end of the list.
-    fn advance(&self, cutting: &mut Cutting) -> Result<()> {
+    fn advance(&self, cutting: &mut Cutting, physical: Option<Vec<usize>>) -> Result<()> {
         cutting.reader = None;
         cutting.split = None;
         cutting.row = 0;
@@ -749,15 +752,24 @@ impl FileWork {
         let fields = reader.fields();
         // Where each wanted column is in the file, or `None` for one it does not have, which only
         // a read by name allows.
+        let main = self.given.main.as_deref().or(self.paths.first().map(String::as_str));
+        let first = main.filter(|main| main != path);
         let held: Vec<Option<usize>> = if self.given.union_by_name {
-            let place = |field: &Field| {
-                fields.iter().position(|column| column.name.eq_ignore_ascii_case(&field.name))
-            };
-            self.wanted.iter().map(place).collect()
+            self.wanted
+                .iter()
+                .map(|field| named_column(&fields, &field.name, path, str::eq_ignore_ascii_case))
+                .collect::<Result<_>>()?
+        } else if first.is_none()
+            && let Some(ids) = physical
+            && ids
+                .iter()
+                .zip(&self.wanted)
+                .all(|(&id, field)| fields.get(id).is_some_and(|source| source.name == field.name))
+        {
+            // In the source file the bound IDs distinguish even equally named columns.
+            // Other files in the glob can reorder columns, as can a replacement file.
+            ids.into_iter().map(Some).collect()
         } else {
-            // The file the names came from, which the binder says when it was not the first.
-            let main = self.given.main.as_deref().or(self.paths.first().map(String::as_str));
-            let first = main.filter(|main| main != path);
             positions(self.inspector, self.function, &self.wanted, &fields, path, first)?
                 .into_iter()
                 .map(Some)
@@ -1058,25 +1070,24 @@ impl FileWork {
             return None;
         }
         let mut cutting = self.cutting.lock().ok()?;
-        loop {
+        if cutting.failed {
+            return None;
+        }
+        let piece = loop {
             match self.cut(&mut cutting) {
-                Ok(Some(piece)) => return self.hand(&mut cutting, piece),
+                Ok(Some(piece)) => break piece,
                 Ok(None) => {}
-                Err(error) => {
-                    let file = cutting.at.saturating_sub(1);
-                    let piece = Piece::failed(file, error);
-                    return self.hand(&mut cutting, piece);
-                }
+                Err(error) => break Piece::failed(cutting.at.saturating_sub(1), error),
             }
             if cutting.at >= self.paths.len() {
                 return None;
             }
-            if let Err(error) = self.advance(&mut cutting) {
-                let file = cutting.at.saturating_sub(1);
-                let piece = Piece::failed(file, error);
-                return self.hand(&mut cutting, piece);
+            if let Err(error) = self.advance(&mut cutting, None) {
+                break Piece::failed(cutting.at, error);
             }
-        }
+        };
+        cutting.failed = piece.failure.is_some();
+        self.hand(&mut cutting, piece)
     }
 
     /// The first file's morsels, taken as what every file in the list looks like.
@@ -1411,6 +1422,22 @@ fn slots(
     slots
 }
 
+fn named_column(
+    fields: &[Field],
+    name: &str,
+    path: &str,
+    matches: impl Fn(&str, &str) -> bool,
+) -> Result<Option<usize>> {
+    let mut candidates = fields.iter().enumerate().filter(|(_, field)| matches(&field.name, name));
+    let first = candidates.next().map(|(at, _)| at);
+    if candidates.next().is_some() {
+        return Err(Error::invalid_input(format!(
+            "Column \"{name}\" is ambiguous in file \"{path}\""
+        )));
+    }
+    Ok(first)
+}
+
 /// Where in `held` each of `wanted` is, by name.
 ///
 /// `first` is the file the schema came from, and is `None` when `path` is that file. The two say
@@ -1439,7 +1466,7 @@ pub fn positions(
     }
     let mut positions = Vec::with_capacity(wanted.len());
     for field in wanted {
-        let at = held.iter().position(|column| column.name == field.name).ok_or_else(|| {
+        let at = named_column(held, &field.name, path, str::eq)?.ok_or_else(|| {
             let Some(first) = first else {
                 return Error::io(format!(
                     "File \"{path}\" does not have a column named \"{}\"",
