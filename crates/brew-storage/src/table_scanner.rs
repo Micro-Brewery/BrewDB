@@ -190,6 +190,3 @@ pub trait TableScanner: Debug + Send + Sync {
     /// Returns an error if worker cursor initialization fails.
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>>;
 }
-
-/// Compatibility names for existing table-function implementations.
-pub use self::{ScanStatus as SourceStatus, TableScanner as DataSource};

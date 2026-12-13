@@ -31,7 +31,6 @@ mod tests;
 
 pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
 pub use executor::Executor;
-pub use meta::TableScannerAdapter as DataSourceAdapter;
 pub use meta::{
     ExecutableOperator, ExecutableSink, ExecutableSource, ExecutionContext, LocalOperatorState,
     LocalSinkState, LocalSourceState, MetaPipeline, OperatorStatus, PipelineBuilder,

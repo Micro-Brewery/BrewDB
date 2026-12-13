@@ -538,18 +538,6 @@ pub trait TableStorage: Debug + Send + Sync {
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>>;
 
-    /// Compatibility entry point for callers using the original scan name.
-    ///
-    /// # Errors
-    /// Propagates scanner creation errors.
-    fn create_scan(
-        &self,
-        txn: &TxnContext,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        self.create_scanner(txn, request)
-    }
-
     /// Opens a transactional writer for mutating rows. Read-only relations reject writes by default.
     ///
     /// # Errors

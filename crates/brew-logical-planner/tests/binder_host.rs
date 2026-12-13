@@ -112,7 +112,7 @@ impl TableFunction for HostCustomTable {
     fn bind(&self, _args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
         Ok(Arc::new(DummyBind(vec![Field::new("id", LogicalType::BigInt)])))
     }
-    fn create_scan(
+    fn create_scanner(
         &self,
         bind_data: &Arc<dyn TableFunctionBindData>,
         _request: &ScanRequest,

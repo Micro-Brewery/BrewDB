@@ -343,7 +343,7 @@ mod tests {
             }))
         }
 
-        fn create_scan(
+        fn create_scanner(
             &self,
             _bind_data: &Arc<dyn TableFunctionBindData>,
             _request: &ScanRequest,

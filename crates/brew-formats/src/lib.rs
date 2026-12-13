@@ -26,7 +26,6 @@ pub use registry::{
     CsvBindData, CsvTableFunction, CsvTableScanner, ParquetBindData, ParquetTableFunction,
     ParquetTableScanner, register_builtins,
 };
-pub use registry::{CsvDataSource, ParquetDataSource};
 
 use parquet::MetadataTable;
 
