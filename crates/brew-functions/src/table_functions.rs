@@ -1,16 +1,16 @@
 //! Built-in pure in-memory [`TableFunction`] implementations backed by [`TableScanner`].
 //!
 //! The file readers registered by `brew-formats` use [`crate::file_scan`] and share the
-//! same [`brew_storage::table_function::TableFunctionRegistry`].
+//! same [`crate::table_function::TableFunctionRegistry`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::table_function::{
+    TableFunction, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
+};
 use brew_common::{
     Error, Field, LogicalType, Provenance, Result, SessionTimeZone, SqlState, Stat, Value,
-};
-use brew_storage::table_function::{
-    TableFunction, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
 };
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,

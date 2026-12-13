@@ -1,9 +1,9 @@
 //! Function identities, registration leases and immutable registry views.
 
 use super::{
-    AggregateFunction, AggregateFunctionFactory, FunctionDescriptor, FunctionKind, NullBehavior,
-    ScalarFunction, ScalarFunctionFactory, Signature, WindowFunction, WindowFunctionFactory,
-    Written,
+    AggregateFunction, AggregateFunctionFactory, FunctionDescriptor, FunctionId, FunctionKind,
+    NullBehavior, ScalarFunction, ScalarFunctionFactory, Signature, WindowFunction,
+    WindowFunctionFactory, Written,
 };
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
@@ -19,7 +19,6 @@ fn normalized_name(name: &str) -> Cow<'_, str> {
     }
 }
 
-pub use brew_common::function_id::FunctionId;
 /// Distinct execution contracts share registration semantics, not an execution entry point.
 #[derive(Debug, Clone)]
 pub enum FunctionImplementation {

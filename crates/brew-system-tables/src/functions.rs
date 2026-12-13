@@ -28,7 +28,7 @@ use crate::text;
 /// If the plan asks for a column this table does not have.
 pub(crate) fn functionnames(
     catalog: &Catalog,
-    registered: Option<&brew_storage::table_function::TableFunctionView>,
+    registered: Option<&dyn brew_storage::system_table::TableFunctionMetadata>,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let entries = function_entries();
     let mut rows = Vec::with_capacity(entries.len());
@@ -58,7 +58,7 @@ pub(crate) fn functionnames(
         ]);
     }
     if let Some(view) = registered {
-        for (name, canonical) in view.extensions() {
+        view.visit_extensions(&mut |name, canonical| {
             rows.push(vec![
                 text(FUNCTION_CATALOG),
                 Value::Null,
@@ -82,7 +82,7 @@ pub(crate) fn functionnames(
                 Value::Null,
                 Value::Null,
             ]);
-        }
+        });
     }
     for database in catalog.databases() {
         for schema in database.schemas() {

@@ -32,7 +32,6 @@ pub mod cancel;
 pub mod clustering;
 pub mod error;
 pub mod float;
-pub mod function_id;
 pub mod generated;
 pub mod guc;
 pub mod heap;

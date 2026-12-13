@@ -16,7 +16,7 @@ pub(super) fn plan_table_function(
         let arguments = bound
             .storage
             .as_any()
-            .downcast_ref::<brew_storage::table_function::TableFunctionStorage>()
+            .downcast_ref::<brew_functions::table_function::TableFunctionStorage>()
             .filter(|function| function.needs_arguments())
             .map(|_| {
                 let mut expressions = plan.expr_list(op.args).to_vec();

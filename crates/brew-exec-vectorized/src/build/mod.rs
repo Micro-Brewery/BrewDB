@@ -2757,7 +2757,7 @@ impl<'a> Building<'a, '_> {
                 )
             }
             function if function.file_metadata() => {
-                use brew_storage::table_function::TableFunctionBindData;
+                use brew_functions::table_function::TableFunctionBindData;
                 let constants = op.exprs[..args.len as usize]
                     .iter()
                     .map(|&expr| {
@@ -2965,7 +2965,7 @@ impl<'a> Building<'a, '_> {
         let mut context = SystemTableContext::new(self.session, self.memory)
             .with_strategies(&strategy_rows)
             .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
-        context.table_functions = plan.table_function_catalog.as_ref();
+        context.table_functions = plan.table_function_catalog.as_ref().map(|view| view as _);
         let provider = self.catalog.system_tables();
         let resolved = match provider {
             Some(provider) => provider.query_rows(name, arg, context)?,

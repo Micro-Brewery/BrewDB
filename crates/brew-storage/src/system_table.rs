@@ -6,11 +6,15 @@
 //! to `brew-catalog`.
 
 use std::fmt::Debug;
-use std::sync::Arc;
 
 use brew_common::{Field, Memory, Result, Session, Value};
 
-use crate::table_function::TableFunction;
+/// Read-only directory of table functions visible to a bound statement.
+/// System tables need SQL spellings and aliases, without access to callable implementations.
+pub trait TableFunctionMetadata: Debug + Send + Sync {
+    /// Visits each extension name and its canonical name in sorted order.
+    fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str));
+}
 
 /// Runtime context supplied to [`SystemTableProvider::query_rows`].
 #[derive(Debug, Clone, Copy)]
@@ -20,7 +24,7 @@ pub struct SystemTableContext<'a> {
     /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
     pub memory: &'a Memory,
     /// Registrations visible when this statement was bound.
-    pub table_functions: Option<&'a crate::table_function::TableFunctionView>,
+    pub table_functions: Option<&'a dyn TableFunctionMetadata>,
     /// Registered operator seam strategies for `brew_strategies()`.
     pub strategies: &'a [brew_common::seam::StrategyRow],
     /// Optimizer pass names exposed by `duckdb_optimizers()`.
@@ -65,11 +69,6 @@ pub trait SystemTableProvider: Debug + Send + Sync {
     /// Virtual table or table-function name when registering a single virtual table.
     fn table_name(&self) -> &str {
         ""
-    }
-
-    /// Optional [`TableFunction`] adapter for planner/binder registration.
-    fn table_function(&self) -> Option<Arc<dyn TableFunction>> {
-        None
     }
 
     /// Materializes the schema and rows of system table `name`, with an optional scalar argument
