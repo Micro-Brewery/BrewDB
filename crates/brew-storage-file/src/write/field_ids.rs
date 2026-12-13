@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_storage::format::{FieldId, member_name};
 
-use crate::bind::copy::Written;
+use brew_functions::table_function::Written;
 
 /// The name a column's own id goes under when the ids of the columns under it are given too.
 const ID: &str = "__duckdb_field_id";
@@ -21,7 +21,7 @@ const ID: &str = "__duckdb_field_id";
 /// the file is written with.
 ///
 /// `written` is what the option was written as, and `None` when it was written with no value.
-pub(crate) fn field_ids(
+pub(super) fn field_ids(
     written: Option<&Written>,
     names: &[String],
     types: &[LogicalType],

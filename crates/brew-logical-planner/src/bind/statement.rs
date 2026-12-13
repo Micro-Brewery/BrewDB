@@ -1046,9 +1046,12 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
             let (root, scope) = binder.bind_query(ast, copy.query)?;
             let plan = finish(binder, root)?;
-            let (names, types): (Vec<_>, Vec<_>) =
-                scope.columns.into_iter().map(|column| (column.name, column.ty)).unzip();
-            crate::bind::copy::bind_copy_to(ast, copy, req, &names, &types, plan).map(Bound::CopyTo)
+            let schema: Vec<_> = scope
+                .columns
+                .into_iter()
+                .map(|column| Field::new(column.name, column.ty))
+                .collect();
+            crate::bind::copy::bind_copy_to(ast, copy, req, &schema, plan).map(Bound::CopyTo)
         })());
     }
 

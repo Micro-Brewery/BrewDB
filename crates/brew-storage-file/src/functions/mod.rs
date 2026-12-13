@@ -5,7 +5,7 @@ use brew_functions::file_bind::FileBinding;
 use brew_functions::file_scan::FileTableStorage;
 use brew_functions::table::NamedParameter;
 use brew_functions::table_function::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry, WriteBindArgs,
 };
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{ScanRequest, TableScanner, TableStatistics};
@@ -90,6 +90,14 @@ impl TableFunction for ParquetTableFunction {
         brew_functions::TableFunction::ReadParquet.aliases()
     }
 
+    fn format_keys(&self) -> &[&str] {
+        &["parquet"]
+    }
+
+    fn bind_write(&self, args: &WriteBindArgs<'_>) -> Result<Arc<dyn TableStorage>> {
+        crate::write::bind_write(self.format_keys(), args)
+    }
+
     fn description(&self) -> &str {
         "Read one or more Parquet files"
     }
@@ -135,6 +143,14 @@ impl TableFunction for CsvTableFunction {
         brew_functions::TableFunction::ReadCsv.aliases()
     }
 
+    fn format_keys(&self) -> &[&str] {
+        &["csv", "tsv"]
+    }
+
+    fn bind_write(&self, args: &WriteBindArgs<'_>) -> Result<Arc<dyn TableStorage>> {
+        crate::write::bind_write(self.format_keys(), args)
+    }
+
     fn description(&self) -> &str {
         "Read one or more CSV files"
     }
@@ -169,6 +185,18 @@ impl TableFunction for JsonTableFunction {
 
     fn aliases(&self) -> &[&str] {
         self.0.aliases()
+    }
+
+    fn format_keys(&self) -> &[&str] {
+        if matches!(self.0, brew_functions::TableFunction::ReadJson) {
+            &["json", "jsonl", "ndjson"]
+        } else {
+            &[]
+        }
+    }
+
+    fn bind_write(&self, args: &WriteBindArgs<'_>) -> Result<Arc<dyn TableStorage>> {
+        crate::write::bind_write(self.format_keys(), args)
     }
 
     fn description(&self) -> &str {
