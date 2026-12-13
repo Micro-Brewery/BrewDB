@@ -190,8 +190,94 @@ impl Pass for FilterPushdown {
 
     fn run(&self, plan: &mut Plan, _context: &Context) -> Result<()> {
         push(plan);
+        negotiate_scans(plan);
         Ok(())
     }
+}
+
+/// Only negotiate for independently owned occurrences. Two users of one scan may have
+/// different predicates, even when their output column bindings are identical.
+fn unique_scans(plan: &Plan) -> std::collections::HashSet<u32> {
+    let mut seen = std::collections::HashSet::new();
+    let mut shared = std::collections::HashSet::new();
+    for at in super::pass::top_down(plan) {
+        for input in plan.node(at).inputs() {
+            if let Some(scan) = plan.node(input).downcast_ref::<logical::TableScan>()
+                && !matches!(scan, logical::TableScan::Function(f) if f.ordinality)
+                && !seen.insert(scan.index())
+            {
+                shared.insert(scan.index());
+            }
+        }
+    }
+    seen.retain(|id| !shared.contains(id));
+    seen
+}
+
+/// The source sees only simple comparisons on original column IDs. Keep the SQL expression
+/// above the scan unless the source guarantees exact comparison and null semantics.
+fn negotiate_scans(plan: &mut Plan) {
+    use brew_common::bounds::Test;
+    use brew_storage::datasource::FilterPushdown;
+
+    if !plan.has_bound_scans() {
+        return;
+    }
+    let mut unique = None;
+    let root = walk::restack(plan, plan.root(), &mut false, &mut |plan, at| {
+        let &logical::Filter { input, predicate } = plan.node(at).downcast_ref()?;
+        let index = plan.node(input).downcast_ref::<logical::TableScan>()?.index();
+        if !unique.get_or_insert_with(|| unique_scans(plan)).contains(&index)
+            || walk::volatile(plan, predicate)
+        {
+            return None;
+        }
+        if let Some(catalog) = plan.catalog_requests.get(&index) {
+            if catalog.capabilities.filter_pushdown {
+                let tests = super::bounds::of(plan, input, predicate);
+                let request = &mut plan.catalog_requests.get_mut(&index)?.request;
+                for (position, op, value) in tests {
+                    let Some(&column) = request.columns.get(position) else { continue };
+                    let test = Test { column, op, value };
+                    if !request.filters.contains(&test) {
+                        request.filters.push(test);
+                    }
+                }
+            }
+            // A new catalog snapshot may supply a different scanner. Keep the
+            // SQL predicate available for fusion or evaluation as a residual.
+            return None;
+        }
+        plan.bound_table_function(index)?;
+        let mut parts = Vec::new();
+        split(plan, predicate, &mut parts);
+        let before = parts.len();
+        parts.retain(|&part| {
+            let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(part) else {
+                return true;
+            };
+            let Some((position, op, value)) =
+                super::bounds::comparison(plan, op, left, right, index)
+            else {
+                return true;
+            };
+            let Some(scan) = plan.bound_scan_mut(index) else { return true };
+            let Some(&column) = scan.request.columns.get(position) else { return true };
+            let test = Test { column, op, value };
+            let support = scan.storage.filter_pushdown(&test);
+            if support != FilterPushdown::Unsupported && !scan.request.filters.contains(&test) {
+                scan.request.filters.push(test);
+            }
+            support != FilterPushdown::Exact
+        });
+        if parts.len() == before {
+            return None;
+        }
+        // Whole-source row counts no longer describe the rows reaching the next operator.
+        plan.measure(index, brew_common::Stat::Unknown);
+        Some(filter(plan, input, parts))
+    });
+    plan.set_root(root);
 }
 
 /// Moves every predicate in `plan` as far down as it can go.

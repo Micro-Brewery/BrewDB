@@ -11,7 +11,7 @@ use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
 use brew_expr::{AggregateExpr, Arm, ColumnBinding, SortKey, WindowExpr};
-use brew_storage::datasource::ScanRequest;
+use brew_storage::datasource::{ScanCapabilities, ScanRequest};
 use brew_storage::engine::TableStorage;
 
 /// A scan's stable binding and the per-occurrence request chosen by the optimizer.
@@ -26,6 +26,7 @@ pub struct BoundTableScan {
 /// guarantees are advisory because the table is resolved again at execution.
 #[derive(Debug, Clone)]
 pub(crate) struct CatalogRequest {
+    pub capabilities: ScanCapabilities,
     pub request: ScanRequest,
 }
 
@@ -158,9 +159,10 @@ impl Plan {
     }
 
     pub(crate) fn bind_catalog_scan(&mut self, index: u32, storage: &dyn TableStorage) {
+        let capabilities = storage.capabilities();
         let columns = (0..storage.schema().len()).collect();
         let request = ScanRequest { columns, ..ScanRequest::default() };
-        self.catalog_requests.insert(index, CatalogRequest { request });
+        self.catalog_requests.insert(index, CatalogRequest { capabilities, request });
     }
 
     /// Advisory requests for a transaction-resolved table use source column IDs.
@@ -176,6 +178,10 @@ impl Plan {
         if let Some(scan) = self.bound_table_functions.get(&index).cloned() {
             self.bound_table_functions.insert(fresh, scan);
         }
+    }
+
+    pub(crate) fn has_bound_scans(&self) -> bool {
+        !self.bound_table_functions.is_empty() || !self.catalog_requests.is_empty()
     }
 
     pub(crate) fn bound_scan_mut(&mut self, index: u32) -> Option<&mut BoundTableScan> {

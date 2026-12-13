@@ -81,6 +81,37 @@ impl Pass for LimitPushdown {
     }
 }
 
+/// Keep the SQL limit for offset and for sources treating the limit as a hint.
+/// A remaining filter, sort or join between the limit and the scan blocks this rule.
+fn bound_scan(plan: &mut Plan, at: NodeRef, shared: &[NodeRef]) {
+    let Some(&logical::Limit { input, count: Bound::Rows(count), offset }) =
+        plan.node(at).downcast_ref()
+    else {
+        return;
+    };
+    let offset = match offset {
+        Bound::Rows(rows) => rows,
+        Bound::All => 0,
+        Bound::Read(_) => return,
+    };
+    let Some(scan) = plan.node(input).downcast_ref::<logical::TableScan>() else { return };
+    if shared.contains(&input) || matches!(scan, logical::TableScan::Function(f) if f.ordinality) {
+        return;
+    }
+    let index = scan.index();
+    let limit = count.checked_add(offset);
+    if let Some(scan) = plan.bound_scan_mut(index)
+        && scan.storage.capabilities().limit_pushdown
+    {
+        scan.request.limit = limit;
+    } else if let Some(scan) = plan.catalog_requests.get_mut(&index)
+        && scan.capabilities.limit_pushdown
+        && scan.request.filters.is_empty()
+    {
+        scan.request.limit = limit;
+    }
+}
+
 /// Gives each recursive `WITH` that the query reads only through a limit the number of rows that
 /// limit reads, see the module.
 pub fn bound_recursions(plan: &mut Plan) {
@@ -180,12 +211,14 @@ pub fn push(plan: &mut Plan) {
 /// [`push`], keeping a limit with an offset over a projection that calls something volatile when
 /// `skipped` says that the projection computes the rows the offset skips. See the module.
 pub fn push_computing(plan: &mut Plan, skipped: bool) {
-    let shared = shared(plan);
-    for node in top_down(plan) {
+    let nodes = top_down(plan);
+    let shared = shared(plan, &nodes);
+    for node in nodes {
         let mut at = node;
         while let Some(below) = swap(plan, at, &shared, skipped) {
             at = below;
         }
+        bound_scan(plan, at, &shared);
     }
 }
 
@@ -237,10 +270,10 @@ fn swap(plan: &mut Plan, at: NodeRef, shared: &[NodeRef], skipped: bool) -> Opti
 /// Empty on every plan the binder builds today. It is worked out once per run rather than asked for
 /// per swap, because the answer does not change: a swap rewrites two slots and points them at nodes
 /// that were already being pointed at.
-fn shared(plan: &Plan) -> Vec<NodeRef> {
+fn shared(plan: &Plan, nodes: &[NodeRef]) -> Vec<NodeRef> {
     let mut seen = Vec::new();
     let mut twice = Vec::new();
-    for node in top_down(plan) {
+    for &node in nodes {
         for child in plan.node(node).inputs() {
             if seen.contains(&child) {
                 twice.push(child);
@@ -275,12 +308,12 @@ mod tests {
             pushed(concat!(
                 "Limit 10 offset 0\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#0.0::INTEGER AS a]\n",
                 "  Limit 10 offset 0\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
     }
@@ -293,12 +326,12 @@ mod tests {
             pushed(concat!(
                 "Limit ALL offset 5\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#0.0::INTEGER AS a]\n",
                 "  Limit ALL offset 5\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
     }
@@ -310,7 +343,7 @@ mod tests {
             "Limit 3 offset 0\n",
             "  Project #2 [#1.0::INTEGER AS a]\n",
             "    Project #1 [#0.0::INTEGER AS a]\n",
-            "      Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let once = pushed(text);
         assert_eq!(
@@ -319,7 +352,7 @@ mod tests {
                 "Project #2 [#1.0::INTEGER AS a]\n",
                 "  Project #1 [#0.0::INTEGER AS a]\n",
                 "    Limit 3 offset 0\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
         assert_eq!(pushed(&once), once);
@@ -334,8 +367,9 @@ mod tests {
             "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
             "  Distinct on=[]\n",
         ] {
-            let text =
-                format!("Limit 10 offset 0\n{below}    Get memory.main.t AS t #0 [a::INTEGER]\n");
+            let text = format!(
+                "Limit 10 offset 0\n{below}    TableScan memory.main.t AS t #0 [a::INTEGER]\n"
+            );
             assert_eq!(pushed(&text), text);
         }
     }
@@ -344,7 +378,7 @@ mod tests {
     fn a_projection_with_no_limit_over_it_is_left_alone() {
         let text = concat!(
             "Project #1 [#0.0::INTEGER AS a]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }

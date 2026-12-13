@@ -1,5 +1,5 @@
 //! End-to-end integration test proving a completely custom non-`CaskTable` [`TableStorage`]
-//! (implementing only [`TableStorage`], [`DataSource`], [`LocalScanCursor`], and [`TableWriter`]
+//! (implementing only [`TableStorage`], [`TableScanner`], [`LocalScanCursor`], and [`TableWriter`]
 //! with `row_storage() == None`) executes `SELECT`, projection, fused `WHERE` filtering,
 //! `COUNT(*)`, `GROUP BY`, and `INSERT` through the public [`brew::Database`] facade.
 
@@ -11,14 +11,15 @@ use brew::{Database, Field, LogicalType, Value};
 use brew_catalog::QualifiedName;
 use brew_common::{Error, Result};
 use brew_storage::datasource::{
-    DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-    SourceStatus, TableStatistics,
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
+    TableScanner, TableStatistics,
 };
 use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
 use brew_vector::Chunk;
 
 #[derive(Debug)]
 struct ExternalTable {
+    requests: RwLock<Vec<ScanRequest>>,
     schema: Vec<Field>,
     chunks: Arc<RwLock<Vec<Chunk>>>,
     revision: Arc<AtomicU64>,
@@ -27,6 +28,7 @@ struct ExternalTable {
 impl ExternalTable {
     fn new(schema: Vec<Field>) -> Self {
         Self {
+            requests: RwLock::default(),
             schema,
             chunks: Arc::new(RwLock::new(Vec::new())),
             revision: Arc::new(AtomicU64::new(1)),
@@ -54,14 +56,14 @@ struct ExternalCursor {
 }
 
 impl LocalScanCursor for ExternalCursor {
-    fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+    fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
         let Some(chunk) = self.chunks.get(idx) else {
-            return Ok(SourceStatus::Finished);
+            return Ok(ScanStatus::Finished);
         };
         if self.columns.is_empty() {
             *out = Chunk::with_rows(Vec::new(), chunk.len())?;
-            return Ok(SourceStatus::HaveMore);
+            return Ok(ScanStatus::HaveMore);
         }
         let projected = self
             .columns
@@ -69,11 +71,11 @@ impl LocalScanCursor for ExternalCursor {
             .map(|&col| chunk.column(col).cloned())
             .collect::<Result<Vec<_>>>()?;
         *out = Chunk::with_rows(projected, chunk.len())?;
-        Ok(SourceStatus::HaveMore)
+        Ok(ScanStatus::HaveMore)
     }
 }
 
-impl DataSource for ExternalScan {
+impl TableScanner for ExternalScan {
     fn name(&self) -> &'static str {
         "external_custom_scan"
     }
@@ -174,8 +176,8 @@ impl TableStorage for ExternalTable {
     fn capabilities(&self) -> ScanCapabilities {
         ScanCapabilities {
             projection_pushdown: true,
-            filter_pushdown: false,
-            limit_pushdown: false,
+            filter_pushdown: true,
+            limit_pushdown: true,
             late_materialization: false,
             emits_row_ids: false,
             preserves_order: false,
@@ -186,7 +188,8 @@ impl TableStorage for ExternalTable {
         &self,
         _txn: &TxnContext,
         request: &ScanRequest,
-    ) -> Result<Arc<dyn DataSource>> {
+    ) -> Result<Arc<dyn TableScanner>> {
+        self.requests.write().unwrap().push(request.clone());
         let chunks = self
             .chunks
             .read()
@@ -222,7 +225,8 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
     assert!(storage.row_storage().is_none(), "custom storage must not rely on RowStorage");
 
     let name = QualifiedName::new("memory", "main", "scores");
-    db.register_table_storage(name.clone(), storage).expect("registers external TableStorage");
+    db.register_table_storage(name.clone(), storage.clone())
+        .expect("registers external TableStorage");
 
     db.execute(
         "INSERT INTO scores VALUES \
@@ -234,7 +238,7 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
 
     let filtered: Vec<Vec<Value>> = db
         .query("SELECT team, score FROM scores WHERE score >= 25 ORDER BY id")
-        .expect("projected filtered select via DataSourceScanCursor")
+        .expect("projected filtered select via ScannerCursor")
         .rows()
         .collect();
     assert_eq!(
@@ -244,6 +248,20 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
             vec![Value::Varchar("alpha".into()), Value::BigInt(40)],
         ]
     );
+
+    // This scanner deliberately ignores pruning hints. Its residual must
+    // still run and LIMIT must not cut off matching rows before filtering.
+    let result = db.query("SELECT team FROM scores WHERE score >= 25 LIMIT 1").unwrap();
+    assert_eq!(result.rows().next().unwrap(), vec![Value::Varchar("beta".into())]);
+    let request = storage.requests.read().unwrap().last().unwrap().clone();
+    assert_eq!(request.columns, vec![1, 2]);
+    assert_eq!(request.filters.len(), 1);
+    assert_eq!(request.filters[0].column, 2);
+    assert_eq!(request.limit, None);
+    db.query("SELECT team FROM scores LIMIT 1 OFFSET 1").unwrap();
+    let request = storage.requests.read().unwrap().last().unwrap().clone();
+    assert_eq!(request.columns, vec![1]);
+    assert_eq!(request.limit, Some(2));
 
     let grouped: Vec<Vec<Value>> = db
         .query("SELECT team, sum(score) FROM scores GROUP BY team ORDER BY team")
