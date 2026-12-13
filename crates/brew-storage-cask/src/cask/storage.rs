@@ -75,20 +75,19 @@ impl CaskTable {
         }
     }
 
-    /// The columns the rows are stored in ascending order of, which [`CaskRows::ascending`] answers.
+    /// Columns known to be stored in ascending order.
     #[must_use]
     pub fn ascending(&self) -> Vec<String> {
         self.rows.ascending()
     }
 
-    /// How many bytes a value of each string column takes on average, which [`CaskRows::widths`]
-    /// answers.
+    /// Average value width in bytes for each string column.
     #[must_use]
     pub fn widths(&self) -> Vec<(String, u64)> {
         self.rows.widths()
     }
 
-    /// What the file behind this table knows about its columns, which [`CaskRows::facts`] answers.
+    /// Column facts valid for all visible rows.
     #[must_use]
     pub fn facts(&self) -> Option<Arc<ColumnFacts>> {
         self.rows.facts()
