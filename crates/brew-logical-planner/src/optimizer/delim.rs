@@ -482,13 +482,13 @@ mod tests {
             concat!(
                 "Filter {head}\n",
                 "  Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
                 "      Aggregate #4 groups=[#3.0::BIGINT] aggregates=[]\n",
                 "        Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
                 "          Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
-                "            Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "          Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "            TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "          TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             ),
             head = head
         )
@@ -503,8 +503,8 @@ mod tests {
             removed(&existence(TESTED)),
             concat!(
                 "Join SEMI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )
         );
     }
@@ -515,8 +515,8 @@ mod tests {
             removed(&existence(&format!("not({TESTED})::BOOLEAN"))),
             concat!(
                 "Join ANTI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )
         );
     }
@@ -533,13 +533,13 @@ mod tests {
             "Project #6 [#5.1::BIGINT AS k]\n",
             "  Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "    Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "      Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "        Aggregate #4 groups=[#3.0::BIGINT] aggregates=[]\n",
             "          Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
             "            Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
-            "              Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "            Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "              TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "            TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -549,13 +549,13 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[#3.0::BIGINT] aggregates=[count_star()::BIGINT]\n",
             "        Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
             "          Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
-            "            Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "          Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "            TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "          TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -565,13 +565,13 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[#3.0::BIGINT] aggregates=[]\n",
             "        Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
             "          Aggregate #3 groups=[\"+\"(#0.0::BIGINT, 1::BIGINT)::BIGINT] aggregates=[]\n",
-            "            Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "          Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "            TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "          TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -583,14 +583,14 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[#3.0::BIGINT] aggregates=[]\n",
             "        Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
             "          Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
-            "            Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "            TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "          Filter (#1.0::BIGINT > #0.1::BIGINT)::BOOLEAN\n",
-            "            Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "            TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -603,14 +603,14 @@ mod tests {
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN, \
              (#0.0::BIGINT IS NOT DISTINCT FROM #5.1::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1, \
              #4.1::BIGINT AS __correlated_2]\n",
             "      Aggregate #4 groups=[#3.0::BIGINT, #3.1::BIGINT] aggregates=[]\n",
             "        Join SEMI on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
             "          Aggregate #3 groups=[#0.0::BIGINT, #0.1::BIGINT] aggregates=[]\n",
-            "            Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "          Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "            TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "          TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -622,10 +622,10 @@ mod tests {
             concat!(
                 "Filter {head}\n",
                 "  Join SINGLE on=[(#5.1::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
                 "      Aggregate #4 groups=[#1.0::BIGINT] aggregates=[]\n",
-                "        Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "        TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             ),
             head = head
         )
@@ -637,8 +637,8 @@ mod tests {
             removed(&grouped(TESTED)),
             concat!(
                 "Join SEMI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )
         );
     }
@@ -649,8 +649,8 @@ mod tests {
             removed(&grouped(&format!("not({TESTED})::BOOLEAN"))),
             concat!(
                 "Join ANTI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )
         );
     }
@@ -661,10 +661,10 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#5.1::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[#1.0::BIGINT] aggregates=[count_star()::BIGINT]\n",
-            "        Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "        TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -676,10 +676,10 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#5.1::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[abs(#1.0::BIGINT)::BIGINT] aggregates=[]\n",
-            "        Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "        TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -691,10 +691,10 @@ mod tests {
         let text = concat!(
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#5.1::BIGINT > #0.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "      Aggregate #4 groups=[#1.0::BIGINT] aggregates=[]\n",
-            "        Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "        TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -707,11 +707,11 @@ mod tests {
             "Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "  Join SINGLE on=[(#5.1::BIGINT = #0.0::BIGINT)::BOOLEAN, \
              (#5.1::BIGINT = #0.1::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1, \
              #4.1::BIGINT AS __correlated_2]\n",
             "      Aggregate #4 groups=[#1.0::BIGINT, #1.1::BIGINT] aggregates=[]\n",
-            "        Get memory.main.u AS u #1 [k::BIGINT, j::BIGINT]\n",
+            "        TableScan memory.main.u AS u #1 [k::BIGINT, j::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }
@@ -722,10 +722,10 @@ mod tests {
             "Project #6 [#5.1::BIGINT AS k]\n",
             "  Filter (#5.0::BOOLEAN IS DISTINCT FROM NULL::BOOLEAN)::BOOLEAN\n",
             "    Join SINGLE on=[(#5.1::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "      Project #5 [TRUE::BOOLEAN AS exists, #4.0::BIGINT AS __correlated_1]\n",
             "        Aggregate #4 groups=[#1.0::BIGINT] aggregates=[]\n",
-            "          Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "          TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(removed(text), text);
     }

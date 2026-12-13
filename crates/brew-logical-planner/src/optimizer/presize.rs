@@ -209,7 +209,7 @@ mod tests {
     use crate::optimizer::pass::{Context, Pass};
 
     /// One table of one column, named the way the printer names one.
-    const SCAN: &str = "Get memory.main.t AS t #0 [a::INTEGER]";
+    const SCAN: &str = "TableScan memory.main.t AS t #0 [a::INTEGER]";
 
     /// A plan over one table with one column, grouped on that column.
     fn grouped(filter: Option<&str>) -> Plan {
@@ -296,7 +296,7 @@ mod tests {
     fn a_key_of_several_columns_is_left_alone_because_the_product_is_not_a_size() {
         // Two counted columns of a table with far fewer rows than their product. The product is a
         // real ceiling and a useless size, which is the shape every wide group by in TPC-H has.
-        let text = "Aggregate #1 groups=[#0.0::INTEGER, #0.1::INTEGER] aggregates=[]\n  Get \
+        let text = "Aggregate #1 groups=[#0.0::INTEGER, #0.1::INTEGER] aggregates=[]\n  TableScan \
                     memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         let mut plan = Plan::parse(text).expect("a plan that parses");
         let mut facts = Facts::new();

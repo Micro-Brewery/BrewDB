@@ -5961,10 +5961,10 @@ mod tests {
 
     /// A scan of a table, built the way the builder builds one.
     fn scan_of(table: &CaskTable) -> CaskScanCursor<'_> {
-        let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
+        let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6044,10 +6044,10 @@ mod tests {
 
     /// A scan of a Cask table with bounds tests on its only column, the way a filter compiles one.
     fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
-        let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
+        let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6422,16 +6422,17 @@ mod tests {
     /// The plan is written out and parsed rather than assembled, so the predicate this applies is
     /// the one a query would really have produced, casts and all.
     fn applying<'a>(table: &'a CaskTable, predicate: &str) -> (Plan, CaskScanCursor<'a>) {
-        let plan =
-            Plan::parse(&format!("Filter {predicate}\n  Get memory.main.t AS t #0 [n::INTEGER]"))
-                .expect("the plan text round trips");
+        let plan = Plan::parse(&format!(
+            "Filter {predicate}\n  TableScan memory.main.t AS t #0 [n::INTEGER]"
+        ))
+        .expect("the plan text round trips");
         let Some(logical::Filter { input, predicate }) =
             (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("under a get");
         };
@@ -6477,7 +6478,7 @@ mod tests {
         .expect("two columns");
         let stored = |predicate: &str| {
             let plan = Plan::parse(&format!(
-                "Filter {predicate}\n  Get memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
+                "Filter {predicate}\n  TableScan memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
             ))
             .expect("the plan text round trips");
             let Some(logical::Filter { input, predicate }) =
@@ -6485,8 +6486,8 @@ mod tests {
             else {
                 panic!("the plan is a filter");
             };
-            let Some(logical::Get { index, columns, .. }) =
-                (plan.node(input)).downcast_ref::<logical::Get>().copied()
+            let Some(logical::TableScan { index, columns, .. }) =
+                (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
             else {
                 panic!("under a get")
             };
@@ -6564,7 +6565,7 @@ mod tests {
             .collect::<Vec<_>>();
         table.append_rows(&rows).expect("rows");
         let plan = Plan::parse(
-            "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  Get memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
+            "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  TableScan memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
         )
         .expect("the plan text round trips");
         let Some(logical::Filter { input, predicate }) =
@@ -6572,8 +6573,8 @@ mod tests {
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("under a get")
         };

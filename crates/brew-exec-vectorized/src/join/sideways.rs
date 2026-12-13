@@ -1821,9 +1821,9 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
             let matched_relation = plan.node(at);
 
             if let Some((index,)) = matched_relation
-                .downcast_ref::<logical::Get>()
+                .downcast_ref::<logical::TableScan>()
                 .copied()
-                .map(|logical::Get { index, .. }| (index,))
+                .map(|logical::TableScan { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
                         .downcast_ref::<logical::TableFunction>()

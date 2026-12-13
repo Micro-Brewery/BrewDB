@@ -397,9 +397,9 @@ pub(super) fn outputs(plan: &Plan, at: NodeRef) -> Vec<(ColumnBinding, LogicalTy
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .map(|logical::TableScan { index, columns, .. }| (columns, index))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -989,8 +989,9 @@ impl Builder<'_> {
                     let shown = self.node(input, None);
                     self.filtered(shown, predicate, at)
                 }
-            } else if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            } else if let Some(logical::TableScan {
+                catalog, schema, table, index, columns, ..
+            }) = matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 self.seq_scan(
                     at,

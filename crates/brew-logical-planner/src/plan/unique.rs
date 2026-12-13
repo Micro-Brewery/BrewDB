@@ -388,7 +388,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
         fn visit_materialized_cte(&mut self, op: &logical::MaterializedCte) {
             self.out = self.below(op.body);
         }
-        fn visit_get(&mut self, _: &logical::Get) {}
+        fn visit_table_scan(&mut self, _: &logical::TableScan) {}
         fn visit_values(&mut self, _: &logical::Values) {}
         fn visit_consistent(&mut self, _: &logical::Consistent) {}
         fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {}
@@ -491,7 +491,7 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(logical::Get {
+        plan.add_node(logical::TableScan {
             catalog: name,
             schema: name,
             table: name,

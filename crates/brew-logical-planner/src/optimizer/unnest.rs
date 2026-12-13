@@ -1403,7 +1403,9 @@ fn independent_leaf(
     {
         let matched_relation = plan.node(input);
 
-        if (matched_relation.is::<logical::Dummy>()) || (matched_relation.is::<logical::Get>()) {
+        if (matched_relation.is::<logical::Dummy>())
+            || (matched_relation.is::<logical::TableScan>())
+        {
             true
         } else if let Some(logical::Values { rows, .. }) =
             matched_relation.downcast_ref::<logical::Values>().copied()
@@ -1498,7 +1500,7 @@ mod tests {
 
     #[test]
     fn a_scalar_filter_becomes_a_single_join_with_a_hidden_key() {
-        let text = "DependentJoin SINGLE on=[]\n  Get memory.main.outer AS o #0 [k::INTEGER]\n  Project #2 [#1.1::INTEGER AS value]\n    Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n      Get memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n";
+        let text = "DependentJoin SINGLE on=[]\n  TableScan memory.main.outer AS o #0 [k::INTEGER]\n  Project #2 [#1.1::INTEGER AS value]\n    Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n      TableScan memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n";
         let mut plan = Plan::parse(text).expect("a correlated scalar plan");
         lower(&mut plan).expect("unnesting succeeds");
         plan.validate().expect("the ordinary join is valid");

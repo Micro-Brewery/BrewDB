@@ -240,7 +240,7 @@ fn a_join_whose_keys_are_scattered_reads_only_the_parts_that_hold_them() {
     };
     let scan = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains(" t "))
+        .find(|line| line.contains("TableScan ") && line.contains(" t "))
         .expect("a scan of t");
     assert!(scan.contains("parts skipped"), "the keys should rule out the middle of t: {scan}");
 }

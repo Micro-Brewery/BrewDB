@@ -331,20 +331,20 @@ mod tests {
     /// `WHERE d IS NOT NULL`, which the plan parser wants with the null's type written out and which
     /// prints back the same way.
     const NOT_NULL: &str = "Filter (#0.0::INTEGER IS DISTINCT FROM NULL::INTEGER)::BOOLEAN\n  \
-                            Get memory.main.t AS t #0 [d::INTEGER]\n";
+                            TableScan memory.main.t AS t #0 [d::INTEGER]\n";
 
     #[test]
     fn a_filter_that_only_asks_whether_a_column_with_no_nulls_is_null_goes_away_entirely() {
-        assert_eq!(settled(NOT_NULL, &empty()), "Get memory.main.t AS t #0 [d::INTEGER]\n");
+        assert_eq!(settled(NOT_NULL, &empty()), "TableScan memory.main.t AS t #0 [d::INTEGER]\n");
     }
 
     #[test]
     fn the_other_half_of_the_question_answers_false_and_the_filter_keeps_every_row_out() {
         let text = "Filter (#0.0::INTEGER IS NOT DISTINCT FROM NULL::INTEGER)::BOOLEAN\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(
             settled(text, &empty()),
-            "Filter FALSE::BOOLEAN\n  Get memory.main.t AS t #0 [d::INTEGER]\n"
+            "Filter FALSE::BOOLEAN\n  TableScan memory.main.t AS t #0 [d::INTEGER]\n"
         );
     }
 
@@ -352,33 +352,33 @@ mod tests {
     fn a_settled_half_of_a_conjunction_leaves_the_half_that_is_still_a_question() {
         let text = "Filter ((#0.0::INTEGER IS DISTINCT FROM NULL::INTEGER)::BOOLEAN AND \
                     (#0.0::INTEGER > 50::INTEGER)::BOOLEAN)::BOOLEAN\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(
             settled(text, &empty()),
             "Filter (#0.0::INTEGER > 50::INTEGER)::BOOLEAN\n  \
-             Get memory.main.t AS t #0 [d::INTEGER]\n"
+             TableScan memory.main.t AS t #0 [d::INTEGER]\n"
         );
     }
 
     #[test]
     fn a_count_of_a_column_with_no_nulls_is_a_count_of_the_rows() {
         let text = "Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(
             settled(text, &empty()),
             "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  \
-             Get memory.main.t AS t #0 [d::INTEGER]\n"
+             TableScan memory.main.t AS t #0 [d::INTEGER]\n"
         );
     }
 
     #[test]
     fn a_count_of_a_length_of_a_column_with_no_nulls_is_a_count_of_the_rows() {
         let text = "Aggregate #1 groups=[] aggregates=[count(strlen(#0.0::VARCHAR)::BIGINT)::BIGINT]\n  \
-                    Get memory.main.t AS t #0 [d::VARCHAR]\n";
+                    TableScan memory.main.t AS t #0 [d::VARCHAR]\n";
         assert_eq!(
             settled(text, &empty()),
             "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  \
-             Get memory.main.t AS t #0 [d::VARCHAR]\n"
+             TableScan memory.main.t AS t #0 [d::VARCHAR]\n"
         );
         let cast = text.replace("strlen(#0.0::VARCHAR)::BIGINT", "CAST(#0.0::VARCHAR)::BIGINT");
         assert_eq!(settled(&cast, &empty()), cast);
@@ -388,7 +388,7 @@ mod tests {
     fn a_count_that_becomes_a_count_of_the_rows_beside_one_is_asked_once() {
         let text = "Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, \
                     count_star()::BIGINT]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         let mut plan = Plan::parse(text).expect("the plan parses");
         plan.set_zones(0, empty() as Arc<dyn Zones>);
         settle(&mut plan);
@@ -398,14 +398,14 @@ mod tests {
             plan.to_string(),
             "Project #1 [#2.0::BIGINT AS column0, #2.0::BIGINT AS column1]\n  \
              Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n    \
-             Get memory.main.t AS t #0 [d::INTEGER]\n"
+             TableScan memory.main.t AS t #0 [d::INTEGER]\n"
         );
     }
 
     #[test]
     fn a_distinct_count_is_not_a_row_count_however_few_nulls_the_column_holds() {
         let text = "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(settled(text, &empty()), text);
     }
 
@@ -434,8 +434,8 @@ mod tests {
         format!(
             "Filter (#1.0::INTEGER IS NOT DISTINCT FROM NULL::INTEGER)::BOOLEAN\n  \
              Join {kind} on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n    \
-             Get memory.main.t AS t #0 [d::INTEGER]\n    \
-             Get memory.main.u AS u #1 [d::INTEGER]\n"
+             TableScan memory.main.t AS t #0 [d::INTEGER]\n    \
+             TableScan memory.main.u AS u #1 [d::INTEGER]\n"
         )
     }
 
@@ -460,7 +460,7 @@ mod tests {
     fn running_it_twice_is_running_it_once() {
         let text = "Filter ((#0.0::INTEGER IS DISTINCT FROM NULL::INTEGER)::BOOLEAN AND \
                     (#0.0::INTEGER > 50::INTEGER)::BOOLEAN)::BOOLEAN\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         let mut plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         plan.set_zones(0, empty() as Arc<dyn Zones>);

@@ -23,7 +23,7 @@ pub fn same_name(left: &str, right: &str) -> bool {
     IdentifierCompare::CaseInsensitive.same(left, right)
 }
 
-/// A three part name, as it is written in SQL and as the plan's `Get` operator carries it.
+/// A three part name, as it is written in SQL and as the plan's `TableScan` operator carries it.
 ///
 /// The first part is called the catalog rather than the database because that is the word SQL uses
 /// and the word DuckDB uses in `catalog.schema.table`. It names an attached database.

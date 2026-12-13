@@ -12,7 +12,7 @@ use brew_logical_planner::direct::{
     Action, Change, Direct, Fill, FrontRead, Given, Item, Limit, Lookup, Pick, PointWrite,
     RANGE_ROWS, RangeRead, Set, Shape, Source, Target, Targets, Upsert,
 };
-use brew_logical_planner::{Get, NodeRef, Plan};
+use brew_logical_planner::{NodeRef, Plan, TableScan};
 use brew_storage::engine::TableStorage;
 use brew_storage::{Point, PointLookup, Reach, RowStorage, RowStorageMut, Spot, TableResolver};
 use brew_vector::{Chunk, Vector};
@@ -790,7 +790,7 @@ pub fn result_types(
     let reads = |plan: &Plan| {
         (0..plan.node_count())
             .filter_map(|at| NodeRef::try_from(at).ok())
-            .any(|at| plan.node(at).is::<Get>())
+            .any(|at| plan.node(at).is::<TableScan>())
     };
     match &bound {
         Bound::Query(plan) if !reads(plan) => {}

@@ -190,8 +190,8 @@ fn mirror(
         let matched_relation = (plan.node(one), plan.node(other));
 
         if let (
-            Some(&logical::Get { catalog, schema, table, index, columns, .. }),
-            Some(&logical::Get {
+            Some(&logical::TableScan { catalog, schema, table, index, columns, .. }),
+            Some(&logical::TableScan {
                 catalog: other_catalog,
                 schema: other_schema,
                 table: other_table,
@@ -200,8 +200,8 @@ fn mirror(
                 ..
             }),
         ) = (
-            matched_relation.0.downcast_ref::<logical::Get>(),
-            matched_relation.1.downcast_ref::<logical::Get>(),
+            matched_relation.0.downcast_ref::<logical::TableScan>(),
+            matched_relation.1.downcast_ref::<logical::TableScan>(),
         ) {
             {
                 if plan.string(catalog) != plan.string(other_catalog)
@@ -471,11 +471,11 @@ mod tests {
                  Aggregate #3 groups=[#0.0::BIGINT] aggregates=[sum(#0.2::DECIMAL(15,2))::DECIMAL(38,2), \
                  min(#0.2::DECIMAL(15,2))::DECIMAL(15,2)]\n      \
                    Filter (#0.1::BIGINT > 5::BIGINT)::BOOLEAN\n        \
-                     Get memory.main.ps AS ps #0 [k::BIGINT, s::BIGINT, c::DECIMAL(15,2)]\n    \
+                     TableScan memory.main.ps AS ps #0 [k::BIGINT, s::BIGINT, c::DECIMAL(15,2)]\n    \
                  Project #8 [#7.0::DECIMAL(38,2) AS t]\n      \
                    Aggregate #7 groups=[] aggregates=[{call}]\n        \
                      Filter (#4.0::BIGINT > {threshold}::BIGINT)::BOOLEAN\n          \
-                       Get memory.main.ps AS ps #4 [s::BIGINT, c::DECIMAL(15,2)]\n"
+                       TableScan memory.main.ps AS ps #4 [s::BIGINT, c::DECIMAL(15,2)]\n"
         )
     }
 
@@ -498,7 +498,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("CteScan groups @0 #10"), "{text}");
-        assert_eq!(text.matches("Get memory.main.ps").count(), 1, "{text}");
+        assert_eq!(text.matches("TableScan memory.main.ps").count(), 1, "{text}");
         // A second run has nothing left to do.
         assert_eq!(rewritten(&text), text);
     }

@@ -143,12 +143,12 @@ mod tests {
                 "Limit 10 offset 0\n",
                 "  Sort [#1.1::BIGINT DESC NULLS LAST]\n",
                 "    Project #1 [#0.0::INTEGER AS a, 1::BIGINT AS c]\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Limit 10 offset 0\n",
                 "  Project #1 [#0.0::INTEGER AS a, 1::BIGINT AS c]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -160,13 +160,13 @@ mod tests {
                 "Limit 10 offset 0\n",
                 "  Sort [#1.1::BIGINT DESC NULLS LAST, #1.0::INTEGER ASC NULLS LAST]\n",
                 "    Project #1 [#0.0::INTEGER AS a, 1::BIGINT AS c]\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Limit 10 offset 0\n",
                 "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
                 "    Project #1 [#0.0::INTEGER AS a, 1::BIGINT AS c]\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -177,7 +177,7 @@ mod tests {
             "Limit 10 offset 0\n",
             "  Sort [#1.0::INTEGER DESC NULLS LAST]\n",
             "    Project #1 [#0.0::INTEGER AS a, 1::BIGINT AS c]\n",
-            "      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(dropped(text), text);
     }

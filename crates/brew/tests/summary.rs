@@ -87,7 +87,7 @@ impl Pair {
     ///
     /// Read off the operator the aggregate became rather than off the plan text, because the plan
     /// text cannot tell the two apart. A scan is folded into the operator above it either way, so
-    /// the `Get` line says the same thing whether the rows were read or never looked at.
+    /// the `TableScan` line says the same thing whether the rows were read or never looked at.
     fn summarised(&self, query: &str) -> bool {
         self.answered(&self.file, query, "stored summary")
     }

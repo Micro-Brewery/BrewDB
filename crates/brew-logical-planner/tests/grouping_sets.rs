@@ -15,7 +15,7 @@ fn grouping(plan: &Plan) -> &GroupingSets {
 
 const PLAN: &str = concat!(
     "GroupingSets #1 groups=[#0.0::INTEGER, #0.1::VARCHAR] sets=[[0, 1], [0], [], [0]] aggregates=[sum(#0.2::INTEGER)::HUGEINT]\n",
-    "  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, v::INTEGER]\n",
+    "  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, v::INTEGER]\n",
 );
 
 #[test]
@@ -145,7 +145,7 @@ fn grouping_aliases_bind_inside_complex_order_expressions_after_window_binding()
 
 #[test]
 fn grouping_sets_allow_pruning_unread_input_columns_without_losing_filter_arguments() {
-    let mut plan = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], []] aggregates=[sum(#0.2::INTEGER FILTER #0.3::BOOLEAN)::HUGEINT]\n  Get memory.main.t AS t #0 [a::INTEGER, unused::VARCHAR, v::INTEGER, keep::BOOLEAN]\n").unwrap();
+    let mut plan = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], []] aggregates=[sum(#0.2::INTEGER FILTER #0.3::BOOLEAN)::HUGEINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER, unused::VARCHAR, v::INTEGER, keep::BOOLEAN]\n").unwrap();
     brew_logical_planner::optimizer::optimize(&mut plan).unwrap();
     let text = plan.to_string();
     assert!(!text.contains("unused::VARCHAR"), "{text}");

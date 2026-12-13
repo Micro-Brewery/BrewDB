@@ -21,13 +21,13 @@ use super::plan_dummy::plan_dummy;
 use super::plan_explain::plan_explain;
 use super::plan_fetch::{plan_fetch, plan_table_fetch};
 use super::plan_filter::plan_filter;
-use super::plan_get::plan_get;
 use super::plan_join::{plan_cross_product, plan_dependent_join, plan_join, plan_link_join};
 use super::plan_limit::{plan_limit, plan_limit_percent, plan_limit_ties};
 use super::plan_project::plan_project;
 use super::plan_set_op::plan_set_op;
 use super::plan_sort::{plan_sort, plan_top_n};
 use super::plan_table_function::{plan_lateral_function, plan_table_function};
+use super::plan_table_scan::plan_table_scan;
 use super::plan_values::plan_values;
 use super::plan_window::plan_window;
 use crate::{Boundedness, Operator, PhysicalOperator, PhysicalPlan, Properties};
@@ -166,7 +166,7 @@ impl PhysicalPlanner {
 fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
     struct BuiltinProbe(bool);
     impl LogicalOperatorVisitor for BuiltinProbe {
-        fn visit_get(&mut self, _: &logical::Get) {
+        fn visit_table_scan(&mut self, _: &logical::TableScan) {
             self.0 = true;
         }
         fn visit_filter(&mut self, _: &logical::Filter) {
@@ -274,8 +274,8 @@ fn plan_builtin_with_visitor(
     }
 
     impl LogicalOperatorVisitor for PhysicalPlanVisitor<'_> {
-        fn visit_get(&mut self, op: &logical::Get) {
-            self.out = Some(plan_get(self.plan, op));
+        fn visit_table_scan(&mut self, op: &logical::TableScan) {
+            self.out = Some(plan_table_scan(self.plan, op));
         }
         fn visit_filter(&mut self, op: &logical::Filter) {
             self.out =

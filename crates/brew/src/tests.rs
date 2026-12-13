@@ -5490,7 +5490,7 @@ fn a_plan_prints_parent_before_child() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[0].starts_with("Project"), "{text}");
     assert!(lines[1].trim_start().starts_with("Filter"), "{text}");
-    assert!(lines[2].trim_start().starts_with("Get memory.main.t"), "{text}");
+    assert!(lines[2].trim_start().starts_with("TableScan memory.main.t"), "{text}");
 }
 
 /// A predicate nothing can satisfy is answered without reading the table. The plan is the assertion
@@ -5500,12 +5500,12 @@ fn a_plan_prints_parent_before_child() {
 fn a_query_that_cannot_match_answers_nothing_without_reading_the_table() {
     let db = database();
     let text = db.plan("SELECT x FROM t WHERE false").unwrap();
-    assert!(!text.contains("Get memory.main.t"), "{text}");
+    assert!(!text.contains("TableScan memory.main.t"), "{text}");
     assert_eq!(rows(&db, "SELECT x FROM t WHERE false"), Vec::<Vec<Value>>::new());
     assert_eq!(rows(&db, "SELECT x FROM t LIMIT 0"), Vec::<Vec<Value>>::new());
     db.execute("SET disabled_optimizers = 'empty_result_pullup'").unwrap();
     let text = db.plan("SELECT x FROM t WHERE false").unwrap();
-    assert!(text.contains("Get memory.main.t"), "{text}");
+    assert!(text.contains("TableScan memory.main.t"), "{text}");
     assert_eq!(rows(&db, "SELECT x FROM t WHERE false"), Vec::<Vec<Value>>::new());
     assert_eq!(rows(&db, "SELECT x FROM t LIMIT 0"), Vec::<Vec<Value>>::new());
 }
@@ -7650,7 +7650,7 @@ fn operator<'a>(
 /// The operators of a small query and what each of them reported.
 ///
 /// There is no filter operator in here to read, and there is no way to write one over a stored
-/// table any more: a filter sitting directly on a `Get` is applied by the scan and gets no operator
+/// table any more: a filter sitting directly on a `TableScan` is applied by the scan and gets no operator
 /// of its own, whatever its predicate is. So the scan is both halves of this, and the rows flowing
 /// from one operator to the next are read off the projection above it instead.
 #[test]

@@ -466,7 +466,7 @@ mod tests {
     const HOSTS: &str = concat!(
         "Aggregate #1 groups=[regexp_replace(#0.0::VARCHAR, 'x'::VARCHAR, 'y'::VARCHAR)::VARCHAR] aggregates=[avg(strlen(#0.0::VARCHAR)::BIGINT)::DOUBLE, count_star()::BIGINT, min(#0.0::VARCHAR)::VARCHAR]\n",
         "  Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-        "    Get memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
+        "    TableScan memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
     );
 
     #[test]
@@ -479,7 +479,7 @@ mod tests {
                 "    Project #2 [#3.0::VARCHAR AS column0, \"*\"(CAST(strlen(#3.0::VARCHAR)::BIGINT)::HUGEINT, CAST(#3.1::BIGINT)::HUGEINT)::HUGEINT AS column1, CASE WHEN (strlen(#3.0::VARCHAR)::BIGINT IS DISTINCT FROM NULL::BIGINT)::BOOLEAN THEN #3.1::BIGINT ELSE 0::BIGINT END::BIGINT AS column2, #3.1::BIGINT AS column3]\n",
                 "      Aggregate #3 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
                 "        Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-                "          Get memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
+                "          TableScan memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
             )
         );
     }
@@ -525,7 +525,7 @@ mod tests {
                 "    Project #2 [#3.0::VARCHAR AS column0, \"*\"(CAST(strlen(#3.0::VARCHAR)::BIGINT)::HUGEINT, CAST(#3.1::BIGINT)::HUGEINT)::HUGEINT AS column1, #3.1::BIGINT AS column2]\n",
                 "      Aggregate #3 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
                 "        Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-                "          Get memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
+                "          TableScan memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
             )
         );
         let mut plan = Plan::parse(HOSTS).expect("the plan parses");
@@ -570,7 +570,7 @@ mod tests {
                 "  Project #2 [#3.0::VARCHAR AS column0, \"*\"(CAST(strlen(#3.0::VARCHAR)::BIGINT)::HUGEINT, CAST(#3.1::BIGINT)::HUGEINT)::HUGEINT AS column1, CASE WHEN (#3.0::VARCHAR IS DISTINCT FROM NULL::VARCHAR)::BOOLEAN THEN #3.1::BIGINT ELSE 0::BIGINT END::BIGINT AS column2, upper(#3.0::VARCHAR)::VARCHAR AS column3, #3.1::BIGINT AS column4]\n",
                 "    Aggregate #3 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
                 "      Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-                "        Get memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
+                "        TableScan memory.main.hits AS hits #0 [Referer::VARCHAR]\n",
             )
         );
     }

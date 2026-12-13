@@ -110,9 +110,9 @@ fn asking_whether_a_column_with_no_nulls_is_null_answers_no_rows_without_reading
     // Settled to false, and then the pass that pulls an empty result up took the scan with it, so
     // there is no table left in the plan at all.
     assert!(planned.contains("rows=[]"), "the predicate should be settled:\n{planned}");
-    assert!(!planned.contains("Get "), "and the scan should be gone with it:\n{planned}");
+    assert!(!planned.contains("TableScan "), "and the scan should be gone with it:\n{planned}");
     let control = written.plan(query, false);
-    assert!(control.contains("Get "), "with the rule off the table is read:\n{control}");
+    assert!(control.contains("TableScan "), "with the rule off the table is read:\n{control}");
     assert_eq!(written.both_ways(query), vec![vec![Value::BigInt(0)]]);
 }
 

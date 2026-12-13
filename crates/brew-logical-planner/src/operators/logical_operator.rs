@@ -8,7 +8,7 @@ use std::fmt::Debug;
 /// How an operator introduces or propagates visible table indices for optimizer scope analysis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableVisibility {
-    /// Introduces `index` and hides child table indices (`Get`, `Project`, `Aggregate`, `SetOp`).
+    /// Introduces `index` and hides child table indices (`TableScan`, `Project`, `Aggregate`, `SetOp`).
     Replace(u32),
     /// Keeps visible tables from `input` and adds `index` (`Window`, `LateralFunction`).
     Append { input: NodeRef, index: u32 },
@@ -67,7 +67,7 @@ impl<T: LogicalOperator + Clone> CloneOperator for T {
 /// Out-of-crate custom [`LogicalOperator`] implementations automatically route to
 /// [`Self::visit_extension`].
 pub trait LogicalOperatorVisitor {
-    fn visit_get(&mut self, op: &super::Get);
+    fn visit_table_scan(&mut self, op: &super::TableScan);
     fn visit_filter(&mut self, op: &super::Filter);
     fn visit_project(&mut self, op: &super::Project);
     fn visit_dummy(&mut self, op: &super::Dummy);

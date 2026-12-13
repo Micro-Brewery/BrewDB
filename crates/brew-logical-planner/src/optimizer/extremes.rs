@@ -215,8 +215,8 @@ pub(crate) fn span(plan: &Plan, binding: ColumnBinding, depth: u32) -> Option<(i
     {
         let matched_relation = plan.node(producer(plan, binding.table)?);
 
-        if let Some(logical::Get { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             {
                 let name = &plan.field_list(columns).get(binding.column as usize)?.name;
@@ -270,9 +270,9 @@ fn scanned(
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .and_then(|logical::Get { index, columns, .. }| {
+            .and_then(|logical::TableScan { index, columns, .. }| {
                 (index == table).then_some((columns, index))
             })
             .or_else(|| {
@@ -378,7 +378,7 @@ mod tests {
     fn a_minimum_and_a_maximum_over_a_whole_column_become_the_two_numbers_the_bounds_hold() {
         let text = "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER, \
                     max(#0.0::INTEGER)::INTEGER]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(
             folded(text, &Stub::exact(3, 91)),
             "Values #1 [min::INTEGER, max::INTEGER] rows=[[3::INTEGER, 91::INTEGER]]\n"
@@ -389,7 +389,7 @@ mod tests {
     fn a_projection_between_the_two_is_followed_through_and_the_renamed_column_still_answers() {
         let text = "Aggregate #2 groups=[] aggregates=[min(#1.0::INTEGER)::INTEGER]\n  \
                     Project #1 [#0.0::INTEGER AS renamed]\n    \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(
             folded(text, &Stub::exact(3, 91)),
             "Values #2 [min::INTEGER] rows=[[3::INTEGER]]\n"
@@ -400,7 +400,7 @@ mod tests {
     fn a_date_made_from_a_count_of_days_answers_from_the_counts_bounds_moved_by_the_origin() {
         let text = "Aggregate #2 groups=[] aggregates=[min(#1.0::DATE)::DATE, max(#1.0::DATE)::DATE]\n  \
                     Project #1 [\"+\"(10::DATE, CAST(#0.0::USMALLINT)::INTEGER)::DATE AS d]\n    \
-                    Get memory.main.t AS t #0 [d::USMALLINT]\n";
+                    TableScan memory.main.t AS t #0 [d::USMALLINT]\n";
         assert_eq!(
             folded(text, &Stub::exact(15_887, 15_917)),
             "Values #2 [min::DATE, max::DATE] rows=[[15897::DATE, 15927::DATE]]\n"
@@ -411,7 +411,7 @@ mod tests {
     fn a_date_made_from_a_bare_integer_is_left_to_the_scan_since_the_sum_could_raise() {
         let text = "Aggregate #2 groups=[] aggregates=[min(#1.0::DATE)::DATE]\n  \
                     Project #1 [\"+\"(0::DATE, #0.0::INTEGER)::DATE AS d]\n    \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(folded(text, &Stub::exact(3, 91)), text);
     }
 
@@ -419,14 +419,14 @@ mod tests {
     fn a_filter_between_the_two_stops_it_because_the_bounds_are_the_whole_columns() {
         let text = "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER]\n  \
                     Filter (#0.0::INTEGER > 50::INTEGER)::BOOLEAN\n    \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(folded(text, &Stub::exact(3, 91)), text);
     }
 
     #[test]
     fn a_bound_the_writer_widened_is_not_an_answer_however_good_a_bound_it_is() {
         let text = "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         let widened = Arc::new(Stub { low: Stat::Unknown, high: Stat::Unknown });
         assert_eq!(folded(text, &widened), text);
     }
@@ -435,21 +435,21 @@ mod tests {
     fn one_aggregate_the_bounds_cannot_answer_keeps_the_scan_for_all_of_them() {
         let text = "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER, \
                     sum(#0.0::INTEGER)::HUGEINT]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(folded(text, &Stub::exact(3, 91)), text);
     }
 
     #[test]
     fn a_group_by_is_not_this_even_when_every_aggregate_in_it_is_a_minimum() {
         let text = "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.0::INTEGER)::INTEGER]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         assert_eq!(folded(text, &Stub::exact(3, 91)), text);
     }
 
     #[test]
     fn a_table_that_kept_no_bounds_at_all_is_left_to_the_scan() {
         let text = "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER]\n  \
-                    Get memory.main.t AS t #0 [d::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [d::INTEGER]\n";
         let mut plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         fold(&mut plan);

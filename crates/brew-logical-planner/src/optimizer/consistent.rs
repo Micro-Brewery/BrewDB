@@ -168,8 +168,8 @@ type Place = (usize, u32);
 /// which are the parts its scan reads. One where the store cannot say.
 fn opened(plan: &Plan, relation: &Relation) -> f64 {
     let Some(zones) = plan.zones(relation.index) else { return 1.0 };
-    let Some(logical::Get { columns, .. }) =
-        (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { columns, .. }) =
+        (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
     else {
         return 1.0;
     };
@@ -704,8 +704,8 @@ fn without_parents(
         {
             continue;
         }
-        let Some(logical::Get { table, .. }) =
-            (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { table, .. }) =
+            (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
         else {
             continue;
         };
@@ -853,8 +853,8 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
                     conjuncts(plan, predicate, &mut local);
                     at = input;
                 }
-            } else if let Some(logical::Get { index, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            } else if let Some(logical::TableScan { index, .. }) =
+                matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 return Ok(Relation { get: at, index, local, top });
             } else {
@@ -874,8 +874,8 @@ fn relation(plan: &Plan, top: NodeRef) -> std::result::Result<Relation, Declined
 
 /// The field of the scan a column of a relation is read from.
 fn field<'a>(plan: &'a Plan, relations: &[Relation], (relation, column): Place) -> &'a Field {
-    let Some(logical::Get { columns, .. }) =
-        (plan.node(relations[relation].get)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { columns, .. }) =
+        (plan.node(relations[relation].get)).downcast_ref::<logical::TableScan>().copied()
     else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
@@ -2105,8 +2105,8 @@ fn narrow(
     moved: &HashMap<u32, u32>,
     find: &Resolver<'_>,
 ) -> NodeRef {
-    let Some(logical::Get { catalog, schema, table, alias, columns, .. }) =
-        (plan.node(relation.get)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { catalog, schema, table, alias, columns, .. }) =
+        (plan.node(relation.get)).downcast_ref::<logical::TableScan>().copied()
     else {
         unreachable!("a relation is a scan, which `relation` checked")
     };
@@ -2118,7 +2118,7 @@ fn narrow(
     let kept = plan.add_fields(&kept);
     let span = plan.node_span(relation.get);
     let scan = plan.add_node_at(
-        logical::Get { catalog, schema, table, alias, index: fresh, columns: kept },
+        logical::TableScan { catalog, schema, table, alias, index: fresh, columns: kept },
         span,
     );
     // What the stores said follows the scan to its new index, since it is looked up by it and the
@@ -2188,8 +2188,8 @@ mod tests {
         let text = format!(
             "Aggregate #3 groups=[{groups}] aggregates=[{aggregates}]\n  \
              Join {join}\n    \
-             Get memory.main.t AS t #0 [id::INTEGER, name::VARCHAR, n::INTEGER]\n    \
-             Get memory.main.u AS u #1 [t_id::INTEGER, note::VARCHAR]\n"
+             TableScan memory.main.t AS t #0 [id::INTEGER, name::VARCHAR, n::INTEGER]\n    \
+             TableScan memory.main.u AS u #1 [t_id::INTEGER, note::VARCHAR]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }
@@ -2266,9 +2266,9 @@ mod tests {
              Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#1.1::INTEGER = #2.0::INTEGER)::BOOLEAN)::BOOLEAN AND (#2.1::INTEGER = #0.1::INTEGER)::BOOLEAN)::BOOLEAN\n    \
              CrossProduct\n      \
              CrossProduct\n        \
-             Get memory.main.a AS a #0 [x::INTEGER, y::INTEGER]\n        \
-             Get memory.main.b AS b #1 [x::INTEGER, y::INTEGER]\n      \
-             Get memory.main.c AS c #2 [x::INTEGER, y::INTEGER]\n";
+             TableScan memory.main.a AS a #0 [x::INTEGER, y::INTEGER]\n        \
+             TableScan memory.main.b AS b #1 [x::INTEGER, y::INTEGER]\n      \
+             TableScan memory.main.c AS c #2 [x::INTEGER, y::INTEGER]\n";
         let plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         let (text, declined) = rewritten(plan);

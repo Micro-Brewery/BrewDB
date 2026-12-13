@@ -233,8 +233,12 @@ pub(crate) fn verified(
     keys: [ColumnBinding; 2],
     context: &Context,
 ) -> bool {
-    let Some(logical::Get { table: parent_name, index: parent_index, columns: projected, .. }) =
-        (plan.node(parent)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan {
+        table: parent_name,
+        index: parent_index,
+        columns: projected,
+        ..
+    }) = (plan.node(parent)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -247,8 +251,8 @@ pub(crate) fn verified(
     let Some((scan, child_key)) = walk::key_origin(plan, child, child_key) else {
         return false;
     };
-    let Some(logical::Get { table: child_name, columns: child_columns, .. }) =
-        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { table: child_name, columns: child_columns, .. }) =
+        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -319,8 +323,8 @@ pub(crate) fn unread(plan: &Plan, parent: NodeRef, join: NodeRef) -> bool {
 /// Anything else that reads the key, a projection that hands it on included, leaves the plan as it
 /// was, and nothing is changed until every reader is known to take the rewrite.
 fn substituted(plan: &mut Plan, join: NodeRef, parent: NodeRef, conditions: Slice) -> bool {
-    let Some(logical::Get { index, .. }) =
-        (plan.node(parent)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { index, .. }) =
+        (plan.node(parent)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -595,8 +599,8 @@ mod tests {
         let text = format!(
             "Project #2 [{projected}]\n  \
              Join {kind} on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n    \
-             Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
-             Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n"
+             TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
+             TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }
@@ -638,8 +642,8 @@ mod tests {
     #[test]
     fn a_join_that_is_the_answer_has_every_column_read() {
         let text = "Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  \
-             Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n  \
-             Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n";
+             TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n  \
+             TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n";
         let plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         let side = plan.node(plan.root()).inputs().nth(1);
@@ -671,8 +675,8 @@ mod tests {
     fn a_semi_join_over_a_total_relationship_keeps_every_child_row() {
         let text = "Project #2 [#0.0::BIGINT AS k]\n  \
                     Join SEMI on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n    \
-                    Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
-                    Get memory.main.customer AS customer #1 [c_custkey::BIGINT]\n";
+                    TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
+                    TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT]\n";
         let mut plan = Plan::parse(text).expect("it parses");
         let text = rewritten(&mut plan, &context(verified()));
         assert!(!text.contains("Join"), "EXISTS is true for every child row: {text}");
@@ -693,9 +697,9 @@ mod tests {
     fn a_parent_behind_a_filter_is_not_the_table_the_certificate_is_about() {
         let text = "Project #3 [#0.0::BIGINT AS k]\n  \
                     Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n    \
-                    Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
+                    TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n    \
                     Filter (#1.0::BIGINT > 5::BIGINT)::BOOLEAN\n      \
-                    Get memory.main.customer AS customer #1 [c_custkey::BIGINT]\n";
+                    TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT]\n";
         let mut plan = Plan::parse(text).expect("it parses");
         let text = rewritten(&mut plan, &context(verified()));
         assert!(text.contains("Join INNER"), "the filter drops child rows too: {text}");
@@ -720,10 +724,10 @@ mod tests {
             "Project #4 [{projected}]\n  \
              Join INNER on=[(#3.0::BIGINT = #1.0::BIGINT)::BOOLEAN, \
              (#3.0::BIGINT = #0.1::BIGINT)::BOOLEAN]\n    \
-             Get memory.main.aliases AS a #3 [a_custkey::BIGINT, a_name::VARCHAR]\n    \
+             TableScan memory.main.aliases AS a #3 [a_custkey::BIGINT, a_name::VARCHAR]\n    \
              Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n      \
-             Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n      \
-             Get memory.main.customer AS customer #1 [c_custkey::BIGINT]\n"
+             TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT]\n      \
+             TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }

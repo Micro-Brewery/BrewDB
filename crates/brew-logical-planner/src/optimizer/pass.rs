@@ -581,7 +581,7 @@ mod tests {
     fn the_producer_of_an_index_is_the_node_a_run_reads_and_not_one_a_rewrite_left_behind() {
         let text = "Aggregate #2 groups=[#1.0::INTEGER] aggregates=[count_star()::BIGINT]\n  \
                     Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    \
-                    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+                    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         let mut plan = crate::plan::Plan::parse(text).expect("the plan parses");
         let [old] = carrying(&plan, 1)[..] else { panic!("one projection") };
         let [aggregate] = carrying(&plan, 2)[..] else { panic!("one aggregate") };
@@ -605,7 +605,8 @@ mod tests {
 
     #[test]
     fn with_nothing_reachable_the_newest_is_the_one_a_pass_just_built() {
-        let text = "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let text =
+            "Project #1 [#0.0::INTEGER AS a]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let mut plan = crate::plan::Plan::parse(text).expect("the plan parses");
         let [old] = carrying(&plan, 1)[..] else { panic!("one projection") };
         let mut orphan = plan.node(old).snapshot();

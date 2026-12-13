@@ -119,7 +119,7 @@ fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::Limit>())
             || (matched_relation.is::<logical::LimitPercent>())
@@ -919,10 +919,11 @@ mod tests {
         plan.to_string()
     }
 
-    const SCAN: &str = "  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::BOOLEAN]\n";
+    const SCAN: &str = "  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::BOOLEAN]\n";
 
     /// A scan whose columns cover the integer widths the narrowing rule reasons about.
-    const WIDTHS: &str = "  Get memory.main.t AS t #0 [s::SMALLINT, u::UINTEGER, g::BIGINT]\n";
+    const WIDTHS: &str =
+        "  TableScan memory.main.t AS t #0 [s::SMALLINT, u::UINTEGER, g::BIGINT]\n";
 
     #[test]
     fn a_literal_narrows_onto_the_column_rather_than_the_column_widening_onto_the_literal() {
@@ -973,7 +974,7 @@ mod tests {
     }
 
     /// A scan with a count of days in the width a Parquet file stores it in, and a bare INTEGER.
-    const DAYS: &str = "  Get memory.main.t AS t #0 [d::USMALLINT, i::INTEGER]\n";
+    const DAYS: &str = "  TableScan memory.main.t AS t #0 [d::USMALLINT, i::INTEGER]\n";
 
     #[test]
     fn a_date_made_from_a_count_of_days_is_compared_as_the_count() {

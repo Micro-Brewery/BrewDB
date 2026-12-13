@@ -38,7 +38,7 @@ fn with_rows(count: usize) -> Database {
 fn explain_answers_with_the_plan_and_an_estimate_on_every_line() {
     let database = with_rows(1000);
     let text = explained(&database, "EXPLAIN SELECT a FROM t WHERE a > 5");
-    assert!(text.contains("Get memory.main.t"), "{text}");
+    assert!(text.contains("TableScan memory.main.t"), "{text}");
     // The scan knows its size because the catalog does, so it is a count rather than a guess, and
     // the filter is a fifth of it, which is a guess and says which guess.
     assert!(text.contains("[1000 rows exact from row count]"), "{text}");
@@ -288,7 +288,7 @@ fn a_scan_says_how_many_parts_its_statistics_ruled_out() {
     let ordered = explained(&database, "EXPLAIN ANALYZE SELECT a FROM sorted WHERE a < 100");
     let scan = tree(&ordered)
         .into_iter()
-        .find(|line| line.contains("Get "))
+        .find(|line| line.contains("TableScan "))
         .expect("the scan is on the tree");
     assert!(scan.contains("parts skipped"), "an ordered column prunes and should say so: {scan}");
     assert!(scan.contains("100 rows"), "{scan}");
@@ -298,7 +298,7 @@ fn a_scan_says_how_many_parts_its_statistics_ruled_out() {
     let scattered = explained(&database, "EXPLAIN ANALYZE SELECT a FROM shuffled WHERE a < 100");
     let scan = tree(&scattered)
         .into_iter()
-        .find(|line| line.contains("Get "))
+        .find(|line| line.contains("TableScan "))
         .expect("the scan is on the tree");
     assert!(!scan.contains("parts skipped"), "nothing was ruled out here: {scan}");
     assert!(scan.contains("100 rows"), "{scan}");

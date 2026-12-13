@@ -202,8 +202,8 @@ fn same_column(
 ) -> bool {
     let stored = |at: NodeRef, key: ColumnBinding| {
         let (scan, key) = walk::key_origin(plan, at, key)?;
-        let logical::Get { catalog, schema, table, columns, .. } =
-            (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
+        let logical::TableScan { catalog, schema, table, columns, .. } =
+            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
         let field = plan.field_list(columns).get(key.column as usize)?;
         Some((plan.string(catalog), plan.string(schema), plan.string(table), field.name.as_str()))
     };
@@ -215,7 +215,7 @@ fn filtered(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<f64> {
     {
         let matched_relation = plan.node(at);
 
-        if matched_relation.is::<logical::Get>() {
+        if matched_relation.is::<logical::TableScan>() {
             Some(1.0)
         } else if let Some(logical::Filter { input, predicate }) =
             matched_relation.downcast_ref::<logical::Filter>().copied()
@@ -262,20 +262,20 @@ mod tests {
     const LINES: &str = concat!(
         "Join ANTI on=[(#2.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#2.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
         "  Join SEMI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#1.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
-        "    Get memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
-        "    Get memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+        "    TableScan memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+        "    TableScan memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
         "  Filter (#2.3::DATE > #2.2::DATE)::BOOLEAN\n",
-        "    Get memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
+        "    TableScan memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
     );
 
     /// [`LINES`] with the `NOT EXISTS` run first.
     const ANTI_FIRST: &str = concat!(
         "Join SEMI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#1.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
         "  Join ANTI on=[(#2.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#2.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
-        "    Get memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+        "    TableScan memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
         "    Filter (#2.3::DATE > #2.2::DATE)::BOOLEAN\n",
-        "      Get memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
-        "  Get memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+        "      TableScan memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
+        "  TableScan memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
     );
 
     #[test]
@@ -307,10 +307,10 @@ mod tests {
             "Join ANTI on=[(#2.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#2.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
             "  Filter (#0.1::BIGINT > 5::BIGINT)::BOOLEAN\n",
             "    Join SEMI on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, (#1.1::BIGINT <> #0.1::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
-            "      Get memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+            "      TableScan memory.main.lineitem AS l1 #0 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
+            "      TableScan memory.main.lineitem AS l2 #1 [l_orderkey::BIGINT, l_suppkey::BIGINT]\n",
             "  Filter (#2.3::DATE > #2.2::DATE)::BOOLEAN\n",
-            "    Get memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
+            "    TableScan memory.main.lineitem AS l3 #2 [l_orderkey::BIGINT, l_suppkey::BIGINT, l_commitdate::DATE, l_receiptdate::DATE]\n",
         );
         assert_eq!(rewritten(text, &Context::new()), text);
     }

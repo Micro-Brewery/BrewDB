@@ -170,8 +170,8 @@ pub(crate) fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &F
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (index == binding.table)
         {
             counted(plan, at, binding, stats)
@@ -226,8 +226,8 @@ pub(crate) fn unique(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &F
 
 /// Whether the scan `at` holds every value of `binding` once and no null, by exact counts.
 pub(crate) fn counted(plan: &Plan, at: NodeRef, binding: ColumnBinding, stats: &Facts) -> bool {
-    let Some(logical::Get { catalog, schema, table, columns, .. }) =
-        (plan.node(at)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { catalog, schema, table, columns, .. }) =
+        (plan.node(at)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -352,7 +352,7 @@ mod tests {
         "Aggregate #1 groups=[#0.0::BIGINT, #0.1::INTEGER] aggregates=[count_star()::BIGINT, ",
         "sum(#0.2::SMALLINT)::HUGEINT, avg(#0.3::SMALLINT)::DOUBLE]\n",
         "  Filter (#0.4::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-        "    Get memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, x::SMALLINT, ",
+        "    TableScan memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, x::SMALLINT, ",
         "p::VARCHAR]\n",
     );
 
@@ -387,7 +387,7 @@ mod tests {
                 "column2, CAST(#0.2::SMALLINT)::HUGEINT AS column3, ",
                 "CAST(#0.3::SMALLINT)::DOUBLE AS column4]\n",
                 "  Filter (#0.4::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-                "    Get memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, ",
+                "    TableScan memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, ",
                 "x::SMALLINT, p::VARCHAR]\n",
             )
         );
@@ -400,7 +400,7 @@ mod tests {
         let viewed = concat!(
             "Aggregate #2 groups=[#1.0::BIGINT, #1.1::INTEGER] aggregates=[count_star()::BIGINT]\n",
             "  Project #1 [#0.0::BIGINT AS w, \"+\"(#0.1::INTEGER, 1::INTEGER)::INTEGER AS ip]\n",
-            "    Get memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, x::SMALLINT, ",
+            "    TableScan memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, x::SMALLINT, ",
             "p::VARCHAR]\n",
         );
         assert_eq!(
@@ -409,7 +409,7 @@ mod tests {
                 "Project #2 [#1.0::BIGINT AS column0, #1.1::INTEGER AS column1, 1::BIGINT AS ",
                 "column2]\n",
                 "  Project #1 [#0.0::BIGINT AS w, \"+\"(#0.1::INTEGER, 1::INTEGER)::INTEGER AS ip]\n",
-                "    Get memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, ",
+                "    TableScan memory.main.hits AS hits #0 [w::BIGINT, ip::INTEGER, r::SMALLINT, ",
                 "x::SMALLINT, p::VARCHAR]\n",
             )
         );
@@ -443,11 +443,11 @@ mod tests {
         "Aggregate #5 groups=[#0.0::BIGINT, #0.1::VARCHAR, #2.1::VARCHAR] ",
         "aggregates=[sum(#4.1::DECIMAL(38,2))::DECIMAL(38,2)]\n",
         "  Join INNER on=[(#0.2::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-        "    Get memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
+        "    TableScan memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
         "    Join INNER on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
-        "      Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
+        "      TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
         "      Aggregate #4 groups=[#1.0::BIGINT] aggregates=[sum(#1.1::DECIMAL(15,2))::DECIMAL(38,2)]\n",
-        "        Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+        "        TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
     );
 
     /// `c` and `n` counted with `customers` and `nations` distinct keys of 100 and 25 rows, and no
@@ -489,8 +489,8 @@ mod tests {
         let padded = concat!(
             "Aggregate #3 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
             "  Join LEFT on=[(#0.2::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
-            "    Get memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
+            "    TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
+            "    TableScan memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
         );
         assert_eq!(joined(padded, 100, 25), padded);
     }

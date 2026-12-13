@@ -377,7 +377,7 @@ pub fn build_handed_into<'a>(
 pub struct Handoff<'a>(Arc<Sideways<'a>>);
 
 impl<'a> Handoff<'a> {
-    /// A handoff about column `column` of the `Get` at `get` in `plan`, one of several below the
+    /// A handoff about column `column` of the `TableScan` at `get` in `plan`, one of several below the
     /// scan's own when `aside`. See [`build_handed_into`].
     #[must_use]
     pub fn for_scan(
@@ -389,8 +389,8 @@ impl<'a> Handoff<'a> {
         aside: bool,
     ) -> Self {
         let sideways = Sideways::new();
-        if let Some(logical::Get { index, .. }) =
-            (plan.node(get)).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            (plan.node(get)).downcast_ref::<logical::TableScan>().copied()
         {
             let binding = ColumnBinding { table: index, column };
             if session.rules().enabled(Rule::GraphReduction)
@@ -891,8 +891,8 @@ fn cask_host_groups(
     else {
         return Ok(None);
     };
-    let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(source)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(source)).downcast_ref::<logical::TableScan>().copied()
     else {
         return Ok(None);
     };
@@ -1071,8 +1071,8 @@ fn cask_pair_frequencies(
     aggregates: Slice,
     top: usize,
 ) -> Result<Option<CaskPairFrequencies>> {
-    let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(input)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
     else {
         return Ok(None);
     };
@@ -1607,7 +1607,7 @@ fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> R
 /// The stored table one node reads straight through, with no filter and nothing else in the way.
 ///
 /// Everything below answers questions about a whole table, so a node that drops rows or invents
-/// them has to stop the search here. A `Get` is the only node that reads a table and changes
+/// them has to stop the search here. A `TableScan` is the only node that reads a table and changes
 /// nothing about it.
 ///
 /// Either kind of table, because both keep statistics now. A file has a directory per stripe and a
@@ -1619,8 +1619,8 @@ fn whole_table<'a>(
     catalog: &dyn TableResolver<'a>,
     node: NodeRef,
 ) -> Result<Option<(&'a dyn TableStorage, u32, Slice)>> {
-    let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(node)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
     else {
         return Ok(None);
     };
@@ -1926,8 +1926,8 @@ fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBi
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             (binding.table == index).then_some(binding)
         } else if let Some(logical::Project { input, index, exprs, .. }) =
@@ -2145,7 +2145,7 @@ fn count_scan_bound(
     {
         let matched_relation = plan.node(node);
 
-        if matched_relation.is::<logical::Get>() {
+        if matched_relation.is::<logical::TableScan>() {
             known_rows(plan, catalog, node)
         } else if let Some((input,)) = matched_relation
             .downcast_ref::<logical::Filter>()
@@ -2167,7 +2167,7 @@ fn count_scan_bound(
 
 /// How many rows a node produces, when that can be known without producing them.
 ///
-/// A `Get` knows because the file wrote down its row count. A grouping with no aggregates knows when
+/// A `TableScan` knows because the file wrote down its row count. A grouping with no aggregates knows when
 /// the file knows how many distinct values the grouping column has, which for a string column of
 /// this format it does exactly, because the dictionary holds every distinct value once and holds
 /// nothing else. That is the difference between reading the answer and building a hash table with a
@@ -2971,8 +2971,8 @@ impl<'a> Building<'a, '_> {
     ///
     /// The edge is derived here rather than carried in the plan, and the derivation is the reason
     /// `Plan::check` insists on one equality per key column. Each equality names two columns, each
-    /// of them a binding into a table index, and a table index reaches the `Get` that introduced
-    /// it, and a `Get` names a stored table whose columns have positions. So the four fields of the
+    /// of them a binding into a table index, and a table index reaches the `TableScan` that introduced
+    /// it, and a `TableScan` names a stored table whose columns have positions. So the four fields of the
     /// [`brew_storage_cask::graph::Edge`] a stored link is looked up by are read out of the plan rather
     /// than written into it, and there is no second spelling of the relationship that could
     /// disagree with the first.
@@ -3250,8 +3250,8 @@ fn relation_column(plan: &Plan, input: NodeRef, column: u32) -> Option<ColumnBin
                 matched_relation.downcast_ref::<logical::Filter>().copied()
             {
                 at = input
-            } else if let Some(logical::Get { index, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            } else if let Some(logical::TableScan { index, .. }) =
+                matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 return Some(ColumnBinding { table: index, column });
             } else {
@@ -3393,7 +3393,7 @@ mod tests {
         Plan::parse(
             "Aggregate #1 groups=[#0.0::BIGINT, #0.1::VARCHAR] \
              aggregates=[count_star()::BIGINT]\n  \
-             Get memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]",
+             TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]",
         )
         .expect("a two-key grouped count")
     }
@@ -3446,7 +3446,7 @@ mod tests {
     /// How many rows `predicate` keeps over `items`, as far as the file can say without reading.
     fn filtered_rows(catalog: &TestStore, predicate: &str) -> Option<u64> {
         let plan = Plan::parse(&format!(
-            "Filter {predicate}\n  Get memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
+            "Filter {predicate}\n  TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
         ))
         .expect("a filtered scan");
         known_rows(&plan, &TestCatalog(catalog), plan.root()).expect("metadata reads")

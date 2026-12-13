@@ -264,8 +264,8 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::Get { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             Some(
                 fields(columns)
@@ -388,8 +388,8 @@ fn width(plan: &Plan, node: NodeRef) -> Option<u64> {
 /// holds.
 fn spilled(plan: &Plan, binding: ColumnBinding) -> u64 {
     let Some(field) = (0..u32::try_from(plan.node_count()).unwrap_or(u32::MAX)).find_map(|at| {
-        if let Some(logical::Get { index, columns, .. }) =
-            (plan.node(at)).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(at)).downcast_ref::<logical::TableScan>().copied()
             && (index == binding.table)
         {
             plan.field_list(columns).get(binding.column as usize)
@@ -421,7 +421,7 @@ mod tests {
     /// what the pass is given is the plan a reader of the test can see.
     fn joined(kind: &str, left: u64, right: u64) -> (Plan, Context) {
         let text = format!(
-            "Join {kind} on=[]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT]\n"
+            "Join {kind} on=[]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT]\n"
         );
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
@@ -448,7 +448,7 @@ mod tests {
     /// The same as `chosen`, with an equality across the sides so that the join takes the lookup.
     fn keyed(kind: &str, left: u64, right: u64) -> BuildSide {
         let text = format!(
-            "Join {kind} on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT]\n"
+            "Join {kind} on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT]\n"
         );
         side(&text, left, right)
     }
@@ -511,7 +511,7 @@ mod tests {
     fn a_hash_join_gathers_the_side_with_fewer_bytes_even_when_it_has_more_rows() {
         // A hundred thousand rows of one integer against forty thousand rows of five strings and a
         // key, so the right side has fewer rows and three times the bytes.
-        let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT, c::VARCHAR, d::VARCHAR, e::VARCHAR, f::VARCHAR, g::VARCHAR]\n";
+        let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT, c::VARCHAR, d::VARCHAR, e::VARCHAR, f::VARCHAR, g::VARCHAR]\n";
         assert_eq!(side(text, 100_000, 40_000), BuildSide::Left);
         // The same join on row counts alone would have gathered the right, and still does where the
         // widths are the same.
@@ -523,19 +523,19 @@ mod tests {
         // A hundred thousand rows of a key and a short string against thirty thousand of a key and a
         // string the file says averages a hundred bytes. By headers alone the right is 32 bytes a row
         // and the smaller side, and with its strings it is 132 bytes a row and the larger one.
-        let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT, n::VARCHAR]\n  Get memory.main.r AS r #1 [b::BIGINT, c::VARCHAR]\n";
+        let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT, n::VARCHAR]\n  TableScan memory.main.r AS r #1 [b::BIGINT, c::VARCHAR]\n";
         assert_eq!(measured(text, 100_000, 30_000, &[]), BuildSide::Right);
         assert_eq!(measured(text, 100_000, 30_000, &[(1, "c", 100)]), BuildSide::Left);
         // A string the header holds in place costs nothing beside it, however the average is given.
         assert_eq!(measured(text, 100_000, 30_000, &[(1, "c", 12)]), BuildSide::Right);
         // The same reaches through a projection that passes the column up unchanged.
-        let projected = "Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT, n::VARCHAR]\n  Project #2 [#1.0::BIGINT AS b, #1.1::VARCHAR AS c]\n    Get memory.main.r AS r #1 [b::BIGINT, c::VARCHAR]\n";
+        let projected = "Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT, n::VARCHAR]\n  Project #2 [#1.0::BIGINT AS b, #1.1::VARCHAR AS c]\n    TableScan memory.main.r AS r #1 [b::BIGINT, c::VARCHAR]\n";
         assert_eq!(measured(projected, 100_000, 30_000, &[(1, "c", 100)]), BuildSide::Left);
     }
 
     #[test]
     fn the_nested_loop_still_compares_rows_whatever_the_widths() {
-        let text = "Join INNER on=[(#0.0::BIGINT < #1.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT, c::VARCHAR, d::VARCHAR, e::VARCHAR, f::VARCHAR, g::VARCHAR]\n";
+        let text = "Join INNER on=[(#0.0::BIGINT < #1.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT, c::VARCHAR, d::VARCHAR, e::VARCHAR, f::VARCHAR, g::VARCHAR]\n";
         assert_eq!(side(text, 100_000, 40_000), BuildSide::Left);
     }
 
@@ -543,7 +543,7 @@ mod tests {
     fn a_condition_no_lookup_answers_still_gathers_the_larger_side() {
         // One condition that is not a cross side equality is enough to put the nested loop back, and
         // the preference goes back with it.
-        let text = "Join INNER on=[(#0.0::BIGINT < #1.0::BIGINT)::BOOLEAN]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT]\n";
+        let text = "Join INNER on=[(#0.0::BIGINT < #1.0::BIGINT)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT]\n";
         assert_eq!(side(text, 400_000, 4), BuildSide::Left);
     }
 
@@ -598,7 +598,7 @@ mod tests {
 
     #[test]
     fn a_table_nobody_measured_leaves_the_join_as_it_was() {
-        let text = "Join INNER on=[]\n  Get memory.main.l AS l #0 [a::BIGINT]\n  Get memory.main.r AS r #1 [b::BIGINT]\n";
+        let text = "Join INNER on=[]\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT]\n";
         let mut plan = Plan::parse(text).expect("the plan parses");
         let mut facts = Facts::new();
         // Only one of the two sides, which is the case the module documentation calls out: one

@@ -11,7 +11,7 @@ use brew_logical_planner::{ExpressionScope, LogicalOperator, NodeRef, Plan};
 
 #[test]
 fn planned_scan_filter_project_has_fixed_slots() {
-    let plan = Plan::parse("Project #1 [#0.1::INTEGER AS second, #0.0::INTEGER AS first]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
+    let plan = Plan::parse("Project #1 [#0.1::INTEGER AS second, #0.0::INTEGER AS first]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let before = plan.to_string();
     let physical = plan_physical(&plan, plan.root()).expect("plan");
     assert_eq!(physical.operators().len(), 3);
@@ -32,7 +32,7 @@ fn planned_scan_filter_project_has_fixed_slots() {
 
 #[test]
 fn a_filter_above_reordered_projection_stays_a_stream() {
-    let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
+    let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let physical = plan_physical(&plan, plan.root()).expect("plan");
     let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
     assert_eq!(filter.mode, FilterMode::Stream);
@@ -49,45 +49,45 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
     let cases = [
         ("Dummy", "Dummy", 1usize),
         ("Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]", "Values", 1),
-        ("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]", "Limit", 2),
+        ("Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [a::INTEGER]", "Limit", 2),
         (
-            "TopN 5 offset 1 [#0.0::INTEGER ASC NULLS FIRST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "TopN 5 offset 1 [#0.0::INTEGER ASC NULLS FIRST]\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
             "TopN",
             2,
         ),
         (
-            "Sort [#0.0::INTEGER DESC NULLS LAST]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "Sort [#0.0::INTEGER DESC NULLS LAST]\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
             "Sort",
             2,
         ),
-        ("Distinct on=[]\n  Get memory.main.t AS t #0 [a::INTEGER]", "Distinct", 2),
+        ("Distinct on=[]\n  TableScan memory.main.t AS t #0 [a::INTEGER]", "Distinct", 2),
         (
-            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
             "Aggregate",
             2,
         ),
         (
-            "GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+            "GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
             "GroupingSets",
             2,
         ),
         (
-            "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+            "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [x::INTEGER]",
             "Join",
             3,
         ),
         (
-            "CrossProduct\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+            "CrossProduct\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [y::INTEGER]",
             "CrossProduct",
             3,
         ),
         (
-            "SetOp UNION ALL #2\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+            "SetOp UNION ALL #2\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [x::INTEGER]",
             "SetOp",
             3,
         ),
         (
-            "MaterializedCte c @0 [x::INTEGER]\n  Get memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
+            "MaterializedCte c @0 [x::INTEGER]\n  TableScan memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
             "MaterializedCte",
             3,
         ),
@@ -100,35 +100,35 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
         assert_eq!(physical.root().node.name(), root_name, "{text}");
     }
     let agg_plan = Plan::parse(
-        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]",
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
     )
     .expect("agg");
     let agg_phys = plan_physical(&agg_plan, agg_plan.root()).expect("plan");
     assert!(agg_phys.root().node.downcast_ref::<Aggregate>().is_some());
 
     let join_plan = Plan::parse(
-        "Join INNER on=[]\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+        "Join INNER on=[]\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [y::INTEGER]",
     )
     .expect("join");
     let join_phys = plan_physical(&join_plan, join_plan.root()).expect("plan");
     assert!(join_phys.root().node.downcast_ref::<Join>().is_some());
 
     let cross_plan = Plan::parse(
-        "CrossProduct\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [y::INTEGER]",
+        "CrossProduct\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [y::INTEGER]",
     )
     .expect("cross");
     let cross_phys = plan_physical(&cross_plan, cross_plan.root()).expect("plan");
     assert!(cross_phys.root().node.downcast_ref::<CrossProduct>().is_some());
 
     let setop_plan = Plan::parse(
-        "SetOp UNION ALL #2\n  Get memory.main.a AS a #0 [x::INTEGER]\n  Get memory.main.b AS b #1 [x::INTEGER]",
+        "SetOp UNION ALL #2\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n  TableScan memory.main.b AS b #1 [x::INTEGER]",
     )
     .expect("setop");
     let setop_phys = plan_physical(&setop_plan, setop_plan.root()).expect("plan");
     assert!(setop_phys.root().node.downcast_ref::<SetOp>().is_some());
 
     let cte_plan = Plan::parse(
-        "MaterializedCte c @0 [x::INTEGER]\n  Get memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
+        "MaterializedCte c @0 [x::INTEGER]\n  TableScan memory.main.a AS a #1 [x::INTEGER]\n  CteScan c @0 #2 [x::INTEGER]",
     )
     .expect("cte");
     let cte_phys = plan_physical(&cte_plan, cte_plan.root()).expect("plan");
@@ -147,7 +147,7 @@ fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
 
 #[test]
 fn grouping_sets_have_a_nonnull_mask_between_keys_and_aggregate_results() {
-    let logical = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[sum(#0.1::INTEGER)::HUGEINT]\n  Get memory.main.t AS t #0 [a::INTEGER, v::INTEGER]").unwrap();
+    let logical = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[sum(#0.1::INTEGER)::HUGEINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER, v::INTEGER]").unwrap();
     let physical = plan_physical(&logical, logical.root()).unwrap();
     physical.validate(&logical).unwrap();
     let relation = physical.root().node.downcast_ref::<crate::GroupingSets>().unwrap();
@@ -160,8 +160,8 @@ fn grouping_sets_have_a_nonnull_mask_between_keys_and_aggregate_results() {
 
 #[test]
 fn lambda_expression_inside_project_plans_cleanly_with_captured_input_slot() {
-    let mut plan =
-        Plan::parse("Get memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]").expect("logical plan");
+    let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [xs::INTEGER[], k::INTEGER]")
+        .expect("logical plan");
     let scan = plan.root();
     let xs = plan.add_expression(
         ColumnExpr::new(ColumnBinding::new(0, 0)),
@@ -256,7 +256,8 @@ impl LogicalOperator for UnknownOp {
 
 #[test]
 fn unmapped_extension_operator_returns_not_implemented_before_resolving_sources() {
-    let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
+    let mut plan =
+        Plan::parse("TableScan memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
     let scan = plan.root();
     let custom = plan.add_node(UnknownOp { input: scan });
     plan.set_root(custom);
@@ -300,7 +301,8 @@ fn physical_planner_visitor_supports_extension_rules_and_empty_mode() {
     }
 
     // Empty planner disables built-in visitor dispatch.
-    let get_plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
+    let get_plan =
+        Plan::parse("TableScan memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
     let err = PhysicalPlanner::empty()
         .plan(&get_plan, get_plan.root())
         .expect_err("empty planner must reject built-in operators");
@@ -321,7 +323,8 @@ fn physical_planner_visitor_supports_extension_rules_and_empty_mode() {
 
 #[test]
 fn physical_slots_are_rejected_before_logical_optimization_or_physical_planning() {
-    let mut plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
+    let mut plan =
+        Plan::parse("TableScan memory.main.t AS t #0 [a::INTEGER]").expect("logical plan");
     plan.add_expression(InputExpr::new(0), LogicalType::Integer);
     assert!(plan.validate().is_err());
     assert!(brew_logical_planner::optimizer::optimize(&mut plan).is_err());
@@ -331,7 +334,7 @@ fn physical_slots_are_rejected_before_logical_optimization_or_physical_planning(
 #[test]
 fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     let mut plan = Plan::parse(
-        "Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Get memory.main.t AS t #0 [a::INTEGER]",
+        "Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [a::INTEGER]",
     )
     .expect("logical");
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));

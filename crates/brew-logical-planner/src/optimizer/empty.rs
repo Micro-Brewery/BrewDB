@@ -187,9 +187,9 @@ fn columns_of(plan: &mut Plan, at: NodeRef) -> Option<(u32, Slice)> {
         let matched_relation = plan.node(at);
 
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .map(|logical::TableScan { index, columns, .. }| (columns, index))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(
             pruned(concat!(
                 "Filter FALSE::BOOLEAN\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             "Values #0 [a::INTEGER, b::INTEGER] rows=[]\n"
         );
@@ -300,9 +300,10 @@ mod tests {
     #[test]
     fn a_null_predicate_is_as_empty_as_a_false_one() {
         assert_eq!(
-            pruned(
-                concat!("Filter NULL::BOOLEAN\n", "  Get memory.main.t AS t #0 [a::INTEGER]\n",)
-            ),
+            pruned(concat!(
+                "Filter NULL::BOOLEAN\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            )),
             "Values #0 [a::INTEGER] rows=[]\n"
         );
     }
@@ -311,7 +312,7 @@ mod tests {
     fn a_predicate_that_depends_on_the_row_is_left_alone() {
         let text = concat!(
             "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         assert_eq!(pruned(text), text);
     }
@@ -325,7 +326,7 @@ mod tests {
                 "Project #1 [#0.0::INTEGER AS a]\n",
                 "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
                 "    Filter FALSE::BOOLEAN\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             "Values #1 [a::INTEGER] rows=[]\n"
         );
@@ -334,13 +335,16 @@ mod tests {
     #[test]
     fn a_limit_of_no_rows_is_an_empty_relation() {
         assert_eq!(
-            pruned(concat!("Limit 0 offset 0\n", "  Get memory.main.t AS t #0 [a::INTEGER]\n",)),
+            pruned(concat!(
+                "Limit 0 offset 0\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            )),
             "Values #0 [a::INTEGER] rows=[]\n"
         );
         assert_eq!(
             pruned(concat!(
                 "TopN 0 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             "Values #0 [a::INTEGER] rows=[]\n"
         );
@@ -348,7 +352,8 @@ mod tests {
 
     #[test]
     fn a_limit_of_one_row_is_not() {
-        let text = concat!("Limit 1 offset 0\n", "  Get memory.main.t AS t #0 [a::INTEGER]\n",);
+        let text =
+            concat!("Limit 1 offset 0\n", "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",);
         assert_eq!(pruned(text), text);
     }
 
@@ -360,7 +365,7 @@ mod tests {
             pruned(concat!(
                 "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n",
                 "  Filter FALSE::BOOLEAN\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )),
             concat!(
                 "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n",
@@ -377,13 +382,13 @@ mod tests {
             pruned(concat!(
                 "Join INNER on=[]\n",
                 "  Filter FALSE::BOOLEAN\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER]\n",
-                "  Get memory.main.u AS u #1 [x::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+                "  TableScan memory.main.u AS u #1 [x::INTEGER]\n",
             )),
             concat!(
                 "Join INNER on=[]\n",
                 "  Values #0 [a::INTEGER] rows=[]\n",
-                "  Get memory.main.u AS u #1 [x::INTEGER]\n",
+                "  TableScan memory.main.u AS u #1 [x::INTEGER]\n",
             )
         );
     }
@@ -395,8 +400,8 @@ mod tests {
         let text = concat!(
             "Filter FALSE::BOOLEAN\n",
             "  Join INNER on=[]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
-            "    Get memory.main.u AS u #1 [x::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.u AS u #1 [x::INTEGER]\n",
         );
         assert_eq!(pruned(text), text);
     }
@@ -406,7 +411,7 @@ mod tests {
         let text = concat!(
             "Project #1 [#0.0::INTEGER AS a]\n",
             "  Filter FALSE::BOOLEAN\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let once = pruned(text);
         assert_eq!(pruned(&once), once);

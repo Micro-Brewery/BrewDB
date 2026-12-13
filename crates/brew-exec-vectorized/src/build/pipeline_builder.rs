@@ -1694,19 +1694,29 @@ mod tests {
             .rows_mut()
             .append_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]])
             .expect("rows");
-        let scan = "Get memory.main.t AS t #0 [x::INTEGER]";
+        let scan = "TableScan memory.main.t AS t #0 [x::INTEGER]";
         let cases = [
             (scan.to_owned(), 2),
             (format!("Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  {scan}"), 1),
             (format!("Project #1 [#0.0::INTEGER AS x]\n  {scan}"), 2),
-            (format!("Join INNER on=[]\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+            (
+                format!(
+                    "Join INNER on=[]\n  {scan}\n  TableScan memory.main.t AS t #1 [x::INTEGER]"
+                ),
+                4,
+            ),
             (
                 format!(
                     "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {scan}"
                 ),
                 2,
             ),
-            (format!("SetOp UNION ALL #2\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+            (
+                format!(
+                    "SetOp UNION ALL #2\n  {scan}\n  TableScan memory.main.t AS t #1 [x::INTEGER]"
+                ),
+                4,
+            ),
             (
                 format!(
                     "MaterializedCte c @0 [x::INTEGER]\n  {scan}\n  CteScan c @0 #2 [x::INTEGER]"
@@ -1856,7 +1866,7 @@ mod tests {
         capabilities: Option<ExecutionCapabilities>,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
-        let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [x::INTEGER]")?;
+        let plan = Plan::parse("Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [x::INTEGER]")?;
         let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
@@ -1979,7 +1989,7 @@ mod tests {
 
     #[test]
     fn scan_project_and_stream_filter_share_only_immutable_configuration() {
-        let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    Get memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
+        let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    TableScan memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
         let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog

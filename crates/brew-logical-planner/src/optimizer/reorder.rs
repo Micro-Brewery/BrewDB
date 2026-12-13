@@ -296,7 +296,7 @@ mod tests {
     fn filtered(predicate: &str) -> Plan {
         let text = format!(
             "Filter {predicate}\n  \
-             Get memory.main.nation AS nation #0 [n_nationkey::BIGINT, n_comment::VARCHAR]\n"
+             TableScan memory.main.nation AS nation #0 [n_nationkey::BIGINT, n_comment::VARCHAR]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }

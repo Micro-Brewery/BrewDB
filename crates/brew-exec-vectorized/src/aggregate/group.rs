@@ -9677,7 +9677,7 @@ mod tests {
     /// that is three lines instead of thirty of arena building and because it is the notation a plan
     /// dump already uses.
     fn parsed(text: &str) -> Plan {
-        Plan::parse(&format!("{text}\n  Get memory.main.t AS t #0 [x::INTEGER]"))
+        Plan::parse(&format!("{text}\n  TableScan memory.main.t AS t #0 [x::INTEGER]"))
             .expect("a plan this crate's own notation describes")
     }
 
@@ -9762,7 +9762,7 @@ mod tests {
     fn radix_bigint_distinct_counts_across_instances_and_skips_nulls() {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::BIGINT)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [x::BIGINT]",
+            "  TableScan memory.main.t AS t #0 [x::BIGINT]",
         ))
         .expect("a distinct count plan");
         let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
@@ -9792,7 +9792,7 @@ mod tests {
     fn radix_bigint_distinct_answers_zero_without_input() {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::BIGINT)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [x::BIGINT]",
+            "  TableScan memory.main.t AS t #0 [x::BIGINT]",
         ))
         .expect("a distinct count plan");
         let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
@@ -10251,7 +10251,7 @@ mod tests {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::INTEGER)::BIGINT, ",
             "count(DISTINCT #0.2::VARCHAR)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [g::INTEGER, x::INTEGER, s::VARCHAR]",
+            "  TableScan memory.main.t AS t #0 [g::INTEGER, x::INTEGER, s::VARCHAR]",
         ))
         .expect("two distinct counts by a group");
         let schema = Schema::numbered(
@@ -10788,7 +10788,7 @@ mod tests {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::BIGINT, #0.1::VARCHAR] ",
             "aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
+            "  TableScan memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
         ))
         .expect("a two-key count plan");
         let schema = Schema::numbered(
@@ -10865,7 +10865,7 @@ mod tests {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR, #0.1::VARCHAR] ",
             "aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR]",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR]",
         ))
         .expect("a two-key count plan");
         let schema = Schema::numbered(
@@ -10976,7 +10976,7 @@ mod tests {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::BIGINT, #0.1::VARCHAR] ",
             "aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
+            "  TableScan memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
         ))
         .expect("a two-key count plan");
         let schema = Schema::numbered(
@@ -11037,7 +11037,7 @@ mod tests {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::BIGINT, #0.1::BIGINT, #0.2::VARCHAR] ",
             "aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [x::BIGINT, m::BIGINT, y::VARCHAR]",
+            "  TableScan memory.main.t AS t #0 [x::BIGINT, m::BIGINT, y::VARCHAR]",
         ))
         .expect("a three-key count plan");
         let schema = Schema::numbered(

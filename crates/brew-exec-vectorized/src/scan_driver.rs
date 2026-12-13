@@ -114,8 +114,8 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     }
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
-        let logical::Get { catalog, schema, table, .. } =
-            self.plan.node(scan_node).downcast_ref::<logical::Get>().copied()?;
+        let logical::TableScan { catalog, schema, table, .. } =
+            self.plan.node(scan_node).downcast_ref::<logical::TableScan>().copied()?;
         self.resolver
             .resolve_table(
                 self.plan.string(catalog),
@@ -245,7 +245,7 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     }
 }
 
-/// The filter right above the `Get` at `node`, if there is one, which the scan is built from so
+/// The filter right above the `TableScan` at `node`, if there is one, which the scan is built from so
 /// that the vectorized engine skips the parts its zone maps rule out.
 fn filtered(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
     parent(plan, plan.root(), node).filter(|&p| plan.node(p).is::<logical::Filter>())
@@ -353,7 +353,7 @@ mod tests {
         let resolver = TestCatalog(&store);
         let plan = Plan::parse(
             "Filter (#0.0::INTEGER > 10::INTEGER)::BOOLEAN\n  \
-             Get memory.main.items AS items #0 [id::INTEGER, label::VARCHAR]",
+             TableScan memory.main.items AS items #0 [id::INTEGER, label::VARCHAR]",
         )
         .expect("parse plan");
         let scan_node = plan.node(plan.root()).inputs().next().expect("scan child");

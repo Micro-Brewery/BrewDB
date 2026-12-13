@@ -104,11 +104,11 @@ mod tests {
             fused(concat!(
                 "Limit 10 offset 0\n",
                 "  Sort [#0.1::INTEGER ASC NULLS LAST]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "TopN 10 offset 0 [#0.1::INTEGER ASC NULLS LAST]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -119,11 +119,11 @@ mod tests {
             fused(concat!(
                 "Limit 5 offset 20\n",
                 "  Sort [#0.0::INTEGER DESC NULLS FIRST, #0.1::INTEGER ASC NULLS LAST]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "TopN 5 offset 20 [#0.0::INTEGER DESC NULLS FIRST, #0.1::INTEGER ASC NULLS LAST]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -133,7 +133,7 @@ mod tests {
         let text = concat!(
             "Limit ALL offset 4\n",
             "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(fused(text), text);
     }
@@ -143,7 +143,7 @@ mod tests {
         let text = concat!(
             "Limit 10 offset 0\n",
             "  Distinct on=[]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(fused(text), text);
     }
@@ -152,7 +152,7 @@ mod tests {
     fn a_sort_with_no_limit_over_it_is_still_a_sort() {
         let text = concat!(
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(fused(text), text);
     }
@@ -162,7 +162,7 @@ mod tests {
         let text = concat!(
             "Limit 3 offset 1\n",
             "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         let once = fused(text);
         assert_eq!(fused(&once), once);

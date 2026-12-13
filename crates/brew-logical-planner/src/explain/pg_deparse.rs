@@ -114,8 +114,8 @@ impl Names {
         {
             let matched_relation = plan.node(at);
 
-            if let Some(logical::Get { table, alias, index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            if let Some(logical::TableScan { table, alias, index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 {
                     let name = if plan.string(alias).is_empty() { table } else { alias };

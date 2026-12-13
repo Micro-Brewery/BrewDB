@@ -37,7 +37,7 @@ fn default_pipeline_matches_passes_and_supports_custom_rules_and_toggles() -> Re
     assert!(pipeline.insert_before("unused_columns", custom));
     assert!(pipeline.rule_names().contains(&"custom_probe_rule"));
 
-    let text = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.0::INTEGER > \"+\"(1::INTEGER, 2::INTEGER)::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+    let text = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.0::INTEGER > \"+\"(1::INTEGER, 2::INTEGER)::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
     let mut via_pipeline = Plan::parse(text)?;
     let mut via_optimize = Plan::parse(text)?;
 
@@ -59,7 +59,7 @@ fn default_pipeline_matches_passes_and_supports_custom_rules_and_toggles() -> Re
 
 #[test]
 fn plan_annotations_isolate_statistics_and_layout_hints() -> Result<()> {
-    let text = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+    let text = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
     let mut plan = Plan::parse(text)?;
 
     let root = plan.root();

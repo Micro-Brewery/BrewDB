@@ -88,7 +88,8 @@ impl Pair {
             .flatten()
             .map(|value| value.to_string())
             .collect::<String>();
-        let scan = plan.lines().find(|line| line.trim_start().starts_with("Get ")).expect("a scan");
+        let scan =
+            plan.lines().find(|line| line.trim_start().starts_with("TableScan ")).expect("a scan");
         scan.ends_with("[0 rows, 0s wall]")
     }
 }

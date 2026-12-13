@@ -533,7 +533,7 @@ pub fn why(plan: &Plan, at: NodeRef, context: &Context) -> Option<Why> {
                 let scan = stored(plan, parent);
                 Some(if scan == parent && matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                     Why::NeverRead
-                } else if let Some(get) = plan.node(scan).downcast_ref::<logical::Get>() {
+                } else if let Some(get) = plan.node(scan).downcast_ref::<logical::TableScan>() {
                     Why::Narrow {
                         width: width(plan, get.columns),
                         narrow: context.sizes().narrow_bytes,
@@ -624,8 +624,8 @@ fn rewrite(
 /// The child's side of a join's one equality as a `BIGINT`, for a join that finds its parent by
 /// key. A key of a type that does not fit one is not a key an identity map can hold.
 fn child_key(plan: &mut Plan, parent: NodeRef, conditions: Slice) -> Option<ExprRef> {
-    let logical::Get { index, .. } =
-        (plan.node(stored(plan, parent))).downcast_ref::<logical::Get>().copied()?;
+    let logical::TableScan { index, .. } =
+        (plan.node(stored(plan, parent))).downcast_ref::<logical::TableScan>().copied()?;
     let &[condition] = plan.expr_list(conditions) else { return None };
     let &CompareExpr { op: CompareOp::Equal, left, right } =
         plan.expr_as::<CompareExpr>(condition)?
@@ -844,8 +844,12 @@ fn matched(
     // under nothing but filters. See the note at the top about what a filter here means.
     let scan = stored(plan, parent);
     let filtered = scan != parent;
-    let Some(logical::Get { table: parent_name, index: parent_index, columns: projected, .. }) =
-        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan {
+        table: parent_name,
+        index: parent_index,
+        columns: projected,
+        ..
+    }) = (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
     else {
         return Err(Why::ParentNotStored);
     };
@@ -869,8 +873,8 @@ fn matched(
     let stored = scan_under(plan, child, child_index);
     let named =
         stored.or_else(|| get_under(plan, child, child_index)).ok_or(Why::ChildNotStored)?;
-    let Some(logical::Get { table: child_name, columns: child_columns, .. }) =
-        (plan.node(named)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { table: child_name, columns: child_columns, .. }) =
+        (plan.node(named)).downcast_ref::<logical::TableScan>().copied()
     else {
         return Err(Why::ChildNotStored);
     };
@@ -910,8 +914,8 @@ fn get_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     let mut stack = vec![at];
     while let Some(node) = stack.pop() {
         {
-            if let Some(logical::Get { index: found, .. }) =
-                (plan.node(node)).downcast_ref::<logical::Get>().copied()
+            if let Some(logical::TableScan { index: found, .. }) =
+                (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
                 && (found == index)
             {
                 return Some(node);
@@ -1037,8 +1041,8 @@ fn scan_under(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (found == index)
         {
             Some(at)
@@ -1077,8 +1081,8 @@ fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             found == index
         } else if let Some((input,)) = matched_relation
@@ -1121,8 +1125,8 @@ fn valued(plan: &Plan, at: NodeRef, index: u32) -> bool {
 /// A scan that already produces one is read rather than widened, because two columns of that name
 /// would be two spellings of the same thing and the reader answers the last of them.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    let logical::Get { index, columns, .. } =
-        (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
+    let logical::TableScan { index, columns, .. } =
+        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name == FILE_ROW_NUMBER) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -1131,8 +1135,8 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
     let widened = plan.add_fields(&fields);
     {
-        if let Some(logical::Get { columns, .. }) =
-            (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+        if let Some(logical::TableScan { columns, .. }) =
+            (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
         {
             *columns = widened
         } else {
@@ -1178,8 +1182,8 @@ mod tests {
         let text = format!(
             "Project #2 [#0.0::BIGINT AS k]\n  \
              Join {kind} on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n    \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n    \
-             Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n"
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n    \
+             TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }
@@ -1208,10 +1212,10 @@ mod tests {
         let text = format!(
             "Project #3 [#0.0::BIGINT AS k]\n  \
              Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n    \
-             Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n    \
+             TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n    \
              Join INNER on=[(#2.0::BIGINT = #0.1::BIGINT)::BOOLEAN] build={side}\n      \
-             Get memory.main.part AS part #2 [p_partkey::BIGINT]\n      \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_partkey::BIGINT]\n"
+             TableScan memory.main.part AS part #2 [p_partkey::BIGINT]\n      \
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_partkey::BIGINT]\n"
         );
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }
@@ -1245,10 +1249,10 @@ mod tests {
     fn a_child_on_the_side_an_outer_join_pads_does_not() {
         let text = "Project #3 [#0.0::BIGINT AS k]\n  \
              Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n    \
-             Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n    \
+             TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n    \
              Join LEFT on=[(#2.0::BIGINT = #0.1::BIGINT)::BOOLEAN]\n      \
-             Get memory.main.part AS part #2 [p_partkey::BIGINT]\n      \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_partkey::BIGINT]\n";
+             TableScan memory.main.part AS part #2 [p_partkey::BIGINT]\n      \
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_partkey::BIGINT]\n";
         let mut plan = Plan::parse(text).unwrap_or_else(|error| panic!("{text}: {error}"));
         let context = context(1_500_000);
         let text = rewritten(&mut plan, &context);
@@ -1269,9 +1273,9 @@ mod tests {
             let text = format!(
                 "Project #2 [#0.0::BIGINT AS k]\n  \
                  Join {kind} on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n    \
-                 Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n    \
+                 TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n    \
                  Filter (#1.1::VARCHAR = 'F'::VARCHAR)::BOOLEAN\n      \
-                 Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderstatus::VARCHAR]\n"
+                 TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderstatus::VARCHAR]\n"
             );
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
         };
@@ -1298,8 +1302,8 @@ mod tests {
         let text = format!(
             "Project #2 [#0.0::BIGINT AS k]\n  \
              Join INNER on=[{on}]\n    \
-             Get memory.main.lineitem AS lineitem #0 [l_partkey::BIGINT, l_suppkey::BIGINT]\n    \
-             Get memory.main.partsupp AS partsupp #1 \
+             TableScan memory.main.lineitem AS lineitem #0 [l_partkey::BIGINT, l_suppkey::BIGINT]\n    \
+             TableScan memory.main.partsupp AS partsupp #1 \
              [ps_partkey::BIGINT, ps_suppkey::BIGINT, ps_supplycost::DOUBLE]\n"
         );
         let plan =
@@ -1425,8 +1429,8 @@ mod tests {
                 }
             })
             .expect("the join is still a join of some kind");
-        let Some(logical::Get { table, .. }) =
-            (plan.node(found)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { table, .. }) =
+            (plan.node(found)).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("the child is not a scan");
         };
@@ -1457,8 +1461,8 @@ mod tests {
     #[test]
     fn a_join_at_the_root_is_left_alone_because_the_row_id_would_be_in_the_answer() {
         let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n  \
-             Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n  \
+             TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
         let mut plan = Plan::parse(text).expect("the plan parses");
         let text = rewritten(&mut plan, &context(1_500_000));
         assert!(!text.contains("LinkJoin"), "the answer grew a column:\n{text}");
@@ -1487,7 +1491,9 @@ mod tests {
         };
         let scan = (0..u32::try_from(plan.node_count()).expect("a small plan"))
             .find(|&node| {
-                plan.node(node).downcast_ref::<logical::Get>().is_some_and(|get| get.index == 0)
+                plan.node(node)
+                    .downcast_ref::<logical::TableScan>()
+                    .is_some_and(|get| get.index == 0)
             })
             .expect("the child scan is in the plan");
         // The shape a pass leaves behind when it decides the join was not needed: the old
@@ -1624,8 +1630,8 @@ mod tests {
         // The failure mode section 6.7 names outright: without this sentence, a join declined for
         // the shape of the plan above it reads exactly like a join over a relationship nobody has.
         let text = "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n  \
-             Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n  \
+             TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
         let mut plan = Plan::parse(text).expect("the plan parses");
         let context = context(1_500_000);
         rewritten(&mut plan, &context);

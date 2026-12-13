@@ -1864,7 +1864,7 @@ mod tests {
         let inner = " ".repeat(depth);
         let deeper = " ".repeat(depth + 2);
         let text = format!(
-            "DependentJoin SINGLE on=[]\n  Get memory.main.outer AS o #0 [k::INTEGER]\n{above}{inner}Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n{deeper}Get memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n"
+            "DependentJoin SINGLE on=[]\n  TableScan memory.main.outer AS o #0 [k::INTEGER]\n{above}{inner}Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n{deeper}TableScan memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n"
         );
         Plan::parse(&text).expect("a correlated plan")
     }
@@ -2042,7 +2042,7 @@ mod tests {
     /// Nothing under it and no inner table, so it does not fit the shape `correlated` builds.
     fn correlated_values(rows: &str) -> Plan {
         let text = format!(
-            "DependentJoin INNER on=[]\n  Get memory.main.outer AS o #0 [k::INTEGER]\n  Values #1 [col0::INTEGER] rows=[{rows}]\n"
+            "DependentJoin INNER on=[]\n  TableScan memory.main.outer AS o #0 [k::INTEGER]\n  Values #1 [col0::INTEGER] rows=[{rows}]\n"
         );
         Plan::parse(&text).expect("a correlated plan")
     }
@@ -2086,16 +2086,16 @@ mod tests {
     /// last line it was given and a set operation has two last lines.
     fn correlated_set(kind: &str, right: &str) -> Plan {
         let text = format!(
-            "DependentJoin SINGLE on=[]\n  Get memory.main.outer AS o #0 [k::INTEGER]\n  SetOp {kind} #4\n    Project #2 [#1.1::INTEGER AS value]\n      Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n        Get memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n{right}"
+            "DependentJoin SINGLE on=[]\n  TableScan memory.main.outer AS o #0 [k::INTEGER]\n  SetOp {kind} #4\n    Project #2 [#1.1::INTEGER AS value]\n      Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n        TableScan memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n{right}"
         );
         Plan::parse(&text).expect("a correlated set operation")
     }
 
     /// A right side that asks nothing about the outer row, which is the common way to write one.
-    const PLAIN: &str = "    Project #3 [#5.1::INTEGER AS value]\n      Get memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
+    const PLAIN: &str = "    Project #3 [#5.1::INTEGER AS value]\n      TableScan memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
 
     /// A right side correlated the same way the left one is.
-    const ALSO: &str = "    Project #3 [#5.1::INTEGER AS value]\n      Filter (#5.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n        Get memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
+    const ALSO: &str = "    Project #3 [#5.1::INTEGER AS value]\n      Filter (#5.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n        TableScan memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
 
     #[test]
     fn a_union_inside_the_subquery_carries_the_domain_out_of_both_sides() {
@@ -2145,16 +2145,16 @@ mod tests {
     /// shared fixture and both are given.
     fn correlated_join(kind: &str, left: &str, right: &str) -> Plan {
         let text = format!(
-            "DependentJoin SINGLE on=[]\n  Get memory.main.outer AS o #0 [k::INTEGER]\n  Join {kind} on=[(#1.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n{left}{right}"
+            "DependentJoin SINGLE on=[]\n  TableScan memory.main.outer AS o #0 [k::INTEGER]\n  Join {kind} on=[(#1.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n{left}{right}"
         );
         Plan::parse(&text).expect("a correlated join")
     }
 
     /// A side that reads the outer row, written at the depth a join's child sits at.
-    const READS: &str = "    Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n      Get memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n";
+    const READS: &str = "    Filter (#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN\n      TableScan memory.main.inner AS i #1 [k::INTEGER, value::INTEGER]\n";
 
     /// A side that asks nothing about the outer row.
-    const QUIET: &str = "    Get memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
+    const QUIET: &str = "    TableScan memory.main.other AS u #5 [k::INTEGER, value::INTEGER]\n";
 
     #[test]
     fn a_right_join_puts_the_domain_on_the_side_it_preserves() {

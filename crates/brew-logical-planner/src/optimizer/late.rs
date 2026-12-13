@@ -196,8 +196,8 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 },
                 span,
             )
-        } else if let Some(logical::Get { catalog, schema, table, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        } else if let Some(logical::TableScan { catalog, schema, table, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             plan.add_node_at(
                 logical::TableFetch {
@@ -289,12 +289,12 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         Some(binding)
     };
 
-    // Collect every candidate path from `join_root` through inner joins/filters/projects to a Get.
+    // Collect every candidate path from `join_root` through inner joins/filters/projects to a TableScan.
     let mut paths: Vec<Vec<NodeRef>> = Vec::new();
     let mut stack: Vec<(NodeRef, Vec<NodeRef>)> = vec![(join_root, vec![join_root])];
     while let Some((node, path)) = stack.pop() {
         let rel = plan.node(node);
-        if rel.is::<logical::Get>() {
+        if rel.is::<logical::TableScan>() {
             paths.push(path);
         } else if let Some(logical::Join { left, right, kind: JoinKind::Inner, .. }) =
             rel.downcast_ref::<logical::Join>().copied()
@@ -330,11 +330,12 @@ fn fetch_through_joins(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         }
     }
 
-    // Evaluate each candidate Get path and pick the first one with enough deferrable wide columns.
+    // Evaluate each candidate TableScan path and pick the first one with enough deferrable wide columns.
     for path in paths {
         let scan = *path.last()?;
-        let logical::Get { index: scan_idx, catalog, schema, table, columns: scan_cols, .. } =
-            plan.node(scan).downcast_ref::<logical::Get>().copied()?;
+        let logical::TableScan {
+            index: scan_idx, catalog, schema, table, columns: scan_cols, ..
+        } = plan.node(scan).downcast_ref::<logical::TableScan>().copied()?;
         let scan_fields = plan.field_list(scan_cols).to_vec();
         if scan_fields.iter().any(|f| f.name == FILE_ROW_NUMBER) {
             continue;
@@ -555,9 +556,9 @@ fn file_index(plan: &Plan, scan: NodeRef) -> Option<u32> {
             .map(|logical::TableFunction { index, .. }| (index,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::Get>()
+                    .downcast_ref::<logical::TableScan>()
                     .copied()
-                    .map(|logical::Get { index, .. }| (index,))
+                    .map(|logical::TableScan { index, .. }| (index,))
             })
         {
             Some(index)
@@ -578,9 +579,9 @@ fn file_width(plan: &Plan, scan: NodeRef) -> Option<usize> {
             .map(|logical::TableFunction { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::Get>()
+                    .downcast_ref::<logical::TableScan>()
                     .copied()
-                    .map(|logical::Get { columns, .. }| (columns,))
+                    .map(|logical::TableScan { columns, .. }| (columns,))
             })
         {
             Some(
@@ -728,9 +729,9 @@ fn fields(plan: &mut Plan, scan: NodeRef, columns: &[u32]) -> Slice {
             .map(|logical::TableFunction { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
-                    .downcast_ref::<logical::Get>()
+                    .downcast_ref::<logical::TableScan>()
                     .copied()
-                    .map(|logical::Get { columns, .. }| (columns,))
+                    .map(|logical::TableScan { columns, .. }| (columns,))
             })
         {
             plan.field_list(columns).to_vec()
@@ -756,7 +757,7 @@ fn chain(plan: &Plan, at: NodeRef) -> Option<Vec<NodeRef>> {
             let matched_relation = plan.node(node);
 
             if (matched_relation.is::<logical::TableFunction>())
-                || (matched_relation.is::<logical::Get>())
+                || (matched_relation.is::<logical::TableScan>())
             {
                 return Some(found);
             } else if let Some((input,)) = matched_relation
@@ -843,9 +844,9 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
                 .map(|logical::TableFunction { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
-                        .downcast_ref::<logical::Get>()
+                        .downcast_ref::<logical::TableScan>()
                         .copied()
-                        .map(|logical::Get { index, .. }| (index,))
+                        .map(|logical::TableScan { index, .. }| (index,))
                 })
             {
                 {
@@ -867,8 +868,8 @@ fn file_columns(plan: &Plan, chain: &[NodeRef], exprs: &[u32]) -> Option<Vec<u32
 /// Nothing when the scan is not a single file `read_parquet`, or when it already produces a column
 /// of that name, since the reader reads the last column being called that as the one it counted.
 fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
-    if let Some(logical::Get { index, columns, .. }) =
-        (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+    if let Some(logical::TableScan { index, columns, .. }) =
+        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
     {
         let mut fields = plan.field_list(columns).to_vec();
         if fields.iter().any(|field| field.name == FILE_ROW_NUMBER) {
@@ -878,8 +879,8 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = plan.add_fields(&fields);
         {
-            if let Some(logical::Get { columns, .. }) =
-                (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+            if let Some(logical::TableScan { columns, .. }) =
+                (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
             {
                 *columns = widened
             } else {
@@ -1079,7 +1080,7 @@ mod tests {
     fn a_top_n_over_a_base_table_fetches_wide_rows_after_the_limit() {
         let text = wide(&TEN, "#3.0::INTEGER ASC NULLS LAST", "").replace(
             "TableFunction read_parquet args=['hits.parquet'::VARCHAR] #1",
-            "Get memory.main.t AS t #1",
+            "TableScan memory.main.t AS t #1",
         );
         let out = deferred(&text);
         assert!(out.contains("TableFetch memory.main.t"), "{out}");
@@ -1099,17 +1100,15 @@ mod tests {
             "  Project #5 [#4.0::BIGINT AS ck, #4.1::VARCHAR AS name, #4.4::BIGINT AS rev, #4.2::VARCHAR AS addr, #4.3::VARCHAR AS comment]\n",
             "    Project #4 [#0.0::BIGINT AS c0, #0.1::VARCHAR AS c1, #0.2::VARCHAR AS c2, #0.3::VARCHAR AS c3, #1.1::BIGINT AS c4]\n",
             "      Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "        Get memory.main.customer AS customer #0 [ck::BIGINT, name::VARCHAR, addr::VARCHAR, comment::VARCHAR]\n",
-            "        Get memory.main.totals AS totals #1 [ck::BIGINT, rev::BIGINT]\n",
+            "        TableScan memory.main.customer AS customer #0 [ck::BIGINT, name::VARCHAR, addr::VARCHAR, comment::VARCHAR]\n",
+            "        TableScan memory.main.totals AS totals #1 [ck::BIGINT, rev::BIGINT]\n",
         );
         let once = deferred(text);
         assert!(once.contains("TableFetch memory.main.customer"), "{once}");
         assert!(once.contains("keep_input"), "{once}");
         assert!(once.contains("file_row_number::BIGINT"), "{once}");
         assert!(
-            once.contains(
-                "Get memory.main.customer AS customer #0 [ck::BIGINT, file_row_number::BIGINT]"
-            ),
+            once.contains("TableScan memory.main.customer AS customer #0 [ck::BIGINT, file_row_number::BIGINT]"),
             "{once}"
         );
         assert_eq!(deferred(&once), once, "rewrite must be idempotent");

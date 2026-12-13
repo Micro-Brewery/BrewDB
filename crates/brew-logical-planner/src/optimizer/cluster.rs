@@ -169,8 +169,8 @@ fn sorted(
                 let carried = plan.expr_as::<ColumnExpr>(carried)?.binding;
                 sorted(plan, input, carried, links, depth)
             }
-        } else if let Some(logical::Get { index, table, columns, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        } else if let Some(logical::TableScan { index, table, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (index == binding.table)
         {
             {
@@ -390,8 +390,8 @@ impl Fixed {
                     self.gather(plan, left, links, stats, depth);
                     self.gather(plan, right, links, stats, depth);
                 }
-            } else if let Some(logical::Get { index, table, columns, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            } else if let Some(logical::TableScan { index, table, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 {
                     let table = plan.string(table);
@@ -495,7 +495,7 @@ mod tests {
     use super::{AggregateCluster, Rule};
     use crate::optimizer::pass::{Context, Pass};
 
-    const SCAN: &str = "Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]";
+    const SCAN: &str = "TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]";
 
     fn plan(text: &str) -> Plan {
         let mut plan = Plan::parse(text).expect("a plan that parses");
@@ -582,7 +582,7 @@ mod tests {
     /// lineitem key and two columns of the order it found.
     fn joined(build: &str, groups: &str) -> String {
         format!(
-            "Aggregate #3 groups=[{groups}] aggregates=[sum(#2.1::BIGINT)::HUGEINT]\n  Join INNER on=[(#2.0::BIGINT = #1.0::BIGINT)::BOOLEAN] build={build}\n    Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_custkey::BIGINT, o_orderdate::DATE, o_shippriority::INTEGER]\n    Filter (#2.1::BIGINT > 3::BIGINT)::BOOLEAN\n      Get memory.main.lineitem AS lineitem #2 [l_orderkey::BIGINT, l_price::BIGINT]\n"
+            "Aggregate #3 groups=[{groups}] aggregates=[sum(#2.1::BIGINT)::HUGEINT]\n  Join INNER on=[(#2.0::BIGINT = #1.0::BIGINT)::BOOLEAN] build={build}\n    TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_custkey::BIGINT, o_orderdate::DATE, o_shippriority::INTEGER]\n    Filter (#2.1::BIGINT > 3::BIGINT)::BOOLEAN\n      TableScan memory.main.lineitem AS lineitem #2 [l_orderkey::BIGINT, l_price::BIGINT]\n"
         )
     }
 

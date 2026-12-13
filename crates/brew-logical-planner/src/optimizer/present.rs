@@ -126,8 +126,8 @@ fn apply(plan: &mut Plan, found: BTreeMap<NodeRef, BTreeSet<u32>>) {
     let above = filters_above(plan);
     let mut bare = BTreeMap::new();
     for (scan, columns) in found {
-        let Some(logical::Get { index, columns: fields, .. }) =
-            (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns: fields, .. }) =
+            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
         else {
             continue;
         };
@@ -189,7 +189,7 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     for at in reachable(plan) {
         if let Some(logical::Filter { input, .. }) =
             (plan.node(at)).downcast_ref::<logical::Filter>().copied()
-            && { (plan.node(input)).is::<logical::Get>() }
+            && { (plan.node(input)).is::<logical::TableScan>() }
         {
             above.insert(input, at);
         }
@@ -274,8 +274,8 @@ mod tests {
     const JOINED: &str = concat!(
         "Join INNER on=[(#0.1::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
         "  Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN\n",
-        "    Get memory.main.cast_info AS ci #0 [note::INTEGER, person_role_id::INTEGER]\n",
-        "  Get memory.main.char_name AS chn #1 [id::INTEGER]\n"
+        "    TableScan memory.main.cast_info AS ci #0 [note::INTEGER, person_role_id::INTEGER]\n",
+        "  TableScan memory.main.char_name AS chn #1 [id::INTEGER]\n"
     );
 
     const TESTED: &str = "(#0.1::INTEGER IS DISTINCT FROM NULL::INTEGER)";
@@ -307,8 +307,10 @@ mod tests {
 
     #[test]
     fn a_bare_scan_is_given_a_filter_of_its_own() {
-        let bare =
-            JOINED.replace("  Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN\n    Get", "  Get");
+        let bare = JOINED.replace(
+            "  Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN\n    TableScan",
+            "  TableScan",
+        );
         let text = run(&bare, 900_000, &mut Context::new());
         assert!(text.contains(&format!("Filter {TESTED}")), "no filter over the scan:\n{text}");
     }

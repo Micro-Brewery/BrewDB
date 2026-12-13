@@ -57,7 +57,7 @@
 //! ```text
 //! Aggregate #4 groups=[c.name, n.name] aggregates=[sum(l.price)]
 //!   Join INNER on=[c.key = o.cust]
-//!     Get customer #0
+//!     TableScan customer #0
 //!     <B>
 //! ```
 //!
@@ -66,7 +66,7 @@
 //! ```text
 //! Aggregate #4 groups=[c.name, n.name] aggregates=[sum(#5.1)]
 //!   Join INNER on=[c.key = #5.0]
-//!     Get customer #0
+//!     TableScan customer #0
 //!     Aggregate #5 groups=[o.cust] aggregates=[sum(l.price)]
 //!       <B>
 //! ```
@@ -195,7 +195,7 @@ fn split(plan: &mut Plan, at: NodeRef, stats: &Facts, links: &[Linked]) -> Optio
                     };
                     path.push(Step::Join { at: here, left: below == left });
                     padded |= kind == JoinKind::Left && below == right;
-                    let scan = { (plan.node(beside)).is::<logical::Get>() };
+                    let scan = { (plan.node(beside)).is::<logical::TableScan>() };
                     if let Some(kept) = scan
                         .then(|| worth(plan, &path, &keys, below, &side, &other, stats))
                         .flatten()
@@ -394,8 +394,8 @@ fn keyed(plan: &Plan, join: NodeRef, beside: NodeRef, keys: &[ExprRef], links: &
     else {
         return false;
     };
-    let Some(logical::Get { table, columns, index, .. }) =
-        (plan.node(beside)).downcast_ref::<logical::Get>().copied()
+    let Some(logical::TableScan { table, columns, index, .. }) =
+        (plan.node(beside)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -574,8 +574,8 @@ mod tests {
     const JOINED: &str = concat!(
         "Aggregate #3 groups=[#0.1::VARCHAR] aggregates=[sum(#1.1::DECIMAL(15,2))::DECIMAL(38,2)]\n",
         "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-        "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
-        "    Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+        "    TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
+        "    TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
     );
 
     #[test]
@@ -583,7 +583,8 @@ mod tests {
         for rows in [0, 10] {
             let mut plan = Plan::parse(JOINED).expect("plan");
             for node in 0..u32::try_from(plan.node_count()).unwrap() {
-                let Some(get) = plan.node(node).downcast_ref::<crate::plan::Get>().copied() else {
+                let Some(get) = plan.node(node).downcast_ref::<crate::plan::TableScan>().copied()
+                else {
                     continue;
                 };
                 if get.index != 1 {
@@ -592,7 +593,8 @@ mod tests {
                 let mut fields = plan.field_list(get.columns).to_vec();
                 fields[0].not_null = true;
                 let columns = plan.add_fields(&fields);
-                plan.node_mut(node).downcast_mut::<crate::plan::Get>().unwrap().columns = columns;
+                plan.node_mut(node).downcast_mut::<crate::plan::TableScan>().unwrap().columns =
+                    columns;
             }
             let mut facts = Facts::new();
             facts.record("memory", "main", "o", rows);
@@ -610,9 +612,9 @@ mod tests {
             concat!(
                 "Aggregate #3 groups=[#0.1::VARCHAR] aggregates=[sum(#4.1::DECIMAL(38,2))::DECIMAL(38,2)]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
+                "    TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
                 "    Aggregate #4 groups=[#1.0::BIGINT] aggregates=[sum(#1.1::DECIMAL(15,2))::DECIMAL(38,2)]\n",
-                "      Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+                "      TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
             )
         );
     }
@@ -628,9 +630,9 @@ mod tests {
             concat!(
                 "Aggregate #3 groups=[#0.1::VARCHAR] aggregates=[sum(#4.1::BIGINT)::BIGINT, sum(#4.2::BIGINT)::BIGINT]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
+                "    TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
                 "    Aggregate #4 groups=[#1.0::BIGINT] aggregates=[count(#1.1::DECIMAL(15,2))::BIGINT, count_star()::BIGINT]\n",
-                "      Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+                "      TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
             )
         );
     }
@@ -650,9 +652,9 @@ mod tests {
     const PADDED: &str = concat!(
         "Aggregate #3 groups=[#0.0::BIGINT] aggregates=[count(#1.1::BIGINT)::BIGINT, count_star()::BIGINT]\n",
         "  Join LEFT on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-        "    Get memory.main.c AS c #0 [k::BIGINT]\n",
+        "    TableScan memory.main.c AS c #0 [k::BIGINT]\n",
         "    Filter (#1.1::BIGINT > 5::BIGINT)::BOOLEAN\n",
-        "      Get memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
+        "      TableScan memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
     );
 
     /// What the catalog would say about `o` in `PADDED`: `rows` rows and `distinct` values of `c`.
@@ -674,10 +676,10 @@ mod tests {
             concat!(
                 "Aggregate #3 groups=[#0.0::BIGINT] aggregates=[sum(coalesce(#4.1::BIGINT, 0::BIGINT)::BIGINT)::BIGINT, sum(coalesce(#4.2::BIGINT, 1::BIGINT)::BIGINT)::BIGINT]\n",
                 "  Join LEFT on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.c AS c #0 [k::BIGINT]\n",
+                "    TableScan memory.main.c AS c #0 [k::BIGINT]\n",
                 "    Aggregate #4 groups=[#1.0::BIGINT] aggregates=[count(#1.1::BIGINT)::BIGINT, count_star()::BIGINT]\n",
                 "      Filter (#1.1::BIGINT > 5::BIGINT)::BOOLEAN\n",
-                "        Get memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
+                "        TableScan memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
             )
         );
         let once = plan.to_string();
@@ -701,10 +703,10 @@ mod tests {
             concat!(
                 "Project #3 [#0.0::BIGINT AS column0, #4.1::BIGINT AS column1, #4.2::BIGINT AS column2]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.c AS c #0 [k::BIGINT]\n",
+                "    TableScan memory.main.c AS c #0 [k::BIGINT]\n",
                 "    Aggregate #4 groups=[#1.0::BIGINT] aggregates=[count(#1.1::BIGINT)::BIGINT, count_star()::BIGINT]\n",
                 "      Filter (#1.1::BIGINT > 5::BIGINT)::BOOLEAN\n",
-                "        Get memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
+                "        TableScan memory.main.o AS o #1 [c::BIGINT, key::BIGINT]\n",
             )
         );
 
@@ -734,23 +736,23 @@ mod tests {
         let text = concat!(
             "Aggregate #4 groups=[#0.1::VARCHAR, #2.1::VARCHAR] aggregates=[max(#1.1::DECIMAL(15,2))::DECIMAL(15,2)]\n",
             "  Join INNER on=[(#0.2::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
+            "    TableScan memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
             "    Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
+            "      TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
             "      Filter (#1.1::DECIMAL(15,2) > 1.00::DECIMAL(15,2))::BOOLEAN\n",
-            "        Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+            "        TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
         );
         assert_eq!(
             pushed(text),
             concat!(
                 "Aggregate #4 groups=[#0.1::VARCHAR, #2.1::VARCHAR] aggregates=[max(#5.1::DECIMAL(15,2))::DECIMAL(15,2)]\n",
                 "  Join INNER on=[(#0.2::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
+                "    TableScan memory.main.n AS n #2 [k::INTEGER, name::VARCHAR]\n",
                 "    Join INNER on=[(#0.0::BIGINT = #5.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
+                "      TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR, n::INTEGER]\n",
                 "      Aggregate #5 groups=[#1.0::BIGINT] aggregates=[max(#1.1::DECIMAL(15,2))::DECIMAL(15,2)]\n",
                 "        Filter (#1.1::DECIMAL(15,2) > 1.00::DECIMAL(15,2))::BOOLEAN\n",
-                "          Get memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
+                "          TableScan memory.main.o AS o #1 [c::BIGINT, price::DECIMAL(15,2)]\n",
             )
         );
     }
@@ -758,8 +760,8 @@ mod tests {
     #[test]
     fn a_join_that_throws_rows_away_keeps_the_sum_above_it() {
         let filtered = JOINED.replace(
-            "    Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
-            "    Filter (#0.0::BIGINT > 5::BIGINT)::BOOLEAN\n      Get memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
+            "    TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
+            "    Filter (#0.0::BIGINT > 5::BIGINT)::BOOLEAN\n      TableScan memory.main.c AS c #0 [k::BIGINT, name::VARCHAR]\n",
         );
         assert_eq!(pushed(&filtered), filtered);
     }

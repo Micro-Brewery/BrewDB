@@ -43,7 +43,7 @@ pub struct ColumnStats {
 /// Join-key handoff spec passed from a pipeline to the scan driver.
 #[derive(Debug)]
 pub struct ScanHandoff<'a> {
-    /// The `Get` scan node identifier.
+    /// The `TableScan` scan node identifier.
     pub scan_node: NodeRef,
     /// Output column position on the scan node.
     pub column: u32,

@@ -369,7 +369,7 @@ mod tests {
     fn an_extreme_over_the_group_key_becomes_the_group_key() {
         let before = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[min(#0.0::VARCHAR)::VARCHAR, count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let after = collapsed(before);
         assert!(after.contains("Project #1"), "{after}");
@@ -384,7 +384,7 @@ mod tests {
     fn a_sum_over_the_group_key_becomes_the_key_times_its_count() {
         let before = concat!(
             "Aggregate #1 groups=[#0.1::INTEGER] aggregates=[sum(#0.1::INTEGER)::HUGEINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let after = collapsed(before);
         assert!(after.contains("Project #1"), "{after}");
@@ -396,7 +396,7 @@ mod tests {
     fn a_mean_over_the_group_key_is_the_total_over_the_count_the_accumulator_would_have_held() {
         let before = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[avg(length(#0.0::VARCHAR)::BIGINT)::DOUBLE]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let after = collapsed(before);
         assert!(after.contains("\"*\"("), "the total carries the count: {after}");
@@ -408,7 +408,7 @@ mod tests {
     fn a_count_of_an_expression_over_the_group_key_is_the_count_where_it_is_not_null() {
         let after = collapsed(concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count(length(#0.0::VARCHAR)::BIGINT)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         ));
         assert!(
             after.contains("CASE WHEN (length(#2.0::VARCHAR)::BIGINT IS DISTINCT FROM NULL::BIGINT)::BOOLEAN THEN #2.1::BIGINT ELSE 0::BIGINT END"),
@@ -421,7 +421,7 @@ mod tests {
     fn an_expression_over_the_group_key_is_run_once_per_group() {
         let before = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[max(upper(#0.0::VARCHAR)::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let after = collapsed(before);
         assert!(after.contains("Project #1 [#2.0::VARCHAR AS column0"), "{after}");
@@ -433,7 +433,7 @@ mod tests {
     fn a_constant_beside_the_key_groups_the_same_rows_and_comes_back_in_place() {
         let before = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR, 7::INTEGER] aggregates=[min(#0.0::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let after = collapsed(before);
         assert!(
@@ -447,7 +447,7 @@ mod tests {
     fn a_grouped_count_is_left_alone_because_it_is_already_the_shape_this_aims_at() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         assert_eq!(collapsed(text), text);
     }
@@ -456,7 +456,7 @@ mod tests {
     fn a_group_key_that_is_a_function_of_the_column_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[upper(#0.0::VARCHAR)::VARCHAR] aggregates=[min(#0.0::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         assert_eq!(collapsed(text), text, "two referers can share one upper case");
     }
@@ -465,7 +465,7 @@ mod tests {
     fn an_aggregate_over_a_second_column_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[min(#0.1::INTEGER)::INTEGER]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         assert_eq!(collapsed(text), text, "the group holds one a and many bs");
     }
@@ -474,7 +474,7 @@ mod tests {
     fn an_ungrouped_aggregate_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[min(#0.0::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         assert_eq!(collapsed(text), text);
     }
@@ -483,7 +483,7 @@ mod tests {
     fn a_distinct_call_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[min(DISTINCT #0.0::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         assert_eq!(collapsed(text), text);
     }
@@ -492,7 +492,7 @@ mod tests {
     fn a_sum_over_a_double_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[#0.2::DOUBLE] aggregates=[sum(#0.2::DOUBLE)::DOUBLE, count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER, c::DOUBLE]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER, c::DOUBLE]\n",
         );
         assert_eq!(collapsed(text), text, "n doubles added up is not a double times n");
     }
@@ -501,7 +501,7 @@ mod tests {
     fn running_it_twice_is_running_it_once() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[min(#0.0::VARCHAR)::VARCHAR]\n",
-            "  Get memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::INTEGER]\n",
         );
         let once = collapsed(text);
         assert_ne!(once, text);

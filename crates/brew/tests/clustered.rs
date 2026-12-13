@@ -86,7 +86,7 @@ fn scan_line(database: &Database, sql: &str) -> String {
     };
     text.lines()
         .take_while(|line| !line.is_empty())
-        .find(|line| line.contains("Get "))
+        .find(|line| line.contains("TableScan "))
         .unwrap_or_else(|| panic!("no scan on the tree:\n{text}"))
         .to_owned()
 }

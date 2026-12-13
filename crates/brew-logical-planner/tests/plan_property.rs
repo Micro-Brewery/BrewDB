@@ -130,7 +130,7 @@ fn the_generator_reaches_every_operator_and_every_expression_form() {
             "Dummy",
             "Fetch",
             "Filter",
-            "Get",
+            "TableScan",
             "Join",
             "Limit",
             "Project",
@@ -649,7 +649,7 @@ impl Generator {
                 let index = self.index();
                 let count = self.random.count(1, 3);
                 let columns = self.fields(count);
-                Box::new(logical::Get { catalog, schema, table, alias, index, columns })
+                Box::new(logical::TableScan { catalog, schema, table, alias, index, columns })
                     as Box<dyn brew_logical_planner::LogicalOperator>
             }
             2 => {

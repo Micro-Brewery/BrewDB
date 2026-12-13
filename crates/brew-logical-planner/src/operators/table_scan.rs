@@ -1,4 +1,4 @@
-//! The logical Get operator.
+//! The logical TableScan operator.
 
 use crate::operators::logical_operator::LogicalOperator;
 use crate::plan::print::{write_identifier, write_schema};
@@ -12,7 +12,7 @@ use brew_common::{Error, Result};
 /// 9.2 calls projection pushdown the difference between 20 GB and 200 MB on ClickBench, and
 /// this is the field it pushes into.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Get {
+pub struct TableScan {
     /// The catalog name.
     pub catalog: StrRef,
     /// The schema name.
@@ -27,12 +27,12 @@ pub struct Get {
     pub columns: Slice,
 }
 
-impl LogicalOperator for Get {
+impl LogicalOperator for TableScan {
     fn accept(&self, visitor: &mut dyn crate::operators::LogicalOperatorVisitor) {
-        visitor.visit_get(self);
+        visitor.visit_table_scan(self);
     }
     fn keyword(&self) -> &'static str {
-        "Get"
+        "TableScan"
     }
     fn arity(&self) -> usize {
         0
@@ -48,7 +48,7 @@ impl LogicalOperator for Get {
     }
     fn replace_inputs(&mut self, inputs: &[NodeRef]) -> Result<()> {
         if !inputs.is_empty() {
-            return Err(Error::internal("Get received an invalid input count"));
+            return Err(Error::internal("TableScan received an invalid input count"));
         }
 
         Ok(())
@@ -102,7 +102,7 @@ impl LogicalOperator for Get {
         &self,
         plan: &crate::plan::Plan,
     ) -> Vec<(crate::plan::ColumnBinding, brew_common::LogicalType)> {
-        let Get { index, columns, .. } = *self;
+        let TableScan { index, columns, .. } = *self;
 
         plan.field_list(columns)
             .iter()

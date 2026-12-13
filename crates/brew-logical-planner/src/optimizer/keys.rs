@@ -397,7 +397,7 @@ pub(crate) fn scans(plan: &Plan, at: NodeRef, stats: &Facts) -> Option<u64> {
     {
         let matched_relation = plan.node(at);
 
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::TableFunction>())
         {
             estimate::rows(plan, at, stats)
@@ -425,7 +425,7 @@ pub(crate) fn copyable(plan: &Plan, at: NodeRef) -> bool {
     {
         let matched_relation = plan.node(at);
 
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::TableFunction>())
         {
             true
@@ -503,14 +503,19 @@ pub(crate) fn copied(
     {
         let matched_relation = plan.node(at).snapshot();
 
-        if let Some(logical::Get { catalog, schema, table, alias, index, columns }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { catalog, schema, table, alias, index, columns }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             {
                 let fresh = walk::fresh_index(plan);
-                let copy =
-                    Box::new(logical::Get { catalog, schema, table, alias, index: fresh, columns })
-                        as Box<dyn crate::plan::LogicalOperator>;
+                let copy = Box::new(logical::TableScan {
+                    catalog,
+                    schema,
+                    table,
+                    alias,
+                    index: fresh,
+                    columns,
+                }) as Box<dyn crate::plan::LogicalOperator>;
                 let node = plan.add_node_at(copy, span);
                 carry(plan, index, fresh);
                 renames.push((index, fresh));
@@ -657,19 +662,19 @@ mod tests {
             pushed(concat!(
                 "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
                 "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
                 "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-                "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
             )),
             concat!(
                 "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
                 "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
                 "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
                 "    Join SEMI on=[(#2.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
-                "      Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "      TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
                 "      Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "        Get memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
+                "        TableScan memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -680,21 +685,21 @@ mod tests {
             pushed(concat!(
                 "Join SINGLE on=[(#3.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
                 "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
                 "  Project #3 [#1.0::INTEGER AS k, #1.1::BIGINT AS n]\n",
                 "    Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-                "      Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "      TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
             )),
             concat!(
                 "Join SINGLE on=[(#3.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
                 "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
                 "  Project #3 [#1.0::INTEGER AS k, #1.1::BIGINT AS n]\n",
                 "    Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
                 "      Join SEMI on=[(#2.0::INTEGER = #4.0::INTEGER)::BOOLEAN]\n",
-                "        Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "        TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
                 "        Filter (#4.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "          Get memory.main.u AS u #4 [k::INTEGER, b::INTEGER]\n",
+                "          TableScan memory.main.u AS u #4 [k::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -704,12 +709,12 @@ mod tests {
         let text = concat!(
             "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
             "    Join SEMI on=[(#2.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
-            "      Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "      TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
             "      Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "        Get memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
+            "        TableScan memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -718,9 +723,9 @@ mod tests {
     fn a_source_nothing_filters_is_refused() {
         let text = concat!(
             "Join INNER on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -730,27 +735,27 @@ mod tests {
         let text = concat!(
             "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.1::INTEGER = #4.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
             "    Filter (#4.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "      Get memory.main.u AS u #4 [k::INTEGER, c::INTEGER]\n",
+            "      TableScan memory.main.u AS u #4 [k::INTEGER, c::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(
             pushed(text),
             concat!(
                 "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.1::INTEGER = #4.0::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
                 "    Filter (#4.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "      Get memory.main.u AS u #4 [k::INTEGER, c::INTEGER]\n",
+                "      TableScan memory.main.u AS u #4 [k::INTEGER, c::INTEGER]\n",
                 "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
                 "    Join SEMI on=[(#2.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n",
-                "      Get memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
+                "      TableScan memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
                 "      Join INNER on=[(#5.1::INTEGER = #6.0::INTEGER)::BOOLEAN]\n",
-                "        Get memory.main.w AS w #5 [k::INTEGER, b::INTEGER]\n",
+                "        TableScan memory.main.w AS w #5 [k::INTEGER, b::INTEGER]\n",
                 "        Filter (#6.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "          Get memory.main.u AS u #6 [k::INTEGER, c::INTEGER]\n",
+                "          TableScan memory.main.u AS u #6 [k::INTEGER, c::INTEGER]\n",
             )
         );
     }
@@ -760,9 +765,9 @@ mod tests {
         let text = concat!(
             "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.w AS w #0 [k::INTEGER, b::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS t #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -773,9 +778,9 @@ mod tests {
             "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
             "    Aggregate #0 groups=[#4.0::INTEGER] aggregates=[]\n",
-            "      Get memory.main.u AS u #4 [k::INTEGER]\n",
+            "      TableScan memory.main.u AS u #4 [k::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -785,9 +790,9 @@ mod tests {
         let text = concat!(
             "Join RIGHT on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -797,9 +802,9 @@ mod tests {
         let text = concat!(
             "Join SINGLE on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Aggregate #1 groups=[\"+\"(#2.0::INTEGER, 1::INTEGER)::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -809,9 +814,9 @@ mod tests {
         let text = concat!(
             "Join SINGLE on=[(#1.1::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::BIGINT, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::BIGINT, b::INTEGER]\n",
             "  Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
         );
         assert_eq!(pushed(text), text);
     }
@@ -823,7 +828,7 @@ mod tests {
     /// `lineitem`. Without the push that aggregate groups every part and supplier pair a year of
     /// `lineitem` mentions; with it the semi join underneath it leaves only the pairs the two
     /// hundred thousand restricted `partsupp` rows will ask about. The source the pass has to find
-    /// is the semi join, not the `Get` beneath it: the `Get` is all eight million rows and would
+    /// is the semi join, not the `TableScan` beneath it: the `TableScan` is all eight million rows and would
     /// remove nothing, and the pass reaching past it is the whole of what this test pins. The filter
     /// on `u` is given a distinct count so that it keeps one row in a hundred, which is about what
     /// `forest%` keeps of part, since the semi join is sized from it and has to come out small enough
@@ -834,14 +839,14 @@ mod tests {
             "Filter (#2.2::INTEGER > #8.0::INTEGER)::BOOLEAN\n",
             "  Join SINGLE on=[(#8.1::INTEGER = #2.0::INTEGER)::BOOLEAN, (#8.2::INTEGER = #2.1::INTEGER)::BOOLEAN]\n",
             "    Join SEMI on=[(#2.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n",
-            "      Get memory.main.w AS w #2 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
+            "      TableScan memory.main.w AS w #2 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
             "      Project #5 [#3.0::INTEGER AS k]\n",
             "        Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "          Get memory.main.u AS u #3 [k::INTEGER, c::INTEGER]\n",
+            "          TableScan memory.main.u AS u #3 [k::INTEGER, c::INTEGER]\n",
             "    Project #8 [#7.2::INTEGER AS a, #7.0::INTEGER AS k, #7.1::INTEGER AS s]\n",
             "      Aggregate #7 groups=[#6.0::INTEGER, #6.1::INTEGER] aggregates=[sum(#6.2::INTEGER)::INTEGER]\n",
             "        Filter (#6.3::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "          Get memory.main.t AS t #6 [k::INTEGER, s::INTEGER, q::INTEGER, d::INTEGER]\n",
+            "          TableScan memory.main.t AS t #6 [k::INTEGER, s::INTEGER, q::INTEGER, d::INTEGER]\n",
         );
         let mut counts = Facts::new();
         for (table, rows) in [("t", 60_000_000), ("u", 2_000_000), ("w", 8_000_000)] {
@@ -856,20 +861,20 @@ mod tests {
                 "Filter (#2.2::INTEGER > #8.0::INTEGER)::BOOLEAN\n",
                 "  Join SINGLE on=[(#8.1::INTEGER = #2.0::INTEGER)::BOOLEAN, (#8.2::INTEGER = #2.1::INTEGER)::BOOLEAN]\n",
                 "    Join SEMI on=[(#2.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n",
-                "      Get memory.main.w AS w #2 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
+                "      TableScan memory.main.w AS w #2 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
                 "      Project #5 [#3.0::INTEGER AS k]\n",
                 "        Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "          Get memory.main.u AS u #3 [k::INTEGER, c::INTEGER]\n",
+                "          TableScan memory.main.u AS u #3 [k::INTEGER, c::INTEGER]\n",
                 "    Project #8 [#7.2::INTEGER AS a, #7.0::INTEGER AS k, #7.1::INTEGER AS s]\n",
                 "      Aggregate #7 groups=[#6.0::INTEGER, #6.1::INTEGER] aggregates=[sum(#6.2::INTEGER)::INTEGER]\n",
                 "        Join SEMI on=[(#6.0::INTEGER = #9.0::INTEGER)::BOOLEAN, (#6.1::INTEGER = #9.1::INTEGER)::BOOLEAN]\n",
                 "          Filter (#6.3::INTEGER > 1::INTEGER)::BOOLEAN\n",
-                "            Get memory.main.t AS t #6 [k::INTEGER, s::INTEGER, q::INTEGER, d::INTEGER]\n",
+                "            TableScan memory.main.t AS t #6 [k::INTEGER, s::INTEGER, q::INTEGER, d::INTEGER]\n",
                 "          Join SEMI on=[(#9.0::INTEGER = #11.0::INTEGER)::BOOLEAN]\n",
-                "            Get memory.main.w AS w #9 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
+                "            TableScan memory.main.w AS w #9 [k::INTEGER, s::INTEGER, q::INTEGER]\n",
                 "            Project #11 [#10.0::INTEGER AS k]\n",
                 "              Filter (#10.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "                Get memory.main.u AS u #10 [k::INTEGER, c::INTEGER]\n",
+                "                TableScan memory.main.u AS u #10 [k::INTEGER, c::INTEGER]\n",
             )
         );
     }

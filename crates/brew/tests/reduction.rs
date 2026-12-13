@@ -62,7 +62,7 @@ fn scan_of(database: &Database, table: &str, sql: &str) -> String {
     };
     text.lines()
         .take_while(|line| !line.is_empty())
-        .find(|line| line.contains("Get ") && line.contains(table))
+        .find(|line| line.contains("TableScan ") && line.contains(table))
         .unwrap_or_else(|| panic!("no scan of {table} on the tree:\n{text}"))
         .to_owned()
 }
@@ -202,7 +202,7 @@ fn a_child_with_no_link_is_reduced_through_the_parents_key_map() {
     let Value::Varchar(text) = result.value_at(0, 1) else { panic!("no plan text") };
     let line = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains("visits"))
+        .find(|line| line.contains("TableScan ") && line.contains("visits"))
         .unwrap_or_else(|| panic!("no scan of visits:\n{text}"));
     assert!(line.contains("key map kept 30 of 30000 parent keys"), "{line}");
     assert!(line.contains("[200 rows"), "the scan should hand on only the matches: {line}");

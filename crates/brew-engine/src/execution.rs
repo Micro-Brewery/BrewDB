@@ -214,14 +214,14 @@ pub(crate) fn is_cask_summary_aggregate(
             input
         }
     };
-    let Some(logical::Get {
+    let Some(logical::TableScan {
         catalog: source_catalog,
         schema,
         table,
         index: source_index,
         columns,
         ..
-    }) = (plan.node(input)).downcast_ref::<logical::Get>().copied()
+    }) = (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
     else {
         return false;
     };
@@ -456,7 +456,7 @@ pub(crate) fn built<'a>(
 pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
     if let Some(logical::Aggregate { input, .. }) =
         (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-        && { (plan.node(input)).is::<logical::Get>() }
+        && { (plan.node(input)).is::<logical::TableScan>() }
     {
         return true;
     }
@@ -481,8 +481,8 @@ pub(crate) fn columns_read_twice<'p>(
         node: NodeRef,
         found: &mut Vec<(&'p str, &'p str, &'p str, &'p str)>,
     ) {
-        if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
-            (plan.node(node)).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { catalog, schema, table, index, columns, .. }) =
+            (plan.node(node)).downcast_ref::<logical::TableScan>().copied()
         {
             let at = (plan.string(catalog), plan.string(schema), plan.string(table));
             match walked.iter().find(|(walk, _)| *walk == index) {
