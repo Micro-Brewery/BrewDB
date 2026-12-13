@@ -12,9 +12,24 @@ The database publishes the expression and table function registries together. Ea
 
 For a value-dependent schema, the binder requires arguments it can evaluate and calls the function's binding API. An extension with a fixed output schema may implement `signature` to select argument types and fields. The binder inserts casts for positional and named arguments. Deferred calls evaluate the arguments once per execution and check the instantiated schema against the declared fields before scanning. Named values follow positional values in deterministic key order.
 
+## File functions and COPY
+
+The embedding facade registers the readers from `brew-storage-file` in the instance's `FunctionSet`. A function may publish format keys alongside its SQL name and aliases. Both indexes point to one `FunctionId`. A conflict in either index rejects the entire registration. JSON variants retain distinct SQL names while the default reader owns the format keys. The engine receives the assembled registry. A private database building a Parquet mirror inherits the caller's table function snapshot.
+
+| SQL source or destination | Binding |
+| --- | --- |
+| Explicit reader or alias | Resolve the SQL declaration and call `bind_read`. |
+| File path | Try the replacement hooks, then resolve the extension in the statement's format index. |
+| `COPY FROM` | Resolve the explicit or inferred format and pass the target fields to `bind_read`. Insert still owns conversion, constraints and transaction handling. |
+| `COPY TO` | Pass the path, query fields, ordered options and session context to `bind_write`. The default implementation rejects writes. |
+
+Bindings are immutable. Planning and EXPLAIN never create or truncate output. Once the input query succeeds, the engine opens an independent writer and appends chunks. The engine still materializes the query input. On failure or cancellation it aborts the writer. A consuming finish owns its cleanup. `finish_with_result` returns the row count and optional file details for `RETURN_FILES` and `RETURN_STATS`. Existing writers can implement `finish` alone.
+
+The file writer owns partitioning, rotation and publication. By default a single file is staged and renamed after the encoder closes. An explicit `USE_TMP_FILE false` requests direct writes. Multi-file output publishes one file at a time. A later error can leave earlier published files in place.
+
 ## Logical planning
 
-`logical::TableScan` represents a catalog scan or an independent table function. A table index identifies a scan occurrence. Two occurrences can share immutable storage and have different requests. Plan cloning must isolate subsequent request edits. Correlated expansion remains a streaming operation over input rows. The plan reader accepts the old `Get` spelling for catalog scans. Printed plans do not serialize extension objects.
+`logical::TableScan` represents a catalog scan or an independent table function. A table index identifies a scan occurrence. Two occurrences can share immutable storage and have different requests. Plan cloning must isolate subsequent request edits. Correlated expansion remains a streaming operation over input rows. The plan reader accepts the old `Get` spelling for catalog scans. Printed plans do not serialize extension objects. Use `Plan::parse_with_table_functions` with the database's table snapshot and session time zone to execute a printed file plan. The reader restores the settled options, projected fields and expanded paths. Plain `Plan::parse` remains available for inspecting the text alone.
 
 The logical optimizer owns static negotiation. It moves filters to their legal inputs, then negotiates simple comparisons before join ordering. Shared producers and volatile conditions require conservative handling. A bound storage implementation classifies each eligible comparison.
 
@@ -34,7 +49,7 @@ The physical planner chooses output layout, predicate fusion, pruning and execut
 
 `TableStorage::create_scanner` and `create_writer` are the read and write entry points. `TableFunctionStorage` adapts an extension to a read-only relation. `TableScanner::prepare` receives execution hints. Workers use local cursors and propagate cancellation and scan errors. Cask retains its specialized reads, runtime pruning and late materialization. Integer series can generate a range of rows directly. Lateral series retain their position across vector boundaries. Each batch gathers the parent columns by row position and appends the series values and optional ordinals as signed 64-bit columns. Ordinality restarts for each parent.
 
-File readers share format declarations, argument handling and file binding. `FileBinding::prepare` discovers files and virtual columns. `finish` resolves fields and statistics and constructs the file relation. SQL binding also handles path replacement, catalog names, aliases and applicable Cask mirrors. CSV, JSON and Parquet decoding stays in the format implementations. File contents and Parquet metadata functions can avoid fetching unrequested payloads. Session metadata is evaluated with the executing statement's services.
+File readers share format declarations, argument handling and file binding. `FileBinding::prepare` discovers files and virtual columns. `finish` resolves fields and statistics and constructs the file relation. SQL binding also handles path replacement, catalog names, aliases and applicable Cask mirrors. The optional `FileAccess` interface supplies partition scheduling, row numbers and late reads. The optimizer and executor do not downcast to a concrete file relation. `brew-formats` shares decoder and partition work between SQL storage and standalone readers. CSV, JSON and Parquet decoding stays in the format implementations. File contents and Parquet metadata functions can avoid fetching unrequested payloads. Session metadata is evaluated with the executing statement's services.
 
 ## Storage snapshots and row visibility
 

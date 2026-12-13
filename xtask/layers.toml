@@ -121,7 +121,7 @@ brew-pgtypes = brew-vector
 brew-physical-planner = brew-pgtypes
 brew-exec-vectorized = brew-parser, brew-catalog, brew-pgtypes
 brew-exec-compiled = brew-catalog, brew-logical-planner, brew-pgtypes
-brew-engine = brew-pgtypes, brew-storage-cask, brew-storage-file
+brew-engine = brew-pgtypes, brew-storage-cask, brew-storage-file, brew-formats
 brew = brew-parser, brew-parser-duckdb, brew-pgtypes, brew-formats, brew-exec-compiled, brew-logical-planner
 brew-protocol-pg = brew-functions
 

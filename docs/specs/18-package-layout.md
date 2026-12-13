@@ -46,7 +46,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-arrow` (rank 2) owns Arrow arrays, schemas and record batches. It converts vectors without depending on file formats. The engine and `brew_formats::arrow` expose the same types.
 
-`brew-formats` (rank 4) provides external file format readers, writers and table functions. It has no dependency on the execution engine.
+`brew-formats` (rank 4) provides codecs, shared decoding work and standalone readers. It has no dependency on the execution engine or file storage.
+
+`brew-storage-file` (rank 5) registers file functions and binds them to immutable read or write targets. It owns file discovery, SQL options, scan requests and output publication.
 
 **Logical and physical planning (Ranks 5 to 12).**
 
@@ -62,9 +64,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 **Engine, embedding, clients, and network protocols (Ranks 16 to 20).**
 
-`brew-engine` (rank 16), database instance ownership, session state, function/storage/format assembly, `CompiledHost` scan bridge, and execution backend routing.
+`brew-engine` (rank 16), database instance ownership, session state, execution of bound storage operations, `CompiledHost` scan bridge, and execution backend routing.
 
-`brew` (rank 17), the stable Rust embedding facade (`Database`, `Connection`, `Prepared`, `Appender`, `QueryResult`).
+`brew` (rank 17), the composition root for file functions and Cask and the stable Rust embedding facade (`Database`, `Connection`, `Prepared`, `Appender`, `QueryResult`).
 
 `brew-ffi` (rank 19), C FFI surface (`libduckdb`-compatible and native C bindings).
 

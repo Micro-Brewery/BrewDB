@@ -31,7 +31,6 @@ pub use codec::{
     ParquetFormat, ReadOptions, for_write,
 };
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
@@ -46,8 +45,7 @@ use brew_functions::common::cast_in_time_zone;
 use brew_functions::kernels::json::scan;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
 use brew_storage::format::{
-    CopyFormatOptions, CsvFileReader, CsvFileSplit, CsvPartReader, Extras, FileCompression,
-    FormatInspector, FormatWriter, ParquetFileReader, ParquetMetadataKind,
+    CsvFileReader, CsvFileSplit, CsvPartReader, ParquetFileReader, ParquetMetadataKind,
 };
 pub use brew_storage::format::{
     Footers, MAIN_FILE, TYPES_SET, content_files, csv_columns, csv_types, files, is_file,
@@ -859,136 +857,6 @@ fn is_nested_type(ty: &LogicalType) -> bool {
             | LogicalType::Array(..)
             | LogicalType::Map(..)
     )
-}
-
-/// Concrete [`FormatInspector`] backed by `brew-formats`' Parquet, CSV, Hive, and JSON readers.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DefaultFormatInspector;
-
-impl FormatInspector for DefaultFormatInspector {
-    fn parquet_metadata_fields(&self, kind: ParquetMetadataKind) -> Vec<Field> {
-        PARQUET.parquet_metadata_fields(kind)
-    }
-
-    fn parquet_file_fields(&self, path: &str) -> Result<Vec<Field>> {
-        PARQUET.parquet_file_fields(path)
-    }
-
-    fn parquet_footers(&self, paths: &[String]) -> Result<Footers> {
-        PARQUET.parquet_footers(paths)
-    }
-
-    fn parquet_outline(&self, path: &str) -> Result<Footers> {
-        PARQUET.parquet_outline(path)
-    }
-
-    fn csv_given(&self, options: &[(&str, Value)]) -> Result<Given> {
-        CSV.csv_given(options)
-    }
-
-    fn csv_fields(&self, paths: &[String], given: Given) -> Result<(Vec<Field>, usize)> {
-        CSV.csv_fields(paths, given)
-    }
-
-    fn csv_file_fields(&self, path: &str, given: Given) -> Result<Vec<Field>> {
-        CSV.csv_file_fields(path, given)
-    }
-
-    fn csv_file_empty(&self, path: &str, given: Given) -> Result<bool> {
-        CSV.csv_file_empty(path, given)
-    }
-
-    fn csv_candidates(
-        &self,
-        value: &Value,
-        read: &mut dyn FnMut(&str) -> Result<LogicalType>,
-    ) -> Result<Vec<LogicalType>> {
-        CSV.csv_candidates(value, read)
-    }
-
-    fn extras(
-        &self,
-        options: &[(&str, Value)],
-        paths: &[String],
-        types: &[(String, LogicalType)],
-    ) -> Result<Extras> {
-        crate::hive::extras(options, paths, types)
-    }
-
-    fn add_extras(&self, fields: &mut Vec<Field>, extras: &Extras) -> Result<Vec<String>> {
-        crate::hive::add_extras(fields, extras)
-    }
-
-    fn json_text(&self, path: &str, compression: FileCompression) -> Result<String> {
-        JSON.json_text(path, compression)
-    }
-
-    fn open_parquet_reader(&self, path: &str) -> Result<Box<dyn ParquetFileReader>> {
-        PARQUET.open_parquet_reader(path)
-    }
-
-    fn open_csv_reader(&self, path: &str, given: Given) -> Result<Box<dyn CsvFileReader>> {
-        CSV.open_csv_reader(path, given)
-    }
-
-    fn csv_split_size(&self) -> u64 {
-        CSV.csv_split_size()
-    }
-
-    fn csv_check_agreement(
-        &self,
-        first: &str,
-        path: &str,
-        wanted: &[Field],
-        held: &[Field],
-    ) -> Result<()> {
-        CSV.csv_check_agreement(first, path, wanted, held)
-    }
-
-    fn hive_partitions(&self, path: &str) -> BTreeMap<String, String> {
-        crate::hive::partitions(path)
-    }
-
-    fn hive_value(&self, key: &str, text: &str, ty: &LogicalType) -> Result<Value> {
-        crate::hive::hive_value(key, text, ty)
-    }
-
-    fn parquet_metadata_rows(
-        &self,
-        kind: ParquetMetadataKind,
-        paths: &[String],
-        time_zone: SessionTimeZone,
-    ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
-        PARQUET.parquet_metadata_rows(kind, paths, time_zone)
-    }
-
-    fn parquet_bloom_probe(
-        &self,
-        paths: &[String],
-        column: &str,
-        probe: &Value,
-        time_zone: SessionTimeZone,
-    ) -> Result<Vec<Vec<Value>>> {
-        PARQUET.parquet_bloom_probe(paths, column, probe, time_zone)
-    }
-
-    fn open_writer(
-        &self,
-        path: &str,
-        fields: &[Field],
-        options: &CopyFormatOptions,
-        time_zone: SessionTimeZone,
-    ) -> Result<Box<dyn FormatWriter>> {
-        for_write(options).open_writer(path, fields, options, time_zone)
-    }
-
-    fn hive_encode_segment(&self, text: &str) -> String {
-        crate::hive::encode_segment(text)
-    }
-
-    fn hive_encode_value(&self, value: Option<&str>) -> String {
-        crate::hive::encode_partition_value(value)
-    }
 }
 
 #[cfg(test)]

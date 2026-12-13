@@ -25,7 +25,6 @@ brew-catalog.workspace = true
 
 [dev-dependencies]
 brew-parser-duckdb.workspace = true
-brew-formats.workspace = true
 
 [lints]
 workspace = true

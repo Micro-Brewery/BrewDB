@@ -134,6 +134,10 @@ enum Fail {
 }
 
 impl FileFormat for Fail {
+    fn kind(&self) -> brew_formats::file::FormatKind {
+        brew_formats::file::FormatKind::Csv
+    }
+
     fn name(&self) -> &'static str {
         "fail"
     }
