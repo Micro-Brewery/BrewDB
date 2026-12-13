@@ -8,7 +8,6 @@ use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use brew_common::metrics::Span;
-use brew_common::stat::Provenance;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_logical_planner::Plan;
 use brew_logical_planner::bind::{Bound, Parameters};
@@ -22,7 +21,7 @@ use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::database::*;
 use crate::execution::{
     Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors, built,
-    columns_read_twice, compile_plan, explain_codegen, finish, is_cask_summary_aggregate,
+    columns_read_twice, compile_plan, explain_codegen, finish, is_cacheable_summary_aggregate,
     is_explain, run, run_compiled, simple_cacheable,
 };
 use crate::session::*;
@@ -227,7 +226,7 @@ impl Shared {
         plan: &Plan,
         state: &DatabaseState,
     ) {
-        if !is_cask_summary_aggregate(stmt, plan, state)
+        if !is_cacheable_summary_aggregate(stmt, plan, state)
             || brew_common::notice::raised()
             || self.has_local()
         {
@@ -615,13 +614,7 @@ impl Shared {
             if let Some(rs) = state.row_storage_by_oid(table.oid()) {
                 let rows = u64::try_from(rs.rows().len()).unwrap_or(u64::MAX);
                 facts.record(&name.catalog, &name.schema, &name.table, rows);
-                let provenance = match rs.rows() {
-                    brew_storage::Rows::Memory(_) => Provenance::Sketch,
-                    brew_storage::Rows::Cask(_) => Provenance::Dictionary,
-                    brew_storage::Rows::Grown(_, _) | brew_storage::Rows::Masked(..) => {
-                        Provenance::Sketch
-                    }
-                };
+                let Some(provenance) = rs.rows().distinct_provenance() else { continue };
                 for (at, column) in table.columns().iter().enumerate() {
                     let Ok(Some(distinct)) = rs.rows().distinct_values(at) else {
                         continue;

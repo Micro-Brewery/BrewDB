@@ -35,8 +35,8 @@ use brew_catalog::{QualifiedName, TableMeta};
 use brew_common::bounds::{Bound, scale_of};
 use brew_common::value::civil_from_days;
 use brew_common::{LogicalType, Result, Width};
+use brew_storage::RowStorage;
 use brew_storage::engine::TableStorage;
-use brew_storage::{RowStorage, Rows};
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::state::DatabaseState;
@@ -122,9 +122,7 @@ fn decayed(table: &TableMeta, storage: &dyn RowStorage, depth: f64, whole: bool)
         return None;
     }
     let rows = storage.rows();
-    if matches!(rows, Rows::Memory(_)) {
-        return None;
-    }
+    let _ = rows.file()?;
     let column = clustering.partition() as usize;
     let ty = &table.columns().get(column)?.ty;
     // Measure the same chunks a scan sees, including the append buffer this checkpoint will

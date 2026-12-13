@@ -51,11 +51,11 @@ use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta, same_name
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_io::{Filesystem, RealFilesystem};
 use brew_logical_planner::bind::{Bound, Write};
+use brew_storage::RowStorageMut;
 use brew_storage::persisted::{
     Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
     scratch_path,
 };
-use brew_storage::{RowStorageMut, Rows};
 use brew_vector::Chunk;
 
 use crate::config::Config;
@@ -500,13 +500,11 @@ pub(crate) fn drifted(state: &DatabaseState, database: &str) -> BTreeSet<String>
         .stored_tables_in(database)
         .filter(|table| {
             let Some(storage) = state.row_storage_by_oid(table.oid()) else { return false };
-            let (held, tail, gone) = match storage.rows() {
-                Rows::Grown(reader, tail) => (reader.row_count(), tail.len(), 0),
-                Rows::Masked(reader, gone, tail) => {
-                    (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
-                }
-                Rows::Cask(_) | Rows::Memory(_) => return false,
-            };
+            let rows = storage.rows();
+            let Some(tail) = rows.appended_rows() else { return false };
+            let Some((reader, mask)) = rows.file() else { return false };
+            let held = reader.row_count();
+            let gone = mask.map_or(0, |gone| gone.total() + gone.patched_rows());
             let changed = storage.drift().saturating_add(tail).saturating_add(gone);
             held > 0 && changed.saturating_mul(DRIFT_SHARE) >= held.saturating_add(tail)
         })
@@ -621,10 +619,7 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
             continue;
         }
         let Ok(then) = written.row_storage(name) else { continue };
-        let reader = match then.rows() {
-            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader.clone(),
-            _ => continue,
-        };
+        let Some(reader) = then.rows().checkpoint_snapshot().cloned() else { continue };
         let drift = then.drift();
         if let Ok(storage) = state.row_storage_mut(name)
             && storage.rebind_cask(reader).is_ok()
@@ -722,10 +717,7 @@ pub(crate) fn wasted(path: &Path, state: &DatabaseState, names: &[QualifiedName]
         if rows.gone().is_some_and(|gone| gone.total() > 0) {
             return Ok(true);
         }
-        let reader = match rows {
-            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader,
-            _ => continue,
-        };
+        let Some(reader) = rows.checkpoint_snapshot() else { continue };
         let (data_and_indexes, directory) = reader.storage_footprint();
         live = live.saturating_add(data_and_indexes).saturating_add(directory);
     }
@@ -840,10 +832,7 @@ pub(crate) fn changes(state: &DatabaseState, names: &[QualifiedName]) -> BTreeMa
     names
         .iter()
         .filter_map(|name| {
-            let changed = match state.row_storage(name).ok()?.rows() {
-                Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail.len(),
-                Rows::Cask(_) | Rows::Memory(_) => return None,
-            };
+            let changed = state.row_storage(name).ok()?.rows().appended_rows()?;
             Some((name.table.clone(), changed))
         })
         .collect()
@@ -956,10 +945,7 @@ pub(crate) fn stale(
         .iter()
         .filter(|name| {
             let Ok(storage) = state.row_storage(name) else { return false };
-            let reader = match storage.rows() {
-                Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
-                Rows::Memory(_) => return false,
-            };
+            let Some((reader, _)) = storage.rows().file() else { return false };
             let Some(filed) = reader.filed() else {
                 return false;
             };

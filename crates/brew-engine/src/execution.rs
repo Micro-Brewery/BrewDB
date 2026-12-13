@@ -170,9 +170,9 @@ impl<'a> Under<'a> {
     }
 }
 
-/// Direct counts, one average, and the three Q3 aggregates over an immutable Cask table can use
+/// Direct counts, one average, and the three Q3 aggregates over an unmodified snapshot can use
 /// the cache. A filter is accepted only when its written form has no changing calls.
-pub(crate) fn is_cask_summary_aggregate(
+pub(crate) fn is_cacheable_summary_aggregate(
     stmt: &dyn SqlStatement,
     plan: &Plan,
     state: &DatabaseState,
@@ -261,7 +261,7 @@ pub(crate) fn is_cask_summary_aggregate(
     }
     let source =
         QualifiedName::new(plan.string(source_catalog), plan.string(schema), plan.string(table));
-    state.row_storage(&source).is_ok_and(|storage| storage.rows().is_cask())
+    state.row_storage(&source).is_ok_and(|storage| storage.rows().stored().is_some())
 }
 
 /// Whether the optimized plan of `ast` gives the same answer when it runs again in a later

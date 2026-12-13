@@ -485,24 +485,8 @@ pub(crate) fn live_bytes(
     let mut live = 0u64;
     for name in names {
         let Ok(storage) = state.row_storage(name) else { continue };
-        let reader = match storage.rows() {
-            Rows::Cask(reader) => reader,
-            Rows::Masked(reader, _, tail)
-                if tail.is_empty() || extended.contains_key(&name.table) =>
-            {
-                reader
-            }
-            Rows::Grown(reader, _) if extended.contains_key(&name.table) => reader,
-            _ => continue,
-        };
-        let (mut held, directory) = reader.storage_footprint();
-        // Rows gone from a table still take their space, so only the share left counts as live.
-        if let Some(gone) = storage.rows().gone() {
-            let rows = reader.row_count().max(1) as u128;
-            let left = rows.saturating_sub(gone.total() as u128);
-            held = u64::try_from(u128::from(held) * left / rows).unwrap_or(held);
-        }
-        live = live.saturating_add(held).saturating_add(directory);
+        live =
+            live.saturating_add(storage.rows().retained_bytes(extended.contains_key(&name.table)));
     }
     Ok(live)
 }

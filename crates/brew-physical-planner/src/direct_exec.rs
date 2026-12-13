@@ -2041,7 +2041,7 @@ mod tests {
                 table_name: name.to_string(),
                 schema,
                 rows: Vec::new(),
-                mem: Rows::Memory(MemoryTable::new(types)),
+                mem: Rows::from_memory(MemoryTable::new(types)),
                 guards,
                 indexes,
                 stats: EmptyStats,
@@ -2064,7 +2064,7 @@ mod tests {
                     .collect();
                 mem.append(Chunk::new(vectors).expect("valid chunk")).expect("append");
             }
-            self.mem = Rows::Memory(mem);
+            self.mem = Rows::from_memory(mem);
         }
 
         fn project_row(&self, row: &[Value], columns: &[usize]) -> Result<Chunk> {
@@ -2302,10 +2302,7 @@ mod tests {
 
     impl RowStorageMut for MockRowStorage {
         fn rows_mut(&mut self) -> &mut MemoryTable {
-            match &mut self.mem {
-                Rows::Memory(mem) => mem,
-                _ => unreachable!(),
-            }
+            self.mem.to_append().expect("mock has an append buffer")
         }
         fn append(&mut self, _: Chunk) -> Result<()> {
             Err(Error::not_implemented("mock"))
