@@ -44,7 +44,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-system-tables` (rank 4), catalog-backed virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_links`) implementing `brew-storage` system-table contracts.
 
-`brew-formats` (rank 4), standalone external file format readers, writers, table functions, and Arrow interop (`parquet/`, `csv/`, `arrow/`, `registry.rs`). Depends only on `brew-vector`, `brew-functions`, `brew-storage`, and foundation crates, with zero dependency on the execution engine.
+`brew-arrow` (rank 2) owns Arrow arrays, schemas and record batches. It converts vectors without depending on file formats. The engine and `brew_formats::arrow` expose the same types.
+
+`brew-formats` (rank 4) provides external file format readers, writers and table functions. It has no dependency on the execution engine.
 
 **Logical and physical planning (Ranks 5 to 12).**
 

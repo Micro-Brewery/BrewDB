@@ -22,6 +22,7 @@ brew-catalog = 1
 brew-pgwire = 1
 
 # Data representation, expressions, and dialects.
+brew-arrow = 2
 brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
@@ -56,6 +57,7 @@ brew-protocol-pg = 20
 
 [roles]
 brew-common = foundation
+brew-arrow = core
 brew-io = core
 brew-vector = core
 brew-parser = core

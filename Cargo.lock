@@ -66,6 +66,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "brew-arrow"
+version = "0.10.16"
+dependencies = [
+ "brew-common",
+ "brew-vector",
+]
+
+[[package]]
 name = "brew-catalog"
 version = "0.10.16"
 dependencies = [
@@ -88,6 +96,7 @@ version = "0.10.16"
 name = "brew-engine"
 version = "0.10.16"
 dependencies = [
+ "brew-arrow",
  "brew-catalog",
  "brew-common",
  "brew-exec-compiled",
@@ -165,6 +174,7 @@ dependencies = [
 name = "brew-formats"
 version = "0.10.16"
 dependencies = [
+ "brew-arrow",
  "brew-common",
  "brew-functions",
  "brew-io",

@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
+use brew_arrow::{
+    DataType as ArrowDataType, Field as ArrowField, RecordBatch, Schema as ArrowSchema,
+};
 use brew_common::metrics::Document;
 pub use brew_common::notice::Notice;
 use brew_common::{LogicalType, Memory, Origin, Reservation, Result, Session, Value};
-use brew_formats::arrow::{
-    DataType as ArrowDataType, Field as ArrowField, RecordBatch, Schema as ArrowSchema,
-};
 use brew_vector::{Chunk, Vector};
 
 /// The rows a query produced, with the names and types of its columns.

@@ -15,7 +15,7 @@
 use brew_common::{Error, LogicalType, Result};
 use brew_vector::{Data, Validity, Vector};
 
-use crate::arrow::types::DataType;
+use crate::types::DataType;
 
 /// A column of values, in Arrow's layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +295,7 @@ mod tests {
     use brew_vector::Vector;
 
     use super::{Array, DataType};
-    use crate::arrow::types::TimeUnit;
+    use crate::types::TimeUnit;
 
     fn vector(ty: LogicalType, values: &[Value]) -> Vector {
         Vector::from_values(ty, values).expect("the values are of the type")

@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-pub mod arrow;
+pub use brew_arrow as arrow;
 pub mod csv;
 pub mod file;
 pub mod hive;
