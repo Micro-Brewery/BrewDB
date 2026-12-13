@@ -27,7 +27,7 @@ use brew_functions::common::cast;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
-use brew_storage::Rows;
+use brew_storage::RowAccess;
 use brew_storage::engine::TableStorage;
 use brew_storage::format::{ParquetFileReader, default_format_inspector};
 use brew_vector::{Chunk, Data};
@@ -61,7 +61,7 @@ pub(crate) struct Fetching {
 /// Reads rows back from a catalog table after a top N selected their ordinals.
 #[derive(Debug)]
 pub(crate) struct TableFetch<'a> {
-    rows: &'a Rows,
+    rows: &'a dyn RowAccess,
     columns: Vec<usize>,
     types: Vec<LogicalType>,
     row: Prepared,
@@ -99,7 +99,8 @@ impl<'a> TableFetch<'a> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let rows = crate::cask_rows(table)
+        let rows = table
+            .row_access()
             .ok_or_else(|| Error::not_implemented("TableFetch requires CaskTable storage"))?;
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         let fetched = Schema::numbered(fields, index);

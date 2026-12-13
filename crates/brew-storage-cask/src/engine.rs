@@ -9,14 +9,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use brew_common::bounds::{Bound, Frequencies, Zones};
-use brew_common::{Clustering, ColumnFacts, Error, Field, Result, Stat, Value};
 #[cfg(test)]
 use brew_common::Provenance;
+use brew_common::bounds::{Bound, Frequencies, Zones};
+use brew_common::{Clustering, ColumnFacts, Error, Field, Result, Stat, Value};
 use brew_io::vfs::Location;
 use brew_storage::datasource::{
-    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-    ScanStatus, TableScanner,
+    LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
 use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
@@ -31,8 +30,9 @@ use brew_storage::{Probe, Range};
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::{Catalog, CaskTable, Reader, Writer};
-use brew_storage::Rows;
+use crate::cask::rows::CaskRows;
+use crate::{CaskTable, Catalog, Reader, Writer};
+use brew_storage::RowAccess;
 
 #[derive(Debug)]
 struct CaskExactAggregate {
@@ -160,7 +160,7 @@ impl RowLookup for CaskRowLookup {
 struct CaskTableScanner {
     schema: Vec<Field>,
     columns: Vec<usize>,
-    rows: Arc<Rows>,
+    rows: Arc<CaskRows>,
     next_part: Arc<AtomicUsize>,
     part_count: usize,
     limit: Option<u64>,
@@ -168,16 +168,16 @@ struct CaskTableScanner {
 }
 
 #[derive(Debug)]
-struct CaskScanCursor {
+struct ColumnarScanCursor {
     columns: Vec<usize>,
-    rows: Arc<Rows>,
+    rows: Arc<CaskRows>,
     next_part: Arc<AtomicUsize>,
     part_count: usize,
     limit: Option<u64>,
     emitted: Arc<AtomicU64>,
 }
 
-impl LocalScanCursor for CaskScanCursor {
+impl LocalScanCursor for ColumnarScanCursor {
     fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
         loop {
             if let Some(limit) = self.limit
@@ -224,8 +224,8 @@ impl TableScanner for CaskTableScanner {
             projection_pushdown: true,
             filter_pushdown: true,
             limit_pushdown: true,
-            late_materialization: true,
-            emits_row_ids: true,
+            late_materialization: self.rows.stored().is_some(),
+            emits_row_ids: self.rows.stored().is_some(),
             preserves_order: true,
         }
     }
@@ -241,7 +241,7 @@ impl TableScanner for CaskTableScanner {
     }
 
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>> {
-        Ok(Box::new(CaskScanCursor {
+        Ok(Box::new(ColumnarScanCursor {
             columns: self.columns.clone(),
             rows: Arc::clone(&self.rows),
             next_part: Arc::clone(&self.next_part),
@@ -380,49 +380,45 @@ impl TableWriter for CaskTableWriter {
 }
 
 pub(crate) fn scanner(
-        rows: &Rows,
-        fields: &[Field],
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-
-        let columns = if request.columns.is_empty() {
-            (0..fields.len()).collect()
-        } else {
-            for &col in &request.columns {
-                if col >= fields.len() {
-                    return Err(Error::invalid_input(format!(
-                        "projected column index {col} out of bounds for schema width {}",
-                        fields.len()
-                    )));
-                }
+    rows: &CaskRows,
+    fields: &[Field],
+    request: &ScanRequest,
+) -> Result<Arc<dyn TableScanner>> {
+    let columns = if request.columns.is_empty() {
+        (0..fields.len()).collect()
+    } else {
+        for &col in &request.columns {
+            if col >= fields.len() {
+                return Err(Error::invalid_input(format!(
+                    "projected column index {col} out of bounds for schema width {}",
+                    fields.len()
+                )));
             }
-            request.columns.clone()
-        };
-        let projected_schema = columns.iter().map(|&col| fields[col].clone()).collect();
-        let part_count = rows.chunk_count();
-        Ok(Arc::new(CaskTableScanner {
-            schema: projected_schema,
-            columns,
-            rows: Arc::new(rows.clone()),
-            next_part: Arc::new(AtomicUsize::new(0)),
-            part_count,
-            limit: request.limit,
-            emitted: Arc::new(AtomicU64::new(0)),
-        }))
-    }
+        }
+        request.columns.clone()
+    };
+    let projected_schema = columns.iter().map(|&col| fields[col].clone()).collect();
+    let part_count = rows.chunk_count();
+    Ok(Arc::new(CaskTableScanner {
+        schema: projected_schema,
+        columns,
+        rows: Arc::new(rows.clone()),
+        next_part: Arc::new(AtomicUsize::new(0)),
+        part_count,
+        limit: request.limit,
+        emitted: Arc::new(AtomicU64::new(0)),
+    }))
+}
 
 pub(crate) fn writer(reader: Arc<Reader>, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
-        if txn.read_only {
-            return Err(Error::invalid_input(
-                "cannot create table writer in a read-only transaction",
-            ));
-        }
-        let path = reader.path().ok_or_else(|| {
-            Error::invalid_input("Cask table has no backing file path for incremental writes")
-        })?;
-        Ok(Box::new(CaskTableWriter::new(path.to_path_buf(), reader)))
+    if txn.read_only {
+        return Err(Error::invalid_input("cannot create table writer in a read-only transaction"));
     }
-
+    let path = reader.path().ok_or_else(|| {
+        Error::invalid_input("Cask table has no backing file path for incremental writes")
+    })?;
+    Ok(Box::new(CaskTableWriter::new(path.to_path_buf(), reader)))
+}
 
 pub(crate) fn lookup(reader: Arc<Reader>) -> Arc<dyn RowLookup> {
     Arc::new(CaskRowLookup::new(reader))
@@ -435,7 +431,8 @@ pub(crate) fn aggregate(reader: Arc<Reader>) -> Arc<dyn ExactAggregate> {
 fn open_reader(reader: Arc<Reader>) -> Result<CaskTable> {
     let name = reader.table().name().to_owned();
     let generation = reader.table().generation();
-    let mut table = CaskTable::from_persisted("memory", "main", name, reader, Vec::new(), Vec::new())?;
+    let mut table =
+        CaskTable::from_persisted("memory", "main", name, reader, Vec::new(), Vec::new())?;
     table.set_revision(generation);
     Ok(table)
 }
@@ -1044,6 +1041,15 @@ mod tests {
         edited.take_rows(&[1]).expect("mask middle row");
         edited.append_row(&[Value::BigInt(40), Value::Varchar("delta".into())]).expect("append");
         assert!(edited.row_lookup().is_none());
+        assert!(!edited.capabilities().emits_row_ids);
+        assert!(
+            edited
+                .statistics()
+                .column_statistics("id")
+                .expect("statistics")
+                .distinct_count
+                .is_none()
+        );
         assert!(edited.exact_aggregate().is_none());
         let request = ScanRequest { columns: vec![0], ..Default::default() };
         let scan = edited.create_scanner(&txn, &request).expect("scan edited rows");

@@ -11,7 +11,9 @@ use brew_catalog::{
 };
 use brew_common::{Clustering, Error, Field, Result, Value};
 use brew_storage::engine::TableStorage;
-use brew_storage::persisted::{Constraints, ColumnarSnapshot, StoredForeign, StoredIndex, ViewEntry};
+use brew_storage::persisted::{
+    ColumnarSnapshot, Constraints, StoredForeign, StoredIndex, ViewEntry,
+};
 use brew_storage::{
     KeySpec, RowStorage, RowStorageMut, SystemTableContext, SystemTableProvider, TableResolver,
 };
@@ -364,16 +366,19 @@ impl DatabaseState {
     ///
     /// # Errors
     /// Returns an error if the name is taken or stored schema/constraints are invalid.
-    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+    pub(crate) fn create_snapshot_table(
+        &mut self,
+        reader: Arc<dyn ColumnarSnapshot>,
+    ) -> Result<()> {
         let database = self.catalog.base_catalog().to_string();
-        self.create_cask_table_in(&database, reader)
+        self.create_snapshot_table_in(&database, reader)
     }
 
     /// Registers a persisted Cask table in `database`'s `main` schema.
     ///
     /// # Errors
     /// Returns an error if `database` is missing, the name is taken, or stored schema is invalid.
-    pub(crate) fn create_cask_table_in(
+    pub(crate) fn create_snapshot_table_in(
         &mut self,
         database: &str,
         reader: Arc<dyn ColumnarSnapshot>,
@@ -403,16 +408,20 @@ impl DatabaseState {
     /// # Errors
     /// Returns a catalog error if the name is taken.
     #[allow(dead_code)]
-    pub(crate) fn create_cask_view(&mut self, view: &ViewEntry) -> Result<()> {
+    pub(crate) fn create_snapshot_view(&mut self, view: &ViewEntry) -> Result<()> {
         let database = self.catalog.base_catalog().to_string();
-        self.create_cask_view_in(&database, view)
+        self.create_snapshot_view_in(&database, view)
     }
 
     /// Registers a persisted Cask view in `database`'s `main` schema.
     ///
     /// # Errors
     /// Returns a catalog error if `database` is missing or the name is taken.
-    pub(crate) fn create_cask_view_in(&mut self, database: &str, view: &ViewEntry) -> Result<()> {
+    pub(crate) fn create_snapshot_view_in(
+        &mut self,
+        database: &str,
+        view: &ViewEntry,
+    ) -> Result<()> {
         let name = QualifiedName::new(database, DEFAULT_SCHEMA, view.name.clone());
         self.catalog.create_view(View::new(
             name,

@@ -4,6 +4,8 @@
 mod guard;
 mod lookup;
 mod mutate;
+pub(crate) mod rows;
+mod rows_mutate;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -13,10 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_common::{Clustering, Error, Field, IdentifierCompare, LogicalType, Result, SqlState};
 
+use crate::cask::rows::CaskRows;
 use brew_storage::MemoryTable;
+use brew_storage::RowAccess;
 use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage::points::Points;
-use brew_storage::rows::Rows;
 
 use brew_storage::key_set::{KeySpec, Seen, row_of};
 
@@ -45,7 +48,7 @@ fn duplicate_check(columns: &[Field], compare: IdentifierCompare) -> Result<()> 
     Ok(())
 }
 
-/// Brew's built-in table storage engine combining in-memory/persisted [`Rows`], uniqueness guards
+/// Brew's built-in table storage engine combining in-memory/persisted [`CaskRows`], uniqueness guards
 /// (`Seen`), and point/range/prefix lookup caches (`Points`).
 #[derive(Debug, Clone)]
 pub struct CaskTable {
@@ -58,7 +61,7 @@ pub struct CaskTable {
     guards: Vec<KeySpec>,
     /// Plain non-unique indexes for prefix and keyed lookups.
     non_unique_indexes: Vec<Vec<usize>>,
-    rows: Rows,
+    rows: CaskRows,
     /// Key sets held for each guard, built lazily on the first write that needs them.
     seen: Vec<Option<Seen>>,
     /// Monotonic revision stamped on mutations (synchronized with catalog metadata when attached).
@@ -95,7 +98,7 @@ impl CaskTable {
             clustering: None,
             guards: Vec::new(),
             non_unique_indexes: Vec::new(),
-            rows: Rows::Memory(MemoryTable::new(types)),
+            rows: CaskRows::Memory(MemoryTable::new(types)),
             seen: Vec::new(),
             revision: next_cask_revision(),
             frame: next_cask_revision(),
@@ -105,17 +108,17 @@ impl CaskTable {
         })
     }
 
-    /// Creates a [`CaskTable`] initialized with the provided [`Rows`].
+    /// Creates a [`CaskTable`] initialized with the provided [`CaskRows`].
     ///
     /// # Errors
     ///
     /// Returns a catalog error if two columns have identical names.
-    pub fn from_rows(
+    pub(crate) fn from_rows(
         catalog: impl Into<String>,
         schema: impl Into<String>,
         table: impl Into<String>,
         columns: Vec<Field>,
-        rows: Rows,
+        rows: CaskRows,
     ) -> Result<Self> {
         duplicate_check(&columns, IdentifierCompare::Exact)?;
         let clustering = rows.stored().and_then(|reader| reader.clustering().cloned());
@@ -154,7 +157,7 @@ impl CaskTable {
         let columns = reader.fields().to_vec();
         duplicate_check(&columns, IdentifierCompare::Exact)?;
         let clustering = reader.clustering().cloned();
-        let rows = Rows::of_file(reader)?;
+        let rows = CaskRows::of_file(reader)?;
         let seen = vec![None; guards.len()];
         Ok(Self {
             catalog: catalog.into(),
@@ -232,9 +235,9 @@ impl CaskTable {
         &self.non_unique_indexes
     }
 
-    /// Backing [`Rows`] storage.
+    /// Current visible rows.
     #[must_use]
-    pub fn rows(&self) -> &Rows {
+    pub fn rows(&self) -> &dyn RowAccess {
         &self.rows
     }
 
@@ -411,7 +414,7 @@ impl CaskTable {
     ///
     /// Returns an error if reading persisted chunks or rebuilding in-memory rows fails.
     pub fn materialize_if_persisted(&mut self, workers: usize) -> Result<()> {
-        if matches!(self.rows, Rows::Memory(_)) {
+        if matches!(self.rows, CaskRows::Memory(_)) {
             return Ok(());
         }
         let all: Vec<usize> = (0..self.columns.len()).collect();

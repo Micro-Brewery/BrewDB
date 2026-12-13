@@ -9,24 +9,27 @@ use brew_common::stat::{Provenance, Stat};
 use brew_common::{Clustering, ColumnFacts, Field, Result, Value};
 use brew_vector::Chunk;
 
+use crate::cask::rows::CaskRows;
 use brew_storage::MemoryTable;
-use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
+use brew_storage::RowAccess;
+use brew_storage::datasource::{
+    ColumnStatistics, ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
+};
 use brew_storage::engine::{
-    ExactAggregate, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage,
-    TableWriter, TxnContext,
+    ExactAggregate, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage, TableWriter,
+    TxnContext,
 };
 use brew_storage::key_set::{KeySpec, Seen};
 use brew_storage::memory_engine::MemoryTableStorage;
-use brew_storage::persisted::{Constraints, ColumnarSnapshot, StoredPart};
+use brew_storage::persisted::{ColumnarSnapshot, Constraints, StoredPart};
 use brew_storage::points::{Point, Reach, Spot};
-use brew_storage::rows::Rows;
 
 use super::CaskTable;
 
 impl CaskTable {
     // An append or a mask invalidates the base reader's row numbering and aggregates.
     fn committed_reader(&self) -> Option<Arc<crate::Reader>> {
-        self.rows.stored().and_then(crate::cask_reader).cloned().map(Arc::new)
+        if let CaskRows::Persisted(reader) = &self.rows { Some(reader.clone()) } else { None }
     }
 
     /// What every stored part of one column is encoded as, which is what `pragma_storage_info`
@@ -49,12 +52,12 @@ impl CaskTable {
     #[must_use]
     pub fn clustering_is_stored(&self) -> bool {
         match &self.rows {
-            Rows::Memory(_) | Rows::Grown(_, _) => false,
-            Rows::Masked(_, _, rows) if !rows.is_empty() => false,
-            Rows::Masked(reader, gone, _) if gone.is_patched() => {
+            CaskRows::Memory(_) | CaskRows::Grown(_, _) => false,
+            CaskRows::Masked(_, _, rows) if !rows.is_empty() => false,
+            CaskRows::Masked(reader, gone, _) if gone.is_patched() => {
                 reader.clustering().is_none() && self.clustering.is_none()
             }
-            Rows::Cask(reader) | Rows::Masked(reader, ..) => {
+            CaskRows::Persisted(reader) | CaskRows::Masked(reader, ..) => {
                 reader.clustering() == self.clustering.as_ref()
             }
         }
@@ -65,27 +68,27 @@ impl CaskTable {
     #[must_use]
     pub fn file_declares_clustering(&self) -> bool {
         match &self.rows {
-            Rows::Memory(_) => false,
-            Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
-                reader.clustering() == self.clustering.as_ref()
-            }
+            CaskRows::Memory(_) => false,
+            CaskRows::Persisted(reader)
+            | CaskRows::Grown(reader, _)
+            | CaskRows::Masked(reader, ..) => reader.clustering() == self.clustering.as_ref(),
         }
     }
 
-    /// The columns the rows are stored in ascending order of, which [`Rows::ascending`] answers.
+    /// The columns the rows are stored in ascending order of, which [`CaskRows::ascending`] answers.
     #[must_use]
     pub fn ascending(&self) -> Vec<String> {
         self.rows.ascending()
     }
 
-    /// How many bytes a value of each string column takes on average, which [`Rows::widths`]
+    /// How many bytes a value of each string column takes on average, which [`CaskRows::widths`]
     /// answers.
     #[must_use]
     pub fn widths(&self) -> Vec<(String, u64)> {
         self.rows.widths()
     }
 
-    /// What the file behind this table knows about its columns, which [`Rows::facts`] answers.
+    /// What the file behind this table knows about its columns, which [`CaskRows::facts`] answers.
     #[must_use]
     pub fn facts(&self) -> Option<Arc<ColumnFacts>> {
         self.rows.facts()
@@ -102,8 +105,10 @@ impl CaskTable {
     #[must_use]
     pub fn declared_is_stored(&self, columns: &[Field], stored_constraints: &Constraints) -> bool {
         match &self.rows {
-            Rows::Memory(_) => true,
-            Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
+            CaskRows::Memory(_) => true,
+            CaskRows::Persisted(reader)
+            | CaskRows::Grown(reader, _)
+            | CaskRows::Masked(reader, ..) => {
                 let stored = reader.fields().iter().map(|field| field.not_null);
                 stored.eq(columns.iter().map(|column| column.not_null))
                     && reader.constraints() == stored_constraints
@@ -115,6 +120,16 @@ impl CaskTable {
 impl TableStatistics for CaskTable {
     fn row_count(&self) -> Option<Stat<u64>> {
         u64::try_from(self.rows.len()).ok().map(|value| Stat::exact(value, Provenance::RowCount))
+    }
+
+    fn column_statistics(&self, column: &str) -> Option<ColumnStatistics> {
+        let at = self.column_index(column)?;
+        let null_count =
+            self.rows.null_count(at).ok().flatten().map(|n| Stat::exact(n, Provenance::NullCount));
+        let distinct_count = self.rows.distinct_provenance().and_then(|source| {
+            self.rows.distinct_values(at).ok().flatten().map(|n| Stat::exact(n, source))
+        });
+        Some(ColumnStatistics { null_count, distinct_count, ..Default::default() })
     }
 
     fn zones(&self) -> Option<Arc<dyn Zones>> {
@@ -143,7 +158,7 @@ impl TableStatistics for CaskTable {
 }
 
 impl RowStorage for CaskTable {
-    fn rows(&self) -> &Rows {
+    fn rows(&self) -> &dyn RowAccess {
         &self.rows
     }
 
@@ -308,20 +323,25 @@ impl RowStorageMut for CaskTable {
         CaskTable::update_all(self, chunks, workers)
     }
 
-    fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Rows> {
-        CaskTable::stand_in(self, chunks, workers)
+    fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Box<dyn RowAccess>> {
+        Ok(Box::new(CaskTable::stand_in(self, chunks, workers)?))
     }
 
-    fn put_back(&mut self, rows: Rows) {
-        CaskTable::put_back(self, rows);
+    fn put_back(&mut self, rows: Box<dyn RowAccess>) -> Result<()> {
+        let rows: Box<dyn Any> = rows;
+        let previous = rows
+            .downcast::<CaskRows>()
+            .map_err(|_| brew_common::Error::internal("incompatible row snapshot"))?;
+        CaskTable::put_back(self, *previous);
+        Ok(())
     }
 
-    fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
-        CaskTable::commit_cask(self, reader)
+    fn commit_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+        CaskTable::commit_snapshot(self, reader)
     }
 
-    fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
-        CaskTable::rebind_cask(self, reader)
+    fn rebind_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+        CaskTable::rebind_snapshot(self, reader)
     }
 
     fn refuse_keys_since(&mut self, before: &dyn RowStorage, chunks: &[Chunk]) -> Result<()> {
@@ -434,8 +454,8 @@ impl TableStorage for CaskTable {
 
     fn backend_name(&self) -> &'static str {
         match &self.rows {
-            Rows::Memory(_) => "memory",
-            Rows::Cask(_) | Rows::Grown(_, _) | Rows::Masked(_, _, _) => "cask",
+            CaskRows::Memory(_) => "memory",
+            CaskRows::Persisted(_) | CaskRows::Grown(_, _) | CaskRows::Masked(_, _, _) => "cask",
         }
     }
 
@@ -470,13 +490,14 @@ impl TableStorage for CaskTable {
     fn capabilities(&self) -> ScanCapabilities {
         // This is queried while binding. Building a memory storage handle here
         // would clone the entire in-memory table just to read six flags.
-        let persisted = !matches!(self.rows, Rows::Memory(_));
+        let persisted = !matches!(self.rows, CaskRows::Memory(_));
+        let stable_ids = self.rows.stored().is_some();
         ScanCapabilities {
             projection_pushdown: true,
             filter_pushdown: persisted,
             limit_pushdown: true,
-            late_materialization: persisted,
-            emits_row_ids: persisted,
+            late_materialization: stable_ids,
+            emits_row_ids: stable_ids,
             preserves_order: true,
         }
     }
@@ -486,15 +507,24 @@ impl TableStorage for CaskTable {
         txn: &TxnContext,
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>> {
-        if let Rows::Memory(mem) = &self.rows {
-            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone()).create_scanner(txn, request);
+        if let CaskRows::Memory(mem) = &self.rows {
+            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone())
+                .create_scanner(txn, request);
         }
         crate::engine::scanner(&self.rows, &self.columns, request)
     }
 
     fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
-        let reader = self.committed_reader().ok_or_else(|| brew_common::Error::not_implemented("direct writes require a committed snapshot without local changes"))?;
-        crate::engine::writer(reader, txn)
+        let reader = match &self.rows {
+            CaskRows::Persisted(reader) => reader,
+            CaskRows::Masked(reader, ..) if self.rows.is_stored() => reader,
+            _ => {
+                return Err(brew_common::Error::not_implemented(
+                    "direct writes require a committed snapshot without local changes",
+                ));
+            }
+        };
+        crate::engine::writer(reader.clone(), txn)
     }
 
     fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
@@ -502,8 +532,9 @@ impl TableStorage for CaskTable {
     }
 
     fn exact_aggregate(&self) -> Option<Arc<dyn ExactAggregate>> {
-        if let Rows::Memory(mem) = &self.rows {
-            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone()).exact_aggregate();
+        if let CaskRows::Memory(mem) = &self.rows {
+            return MemoryTableStorage::from_table(self.columns.clone(), mem.clone())
+                .exact_aggregate();
         }
         self.committed_reader().map(crate::engine::aggregate)
     }

@@ -19,7 +19,7 @@ use brew_common::{LogicalType, Result, Value};
 use crate::gone::Gone;
 use crate::index::{Hit, Run, RunWriter, normalize};
 use crate::key_encode::{Encoded, int_block_columns};
-use crate::persisted::{KEY_RUNS_SECTION, ColumnarSnapshot};
+use crate::persisted::{ColumnarSnapshot, KEY_RUNS_SECTION};
 
 /// Tables with fewer rows than this get no run. Reading every key of one costs less than a
 /// millisecond.

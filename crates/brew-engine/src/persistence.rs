@@ -17,7 +17,7 @@ pub(crate) fn restore_catalog(
         let store = crate::persisted_store();
         let persisted_catalog = store.open_catalog(path, Some(pages.as_ref()))?;
         for name in persisted_catalog.names() {
-            state.create_cask_table(persisted_catalog.table(&name)?)?;
+            state.create_snapshot_table(persisted_catalog.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
         let database = state.catalog.default_catalog().to_string();
@@ -619,10 +619,10 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
             continue;
         }
         let Ok(then) = written.row_storage(name) else { continue };
-        let Some(reader) = then.rows().checkpoint_snapshot().cloned() else { continue };
+        let Some(reader) = then.rows().checkpoint_snapshot() else { continue };
         let drift = then.drift();
         if let Ok(storage) = state.row_storage_mut(name)
-            && storage.rebind_cask(reader).is_ok()
+            && storage.rebind_snapshot(reader).is_ok()
         {
             storage.set_drift(drift);
         }
@@ -1002,7 +1002,7 @@ pub(crate) fn dropped<'a>(
 /// The views a file written from this catalog now would hold.
 ///
 /// The column list goes in as it stands, cache and all. See
-/// `brew_catalog::Catalog::create_cask_view` for why a file carries a cache at all.
+/// `brew_catalog::Catalog::create_snapshot_view` for why a file carries a cache at all.
 pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<ViewEntry> {
     let macros = catalog
         .macros()
@@ -1140,7 +1140,7 @@ pub(crate) fn create_cask_entry(
     view: &ViewEntry,
 ) -> Result<()> {
     if !view.name.starts_with(KEPT) {
-        return state.create_cask_view_in(database, view);
+        return state.create_snapshot_view_in(database, view);
     }
     if let Some(name) = view.name[KEPT.len_utf8()..].strip_prefix(SEQUENCE) {
         return create_kept_sequence(&mut state.catalog, database, name, view);
@@ -1321,7 +1321,7 @@ pub(crate) fn attach_database(
         state.catalog.keep_untyped_macros(&name);
     }
     for table in persisted_catalog.names() {
-        state.create_cask_table_in(&name, persisted_catalog.table(&table)?)?;
+        state.create_snapshot_table_in(&name, persisted_catalog.table(&table)?)?;
     }
     for view in &persisted_catalog.views() {
         create_cask_entry(state, &name, view)?;

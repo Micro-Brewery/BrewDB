@@ -12,9 +12,9 @@ use std::sync::Arc;
 use crate::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use crate::key_set::{KeySpec, Seen};
 use crate::memory::MemoryTable;
-use crate::persisted::{Constraints, ColumnarSnapshot, StoredPart};
+use crate::persisted::{ColumnarSnapshot, Constraints, StoredPart};
 use crate::points::{Point, Reach, Spot};
-use crate::rows::Rows;
+use crate::rows::RowAccess;
 use crate::system_table::SystemTableProvider;
 use brew_common::{Clustering, Field, Result, Value};
 use brew_io::vfs::Location;
@@ -150,17 +150,17 @@ pub trait PointLookup: Debug + Send + Sync {
     ) -> Result<Option<Option<(Spot, Chunk)>>>;
 }
 
-/// Optional capability exposing Brew's columnar [`Rows`] handle (in-memory chunks, persisted
+/// Optional capability exposing Brew's columnar [`RowAccess`] handle (in-memory chunks, persisted
 /// stripes, grown tails, or masked deletes/updates) together with read-only metadata, key/index
 /// introspection, and constraint validation without coupling core planner, executor, or engine
 /// crates to concrete storage implementations.
 pub trait RowStorage: PointLookup + Debug + Send + Sync {
-    /// Returns the underlying columnar [`Rows`] representation.
-    fn rows(&self) -> &Rows;
+    /// Returns the underlying columnar [`RowAccess`] representation.
+    fn rows(&self) -> &dyn RowAccess;
 
     /// Whether this storage supports masked in-place deletes and updates without reading full rows.
     fn supports_masked_writes(&self) -> bool {
-        self.rows().is_cask()
+        false
     }
 
     /// Unqualified table name owned by this storage.
@@ -358,27 +358,27 @@ pub trait RowStorageMut: RowStorage + PointLookup {
     /// Returns an error if `chunks` has fewer rows than the table or violates a constraint.
     fn update_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()>;
 
-    /// Temporarily swaps `chunks` in as the table's rows and returns the previous [`Rows`] handle
+    /// Temporarily swaps `chunks` in as the table's rows and returns the previous [`RowAccess`] handle
     /// (used for `RETURNING` and `CHECK` evaluation).
     ///
     /// # Errors
     /// Returns an error if any chunk does not match the table schema.
-    fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Rows>;
+    fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Box<dyn RowAccess>>;
 
-    /// Restores the [`Rows`] handle previously returned by [`Self::stand_in`].
-    fn put_back(&mut self, rows: Rows);
+    /// Restores the [`RowAccess`] handle previously returned by [`Self::stand_in`].
+    fn put_back(&mut self, rows: Box<dyn RowAccess>) -> Result<()>;
 
     /// Replaces an empty mutable table with its newly committed persisted snapshot.
     ///
     /// # Errors
     /// Returns an error if rows are already present or the persisted schema differs.
-    fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
+    fn commit_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
 
     /// Rebinds this table to a committed persisted snapshot holding the same schema and row count.
     ///
     /// # Errors
     /// Returns an error if the persisted schema or row count differs.
-    fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
+    fn rebind_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()>;
 
     /// Refuses rows in `chunks` whose key exists in `self` (committed) and did not exist in
     /// `before` (transaction snapshot).
@@ -576,6 +576,11 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Optional keyed point, range, prefix, and spot lookup capability.
     fn point_lookup(&self) -> Option<&dyn PointLookup> {
         None
+    }
+
+    /// Optional access by chunk or row ordinal for late materialization and summaries.
+    fn row_access(&self) -> Option<&dyn RowAccess> {
+        self.row_storage().map(RowStorage::rows)
     }
 
     /// Optional columnar [`RowStorage`] capability for vectorized scan/fetch fast paths.

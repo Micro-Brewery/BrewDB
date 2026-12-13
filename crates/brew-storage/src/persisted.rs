@@ -21,10 +21,10 @@ use brew_io::Filesystem;
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
+use crate::MemoryTable;
 use crate::engine::TableStorage;
 use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
 use crate::key_set::KeySpec;
-use crate::rows::Rows;
 use crate::zone::{Probe, Range};
 
 /// Section kind tag for sealed key-index runs (`BREWKI1\0`).
@@ -1099,7 +1099,7 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         columns: Vec<Field>,
     ) -> Result<Arc<dyn TableStorage>>;
 
-    /// Creates a row table storage initialized with the given [`Rows`].
+    /// Creates a row table storage initialized with the given [`MemoryTable`].
     ///
     /// # Errors
     /// Returns an error if the column schema contains duplicate column names.
@@ -1109,7 +1109,7 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         schema: &str,
         table: &str,
         columns: Vec<Field>,
-        rows: Rows,
+        rows: MemoryTable,
     ) -> Result<Arc<dyn TableStorage>>;
 
     /// Opens a row table storage backed by a committed [`ColumnarSnapshot`] snapshot.

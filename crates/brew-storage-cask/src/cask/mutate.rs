@@ -1,15 +1,16 @@
-//! Constraint-checked write coordinators on [`CaskTable`] delegating raw row mutation to [`Rows`].
+//! Constraint-checked write coordinators on [`CaskTable`] delegating raw row mutation to [`CaskRows`].
 
 use std::sync::Arc;
 
 use brew_common::{Error, Result, Value};
 use brew_vector::Chunk;
 
+use crate::cask::rows::CaskRows;
+use crate::cask::rows_mutate::rows_to_chunks;
 use brew_storage::MemoryTable;
+use brew_storage::RowAccess;
 use brew_storage::persisted::ColumnarSnapshot;
 use brew_storage::points::{Points, Spot};
-use brew_storage::rows::Rows;
-use brew_storage::rows_mutate::rows_to_chunks;
 
 use brew_storage::key_set::{KeySpec, Seen};
 
@@ -68,7 +69,7 @@ impl CaskTable {
     /// # Errors
     ///
     /// If rows are already present or the stored schema differs from this table.
-    pub fn commit_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+    pub fn commit_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         if !self.rows.is_empty() {
             return Err(Error::not_implemented(
                 "streaming a Cask insert into a table that already has rows",
@@ -78,7 +79,7 @@ impl CaskTable {
             return Err(Error::internal("a committed Cask snapshot changed its table schema"));
         }
         self.clustering = reader.clustering().cloned();
-        self.rows = Rows::Cask(reader);
+        self.rows = CaskRows::of_file(reader)?;
         self.seen = vec![None; self.guards.len()];
         Ok(())
     }
@@ -88,12 +89,12 @@ impl CaskTable {
     /// # Errors
     ///
     /// If the snapshot's schema or row count differs from this table's.
-    pub fn rebind_cask(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+    pub fn rebind_snapshot(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
         if reader.fields() != self.columns {
             return Err(Error::internal("a committed Cask snapshot changed its table schema"));
         }
         let clustering = reader.clustering().cloned();
-        let rows = Rows::of_file(reader)?;
+        let rows = CaskRows::of_file(reader)?;
         if rows.len() != self.rows.len() {
             return Err(Error::internal("a committed Cask snapshot changed its row count"));
         }
@@ -199,7 +200,7 @@ impl CaskTable {
         let types = self.columns.iter().map(|field| field.ty.clone()).collect();
         let mut rows = MemoryTable::new(types);
         rows.append_all(chunks, workers)?;
-        self.rows = Rows::Memory(rows);
+        self.rows = CaskRows::Memory(rows);
         self.hold_keys(seen);
         self.frame = next_cask_revision();
         Ok(())
@@ -226,9 +227,9 @@ impl CaskTable {
     #[must_use]
     pub fn takes_rows(&self) -> bool {
         let filed = match &self.rows {
-            Rows::Cask(_) => true,
-            Rows::Masked(_, _, tail) => tail.is_empty(),
-            Rows::Memory(_) | Rows::Grown(..) => false,
+            CaskRows::Persisted(_) => true,
+            CaskRows::Masked(_, _, tail) => tail.is_empty(),
+            CaskRows::Memory(_) | CaskRows::Grown(..) => false,
         };
         filed && self.guards.is_empty()
     }
@@ -339,15 +340,15 @@ impl CaskTable {
     /// # Errors
     ///
     /// If a chunk does not fit the table's columns.
-    pub fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<Rows> {
+    pub(crate) fn stand_in(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<CaskRows> {
         let types = self.columns.iter().map(|field| field.ty.clone()).collect();
         let mut rows = MemoryTable::new(types);
         rows.append_all(chunks, workers)?;
-        Ok(std::mem::replace(&mut self.rows, Rows::Memory(rows)))
+        Ok(std::mem::replace(&mut self.rows, CaskRows::Memory(rows)))
     }
 
     /// The rows [`Self::stand_in`] handed back, in their place again.
-    pub fn put_back(&mut self, rows: Rows) {
+    pub(crate) fn put_back(&mut self, rows: CaskRows) {
         self.rows = rows;
     }
 

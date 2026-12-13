@@ -73,7 +73,7 @@ use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_storage::engine::TableStorage;
-use brew_storage::{CodedRows, Parent, Rows, SystemTableContext};
+use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
 use crate::aggregate::consistent::{Answer, Collect, Reduction};
@@ -93,7 +93,7 @@ use crate::scan::fetch::{Fetch, TableFetch};
 use crate::scan::jsonwalk::LateralJson;
 use crate::scan::setop::SetOp;
 use crate::scan::source::{
-    CaskScanCursor, Dummy, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
+    ColumnarScanCursor, Dummy, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
     ScannerCursor, Series, Summary, Values,
 };
 use crate::scan::stream::{Edge, Limit};
@@ -873,7 +873,7 @@ struct CaskPairFrequencies {
 }
 
 /// The one anchored host expression and aggregate state certified by a Cask snapshot.
-fn cask_host_groups(
+fn stored_host_groups(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -978,7 +978,7 @@ fn cask_host_groups(
     let table =
         catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(entries) = table_rows.host_groups(column, minimum)? else { return Ok(None) };
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -1002,7 +1002,7 @@ fn cask_host_groups(
 /// then the answer is the list, with no row read and no table of a million groups built to throw
 /// all but ten of them away. Every listed value that ties the `n`th count comes along, so the TopN
 /// above still decides the ties the way it would have over the whole table.
-fn cask_value_frequencies(
+fn stored_value_frequencies(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -1039,7 +1039,7 @@ fn cask_value_frequencies(
     if table.schema().get(column).map(|stored| &stored.ty) != Some(plan.expr_type(*group)) {
         return Ok(None);
     }
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let mut counts = prefix.entries.iter().map(|(_, count)| *count).collect::<Vec<_>>();
     if counts.len() < top {
@@ -1060,7 +1060,7 @@ fn cask_value_frequencies(
 }
 
 /// Exact two-key counts over bounded heavy-hitter rows, certified against the omitted maximum.
-fn cask_pair_frequencies(
+fn stored_pair_frequencies(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -1108,7 +1108,7 @@ fn cask_pair_frequencies(
         catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(first_column) = table.column_index(&first_field.name) else { return Ok(None) };
     let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     if let Some(entries) = table_rows.top_pair_frequencies(first_column, second_column, top)? {
         return Ok(Some(CaskPairFrequencies { entries }));
     }
@@ -1211,7 +1211,7 @@ fn cask_pair_frequencies(
 /// every one of its rows among the kept rows, so its count is exact once the rows of its value are
 /// read. The values are read one at a time from the one held by the fewest rows, and the rest of
 /// the table is never read once enough groups are whole.
-fn cask_any_groups(
+fn stored_any_groups(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -1249,7 +1249,7 @@ fn cask_any_groups(
     Ok(Some(CaskPairFrequencies { entries }))
 }
 
-/// The most rows [`cask_coded_counts`] fetches, a quarter of what the synopsis of a numeric
+/// The most rows [`stored_coded_counts`] fetches, a quarter of what the synopsis of a numeric
 /// column keeps the ordinals of, since these are found by reading the codes of every part first.
 const CODED_ROWS: u64 = 32_768;
 
@@ -1266,7 +1266,7 @@ const CODED_ROWS: u64 = 32_768;
 /// The filter has to be equality tests of the string key and nothing else, `SearchPhrase <> ''`
 /// there, since those are settled by leaving the values they reject out and no row is evaluated.
 /// One key is left to the aggregate, which counts codes as fast as the scan here reads them.
-fn cask_coded_counts(
+fn stored_coded_counts(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -1314,7 +1314,8 @@ fn cask_coded_counts(
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
-            && let Some(codes) = crate::cask_rows(table)
+            && let Some(codes) = table
+                .row_access()
                 .and_then(|r| r.frequency_codes(column).transpose())
                 .transpose()?
         {
@@ -1323,7 +1324,7 @@ fn cask_coded_counts(
         }
     }
     let Some((binding, column, codes)) = found else { return Ok(None) };
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     if prefix.entries.len() != codes.entries.len() {
         return Ok(None);
@@ -1419,7 +1420,8 @@ fn cask_coded_counts(
         _ => None,
     };
     let Some((other, ty, first)) = signed else { return Ok(None) };
-    let Some(found) = crate::cask_rows(table)
+    let Some(found) = table
+        .row_access()
         .and_then(|r| r.coded_rows(column, other, &wanted).transpose())
         .transpose()?
     else {
@@ -1438,7 +1440,7 @@ fn is_binding(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
     plan.expr_as::<ColumnExpr>(expr).is_some_and(|held| held.binding == binding)
 }
 
-/// The groups of [`cask_coded_counts`] when the other key is a signed integer read beside the
+/// The groups of [`stored_coded_counts`] when the other key is a signed integer read beside the
 /// codes, counted by the pair of the two and named as values only for the groups that lead.
 fn signed_coded_counts(
     found: &CodedRows,
@@ -1500,7 +1502,7 @@ fn signed_value(ty: &LogicalType, value: i128) -> Result<Value> {
 /// A count grouped by keys one of which is a column whose frequency synopsis kept the rows of its
 /// leading values, ready to count the groups over any of those rows.
 struct Anchored<'a> {
-    rows: &'a Rows,
+    rows: &'a dyn RowAccess,
     types: Vec<LogicalType>,
     stored: Vec<usize>,
     prepared: Prepared,
@@ -1539,7 +1541,7 @@ impl<'a> Anchored<'a> {
             let Some(column) = table.column_index(&field.name) else { return Ok(None) };
             stored.push(column);
         }
-        let Some(rows) = crate::cask_rows(table) else { return Ok(None) };
+        let Some(rows) = table.row_access() else { return Ok(None) };
         let mut anchored = None;
         for &key in keys {
             if let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(key)
@@ -1687,7 +1689,7 @@ fn exact(
     let keyed = parent.and_then(|(parent, key)| {
         let key = traced(plan, parent, key)?;
         let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
-        let parent_rows = crate::cask_rows(parent_table)?.stored()?;
+        let parent_rows = parent_table.row_access()?.stored()?;
         let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
         parent_rows.holds_key_map(parent_column).then_some((parent_table, parent_column))
     });
@@ -1696,16 +1698,16 @@ fn exact(
     else {
         // A build side that is not a stored parent, joined to the driving table's own unique key,
         // is turned into driving rows by that key's map. See `sideways::owned`.
-        let child_rows = crate::cask_rows(child_table)?.stored_arc()?;
+        let child_rows = child_table.row_access()?.stored_arc()?;
         return (parent.is_some() && child_rows.holds_key_map(child_column))
             .then(|| Exact::own(child_rows, child_column));
     };
-    let parent_rows = crate::cask_rows(parent_table)?.stored_arc()?;
+    let parent_rows = parent_table.row_access()?.stored_arc()?;
     // No link is a join that still has the key map, and the key map alone is enough for an exact
     // test of the driving column's values, see `sideways::Domain`. A link over the budget is not in
     // the file, and neither is one for a child that is not one committed file. Both are read when
     // the build side first asks, see `sideways::Exact`.
-    let child = crate::cask_rows(child_table).and_then(Rows::stored_arc).map(|child_rows| {
+    let child = child_table.row_access().and_then(RowAccess::stored_arc).map(|child_rows| {
         let edge = brew_storage::graph_model::Edge {
             child: child_table.table_name().to_owned(),
             child_column,
@@ -1741,11 +1743,11 @@ fn linked_parent<'a>(
     child: &dyn TableStorage,
     child_column: usize,
 ) -> Option<(&'a dyn TableStorage, usize)> {
-    let rows = crate::cask_rows(child)?.stored()?;
+    let rows = child.row_access()?.stored()?;
     let (name, column) =
         rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
     let parent = catalog.resolve_table(child.catalog_name(), child.schema_name(), &name).ok()?;
-    crate::cask_rows(parent)?.stored()?.holds_key_map(column).then_some((parent, column))
+    parent.row_access()?.stored()?.holds_key_map(column).then_some((parent, column))
 }
 
 /// The most children one parent may have for a join to walk to its siblings.
@@ -1857,7 +1859,7 @@ fn walk(
         return None;
     }
     let (table, index, columns) = whole_table(plan, catalog, node).ok()??;
-    let rows = crate::cask_rows(table)?.stored()?;
+    let rows = table.row_access()?.stored()?;
     // The equality the walk follows, which the siblings hold by construction and so is not tested.
     let (at, key, child_column) = conditions.iter().enumerate().find_map(|(at, &condition)| {
         let [first, second] = equated(plan, condition)?;
@@ -1869,7 +1871,7 @@ fn walk(
         Some((at, other, stored_column(plan, table, index, columns, child)?))
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
-    let parent_rows = crate::cask_rows(parent)?.stored()?;
+    let parent_rows = parent.row_access()?.stored()?;
     let edge = brew_storage::graph_model::Edge {
         child: table.table_name().to_owned(),
         child_column,
@@ -1908,7 +1910,7 @@ fn walk(
             }
         });
     }
-    let walk_rows = crate::cask_rows(table)?.clone();
+    let walk_rows = table.row_access()?.share();
     stored.then(|| Walk { kind, keys, children, rows: walk_rows, index, read, key, tests })
 }
 
@@ -2122,7 +2124,7 @@ fn certain_filter(
     let Some(column) = stored_column(plan, table, index, columns, binding) else {
         return Ok(None);
     };
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let (entries, omitted_max) = (prefix.entries, prefix.omitted_max);
     let rows = table_rows.len() as u64;
@@ -2175,18 +2177,18 @@ fn count_scan_bound(
 /// `None` means go and count them.
 fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
     if let Some((table, _, _)) = whole_table(plan, catalog, node)? {
-        return Ok(crate::cask_rows(table).map(|r| r.len() as u64));
+        return Ok(table.row_access().map(|r| r.len() as u64));
     }
     if let Some(filter) = certain_filter(plan, catalog, node)? {
         return Ok(filter.rows());
     }
     let Some((table, _, column)) = grouped_column(plan, catalog, node)? else { return Ok(None) };
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(distinct) = table_rows.distinct_values(column)? else { return Ok(None) };
     // A grouping puts every null in a group of its own and a distinct count does not count it, so a
     // column with a null in it has one group more than it has distinct values. Both numbers are
     // exact, so adding them is exact too, and a file that answers the second answers the first.
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
     Ok(Some(distinct.saturating_add(u64::from(nulls > 0))))
 }
@@ -2246,7 +2248,8 @@ fn stored_summary(
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
             };
-            let Some(counted) = crate::cask_rows(table)
+            let Some(counted) = table
+                .row_access()
                 .and_then(|r| r.distinct_values(column).transpose())
                 .transpose()?
             else {
@@ -2272,7 +2275,8 @@ fn stored_summary(
             && binding.table == produced
             && binding.column == 0
         {
-            let Some(distinct) = crate::cask_rows(table)
+            let Some(distinct) = table
+                .row_access()
                 .and_then(|r| r.distinct_values(column).transpose())
                 .transpose()?
             else {
@@ -2289,7 +2293,7 @@ fn stored_summary(
             // Counting a column is counting the rows that are not null, and both of those numbers
             // are written down.
             "count" => {
-                let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+                let Some(table_rows) = table.row_access() else { return Ok(None) };
                 let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
                 values.push(count(table_rows.len() as u64 - nulls)?);
             }
@@ -2305,9 +2309,8 @@ fn stored_summary(
                 if !field.ty.is_integer() {
                     return Ok(None);
                 }
-                let Some((total, rows)) = crate::cask_rows(table)
-                    .and_then(|r| r.exact_sum(column).transpose())
-                    .transpose()?
+                let Some((total, rows)) =
+                    table.row_access().and_then(|r| r.exact_sum(column).transpose()).transpose()?
                 else {
                     return Ok(None);
                 };
@@ -2387,7 +2390,7 @@ fn covering_grouped_distinct<'a>(
     if !matches!(group_type, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer) {
         return Ok(None);
     }
-    let Some(reader) = crate::cask_rows(table).and_then(Rows::stored) else { return Ok(None) };
+    let Some(reader) = table.row_access().and_then(RowAccess::stored) else { return Ok(None) };
     if !reader.has_run_projection(order_column, group_column)? {
         return Ok(None);
     }
@@ -2401,7 +2404,7 @@ fn covering_grouped_distinct<'a>(
 /// else comes from the stripe ranges, which are only an answer when every stripe wrote ends it had
 /// really looked at rather than ends it was allowed to widen.
 fn extreme(table: &dyn TableStorage, column: usize, smallest: bool) -> Result<Option<Value>> {
-    let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
+    let Some(table_rows) = table.row_access() else { return Ok(None) };
     if let Some((low, high)) = table_rows.text_extremes(column)? {
         return Ok(Some(if smallest { low } else { high }));
     }
@@ -2937,9 +2940,10 @@ impl<'a> Building<'a, '_> {
         Ok(Linked {
             by,
             parent: Arc::new(Parent::new(
-                crate::cask_rows(parent_table)
+                parent_table
+                    .row_access()
                     .ok_or_else(|| Error::internal("link join parent has no row store"))?
-                    .clone(),
+                    .share(),
                 budget,
             )),
             projected,
@@ -3006,8 +3010,9 @@ impl<'a> Building<'a, '_> {
         let column =
             stored_column(self.plan, parent_table, parent_index, parent_columns, parent_key)
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
-        let rows = crate::cask_rows(parent_table)
-            .and_then(Rows::stored)
+        let rows = parent_table
+            .row_access()
+            .and_then(RowAccess::stored)
             .ok_or_else(|| refuse("a parent not in one file"))?;
         let map = rows.shared_key_map(column).ok_or_else(|| refuse("a parent with no key map"))?;
         let (base, count) = (map.form() == brew_storage::graph_model::keymap::Form::Identity)
@@ -3041,8 +3046,8 @@ impl<'a> Building<'a, '_> {
             return Err(refuse("a child that is not a stored table"));
         };
         let (Some(child_rows), Some(parent_rows)) = (
-            crate::cask_rows(child_table).and_then(Rows::stored),
-            crate::cask_rows(parent_table).and_then(Rows::stored),
+            child_table.row_access().and_then(RowAccess::stored),
+            parent_table.row_access().and_then(RowAccess::stored),
         ) else {
             return Err(refuse("a table that is not one committed file"));
         };
@@ -3128,7 +3133,7 @@ fn listing(
     binding: ColumnBinding,
 ) -> Option<Exact> {
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
-    let child_rows = crate::cask_rows(child_table)?.stored_arc()?;
+    let child_rows = child_table.row_access()?.stored_arc()?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
     if child_rows.holds_key_map(child_column) {
         return Some(Exact::own(child_rows, child_column));
@@ -3139,7 +3144,7 @@ fn listing(
     let parent_table = catalog
         .resolve_table(child_table.catalog_name(), child_table.schema_name(), &parent_name)
         .ok()?;
-    let parent_rows = crate::cask_rows(parent_table)?.stored_arc()?;
+    let parent_rows = parent_table.row_access()?.stored_arc()?;
     if !parent_rows.holds_key_map(parent_column) {
         return None;
     }
@@ -3201,8 +3206,8 @@ mod tests {
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
     use super::{
-        TestCatalog, TestStore, cask_pair_frequencies, count_having_aggregate, count_top_aggregate,
-        known_rows,
+        TestCatalog, TestStore, count_having_aggregate, count_top_aggregate, known_rows,
+        stored_pair_frequencies,
     };
 
     fn cask_path(label: &str) -> PathBuf {
@@ -3233,7 +3238,7 @@ mod tests {
         let cask = brew_storage_cask::Catalog::open(&path).expect("reopen");
         let mut catalog = TestStore::new();
         catalog
-            .create_cask_table(std::sync::Arc::new(cask.table("items").expect("stored table")))
+            .create_snapshot_table(std::sync::Arc::new(cask.table("items").expect("stored table")))
             .expect("attach");
         (path, catalog)
     }
@@ -3257,7 +3262,7 @@ mod tests {
         else {
             panic!("the root is an aggregate")
         };
-        cask_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
+        stored_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
             .expect("metadata reads")
     }
 

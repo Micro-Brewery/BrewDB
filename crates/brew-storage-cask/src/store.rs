@@ -9,19 +9,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use crate::cask::rows::CaskRows;
 use brew_common::metrics::{LoadProfile, Span, Stage};
 use brew_common::{Clustering, Error, Field, LogicalType, Result};
 use brew_io::RealFilesystem;
+use brew_storage::MemoryTable;
 use brew_storage::engine::TableStorage;
 use brew_storage::graph_model::Edge;
 use brew_storage::key_set::KeySpec;
 use brew_storage::persisted::{
-    Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
+    ColumnarSnapshot, Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
     PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore, PersistedPageCache,
-    PersistedStreamLane, PersistedStreamWriter, ColumnarSnapshot, SectionAttachment, StreamWriteSpec,
-    ViewEntry, atomic_publish, dictionary_budget, scratch_path,
+    PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
+    atomic_publish, dictionary_budget, scratch_path,
 };
-use brew_storage::rows::Rows;
 use brew_vector::Chunk;
 
 use crate::{
@@ -679,9 +680,9 @@ impl PersistedDatabaseStore for CaskStore {
         schema: &str,
         table: &str,
         columns: Vec<Field>,
-        rows: Rows,
+        rows: MemoryTable,
     ) -> Result<Arc<dyn TableStorage>> {
-        Ok(Arc::new(CaskTable::from_rows(catalog, schema, table, columns, rows)?))
+        Ok(Arc::new(CaskTable::from_rows(catalog, schema, table, columns, CaskRows::Memory(rows))?))
     }
 
     fn open_persisted_table(

@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use brew::Database;
-use brew_storage::{Gone, Rows};
+use brew_storage::Gone;
 
 fn path(tag: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("brew-gone-{tag}-{}.brew", std::process::id()));
@@ -76,7 +76,7 @@ fn both(file: &Database, memory: &Database, sql: &str) {
 fn masked(db: &Database) -> bool {
     let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
     db.with_table_storage(&name, |storage| {
-        matches!(storage.row_storage().expect("row storage").rows(), Rows::Masked(..))
+        storage.row_storage().expect("row storage").rows().gone().is_some()
     })
     .expect("the table is there")
 }
@@ -395,11 +395,12 @@ fn an_update_beside_a_file_keeps_to_the_table_constraints() {
 fn shape(db: &Database) -> String {
     let name = db.with_catalog(|catalog| catalog.resolve(&["k"]).expect("resolves"));
     db.with_table_storage(&name, |storage| {
-        match storage.row_storage().expect("row storage").rows() {
-            Rows::Memory(_) => "memory".to_owned(),
-            Rows::Cask(_) => "file".to_owned(),
-            Rows::Grown(_, tail) => format!("grown {}", tail.len()),
-            Rows::Masked(_, _, tail) => format!("masked {}", tail.len()),
+        let rows = storage.row_storage().expect("row storage").rows();
+        match (rows.appended_rows(), rows.gone()) {
+            (Some(n), Some(_)) => format!("masked {n}"),
+            (Some(n), None) => format!("grown {n}"),
+            (None, _) if rows.stored().is_some() => "file".to_owned(),
+            _ => "memory".to_owned(),
         }
     })
     .expect("the table is there")

@@ -1333,7 +1333,7 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         if stored
             && bound.max_groups.is_none()
-            && let Some(records) = cask_host_groups(
+            && let Some(records) = stored_host_groups(
                 self.plan,
                 self.catalog,
                 input,
@@ -1351,7 +1351,7 @@ impl<'a> Building<'a, '_> {
             && bound.top_counts.is_none()
             && bound.having_count.is_none()
             && let Some(frequencies) =
-                cask_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
+                stored_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
         {
             let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
             let counters =
@@ -1361,8 +1361,14 @@ impl<'a> Building<'a, '_> {
         if bound.max_groups.is_none() && bound.having_count.is_none() {
             let top = bound.top_counts.map(|(bound, _)| bound);
             if let Some(top) = top
-                && let Some(frequencies) =
-                    cask_value_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
+                && let Some(frequencies) = stored_value_frequencies(
+                    self.plan,
+                    self.catalog,
+                    input,
+                    groups,
+                    aggregates,
+                    top,
+                )?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters = self.watch(
@@ -1376,8 +1382,14 @@ impl<'a> Building<'a, '_> {
             }
             if stored
                 && let Some(top) = top
-                && let Some(frequencies) =
-                    cask_pair_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
+                && let Some(frequencies) = stored_pair_frequencies(
+                    self.plan,
+                    self.catalog,
+                    input,
+                    groups,
+                    aggregates,
+                    top,
+                )?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters =
@@ -1386,7 +1398,7 @@ impl<'a> Building<'a, '_> {
             }
             if let Some(top) = top
                 && let Some(frequencies) =
-                    cask_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
+                    stored_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters =

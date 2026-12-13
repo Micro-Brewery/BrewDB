@@ -11,7 +11,6 @@
 //! before, and both of those look like a working database right up until somebody counts.
 
 use brew::Database;
-use brew_storage::Rows;
 
 /// A path nothing else in this file is using, with no database at it yet.
 fn scratch(tag: &str) -> std::path::PathBuf {
@@ -102,7 +101,7 @@ fn a_checkpoint_folds_a_grown_table_back_into_one_file() {
         .with_table_storage(&table, |storage| {
             let rows = storage.row_storage().expect("row storage").rows();
             assert!(
-                matches!(rows, Rows::Cask(_)),
+                rows.stored().is_some(),
                 "the folded table came back as something other than one file"
             );
         })

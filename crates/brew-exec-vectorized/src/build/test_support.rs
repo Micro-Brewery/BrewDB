@@ -39,7 +39,10 @@ impl TestStore {
         Ok(())
     }
 
-    pub(crate) fn create_cask_table(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+    pub(crate) fn create_snapshot_table(
+        &mut self,
+        reader: Arc<dyn ColumnarSnapshot>,
+    ) -> Result<()> {
         let name = QualifiedName::new("memory", "main", reader.table_name());
         let key = Self::key(&name.catalog, &name.schema, &name.table);
         let columns = reader.fields().to_vec();

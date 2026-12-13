@@ -495,7 +495,6 @@ fn row_storage_mut_clone_cow_and_store_factories_work_via_traits() {
 
     use brew_storage::MemoryTable;
     use brew_storage::persisted::{Constraints, PersistedDatabaseStore};
-    use brew_storage::rows::Rows;
 
     use crate::CaskStore;
 
@@ -558,8 +557,7 @@ fn row_storage_mut_clone_cow_and_store_factories_work_via_traits() {
     // table_from_rows factory
     let mut mem = MemoryTable::new(vec![LogicalType::BigInt, LogicalType::Varchar]);
     mem.append_row(&[Value::BigInt(9), Value::Varchar("z".into())]).expect("append");
-    let from_rows = store
-        .table_from_rows("memory", "main", "seeded", cols, Rows::Memory(mem))
-        .expect("table_from_rows");
+    let from_rows =
+        store.table_from_rows("memory", "main", "seeded", cols, mem).expect("table_from_rows");
     assert_eq!(from_rows.row_storage().expect("RowStorage").rows().len(), 1);
 }

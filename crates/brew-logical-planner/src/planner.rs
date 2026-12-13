@@ -252,7 +252,13 @@ pub fn stored_link(
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<graph_model::Counts> {
-    on_edge(catalog, tables, child, parent, brew_storage::persisted::SnapshotLinks::stored_link_counts)
+    on_edge(
+        catalog,
+        tables,
+        child,
+        parent,
+        brew_storage::persisted::SnapshotLinks::stored_link_counts,
+    )
 }
 
 /// Measured `(children, matched_children)` counts for a relationship whose link was not kept.
@@ -263,7 +269,13 @@ pub fn measured_link(
     child: (&str, &[String]),
     parent: (&str, &[String]),
 ) -> Option<(u64, u64)> {
-    on_edge(catalog, tables, child, parent, brew_storage::persisted::SnapshotLinks::measured_link_counts)
+    on_edge(
+        catalog,
+        tables,
+        child,
+        parent,
+        brew_storage::persisted::SnapshotLinks::measured_link_counts,
+    )
 }
 
 /// Executes `read` against the persisted storage handles for both sides of a relationship edge.

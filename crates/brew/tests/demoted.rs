@@ -13,7 +13,6 @@
 
 use brew::Database;
 use brew_catalog::QualifiedName;
-use brew_storage::Rows;
 
 /// Rows in the table, a few stripes' worth.
 const ROWS: u64 = 600_000;
@@ -83,14 +82,13 @@ fn demoted(database: &Database, column: usize) -> bool {
     let name = QualifiedName::new("memory".to_owned(), "main".to_owned(), "t".to_owned());
     database
         .with_table_storage(&name, |storage| {
-            match storage.row_storage().expect("row storage").rows() {
-                Rows::Cask(reader) => brew_storage_cask::cask_reader(reader.as_ref())
-                    .expect("Cask reader")
-                    .demoted(column),
-                Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
-                    panic!("the table is not in a file")
-                }
-            }
+            let reader = storage
+                .row_storage()
+                .expect("row storage")
+                .rows()
+                .stored()
+                .expect("unmodified snapshot");
+            brew_storage_cask::cask_reader(reader).expect("Cask reader").demoted(column)
         })
         .expect("the table")
 }

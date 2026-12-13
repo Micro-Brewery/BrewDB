@@ -13,7 +13,7 @@ use brew_storage::persisted::{
     Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
     PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
 };
-use brew_storage::{KeyLog, KeySpec, RowStorage, Rows};
+use brew_storage::{KeyLog, KeySpec, RowAccess, RowStorage};
 use brew_vector::{Chunk, Data, Form, Selection, Vector};
 
 use crate::database::*;
@@ -311,7 +311,7 @@ pub(crate) fn rebind(
             continue;
         }
         let reader = persisted_catalog.table(&name.table)?;
-        state.row_storage_mut(name)?.rebind_cask(reader)?;
+        state.row_storage_mut(name)?.rebind_snapshot(reader)?;
     }
     Ok(())
 }
@@ -496,7 +496,7 @@ pub(crate) const PART_ROWS: usize = 8_192;
 
 pub(crate) fn write_parts(
     open: &mut dyn PersistedBatchWriter,
-    rows: &Rows,
+    rows: &dyn RowAccess,
     from: usize,
     fields: &[Field],
 ) -> Result<()> {

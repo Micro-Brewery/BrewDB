@@ -530,8 +530,8 @@ mod tests {
     use brew_logical_planner::{ColumnBinding, ColumnExpr, CompareExpr, CompareOp, JoinKind, Plan};
     use brew_pipeline::Stream;
     use brew_storage::MemoryTable;
+    use brew_storage::Parent;
     use brew_storage::graph_model::{Link, NO_PARENT};
-    use brew_storage::{Parent, Rows};
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoin, Resolve, Tested};
@@ -545,7 +545,7 @@ mod tests {
         let held: Vec<Value> = (0..rows).map(Value::Integer).collect();
         let column = Vector::from_values(LogicalType::Integer, &held).expect("a column");
         table.append(Chunk::new(vec![column]).expect("a chunk")).expect("appended");
-        Arc::new(Parent::new(Rows::from_memory(table), 64 * 1024 * 1024))
+        Arc::new(Parent::new(Arc::new(table), 64 * 1024 * 1024))
     }
 
     /// The child's schema: one data column and the row id beside it, which is the shape section 5.1

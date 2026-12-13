@@ -3,6 +3,7 @@
 use brew_common::{Error, Result, Value};
 use brew_vector::Chunk;
 
+use brew_storage::RowAccess;
 use brew_storage::engine::RowStorage;
 use brew_storage::key_set::{KeySpec, Seen, null_in, row_of};
 
