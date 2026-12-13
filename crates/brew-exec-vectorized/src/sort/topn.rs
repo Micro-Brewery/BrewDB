@@ -35,7 +35,7 @@
 //!
 //! A candidate that is kept is usually beaten later, and on ClickBench 24 an instance keeps about
 //! sixty seven rows to hand ten back. Reading a row out of the chunk is what that costs, and for a
-//! text column read out of a native file it is the most expensive read there is: the dictionary is
+//! text column read out of a Cask file it is the most expensive read there is: the dictionary is
 //! compressed in blocks and one value means one block decoded. A wide row pays that per string
 //! column, for a row nobody ends up asking for.
 //!
@@ -162,7 +162,7 @@ impl Candidate {
 /// on ClickBench 24 about sixty seven go in, so most of the rows this holds are read out of the
 /// columns, allocated, and thrown away.
 ///
-/// A column read out of a native file arrives as codes over a dictionary the whole query shares, and
+/// A column read out of a Cask file arrives as codes over a dictionary the whole query shares, and
 /// a code is four bytes that name the value without reading it. So a candidate coming off such a
 /// column keeps the code, and the value is read in `finalize` for the rows that came out on top.
 /// ClickBench 24 went from 130 million instructions to 87 million on that, a third of the query.

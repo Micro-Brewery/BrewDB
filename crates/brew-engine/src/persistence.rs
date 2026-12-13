@@ -1,7 +1,7 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
 pub(crate) use crate::checkpoint::{
-    NativeSink, appendable, appended, attached_files, check_block_size, holds_a_file, index, marks,
+    CaskSink, appendable, appended, attached_files, check_block_size, holds_a_file, index, marks,
     numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split, stored,
     write_parts,
 };
@@ -15,16 +15,16 @@ pub(crate) fn restore_catalog(
     let mut anchor = None;
     if path.exists() {
         let store = crate::persisted_store();
-        let native = store.open_catalog(path, Some(pages.as_ref()))?;
-        for name in native.names() {
-            state.create_native_table(native.table(&name)?)?;
+        let cask = store.open_catalog(path, Some(pages.as_ref()))?;
+        for name in cask.names() {
+            state.create_cask_table(cask.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
         let database = state.catalog.default_catalog().to_string();
-        for view in &native.views() {
-            create_native_entry(state, &database, view)?;
+        for view in &cask.views() {
+            create_cask_entry(state, &database, view)?;
         }
-        anchor = native.log_anchor();
+        anchor = cask.log_anchor();
     }
     Ok(anchor)
 }
@@ -505,7 +505,7 @@ pub(crate) fn drifted(state: &DatabaseState, database: &str) -> BTreeSet<String>
                 Rows::Masked(reader, gone, tail) => {
                     (reader.row_count(), tail.len(), gone.total() + gone.patched_rows())
                 }
-                Rows::Native(_) | Rows::Memory(_) => return false,
+                Rows::Cask(_) | Rows::Memory(_) => return false,
             };
             let changed = storage.drift().saturating_add(tail).saturating_add(gone);
             held > 0 && changed.saturating_mul(DRIFT_SHARE) >= held.saturating_add(tail)
@@ -622,12 +622,12 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
         }
         let Ok(then) = written.row_storage(name) else { continue };
         let reader = match then.rows() {
-            Rows::Native(reader) | Rows::Masked(reader, ..) => reader.clone(),
+            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader.clone(),
             _ => continue,
         };
         let drift = then.drift();
         if let Ok(storage) = state.row_storage_mut(name)
-            && storage.rebind_native(reader).is_ok()
+            && storage.rebind_cask(reader).is_ok()
         {
             storage.set_drift(drift);
         }
@@ -723,7 +723,7 @@ pub(crate) fn wasted(path: &Path, state: &DatabaseState, names: &[QualifiedName]
             return Ok(true);
         }
         let reader = match rows {
-            Rows::Native(reader) | Rows::Masked(reader, ..) => reader,
+            Rows::Cask(reader) | Rows::Masked(reader, ..) => reader,
             _ => continue,
         };
         let (data_and_indexes, directory) = reader.storage_footprint();
@@ -842,7 +842,7 @@ pub(crate) fn changes(state: &DatabaseState, names: &[QualifiedName]) -> BTreeMa
         .filter_map(|name| {
             let changed = match state.row_storage(name).ok()?.rows() {
                 Rows::Grown(_, tail) | Rows::Masked(_, _, tail) => tail.len(),
-                Rows::Native(_) | Rows::Memory(_) => return None,
+                Rows::Cask(_) | Rows::Memory(_) => return None,
             };
             Some((name.table.clone(), changed))
         })
@@ -923,7 +923,7 @@ pub(crate) fn publish(fs: &dyn Filesystem, temporary: &Path, path: &Path) -> Res
 
 /// What the committed file holds, or `None` for a path nothing has been written to yet.
 ///
-/// A path that is there but is not a native file this build can read is an error rather than a
+/// A path that is there but is not a Cask file this build can read is an error rather than a
 /// `None`, because the caller's other answer is to write the whole file, and writing over something
 /// that might be somebody else's is worse than refusing.
 pub(crate) fn committed(path: &Path) -> Result<Option<Held>> {
@@ -957,7 +957,7 @@ pub(crate) fn stale(
         .filter(|name| {
             let Ok(storage) = state.row_storage(name) else { return false };
             let reader = match storage.rows() {
-                Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
+                Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => reader,
                 Rows::Memory(_) => return false,
             };
             let Some(filed) = reader.filed() else {
@@ -1016,7 +1016,7 @@ pub(crate) fn dropped<'a>(
 /// The views a file written from this catalog now would hold.
 ///
 /// The column list goes in as it stands, cache and all. See
-/// `brew_catalog::Catalog::create_native_view` for why a file carries a cache at all.
+/// `brew_catalog::Catalog::create_cask_view` for why a file carries a cache at all.
 pub(crate) fn views(catalog: &Catalog, database: &str) -> Vec<ViewEntry> {
     let macros = catalog
         .macros()
@@ -1148,13 +1148,13 @@ pub(crate) const KEPT: char = '\0';
 
 /// Puts an entry of a file's list of views back into `database`: a view as a view, and a macro
 /// kept there under a [`KEPT`] name as the macro its statement makes.
-pub(crate) fn create_native_entry(
+pub(crate) fn create_cask_entry(
     state: &mut DatabaseState,
     database: &str,
     view: &ViewEntry,
 ) -> Result<()> {
     if !view.name.starts_with(KEPT) {
-        return state.create_native_view_in(database, view);
+        return state.create_cask_view_in(database, view);
     }
     if let Some(name) = view.name[KEPT.len_utf8()..].strip_prefix(SEQUENCE) {
         return create_kept_sequence(&mut state.catalog, database, name, view);
@@ -1191,7 +1191,7 @@ pub(crate) fn written_database(bound: &Bound) -> Option<(&'static str, &str)> {
 ///
 /// A path of `:memory:` or nothing at all is a database held in memory, named `memory` unless the
 /// statement names it, which is why a second unnamed one clashes with the first the way it does in
-/// the pin. Any other path is a native file, named after the file without its extension unless
+/// the pin. Any other path is a Cask file, named after the file without its extension unless
 /// the statement names it. Its tables and views are read in now and written back when it is
 /// detached, when it is checkpointed by name, and when the database closes. A file that is not
 /// there yet is made empty now, the way the pin makes one.
@@ -1225,11 +1225,11 @@ pub(crate) fn attach_database(
                 let kind = value.as_ref().map(Value::to_string).unwrap_or_default();
                 if !kind.eq_ignore_ascii_case("duckdb") {
                     return Err(Error::not_implemented(format!(
-                        "ATTACH of a database of type {kind}, since only native files are read so far"
+                        "ATTACH of a database of type {kind}, since only Cask files are read so far"
                     )));
                 }
             }
-            // A native file keeps what any version of the pin's would, except that the pin keeps
+            // A Cask file keeps what any version of the pin's would, except that the pin keeps
             // a typed macro parameter only from v1.4.0 on and refuses one before that.
             "storage_version" => {
                 let version = value.as_ref().map(Value::to_string).unwrap_or_default();
@@ -1240,7 +1240,7 @@ pub(crate) fn attach_database(
                     .collect();
                 untyped_macros = numbers.is_some_and(|numbers| numbers < vec![1, 4]);
             }
-            // How the pin lays out, reads and recovers its own file, which a native file has no
+            // How the pin lays out, reads and recovers its own file, which a Cask file has no
             // use for, and whether the name is listed, which nothing here hides yet.
             "row_group_size"
             | "compress"
@@ -1329,16 +1329,16 @@ pub(crate) fn attach_database(
         // left attached.
         crate::persisted_store().write_empty(&path, &[], None)?;
     }
-    let native = crate::persisted_store().open_catalog(&path, Some(pages.as_ref()))?;
+    let cask = crate::persisted_store().open_catalog(&path, Some(pages.as_ref()))?;
     state.catalog.attach_file(&name, Some(attach.path.clone()), read_only)?;
     if untyped_macros {
         state.catalog.keep_untyped_macros(&name);
     }
-    for table in native.names() {
-        state.create_native_table_in(&name, native.table(&table)?)?;
+    for table in cask.names() {
+        state.create_cask_table_in(&name, cask.table(&table)?)?;
     }
-    for view in &native.views() {
-        create_native_entry(state, &name, view)?;
+    for view in &cask.views() {
+        create_cask_entry(state, &name, view)?;
     }
     Ok(())
 }

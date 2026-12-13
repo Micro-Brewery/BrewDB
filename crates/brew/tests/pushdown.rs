@@ -220,7 +220,7 @@ fn a_stored_table_answers_a_pushed_filter_the_way_a_table_in_memory_does() {
     let create = "CREATE TABLE t AS SELECT i AS k, CASE WHEN i % 7 = 0 THEN NULL ELSE i % 100 END \
                   AS v FROM range(5000) r(i)";
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         writing.execute(create).expect("the file table is created");
         writing.execute("CHECKPOINT").expect("the file table is committed");
     }

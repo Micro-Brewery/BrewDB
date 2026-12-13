@@ -22,7 +22,7 @@
 //!
 //! # One pass, and what that costs
 //!
-//! Section 3.7 gives the statistics build ten percent of the native write time, and the way to stay
+//! Section 3.7 gives the statistics build ten percent of the Cask write time, and the way to stay
 //! inside it is not to be clever but to read the column once. [`build_summary`] takes one scan and
 //! computes every field of the summary and the sketch from it, so the cost of statistics on a write
 //! is the cost of one more read of each column asked for, and no column is read twice.
@@ -1324,7 +1324,7 @@ fn width(value: &Value) -> u64 {
 ///
 /// # Why this exists beside [`build_summary`]
 ///
-/// Section 3.7 gives the build ten percent of the native write time, and [`build_summary`] cannot
+/// Section 3.7 gives the build ten percent of the Cask write time, and [`build_summary`] cannot
 /// fit inside that however tight its inner loop gets, because it starts by reading the file back. A
 /// second full read of a committed table, decode included, is not ten percent of the first one. It
 /// is most of it: on a TPC-H SF1 `lineitem` the standalone build is 11.4 seconds against a write of
@@ -1730,7 +1730,7 @@ pub fn summary(reader: &Reader, column: usize) -> Option<Summary> {
 /// [`summary`] without the copy, read and decoded the first time anything asks and kept for as long
 /// as the table is open.
 ///
-/// Binding a native table asks for the summary of every column, to find the ones in ascending order
+/// Binding a Cask table asks for the summary of every column, to find the ones in ascending order
 /// and the average width of the strings, and that was a read and a checksum of the section and a
 /// decode for each of them on every statement. On the 105 columns of ClickBench it was 50 of the 881
 /// samples of ClickBench 28 on one thread. The reader's table is a snapshot that never changes, so

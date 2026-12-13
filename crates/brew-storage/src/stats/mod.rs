@@ -3,7 +3,7 @@
 //! This crate holds the payloads of `docs/specs/stats/03-the-file-format.md` sections 3.3 and 3.4 and
 //! nothing else. It knows what a [`Summary`] says, how two of them fold together, and what bytes
 //! either of them is on disk. It deliberately does not know what a file, a page or a plan is, which
-//! is the same split `brew-graph` takes and for the same reason: `brew-native` at rank 6 is what
+//! is the same split `brew-graph` takes and for the same reason: `brew-storage-cask` at rank 4 is what
 //! puts a summary in a file and `brew-optimizer` is what reads one to choose a plan, and a summary that
 //! could see the format would be a summary that could only be tested through one.
 //!

@@ -337,7 +337,7 @@ fn counts(plan: &Plan, call: ExprRef) -> bool {
 /// `*` from a table arrives as an aggregate over `[#0.3 AS UserID]` over the scan. The projection
 /// computes nothing, and it is not free either, because every rule that answers from what a table
 /// stores looks for the aggregate or the filter directly over the scan and finds a projection
-/// there instead. Measured on a ten million row native table on server3, that one query took 0.09
+/// there instead. Measured on a ten million row Cask table on server3, that one query took 0.09
 /// seconds and 10 MiB with the table named directly and 1.10 seconds and 133 MiB through `SELECT *`.
 ///
 /// Such a projection goes, and whatever read its column `i` reads the column its `i`th expression

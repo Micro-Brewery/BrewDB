@@ -24,7 +24,7 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 /// returns, so that whoever opens it next is opening a table they did not build.
 fn written(path: &std::path::Path) -> String {
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t (a INTEGER, b VARCHAR)").expect("creates");
     database.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')").expect("inserts");
     database.execute("CHECKPOINT").expect("commits");
@@ -102,7 +102,7 @@ fn a_checkpoint_folds_a_grown_table_back_into_one_file() {
         .with_table_storage(&table, |storage| {
             let rows = storage.row_storage().expect("row storage").rows();
             assert!(
-                matches!(rows, Rows::Native(_)),
+                matches!(rows, Rows::Cask(_)),
                 "the folded table came back as something other than one file"
             );
         })
@@ -157,7 +157,7 @@ fn a_string_group_over_a_grown_table_counts_the_rows_since() {
         memory.execute(sql).expect("the memory table is made");
     }
     {
-        let first = Database::open(&name).expect("a file name starts a native database");
+        let first = Database::open(&name).expect("a file name starts a Cask database");
         for sql in setup {
             first.execute(sql).expect("the file table is made");
         }

@@ -15,7 +15,7 @@ fn an_equality_on_a_narrowed_scan_is_estimated_from_the_synopsis() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in [
             "CREATE TABLE company(id INTEGER, country VARCHAR, name VARCHAR)",
             // Eight thousand of the twenty thousand companies are `us` and the rest are spread over

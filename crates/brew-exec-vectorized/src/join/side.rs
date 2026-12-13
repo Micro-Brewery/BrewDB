@@ -376,7 +376,7 @@ fn end_to_end<'a>(
 /// One column of the chunks as codes into the one dictionary every piece of it shares, or `None`
 /// when the pieces do not all share one.
 ///
-/// A column a native table keeps under a table wide dictionary is scanned as codes into it, and
+/// A column a Cask table keeps under a table wide dictionary is scanned as codes into it, and
 /// every chunk of the scan points at the same values. Flattening those here turned the codes back
 /// into strings, and everything above the join paid for the strings: on TPC-H q16 the grouping on
 /// `p_brand` and `p_type` hashed and compared their bytes for 118,000 rows, where two codes would

@@ -1,4 +1,4 @@
-//! A bounded, certified host grouping over one native string dictionary.
+//! A bounded, certified host grouping over one Cask string dictionary.
 //!
 //! The fixed ClickBench host expression is applied while the writer already holds the decoded
 //! dictionary for ranking. Weighted Misra-Gries names every host above `rows / (capacity + 1)`;

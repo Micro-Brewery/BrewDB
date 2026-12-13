@@ -984,7 +984,7 @@ pub(crate) const WIDE_COMBOS: usize = 1 << 18;
 /// not need to become one to be read this way. A bit packed run already holds each value as the
 /// value minus a base, in as many bits as the widest value on the page needs, so its code is a place
 /// in exactly the way a dictionary code is and its span is `1 << width` rather than the length of
-/// anything. `l_linenumber` takes seven values and the native file stores it in three bits, and a
+/// anything. `l_linenumber` takes seven values and the Cask file stores it in three bits, and a
 /// group by on it was hashing six million rows to find one of seven answers.
 #[derive(Debug, Clone, Copy)]
 enum Places<'a> {
@@ -2759,7 +2759,7 @@ impl Column {
             StoredData::SmallInt(stored) => run!(stored),
             StoredData::Integer(stored) => run!(stored),
             StoredData::BigInt(stored) => run!(stored),
-            // The arm this whole change is for. A `DATE` column read out of a native file behind a
+            // The arm this whole change is for. A `DATE` column read out of a Cask file behind a
             // filter arrives as a dictionary over a packed run, and without this the probe step
             // under it built a value on each side, which for a packed row means an allocation.
             StoredData::Wide { values, .. } => held!(values),
@@ -4138,7 +4138,7 @@ mod tests {
     /// One key column of the given type in the three forms a scan hands one over in, checked
     /// against the row at a time path and against the keys the table gives back.
     ///
-    /// Flat is what a chunk built in memory looks like, packed is what a native file hands over,
+    /// Flat is what a chunk built in memory looks like, packed is what a Cask file hands over,
     /// and a dictionary over a packed run is what the same file hands over behind a filter. The
     /// grouping has to come out the same in all three, and the keys the table hands back on the way
     /// out have to be the values that went in, under the type they went in as.
@@ -4690,7 +4690,7 @@ mod tests {
         assert!(coded(&keys, 2).is_none());
     }
 
-    /// A packed column of small integers, which is the form the native file stores `l_linenumber`
+    /// A packed column of small integers, which is the form the Cask file stores `l_linenumber`
     /// in, built at a width rather than measured into one so that the test says what it means.
     fn packed_numbers(values: &[i64], width: u32, base: i128) -> Vector {
         let bits = width as usize;
@@ -5278,7 +5278,7 @@ mod tests {
     }
 
     /// The same values as a stable dictionary, which is the form a `VARCHAR` column read back out of
-    /// a native file arrives in and the one form a key column borrows rather than copies. The nulls
+    /// a Cask file arrives in and the one form a key column borrows rather than copies. The nulls
     /// are in the validity beside the codes and not in the values, the same as on the page.
     fn stable_letters(codes: Vec<u32>, seen: &[&str], nulls: &[usize]) -> Vector {
         let values: Vec<Value> = seen.iter().map(|word| Value::Varchar((*word).into())).collect();

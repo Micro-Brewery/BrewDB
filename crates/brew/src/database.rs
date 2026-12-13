@@ -150,13 +150,13 @@ impl Database {
     /// Opens a database by name.
     ///
     /// `:memory:` and the empty string are an in memory database, which are DuckDB's two spellings
-    /// of it. Anything else names a file in brew's own native format, holding every table of the
+    /// of it. Anything else names a file in the Cask format, holding every table of the
     /// database. A name that does not exist yet is a database with nothing in it, and the file is
     /// written by `CHECKPOINT` and again when the last handle on the database goes away.
     ///
     /// # Errors
     ///
-    /// When the file exists and is not a native database this build can read.
+    /// When the file exists and is not a Cask database this build can read.
     pub fn open(path: &str) -> Result<Self> {
         crate::ensure_cask_store_registered();
         brew_engine::Database::open(path).map(|engine| Self { engine })
@@ -166,7 +166,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// When the file exists and is not a native database this build can read.
+    /// When the file exists and is not a Cask database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
         crate::ensure_cask_store_registered();
         brew_engine::Database::open_with(path, config).map(|engine| Self { engine })

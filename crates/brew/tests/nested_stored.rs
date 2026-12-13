@@ -54,7 +54,7 @@ fn nested_columns_survive_a_checkpoint_and_a_reopen() {
     assert!(expected[1].len() > 30, "the sample finds its rows");
 
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute(&format!("CREATE TABLE t AS {ROWS}")).expect("loads");
         database.execute("CHECKPOINT").expect("commits");
         for (sql, expected) in QUERIES.iter().zip(&expected) {
@@ -82,7 +82,7 @@ fn every_column_of_test_all_types_survives_a_reopen() {
     let memory = Database::new();
     memory.execute("CREATE TABLE a AS SELECT * FROM test_all_types()").expect("loads");
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute("CREATE TABLE a AS SELECT * FROM test_all_types()").expect("loads");
         database.execute("CHECKPOINT").expect("commits");
     }
@@ -111,7 +111,7 @@ fn a_json_document_inside_a_list_or_a_struct_survives_a_reopen() {
 
     let sql = "SELECT k, j::VARCHAR, s.d::VARCHAR, b[1]::VARCHAR FROM t ORDER BY k";
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         for sql in [
             "CREATE TABLE t (k INTEGER, j JSON[], s STRUCT(d JSON), b JSONB[])",
             r#"INSERT INTO t VALUES (1, ['{"a": 1}', NULL], {'d': '[1, 2]'}, ['{"z":true}'])"#,

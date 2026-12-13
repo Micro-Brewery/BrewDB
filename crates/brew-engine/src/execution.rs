@@ -87,7 +87,7 @@ pub(crate) fn is_explain(plan: &Plan) -> bool {
     plan.node(plan.root()).is::<logical::Explain>()
 }
 
-/// Whether a bound query read any Parquet file that could have gone through a native mirror,
+/// Whether a bound query read any Parquet file that could have gone through a Cask mirror,
 /// whatever became of the ask.
 pub(crate) fn asked_for_mirrors(bound: &Bound) -> bool {
     matches!(bound, Bound::Query(plan) if !is_explain(plan) && !plan.wanted_mirrors().is_empty())
@@ -170,9 +170,9 @@ impl<'a> Under<'a> {
     }
 }
 
-/// Direct counts, one average, and the three Q3 aggregates over an immutable native table can use
+/// Direct counts, one average, and the three Q3 aggregates over an immutable Cask table can use
 /// the cache. A filter is accepted only when its written form has no changing calls.
-pub(crate) fn is_native_summary_aggregate(
+pub(crate) fn is_cask_summary_aggregate(
     stmt: &dyn SqlStatement,
     plan: &Plan,
     state: &DatabaseState,
@@ -261,7 +261,7 @@ pub(crate) fn is_native_summary_aggregate(
     }
     let source =
         QualifiedName::new(plan.string(source_catalog), plan.string(schema), plan.string(table));
-    state.row_storage(&source).is_ok_and(|storage| storage.rows().is_native())
+    state.row_storage(&source).is_ok_and(|storage| storage.rows().is_cask())
 }
 
 /// Whether the optimized plan of `ast` gives the same answer when it runs again in a later
@@ -272,7 +272,7 @@ pub(crate) fn is_native_summary_aggregate(
 /// time. A view can hold any of them and a table function reads what it likes. So a plan is kept
 /// when its query names no session word, holds no such string, and reads only stored tables.
 /// Queries over multiple tables can also call the built-in aggregates and date extraction below.
-/// The native summary cache handles single-table aggregate fast paths. Macro calls and PostgreSQL
+/// The Cask summary cache handles single-table aggregate fast paths. Macro calls and PostgreSQL
 /// function resolution are checked separately because the same spelling can name a volatile function.
 pub(crate) fn simple_cacheable(
     stmt: &dyn SqlStatement,

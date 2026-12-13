@@ -256,7 +256,7 @@ fn specialized<V: AsRef<Vector>>(
 // the only files anybody runs. That was the second half of #288, and on the ClickBench file it is
 // `length`, `strlen` and the `lower` in front of a `LIKE`.
 //
-// A column read out of a native table is a third shape: its bytes are in the file, so there is no
+// A column read out of a Cask table is a third shape: its bytes are in the file, so there is no
 // run of them to index into and `Vector::data` answers `None` whether it is asked of the vector or
 // of a dictionary's values. Every string function here used to decline on that and fall to the row
 // at a time path, which reads the same value and then pays for a `Value` and the boxed string
@@ -287,7 +287,7 @@ fn unary(name: &str, arg: &Vector, returns: &LogicalType, rows: usize) -> Result
                     one_of(name, data, move |index| codes[index] as usize, base, rows, returns, arg)
                 }
                 // A dictionary whose values are read out of a file, which is what every string
-                // column of a native table is. Following the code here would mean reading the
+                // column of a Cask table is. Following the code here would mean reading the
                 // dictionary's row rather than the vector's, so the vector is asked for the row
                 // instead and does the lookup on the way.
                 None => read_text(name, arg, base, rows, returns),
@@ -333,7 +333,7 @@ fn one_of<A: Fn(usize) -> usize>(
 // column that lives in a file is neither. `Vector::data` answers `None` for the second one, because
 // the bytes are in the file and the only way to a value is to ask the vector to read it, and every
 // string function here used to give up the moment it saw that. That is the form every column of a
-// native table arrives in, so all of them fell to the row at a time path, which does the same read
+// Cask table arrives in, so all of them fell to the row at a time path, which does the same read
 // and then pays for a `Value` and the boxed string inside it on top of it. Measured on `Referer`
 // under `WHERE Referer <> ''`, which is eighty one million rows, `COUNT(LOWER(Referer))` took 1.98
 // seconds against 1.11 for `COUNT(LENGTH(Referer))`, and the only difference between the two was
@@ -1951,7 +1951,7 @@ mod tests {
 
     /// A string column whose bytes are behind a reader rather than in a buffer.
     ///
-    /// Which is what every string column of a native table is. What matters about it here is what
+    /// Which is what every string column of a Cask table is. What matters about it here is what
     /// it does not have: `Vector::data` answers `None` for a vector over one of these, and that is
     /// the whole of why the string functions used to decline on a real file.
     #[derive(Debug)]
@@ -1979,7 +1979,7 @@ mod tests {
     /// vector rather than `None`, and then separately that the vector it hands back is the right
     /// one.
     ///
-    /// Both shapes a file gives, since a native table writes a column either way: the values read
+    /// Both shapes a file gives, since a Cask table writes a column either way: the values read
     /// straight through, and the values behind a dictionary of codes, which is the one ClickBench
     /// produces and the one that was falling through ninety seven thousand times a query.
     #[test]

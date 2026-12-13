@@ -45,7 +45,7 @@ fn reopened(ty: &str) -> (Database, std::path::PathBuf) {
     let path = std::env::temp_dir().join(format!("brew-demoted-{ty}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
-    let writing = Database::open(name).expect("a native database");
+    let writing = Database::open(name).expect("a Cask database");
     for sql in setup(ty) {
         writing.execute(&sql).unwrap_or_else(|error| panic!("{sql} failed: {error}"));
     }
@@ -84,8 +84,8 @@ fn demoted(database: &Database, column: usize) -> bool {
     database
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
-                Rows::Native(reader) => brew_storage_cask::cask_reader(reader.as_ref())
-                    .expect("native reader")
+                Rows::Cask(reader) => brew_storage_cask::cask_reader(reader.as_ref())
+                    .expect("Cask reader")
                     .demoted(column),
                 Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                     panic!("the table is not in a file")

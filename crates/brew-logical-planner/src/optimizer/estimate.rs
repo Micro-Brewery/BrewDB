@@ -310,7 +310,7 @@ pub const CARDINALITY: Use = Use::Decide;
 ///
 /// `COUNT(DISTINCT c)` is the read that would declare [`Use::Answer`] here, and it is not written
 /// yet. When it is, the class rule refuses everything but an exact count, which is a file of one row
-/// group or a native table's dictionary, per `docs/specs/stats/05-every-query.md` section 5.1.
+/// group or a Cask table's dictionary, per `docs/specs/stats/05-every-query.md` section 5.1.
 pub const DISTINCT: Use = Use::Decide;
 
 /// How a frequency count is read: to pick between plans, like every other number here.
@@ -980,7 +980,7 @@ fn kept(
     // than from either, which is what `Propagation` is for. A reader chasing a bad estimate wants to
     // know which supplier to go and look at without reading the predicate back.
     // A distinct count says where it came from rather than naming one source for all of them. It is
-    // a native table's dictionary, or what a Parquet writer counted per row group, or the sketch a
+    // a Cask table's dictionary, or what a Parquet writer counted per row group, or the sketch a
     // table in memory builds as its rows arrive, and a reader chasing a bad estimate wants to know
     // which of the three to go and look at. Two conditions whose counts came from different places
     // say `Propagation` for the same reason a fraction two suppliers contributed to does.
@@ -2029,7 +2029,7 @@ fn common(
 /// exists does not.
 ///
 /// Only an exact distinct count divides. Where the number of values is a ceiling rather than a count,
-/// which is what a native file's integer column gets out of the span between its two ends, the
+/// which is what a Cask file's integer column gets out of the span between its two ends, the
 /// division is over more values than the column has and comes out under the truth by that factor. A
 /// native column of a thousand values between 1 and 1999 gets 1999 from the span, and its tail of
 /// 4,890 rows divided by the 1,487 values that ceiling leaves is three rows where the answer is ten.
@@ -2257,7 +2257,7 @@ fn follow(
                 if matches!(distinct, Stat::Known { .. }) {
                     return distinct;
                 }
-                // What the store said about itself, which for a native table is the dictionary for
+                // What the store said about itself, which for a Cask table is the dictionary for
                 // a string column and the span between the two ends for an integer one. Second to
                 // `ANALYZE`, because `ANALYZE` counted the column and this bounds it.
                 let measured = plan.distinct_measured(index, &field.name);
@@ -3886,7 +3886,7 @@ mod tests {
 
     #[test]
     fn a_filter_says_which_of_the_three_places_its_count_came_from() {
-        // A distinct count is a native table's dictionary, what a Parquet writer counted per row
+        // A distinct count is a Cask table's dictionary, what a Parquet writer counted per row
         // group, or the sketch a table in memory builds as its rows arrive. The estimate names the
         // one it read rather than naming the same one every time, because a reader chasing a bad
         // estimate has to know which of the three to go and look at.
@@ -4575,7 +4575,7 @@ mod tests {
 
     #[test]
     fn a_ceiling_on_the_values_is_not_a_count_and_does_not_divide_the_tail() {
-        // What a native file's integer column gets: the span between its two ends, which is a
+        // What a Cask file's integer column gets: the span between its two ends, which is a
         // ceiling and not a count. Dividing by it divides by more values than the column has and
         // lands under the truth by exactly that factor, so the bound answers instead. A thousand
         // values inside a span of ten thousand is a tenth, and a tail estimated at a tenth of its

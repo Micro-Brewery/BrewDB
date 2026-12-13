@@ -7,7 +7,7 @@
 
 use brew::Database;
 
-/// The plan of `sql` over a native file holding a table of ten thousand distinct words, a hundred
+/// The plan of `sql` over a Cask file holding a table of ten thousand distinct words, a hundred
 /// of which start with `x`.
 fn explained(tag: &str, sql: &str) -> String {
     let path =
@@ -15,7 +15,7 @@ fn explained(tag: &str, sql: &str) -> String {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in [
             "CREATE TABLE word(id INTEGER, word VARCHAR)",
             "INSERT INTO word SELECT i, CASE WHEN i % 100 = 0 THEN 'x' ELSE 'w' END || i::VARCHAR \

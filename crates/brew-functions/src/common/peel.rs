@@ -1,6 +1,6 @@
 //! Answering a predicate once per distinct value rather than once per row.
 //!
-//! A text column read out of a native file arrives as codes into one dictionary that covers the
+//! A text column read out of a Cask file arrives as codes into one dictionary that covers the
 //! whole table, and the same dictionary arrives with every chunk of it. So a predicate over that
 //! column asks the same question about the same string over and over. `hits` has a million rows of
 //! `Referer` and about four hundred thousand distinct ones, and every `WHERE Referer <> ''` in
@@ -323,13 +323,13 @@ mod tests {
     struct Filed {
         values: Vec<Vec<u8>>,
         /// Codes in sorted value order with the head of each value beside it, which is what the
-        /// native format writes and what lets a probe answer without reading a value.
+        /// Cask format writes and what lets a probe answer without reading a value.
         order: Vec<(u64, u32)>,
         reads: AtomicUsize,
     }
 
     /// The first eight bytes of a value as an integer that sorts the way the bytes sort, which is
-    /// what the native format stores per rank.
+    /// what the Cask format stores per rank.
     fn head(bytes: &[u8]) -> u64 {
         let mut word = [0; 8];
         let take = bytes.len().min(8);

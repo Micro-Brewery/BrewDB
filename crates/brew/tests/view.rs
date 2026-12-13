@@ -324,7 +324,7 @@ fn written(tag: &str, statements: &[&str]) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("brew-view-{tag}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let database =
-        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a native database");
+        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a Cask database");
     for sql in statements {
         database.execute(sql).unwrap_or_else(|error| panic!("{sql} failed: {error}"));
     }

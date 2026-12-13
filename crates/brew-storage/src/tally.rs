@@ -6,7 +6,7 @@
 //! in memory table, so `SELECT count(*) FROM t GROUP BY flag` over a table built by `CREATE TABLE
 //! AS SELECT` built a hash table over every row to find the three groups the column has, and a
 //! `WHERE flag = 2` over the same table estimated a fifth of the rows where the answer was written
-//! down. A file has held this since the native format got a frequency synopsis. Memory had nothing.
+//! down. A file has held this since the Cask format got a frequency synopsis. Memory had nothing.
 //!
 //! # Complete or absent, and nothing in between
 //!
@@ -73,7 +73,7 @@ use brew_common::bounds::Bound;
 
 /// How many distinct values one column may hold before this stops counting it.
 ///
-/// The five hundred and twelve the native writer's synopsis keeps, so that a narrow column answers
+/// The five hundred and twelve the Cask writer's synopsis keeps, so that a narrow column answers
 /// the same questions before a checkpoint and after one. A table that answered a `GROUP BY` from
 /// its own counts and then stopped answering it the moment it was written to a file would be a
 /// performance cliff nobody could see coming.

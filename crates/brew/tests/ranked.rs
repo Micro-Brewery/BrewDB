@@ -37,7 +37,7 @@ impl Pair {
         // Written by one database and read by another, because a table is only actually backed by
         // the file once the database that wrote it has let go of the rows it is still holding.
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute(&create).expect("the file table is created");
             writing.execute("CHECKPOINT").expect("the file table is committed");
         }

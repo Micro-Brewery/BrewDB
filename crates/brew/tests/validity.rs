@@ -34,7 +34,7 @@ impl Written {
         let _ = std::fs::remove_file(&path);
         let name = path.to_str().expect("a UTF-8 temporary path");
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute("CREATE TABLE t (a INTEGER, b INTEGER)").expect("the table is created");
             writing
                 .execute(

@@ -1,7 +1,7 @@
 //! Storage engine, table storage, write path, and optional fast-path capability contracts.
 //!
 //! Upper layers (`brew-catalog`, `brew-plan`, `brew-exec`, `brew-qc`) interact exclusively with
-//! these traits rather than concrete memory or native file structures. High-performance native
+//! these traits rather than concrete memory or Cask file structures. High-performance Cask
 //! paths (late materialization row lookup, certified metadata aggregation, foreign-key RID link
 //! joins) are exposed as optional capability traits so zero performance is lost behind the seam.
 
@@ -160,7 +160,7 @@ pub trait RowStorage: PointLookup + Debug + Send + Sync {
 
     /// Whether this storage supports masked in-place deletes and updates without reading full rows.
     fn supports_masked_writes(&self) -> bool {
-        self.rows().is_native()
+        self.rows().is_cask()
     }
 
     /// Unqualified table name owned by this storage.
@@ -372,13 +372,13 @@ pub trait RowStorageMut: RowStorage + PointLookup {
     ///
     /// # Errors
     /// Returns an error if rows are already present or the persisted schema differs.
-    fn commit_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+    fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
 
     /// Rebinds this table to a committed persisted snapshot holding the same schema and row count.
     ///
     /// # Errors
     /// Returns an error if the persisted schema or row count differs.
-    fn rebind_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
+    fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()>;
 
     /// Refuses rows in `chunks` whose key exists in `self` (committed) and did not exist in
     /// `before` (transaction snapshot).
@@ -481,7 +481,7 @@ pub trait TableStorage: Debug + Send + Sync {
     /// via `Arc::get_mut`).
     fn as_any_mut(&mut self) -> &mut dyn Any;
 
-    /// Storage backend name (for example `"memory"` or `"native"`).
+    /// Storage backend name (for example `"memory"` or `"cask"`).
     fn backend_name(&self) -> &'static str;
 
     /// Owning catalog (database) name, if attached to a catalog.
@@ -589,7 +589,7 @@ pub trait TableResolver<'a>: Debug + Send + Sync {
     fn share(&self) -> Arc<dyn TableResolver<'a> + 'a>;
 }
 
-/// One opened database storage container (memory or persisted native file).
+/// One opened database storage container (memory or persisted Cask file).
 pub trait AttachedStorage: Debug + Send + Sync {
     /// Storage engine name.
     fn engine_name(&self) -> &'static str;
@@ -625,9 +625,9 @@ pub trait AttachedStorage: Debug + Send + Sync {
     fn checkpoint(&self) -> Result<()>;
 }
 
-/// Pluggable storage engine factory (for example Memory, Native columnar, or future formats).
+/// Pluggable storage engine factory (for example Memory, Cask columnar, or future formats).
 pub trait StorageEngine: Debug + Send + Sync {
-    /// Canonical engine identifier (for example `"memory"` or `"native"`).
+    /// Canonical engine identifier (for example `"memory"` or `"cask"`).
     fn name(&self) -> &'static str;
 
     /// Opens or initializes an [`AttachedStorage`] instance.

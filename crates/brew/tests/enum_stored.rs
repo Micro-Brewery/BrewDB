@@ -46,7 +46,7 @@ fn an_enum_column_survives_a_checkpoint_and_a_reopen() {
     assert!(expected[1].len() > 30, "the sample finds its rows");
 
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute(&format!("CREATE TABLE t AS {ROWS}")).expect("loads");
         database.execute("CHECKPOINT").expect("commits");
         for (sql, expected) in QUERIES.iter().zip(&expected) {

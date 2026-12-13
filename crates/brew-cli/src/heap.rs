@@ -35,7 +35,7 @@
 //! sized churn of a query. On the eight core server3 the 43 ClickBench queries on the native 10m
 //! table summed 1,526 MB of peak resident memory and 11.38 seconds of user time at 100
 //! milliseconds, and 1,490 MB and 11.04 seconds at ten. Over the 10m Parquet file it was 1,612 MB
-//! and 11.51 seconds against 1,559 MB and 11.32. Loading that file into a native table, three
+//! and 11.51 seconds against 1,559 MB and 11.32. Loading that file into a Cask table, three
 //! interleaved runs each, peaked at 1,301 to 1,335 MB at ten against 1,374 to 1,508 MB, for about
 //! 6 percent more system time, 88 seconds against 83, and the same user time.
 //! `MIMALLOC_PURGE_DELAY` in the environment still decides, for a user who wants another trade.
@@ -124,7 +124,7 @@ const ROUNDED_UPTO: usize = 128 * 1024;
 /// threads the live heap peaked at 39 MB and the process at 71. A small page is 64 KiB and the
 /// sixteen classes from a kilobyte to 16 KiB cost less each, but q10 takes and frees nearly
 /// thirty thousand blocks there, and rounding them as well took another 33 MB off the 43 ClickBench
-/// queries over the native file and 55 MB over Parquet. Rounding leaves seven classes in the whole
+/// queries over the Cask file and 55 MB over Parquet. Rounding leaves seven classes in the whole
 /// range, and a block that grows into the slack is grown where it is.
 const fn binned(size: usize) -> usize {
     if size >= ROUNDED_FROM && size <= ROUNDED_UPTO { size.next_power_of_two() } else { size }
@@ -142,7 +142,7 @@ const fn binned(size: usize) -> usize {
 /// unmapped block is gone at once without the purge of every small page that a zero delay costs.
 ///
 /// Over the 43 ClickBench queries, with the same binary and only this bound changed, 256 KiB took
-/// 81 MB off the summed peak over the native file and 51 MB over Parquet, 512 KiB 62 and 44, and
+/// 81 MB off the summed peak over the Cask file and 51 MB over Parquet, 512 KiB 62 and 44, and
 /// 1 MiB 37 and 21. Below 256 KiB a block is one of mimalloc's medium or small ones, which the
 /// rounding above already keeps in few classes.
 const MAPPED_FROM: usize = 256 * 1024;

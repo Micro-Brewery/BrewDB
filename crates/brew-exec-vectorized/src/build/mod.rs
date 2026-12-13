@@ -871,12 +871,12 @@ fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
     Some(position)
 }
 
-struct NativePairFrequencies {
+struct CaskPairFrequencies {
     entries: Vec<(Vec<Value>, u64)>,
 }
 
-/// The one anchored host expression and aggregate state certified by a native snapshot.
-fn native_host_groups(
+/// The one anchored host expression and aggregate state certified by a Cask snapshot.
+fn cask_host_groups(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
@@ -1005,14 +1005,14 @@ fn native_host_groups(
 /// then the answer is the list, with no row read and no table of a million groups built to throw
 /// all but ten of them away. Every listed value that ties the `n`th count comes along, so the TopN
 /// above still decides the ties the way it would have over the whole table.
-fn native_value_frequencies(
+fn cask_value_frequencies(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
     top: usize,
-) -> Result<Option<NativePairFrequencies>> {
+) -> Result<Option<CaskPairFrequencies>> {
     let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
         return Ok(None);
     };
@@ -1059,18 +1059,18 @@ fn native_value_frequencies(
         .filter(|(_, count)| *count >= boundary)
         .map(|(value, count)| (vec![value], count))
         .collect();
-    Ok(Some(NativePairFrequencies { entries }))
+    Ok(Some(CaskPairFrequencies { entries }))
 }
 
 /// Exact two-key counts over bounded heavy-hitter rows, certified against the omitted maximum.
-fn native_pair_frequencies(
+fn cask_pair_frequencies(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
     top: usize,
-) -> Result<Option<NativePairFrequencies>> {
+) -> Result<Option<CaskPairFrequencies>> {
     let Some(logical::Get { catalog: database, schema, table, index, columns, .. }) =
         (plan.node(input)).downcast_ref::<logical::Get>().copied()
     else {
@@ -1113,7 +1113,7 @@ fn native_pair_frequencies(
     let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
     let Some(table_rows) = crate::cask_rows(table) else { return Ok(None) };
     if let Some(entries) = table_rows.top_pair_frequencies(first_column, second_column, top)? {
-        return Ok(Some(NativePairFrequencies { entries }));
+        return Ok(Some(CaskPairFrequencies { entries }));
     }
     let Some(occurrences) = table_rows.frequency_occurrences(first_column)? else {
         return Ok(None);
@@ -1204,7 +1204,7 @@ fn native_pair_frequencies(
         };
         entries.push((vec![first, second], count));
     }
-    Ok(Some(NativePairFrequencies { entries }))
+    Ok(Some(CaskPairFrequencies { entries }))
 }
 
 /// Any `wanted` whole groups of a count under a limit with no order, taken from the rows of the
@@ -1214,14 +1214,14 @@ fn native_pair_frequencies(
 /// every one of its rows among the kept rows, so its count is exact once the rows of its value are
 /// read. The values are read one at a time from the one held by the fewest rows, and the rest of
 /// the table is never read once enough groups are whole.
-fn native_any_groups(
+fn cask_any_groups(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
     wanted: usize,
-) -> Result<Option<NativePairFrequencies>> {
+) -> Result<Option<CaskPairFrequencies>> {
     if wanted == 0 {
         return Ok(None);
     }
@@ -1249,10 +1249,10 @@ fn native_any_groups(
         return Ok(None);
     }
     let entries = counts.into_iter().take(wanted).map(|(key, count)| (key.0, count)).collect();
-    Ok(Some(NativePairFrequencies { entries }))
+    Ok(Some(CaskPairFrequencies { entries }))
 }
 
-/// The most rows [`native_coded_counts`] fetches, a quarter of what the synopsis of a numeric
+/// The most rows [`cask_coded_counts`] fetches, a quarter of what the synopsis of a numeric
 /// column keeps the ordinals of, since these are found by reading the codes of every part first.
 const CODED_ROWS: u64 = 32_768;
 
@@ -1269,14 +1269,14 @@ const CODED_ROWS: u64 = 32_768;
 /// The filter has to be equality tests of the string key and nothing else, `SearchPhrase <> ''`
 /// there, since those are settled by leaving the values they reject out and no row is evaluated.
 /// One key is left to the aggregate, which counts codes as fast as the scan here reads them.
-fn native_coded_counts(
+fn cask_coded_counts(
     plan: &Plan,
     catalog: &dyn TableResolver<'_>,
     input: NodeRef,
     groups: Slice,
     aggregates: Slice,
     top: usize,
-) -> Result<Option<NativePairFrequencies>> {
+) -> Result<Option<CaskPairFrequencies>> {
     let (source, predicate) = {
         if let Some(logical::Filter { input, predicate }) =
             (plan.node(input)).downcast_ref::<logical::Filter>().copied()
@@ -1441,7 +1441,7 @@ fn is_binding(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
     plan.expr_as::<ColumnExpr>(expr).is_some_and(|held| held.binding == binding)
 }
 
-/// The groups of [`native_coded_counts`] when the other key is a signed integer read beside the
+/// The groups of [`cask_coded_counts`] when the other key is a signed integer read beside the
 /// codes, counted by the pair of the two and named as values only for the groups that lead.
 fn signed_coded_counts(
     found: &CodedRows,
@@ -1449,7 +1449,7 @@ fn signed_coded_counts(
     first: bool,
     bound: u64,
     top: usize,
-) -> Result<Option<NativePairFrequencies>> {
+) -> Result<Option<CaskPairFrequencies>> {
     let Some(dictionary) = &found.dictionary else { return Ok(None) };
     if found.others.len() != found.codes.len() {
         return Ok(None);
@@ -1485,7 +1485,7 @@ fn signed_coded_counts(
         let key = if first { vec![other, text] } else { vec![text, other] };
         entries.push((key, count));
     }
-    Ok(Some(NativePairFrequencies { entries }))
+    Ok(Some(CaskPairFrequencies { entries }))
 }
 
 /// A signed integer read out of a column, as the value of the column's type.
@@ -2207,7 +2207,7 @@ fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Re
 /// to be wide, so none of them can be off by one.
 ///
 /// A table in memory answers the counts, the extremes and the total out of the zone map it builds as
-/// each chunk arrives, and a native file answers all of those and the two that need a persisted
+/// each chunk arrives, and a Cask file answers all of those and the two that need a persisted
 /// synopsis. Neither path decides anything here: the question goes to `Rows` and a table that cannot
 /// answer it says so, which is what sends the query off to read the rows.
 ///
@@ -3352,17 +3352,17 @@ mod tests {
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
     use super::{
-        TestCatalog, TestStore, count_having_aggregate, count_top_aggregate, known_rows,
-        native_pair_frequencies,
+        TestCatalog, TestStore, cask_pair_frequencies, count_having_aggregate, count_top_aggregate,
+        known_rows,
     };
 
-    fn native_path(label: &str) -> PathBuf {
+    fn cask_path(label: &str) -> PathBuf {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).expect("time advances").as_nanos();
         std::env::temp_dir().join(format!("brew-exec-{label}-{}-{stamp}.rdb", std::process::id()))
     }
 
-    fn native_catalog(label: &str, rows: &[(i64, String)]) -> (PathBuf, TestStore) {
-        let path = native_path(label);
+    fn cask_catalog(label: &str, rows: &[(i64, String)]) -> (PathBuf, TestStore) {
+        let path = cask_path(label);
         let fields = vec![
             Field::required("id", LogicalType::BigInt),
             Field::required("phrase", LogicalType::Varchar),
@@ -3381,10 +3381,10 @@ mod tests {
             writer.append(&chunk).expect("rows");
         }
         writer.finish().expect("commit");
-        let native = brew_storage_cask::Catalog::open(&path).expect("reopen");
+        let cask = brew_storage_cask::Catalog::open(&path).expect("reopen");
         let mut catalog = TestStore::new();
         catalog
-            .create_native_table(std::sync::Arc::new(native.table("items").expect("stored table")))
+            .create_cask_table(std::sync::Arc::new(cask.table("items").expect("stored table")))
             .expect("attach");
         (path, catalog)
     }
@@ -3402,13 +3402,13 @@ mod tests {
         plan: &Plan,
         catalog: &TestStore,
         top: usize,
-    ) -> Option<super::NativePairFrequencies> {
+    ) -> Option<super::CaskPairFrequencies> {
         let Some(logical::Aggregate { input, groups, aggregates, .. }) =
             (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
         else {
             panic!("the root is an aggregate")
         };
-        native_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
+        cask_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
             .expect("metadata reads")
     }
 
@@ -3419,7 +3419,7 @@ mod tests {
         rows.extend(std::iter::repeat_n((1, "b".to_string()), 4));
         rows.extend(std::iter::repeat_n((2, "x".to_string()), 3));
         rows.push((3, "y".to_string()));
-        let (path, catalog) = native_catalog("pair-frequencies", &rows);
+        let (path, catalog) = cask_catalog("pair-frequencies", &rows);
         let answer = pair_frequencies(&pair_plan(), &catalog, 2).expect("query-time result");
         assert_eq!(answer.entries.len(), 2);
         assert!(answer.entries.contains(&(
@@ -3435,7 +3435,7 @@ mod tests {
     #[test]
     fn sparse_occurrences_refuse_a_pair_tied_with_the_omitted_tail() {
         let rows = (0..513_i64).map(|id| (id, format!("phrase {id}"))).collect::<Vec<_>>();
-        let (path, catalog) = native_catalog("pair-fallback", &rows);
+        let (path, catalog) = cask_catalog("pair-fallback", &rows);
         assert!(
             pair_frequencies(&pair_plan(), &catalog, 10).is_none(),
             "a count of one cannot beat an omitted first-key count of one"
@@ -3458,7 +3458,7 @@ mod tests {
         for (id, times) in [(0, 100), (1, 50), (2, 30), (3, 20)] {
             rows.extend(std::iter::repeat_n((id, format!("phrase {id}")), times));
         }
-        let (path, catalog) = native_catalog("listed-filter", &rows);
+        let (path, catalog) = cask_catalog("listed-filter", &rows);
         assert_eq!(filtered_rows(&catalog, "(#0.0::BIGINT <> 0::BIGINT)::BOOLEAN"), Some(100));
         assert_eq!(filtered_rows(&catalog, "(#0.0::BIGINT = 1::BIGINT)::BOOLEAN"), Some(50));
         assert_eq!(

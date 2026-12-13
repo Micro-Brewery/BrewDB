@@ -41,7 +41,7 @@ use crate::csv::Reader;
 /// is slowed by something else does not leave the rest waiting on its last range. Large enough
 /// that the one record each range finishes past its end, and the guess at where it starts, are
 /// nothing next to the range, and that a range of TPC-H lineitem is about the 131,072 rows a
-/// native stripe holds, so ranges do not leave many short stripes behind them.
+/// Cask stripe holds, so ranges do not leave many short stripes behind them.
 pub const RANGE: u64 = 16 << 20;
 
 /// The range size [`size`] answers, which only tests change.

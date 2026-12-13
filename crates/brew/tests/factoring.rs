@@ -2,7 +2,7 @@
 //! grouping answers.
 //!
 //! Each query runs with the pass and with it turned off, over a table in memory and the same rows in
-//! a native file, on one thread and on four. The file states how many values each decimal column can
+//! a Cask file, on one thread and on four. The file states how many values each decimal column can
 //! hold from its two ends, and one of its plans is checked to have taken the two step form. The
 //! averages are compared as they come out, since the two step form divides the same total by the
 //! same count.
@@ -61,7 +61,7 @@ fn factoring_answers_what_one_grouping_answers() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in TABLE {
             writing.execute(sql).expect("the file table is made");
         }

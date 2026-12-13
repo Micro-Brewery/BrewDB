@@ -1341,7 +1341,7 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         if stored
             && bound.max_groups.is_none()
-            && let Some(records) = native_host_groups(
+            && let Some(records) = cask_host_groups(
                 self.plan,
                 self.catalog,
                 input,
@@ -1352,31 +1352,25 @@ impl<'a> Building<'a, '_> {
         {
             let source = Frequencies::records(schema.clone(), records)?;
             let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native host groups"));
+                self.watch(reference, id, pipeline, "Aggregate", Some("cask host groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
         if let Some(wanted) = bound.max_groups
             && bound.top_counts.is_none()
             && bound.having_count.is_none()
             && let Some(frequencies) =
-                native_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
+                cask_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
         {
             let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
             let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native any groups"));
+                self.watch(reference, id, pipeline, "Aggregate", Some("cask any groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
         if bound.max_groups.is_none() && bound.having_count.is_none() {
             let top = bound.top_counts.map(|(bound, _)| bound);
             if let Some(top) = top
-                && let Some(frequencies) = native_value_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
+                && let Some(frequencies) =
+                    cask_value_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters = self.watch(
@@ -1384,38 +1378,27 @@ impl<'a> Building<'a, '_> {
                     id,
                     pipeline,
                     "Aggregate",
-                    Some("native value frequencies"),
+                    Some("cask value frequencies"),
                 );
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
             if stored
                 && let Some(top) = top
-                && let Some(frequencies) = native_pair_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
+                && let Some(frequencies) =
+                    cask_pair_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Aggregate",
-                    Some("native pair frequencies"),
-                );
+                let counters =
+                    self.watch(reference, id, pipeline, "Aggregate", Some("cask pair frequencies"));
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
             if let Some(top) = top
                 && let Some(frequencies) =
-                    native_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
+                    cask_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters =
-                    self.watch(reference, id, pipeline, "Aggregate", Some("native coded counts"));
+                    self.watch(reference, id, pipeline, "Aggregate", Some("cask coded counts"));
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
         }

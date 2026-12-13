@@ -7,7 +7,7 @@ use brew_common::{Error, Result};
 
 /// The fewest rows a Parquet file has to hold before a mirror of it is made, by default.
 ///
-/// Document 32 put a native query's floor at about nine and a half megabytes, and below a million
+/// Document 32 put a Cask query's floor at about nine and a half megabytes, and below a million
 /// rows decoding the file is cheaper than anything a mirror saves. Document 33 is the rest.
 pub(crate) const MIRROR_ROWS: u64 = 1 << 20;
 
@@ -142,7 +142,7 @@ impl Config {
         self
     }
 
-    /// Whether a Parquet file read directly is decoded once into a native mirror and read from that
+    /// Whether a Parquet file read directly is decoded once into a Cask mirror and read from that
     /// afterwards, as described in `docs/specs/storage/09-external-files-and-mirrors.md`.
     ///
     /// On by default and off in a process started with `BREW_PARQUET_MIRROR=0`.

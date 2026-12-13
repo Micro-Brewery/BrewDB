@@ -30,7 +30,7 @@ fn inode(path: &str) -> u64 {
 
 /// Two keyed tables, created and committed with no rows in them by a process that has gone.
 fn schema(path: &str) {
-    let database = Database::open(path).expect("a file name starts a native database");
+    let database = Database::open(path).expect("a file name starts a Cask database");
     database
         .execute("CREATE TABLE a (id INTEGER NOT NULL PRIMARY KEY, s VARCHAR)")
         .expect("creates");

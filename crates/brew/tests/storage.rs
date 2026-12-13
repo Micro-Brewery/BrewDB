@@ -55,12 +55,12 @@ fn a_checkpointed_table_reports_a_part_at_a_time_and_names_what_the_encoder_chos
     let path = std::env::temp_dir().join(format!("brew-storage-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
-    let database = Database::open(name).expect("a file name starts a native database");
+    let database = Database::open(name).expect("a file name starts a Cask database");
     database.execute("SET threads = 1").expect("sets the thread count");
     database.execute("CREATE TABLE t (key BIGINT, label VARCHAR)").expect("creates");
     database.execute(&format!("INSERT INTO t {ROWS}")).expect("loads");
 
-    // An insert into a native table encodes and writes its parts as it goes rather than holding
+    // An insert into a Cask table encodes and writes its parts as it goes rather than holding
     // them until a checkpoint, so the report is already populated here. The checkpoint is run
     // anyway, because what it commits is the directory the reader walks and reading a file whose
     // directory is one version behind is a different test than this one.
@@ -90,7 +90,7 @@ fn a_checkpointed_table_reports_a_part_at_a_time_and_names_what_the_encoder_chos
             assert_eq!(number(row, 6), start, "a part starts where the one before it ended");
             start += number(row, 7);
             // Nothing here has been updated and all of it is on disk, and both of those will mean
-            // something the day a native table has a delta region to report.
+            // something the day a Cask table has a delta region to report.
             assert_eq!(row[10], Value::Boolean(false));
             assert_eq!(row[11], Value::Boolean(true));
             assert!(text(row, 14).ends_with(" bytes"), "{}", text(row, 14));

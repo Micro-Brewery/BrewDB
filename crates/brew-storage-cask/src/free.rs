@@ -354,7 +354,7 @@ impl Space {
     fn append(&mut self, length: u64) -> Result<u64> {
         let offset = self.end;
         self.end =
-            offset.checked_add(length).ok_or_else(|| invalid("native file length overflow"))?;
+            offset.checked_add(length).ok_or_else(|| invalid("Cask file length overflow"))?;
         Ok(offset)
     }
 

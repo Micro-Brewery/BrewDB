@@ -267,7 +267,7 @@ fn sorting_across_threads_matches_sorting_on_one() {
 
 fn path(label: &str) -> PathBuf {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).expect("time advances").as_nanos();
-    std::env::temp_dir().join(format!("brew-native-{label}-{}-{stamp}.rdb", std::process::id()))
+    std::env::temp_dir().join(format!("brew-cask-{label}-{}-{stamp}.rdb", std::process::id()))
 }
 
 /// Every value of a dictionary in code order, which the tests have no other way to ask for now
@@ -467,7 +467,7 @@ fn the_planner_gets_the_share_a_pattern_an_equality_or_a_range_keeps_off_a_sampl
     writer.finish().expect("commit");
     let reader = Reader::open(&path).expect("reopen from disk");
     let stripes = Stripes::new(reader);
-    let sampled = brew_storage::zones::as_sampled(&stripes).expect("native stripes expose sampler");
+    let sampled = brew_storage::zones::as_sampled(&stripes).expect("Cask stripes expose sampler");
     let column = stripes.column("w").expect("the file has that column");
     let eval_fn = |function: &str, pattern: &str| {
         let pat = Value::Varchar(pattern.to_owned());
@@ -1996,7 +1996,7 @@ fn committed_file_reopens_and_reads_only_requested_columns() {
     fs::remove_file(path).expect("remove scratch file");
 }
 
-/// Two pipeline instances handing over whole runs, which is what makes the native sink safe to
+/// Two pipeline instances handing over whole runs, which is what makes the Cask sink safe to
 /// instance.
 ///
 /// The runs arrive in the order the instances finished reading them rather than in source
@@ -5203,7 +5203,7 @@ fn a_narrow_signature_of_an_older_file_answers_by_its_own_width() {
     }
     fs::write(&path, &grams).expect("scratch file");
     let file = File::open(&path).expect("open scratch file");
-    let signatures = NativeGrams {
+    let signatures = CaskGrams {
         start: 0,
         length: grams.len(),
         width: NARROW_GRAM_BYTES,
@@ -5217,7 +5217,7 @@ fn a_narrow_signature_of_an_older_file_answers_by_its_own_width() {
     assert!(Arc::ptr_eq(&verdict, &again), "a second question about a literal reads nothing");
 
     let damaged =
-        NativeGrams { hash: signatures.hash ^ 1, verdicts: Mutex::new(Vec::new()), ..signatures };
+        CaskGrams { hash: signatures.hash ^ 1, verdicts: Mutex::new(Vec::new()), ..signatures };
     let error = damaged.verdicts(&file, b"google").expect_err("a damaged region is refused");
     assert!(error.to_string().contains("substring signatures checksum differs"), "{error}");
     fs::remove_file(path).expect("remove scratch file");

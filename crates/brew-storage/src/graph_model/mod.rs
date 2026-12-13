@@ -3,7 +3,7 @@
 //! This crate holds the data model of docs/specs/graph/02-the-data-model.md and nothing else. It knows
 //! what a [`Rid`] is, how a [`KeyMap`] turns a parent key value into one, and what a
 //! [`Relationship`] declares. It deliberately does not know what a file, a page or a plan is:
-//! `brew-native` at rank 6 is what puts a key map on disk and `brew-optimizer` is what decides to use
+//! `brew-storage-cask` at rank 4 is what puts a key map on disk and `brew-optimizer` is what decides to use
 //! one, which is the right way round. A key map that could see the format would be a key map that
 //! could only be tested through one.
 //!

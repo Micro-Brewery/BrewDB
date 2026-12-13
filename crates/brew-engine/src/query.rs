@@ -22,8 +22,8 @@ use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::database::*;
 use crate::execution::{
     Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors, built,
-    columns_read_twice, compile_plan, explain_codegen, finish, is_explain,
-    is_native_summary_aggregate, run, run_compiled, simple_cacheable,
+    columns_read_twice, compile_plan, explain_codegen, finish, is_cask_summary_aggregate,
+    is_explain, run, run_compiled, simple_cacheable,
 };
 use crate::session::*;
 
@@ -31,7 +31,7 @@ use crate::session::*;
 pub(crate) const REFUSALS_KEPT: usize = 1000;
 
 #[derive(Debug)]
-pub(crate) struct CachedNativeAggregate {
+pub(crate) struct CachedCaskAggregate {
     pub(crate) sql: String,
     pub(crate) catalog_generation: u64,
     pub(crate) settings_revision: u64,
@@ -107,7 +107,7 @@ impl Shared {
             if let Some(answer) = self.cached_simple(sql, cancel)? {
                 return Ok(answer);
             }
-            if let Some(answer) = self.cached_native_aggregate(sql, cancel)? {
+            if let Some(answer) = self.cached_cask_aggregate(sql, cancel)? {
                 return Ok(answer);
             }
             kept(sql, 0, cancel, |noted| self.query_mirrored(sql, cancel, noted))
@@ -116,9 +116,9 @@ impl Shared {
 }
 
 impl Shared {
-    /// Reuse a simple native aggregate plan while the table and settings are unchanged.
+    /// Reuse a simple Cask aggregate plan while the table and settings are unchanged.
     /// Execution still runs for every call, producing a fresh answer and metrics document.
-    pub(crate) fn cached_native_aggregate(
+    pub(crate) fn cached_cask_aggregate(
         &self,
         sql: &str,
         cancel: &Query<'_>,
@@ -130,7 +130,7 @@ impl Shared {
         let revision = self.instance.settings_revision.load(Ordering::Relaxed);
         let cached = self
             .instance
-            .native_aggregate_plan
+            .cask_aggregate_plan
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
@@ -220,21 +220,21 @@ impl Shared {
 }
 
 impl Shared {
-    pub(crate) fn remember_native_aggregate(
+    pub(crate) fn remember_cask_aggregate(
         &self,
         sql: &str,
         stmt: &dyn SqlStatement,
         plan: &Plan,
         state: &DatabaseState,
     ) {
-        if !is_native_summary_aggregate(stmt, plan, state)
+        if !is_cask_summary_aggregate(stmt, plan, state)
             || brew_common::notice::raised()
             || self.has_local()
         {
             return;
         }
-        *self.instance.native_aggregate_plan.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(CachedNativeAggregate {
+        *self.instance.cask_aggregate_plan.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(CachedCaskAggregate {
                 sql: sql.to_string(),
                 catalog_generation: state.catalog.generation(),
                 settings_revision: self.instance.settings_revision.load(Ordering::Relaxed),
@@ -395,7 +395,7 @@ impl Shared {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, stmt, &plan, &state);
+                    self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
                 let budget = self.budget();
@@ -440,7 +440,7 @@ impl Shared {
 }
 
 impl Shared {
-    /// The Parquet files a bound query read directly and would rather have read through a native
+    /// The Parquet files a bound query read directly and would rather have read through a Cask
     /// mirror, less the ones this database already failed to mirror.
     ///
     /// Only a query asks. A load reads the file once into a table of its own, which is the one
@@ -617,7 +617,7 @@ impl Shared {
                 facts.record(&name.catalog, &name.schema, &name.table, rows);
                 let provenance = match rs.rows() {
                     brew_storage::Rows::Memory(_) => Provenance::Sketch,
-                    brew_storage::Rows::Native(_) => Provenance::Dictionary,
+                    brew_storage::Rows::Cask(_) => Provenance::Dictionary,
                     brew_storage::Rows::Grown(_, _) | brew_storage::Rows::Masked(..) => {
                         Provenance::Sketch
                     }

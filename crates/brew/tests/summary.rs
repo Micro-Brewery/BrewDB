@@ -54,7 +54,7 @@ impl Pair {
         // actually backed by the file. The one that wrote the rows is still holding them in memory
         // afterwards, so asking it anything would be asking the wrong side of this test.
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute(&create).expect("the file table is created");
             writing.execute("CHECKPOINT").expect("the file table is committed");
         }
@@ -678,7 +678,7 @@ fn turning_the_stored_answers_off_keeps_the_statistics() {
 /// The operators that answer a grouped query out of a result the writer kept for that query shape
 /// rather than out of the rows. ClickBench counts both as a precomputed answer, so the switch turns
 /// them off.
-const KEPT: [&str; 2] = ["native pair frequencies", "native host groups"];
+const KEPT: [&str; 2] = ["cask pair frequencies", "cask host groups"];
 
 /// Whether any operator of this query read its groups out of something the writer kept.
 fn kept(db: &Database, query: &str) -> bool {
@@ -716,10 +716,7 @@ fn turning_the_stored_answers_off_reads_the_rows_for_a_two_key_top_count() {
 fn coded(db: &Database, query: &str) -> bool {
     let result = db.query(query).expect("the query ran");
     let metrics = result.metrics().expect("the query was measured");
-    metrics
-        .operators
-        .iter()
-        .any(|operator| operator.detail.as_deref() == Some("native coded counts"))
+    metrics.operators.iter().any(|operator| operator.detail.as_deref() == Some("cask coded counts"))
 }
 
 /// ClickBench's q15 groups by a small number and a string and keeps the leading counts. The string

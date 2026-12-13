@@ -52,7 +52,7 @@
 //! form it arrived in, the two ends, and the total of an integer column. So a `COUNT`, a `MIN`, a
 //! `MAX`, a `SUM` and an `AVG` over a whole table are questions this can answer out of numbers it
 //! already has rather than by reading twenty million rows, which is what `null_count`,
-//! `exact_extremes` and `exact_sum` are for and what a native file has always done from its
+//! `exact_extremes` and `exact_sum` are for and what a Cask file has always done from its
 //! directory. The load already paid for them, and [`MemoryTable::stats_ns`] is what it paid.
 //!
 //! The zone maps cannot say how many distinct values a column holds, which is the number every
@@ -88,7 +88,7 @@ type Listed = Option<Arc<[(Value, u64)]>>;
 
 /// How many rows one row group holds.
 ///
-/// This memory-table row group holds fifteen current [`VECTOR_SIZE`] chunks. Native stripes and
+/// This memory-table row group holds fifteen current [`VECTOR_SIZE`] chunks. Cask stripes and
 /// the mutable/frozen stripe directory have separate granularity contracts, described in
 /// `docs/specs/storage/01-file-layout.md`; this constant does not define their on-disk layout.
 pub const ROWS_PER_GROUP: usize = 122_880;
@@ -793,7 +793,7 @@ impl MemoryTable {
     /// in any group yet. Together they cover every chunk exactly once and in order, which is what
     /// the scan above divides the work by.
     ///
-    /// This is the same shape a native file answers from its directory, and it is answered here for
+    /// This is the same shape a Cask file answers from its directory, and it is answered here for
     /// the same reason: a morsel that covers a run of chunks is one a scan can walk ruled out chunks
     /// inside of, and a morsel that covers one chunk is drained the moment that chunk is ruled out.
     #[must_use]

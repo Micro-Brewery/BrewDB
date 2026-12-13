@@ -338,7 +338,7 @@ fn get(cur: &mut Reader<'_>, ty: &LogicalType) -> Result<Value> {
             let value = get_maybe(cur, &member.ty)?;
             Value::Union { members: members.clone(), tag, value: Box::new(value) }
         }
-        _ => return Err(Error::not_implemented(format!("native storage for a nested {ty}"))),
+        _ => return Err(Error::not_implemented(format!("Cask storage for a nested {ty}"))),
     })
 }
 

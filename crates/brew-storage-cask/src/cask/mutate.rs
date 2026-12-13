@@ -63,22 +63,22 @@ impl CaskTable {
         self.rows.put_rows_unchecked(&self.columns, &keyed, numbers, rows)
     }
 
-    /// Replaces an empty mutable table with its committed native snapshot.
+    /// Replaces an empty mutable table with its committed Cask snapshot.
     ///
     /// # Errors
     ///
     /// If rows are already present or the stored schema differs from this table.
-    pub fn commit_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
         if !self.rows.is_empty() {
             return Err(Error::not_implemented(
-                "streaming a native insert into a table that already has rows",
+                "streaming a Cask insert into a table that already has rows",
             ));
         }
         if reader.fields() != self.columns {
-            return Err(Error::internal("a committed native snapshot changed its table schema"));
+            return Err(Error::internal("a committed Cask snapshot changed its table schema"));
         }
         self.clustering = reader.clustering().cloned();
-        self.rows = Rows::Native(reader);
+        self.rows = Rows::Cask(reader);
         self.seen = vec![None; self.guards.len()];
         Ok(())
     }
@@ -88,14 +88,14 @@ impl CaskTable {
     /// # Errors
     ///
     /// If the snapshot's schema or row count differs from this table's.
-    pub fn rebind_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+    pub fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
         if reader.fields() != self.columns {
-            return Err(Error::internal("a committed native snapshot changed its table schema"));
+            return Err(Error::internal("a committed Cask snapshot changed its table schema"));
         }
         let clustering = reader.clustering().cloned();
         let rows = Rows::of_file(reader)?;
         if rows.len() != self.rows.len() {
-            return Err(Error::internal("a committed native snapshot changed its row count"));
+            return Err(Error::internal("a committed Cask snapshot changed its row count"));
         }
         self.clustering = clustering;
         self.rows = rows;
@@ -226,7 +226,7 @@ impl CaskTable {
     #[must_use]
     pub fn takes_rows(&self) -> bool {
         let filed = match &self.rows {
-            Rows::Native(_) => true,
+            Rows::Cask(_) => true,
             Rows::Masked(_, _, tail) => tail.is_empty(),
             Rows::Memory(_) | Rows::Grown(..) => false,
         };

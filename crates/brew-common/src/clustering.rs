@@ -134,7 +134,7 @@ impl Width {
         if rows / partitions >= Self::TARGET { Self::Month } else { Self::Quarter }
     }
 
-    /// The byte this is written as in a native file directory. Never reordered, only appended to.
+    /// The byte this is written as in a Cask file directory. Never reordered, only appended to.
     #[must_use]
     pub fn tag(self) -> u8 {
         match self {

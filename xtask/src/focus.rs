@@ -438,7 +438,8 @@ mod tests {
     /// than narrowed with.
     #[test]
     fn a_diff_that_arrived_on_one_line_is_not_a_path() {
-        let one_line = vec!["crates/brew-exec/src/source.rs crates/brew-native/src/lib.rs".into()];
+        let one_line =
+            vec!["crates/brew-exec/src/source.rs crates/brew-storage-cask/src/lib.rs".into()];
         assert!(joined(&one_line).is_some());
         assert!(joined(&["crates/brew-exec/src/source.rs".to_string()]).is_none());
         assert!(joined(&[]).is_none());

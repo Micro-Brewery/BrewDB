@@ -1488,7 +1488,7 @@ const HAND: f64 = 4.0;
 /// than reading every name in 66, and the plan read `name` whole first at twice the time.
 const PICK: f64 = 12.0;
 
-/// The rows of one part of a native table, which a row gathered out of it decodes.
+/// The rows of one part of a Cask table, which a row gathered out of it decodes.
 const PART: f64 = 8192.0;
 
 /// The rows of one chunk, under which a table is read in one piece.

@@ -576,7 +576,7 @@ pub(crate) fn in_parallel_void(
 /// thousand groups. That is the right answer for a session that asked for one thread and a
 /// pessimistic one for a small table with a large group by, and the fix when it matters is for the
 /// lease to be sized by the whole pipeline rather than by its source. On ClickBench it does not
-/// come up, because a native scan of a hundred thousand rows already has five morsels.
+/// come up, because a Cask scan of a hundred thousand rows already has five morsels.
 ///
 /// # Errors
 ///

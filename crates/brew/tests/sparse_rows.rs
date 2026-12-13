@@ -41,7 +41,7 @@ impl Pair {
         }
         let name = path.to_str().expect("a UTF-8 temporary path");
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             for sql in TABLES {
                 writing.execute(sql).expect("the file tables are made");
             }

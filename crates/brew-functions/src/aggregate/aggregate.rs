@@ -4285,7 +4285,7 @@ fn spread(
             let Some(data) = values.data() else {
                 // A dictionary whose values are a packed run, which is the form a stored column of
                 // numbers with few distinct values in it arrives in, and the form every decimal of
-                // a grouped TPC-H query is read out of a native file as.
+                // a grouped TPC-H query is read out of a Cask file as.
                 let Some(packed) = values.packed_parts() else { return Ok(false) };
                 return packed_into(
                     states,
@@ -4446,7 +4446,7 @@ fn mean_into<M: Fn(usize) -> usize>(
 /// A packed vector's value is its base plus its code, so each loop below is the matching flat one
 /// with the base added and the type dispatch gone, since a packing has one width for the whole
 /// column rather than a layout per variant. What it is for is the grouped half of #1088: q01 reads
-/// a decimal column out of a native file as a dictionary over a packed run, and with no path for
+/// a decimal column out of a Cask file as a dictionary over a packed run, and with no path for
 /// that shape every row of it built a `Value` on the way into its group.
 ///
 /// `UInt128` is declined here for the reason [`mean_into`] declines it, which is that a value
@@ -4485,7 +4485,7 @@ fn packed_into<M: Fn(usize) -> usize>(
     match feed {
         Feed::Counted => Ok(true),
         // The same loop `total_into` is, over a packing rather than a run of values, and the same
-        // reason for it: this is where q01 adds a decimal column read out of a native file.
+        // reason for it: this is where q01 adds a decimal column read out of a Cask file.
         Feed::Total => {
             if wide {
                 return Ok(false);
@@ -5038,7 +5038,7 @@ const PACKED_BLOCK: usize = 256;
 
 /// The row that wins an extreme over a dictionary whose values are not a run in memory.
 ///
-/// `MIN` and `MAX` over a text column of a native file used to fall all the way back to the row at
+/// `MIN` and `MAX` over a text column of a Cask file used to fall all the way back to the row at
 /// a time path, because the dictionary a scan hands over keeps its payload in the file and so has
 /// no `Data` to read. That path built one `Value::Varchar` per row, which is an allocation and a
 /// copy of the string for every row of the column, and it was about ninety nanoseconds a row.
@@ -7691,7 +7691,7 @@ mod tests {
         );
     }
 
-    /// Stands in for the text a native file keeps, which is reachable one value at a time and is
+    /// Stands in for the text a Cask file keeps, which is reachable one value at a time and is
     /// not a run of bytes anything can take a slice of.
     #[derive(Debug)]
     struct Filed(Vec<Vec<u8>>);

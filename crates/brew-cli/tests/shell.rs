@@ -246,7 +246,7 @@ fn a_file_that_is_not_there_is_an_error() {
 }
 
 #[test]
-fn a_database_file_is_a_native_database() {
+fn a_database_file_is_a_cask_database() {
     let path = std::env::temp_dir().join(format!("brew-shell-{}.db", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path");
     let (out, err, failed) = run(&[

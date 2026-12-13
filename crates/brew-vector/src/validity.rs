@@ -184,7 +184,7 @@ impl Validity {
     }
 
     /// Validity out of a bitmap stored a byte at a time with the first row in the lowest bit, which
-    /// is how a page of the native format keeps its nulls, normalized.
+    /// is how a page of the Cask format keeps its nulls, normalized.
     ///
     /// Eight bytes make a word in the order they are stored, so this is a copy and not a loop over
     /// the rows. Going through [`Self::from_iter`] tested and cleared one bit a row with the word

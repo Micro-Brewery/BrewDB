@@ -235,7 +235,7 @@ fn cut(
 /// How many of a fitted sort's `chunks` go in one morsel, for a sink that asked for `asked` rows in
 /// one.
 ///
-/// A load into a native file is the sink that asks. It never lets a stripe span two morsels, so a
+/// A load into a Cask file is the sink that asks. It never lets a stripe span two morsels, so a
 /// morsel a chunk was a stripe a chunk: a clustered `lineitem` of three million rows went to the
 /// file as 367 stripes of one part each. The first stripe is also the one a varchar column's
 /// dictionary is decided on, and eight thousand rows of a table sorted on a date held a new
@@ -276,7 +276,7 @@ impl GlobalSourceState for Sorted {
                 let rows = chunks.iter().map(Chunk::len).sum::<usize>();
                 let asked = self.asked.load(Ordering::Relaxed);
                 // Four instances at most for whatever reads a sorted answer, unless the sink asked
-                // for runs of chunks. That is a load into a native file, which encodes every row it
+                // for runs of chunks. That is a load into a Cask file, which encodes every row it
                 // takes and is the slowest thing in its pipeline, and at four instances the encode
                 // of a clustered load ran on four of six cores on `server2` after the sort was done.
                 let most = if asked > 0 { usize::MAX } else { 4 };

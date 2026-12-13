@@ -1,4 +1,4 @@
-//! Native format writer, stripe builder, and atomic checkpoint commit.
+//! Cask format writer, stripe builder, and atomic checkpoint commit.
 
 use super::*;
 
@@ -382,7 +382,7 @@ impl Writer {
         let generation = slot
             .generation
             .checked_add(1)
-            .ok_or_else(|| invalid("native file generation overflow"))?;
+            .ok_or_else(|| invalid("Cask file generation overflow"))?;
         let mut space = free::Space::new(path, size, free, generation);
         space.give(slot.offset, u64::from(slot.length), 0);
         // A table already in the file under this name is only in the way if it holds rows. One that
@@ -398,7 +398,7 @@ impl Writer {
         let mut held = None;
         if let Some(at) = closed.iter().position(|held| held.name == name) {
             if closed[at].rows > 0 && taking == Same::Refuse {
-                return Err(invalid("two tables in one native file have the same name"));
+                return Err(invalid("two tables in one Cask file have the same name"));
             }
             let entry = closed.remove(at);
             give_entry(&*file, &mut space, &entry, taking == Same::Extend, size);
@@ -645,7 +645,7 @@ impl Writer {
         }
         let entry = self.close()?;
         if entry.name == name {
-            return Err(invalid("two tables in one native file have the same name"));
+            return Err(invalid("two tables in one Cask file have the same name"));
         }
         // An empty table the committed generation holds under this name steps aside for this one,
         // the same as it does for the first table in [`Writer::open`], and for the same reason: it
@@ -653,7 +653,7 @@ impl Writer {
         let mut held = None;
         if let Some(at) = self.closed.iter().position(|held| held.name == name) {
             if self.closed[at].rows > 0 && taking == Same::Refuse {
-                return Err(invalid("two tables in one native file have the same name"));
+                return Err(invalid("two tables in one Cask file have the same name"));
             }
             let entry = self.closed.remove(at);
             let size = self.space.end();
@@ -1194,7 +1194,7 @@ impl Writer {
             .iter()
             .flat_map(|stripe| &stripe.pages)
             .try_fold(0_u64, |total, page| total.checked_add(page.len() as u64))
-            .ok_or_else(|| invalid("native file length overflow"))?;
+            .ok_or_else(|| invalid("Cask file length overflow"))?;
         let start = self.place(total)?;
         let mut at = start;
         let mut out = Vec::with_capacity(width.saturating_mul(parts));
@@ -2149,9 +2149,9 @@ impl Writer {
                         scope.spawn(|| {
                             let mut mine = Vec::new();
                             loop {
-                                let mut held = state.lock().map_err(|_| {
-                                    Error::internal("a native close worker panicked")
-                                })?;
+                                let mut held = state
+                                    .lock()
+                                    .map_err(|_| Error::internal("a Cask close worker panicked"))?;
                                 let (job, bytes) = loop {
                                     let (jobs, busy) = &mut *held;
                                     if jobs.is_empty() {
@@ -2166,7 +2166,7 @@ impl Writer {
                                         break (job, bytes);
                                     }
                                     held = finished.wait(held).map_err(|_| {
-                                        Error::internal("a native close worker panicked")
+                                        Error::internal("a Cask close worker panicked")
                                     })?;
                                 };
                                 drop(held);
@@ -2182,7 +2182,7 @@ impl Writer {
                     .map(|handle| {
                         handle
                             .join()
-                            .map_err(|_| Error::internal("a native close worker panicked"))?
+                            .map_err(|_| Error::internal("a Cask close worker panicked"))?
                     })
                     .collect::<Result<Vec<_>>>()
             })?
@@ -2468,11 +2468,11 @@ impl Writer {
         let path = path.as_ref();
         let (_, size, slot, bytes, _) = slot_bytes(path)?;
         let (mut entries, views, card, anchor, free) = decode_catalog(&bytes, size)?;
-        let native = Catalog::open(path)?;
+        let cask = Catalog::open(path)?;
         // A table with rows gone from it is left without them, because its stripes still hold
         // those rows and a count taken off the stripes would count them.
         for entry in entries.iter_mut().filter(|entry| entry.gone.is_none()) {
-            let reader = native.table(&entry.name)?;
+            let reader = cask.table(&entry.name)?;
             entry.nonzero.fill(None);
             entry.aggregates = reader_aggregate_sums(&reader)?;
             entry.distincts = (0..entry.fields.len())
@@ -2539,7 +2539,7 @@ impl<'a> Out<'a> {
         let generation = slot
             .generation
             .checked_add(1)
-            .ok_or_else(|| invalid("native file generation overflow"))?;
+            .ok_or_else(|| invalid("Cask file generation overflow"))?;
         let mut space = free::Space::new(path, size, free, generation);
         space.give(slot.offset, u64::from(slot.length), 0);
         Ok(Self { file, space, placed: Vec::new() })
@@ -2558,7 +2558,7 @@ impl<'a> Out<'a> {
         let generation = slot
             .generation
             .checked_add(1)
-            .ok_or_else(|| invalid("native file generation overflow"))?;
+            .ok_or_else(|| invalid("Cask file generation overflow"))?;
         let committed = Slot {
             offset,
             length: u32::try_from(catalog.len()).map_err(|_| invalid("catalog length overflow"))?,

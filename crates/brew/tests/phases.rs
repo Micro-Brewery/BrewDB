@@ -83,7 +83,7 @@ fn one_thread_has_no_table_to_merge_and_several_threads_do() {
     //
     // The rows are what get four workers started and they are nothing to do with the aggregate. A
     // scan of a table in memory now asks for as many instances as the rows behind it can pay for,
-    // the same rule the native files have always used, and below twenty five thousand rows that is
+    // the same rule the Cask files have always used, and below twenty five thousand rows that is
     // one however many threads the setting allows.
     let alone = measured(200_000, 10, 1);
     let together = measured(200_000, 10, 4);

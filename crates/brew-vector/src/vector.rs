@@ -1867,7 +1867,7 @@ impl Vector {
     /// The same as [`Self::bit_packed`] followed by [`Self::on_lanes`], with the codes packed at
     /// the width of the lanes straight away.
     ///
-    /// For a page the native reader decodes flat and holds packed. Packed at the width the range
+    /// For a page the Cask reader decodes flat and holds packed. Packed at the width the range
     /// needs and then widened, each code was laid down twice, and on TPC-H q06 run once the two
     /// were more than two fifths of the query.
     ///

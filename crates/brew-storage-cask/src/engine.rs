@@ -177,7 +177,7 @@ impl RowLookup for CaskRowLookup {
         let mut by_part: BTreeMap<usize, Vec<(u32, usize)>> = BTreeMap::new();
         for (out_idx, &rid) in row_ids.iter().enumerate() {
             let (part, pos) = self.locate(rid).ok_or_else(|| {
-                Error::invalid_input(format!("row id {rid} out of range for native table"))
+                Error::invalid_input(format!("row id {rid} out of range for Cask table"))
             })?;
             by_part.entry(part).or_default().push((pos, out_idx));
         }
@@ -273,7 +273,7 @@ impl LocalScanCursor for CaskScanCursor {
 
 impl DataSource for CaskDataSource {
     fn name(&self) -> &'static str {
-        "native_scan"
+        "cask_scan"
     }
 
     fn schema(&self) -> &[Field] {
@@ -313,7 +313,7 @@ impl DataSource for CaskDataSource {
     }
 }
 
-/// Transactional incremental [`TableWriter`] backed by native [`Writer::extend`] and
+/// Transactional incremental [`TableWriter`] backed by Cask [`Writer::extend`] and
 /// [`Writer::restate_dropping`].
 #[derive(Debug)]
 struct CaskTableWriter {
@@ -450,7 +450,7 @@ impl TableStorage for CaskTableStorage {
     }
 
     fn backend_name(&self) -> &'static str {
-        "native"
+        "cask"
     }
 
     fn schema(&self) -> &[Field] {
@@ -511,7 +511,7 @@ impl TableStorage for CaskTableStorage {
             ));
         }
         let path = self.reader.path().ok_or_else(|| {
-            Error::invalid_input("native table has no backing file path for incremental writes")
+            Error::invalid_input("Cask table has no backing file path for incremental writes")
         })?;
         Ok(Box::new(CaskTableWriter::new(path.to_path_buf(), Arc::clone(&self.reader))))
     }
@@ -552,7 +552,7 @@ impl CaskAttachedStorage {
 
 impl AttachedStorage for CaskAttachedStorage {
     fn engine_name(&self) -> &'static str {
-        "native"
+        "cask"
     }
 
     fn location(&self) -> &Location {
@@ -572,12 +572,12 @@ impl AttachedStorage for CaskAttachedStorage {
     ) -> Result<Arc<dyn TableStorage>> {
         if self.read_only || txn.read_only {
             return Err(Error::invalid_input(format!(
-                "cannot create table `{table_name}` on read-only native storage"
+                "cannot create table `{table_name}` on read-only Cask storage"
             )));
         }
         let path = self.location.local_path().ok_or_else(|| {
             Error::invalid_input(format!(
-                "native storage location `{}` is not a local filesystem path",
+                "Cask storage location `{}` is not a local filesystem path",
                 self.location.as_str()
             ))
         })?;
@@ -595,12 +595,12 @@ impl AttachedStorage for CaskAttachedStorage {
     fn drop_table(&self, txn: &TxnContext, _schema_name: &str, table_name: &str) -> Result<()> {
         if self.read_only || txn.read_only {
             return Err(Error::invalid_input(format!(
-                "cannot drop table `{table_name}` on read-only native storage"
+                "cannot drop table `{table_name}` on read-only Cask storage"
             )));
         }
         let path = self.location.local_path().ok_or_else(|| {
             Error::invalid_input(format!(
-                "native storage location `{}` is not a local filesystem path",
+                "Cask storage location `{}` is not a local filesystem path",
                 self.location.as_str()
             ))
         })?;
@@ -632,7 +632,7 @@ impl CaskStorageEngine {
 
 impl StorageEngine for CaskStorageEngine {
     fn name(&self) -> &'static str {
-        "native"
+        "cask"
     }
 
     fn open(&self, options: &StorageOptions) -> Result<Arc<dyn AttachedStorage>> {
@@ -1041,7 +1041,7 @@ mod tests {
     use crate::Writer;
 
     #[test]
-    fn native_table_storage_scans_fetches_rows_and_evaluates_exact_aggregates() {
+    fn cask_table_storage_scans_fetches_rows_and_evaluates_exact_aggregates() {
         let dir = std::env::temp_dir().join(format!(
             "brew-storage-cask-test-{}-{}",
             std::process::id(),
@@ -1081,7 +1081,7 @@ mod tests {
         let reader = Arc::new(catalog.table("items").expect("table open"));
         let storage = CaskTableStorage::new(reader);
 
-        assert_eq!(storage.backend_name(), "native");
+        assert_eq!(storage.backend_name(), "cask");
         assert_eq!(storage.statistics().row_count(), Some(Stat::exact(3, Provenance::RowCount)));
 
         let exact = storage.exact_aggregate().expect("exact aggregate");
@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn native_table_writer_appends_deletes_and_attached_storage_manages_tables() {
+    fn cask_table_writer_appends_deletes_and_attached_storage_manages_tables() {
         let dir = std::env::temp_dir().join(format!(
             "brew-storage-cask-writer-test-{}-{}",
             std::process::id(),

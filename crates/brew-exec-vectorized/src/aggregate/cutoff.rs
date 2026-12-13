@@ -21,7 +21,7 @@
 //! allowed to do what nothing above it is.
 //!
 //! It is also why the cutoff cannot travel the way a pushed down filter travels.
-//! [`crate::scan::source::NativeScanCursor::testing`] settles its tests on the first call and keeps them, because a
+//! [`crate::scan::source::CaskScanCursor::testing`] settles its tests on the first call and keeps them, because a
 //! filter that answered one thing while the morsels were cut and another while they were read would
 //! be a scan whose work was divided by one set of rows and done over a different one. A cutoff is
 //! the opposite: it is worth nothing until rows have been read and it only tightens afterwards. So

@@ -9,7 +9,7 @@
 //! the branch is taken.
 //!
 //! The kernels underneath were already validity free wherever the vector they are handed says so
-//! itself. A native page carries a flag saying it holds no nulls, Parquet's presence levels collapse
+//! itself. A Cask page carries a flag saying it holds no nulls, Parquet's presence levels collapse
 //! to the same thing, and a mask that turns out to be all ones is normalized as it is built. What
 //! none of that can do is settle a question about the whole column, and a predicate is about the
 //! whole column: a chunk with no nulls in it says nothing about the chunk after it, so the kernel

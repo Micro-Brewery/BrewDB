@@ -118,7 +118,7 @@ pub trait BindContext: Debug + Send + Sync {
         default_expr_dispatcher()
     }
 
-    /// Whether Parquet scans may bind from file outlines before native mirrors are built.
+    /// Whether Parquet scans may bind from file outlines before Cask mirrors are built.
     fn outlined(&self) -> bool {
         false
     }

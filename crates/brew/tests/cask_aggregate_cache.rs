@@ -2,7 +2,7 @@ use brew::Database;
 use brew_common::Value;
 
 #[test]
-fn a_native_row_count_reuses_its_plan_until_the_table_or_settings_change() {
+fn a_cask_row_count_reuses_its_plan_until_the_table_or_settings_change() {
     let path = std::env::temp_dir().join(format!(
         "brew-count-plan-{}-{}.rdb",
         std::process::id(),
@@ -15,9 +15,9 @@ fn a_native_row_count_reuses_its_plan_until_the_table_or_settings_change() {
     let database = Database::open(name).expect("open the file");
     database.execute("CREATE TABLE hits (i INTEGER)").expect("create the table");
     database.execute("INSERT INTO hits VALUES (1), (2)").expect("insert rows");
-    database.close().expect("persist the native table");
+    database.close().expect("persist the Cask table");
 
-    let database = Database::open(name).expect("reopen the native table");
+    let database = Database::open(name).expect("reopen the Cask table");
     let sql = "SELECT COUNT(*) FROM hits";
     let first = database.execute(sql).expect("first count");
     assert_eq!(first.value_at(0, 0), Value::BigInt(2));
@@ -62,7 +62,7 @@ fn a_native_row_count_reuses_its_plan_until_the_table_or_settings_change() {
 }
 
 #[test]
-fn a_native_three_aggregate_summary_reuses_its_plan_until_the_table_changes() {
+fn a_cask_three_aggregate_summary_reuses_its_plan_until_the_table_changes() {
     let path = std::env::temp_dir().join(format!(
         "brew-summary-plan-{}-{}.rdb",
         std::process::id(),
@@ -75,9 +75,9 @@ fn a_native_three_aggregate_summary_reuses_its_plan_until_the_table_changes() {
     let database = Database::open(name).expect("open the file");
     database.execute("CREATE TABLE hits (i INTEGER, j INTEGER)").expect("create the table");
     database.execute("INSERT INTO hits VALUES (1, 10), (2, 20)").expect("insert rows");
-    database.close().expect("persist the native table");
+    database.close().expect("persist the Cask table");
 
-    let database = Database::open(name).expect("reopen the native table");
+    let database = Database::open(name).expect("reopen the Cask table");
     let sql = "SELECT SUM(i), COUNT(*), AVG(j) FROM hits";
     let first = database.execute(sql).expect("first summary");
     assert_eq!(first.value_at(0, 1), Value::BigInt(2));
@@ -109,7 +109,7 @@ fn a_native_three_aggregate_summary_reuses_its_plan_until_the_table_changes() {
 }
 
 #[test]
-fn a_native_average_reuses_its_plan_until_the_table_changes() {
+fn a_cask_average_reuses_its_plan_until_the_table_changes() {
     let path = std::env::temp_dir().join(format!(
         "brew-average-plan-{}-{}.rdb",
         std::process::id(),
@@ -122,9 +122,9 @@ fn a_native_average_reuses_its_plan_until_the_table_changes() {
     let database = Database::open(name).expect("open the file");
     database.execute("CREATE TABLE hits (i INTEGER)").expect("create the table");
     database.execute("INSERT INTO hits VALUES (1), (2), (NULL)").expect("insert rows");
-    database.close().expect("persist the native table");
+    database.close().expect("persist the Cask table");
 
-    let database = Database::open(name).expect("reopen the native table");
+    let database = Database::open(name).expect("reopen the Cask table");
     let sql = "SELECT AVG(i) FROM hits";
     let first = database.execute(sql).expect("first average");
     assert_eq!(first.value_at(0, 0), Value::Double(1.5));

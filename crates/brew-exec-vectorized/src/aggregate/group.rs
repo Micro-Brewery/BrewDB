@@ -4423,7 +4423,7 @@ impl<'a> Aggregate<'a> {
     /// That threshold cost more than it saved. ClickBench 40 groups five columns under a bound of
     /// 1010, and at ten million rows it has 40,306 groups against a threshold of 64,640, so no
     /// instance could reach the line at any thread count and the aggregate merged instead of
-    /// splitting. Measured on a 32 thread i9-13900K against a ten million row native table, the
+    /// splitting. Measured on a 32 thread i9-13900K against a ten million row Cask table, the
     /// query ran in 42.2 ms and in 26.1 ms once the threshold went, which is 1.62 times. Nothing
     /// else in the suite moved: 34, 35, 37, 38 and 39 answer through the encoded count path and
     /// never reach this decision at all.

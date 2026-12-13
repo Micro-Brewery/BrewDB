@@ -2369,10 +2369,10 @@ mod tests {
             Err(Error::not_implemented("mock"))
         }
         fn put_back(&mut self, _: Rows) {}
-        fn commit_native(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn commit_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
-        fn rebind_native(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
+        fn rebind_cask(&mut self, _: Arc<dyn PersistedTable>) -> Result<()> {
             Err(Error::not_implemented("mock"))
         }
         fn refuse_keys_since(&mut self, _: &dyn RowStorage, _: &[Chunk]) -> Result<()> {

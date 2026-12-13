@@ -144,10 +144,10 @@ fn strip(database: &str, kinds: &str, out: Box<dyn Write>, err: Box<dyn Write>) 
     let picked = |kind: &[u8; 8]| {
         kinds.contains(&"all")
             || (kinds.contains(&"graph")
-                && (brew::native::GRAPH_KINDS.contains(&kind) || kind == brew::native::LINK_COUNTS))
-            || (kinds.contains(&"statistics") && brew::native::STATISTICS_KINDS.contains(&kind))
+                && (brew::cask::GRAPH_KINDS.contains(&kind) || kind == brew::cask::LINK_COUNTS))
+            || (kinds.contains(&"statistics") && brew::cask::STATISTICS_KINDS.contains(&kind))
     };
-    match brew::native::strip_sections(database, picked) {
+    match brew::cask::strip_sections(database, picked) {
         Ok(dropped) => {
             let _ = writeln!(out, "dropped {dropped} sections from {database}");
             ExitCode::SUCCESS
@@ -173,7 +173,7 @@ fn print_config(out: &mut dyn Write) {
     }
     let _ = writeln!(out, "vector-size: 1024");
     let _ = writeln!(out, "row-group-size: 122880");
-    let _ = writeln!(out, "storage-format: native (brew v1), DuckDB import and export");
+    let _ = writeln!(out, "storage-format: Cask (brew v1), DuckDB import and export");
     let _ = writeln!(out, "execution-tiers: interpreted");
     let _ = writeln!(out, "duckdb-compat-level: 0 (nothing is implemented yet)");
     let _ = writeln!(out, "target: {}", std::env::consts::ARCH);

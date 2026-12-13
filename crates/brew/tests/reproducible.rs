@@ -36,7 +36,7 @@ fn written(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("brew-reproducible-{tag}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
-    let writing = Database::open(name).expect("a file name starts a native database");
+    let writing = Database::open(name).expect("a file name starts a Cask database");
     writing
         .execute(
             "CREATE TABLE t AS SELECT r::INTEGER AS a, (r % 97)::BIGINT AS b \
@@ -61,8 +61,8 @@ fn reads(database: &Database) -> Reads {
     database
         .with_table_storage(&name, |storage| {
             match storage.row_storage().expect("row storage").rows() {
-                Rows::Native(reader) => {
-                    brew_storage_cask::cask_reader(reader.as_ref()).expect("native reader").reads()
+                Rows::Cask(reader) => {
+                    brew_storage_cask::cask_reader(reader.as_ref()).expect("Cask reader").reads()
                 }
                 Rows::Memory(_) | Rows::Grown(_, _) | Rows::Masked(..) => {
                     panic!("the table has rows in memory, so this test is not testing a file")

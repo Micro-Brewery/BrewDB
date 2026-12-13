@@ -94,7 +94,7 @@ fn a_count_moved_below_a_left_join_counts_rows_when_the_column_has_no_nulls() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a native database");
+        let writing = Database::open(name).expect("a Cask database");
         writing
             .execute("CREATE TABLE c AS SELECT i AS k FROM range(100) r(i)")
             .expect("the customers");

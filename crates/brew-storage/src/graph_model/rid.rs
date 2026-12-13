@@ -1,6 +1,6 @@
 //! The row id, and the structure that turns one into a physical position.
 //!
-//! A brew native table is stripes of sixty four parts of 1024 rows, appended in order, so a row
+//! A brew Cask table is stripes of sixty four parts of 1024 rows, appended in order, so a row
 //! already has an ordinal: its position in append order over the whole table, zero based. That
 //! ordinal is the row id, and [`Places`] is the prefix sum that resolves one.
 //!

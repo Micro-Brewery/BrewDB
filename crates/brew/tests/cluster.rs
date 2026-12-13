@@ -27,7 +27,7 @@ impl Pair {
         memory.execute(&create).expect("the memory table is created");
         let name = path.to_str().expect("a UTF-8 temporary path");
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute(&create).expect("the file table is created");
             writing.execute("CHECKPOINT").expect("the file table is committed");
         }

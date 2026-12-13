@@ -41,7 +41,7 @@
 //! keys through, as a bitmap over the key values with the range and, when they are few, the list of
 //! keys beside it. The scan then rules out parts whose keys it holds none of, tests the key column
 //! of each part it reads against the bitmap before the pushed filter runs, and reads the other
-//! columns at the rows that pass. See `crate::scan::source::NativeScanCursor::read_deferring`. The sink still tests
+//! columns at the rows that pass. See `crate::scan::source::CaskScanCursor::read_deferring`. The sink still tests
 //! every key, because the scan is allowed to stop testing a bitmap that keeps most rows and a scan
 //! the builder could not reach tests nothing.
 //!
