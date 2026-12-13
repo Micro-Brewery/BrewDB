@@ -284,7 +284,7 @@ mod tests {
     /// that happens to contain one.
     fn one_of_each() -> Vec<Box<dyn crate::plan::LogicalOperator>> {
         vec![
-            Box::new(logical::Get {
+            Box::new(logical::TableScan {
                 catalog: 0,
                 schema: 0,
                 table: 0,
@@ -409,7 +409,7 @@ mod tests {
             let expected = {
                 let matched_relation = node.as_ref();
 
-                (matched_relation.is::<logical::Get>()) || {
+                (matched_relation.is::<logical::TableScan>()) || {
                     (matched_relation.is::<logical::Values>()) || {
                         (matched_relation.is::<logical::TableFunction>()) || {
                             (matched_relation.is::<logical::LateralFunction>()) || {

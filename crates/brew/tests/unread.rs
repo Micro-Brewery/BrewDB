@@ -22,7 +22,7 @@ impl Stored {
         let _ = std::fs::remove_file(&path);
         let name = path.to_str().expect("a UTF-8 temporary path");
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing
                 .execute(
                     "CREATE TABLE t AS SELECT i AS id, i % 50 AS k, CASE WHEN i % 13 = 0 THEN \

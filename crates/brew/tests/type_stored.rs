@@ -29,7 +29,7 @@ fn a_made_type_comes_back_with_the_file() {
     let name = path.to_str().expect("a UTF-8 temporary path");
 
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         for sql in [
             "CREATE TYPE mood AS ENUM ('sad', 'it''s ok', 'happy')",
             "CREATE TYPE pair AS STRUCT(m mood, n INT)",

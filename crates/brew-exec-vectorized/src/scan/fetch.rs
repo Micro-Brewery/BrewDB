@@ -139,7 +139,7 @@ impl Stream for TableFetch<'_> {
             _ => return Err(Error::internal("a table fetch was handed invalid row ordinals")),
         };
         // Read forward through the table and only once per ordinal, then restore the TopN order.
-        // Native random access keeps one decoded stripe. Reading winners in result order can bounce
+        // Cask random access keeps one decoded stripe. Reading winners in result order can bounce
         // between stripes and decode the same hundred-column stripe more than once.
         let mut order: Vec<usize> = (0..count).collect();
         order.sort_by_key(|&at| held[at]);

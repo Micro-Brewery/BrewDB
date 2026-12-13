@@ -9,13 +9,13 @@ pub(crate) mod plan_dummy;
 pub(crate) mod plan_explain;
 pub(crate) mod plan_fetch;
 pub(crate) mod plan_filter;
-pub(crate) mod plan_get;
 pub(crate) mod plan_join;
 pub(crate) mod plan_limit;
 pub(crate) mod plan_project;
 pub(crate) mod plan_set_op;
 pub(crate) mod plan_sort;
 pub(crate) mod plan_table_function;
+pub(crate) mod plan_table_scan;
 pub(crate) mod plan_values;
 pub(crate) mod plan_window;
 

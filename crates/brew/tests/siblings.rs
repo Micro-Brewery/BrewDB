@@ -121,21 +121,21 @@ fn answers_the_same(shuffled: bool) {
     let text = plan(&database, QUERIES[0]);
     let scan = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains(" o2 "))
+        .find(|line| line.contains("TableScan ") && line.contains(" o2 "))
         .unwrap_or_else(|| panic!("no scan of o2 on the tree:\n{text}"));
     assert!(scan.contains("not measured"), "{text}");
     // Nor is it when the key is the whole condition, since the parent's child count says it all.
     let text = plan(&database, QUERIES[10]);
     let scan = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains("orders"))
+        .find(|line| line.contains("TableScan ") && line.contains("orders"))
         .unwrap_or_else(|| panic!("no scan of orders on the tree:\n{text}"));
     assert!(scan.contains("not measured"), "{text}");
     // Nor when the child has a filter of its own and the key is the only condition between them.
     let text = plan(&database, QUERIES[12]);
     let scan = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains("orders"))
+        .find(|line| line.contains("TableScan ") && line.contains("orders"))
         .unwrap_or_else(|| panic!("no scan of orders on the tree:\n{text}"));
     assert!(scan.contains("not measured"), "{text}");
     drop(database);

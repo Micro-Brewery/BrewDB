@@ -4182,7 +4182,7 @@ mod tests {
     }
 
     /// The peeled path and the row at a time oracle on the same rows, on both spellings and on
-    /// both entry points. A dictionary that shares its values is what a native scan hands over, so
+    /// both entry points. A dictionary that shares its values is what a Cask scan hands over, so
     /// this is the shape every `WHERE URL <> ''` in ClickBench arrives in.
     #[test]
     fn a_comparison_peeled_over_a_shared_dictionary_answers_what_the_oracle_answers() {
@@ -4223,7 +4223,7 @@ mod tests {
         }
 
         fn compare_rank(&self, rank: usize, wanted: &[u8]) -> Result<Ordering> {
-            // Plain bytes rather than the head the native format compares first, because what this
+            // Plain bytes rather than the head the Cask format compares first, because what this
             // test is about is the answer the comparison gives and not how few reads it took.
             Ok(self.values[self.order[rank] as usize].as_slice().cmp(wanted))
         }

@@ -1,7 +1,7 @@
 //! A group key that reads no column is added back after the grouping and answers what it did in it.
 //!
 //! These run each query with the pass that moves the constant out and with it turned off, over a
-//! table in memory and the same rows in a native file, and over no rows at all, where a grouping by
+//! table in memory and the same rows in a Cask file, and over no rows at all, where a grouping by
 //! constants alone and a grouping with a constant beside a column both have no groups.
 
 use brew::Database;
@@ -54,7 +54,7 @@ fn constant_keys_answer_the_same_in_memory_and_in_a_file() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in TABLE {
             writing.execute(sql).expect("the file table is made");
         }

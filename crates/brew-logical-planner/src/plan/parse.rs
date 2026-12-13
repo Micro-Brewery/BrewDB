@@ -184,7 +184,7 @@ impl Reader<'_> {
                         as Box<dyn crate::plan::LogicalOperator>
                 }),
             }),
-            "Get" => {
+            "TableScan" | "Get" => {
                 let catalog = read_name(plan, c)?;
                 c.expect(".")?;
                 let schema = read_name(plan, c)?;
@@ -194,7 +194,7 @@ impl Reader<'_> {
                 let alias = read_name(plan, c)?;
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
-                Ok(Built::leaf(Box::new(logical::Get {
+                Ok(Built::leaf(Box::new(logical::TableScan {
                     catalog,
                     schema,
                     table,

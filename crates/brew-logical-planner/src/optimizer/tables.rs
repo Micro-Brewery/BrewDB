@@ -222,8 +222,8 @@ mod tests {
 
     const JOIN: &str = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
 
     #[test]
@@ -255,7 +255,7 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
 
         let text = "\
 Project #2 [#0.0::INTEGER AS x]
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let plan = Plan::parse(text).expect("a projection");
         let visible = produced(&plan, plan.root());

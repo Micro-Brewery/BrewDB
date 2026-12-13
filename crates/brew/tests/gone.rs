@@ -397,7 +397,7 @@ fn shape(db: &Database) -> String {
     db.with_table_storage(&name, |storage| {
         match storage.row_storage().expect("row storage").rows() {
             Rows::Memory(_) => "memory".to_owned(),
-            Rows::Native(_) => "file".to_owned(),
+            Rows::Cask(_) => "file".to_owned(),
             Rows::Grown(_, tail) => format!("grown {}", tail.len()),
             Rows::Masked(_, _, tail) => format!("masked {}", tail.len()),
         }

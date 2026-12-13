@@ -54,7 +54,7 @@ fn a_scan_projects_what_the_query_asked_for() {
     assert_eq!(
         plan("SELECT url FROM hits"),
         "Project #1 [#0.1::VARCHAR AS url]\n  \
-         Get memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
+         TableScan memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
     );
 }
 
@@ -63,7 +63,7 @@ fn a_star_expands_in_the_order_the_table_has() {
     assert_eq!(
         plan("SELECT * FROM hits"),
         "Project #1 [#0.0::BIGINT AS UserID, #0.1::VARCHAR AS url, #0.2::INTEGER AS counter]\n  \
-         Get memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
+         TableScan memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
     );
 }
 
@@ -78,7 +78,7 @@ fn a_where_clause_becomes_a_filter_under_the_projection() {
         plan("SELECT url FROM hits WHERE counter > 5"),
         "Project #1 [#0.1::VARCHAR AS url]\n  \
          Filter (#0.2::INTEGER > 5::INTEGER)::BOOLEAN\n    \
-         Get memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
+         TableScan memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
     );
 }
 
@@ -145,7 +145,7 @@ fn a_group_by_puts_the_groups_first_and_the_aggregates_after() {
         plan("SELECT url, count(*) FROM hits GROUP BY url"),
         "Project #2 [#1.0::VARCHAR AS url, #1.1::BIGINT AS \"count_star()\"]\n  \
          Aggregate #1 groups=[#0.1::VARCHAR] aggregates=[count_star()::BIGINT]\n    \
-         Get memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
+         TableScan memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
     );
 }
 
@@ -352,7 +352,7 @@ fn a_subquery_in_the_from_clause_is_bound_and_then_named() {
 #[test]
 fn a_non_recursive_cte_is_an_inlined_subquery() {
     let printed = plan("WITH chosen AS (SELECT UserID, url FROM hits) SELECT url FROM chosen");
-    assert!(printed.contains("Get memory.main.hits"), "{printed}");
+    assert!(printed.contains("TableScan memory.main.hits"), "{printed}");
     assert_eq!(printed.matches("Project").count(), 2, "{printed}");
 }
 
@@ -361,7 +361,7 @@ fn later_ctes_can_read_earlier_ones_and_rename_their_columns() {
     let printed = plan(
         "WITH first AS (SELECT counter FROM hits), second(n) AS NOT MATERIALIZED (SELECT counter + 1 FROM first) SELECT n FROM second",
     );
-    assert!(printed.contains("Get memory.main.hits"), "{printed}");
+    assert!(printed.contains("TableScan memory.main.hits"), "{printed}");
     assert!(printed.contains("AS n"), "{printed}");
 }
 
@@ -371,7 +371,7 @@ fn a_materialized_cte_is_computed_once_and_read_where_it_is_named() {
         "WITH chosen AS MATERIALIZED (SELECT UserID, url FROM hits) SELECT a.url FROM chosen AS a, chosen AS b",
     );
     assert_eq!(printed.matches("MaterializedCte chosen @0").count(), 1, "{printed}");
-    assert_eq!(printed.matches("Get memory.main.hits").count(), 1, "{printed}");
+    assert_eq!(printed.matches("TableScan memory.main.hits").count(), 1, "{printed}");
     assert_eq!(printed.matches("CteScan chosen @0").count(), 2, "{printed}");
     // Two reads of one thing held once, so the two have table indexes of their own and the columns
     // of each are that read's columns rather than a second name for the same ones.
@@ -460,14 +460,14 @@ fn arithmetic_on_a_string_is_refused_before_anything_runs() {
 #[test]
 fn a_qualified_table_name_resolves_and_prints_all_three_parts() {
     let text = plan("SELECT url FROM memory.main.hits");
-    assert!(text.contains("Get memory.main.hits AS hits"), "{text}");
+    assert!(text.contains("TableScan memory.main.hits AS hits"), "{text}");
 }
 
 #[test]
 fn identifiers_match_without_regard_to_case_and_keep_the_case_they_were_created_with() {
     let text = plan("SELECT USERID FROM HITS");
     assert!(text.contains("AS UserID"), "{text}");
-    assert!(text.contains("Get memory.main.hits AS hits"), "{text}");
+    assert!(text.contains("TableScan memory.main.hits AS hits"), "{text}");
 }
 
 #[test]
@@ -521,14 +521,17 @@ fn a_share_and_an_offset_the_binder_cannot_work_out_are_read_off_a_column() {
 /// `DESCRIBE` is answered while it is bound, so what comes out is a `VALUES` and nothing else.
 ///
 /// The query it describes is bound, because that is the only way to learn the names and the types,
-/// and then it is dropped. Nothing reads a row of it. A plan that still had a `Get` under here
+/// and then it is dropped. Nothing reads a row of it. A plan that still had a `TableScan` under here
 /// would be a plan that opens the table to answer a question about the table's shape, which on a
 /// hundred million row file is the difference between instant and a minute.
 #[test]
 fn describe_is_answered_at_bind_time_and_comes_out_as_rows() {
     let text = plan("DESCRIBE SELECT url, counter FROM hits");
     assert!(text.starts_with("Values"), "{text}");
-    assert!(!text.contains("Get"), "the described query is bound and then thrown away: {text}");
+    assert!(
+        !text.contains("TableScan"),
+        "the described query is bound and then thrown away: {text}"
+    );
     assert!(text.contains("'url'") && text.contains("'VARCHAR'"), "{text}");
     assert!(text.contains("'counter'") && text.contains("'INTEGER'"), "{text}");
     // The six columns are an interface: `brewdb-testing` reads the types of every result it compares
@@ -674,7 +677,7 @@ fn a_create_table_as_takes_the_query_s_types_and_the_statement_s_names() {
     };
     assert_eq!(create.columns, vec![Field::new("id", LogicalType::BigInt)]);
     let source = create.source.expect("a create table as has a query");
-    assert!(source.to_string().contains("Get"), "{source}");
+    assert!(source.to_string().contains("TableScan"), "{source}");
 }
 
 #[test]
@@ -750,7 +753,7 @@ fn a_table_function_binds_to_its_own_node_and_not_to_a_scan() {
     // The argument is in the plan as an expression and the rows are not, which is the whole reason
     // this is not a Values. A three million row range should be three numbers in a plan dump.
     assert!(printed.contains("args="), "{printed}");
-    assert!(!printed.contains("Get"), "{printed}");
+    assert!(!printed.contains("TableScan"), "{printed}");
 }
 
 #[test]
@@ -858,7 +861,7 @@ fn a_window_is_an_operator_and_the_target_reads_its_column() {
          Window #1 partition=[] order=[] \
          frame=RANGE UNBOUNDED PRECEDING TO CURRENT ROW EXCLUDE NO OTHERS \
          expressions=[sum(#0.2::INTEGER)::HUGEINT]\n    \
-         Get memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
+         TableScan memory.main.hits AS hits #0 [UserID::BIGINT, url::VARCHAR, counter::INTEGER]\n"
     );
 }
 

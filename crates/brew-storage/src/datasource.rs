@@ -153,7 +153,7 @@ pub trait LocalScanCursor: Debug + Send {
 /// Thread-safe, reusable chunk source implemented by Native storage, Memory tables, Parquet, CSV,
 /// and system views, and consumed directly by both `brew-exec` and `brew-qc`.
 pub trait DataSource: Debug + Send + Sync {
-    /// Diagnostic name of the source (for example `"native_scan"` or `"parquet_scan"`).
+    /// Diagnostic name of the source (for example `"cask_scan"` or `"parquet_scan"`).
     fn name(&self) -> &'static str;
 
     /// Output schema produced by this scan.

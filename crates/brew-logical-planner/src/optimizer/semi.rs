@@ -422,7 +422,7 @@ fn unfiltered_unique_parent(
     }
     let other_tables = produced(plan, other);
     for _ in 0..8 {
-        if plan.node(other).downcast_ref::<logical::Get>().is_some() {
+        if plan.node(other).downcast_ref::<logical::TableScan>().is_some() {
             break;
         }
         if let Some(project) = plan.node(other).downcast_ref::<logical::Project>() {
@@ -431,7 +431,7 @@ fn unfiltered_unique_parent(
             return false;
         }
     }
-    if plan.node(other).downcast_ref::<logical::Get>().is_none() {
+    if plan.node(other).downcast_ref::<logical::TableScan>().is_none() {
         return false;
     }
     conditions.iter().any(|&cond| {
@@ -547,8 +547,8 @@ mod tests {
         let text = concat!(
             "Aggregate #2 groups=[#0.0::INTEGER] aggregates=[]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [k::INTEGER]\n",
-            "    Get memory.main.u AS u #1 [k::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [k::INTEGER]\n",
+            "    TableScan memory.main.u AS u #1 [k::INTEGER]\n",
         );
         let mut plan = Plan::parse(text).expect("plan");
         let old_parent = plan.node(plan.root()).snapshot();
@@ -573,9 +573,9 @@ mod tests {
             "Aggregate #3 groups=[#0.1::VARCHAR] aggregates=[]\n",
             "  Join INNER on=[(#1.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "    Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [k::INTEGER, name::VARCHAR]\n",
-            "      Get memory.main.u AS u #1 [k::INTEGER, day::INTEGER]\n",
-            "    Get memory.main.v AS v #2 [day::INTEGER]\n",
+            "      TableScan memory.main.t AS t #0 [k::INTEGER, name::VARCHAR]\n",
+            "      TableScan memory.main.u AS u #1 [k::INTEGER, day::INTEGER]\n",
+            "    TableScan memory.main.v AS v #2 [day::INTEGER]\n",
         ))
         .expect("plan");
         narrow(&mut plan);
@@ -613,15 +613,15 @@ mod tests {
             converted(concat!(
                 "Filter #1.1::BOOLEAN\n",
                 "  Join MARK on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "    Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-                "      Get memory.main.u AS u #2 [k::BIGINT]\n",
+                "      TableScan memory.main.u AS u #2 [k::BIGINT]\n",
             )),
             concat!(
                 "Join SEMI on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "  Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-                "    Get memory.main.u AS u #2 [k::BIGINT]\n",
+                "    TableScan memory.main.u AS u #2 [k::BIGINT]\n",
             )
         );
     }
@@ -631,9 +631,9 @@ mod tests {
         let text = concat!(
             "Filter (#0.0::BIGINT > 3::BIGINT)::BOOLEAN\n",
             "  Join MARK on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-            "      Get memory.main.u AS u #2 [k::BIGINT]\n",
+            "      TableScan memory.main.u AS u #2 [k::BIGINT]\n",
         );
         assert_eq!(converted(text), text);
     }
@@ -643,9 +643,9 @@ mod tests {
         let text = concat!(
             "Filter (#1.0::BIGINT > 3::BIGINT)::BOOLEAN\n",
             "  Join MARK on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-            "      Get memory.main.u AS u #2 [k::BIGINT]\n",
+            "      TableScan memory.main.u AS u #2 [k::BIGINT]\n",
         );
         assert_eq!(converted(text), text);
     }
@@ -656,9 +656,9 @@ mod tests {
             "Project #3 [#1.0::BIGINT AS k]\n",
             "  Filter #1.1::BOOLEAN\n",
             "    Join MARK on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "      Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-            "        Get memory.main.u AS u #2 [k::BIGINT]\n",
+            "        TableScan memory.main.u AS u #2 [k::BIGINT]\n",
         );
         assert_eq!(converted(text), text);
     }
@@ -670,16 +670,16 @@ mod tests {
                 "Project #3 [#0.0::BIGINT AS a]\n",
                 "  Filter #1.1::BOOLEAN\n",
                 "    Join MARK on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "      Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-                "        Get memory.main.u AS u #2 [k::BIGINT]\n",
+                "        TableScan memory.main.u AS u #2 [k::BIGINT]\n",
             )),
             concat!(
                 "Project #3 [#0.0::BIGINT AS a]\n",
                 "  Join SEMI on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
                 "    Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-                "      Get memory.main.u AS u #2 [k::BIGINT]\n",
+                "      TableScan memory.main.u AS u #2 [k::BIGINT]\n",
             )
         );
     }
@@ -689,9 +689,9 @@ mod tests {
         let text = concat!(
             "Filter #1.1::BOOLEAN\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
             "    Project #1 [#2.0::BIGINT AS k, TRUE::BOOLEAN AS mark]\n",
-            "      Get memory.main.u AS u #2 [k::BIGINT]\n",
+            "      TableScan memory.main.u AS u #2 [k::BIGINT]\n",
         );
         assert_eq!(converted(text), text);
     }
@@ -702,14 +702,14 @@ mod tests {
             narrowed(concat!(
                 "Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )),
             concat!(
                 "Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
                 "  Join SEMI on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [k::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             )
         );
     }
@@ -719,8 +719,8 @@ mod tests {
         let text = concat!(
             "Aggregate #3 groups=[#0.0::BIGINT] aggregates=[count_star()::BIGINT]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(narrowed(text), text);
     }
@@ -730,8 +730,8 @@ mod tests {
         let text = concat!(
             "Aggregate #3 groups=[#0.0::BIGINT, #1.0::BIGINT] aggregates=[]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(narrowed(text), text);
     }
@@ -741,8 +741,8 @@ mod tests {
         let text = concat!(
             "Aggregate #3 groups=[\"+\"(#0.0::BIGINT, 1::BIGINT)::BIGINT] aggregates=[]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(narrowed(text), text);
     }
@@ -755,12 +755,12 @@ mod tests {
             "Join INNER on=[(#0.0::BIGINT = #4.0::BIGINT)::BOOLEAN]\n",
             "  Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
             "    Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "      Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.u AS u #1 [k::BIGINT]\n",
             "  Project #4 [#0.0::BIGINT AS a]\n",
             "    Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "      Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(narrowed(text), text);
     }
@@ -771,8 +771,8 @@ mod tests {
             "Project #4 [#3.0::BIGINT AS a, #1.0::BIGINT AS k]\n",
             "  Aggregate #3 groups=[#0.0::BIGINT] aggregates=[]\n",
             "    Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
-            "      Get memory.main.u AS u #1 [k::BIGINT]\n",
+            "      TableScan memory.main.t AS t #0 [a::BIGINT, b::BIGINT]\n",
+            "      TableScan memory.main.u AS u #1 [k::BIGINT]\n",
         );
         assert_eq!(narrowed(text), text);
     }
@@ -783,16 +783,16 @@ mod tests {
             lowered(concat!(
                 "Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "  Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.t AS t #1 [a::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.t AS t #1 [a::BIGINT]\n",
             )
         );
     }
@@ -803,16 +803,16 @@ mod tests {
             lowered(concat!(
                 "Join SEMI on=[(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT]\n",
                 "  Join SEMI on=[(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )
         );
     }
@@ -822,9 +822,9 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[(\"+\"(#0.0::BIGINT, #1.0::BIGINT)::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-            "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(lowered(text), text);
     }
@@ -835,16 +835,16 @@ mod tests {
             lowered(concat!(
                 "Join ANTI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "  Join ANTI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.t AS t #1 [a::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.t AS t #1 [a::BIGINT]\n",
             )
         );
     }
@@ -857,16 +857,16 @@ mod tests {
             lowered(concat!(
                 "Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  CrossProduct\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "CrossProduct\n",
                 "  Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )
         );
     }
@@ -878,9 +878,9 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(lowered(text), text);
     }
@@ -890,9 +890,9 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-            "    Get memory.main.x AS x #1 [a::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+            "    TableScan memory.main.x AS x #1 [a::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(lowered(text), text);
     }
@@ -902,9 +902,9 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-            "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(lowered(text), text);
     }
@@ -914,8 +914,8 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[(#3.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Project #3 [#0.0::BIGINT AS a]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(lowered(text), text);
     }
@@ -929,19 +929,19 @@ mod tests {
                 "Join SEMI on=[(#0.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "    Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "      Get memory.main.t AS t #1 [a::BIGINT]\n",
-                "    Get memory.main.w AS w #2 [d::BIGINT]\n",
-                "  Get memory.main.v AS v #3 [c::BIGINT]\n",
+                "      TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "      TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+                "    TableScan memory.main.w AS w #2 [d::BIGINT]\n",
+                "  TableScan memory.main.v AS v #3 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "    Join SEMI on=[(#0.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "      Get memory.main.v AS v #3 [c::BIGINT]\n",
-                "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-                "  Get memory.main.w AS w #2 [d::BIGINT]\n",
+                "      TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "      TableScan memory.main.v AS v #3 [c::BIGINT]\n",
+                "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+                "  TableScan memory.main.w AS w #2 [d::BIGINT]\n",
             )
         );
     }
@@ -955,17 +955,17 @@ mod tests {
                 "Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN, ",
                 "(#2.1::BIGINT > #0.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.t AS t #1 [a::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT, e::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #1 [a::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT, e::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "  Join SEMI on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN, ",
                 "(#2.1::BIGINT > #0.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [b::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT, e::BIGINT]\n",
-                "  Get memory.main.t AS t #1 [a::BIGINT]\n",
+                "    TableScan memory.main.u AS u #0 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT, e::BIGINT]\n",
+                "  TableScan memory.main.t AS t #1 [a::BIGINT]\n",
             )
         );
     }

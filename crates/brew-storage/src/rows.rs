@@ -1,4 +1,4 @@
-//! Table row storage combining in-memory chunks, persisted native tables, grown tails, and
+//! Table row storage combining in-memory chunks, persisted Cask tables, grown tails, and
 //! delete/update masks.
 
 use std::borrow::Cow;
@@ -22,13 +22,13 @@ use crate::{MemoryTable, Probe, Range};
 /// over the old, and past that point a table written again reads faster than the work saved.
 const PATCHED_SHARE: usize = 4;
 
-/// Rows held while a table is being built or read from a committed native snapshot.
+/// Rows held while a table is being built or read from a committed Cask snapshot.
 #[derive(Debug, Clone)]
 pub enum Rows {
     /// Mutable chunks owned by this process.
     Memory(MemoryTable),
     /// Immutable stripes read by projected column from one file.
-    Native(Arc<dyn PersistedTable>),
+    Cask(Arc<dyn PersistedTable>),
     /// A committed file with rows appended since, which the next checkpoint folds back into one.
     ///
     /// A table stops being one of the two other kinds the moment somebody inserts into it after it
@@ -41,7 +41,7 @@ pub enum Rows {
     /// writer stored and the rows in memory are not in there, so the ones that cannot be combined
     /// without reading the column say nothing at all rather than saying the file's answer as if it
     /// were the table's. The two that add up, which are the null count and the integer sum, are
-    /// added up. [`Rows::is_native`] is false here, so a checkpoint does not carry the table
+    /// added up. [`Rows::is_cask`] is false here, so a checkpoint does not carry the table
     /// forward as it is. It keeps the file's stripes and writes the rows since after them, which
     /// [`Rows::grown_from`] says where to start.
     Grown(Arc<dyn PersistedTable>, MemoryTable),
@@ -69,7 +69,7 @@ pub enum Rows {
     Masked(Arc<dyn PersistedTable>, Arc<Gone>, MemoryTable),
 }
 
-/// Two columns fetched at sparse native row ordinals without materializing their string values.
+/// Two columns fetched at sparse Cask row ordinals without materializing their string values.
 #[derive(Debug)]
 pub struct StablePairCodes {
     /// Signed values from the first column, with nulls in place.
@@ -104,12 +104,12 @@ impl Rows {
     pub fn to_append(&mut self) -> Result<&mut MemoryTable> {
         // Rows appended after a delete or an update go after the file and its gone rows, in the
         // table in memory a masked file keeps for them.
-        if let Self::Native(reader) = self {
+        if let Self::Cask(reader) = self {
             *self = Self::Grown(reader.clone(), Self::tail_of(reader.as_ref()));
         }
         match self {
             Self::Memory(rows) | Self::Grown(_, rows) | Self::Masked(_, _, rows) => Ok(rows),
-            Self::Native(_) => Err(Error::internal("a committed table took no append buffer")),
+            Self::Cask(_) => Err(Error::internal("a committed table took no append buffer")),
         }
     }
 
@@ -202,7 +202,7 @@ impl Rows {
     #[must_use]
     pub fn stored(&self) -> Option<&dyn PersistedTable> {
         match self {
-            Self::Native(reader) => Some(reader.as_ref()),
+            Self::Cask(reader) => Some(reader.as_ref()),
             Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
         }
     }
@@ -211,7 +211,7 @@ impl Rows {
     #[must_use]
     pub fn stored_arc(&self) -> Option<Arc<dyn PersistedTable>> {
         match self {
-            Self::Native(reader) => Some(Arc::clone(reader)),
+            Self::Cask(reader) => Some(Arc::clone(reader)),
             Self::Memory(_) | Self::Grown(..) | Self::Masked(..) => None,
         }
     }
@@ -223,7 +223,7 @@ impl Rows {
     fn stripes_in_file(&self) -> usize {
         match self {
             Self::Memory(_) => 0,
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.stripe_parts().len()
             }
         }
@@ -238,7 +238,7 @@ impl Rows {
     pub fn top_frequencies(&self, column: usize, top: usize) -> Result<Option<Vec<(Value, u64)>>> {
         match self {
             Self::Memory(rows) => rows.frequencies(column),
-            Self::Native(reader) => reader.top_frequencies(column, top),
+            Self::Cask(reader) => reader.top_frequencies(column, top),
             // A count descending prefix of the file is not one of the table, because a value the
             // rows in memory hold a hundred of can be anywhere in the file's list or absent from it.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
@@ -267,13 +267,13 @@ impl Rows {
             Self::Memory(rows) => Ok(rows
                 .frequencies(column)?
                 .map(|entries| FrequencyPrefix { entries, omitted_max: 0 })),
-            Self::Native(reader) => reader.frequency_prefix(column),
+            Self::Cask(reader) => reader.frequency_prefix(column),
             // Neither half holds the other's rows, so neither the list nor the bound is the table's.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
         }
     }
 
-    /// Query-specific host aggregates are not used, including in older native files.
+    /// Query-specific host aggregates are not used, including in older Cask files.
     pub fn host_groups(
         &self,
         _column: usize,
@@ -290,7 +290,7 @@ impl Rows {
     pub fn exact_frequencies(&self, column: usize) -> Result<Option<Vec<(Value, u64)>>> {
         match self {
             Self::Memory(rows) => rows.frequencies(column),
-            Self::Native(reader) => reader.exact_frequencies(column),
+            Self::Cask(reader) => reader.exact_frequencies(column),
             // Exact means every value with its row count, and neither half has the other's rows.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
         }
@@ -311,7 +311,7 @@ impl Rows {
     pub fn distinct_values(&self, column: usize) -> Result<Option<u64>> {
         match self {
             Self::Memory(rows) => Ok(rows.distinct_values(column)),
-            Self::Native(reader) => reader.distinct_values(column),
+            Self::Cask(reader) => reader.distinct_values(column),
             // Two exact counts do not add up, because a value in both halves is one value and the
             // sum says two, and this answer is read as the result of a `COUNT(DISTINCT c)`.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
@@ -325,7 +325,7 @@ impl Rows {
     pub fn null_count(&self, column: usize) -> Result<Option<u64>> {
         match self {
             Self::Memory(rows) => Ok(Some(rows.null_count(column)? as u64)),
-            Self::Native(reader) => reader.null_count(column).map(Some),
+            Self::Cask(reader) => reader.null_count(column).map(Some),
             // The file counted the gone rows too, and which of them were null is a read away.
             Self::Masked(..) => Ok(None),
             // Nulls do add up, because a null row is a row and both halves counted every one of
@@ -348,7 +348,7 @@ impl Rows {
     pub fn text_extremes(&self, column: usize) -> Result<Option<(Value, Value)>> {
         match self {
             Self::Memory(rows) => rows.text_extremes(column),
-            Self::Native(reader) => reader.text_extremes(column),
+            Self::Cask(reader) => reader.text_extremes(column),
             // Widening one half's pair with the other's would mean ordering two values, and a
             // value here is not ordered, which is what the kernels are for. Both ends of a string
             // column are a read of the column away, so saying nothing costs the caller that.
@@ -361,7 +361,7 @@ impl Rows {
     pub fn exact_extremes(&self, column: usize) -> Result<Option<(Bound, Bound)>> {
         match self {
             Self::Memory(rows) => rows.exact_extremes(column),
-            Self::Native(reader) => reader.exact_extremes(column),
+            Self::Cask(reader) => reader.exact_extremes(column),
             // The same as the pair above, and this one is asked of every column rather than of the
             // string ones, so it is the one worth folding in when a bound learns how to widen.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
@@ -374,7 +374,7 @@ impl Rows {
     pub fn dictionary_rows(&self, column: usize) -> Result<Option<(usize, usize)>> {
         match self {
             Self::Memory(rows) => rows.dictionary_rows(column).map(Some),
-            Self::Native(_) | Self::Grown(_, _) | Self::Masked(..) => Ok(None),
+            Self::Cask(_) | Self::Grown(_, _) | Self::Masked(..) => Ok(None),
         }
     }
 
@@ -383,7 +383,7 @@ impl Rows {
     pub fn exact_sum(&self, column: usize) -> Result<Option<(i128, u64)>> {
         match self {
             Self::Memory(rows) => rows.exact_sum(column),
-            Self::Native(reader) => reader.exact_sum(column),
+            Self::Cask(reader) => reader.exact_sum(column),
             // The file's sum less what the rows it records as gone held, while those are all the
             // rows gone. A delete since then has taken rows nobody counted, and rows appended since
             // are rows nobody counted either.
@@ -417,7 +417,7 @@ impl Rows {
         }
     }
 
-    /// Sparse numeric frequency candidate rows from a committed native snapshot.
+    /// Sparse numeric frequency candidate rows from a committed Cask snapshot.
     ///
     /// A file only, and deliberately. What this reports is the row ordinals a bounded candidate set
     /// covers, so a caller can fetch those rows rather than the column, together with a bound on
@@ -430,7 +430,7 @@ impl Rows {
     pub fn frequency_occurrences(&self, column: usize) -> Result<Option<FrequencyOccurrences>> {
         match self {
             Self::Memory(_) => Ok(None),
-            Self::Native(reader) => reader.frequency_occurrences(column),
+            Self::Cask(reader) => reader.frequency_occurrences(column),
             // The ordinals a candidate set covers are ordinals of the file, and the table's rows
             // are no longer numbered the way the file numbers them once there are more of them.
             Self::Grown(_, _) | Self::Masked(..) => Ok(None),
@@ -443,7 +443,7 @@ impl Rows {
     /// and rows appended since are neither counted in the synopsis nor coded against it.
     pub fn frequency_codes(&self, column: usize) -> Result<Option<FrequencyCodes>> {
         match self {
-            Self::Native(reader) => reader.frequency_codes(column),
+            Self::Cask(reader) => reader.frequency_codes(column),
             Self::Memory(_) | Self::Grown(_, _) | Self::Masked(..) => Ok(None),
         }
     }
@@ -461,7 +461,7 @@ impl Rows {
         other: usize,
         codes: &[u32],
     ) -> Result<Option<CodedRows>> {
-        let Self::Native(reader) = self else { return Ok(None) };
+        let Self::Cask(reader) = self else { return Ok(None) };
         let Some(&most) = codes.iter().max() else { return Ok(None) };
         let mut wanted = vec![false; most as usize + 1];
         for &code in codes {
@@ -541,7 +541,7 @@ impl Rows {
         Ok(Some((dictionary, rows)))
     }
 
-    /// Query-specific pair leaders are not used, including in older native files.
+    /// Query-specific pair leaders are not used, including in older Cask files.
     pub fn top_pair_frequencies(
         &self,
         _first: usize,
@@ -551,7 +551,7 @@ impl Rows {
         Ok(None)
     }
 
-    /// Reads a signed column and a stable-dictionary column at sorted native row ordinals.
+    /// Reads a signed column and a stable-dictionary column at sorted Cask row ordinals.
     ///
     /// Unlike [`Self::rows_at`], this may answer more than one vector of positions. It returns raw
     /// values and codes rather than manufacturing an oversized chunk, resolves the part locations
@@ -562,13 +562,13 @@ impl Rows {
         second: usize,
         ordinals: &[u64],
     ) -> Result<Option<StablePairCodes>> {
-        let Self::Native(reader) = self else { return Ok(None) };
-        let (locations, dense) = Self::native_locations(reader.as_ref(), ordinals)?;
+        let Self::Cask(reader) = self else { return Ok(None) };
+        let (locations, dense) = Self::cask_locations(reader.as_ref(), ordinals)?;
         let (first, coded) = std::thread::scope(|scope| {
             let first =
-                scope.spawn(|| Self::read_native_signed(reader.as_ref(), first, &locations, dense));
+                scope.spawn(|| Self::read_cask_signed(reader.as_ref(), first, &locations, dense));
             let coded =
-                scope.spawn(|| Self::read_native_codes(reader.as_ref(), second, &locations, dense));
+                scope.spawn(|| Self::read_cask_codes(reader.as_ref(), second, &locations, dense));
             let first = first
                 .join()
                 .map_err(|_| Error::internal("a signed sparse-fetch worker panicked"))??;
@@ -581,14 +581,14 @@ impl Rows {
         Ok(Some(StablePairCodes { first, second, dictionary }))
     }
 
-    /// Reads one stable-dictionary column at sorted native row ordinals without its string values.
+    /// Reads one stable-dictionary column at sorted Cask row ordinals without its string values.
     pub fn stable_codes_at(&self, column: usize, ordinals: &[u64]) -> Result<Option<StableCodes>> {
-        let Self::Native(reader) = self else { return Ok(None) };
-        let (locations, dense) = Self::native_locations(reader.as_ref(), ordinals)?;
-        Self::read_native_codes(reader.as_ref(), column, &locations, dense)
+        let Self::Cask(reader) = self else { return Ok(None) };
+        let (locations, dense) = Self::cask_locations(reader.as_ref(), ordinals)?;
+        Self::read_cask_codes(reader.as_ref(), column, &locations, dense)
     }
 
-    fn native_locations(
+    fn cask_locations(
         reader: &dyn PersistedTable,
         ordinals: &[u64],
     ) -> Result<(Vec<(usize, usize)>, bool)> {
@@ -618,7 +618,7 @@ impl Rows {
         Ok((locations, dense))
     }
 
-    fn read_native_signed(
+    fn read_cask_signed(
         reader: &dyn PersistedTable,
         column: usize,
         locations: &[(usize, usize)],
@@ -652,7 +652,7 @@ impl Rows {
         Ok(values)
     }
 
-    fn read_native_codes(
+    fn read_cask_codes(
         reader: &dyn PersistedTable,
         column: usize,
         locations: &[(usize, usize)],
@@ -696,7 +696,7 @@ impl Rows {
             Self::Memory(rows) => rows
                 .chunk_len(at)
                 .ok_or_else(|| Error::internal("row ordinal names a missing chunk"))?,
-            Self::Native(reader) => {
+            Self::Cask(reader) => {
                 if at >= reader.parts() {
                     return Err(Error::internal("row ordinal names a missing part"));
                 }
@@ -722,8 +722,8 @@ impl Rows {
         if columns.len() != types.len() {
             return Err(Error::internal("a row fetch has a different number of columns and types"));
         }
-        if let Self::Native(reader) = self {
-            return Self::native_rows_at(reader.as_ref(), types, columns, ordinals);
+        if let Self::Cask(reader) = self {
+            return Self::cask_rows_at(reader.as_ref(), types, columns, ordinals);
         }
         let mut values = vec![Vec::with_capacity(ordinals.len()); columns.len()];
         let mut cached: Option<(usize, Chunk)> = None;
@@ -760,13 +760,13 @@ impl Rows {
         Chunk::with_rows(vectors, ordinals.len())
     }
 
-    /// Reads a native row fetch across all requested parts and columns in one worker fan-out.
+    /// Reads a Cask row fetch across all requested parts and columns in one worker fan-out.
     ///
     /// Ordinary scans already parallelize by part in the pipeline above the reader. A late fetch is
     /// deliberately one pipeline instance and commonly asks for all hundred ClickBench columns from
     /// rows in several parts. Keeping the workers alive across those parts avoids a scoped thread
     /// launch and join for every winning part.
-    fn native_rows_at(
+    fn cask_rows_at(
         reader: &dyn PersistedTable,
         types: &[LogicalType],
         columns: &[usize],
@@ -815,7 +815,7 @@ impl Rows {
             columns.len().div_ceil(MIN_COLUMNS_PER_WORKER).min(MAX_WORKERS)
         };
         if workers <= 1 {
-            let vectors = Self::read_native_columns(reader, columns, types, &locations, dense)?;
+            let vectors = Self::read_cask_columns(reader, columns, types, &locations, dense)?;
             return Chunk::with_rows(vectors, ordinals.len());
         }
         let width = columns.len().div_ceil(workers);
@@ -826,7 +826,7 @@ impl Rows {
                 .zip(types.chunks(width))
                 .map(|(columns, types)| {
                     scope.spawn(move || {
-                        Self::read_native_columns(reader, columns, types, locations, dense)
+                        Self::read_cask_columns(reader, columns, types, locations, dense)
                     })
                 })
                 .collect::<Vec<_>>();
@@ -835,7 +835,7 @@ impl Rows {
                 .map(|handle| {
                     handle
                         .join()
-                        .map_err(|_| Error::internal("a native row fetch worker panicked"))?
+                        .map_err(|_| Error::internal("a Cask row fetch worker panicked"))?
                 })
                 .collect::<Result<Vec<_>>>()
         })?;
@@ -846,7 +846,7 @@ impl Rows {
         Chunk::with_rows(vectors, ordinals.len())
     }
 
-    fn read_native_columns(
+    fn read_cask_columns(
         reader: &dyn PersistedTable,
         columns: &[usize],
         types: &[LogicalType],
@@ -909,7 +909,7 @@ impl Rows {
     pub fn types(&self) -> Vec<LogicalType> {
         match self {
             Self::Memory(rows) => rows.types().to_vec(),
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.fields().iter().map(|field| field.ty.clone()).collect()
             }
         }
@@ -920,7 +920,7 @@ impl Rows {
     pub fn len(&self) -> usize {
         match self {
             Self::Memory(rows) => rows.len(),
-            Self::Native(reader) => reader.row_count(),
+            Self::Cask(reader) => reader.row_count(),
             Self::Grown(reader, rows) => reader.row_count().saturating_add(rows.len()),
             Self::Masked(reader, gone, rows) => {
                 reader.row_count().saturating_sub(gone.total()).saturating_add(rows.len())
@@ -934,13 +934,13 @@ impl Rows {
         self.len() == 0
     }
 
-    /// Whether these rows are all already in a committed native snapshot.
+    /// Whether these rows are all already in a committed Cask snapshot.
     ///
     /// False for a table that has rows in memory beside the file, which is what makes a checkpoint
     /// write that table again rather than carry the file's generation forward and lose them.
     #[must_use]
-    pub fn is_native(&self) -> bool {
-        matches!(self, Self::Native(_))
+    pub fn is_cask(&self) -> bool {
+        matches!(self, Self::Cask(_))
     }
 
     /// The rows of a committed file, with the rows the file records as gone taken out.
@@ -949,7 +949,7 @@ impl Rows {
     ///
     /// If what the file records names a part it does not have.
     pub fn of_file(reader: Arc<dyn PersistedTable>) -> Result<Self> {
-        let Some(stored) = reader.gone() else { return Ok(Self::Native(reader)) };
+        let Some(stored) = reader.gone() else { return Ok(Self::Cask(reader)) };
         let gone = Gone::stored(reader.parts(), stored)?;
         Ok(Self::masked(reader, Arc::new(gone)))
     }
@@ -960,7 +960,7 @@ impl Rows {
     #[must_use]
     pub fn is_stored(&self) -> bool {
         match self {
-            Self::Native(_) => true,
+            Self::Cask(_) => true,
             // The rows gone only ever grow from what the file recorded, so the same count is the
             // same rows. Rows appended since are not in the file at all.
             Self::Masked(reader, gone, rows) => {
@@ -1023,7 +1023,7 @@ impl Rows {
         }
     }
 
-    /// For rows appended to a committed native snapshot, how many rows and parts the snapshot
+    /// For rows appended to a committed Cask snapshot, how many rows and parts the snapshot
     /// holds. The parts after those are the appended rows, which is all a checkpoint that keeps
     /// the snapshot's stripes has to write.
     ///
@@ -1036,7 +1036,7 @@ impl Rows {
             Self::Masked(reader, ..) if self.extends_marked() => {
                 Some((reader.row_count(), reader.parts()))
             }
-            Self::Memory(_) | Self::Native(_) | Self::Masked(..) => None,
+            Self::Memory(_) | Self::Cask(_) | Self::Masked(..) => None,
         }
     }
 
@@ -1045,7 +1045,7 @@ impl Rows {
     pub fn gone(&self) -> Option<&Gone> {
         match self {
             Self::Masked(_, gone, _) => Some(gone),
-            Self::Memory(_) | Self::Native(_) | Self::Grown(..) => None,
+            Self::Memory(_) | Self::Cask(_) | Self::Grown(..) => None,
         }
     }
 
@@ -1069,7 +1069,7 @@ impl Rows {
     /// the rows are of a file.
     pub fn file(&self) -> Option<(&dyn PersistedTable, Option<&Gone>)> {
         match self {
-            Self::Native(reader) | Self::Grown(reader, _) => Some((reader.as_ref(), None)),
+            Self::Cask(reader) | Self::Grown(reader, _) => Some((reader.as_ref(), None)),
             Self::Masked(reader, gone, _) => Some((reader.as_ref(), Some(gone))),
             Self::Memory(_) => None,
         }
@@ -1080,7 +1080,7 @@ impl Rows {
     pub fn chunk_count(&self) -> usize {
         match self {
             Self::Memory(rows) => rows.chunk_count(),
-            Self::Native(reader) => reader.parts(),
+            Self::Cask(reader) => reader.parts(),
             Self::Grown(reader, rows) | Self::Masked(reader, _, rows) => {
                 reader.parts().saturating_add(rows.chunk_count())
             }
@@ -1097,7 +1097,7 @@ impl Rows {
     pub fn stripe_parts(&self) -> Vec<std::ops::Range<usize>> {
         match self {
             Self::Memory(rows) => rows.group_parts(),
-            Self::Native(reader) => reader.stripe_parts(),
+            Self::Cask(reader) => reader.stripe_parts(),
             // The file's stripes and then the row groups of what arrived since, moved up by the
             // parts in front of them so that a range here still names parts [`Self::read`] takes.
             Self::Grown(reader, rows) | Self::Masked(reader, _, rows) => {
@@ -1121,7 +1121,7 @@ impl Rows {
     pub fn stripe_rows(&self, stripe: usize) -> usize {
         match self {
             Self::Memory(rows) => rows.group_rows(stripe),
-            Self::Native(reader) => reader.stripe_rows(stripe),
+            Self::Cask(reader) => reader.stripe_rows(stripe),
             Self::Masked(reader, gone, rows) => {
                 let held = self.stripes_in_file();
                 if stripe >= held {
@@ -1144,13 +1144,13 @@ impl Rows {
         }
     }
 
-    /// Asks a native reader to keep `stripes` stripes of every column it reads.
+    /// Asks a Cask reader to keep `stripes` stripes of every column it reads.
     ///
     /// Nothing for an in memory table, which holds all of its chunks anyway.
     pub fn keep_stripes(&self, stripes: usize) {
         match self {
             Self::Memory(_) => {}
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.keep_stripes(stripes);
             }
         }
@@ -1160,7 +1160,7 @@ impl Rows {
     pub fn read(&self, at: usize, columns: &[usize]) -> Result<Chunk> {
         match self {
             Self::Memory(rows) => rows.read(at, columns),
-            Self::Native(reader) => reader.read_part(at, columns),
+            Self::Cask(reader) => reader.read_part(at, columns),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 rows.read(at - reader.parts(), columns)
             }
@@ -1198,7 +1198,7 @@ impl Rows {
 
     /// Reads only selected positions of one part and the requested columns.
     ///
-    /// A native reader can avoid decoding a whole string page when an earlier predicate left only
+    /// A Cask reader can avoid decoding a whole string page when an earlier predicate left only
     /// a few positions, and it does not keep the stripe's pages, since a caller reading sparsely
     /// reaches only a few parts of a stripe. The other stores use their ordinary part read and
     /// gather the same rows.
@@ -1209,7 +1209,7 @@ impl Rows {
     /// Reads the requested columns of one part at the rows `positions` names, which rise.
     ///
     /// For a scan that read some columns first and ran its filters over them, and now wants the
-    /// rest only for the rows it kept. Unlike [`Self::read_selected`] a native reader keeps the
+    /// rest only for the rows it kept. Unlike [`Self::read_selected`] a Cask reader keeps the
     /// stripe's pages, because the scan goes on to read the next part of the same stripe.
     pub fn read_rows(&self, at: usize, columns: &[usize], positions: &[u32]) -> Result<Chunk> {
         self.read_rows_of(at, columns, positions, true)
@@ -1223,7 +1223,7 @@ impl Rows {
         whole: bool,
     ) -> Result<Chunk> {
         match self {
-            Self::Native(reader) => reader.read_rows(at, columns, positions, whole),
+            Self::Cask(reader) => reader.read_rows(at, columns, positions, whole),
             // A part of the rows appended since is read the way a table in memory reads one.
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 rows.read_rows(at - reader.parts(), columns, positions)
@@ -1259,7 +1259,7 @@ impl Rows {
     /// The rows of one part whose string column `column` holds the pieces of one of `sequences` in
     /// order, or with `negated` the rows whose column holds none of them, nulls in neither, when
     /// the part can say without its strings being read. `None` when it cannot, which is every part
-    /// but a compressed text page of a native file.
+    /// but a compressed text page of a Cask file.
     ///
     /// # Errors
     ///
@@ -1272,7 +1272,7 @@ impl Rows {
         negated: bool,
     ) -> Result<Option<Vec<u32>>> {
         match self {
-            Self::Native(reader) => reader.rows_holding(at, column, sequences, negated),
+            Self::Cask(reader) => reader.rows_holding(at, column, sequences, negated),
             Self::Grown(reader, _) if at < reader.parts() => {
                 reader.rows_holding(at, column, sequences, negated)
             }
@@ -1294,7 +1294,7 @@ impl Rows {
         literals: &[&[u8]],
     ) -> Result<Option<Vec<u32>>> {
         match self {
-            Self::Native(reader) => reader.rows_equal(at, column, literals),
+            Self::Cask(reader) => reader.rows_equal(at, column, literals),
             Self::Grown(reader, _) if at < reader.parts() => {
                 reader.rows_equal(at, column, literals)
             }
@@ -1307,7 +1307,7 @@ impl Rows {
     pub fn skips(&self, at: usize, probes: &[Probe]) -> bool {
         match self {
             Self::Memory(rows) => rows.skips(at, probes),
-            Self::Native(reader) => reader.skips(at, probes),
+            Self::Cask(reader) => reader.skips(at, probes),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 rows.skips(at - reader.parts(), probes)
             }
@@ -1333,7 +1333,7 @@ impl Rows {
     pub fn lacks(&self, at: usize, needles: &[(usize, Vec<u8>)], workers: usize) -> bool {
         match self {
             Self::Memory(rows) => rows.lacks(at, needles, workers),
-            Self::Native(_) => false,
+            Self::Cask(_) => false,
             Self::Grown(reader, rows) | Self::Masked(reader, _, rows) => {
                 at >= reader.parts() && rows.lacks(at - reader.parts(), needles, workers)
             }
@@ -1346,7 +1346,7 @@ impl Rows {
         let memory = |rows: &MemoryTable, at| rows.zone(at)?.column(column).cloned();
         match self {
             Self::Memory(rows) => memory(rows, at),
-            Self::Native(reader) => reader.part_range(at, column),
+            Self::Cask(reader) => reader.part_range(at, column),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 memory(rows, at - reader.parts())
             }
@@ -1374,7 +1374,7 @@ impl Rows {
         };
         match self {
             Self::Memory(rows) => memory(rows, at),
-            Self::Native(reader) => reader.ruled_by(at, column, rule),
+            Self::Cask(reader) => reader.ruled_by(at, column, rule),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 memory(rows, at - reader.parts())
             }
@@ -1404,7 +1404,7 @@ impl Rows {
         };
         match self {
             Self::Memory(rows) => memory(rows, stripe),
-            Self::Native(reader) => reader.stripe_ruled_by(stripe, column, rule),
+            Self::Cask(reader) => reader.stripe_ruled_by(stripe, column, rule),
             Self::Masked(_, _, rows) if stripe >= self.stripes_in_file() => {
                 memory(rows, stripe - self.stripes_in_file())
             }
@@ -1431,7 +1431,7 @@ impl Rows {
     pub fn certain(&self, at: usize, probes: &[Probe]) -> bool {
         match self {
             Self::Memory(rows) => rows.certain(at, probes),
-            Self::Native(reader) => reader.certain(at, probes),
+            Self::Cask(reader) => reader.certain(at, probes),
             Self::Masked(reader, _, rows) if at >= reader.parts() => {
                 rows.certain(at - reader.parts(), probes)
             }
@@ -1459,7 +1459,7 @@ impl Rows {
     pub fn stripe_skips(&self, stripe: usize, probes: &[Probe]) -> bool {
         match self {
             Self::Memory(rows) => rows.group_skips(stripe, probes),
-            Self::Native(reader) => reader.stripe_skips(stripe, probes),
+            Self::Cask(reader) => reader.stripe_skips(stripe, probes),
             Self::Masked(_, _, rows) if stripe >= self.stripes_in_file() => {
                 rows.group_skips(stripe - self.stripes_in_file(), probes)
             }
@@ -1492,7 +1492,7 @@ impl Rows {
     pub fn zones(&self) -> Option<Arc<dyn Zones>> {
         match self {
             Self::Memory(_) => None,
-            Self::Native(reader) => Some(reader.zones()),
+            Self::Cask(reader) => Some(reader.zones()),
             // The file's stripes are not the table's stripes any more, and a bound that covers some
             // of the rows is not a bound, so the planner is told nothing rather than told half.
             Self::Grown(_, _) | Self::Masked(..) => None,
@@ -1508,7 +1508,7 @@ impl Rows {
     pub fn frequencies(&self) -> Option<Arc<dyn Frequencies>> {
         match self {
             Self::Memory(_) => None,
-            Self::Native(reader) => Some(reader.frequencies()),
+            Self::Cask(reader) => Some(reader.frequencies()),
             Self::Grown(_, _) | Self::Masked(..) => None,
         }
     }
@@ -1525,7 +1525,7 @@ impl Rows {
             // A reader that cannot answer its own directory is a reader that will fail the scan a
             // moment later with the same error, and the planner is not the place to raise it. An
             // empty list reads back as a table nobody counted, which is where this started.
-            Self::Native(reader) => reader.distincts(),
+            Self::Cask(reader) => reader.distincts(),
         }
     }
 
@@ -1537,7 +1537,7 @@ impl Rows {
     pub fn facts(&self) -> Option<Arc<ColumnFacts>> {
         match self {
             Self::Memory(_) | Self::Grown(_, _) | Self::Masked(..) => None,
-            Self::Native(reader) => Some(reader.facts()),
+            Self::Cask(reader) => Some(reader.facts()),
         }
     }
 
@@ -1551,7 +1551,7 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) => reader.ascending(),
+            Self::Cask(reader) => reader.ascending(),
             // Rows that never went down still do not once some of them are gone, and a column an
             // update wrote may well have.
             Self::Masked(reader, gone, _) => {
@@ -1578,7 +1578,7 @@ impl Rows {
         match self {
             Self::Memory(_) | Self::Grown(_, _) => Vec::new(),
             Self::Masked(_, _, rows) if !rows.is_empty() => Vec::new(),
-            Self::Native(reader) | Self::Masked(reader, ..) => reader.widths(),
+            Self::Cask(reader) | Self::Masked(reader, ..) => reader.widths(),
         }
     }
 
@@ -1592,7 +1592,7 @@ impl Rows {
     pub fn chunk(&self, at: usize) -> Option<Chunk> {
         match self {
             Self::Memory(rows) => rows.chunk(at),
-            Self::Native(_) => None,
+            Self::Cask(_) => None,
             Self::Grown(reader, rows) | Self::Masked(reader, _, rows) => {
                 at.checked_sub(reader.parts()).and_then(|at| rows.chunk(at))
             }

@@ -244,15 +244,19 @@ pub(crate) fn ensure_cask_store_registered() {
     });
 }
 
-/// What a native file holds beside its rows, for a tool that checks a file without it.
+/// What a Cask file holds beside its rows, for a tool that checks a file without it.
 ///
-/// [`native::strip_sections`] drops the sections of the kinds it is given from a file, so a run can
+/// [`cask::strip_sections`] drops the sections of the kinds it is given from a file, so a run can
 /// show that an answer does not depend on a graph or statistics section, which the settings that
 /// turn those off cannot show because they only keep a plan from using one.
-pub mod native {
+pub mod cask {
     pub use brew_storage_cask::section::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS};
     pub use brew_storage_cask::strip_sections;
 }
+
+/// Compatibility name for callers of the former storage inspection API.
+#[doc(hidden)]
+pub use cask as native;
 
 /// Arrow interchange, which is what [`QueryResult::to_arrow`] hands back.
 ///

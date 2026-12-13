@@ -1,4 +1,4 @@
-//! Native mirrors of Parquet files: where they live, what they are called, and how one is made.
+//! Cask mirrors of Parquet files: where they live, what they are called, and how one is made.
 //!
 //! `docs/specs/storage/09-external-files-and-mirrors.md` is the design. The binder uses a mirror the
 //! catalog holds and asks for one it does not, and this is what answers the ask: it finds the
@@ -32,7 +32,7 @@ fn directory() -> Option<PathBuf> {
 ///
 /// Everything document 33 lists goes in: the path, the stamp, the options, and the footer, which is
 /// the part a tool that restores a modification time cannot make agree with different contents.
-/// The native format is folded in by the active [`brew_storage::persisted::PersistedDatabaseStore`]'s content hasher.
+/// The Cask format is folded in by the active [`brew_storage::persisted::PersistedDatabaseStore`]'s content hasher.
 fn key(path: &str, binary_as_string: bool, stamp: FileStamp) -> Result<u128> {
     let file = File::open(path)
         .map_err(|error| Error::io(format!("could not open {path} to mirror it: {error}")))?;
@@ -118,14 +118,15 @@ pub(crate) fn ensure(
         }
     }
     let following = pages.following();
-    let native = crate::persisted_store().open_catalog(&mirror, Some(following.as_ref()))?;
-    Ok(Some((stamp, native.table(TABLE)?)))
+    let persisted_catalog =
+        crate::persisted_store().open_catalog(&mirror, Some(following.as_ref()))?;
+    Ok(Some((stamp, persisted_catalog.table(TABLE)?)))
 }
 
 /// The one table a mirror holds.
 const TABLE: &str = "mirror";
 
-/// Loads the file into a new native file and publishes it at `mirror` by rename.
+/// Loads the file into a new Cask file and publishes it at `mirror` by rename.
 ///
 /// The load is the contract's own statement, `CREATE TABLE ... AS SELECT * FROM read_parquet`, so
 /// the mirror holds what the reader returns and there is no second decoder to disagree with it.

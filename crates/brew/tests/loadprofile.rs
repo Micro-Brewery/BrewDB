@@ -35,7 +35,7 @@ fn stages(database: &Database, target: &str, column: &str) -> Vec<(String, i64)>
 fn a_create_table_as_leaves_a_profile_that_adds_up_to_the_file() {
     let path = scratch("ctas");
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database
         .execute(
             "CREATE TABLE profiled AS SELECT range AS a, 'v' || (range % 7) AS b \
@@ -72,7 +72,7 @@ fn a_create_table_as_leaves_a_profile_that_adds_up_to_the_file() {
 fn a_load_reports_what_it_held_on_its_total_row() {
     let path = scratch("memory");
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database
         .execute(
             "CREATE TABLE remembered AS SELECT range AS a, 'v' || (range % 1000) AS b \
@@ -121,7 +121,7 @@ fn a_statement_that_never_loaded_leaves_no_profile() {
 fn a_load_counts_what_each_codec_it_offered_cost() {
     let path = scratch("codecs");
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     let integers = |column: &str| -> i64 {
         let result = database
             .query(&format!(

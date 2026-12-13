@@ -96,7 +96,7 @@ pub struct Like {
 
 // How many dictionary values one decision of the stable memo covers.
 //
-// It is what the native format puts in a payload block, so deciding a group reads one block of the
+// It is what the Cask format puts in a payload block, so deciding a group reads one block of the
 // dictionary and reads all of it, in the order it decodes to. A dictionary that groups its values
 // some other way still gets the locality, since what this is really buying is a run of consecutive
 // values rather than a scatter, and it is a whole number of words either way.

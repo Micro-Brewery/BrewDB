@@ -261,10 +261,10 @@ pub(crate) fn seal(
     if wanted.is_empty() {
         return Ok(());
     }
-    let native = store.open_catalog(path, Some(pages.as_ref()))?;
+    let cask = store.open_catalog(path, Some(pages.as_ref()))?;
     let mut names = Vec::new();
     for (name, keys) in &wanted {
-        let Ok(reader) = native.table(&name.table) else { continue };
+        let Ok(reader) = cask.table(&name.table) else { continue };
         let mut payloads = Vec::new();
         for key in keys {
             if brew_storage::sealed::current(reader.as_ref(), key) {
@@ -291,7 +291,7 @@ pub(crate) fn seal(
         store.attach_sections(path, &name.table, &attachments)?;
         names.push(name.clone());
     }
-    drop(native);
+    drop(cask);
     if names.is_empty() {
         return Ok(());
     }
@@ -305,13 +305,13 @@ pub(crate) fn rebind(
     names: &[QualifiedName],
     pages: &Arc<dyn PersistedPageCache>,
 ) -> Result<()> {
-    let native = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
+    let cask = crate::persisted_store().open_catalog(path, Some(pages.as_ref()))?;
     for name in names {
         if state.row_storage(name).is_err() {
             continue;
         }
-        let reader = native.table(&name.table)?;
-        state.row_storage_mut(name)?.rebind_native(reader)?;
+        let reader = cask.table(&name.table)?;
+        state.row_storage_mut(name)?.rebind_cask(reader)?;
     }
     Ok(())
 }
@@ -342,7 +342,7 @@ pub(crate) fn appended(
                 && state.row_storage(held).is_ok_and(RowStorage::file_declares_clustering)
         })
     };
-    let native = names
+    let cask = names
         .iter()
         .filter(|name| !stale.contains(&name.table))
         .filter(|name| state.row_storage(name).is_ok_and(|rs| rs.rows().is_stored()))
@@ -351,7 +351,7 @@ pub(crate) fn appended(
         .filter(|name| declared(name))
         .collect::<BTreeSet<_>>();
     let dirty =
-        names.iter().filter(|name| !native.contains(&name.table)).cloned().collect::<Vec<_>>();
+        names.iter().filter(|name| !cask.contains(&name.table)).cloned().collect::<Vec<_>>();
     let mut extended = BTreeMap::new();
     for name in dirty.iter().filter(|name| !stale.contains(&name.table)) {
         let (table, storage) = state.table_and_storage(name)?;
@@ -366,18 +366,18 @@ pub(crate) fn appended(
             extended.insert(name.table.clone(), parts);
         }
     }
-    marks.retain(|(name, _)| native.contains(name) || extended.contains_key(name));
+    marks.retain(|(name, _)| cask.contains(name) || extended.contains_key(name));
     let again = |name: &String| held.contains_key(name) && !extended.contains_key(name);
     let rewritten = dirty.iter().any(|d| again(&d.table) && held[&d.table] > 0);
     let dropped = dropped(held.keys(), names);
     let emptied = dropped.iter().any(|name| held[name] > 0);
     let carried = held.keys().all(|name| {
-        native.contains(name)
+        cask.contains(name)
             || extended.contains_key(name)
             || dirty.iter().any(|d| &d.table == name)
             || dropped.contains(name)
     });
-    if !carried || !native.iter().all(|name| held.contains_key(name)) {
+    if !carried || !cask.iter().all(|name| held.contains_key(name)) {
         return Ok(None);
     }
     if rewritten && !mostly_live(path, state, names, &extended)? {
@@ -486,7 +486,7 @@ pub(crate) fn live_bytes(
     for name in names {
         let Ok(storage) = state.row_storage(name) else { continue };
         let reader = match storage.rows() {
-            Rows::Native(reader) => reader,
+            Rows::Cask(reader) => reader,
             Rows::Masked(reader, _, tail)
                 if tail.is_empty() || extended.contains_key(&name.table) =>
             {
@@ -675,7 +675,7 @@ pub(crate) fn appendable(
         .stored_tables()
         .filter(|table| table.name() != target && state.row_storage_by_oid(table.oid()).is_some())
         .count();
-    let native = state
+    let cask = state
         .catalog
         .stored_tables()
         .filter(|table| {
@@ -684,7 +684,7 @@ pub(crate) fn appendable(
         })
         .map(|table| table.name().table.clone())
         .collect::<BTreeSet<_>>();
-    Ok(carried == native && others == native.len())
+    Ok(carried == cask && others == cask.len())
 }
 
 /// One pipeline instance's place in the source, and the run of chunks it is holding.
@@ -700,7 +700,7 @@ pub(crate) fn appendable(
 /// its own stages, and charges what is left once, at the end. Rows and bytes are plain integers
 /// here and go to the profile in the same one call.
 #[derive(Debug)]
-pub(crate) struct NativePlace {
+pub(crate) struct CaskPlace {
     lane: Box<dyn PersistedStreamLane>,
     logs: Vec<KeyLog>,
 }
@@ -722,7 +722,7 @@ fn key_constraints(keys: &[Key]) -> Result<Constraints> {
 /// The root of a file-backed initial insert, validating catalog constraints and streaming rows
 /// through [`PersistedStreamWriter`].
 #[derive(Debug)]
-pub(crate) struct NativeSink {
+pub(crate) struct CaskSink {
     stream: Arc<dyn PersistedStreamWriter>,
     name: QualifiedName,
     fields: Vec<Field>,
@@ -731,7 +731,7 @@ pub(crate) struct NativeSink {
     pub(crate) repeated: AtomicBool,
 }
 
-impl NativeSink {
+impl CaskSink {
     fn open_spec(
         target: &Path,
         name: QualifiedName,
@@ -784,7 +784,7 @@ impl NativeSink {
         Self::open_spec(target, name, fields, clustering, limit, keys, false)
     }
 
-    fn keep(&self, chunk: Chunk, place: &mut NativePlace) -> Result<Progress> {
+    fn keep(&self, chunk: Chunk, place: &mut CaskPlace) -> Result<Progress> {
         for (at, field) in self.fields.iter().enumerate().filter(|(_, field)| field.not_null) {
             let vector = chunk.column(at)?;
             let null = match vector.form() {
@@ -808,15 +808,15 @@ impl NativeSink {
     }
 }
 
-impl Sink for NativeSink {
-    type Local = NativePlace;
+impl Sink for CaskSink {
+    type Local = CaskPlace;
 
     fn parallel(&self) -> bool {
         true
     }
 
     fn local(&self) -> Self::Local {
-        NativePlace { lane: self.stream.new_lane(), logs: Vec::new() }
+        CaskPlace { lane: self.stream.new_lane(), logs: Vec::new() }
     }
 
     fn gather(&self) -> usize {

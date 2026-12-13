@@ -65,7 +65,7 @@
 //!
 //! [`LoadProfile`] is the same kind of counting for a statement that writes a table in bulk, which
 //! is not a query plan and has no operators to hang a row on. It has one row per stage of the bulk
-//! path instead, charged by the native writer and the sink in front of it, and
+//! path instead, charged by the Cask writer and the sink in front of it, and
 //! `brew_write_metrics()` reads it. The `load` module says what each stage covers and why it is
 //! charged once per stripe and once per worker rather than once per chunk.
 //!

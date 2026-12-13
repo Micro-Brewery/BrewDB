@@ -49,7 +49,7 @@ fn reads(node: &dyn brew_logical_planner::LogicalOperator) -> u32 {
         let matched_relation = node;
         // A limit hands rows on without looking at them, and a source is never above a filter.
         if (matched_relation.is::<logical::Limit>())
-            || (matched_relation.is::<logical::Get>())
+            || (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::Explain>())
             || (matched_relation.is::<logical::Values>())

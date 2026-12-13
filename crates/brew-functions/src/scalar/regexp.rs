@@ -1163,7 +1163,7 @@ enum Source<'a> {
     Flat(&'a StringColumn),
     /// A dictionary or a run length column, which are the same thing to a loop that reads text.
     Indirect(Cow<'a, [u32]>, &'a StringColumn),
-    /// A dictionary whose values stay in the native reader's block cache.
+    /// A dictionary whose values stay in the Cask reader's block cache.
     External(Cow<'a, [u32]>, &'a Vector),
     /// A storage-backed or view vector without another level of indirection.
     Direct(&'a Vector),

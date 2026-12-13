@@ -27,7 +27,7 @@ fn a_grouped_distinct_count_skips_the_parts_a_selective_filter_kept_nothing_of()
     }
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in TABLES {
             writing.execute(sql).expect("the file table is made");
         }

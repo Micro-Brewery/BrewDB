@@ -225,7 +225,7 @@ pub enum Rel {
     /// A base table, read by the node of the original plan so the driver can ask the storage layer
     /// for its chunks.
     Scan {
-        /// The `Get` node in the plan.
+        /// The `TableScan` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.
         table_ref: TableReference,
@@ -965,7 +965,7 @@ mod tests {
             "  Project #2 [#1.0::VARCHAR AS SearchPhrase, #1.1::BIGINT AS c]\n",
             "    Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
             "      Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-            "        Get memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]\n",
+            "        TableScan memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]\n",
         ))
         .unwrap();
         let Rel::TopN { input, keys, count: 10, offset: 0 } = &rel else { panic!("{rel:?}") };
@@ -983,8 +983,10 @@ mod tests {
 
     #[test]
     fn an_operator_without_a_translator_is_refused_by_name() {
-        let refused =
-            lowered(concat!("Distinct on=[]\n", "  Get memory.main.a AS a #0 [x::INTEGER]\n",));
+        let refused = lowered(concat!(
+            "Distinct on=[]\n",
+            "  TableScan memory.main.a AS a #0 [x::INTEGER]\n",
+        ));
         match refused {
             Err(r) => assert_eq!(r.what, "Distinct"),
             Ok(rel) => panic!("{rel:?} was accepted"),
@@ -997,8 +999,8 @@ mod tests {
             "Join INNER on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN, ",
             "(#1.0::VARCHAR = #0.1::VARCHAR)::BOOLEAN, (#0.0::INTEGER < #1.1::INTEGER)::BOOLEAN] ",
             "build=left\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, s::VARCHAR]\n",
-            "  Get memory.main.r AS r #1 [s::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, s::VARCHAR]\n",
+            "  TableScan memory.main.r AS r #1 [s::VARCHAR, b::INTEGER]\n",
         ))
         .unwrap();
         let Rel::Join { keys, residual, build, columns, .. } = &rel else { panic!("{rel:?}") };
@@ -1016,8 +1018,8 @@ mod tests {
         let rel = lowered(concat!(
             "Join SEMI on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN, ",
             "(#0.1::VARCHAR <> #1.0::VARCHAR)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, s::VARCHAR]\n",
-            "  Get memory.main.r AS r #1 [s::VARCHAR, b::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, s::VARCHAR]\n",
+            "  TableScan memory.main.r AS r #1 [s::VARCHAR, b::INTEGER]\n",
         ))
         .unwrap();
         let Rel::Join { kind, residual, columns, .. } = &rel else { panic!("{rel:?}") };
@@ -1030,8 +1032,8 @@ mod tests {
     fn joins_the_generator_cannot_run_are_refused_with_a_reason() {
         let what = |text: &str| lowered(text).map(|r| format!("{r:?}")).unwrap_err().what;
         let scans = concat!(
-            "  Get memory.main.l AS l #0 [a::INTEGER, f::DOUBLE]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER, f::DOUBLE]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, f::DOUBLE]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER, f::DOUBLE]\n",
         );
         let left = format!("Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n{scans}");
         assert_eq!(what(&left), "Join LEFT");

@@ -258,8 +258,8 @@ fn dated(fields: &[Field], column: &str, absent: bool) -> bool {
 /// The table a scan reads and the fields it produces.
 fn table(plan: &Plan, scan: NodeRef) -> Option<(&str, &[Field])> {
     {
-        if let Some(logical::Get { table, columns, .. }) =
-            (plan.node(scan)).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { table, columns, .. }) =
+            (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()
         {
             Some((plan.string(table), plan.field_list(columns)))
         } else {
@@ -301,8 +301,8 @@ fn path(plan: &Plan, at: NodeRef, index: u32, target: bool) -> Option<Vec<NodeRe
     let below = {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (found == index)
         {
             return Some(vec![at]);
@@ -424,7 +424,7 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
     for at in reachable(plan) {
         if let Some(logical::Filter { input, .. }) =
             (plan.node(at)).downcast_ref::<logical::Filter>().copied()
-            && { (plan.node(input)).is::<logical::Get>() }
+            && { (plan.node(input)).is::<logical::TableScan>() }
         {
             above.insert(input, at);
         }
@@ -437,8 +437,8 @@ fn filters_above(plan: &Plan) -> BTreeMap<NodeRef, NodeRef> {
 /// A column only a derived test reads is carried up past the scan like any other, which costs a
 /// column of dates and is what lets the file skip the blocks the test rules out.
 fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding> {
-    let logical::Get { index, columns, .. } =
-        (plan.node(scan)).downcast_ref::<logical::Get>().copied()?;
+    let logical::TableScan { index, columns, .. } =
+        (plan.node(scan)).downcast_ref::<logical::TableScan>().copied()?;
     let mut fields = plan.field_list(columns).to_vec();
     if let Some(at) = fields.iter().position(|field| field.name.eq_ignore_ascii_case(column)) {
         return Some(ColumnBinding::new(index, u32::try_from(at).ok()?));
@@ -447,8 +447,8 @@ fn widened(plan: &mut Plan, scan: NodeRef, column: &str) -> Option<ColumnBinding
     fields.push(Field::new(column.to_string(), LogicalType::Date));
     let widened = plan.add_fields(&fields);
     {
-        if let Some(logical::Get { columns, .. }) =
-            (plan.node_mut(scan)).downcast_mut::<logical::Get>()
+        if let Some(logical::TableScan { columns, .. }) =
+            (plan.node_mut(scan)).downcast_mut::<logical::TableScan>()
         {
             *columns = widened
         } else {
@@ -532,7 +532,7 @@ mod tests {
         format!(
             "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN] build={build}\n  \
              Filter (#0.1::DATE > 9204::DATE)::BOOLEAN\n    \
-             Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_shipdate::DATE]\n  \
+             TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_shipdate::DATE]\n  \
              {orders}"
         )
     }
@@ -540,7 +540,7 @@ mod tests {
     #[test]
     fn a_ship_date_test_narrows_the_orders_a_join_builds() {
         let orders = "Filter (#1.1::DATE < 9204::DATE)::BOOLEAN\n    \
-                      Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
+                      TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
         let text = run(&q3("right", orders), &context(true));
         assert!(
             text.contains("(#1.1::DATE >= 9084::DATE)"),
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn an_unprojected_date_is_read_so_it_can_be_tested() {
-        let orders = "Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
+        let orders = "TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
         let text = run(&q3("right", orders), &context(true));
         assert!(text.contains("o_orderdate::DATE"), "the scan was not widened:\n{text}");
         assert!(text.contains("(#1.1::DATE >= 9084::DATE)"), "no test on the orders:\n{text}");
@@ -560,7 +560,7 @@ mod tests {
     #[test]
     fn the_probe_side_is_left_alone() {
         let orders = "Filter (#1.1::DATE < 9204::DATE)::BOOLEAN\n    \
-                      Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
+                      TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
         let text = run(&q3("left", orders), &context(true));
         assert!(!text.contains(">= 9084"), "the orders were narrowed from the probe side:\n{text}");
         assert!(
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn a_child_date_that_may_be_null_is_not_narrowed() {
         let orders = "Filter (#1.1::DATE < 9204::DATE)::BOOLEAN\n    \
-                      Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
+                      TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
         let text = run(&q3("left", orders), &context(false));
         assert!(!text.contains("<= 9324"), "a null ship date would have been dropped:\n{text}");
     }
@@ -580,7 +580,7 @@ mod tests {
     #[test]
     fn a_test_already_as_tight_is_not_added_again() {
         let orders = "Filter (#1.1::DATE >= 9100::DATE)::BOOLEAN\n    \
-                      Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
+                      TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
         let text = run(&q3("right", orders), &context(true));
         assert!(!text.contains("9084"), "a looser test was added:\n{text}");
     }
@@ -589,8 +589,8 @@ mod tests {
     fn a_right_join_does_not_narrow_the_side_it_keeps() {
         let text = "Join RIGHT on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n  \
                     Filter (#0.1::DATE > 9204::DATE)::BOOLEAN\n    \
-                    Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_shipdate::DATE]\n  \
-                    Get memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
+                    TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT, l_shipdate::DATE]\n  \
+                    TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT, o_orderdate::DATE]\n";
         let text = run(text, &context(true));
         assert!(!text.contains("9084"), "a right join's kept side was narrowed:\n{text}");
     }
@@ -601,7 +601,7 @@ mod tests {
         let mut rules = Rules::new();
         rules.set(Rule::GraphReduction, false);
         context.govern(rules);
-        let orders = "Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
+        let orders = "TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n";
         let text = run(&q3("right", orders), &context);
         assert!(!text.contains("o_orderdate"), "the rule was off:\n{text}");
     }

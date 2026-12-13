@@ -440,7 +440,7 @@ mod tests {
     const BOTH: &str = concat!(
         "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[avg(#0.1::DECIMAL(15,2))::DOUBLE, ",
         "sum(#0.1::DECIMAL(15,2))::DECIMAL(38,2), avg(#0.2::INTEGER)::DOUBLE]\n",
-        "  Get memory.main.t AS t #0 [g::VARCHAR, price::DECIMAL(15,2), n::INTEGER]\n",
+        "  TableScan memory.main.t AS t #0 [g::VARCHAR, price::DECIMAL(15,2), n::INTEGER]\n",
     );
 
     #[test]
@@ -453,7 +453,7 @@ mod tests {
                 "#2.2::DOUBLE AS column3]\n",
                 "  Aggregate #2 groups=[#0.0::VARCHAR] aggregates=[sum(#0.1::DECIMAL(15,2))::DECIMAL(38,2), ",
                 "avg(#0.2::INTEGER)::DOUBLE, count(#0.1::DECIMAL(15,2))::BIGINT]\n",
-                "    Get memory.main.t AS t #0 [g::VARCHAR, price::DECIMAL(15,2), n::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [g::VARCHAR, price::DECIMAL(15,2), n::INTEGER]\n",
             )
         );
     }
@@ -478,7 +478,7 @@ mod tests {
         "Aggregate #1 groups=[] aggregates=[sum(#0.0::SMALLINT)::HUGEINT, ",
         "sum(\"+\"(CAST(#0.0::SMALLINT)::INTEGER, 1::INTEGER)::INTEGER)::HUGEINT, ",
         "sum(\"+\"(CAST(#0.0::SMALLINT)::INTEGER, 2::INTEGER)::INTEGER)::HUGEINT]\n",
-        "  Get memory.main.t AS t #0 [w::SMALLINT]\n",
+        "  TableScan memory.main.t AS t #0 [w::SMALLINT]\n",
     );
 
     #[test]
@@ -490,7 +490,7 @@ mod tests {
                 "\"+\"(#2.0::HUGEINT, \"*\"(1::HUGEINT, CAST(#2.1::BIGINT)::HUGEINT)::HUGEINT)::HUGEINT AS column1, ",
                 "\"+\"(#2.0::HUGEINT, \"*\"(2::HUGEINT, CAST(#2.1::BIGINT)::HUGEINT)::HUGEINT)::HUGEINT AS column2]\n",
                 "  Aggregate #2 groups=[] aggregates=[sum(#0.0::SMALLINT)::HUGEINT, count(#0.0::SMALLINT)::BIGINT]\n",
-                "    Get memory.main.t AS t #0 [w::SMALLINT]\n",
+                "    TableScan memory.main.t AS t #0 [w::SMALLINT]\n",
             )
         );
     }
@@ -500,7 +500,7 @@ mod tests {
         let minus = concat!(
             "Aggregate #1 groups=[#0.1::INTEGER] aggregates=[sum(#0.0::BIGINT)::HUGEINT, ",
             "sum(\"-\"(#0.0::BIGINT, 3::BIGINT)::BIGINT)::HUGEINT]\n",
-            "  Get memory.main.t AS t #0 [v::BIGINT, g::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [v::BIGINT, g::INTEGER]\n",
         );
         let after = shared(minus);
         assert!(after.contains("\"*\"(-3::HUGEINT"), "{after}");
@@ -515,13 +515,13 @@ mod tests {
         let alone = concat!(
             "Aggregate #1 groups=[] aggregates=[",
             "sum(\"+\"(CAST(#0.0::SMALLINT)::INTEGER, 1::INTEGER)::INTEGER)::HUGEINT]\n",
-            "  Get memory.main.t AS t #0 [w::SMALLINT]\n",
+            "  TableScan memory.main.t AS t #0 [w::SMALLINT]\n",
         );
         assert_eq!(shared(alone), alone);
         let doubles = concat!(
             "Aggregate #1 groups=[] aggregates=[sum(\"+\"(#0.0::DOUBLE, 1.0::DOUBLE)::DOUBLE)::DOUBLE, ",
             "sum(\"+\"(#0.0::DOUBLE, 2.0::DOUBLE)::DOUBLE)::DOUBLE]\n",
-            "  Get memory.main.t AS t #0 [w::DOUBLE]\n",
+            "  TableScan memory.main.t AS t #0 [w::DOUBLE]\n",
         );
         assert_eq!(shared(doubles), doubles);
     }

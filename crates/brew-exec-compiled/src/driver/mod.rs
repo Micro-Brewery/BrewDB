@@ -7,9 +7,9 @@
 //! then runs the stages in order and returns the answer as chunks.
 //!
 //! A pipeline over a base table reads it through the vectorized engine. The plan is cloned with the
-//! `Get` node as its root, built by `brew_exec_vectorized` into a query whose root is a sink of ours, and
+//! `TableScan` node as its root, built by `brew_exec_vectorized` into a query whose root is a sink of ours, and
 //! every chunk the scan produces is handed to the compiled body as one morsel. When a filter sits
-//! right above the `Get`, the scan is built from it with `brew_exec_vectorized::build_pruned_into`, which
+//! right above the `TableScan`, the scan is built from it with `brew_exec_vectorized::build_pruned_into`, which
 //! uses the filter only to skip the parts the zone maps rule out, so the body sees fewer chunks,
 //! runs the filter itself, and none of the zone maps live in this crate. An aggregate
 //! over a scan runs on as many workers as the scan has threads, each with its own state and its

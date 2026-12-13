@@ -1341,7 +1341,7 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         if stored
             && bound.max_groups.is_none()
-            && let Some(records) = native_host_groups(
+            && let Some(records) = cask_host_groups(
                 self.plan,
                 self.catalog,
                 input,
@@ -1352,31 +1352,25 @@ impl<'a> Building<'a, '_> {
         {
             let source = Frequencies::records(schema.clone(), records)?;
             let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native host groups"));
+                self.watch(reference, id, pipeline, "Aggregate", Some("cask host groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
         if let Some(wanted) = bound.max_groups
             && bound.top_counts.is_none()
             && bound.having_count.is_none()
             && let Some(frequencies) =
-                native_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
+                cask_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
         {
             let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
             let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("native any groups"));
+                self.watch(reference, id, pipeline, "Aggregate", Some("cask any groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
         if bound.max_groups.is_none() && bound.having_count.is_none() {
             let top = bound.top_counts.map(|(bound, _)| bound);
             if let Some(top) = top
-                && let Some(frequencies) = native_value_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
+                && let Some(frequencies) =
+                    cask_value_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters = self.watch(
@@ -1384,38 +1378,27 @@ impl<'a> Building<'a, '_> {
                     id,
                     pipeline,
                     "Aggregate",
-                    Some("native value frequencies"),
+                    Some("cask value frequencies"),
                 );
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
             if stored
                 && let Some(top) = top
-                && let Some(frequencies) = native_pair_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
+                && let Some(frequencies) =
+                    cask_pair_frequencies(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Aggregate",
-                    Some("native pair frequencies"),
-                );
+                let counters =
+                    self.watch(reference, id, pipeline, "Aggregate", Some("cask pair frequencies"));
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
             if let Some(top) = top
                 && let Some(frequencies) =
-                    native_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
+                    cask_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
             {
                 let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
                 let counters =
-                    self.watch(reference, id, pipeline, "Aggregate", Some("native coded counts"));
+                    self.watch(reference, id, pipeline, "Aggregate", Some("cask coded counts"));
                 return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
             }
         }
@@ -1711,19 +1694,29 @@ mod tests {
             .rows_mut()
             .append_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]])
             .expect("rows");
-        let scan = "Get memory.main.t AS t #0 [x::INTEGER]";
+        let scan = "TableScan memory.main.t AS t #0 [x::INTEGER]";
         let cases = [
             (scan.to_owned(), 2),
             (format!("Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  {scan}"), 1),
             (format!("Project #1 [#0.0::INTEGER AS x]\n  {scan}"), 2),
-            (format!("Join INNER on=[]\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+            (
+                format!(
+                    "Join INNER on=[]\n  {scan}\n  TableScan memory.main.t AS t #1 [x::INTEGER]"
+                ),
+                4,
+            ),
             (
                 format!(
                     "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {scan}"
                 ),
                 2,
             ),
-            (format!("SetOp UNION ALL #2\n  {scan}\n  Get memory.main.t AS t #1 [x::INTEGER]"), 4),
+            (
+                format!(
+                    "SetOp UNION ALL #2\n  {scan}\n  TableScan memory.main.t AS t #1 [x::INTEGER]"
+                ),
+                4,
+            ),
             (
                 format!(
                     "MaterializedCte c @0 [x::INTEGER]\n  {scan}\n  CteScan c @0 #2 [x::INTEGER]"
@@ -1873,7 +1866,7 @@ mod tests {
         capabilities: Option<ExecutionCapabilities>,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
-        let plan = Plan::parse("Limit 1 offset 0\n  Get memory.main.t AS t #0 [x::INTEGER]")?;
+        let plan = Plan::parse("Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [x::INTEGER]")?;
         let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
@@ -1996,7 +1989,7 @@ mod tests {
 
     #[test]
     fn scan_project_and_stream_filter_share_only_immutable_configuration() {
-        let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    Get memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
+        let plan = Plan::parse("Filter (#1.0::INTEGER > 8::INTEGER)::BOOLEAN\n  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS x]\n    TableScan memory.main.t AS t #0 [x::INTEGER]").expect("logical plan");
         let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
         catalog

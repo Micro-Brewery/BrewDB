@@ -1,4 +1,4 @@
-//! Native format reader, page pool, catalog loader, and column scan paths.
+//! Cask format reader, page pool, catalog loader, and column scan paths.
 
 use super::*;
 
@@ -14,7 +14,7 @@ pub(crate) type Matched = HashMap<(usize, String, String), f64>;
 /// [`Reader::picked`].
 pub(crate) type Picked = HashMap<(usize, String, String, usize), Option<Vec<Value>>>;
 
-/// Reads committed native column pages without holding the table in memory.
+/// Reads committed Cask column pages without holding the table in memory.
 #[derive(Debug, Clone)]
 pub struct Reader {
     pub(crate) file: Arc<File>,
@@ -346,7 +346,7 @@ pub(crate) fn verify_part(bytes: &[u8], span: PartSpan) -> Result<()> {
 ///
 /// `touched` is which parts of each stripe have been read, a bit a part. A part is read on its own
 /// the first time and the stripe's page is read whole only when one of its parts is asked for again.
-/// That is the rule [`NativeText`] follows for its decoded blocks: a page earns its memory by being
+/// That is the rule [`CaskText`] follows for its decoded blocks: a page earns its memory by being
 /// wanted a second time. A process that runs one statement, which is how a script or a benchmark
 /// uses the engine, wants each part once, and holding whole pages for it is what its peak was made
 /// of. On ClickBench 32 the pages of `WatchID` and `ClientIP`, each two megabytes a stripe, were half
@@ -810,7 +810,7 @@ pub(crate) type RangeSlot = OnceLock<Arc<Vec<Range>>>;
 pub(crate) const RANKS_WORTH: usize = 16384;
 
 #[derive(Debug)]
-pub(crate) struct NativeText {
+pub(crate) struct CaskText {
     pub(crate) file: Arc<File>,
     /// What keeps the payload from being written over while a vector over this still reads it.
     pub(crate) _hold: Arc<free::Hold>,
@@ -901,7 +901,7 @@ pub(crate) struct NativeText {
     pub(crate) lengths: Vec<u64>,
     pub(crate) hashes: Vec<u64>,
     /// Conservative four-byte substring signatures, read only by a compatible LIKE filter.
-    pub(crate) grams: Option<NativeGrams>,
+    pub(crate) grams: Option<CaskGrams>,
     /// The payload, read and decoded a block at a time and kept after that.
     pub(crate) blocks: Vec<OnceLock<Result<Vec<u8>>>>,
     /// The length in characters of every value of a block, worked out the first time `length` asks
@@ -970,7 +970,7 @@ pub(crate) struct NativeText {
 }
 
 #[derive(Debug)]
-pub(crate) struct NativeGrams {
+pub(crate) struct CaskGrams {
     pub(crate) start: u64,
     pub(crate) length: usize,
     /// How long one block's signature is.
@@ -991,7 +991,7 @@ pub(crate) type Verdict = (Vec<u8>, Arc<[bool]>);
 /// How many literals a column remembers the verdicts of.
 pub(crate) const GRAM_VERDICTS: usize = 8;
 
-impl NativeGrams {
+impl CaskGrams {
     /// Whether each block might hold `literal`, remembered or worked out now.
     ///
     /// The lock is held over the pass so that the threads of one scan, which all ask about the
@@ -1033,12 +1033,12 @@ impl NativeGrams {
 
 /// How many searched for values a column's dictionary remembers the boundary of.
 ///
-/// See [`NativeText::searched`]. Small because the case it is for repeats one value, not because a
+/// See [`CaskText::searched`]. Small because the case it is for repeats one value, not because a
 /// larger one would be wrong.
 pub(crate) const TEXT_SEARCH_MEMO: usize = 64;
 
 /// How a read borrows a block of a string column's dictionary, which decides whether a block it
-/// decodes is kept. See [`NativeText::loaned_block`].
+/// decodes is kept. See [`CaskText::loaned_block`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loan {
     /// A read of values in order. It keeps a block the first time it decodes it before the last
@@ -1054,7 +1054,7 @@ pub(crate) enum Loan {
     InOrder,
     /// A read by code rather than in order. It keeps only on the second decode, and stops dropping
     /// once it has dropped a column's worth of blocks, for the reason
-    /// [`NativeText::visit_dropped`] gives.
+    /// [`CaskText::visit_dropped`] gives.
     Scattered,
     /// A read of every value in the block by a caller that remembers what it made of each one.
     ///
@@ -1091,7 +1091,7 @@ pub(crate) const TEXT_PAYLOAD_VALUES: usize = 1024;
 /// set nine in ten of the sixteen thousand bits there were, so `LIKE '%google%'` passed most blocks
 /// it had no match in and decoded them. At eight KiB four bits in ten are set, and of the 2,650
 /// blocks of `URL` in ten million rows a needle that is in none of them passes 36. The signatures
-/// are not read into memory, see [`NativeGrams::verdicts`], so the width costs file and not
+/// are not read into memory, see [`CaskGrams::verdicts`], so the width costs file and not
 /// resident memory.
 pub(crate) const TEXT_GRAM_BYTES: usize = 8192;
 
@@ -1272,7 +1272,7 @@ pub(crate) const TEXT_RANK_BLOCK: usize = 512;
 /// and the codes.
 pub(crate) const RANK_BLOCK_HEADER: usize = size_of::<u64>() + 1;
 
-impl NativeText {
+impl CaskText {
     /// One block of the payload, read and decoded the first time anything asks for a value in it.
     ///
     /// The bytes handed back are the values of the block laid end to end, which is what the offsets
@@ -1791,7 +1791,7 @@ pub(crate) fn code_width(values: usize) -> usize {
     }
 }
 
-impl TextSource for NativeText {
+impl TextSource for CaskText {
     fn len(&self) -> usize {
         self.values
     }
@@ -1872,7 +1872,7 @@ impl TextSource for NativeText {
     }
 
     /// Every length in characters out of the counts kept a block at a time, which is what keeps a
-    /// scan of `length` from holding the column decoded. See [`NativeText::char_lens`].
+    /// scan of `length` from holding the column decoded. See [`CaskText::char_lens`].
     fn chars_lens_at(&self, indices: &[u32], into: &mut Vec<i64>) -> Result<()> {
         into.reserve(indices.len());
         for &index in indices {
@@ -1989,7 +1989,7 @@ impl TextSource for NativeText {
     /// The positions are put in code order first, because the codes of a vector are in row order
     /// and land all over the dictionary, and read in that order each block a vector touches would
     /// be looked up once for every row in it. Whether a block is kept is
-    /// [`NativeText::loaned_block`]'s decision, which keeps at most the budget of this column
+    /// [`CaskText::loaned_block`]'s decision, which keeps at most the budget of this column
     /// until the reads have shown they come back to the same blocks too often for dropping them to
     /// be cheap.
     fn visit_at(
@@ -2216,7 +2216,7 @@ impl TextSource for NativeText {
             + self.hashes.capacity() * size_of::<u64>()
             + self.starts.capacity() * size_of::<u64>()
             + self.lengths.capacity() * size_of::<u64>()
-            + self.grams.as_ref().map_or(0, NativeGrams::footprint)
+            + self.grams.as_ref().map_or(0, CaskGrams::footprint)
             + self
                 .blocks
                 .iter()
@@ -2443,7 +2443,7 @@ pub(crate) fn remember(
     Some((bytes, used))
 }
 
-/// Every table a native file holds, without the directory of any of them.
+/// Every table a Cask file holds, without the directory of any of them.
 ///
 /// This is what opening a database reads. It is the small level of the directory, so the cost is
 /// proportional to how many tables there are rather than to how much data they hold, and a session
@@ -2731,7 +2731,7 @@ impl Catalog {
     }
 
     /// Counts non-null, nonzero values from generic column frequencies when complete. For an
-    /// older file or a partial catalog synopsis, reads the validated native directory without
+    /// older file or a partial catalog synopsis, reads the validated Cask directory without
     /// building a reader for every stripe. Returns `None` when the bounded frequency synopsis
     /// cannot prove the count, so callers can use the ordinary query path.
     pub fn nonzero_count(&self, name: &str, column: usize) -> Result<Option<u64>> {
@@ -2899,7 +2899,7 @@ pub(crate) fn committed_slot<F: Positional + ?Sized>(
     // and the number this build wants is the only thing that tells the reader whether to
     // rebuild the file or to go back to the binary that wrote it.
     if &header[..8] != MAGIC {
-        return Err(invalid("the header does not begin with a brew native magic"));
+        return Err(invalid("the header does not begin with a brew Cask magic"));
     }
     if !READABLE.contains(&version) {
         return Err(invalid(&format!(
@@ -4896,7 +4896,7 @@ impl Reader {
             return Ok(true);
         }
         if candidates.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::internal("native code candidates are not sorted and unique"));
+            return Err(Error::internal("Cask code candidates are not sorted and unique"));
         }
         let stripe = self.stripe_of(part)?;
         let Some(page) = stripe.memberships.get(column) else {

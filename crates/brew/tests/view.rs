@@ -239,14 +239,14 @@ fn a_query_through_a_view_reads_the_columns_it_names_and_not_the_ones_the_body_l
     ]);
     assert_eq!(
         database.plan("SELECT COUNT(*) FROM v").expect("a plan"),
-        "Project #3 [#2.0::BIGINT AS \"count_star()\"]\n  Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n    Get memory.main.t AS t #0 []\n"
+        "Project #3 [#2.0::BIGINT AS \"count_star()\"]\n  Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n    TableScan memory.main.t AS t #0 []\n"
     );
     // The filter is under the view's own projection rather than over it, which is filter pushdown,
     // and that is what lets the projection be one column wide instead of two. It only renames by
     // then, so it goes as well and the outer projection reads the scan.
     assert_eq!(
         database.plan("SELECT b FROM v WHERE c > 1").expect("a plan"),
-        "Project #2 [#0.0::VARCHAR AS b]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [b::VARCHAR, c::INTEGER]\n"
+        "Project #2 [#0.0::VARCHAR AS b]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [b::VARCHAR, c::INTEGER]\n"
     );
 }
 
@@ -324,7 +324,7 @@ fn written(tag: &str, statements: &[&str]) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("brew-view-{tag}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let database =
-        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a native database");
+        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a Cask database");
     for sql in statements {
         database.execute(sql).unwrap_or_else(|error| panic!("{sql} failed: {error}"));
     }

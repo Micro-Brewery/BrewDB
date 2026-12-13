@@ -4,7 +4,7 @@
 //! answer. The settings that turn the graph layer off keep a plan from using a section and nothing
 //! more, so this drops them from the file and asks again.
 
-use brew::native::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS, strip_sections};
+use brew::cask::{GRAPH_KINDS, LINK_COUNTS, STATISTICS_KINDS, strip_sections};
 use brew::{Config, Database};
 use brew_common::Value;
 

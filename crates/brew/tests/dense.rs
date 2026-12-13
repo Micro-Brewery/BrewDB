@@ -48,7 +48,7 @@ impl Pair {
         // Written by one database and read by another, because the ends per part are only actually
         // in the file once the database that wrote it has let go of the rows it still holds.
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute(&create).expect("the file table is created");
             writing.execute("CHECKPOINT").expect("the file table is committed");
         }

@@ -26,7 +26,7 @@
 //!
 //! [`Rule::StoredAnswers`] is another switch with nothing under it.
 //! The line it draws is between statistics and answers.
-//! The native writer keeps a row count, null counts, column bounds, stripe totals, exact distinct counts and value frequencies for every column, the same way it would for any table, and those are statistics: a whole table `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` or `COUNT(DISTINCT)` read out of them, or a top count read out of one column's frequencies, stays on whatever this switch says.
+//! The Cask writer keeps a row count, null counts, column bounds, stripe totals, exact distinct counts and value frequencies for every column, the same way it would for any table, and those are statistics: a whole table `COUNT`, `SUM`, `AVG`, `MIN`, `MAX` or `COUNT(DISTINCT)` read out of them, or a top count read out of one column's frequencies, stays on whatever this switch says.
 //! What the switch turns off is a result the writer worked out for a query shape rather than for a column, which is the host groups, kept for one fixed ClickBench expression, and the pair frequencies, kept for a grouping of two columns.
 //! A ClickBench run turns it off, because those are the answer to a query stored at load time.
 //! A run projection keeps every row in another order, so it is an index like zone map pruning and the filters on the scan, and stays on either way.

@@ -165,8 +165,8 @@ pub(crate) fn scan_of(plan: &Plan, at: NodeRef, index: u32) -> Option<NodeRef> {
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index: found, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index: found, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (found == index)
         {
             Some(at)
@@ -228,8 +228,8 @@ pub(crate) fn key_origin(
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (index == key.table)
         {
             Some((at, key))
@@ -716,7 +716,7 @@ mod tests {
 
     /// A plan whose root is a filter holding `text` over a one column scan.
     fn filtered(text: &str) -> Plan {
-        let text = format!("Filter {text}\n  Get memory.main.t AS t #0 [a::INTEGER]\n");
+        let text = format!("Filter {text}\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n");
         Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"))
     }
 
@@ -753,7 +753,7 @@ mod tests {
     fn an_aggregate_is_neither_however_constant_its_arguments_are() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[sum(1::INTEGER)::HUGEINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let plan = Plan::parse(text).expect("an aggregate");
         let Some(logical::Aggregate { aggregates, .. }) =

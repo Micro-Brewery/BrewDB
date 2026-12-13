@@ -2,7 +2,7 @@
 //! it answers done in one step.
 //!
 //! Each query runs with the pass and with it turned off, over a table in memory and the same rows in
-//! a native file, on one thread and on four. The file is where the pass has the distinct count it
+//! a Cask file, on one thread and on four. The file is where the pass has the distinct count it
 //! needs, and one of its plans is checked to have taken the two step form. The averages are compared
 //! as they come out, since the two step form divides the same total by the same count.
 
@@ -66,7 +66,7 @@ fn pre_grouping_answers_what_one_grouping_answers() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in TABLE {
             writing.execute(sql).expect("the file table is made");
         }
@@ -87,7 +87,7 @@ fn without_nulls_in_the_column_the_average_counts_the_rows_it_already_counts() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         writing.execute(TABLE[0]).expect("the file table is made");
         writing
             .execute(

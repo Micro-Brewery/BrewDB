@@ -498,9 +498,9 @@ fn output_columns(plan: &Plan, reference: NodeRef) -> usize {
         let matched_relation = plan.node(reference);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { columns, .. }| (columns,))
+            .map(|logical::TableScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::Values>()
@@ -726,15 +726,15 @@ mod tests {
     fn the_width_of_a_plan_is_the_width_of_whatever_produces_its_columns() {
         assert_eq!(
             width(
-                "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"
+                "Project #1 [#0.0::INTEGER AS a]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"
             ),
             1
         );
-        assert_eq!(width("Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"), 2);
+        assert_eq!(width("TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"), 2);
         assert_eq!(width("Dummy\n"), 0);
         assert_eq!(
             width(
-                "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]\n"
+                "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n"
             ),
             2
         );
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn an_operator_that_passes_its_input_through_is_as_wide_as_its_input() {
         assert_eq!(
-            width("Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"),
+            width("Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n"),
             2
         );
     }
@@ -756,13 +756,13 @@ mod tests {
     fn a_join_is_both_sides_together_and_a_set_operation_is_one_of_them() {
         assert_eq!(
             width(
-                "Join INNER on=[]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n  Get memory.main.u AS u #1 [x::INTEGER]\n"
+                "Join INNER on=[]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n  TableScan memory.main.u AS u #1 [x::INTEGER]\n"
             ),
             3
         );
         assert_eq!(
             width(
-                "SetOp UNION ALL #2\n  Get memory.main.t AS t #0 [a::INTEGER]\n  Get memory.main.u AS u #1 [x::INTEGER]\n"
+                "SetOp UNION ALL #2\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n  TableScan memory.main.u AS u #1 [x::INTEGER]\n"
             ),
             1
         );
@@ -772,8 +772,9 @@ mod tests {
     /// are added. This is the shape it runs over today.
     #[test]
     fn optimizing_keeps_a_query_as_wide_as_it_was() {
-        let before = "Project #1 [#0.1::VARCHAR AS b]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Project #1 [#0.0::VARCHAR AS b]\n  Get memory.main.t AS t #0 [b::VARCHAR]\n";
+        let before = "Project #1 [#0.1::VARCHAR AS b]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after =
+            "Project #1 [#0.0::VARCHAR AS b]\n  TableScan memory.main.t AS t #0 [b::VARCHAR]\n";
         assert_eq!(optimized(before), after);
         assert_eq!(width(before), width(after));
     }
@@ -791,13 +792,13 @@ mod tests {
 
     #[test]
     fn a_pass_that_is_turned_off_does_not_run() {
-        let text = "Project #1 [\"+\"(1::INTEGER, 1::INTEGER)::INTEGER AS n]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let text = "Project #1 [\"+\"(1::INTEGER, 1::INTEGER)::INTEGER AS n]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let mut plan = Plan::parse(text).expect("a well formed plan");
         let context = Context::without("expression_rewriter").expect("a name that is a pass");
         optimize_with(&mut plan, &context).expect("the other pass still runs");
         assert_eq!(
             plan.to_string(),
-            "Project #1 [\"+\"(1::INTEGER, 1::INTEGER)::INTEGER AS n]\n  Get memory.main.t AS t #0 []\n"
+            "Project #1 [\"+\"(1::INTEGER, 1::INTEGER)::INTEGER AS n]\n  TableScan memory.main.t AS t #0 []\n"
         );
     }
 
@@ -834,7 +835,7 @@ mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_pass_that_never_settles_is_a_reported_error_and_not_a_plan() {
-        let text = "Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let text = "Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let mut plan = Plan::parse(text).expect("a well formed plan");
         let error = run(&mut plan, &Context::new(), &[&Restless]).expect_err("it never settles");
         assert!(error.message().starts_with("the passes did not settle"), "{}", error.message());
@@ -851,7 +852,7 @@ mod tests {
             "  Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
             "    Limit 4 offset 0\n",
             "      Project #1 [#0.0::INTEGER AS x]\n",
-            "        Get memory.main.t AS t #0 [x::INTEGER]\n",
+            "        TableScan memory.main.t AS t #0 [x::INTEGER]\n",
         );
         assert_eq!(
             optimized(text),
@@ -860,7 +861,7 @@ mod tests {
                 "  Project #1 [#0.0::INTEGER AS x]\n",
                 "    Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
                 "      Limit 4 offset 0\n",
-                "        Get memory.main.t AS t #0 [x::INTEGER]\n",
+                "        TableScan memory.main.t AS t #0 [x::INTEGER]\n",
             )
         );
         assert_eq!(width(text), 1);
@@ -871,10 +872,10 @@ mod tests {
     /// before the other can see that nothing reads the column.
     #[test]
     fn folding_runs_first_so_that_pruning_sees_the_columns_it_freed() {
-        let text = "Project #1 [CASE WHEN FALSE::BOOLEAN THEN #0.1::INTEGER ELSE #0.0::INTEGER END::INTEGER AS n]\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+        let text = "Project #1 [CASE WHEN FALSE::BOOLEAN THEN #0.1::INTEGER ELSE #0.0::INTEGER END::INTEGER AS n]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         assert_eq!(
             optimized(text),
-            "Project #1 [#0.0::INTEGER AS n]\n  Get memory.main.t AS t #0 [a::INTEGER]\n"
+            "Project #1 [#0.0::INTEGER AS n]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n"
         );
     }
 

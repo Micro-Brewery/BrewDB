@@ -793,7 +793,7 @@ pub trait Frequencies: std::fmt::Debug + Send + Sync {
     /// were. A complete list has every value with its rows, so the answer is a sum and not a guess.
     ///
     /// A store that cuts its lists down before it writes them can answer from buckets over the
-    /// values instead, as an estimate, which is what the native format does.
+    /// values instead, as an estimate, which is what the Cask format does.
     ///
     /// [`Stat::Unknown`] where the list left something out, where there is no list, and where a
     /// value in it does not compare against a constant. See [`passing`].
@@ -1103,7 +1103,7 @@ fn measured(tests: &[Test], column: usize, low: f64, high: f64) -> Option<Spread
 /// The tag byte that says a bound is absent.
 ///
 /// The five tags below are a format commitment and not an implementation detail. They are the bytes
-/// the native directory has written for a zone map's two ends since format 10, so the numbers cannot
+/// the Cask directory has written for a zone map's two ends since format 10, so the numbers cannot
 /// be reassigned and a new kind of bound takes the next free one. They are here rather than in the
 /// format because a second writer now needs them: a column summary carries the same two ends, and
 /// two encodings of one type is how the two quietly stop agreeing.

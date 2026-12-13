@@ -1,4 +1,4 @@
-//! A `min` or a `max` over a string column in a native file goes out of the aggregate as codes into
+//! A `min` or a `max` over a string column in a Cask file goes out of the aggregate as codes into
 //! the column's dictionary, and whatever is done with it above answers what the same rows in memory
 //! answer.
 //!
@@ -47,7 +47,7 @@ fn coded_extremes_answer_what_the_rows_in_memory_answer() {
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let writing = Database::open(name).expect("a file name starts a native database");
+        let writing = Database::open(name).expect("a file name starts a Cask database");
         for sql in TABLE {
             writing.execute(sql).expect("the file table is made");
         }

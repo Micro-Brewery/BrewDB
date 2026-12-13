@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn expressions_of_a_bare_group_key_are_computed_after_aggregation() {
-        let before = "Aggregate #1 groups=[#0.0::INTEGER, \"-\"(#0.0::INTEGER, 1::INTEGER)::INTEGER, \"-\"(#0.0::INTEGER, 2::INTEGER)::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let before = "Aggregate #1 groups=[#0.0::INTEGER, \"-\"(#0.0::INTEGER, 1::INTEGER)::INTEGER, \"-\"(#0.0::INTEGER, 2::INTEGER)::INTEGER] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let after = rewritten(before);
         assert!(after.contains("Project #1"), "{after}");
         assert!(after.contains("Aggregate #2 groups=[#0.0::INTEGER]"), "{after}");
@@ -150,13 +150,13 @@ mod tests {
 
     #[test]
     fn an_expression_with_an_independent_column_stays_in_the_hash_key() {
-        let before = "Aggregate #1 groups=[#0.0::INTEGER, \"+\"(#0.0::INTEGER, #0.1::INTEGER)::INTEGER] aggregates=[]\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+        let before = "Aggregate #1 groups=[#0.0::INTEGER, \"+\"(#0.0::INTEGER, #0.1::INTEGER)::INTEGER] aggregates=[]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         assert_eq!(rewritten(before), before);
     }
 
     #[test]
     fn a_constant_key_is_computed_after_aggregation() {
-        let before = "Aggregate #1 groups=[1::INTEGER, #0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [u::VARCHAR]\n";
+        let before = "Aggregate #1 groups=[1::INTEGER, #0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [u::VARCHAR]\n";
         let after = rewritten(before);
         assert!(after.contains("Project #1 [1::INTEGER"), "{after}");
         assert!(after.contains("Aggregate #2 groups=[#0.0::VARCHAR]"), "{after}");
@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn constant_keys_alone_stay_a_grouping() {
-        let before = "Aggregate #1 groups=[1::INTEGER, 2::INTEGER] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [u::VARCHAR]\n";
+        let before = "Aggregate #1 groups=[1::INTEGER, 2::INTEGER] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [u::VARCHAR]\n";
         assert_eq!(rewritten(before), before);
     }
 }

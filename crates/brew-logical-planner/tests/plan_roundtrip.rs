@@ -57,7 +57,7 @@ fn get(plan: &mut Plan, table: &str, index: u32, columns: &[(&str, LogicalType)]
     let fields: Vec<Field> =
         columns.iter().map(|(field, ty)| Field::new(*field, ty.clone())).collect();
     let columns = plan.add_fields(&fields);
-    plan.add_node(logical::Get { catalog, schema, table: name, alias: name, index, columns })
+    plan.add_node(logical::TableScan { catalog, schema, table: name, alias: name, index, columns })
 }
 
 /// ClickBench Q13, which is the example in the crate documentation. The dump is asserted character
@@ -111,7 +111,7 @@ Project #2 [#1.0::VARCHAR AS SearchPhrase, #1.1::BIGINT AS c]
     Sort [#1.1::BIGINT DESC NULLS LAST]
       Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]
         Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN
-          Get memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]
+          TableScan memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]
 ";
     assert_eq!(round_trips(&plan), expected);
 }
@@ -172,7 +172,7 @@ fn a_complete_window_contract_survives_the_round_trip() {
     plan.set_root(window);
 
     let expected = "\
-Window #1 partition=[#0.0::INTEGER] order=[#0.1::BIGINT DESC NULLS LAST] frame=GROUPS 1::INTEGER PRECEDING TO 2::INTEGER FOLLOWING EXCLUDE TIES expressions=[sum(DISTINCT #0.1::BIGINT ORDER [#0.0::INTEGER ASC NULLS FIRST] FILTER (#0.1::BIGINT > 0::BIGINT)::BOOLEAN IGNORE NULLS)::HUGEINT]\n  Get memory.main.events AS events #0 [group_id::INTEGER, value::BIGINT]\n";
+Window #1 partition=[#0.0::INTEGER] order=[#0.1::BIGINT DESC NULLS LAST] frame=GROUPS 1::INTEGER PRECEDING TO 2::INTEGER FOLLOWING EXCLUDE TIES expressions=[sum(DISTINCT #0.1::BIGINT ORDER [#0.0::INTEGER ASC NULLS FIRST] FILTER (#0.1::BIGINT > 0::BIGINT)::BOOLEAN IGNORE NULLS)::HUGEINT]\n  TableScan memory.main.events AS events #0 [group_id::INTEGER, value::BIGINT]\n";
     assert_eq!(round_trips(&plan), expected);
     reads_back(concat!(
         "Window #1 partition=[] order=[] frame=RANGE UNBOUNDED PRECEDING TO UNBOUNDED FOLLOWING EXCLUDE NO OTHERS expressions=[row_number()::BIGINT]\n",
@@ -335,7 +335,7 @@ fn every_kind_a_link_join_answers_survives_the_round_trip() {
         assert!(dump.contains(named), "the row id or the key is not named\n{dump}");
         // The child is the first input, which is the side the operator streams.
         assert!(
-            dump.contains("  Get memory.main.lineitem"),
+            dump.contains("  TableScan memory.main.lineitem"),
             "the child is not the first input\n{dump}"
         );
     }
@@ -532,7 +532,7 @@ fn a_limit_with_one_end_read_and_one_end_written_survives_the_round_trip() {
 /// A limit that skips every row is not a limit anybody can write, so the reader refuses it.
 #[test]
 fn an_offset_of_all_rows_is_not_readable() {
-    let text = "Limit 10 offset ALL\n  Get memory.main.a AS a #0 [x::INTEGER]\n";
+    let text = "Limit 10 offset ALL\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n";
     assert!(Plan::parse(text).is_err(), "it was accepted:\n{text}");
 }
 
@@ -540,9 +540,9 @@ fn an_offset_of_all_rows_is_not_readable() {
 #[test]
 fn a_percentage_the_binder_would_refuse_is_not_readable_either() {
     for text in [
-        "LimitPercent 101% offset 0\n  Get memory.main.a AS a #0 [x::INTEGER]\n",
-        "LimitPercent -1% offset 0\n  Get memory.main.a AS a #0 [x::INTEGER]\n",
-        "LimitPercent 30 offset 0\n  Get memory.main.a AS a #0 [x::INTEGER]\n",
+        "LimitPercent 101% offset 0\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n",
+        "LimitPercent -1% offset 0\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n",
+        "LimitPercent 30 offset 0\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n",
     ] {
         assert!(Plan::parse(text).is_err(), "it was accepted:\n{text}");
     }
@@ -697,8 +697,8 @@ Project #3 [#2.0::VARCHAR AS name, \"+\"(#2.1::BIGINT, 1::BIGINT)::BIGINT AS nex
   Filter ((#2.1::BIGINT >= 10::BIGINT)::BOOLEAN AND (#2.0::VARCHAR IS NOT DISTINCT FROM 'x'::VARCHAR)::BOOLEAN)::BOOLEAN
     Aggregate #2 groups=[#0.0::VARCHAR] aggregates=[sum(#1.0::BIGINT)::BIGINT]
       Join SEMI on=[(#0.0::VARCHAR = #1.1::VARCHAR)::BOOLEAN]
-        Get memory.main.people AS p #0 [name::VARCHAR]
-        Get memory.main.\"order counts\" AS o #1 [n::BIGINT, name::VARCHAR]
+        TableScan memory.main.people AS p #0 [name::VARCHAR]
+        TableScan memory.main.\"order counts\" AS o #1 [n::BIGINT, name::VARCHAR]
 ",
     );
     assert_eq!(plan.node_count(), 6, "one node per line");
@@ -712,8 +712,8 @@ fn indentation_is_what_says_who_the_children_are() {
     let both_sides = reads_back(
         "\
 CrossProduct
-  Get memory.main.a AS a #0 [x::INTEGER]
-  Get memory.main.b AS b #1 [y::INTEGER]
+  TableScan memory.main.a AS a #0 [x::INTEGER]
+  TableScan memory.main.b AS b #1 [y::INTEGER]
 ",
     );
     let Some(logical::CrossProduct { left, right }) =
@@ -724,8 +724,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::Get { index: 0, .. }) =
-                    (both_sides.node(left)).downcast_ref::<logical::Get>()
+                if let Some(logical::TableScan { index: 0, .. }) =
+                    (both_sides.node(left)).downcast_ref::<logical::TableScan>()
                 {
                     break 'relation_result true;
                 }
@@ -737,8 +737,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::Get { index: 1, .. }) =
-                    (both_sides.node(right)).downcast_ref::<logical::Get>()
+                if let Some(logical::TableScan { index: 1, .. }) =
+                    (both_sides.node(right)).downcast_ref::<logical::TableScan>()
                 {
                     break 'relation_result true;
                 }
@@ -752,9 +752,9 @@ CrossProduct
         "\
 CrossProduct
   CrossProduct
-    Get memory.main.a AS a #0 [x::INTEGER]
-    Get memory.main.b AS b #1 [y::INTEGER]
-  Get memory.main.c AS c #2 [z::INTEGER]
+    TableScan memory.main.a AS a #0 [x::INTEGER]
+    TableScan memory.main.b AS b #1 [y::INTEGER]
+  TableScan memory.main.c AS c #2 [z::INTEGER]
 ",
     );
     let Some(logical::CrossProduct { left, right }) =
@@ -766,8 +766,8 @@ CrossProduct
     assert!(
         {
             'relation_result: {
-                if let Some(logical::Get { index: 2, .. }) =
-                    (nested.node(right)).downcast_ref::<logical::Get>()
+                if let Some(logical::TableScan { index: 2, .. }) =
+                    (nested.node(right)).downcast_ref::<logical::TableScan>()
                 {
                     break 'relation_result true;
                 }
@@ -789,7 +789,7 @@ fn the_slot_is_what_says_an_aggregate_from_a_function() {
     let in_the_aggregate_list = reads_back(
         "\
 Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]
-  Get memory.main.a AS a #0 [x::INTEGER]
+  TableScan memory.main.a AS a #0 [x::INTEGER]
 ",
     );
     let Some(logical::Aggregate { aggregates, .. }) = (in_the_aggregate_list
@@ -807,7 +807,7 @@ Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]
     let in_a_projection = reads_back(
         "\
 Project #1 [count_star()::BIGINT AS c]
-  Get memory.main.a AS a #0 [x::INTEGER]
+  TableScan memory.main.a AS a #0 [x::INTEGER]
 ",
     );
     let Some(logical::Project { exprs, .. }) =
@@ -827,8 +827,8 @@ fn a_dump_that_is_wrong_says_so() {
         (
             "a child under a leaf",
             "\
-Get memory.main.a AS a #0 [x::INTEGER]
-  Get memory.main.b AS b #1 [y::INTEGER]
+TableScan memory.main.a AS a #0 [x::INTEGER]
+  TableScan memory.main.b AS b #1 [y::INTEGER]
 ",
         ),
         ("a missing child", "Filter TRUE::BOOLEAN\n"),
@@ -836,7 +836,7 @@ Get memory.main.a AS a #0 [x::INTEGER]
             "a filter on an integer",
             "\
 Filter 1::INTEGER
-  Get memory.main.a AS a #0 [x::INTEGER]
+  TableScan memory.main.a AS a #0 [x::INTEGER]
 ",
         ),
         (
@@ -847,12 +847,12 @@ Filter 1::INTEGER
             "an expression with no name in a projection",
             "Project #0 [1::INTEGER AS a, 2::INTEGER]\n  Dummy\n",
         ),
-        ("a sort with no keys", "Sort []\n  Get memory.main.a AS a #0 [x::INTEGER]\n"),
+        ("a sort with no keys", "Sort []\n  TableScan memory.main.a AS a #0 [x::INTEGER]\n"),
         (
             "a conjunction of one thing",
             "\
 Filter (#0.0::BOOLEAN)::BOOLEAN
-  Get memory.main.a AS a #0 [x::BOOLEAN]
+  TableScan memory.main.a AS a #0 [x::BOOLEAN]
 ",
         ),
     ];
@@ -866,39 +866,39 @@ fn explain_operators_round_trip_through_text_and_optimize_their_input() {
     let cases = [
         "\
 Explain #1
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 analyze
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 statistics
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 analyze statistics
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 codegen
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 pg(format=text)
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 pg(format=json, analyze, verbose, costs=false, buffers, wal, settings, timing, summary, memory, serialize=text, io)
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 pg(format=xml, generic)
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
         "\
 Explain #1 pg(format=yaml, serialize=binary)
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ",
     ];
     for text in cases {

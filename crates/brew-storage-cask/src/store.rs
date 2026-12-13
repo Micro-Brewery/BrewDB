@@ -29,7 +29,7 @@ use crate::{
     Writer,
 };
 
-/// Preferred morsel gather target for streaming native loads (balances compression and peak RAM).
+/// Preferred morsel gather target for streaming Cask loads (balances compression and peak RAM).
 const GATHER_ROWS: usize = 131_072;
 
 /// Number of chunks buffered per worker lane before encoding into the active stripe.
@@ -286,15 +286,10 @@ impl CaskStreamWriter {
 
     fn locked<T>(&self, work: impl FnOnce(&mut Writer) -> Result<T>) -> Result<T> {
         let waiting = Instant::now();
-        let mut writer =
-            self.writer.lock().map_err(|_| Error::internal("native writer panicked"))?;
+        let mut writer = self.writer.lock().map_err(|_| Error::internal("Cask writer panicked"))?;
         let elapsed = u64::try_from(waiting.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.profile.waited(Stage::Write, elapsed);
-        work(
-            writer
-                .as_mut()
-                .ok_or_else(|| Error::internal("native writer was already committed"))?,
-        )
+        work(writer.as_mut().ok_or_else(|| Error::internal("Cask writer was already committed"))?)
     }
 
     fn feed(&self, lane: &mut CaskStreamLaneState) -> Result<()> {
@@ -441,9 +436,9 @@ impl PersistedStreamWriter for CaskStreamWriter {
         let writer = self
             .writer
             .lock()
-            .map_err(|_| Error::internal("native writer panicked"))?
+            .map_err(|_| Error::internal("Cask writer panicked"))?
             .take()
-            .ok_or_else(|| Error::internal("native writer was already committed"))?;
+            .ok_or_else(|| Error::internal("Cask writer was already committed"))?;
         writer.finish()?;
         let Some(temporary) = &self.temporary else {
             self.profile.finish();
@@ -650,10 +645,10 @@ impl PersistedDatabaseStore for CaskStore {
         cache: &dyn PersistedPageCache,
     ) -> Result<Box<dyn PendingTextSketches>> {
         let pool = CaskPageCache::from_cache(cache)?;
-        let native = Catalog::open_in(path, pool)?;
+        let cask = Catalog::open_in(path, pool)?;
         let mut stale = Vec::new();
-        for name in native.names() {
-            let reader = native.table(name)?;
+        for name in cask.names() {
+            let reader = cask.table(name)?;
             let grams = !crate::grams::current(&reader);
             let postings = !crate::postings::current(&reader);
             if grams || postings {

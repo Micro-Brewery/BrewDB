@@ -305,7 +305,7 @@ struct PreparedArm {
 /// A `CASE` over text whose every branch is a column or a literal, answered as codes.
 ///
 /// What the general path does with the branches is read their values and write them into a vector of
-/// their own, which for a text column out of a native file decodes a compressed dictionary block per
+/// their own, which for a text column out of a Cask file decodes a compressed dictionary block per
 /// row and then throws the dictionary away. An operator above that has to work with strings even
 /// though every string it sees came out of one dictionary it could have kept.
 ///
@@ -2197,7 +2197,7 @@ fn placed(rows: &[usize]) -> Result<Vec<u32>> {
 /// cannot be.
 ///
 /// Declined per chunk rather than once, because whether a column arrives coded is a fact about the
-/// chunk and not about the expression. The same query reads codes out of a native file and plain
+/// chunk and not about the expression. The same query reads codes out of a Cask file and plain
 /// strings out of rows held in memory, and one file can hand a column over as a dictionary in one
 /// part and as plain data in the next. Everything that declines does so before a code is written, so
 /// the caller starts the general path from nothing rather than from a half filled answer.

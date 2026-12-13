@@ -178,9 +178,9 @@ fn narrow(
         // A `VALUES` list keeps its columns on purpose rather than by omission. The rows are already
         // in the plan, so narrowing one saves reading nothing and would cost a rewrite of every row.
         if let Some((columns, index)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { index, columns, .. }| (columns, index))
+            .map(|logical::TableScan { index, columns, .. }| (columns, index))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::TableFunction>()
@@ -211,10 +211,10 @@ fn narrow(
                 {
                     let matched_relation = plan.node_mut(node);
 
-                    if let Some((columns,)) = if matched_relation.is::<logical::Get>() {
+                    if let Some((columns,)) = if matched_relation.is::<logical::TableScan>() {
                         matched_relation
-                            .downcast_mut::<logical::Get>()
-                            .map(|logical::Get { columns, .. }| (columns,))
+                            .downcast_mut::<logical::TableScan>()
+                            .map(|logical::TableScan { columns, .. }| (columns,))
                     } else {
                         if matched_relation.is::<logical::TableFunction>() {
                             matched_relation
@@ -337,7 +337,7 @@ fn counts(plan: &Plan, call: ExprRef) -> bool {
 /// `*` from a table arrives as an aggregate over `[#0.3 AS UserID]` over the scan. The projection
 /// computes nothing, and it is not free either, because every rule that answers from what a table
 /// stores looks for the aggregate or the filter directly over the scan and finds a projection
-/// there instead. Measured on a ten million row native table on server3, that one query took 0.09
+/// there instead. Measured on a ten million row Cask table on server3, that one query took 0.09
 /// seconds and 10 MiB with the table named directly and 1.10 seconds and 133 MiB through `SELECT *`.
 ///
 /// Such a projection goes, and whatever read its column `i` reads the column its `i`th expression
@@ -450,7 +450,7 @@ fn scanned(plan: &Plan, node: NodeRef) -> bool {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::TableFunction>())
         {
             true
@@ -461,7 +461,7 @@ fn scanned(plan: &Plan, node: NodeRef) -> bool {
                 {
                     let matched_relation = plan.node(input);
 
-                    (matched_relation.is::<logical::Get>())
+                    (matched_relation.is::<logical::TableScan>())
                         || (matched_relation.is::<logical::TableFunction>())
                 }
             }
@@ -569,7 +569,7 @@ fn expressions(plan: &Plan, node: NodeRef, found: &mut Found) {
     {
         let matched_relation = plan.node(node);
 
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::Dummy>())
             || (matched_relation.is::<logical::SetOp>())
             || (matched_relation.is::<logical::CrossProduct>())
@@ -793,8 +793,9 @@ mod tests {
 
     #[test]
     fn a_scan_of_a_column_nobody_reads_loses_it() {
-        let before = "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let before = "Project #1 [#0.0::INTEGER AS a]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after =
+            "Project #1 [#0.0::INTEGER AS a]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -802,23 +803,24 @@ mod tests {
     fn the_columns_that_stay_are_read_from_where_they_moved_to() {
         // The one that can produce a wrong answer rather than a slow one. `c` was column two and is
         // column zero afterwards, and a reader still pointing at two would read off the end.
-        let before = "Project #1 [#0.2::VARCHAR AS c]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::VARCHAR]\n";
-        let after = "Project #1 [#0.0::VARCHAR AS c]\n  Get memory.main.t AS t #0 [c::VARCHAR]\n";
+        let before = "Project #1 [#0.2::VARCHAR AS c]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::VARCHAR]\n";
+        let after =
+            "Project #1 [#0.0::VARCHAR AS c]\n  TableScan memory.main.t AS t #0 [c::VARCHAR]\n";
         assert_eq!(pruned(before), after);
     }
 
     #[test]
     fn a_column_read_only_by_a_filter_is_kept_and_one_read_by_nothing_is_not() {
-        let before = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER]\n";
-        let after = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+        let before = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER]\n";
+        let after = "Project #1 [#0.0::INTEGER AS a]\n  Filter (#0.1::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
     #[test]
     fn counting_the_rows_reads_no_columns_at_all() {
         // What makes `SELECT count(*)` over a Parquet file a read of the footer and nothing else.
-        let before = "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Get memory.main.t AS t #0 []\n";
+        let before = "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 []\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -831,8 +833,8 @@ mod tests {
 
     #[test]
     fn each_side_of_a_join_is_narrowed_to_what_that_side_is_read_for() {
-        let before = "Project #2 [#0.0::INTEGER AS a]\n  Join INNER on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN]\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n    Get memory.main.u AS u #1 [x::INTEGER, y::INTEGER]\n";
-        let after = "Project #2 [#0.0::INTEGER AS a]\n  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n    Get memory.main.t AS t #0 [a::INTEGER]\n    Get memory.main.u AS u #1 [y::INTEGER]\n";
+        let before = "Project #2 [#0.0::INTEGER AS a]\n  Join INNER on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n    TableScan memory.main.u AS u #1 [x::INTEGER, y::INTEGER]\n";
+        let after = "Project #2 [#0.0::INTEGER AS a]\n  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n    TableScan memory.main.u AS u #1 [y::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -840,19 +842,20 @@ mod tests {
     fn a_scan_whose_columns_are_the_answer_is_left_alone() {
         // Nothing above it names a column, and narrowing it would change the result rather than the
         // work. The binder never builds this, and `Plan::parse` does.
-        let text = "Limit 1 offset 0\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let text = "Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
         assert_eq!(pruned(text), text);
     }
 
     #[test]
     fn a_scan_that_is_already_narrow_is_not_touched() {
-        let text = "Project #1 [#0.0::INTEGER AS a]\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let text =
+            "Project #1 [#0.0::INTEGER AS a]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         assert_eq!(pruned(text), text);
     }
 
     #[test]
     fn pruning_twice_is_pruning_once() {
-        let before = "Project #1 [#0.1::VARCHAR AS b]\n  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let before = "Project #1 [#0.1::VARCHAR AS b]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
         let once = pruned(before);
         assert_eq!(pruned(&once), once);
     }
@@ -862,8 +865,8 @@ mod tests {
         // Not the order the query named them in. A reader that had to seek backwards through a
         // Parquet file because the plan asked for column 40 before column 3 would read the same
         // bytes in a worse order.
-        let before = "Project #1 [#0.3::VARCHAR AS d, #0.1::INTEGER AS b]\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER, d::VARCHAR]\n";
-        let after = "Project #1 [#0.1::VARCHAR AS d, #0.0::INTEGER AS b]\n  Get memory.main.t AS t #0 [b::INTEGER, d::VARCHAR]\n";
+        let before = "Project #1 [#0.3::VARCHAR AS d, #0.1::INTEGER AS b]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER, d::VARCHAR]\n";
+        let after = "Project #1 [#0.1::VARCHAR AS d, #0.0::INTEGER AS b]\n  TableScan memory.main.t AS t #0 [b::INTEGER, d::VARCHAR]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -871,8 +874,8 @@ mod tests {
     fn a_column_only_a_sort_key_reads_is_kept() {
         // `ORDER BY` on a column the query does not select. It never reaches the output and it is
         // still read, so the walk has to go through the sort keys and not only the projection.
-        let before = "Project #1 [#0.0::INTEGER AS a]\n  Sort [#0.2::INTEGER DESC NULLS LAST]\n    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER]\n";
-        let after = "Project #1 [#0.0::INTEGER AS a]\n  Sort [#0.1::INTEGER DESC NULLS LAST]\n    Get memory.main.t AS t #0 [a::INTEGER, c::INTEGER]\n";
+        let before = "Project #1 [#0.0::INTEGER AS a]\n  Sort [#0.2::INTEGER DESC NULLS LAST]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::INTEGER]\n";
+        let after = "Project #1 [#0.0::INTEGER AS a]\n  Sort [#0.1::INTEGER DESC NULLS LAST]\n    TableScan memory.main.t AS t #0 [a::INTEGER, c::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -880,8 +883,8 @@ mod tests {
     fn a_column_buried_inside_an_expression_is_found_the_same_as_a_bare_one() {
         // The leaves are what count, however many layers of function call and CASE are on top of
         // them, which is what makes the expression walk recursive rather than a look at the roots.
-        let before = "Project #1 [upper(CASE WHEN (#0.2::INTEGER > 3::INTEGER)::BOOLEAN THEN #0.0::VARCHAR ELSE ''::VARCHAR END::VARCHAR)::VARCHAR AS a]\n  Get memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR, c::INTEGER]\n";
-        let after = "Project #1 [upper(CASE WHEN (#0.1::INTEGER > 3::INTEGER)::BOOLEAN THEN #0.0::VARCHAR ELSE ''::VARCHAR END::VARCHAR)::VARCHAR AS a]\n  Get memory.main.t AS t #0 [a::VARCHAR, c::INTEGER]\n";
+        let before = "Project #1 [upper(CASE WHEN (#0.2::INTEGER > 3::INTEGER)::BOOLEAN THEN #0.0::VARCHAR ELSE ''::VARCHAR END::VARCHAR)::VARCHAR AS a]\n  TableScan memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR, c::INTEGER]\n";
+        let after = "Project #1 [upper(CASE WHEN (#0.1::INTEGER > 3::INTEGER)::BOOLEAN THEN #0.0::VARCHAR ELSE ''::VARCHAR END::VARCHAR)::VARCHAR AS a]\n  TableScan memory.main.t AS t #0 [a::VARCHAR, c::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -890,8 +893,8 @@ mod tests {
         // The shape a view arrives in, and the one narrowing scans alone does nothing for. The
         // inner projection is the view's `SELECT *`, and until it loses `a` and `c` the scan under
         // it has to keep them, because the projection reads them.
-        let before = "Project #2 [#1.1::VARCHAR AS b]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b, #0.2::INTEGER AS c]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::INTEGER]\n";
-        let after = "Project #2 [#1.0::VARCHAR AS b]\n  Project #1 [#0.0::VARCHAR AS b]\n    Get memory.main.t AS t #0 [b::VARCHAR]\n";
+        let before = "Project #2 [#1.1::VARCHAR AS b]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b, #0.2::INTEGER AS c]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::INTEGER]\n";
+        let after = "Project #2 [#1.0::VARCHAR AS b]\n  Project #1 [#0.0::VARCHAR AS b]\n    TableScan memory.main.t AS t #0 [b::VARCHAR]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -899,14 +902,14 @@ mod tests {
     fn counting_the_rows_through_a_projection_reads_no_columns_either() {
         // `SELECT count(*) FROM hits` where `hits` is a view over the file. Measured on the real
         // ClickBench partition on server2, this is 3.39 seconds before and 0.009 seconds after.
-        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Project #1 []\n    Get memory.main.t AS t #0 []\n";
+        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Project #1 []\n    TableScan memory.main.t AS t #0 []\n";
         assert_eq!(pruned(before), after);
     }
 
     #[test]
     fn pruning_a_projection_twice_is_pruning_it_once() {
-        let before = "Project #2 [#1.1::VARCHAR AS b]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let before = "Project #2 [#1.1::VARCHAR AS b]\n  Project #1 [#0.0::INTEGER AS a, #0.1::VARCHAR AS b]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
         let once = pruned(before);
         assert_eq!(pruned(&once), once);
     }
@@ -916,7 +919,7 @@ mod tests {
         // A set operation lines its sides up by position and nothing binds to either side's index,
         // so a pass that went by what is bound would narrow both of them to nothing and answer a
         // `UNION ALL` with no columns at all.
-        let text = "Aggregate #3 groups=[] aggregates=[count_star()::BIGINT]\n  SetOp UNION ALL #2\n    Get memory.main.t AS t #0 [a::INTEGER]\n    Get memory.main.u AS u #1 [x::INTEGER]\n";
+        let text = "Aggregate #3 groups=[] aggregates=[count_star()::BIGINT]\n  SetOp UNION ALL #2\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n    TableScan memory.main.u AS u #1 [x::INTEGER]\n";
         assert_eq!(pruned(text), text);
     }
 
@@ -927,8 +930,8 @@ mod tests {
         // Narrowed to what is bound above, the projection loses `b`, and an operator deduplicating
         // rows with no columns in them returns one row for any input that had any, which turns the
         // count into 1 on every table in the world.
-        let text = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Distinct on=[]\n    Project #1 [#0.1::VARCHAR AS b]\n      Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Distinct on=[]\n    Project #1 [#0.0::VARCHAR AS b]\n      Get memory.main.t AS t #0 [b::VARCHAR]\n";
+        let text = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Distinct on=[]\n    Project #1 [#0.1::VARCHAR AS b]\n      TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Distinct on=[]\n    Project #1 [#0.0::VARCHAR AS b]\n      TableScan memory.main.t AS t #0 [b::VARCHAR]\n";
         assert_eq!(pruned(text), after);
     }
 
@@ -936,8 +939,8 @@ mod tests {
     fn a_distinct_on_named_columns_narrows_underneath_like_anything_else() {
         // `DISTINCT ON` binds to what it reads, so the ordinary rule applies and `c` goes. The two
         // cases are the same node and they have to be told apart by whether the list is empty.
-        let before = "Project #2 [#1.0::VARCHAR AS b]\n  Distinct on=[#1.0::VARCHAR]\n    Project #1 [#0.1::VARCHAR AS b, #0.2::INTEGER AS c]\n      Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::INTEGER]\n";
-        let after = "Project #2 [#1.0::VARCHAR AS b]\n  Distinct on=[#1.0::VARCHAR]\n    Project #1 [#0.0::VARCHAR AS b]\n      Get memory.main.t AS t #0 [b::VARCHAR]\n";
+        let before = "Project #2 [#1.0::VARCHAR AS b]\n  Distinct on=[#1.0::VARCHAR]\n    Project #1 [#0.1::VARCHAR AS b, #0.2::INTEGER AS c]\n      TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR, c::INTEGER]\n";
+        let after = "Project #2 [#1.0::VARCHAR AS b]\n  Distinct on=[#1.0::VARCHAR]\n    Project #1 [#0.0::VARCHAR AS b]\n      TableScan memory.main.t AS t #0 [b::VARCHAR]\n";
         assert_eq!(pruned(before), after);
     }
 
@@ -945,30 +948,30 @@ mod tests {
     fn an_aggregate_call_nothing_reads_is_not_computed() {
         // `SELECT count(*) FROM (SELECT a, list(b) FROM t GROUP BY a)`. The list goes, and with it
         // the only reason to read `b` at all.
-        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[list(#0.1::VARCHAR)::VARCHAR[]]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[list(#0.1::VARCHAR)::VARCHAR[]]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         assert_eq!(pruned(before), after);
     }
 
     #[test]
     fn the_aggregate_calls_that_stay_are_read_from_where_they_moved_to() {
-        let before = "Project #2 [#1.0::INTEGER AS a, #1.2::BIGINT AS n]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[list(#0.1::VARCHAR)::VARCHAR[], count(#0.1::VARCHAR)::BIGINT]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Project #2 [#1.0::INTEGER AS a, #1.1::BIGINT AS n]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(#0.1::VARCHAR)::BIGINT]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let before = "Project #2 [#1.0::INTEGER AS a, #1.2::BIGINT AS n]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[list(#0.1::VARCHAR)::VARCHAR[], count(#0.1::VARCHAR)::BIGINT]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Project #2 [#1.0::INTEGER AS a, #1.1::BIGINT AS n]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(#0.1::VARCHAR)::BIGINT]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
         assert_eq!(pruned(before), after);
     }
 
     #[test]
     fn a_group_key_nothing_reads_is_kept() {
         // Dropping `a` would make one group of every row and answer 1.
-        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         assert_eq!(pruned(before), before);
     }
 
     #[test]
     fn an_ungrouped_aggregate_nothing_reads_is_left_one_count() {
         // It still produces its one row, and a row has to be held in something.
-        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, list(#0.1::VARCHAR)::VARCHAR[]]\n    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
-        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n    Get memory.main.t AS t #0 []\n";
+        let before = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, list(#0.1::VARCHAR)::VARCHAR[]]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]\n";
+        let after = "Aggregate #2 groups=[] aggregates=[count_star()::BIGINT]\n  Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n    TableScan memory.main.t AS t #0 []\n";
         assert_eq!(pruned(before), after);
         assert_eq!(pruned(after), after);
     }

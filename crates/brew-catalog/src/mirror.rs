@@ -1,6 +1,6 @@
-//! Native mirrors of Parquet files, held beside the schemas rather than in them.
+//! Cask mirrors of Parquet files, held beside the schemas rather than in them.
 //!
-//! A mirror is a native table holding exactly what `read_parquet` returns for one file, and the
+//! A mirror is a Cask table holding exactly what `read_parquet` returns for one file, and the
 //! binder reads it in place of the file when the file has not changed since the mirror was made.
 //! `docs/specs/storage/09-external-files-and-mirrors.md` defines validity. This is the catalog half
 //! the binder needs: which files have one, and whether the file is still the file it was made from.

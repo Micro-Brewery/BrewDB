@@ -599,7 +599,7 @@ fn fan_out<T: Send>(
                     loop {
                         let taken = queue
                             .lock()
-                            .map_err(|_| Error::internal("a native encode worker panicked"))?
+                            .map_err(|_| Error::internal("a Cask encode worker panicked"))?
                             .pop();
                         let Some(index) = taken else { break };
                         mine.push((index, work(index)?));
@@ -610,7 +610,7 @@ fn fan_out<T: Send>(
             .collect::<Vec<_>>()
             .into_iter()
             .map(|handle| {
-                handle.join().map_err(|_| Error::internal("a native encode worker panicked"))?
+                handle.join().map_err(|_| Error::internal("a Cask encode worker panicked"))?
             })
             .collect::<Result<Vec<Vec<_>>>>()
     })?;
@@ -752,7 +752,7 @@ impl Preparer {
         fan_out(jobs, share.0, self.profile.as_deref(), |index| {
             let mut growing = columns[index]
                 .lock()
-                .map_err(|_| Error::internal("a native encode worker panicked"))?;
+                .map_err(|_| Error::internal("a Cask encode worker panicked"))?;
             let Growing { body, gather } = &mut *growing;
             if matches!(body, Body::Coded(..)) && !self.coded[index].load(Atomic::Relaxed) {
                 body.plain()?;
@@ -800,7 +800,7 @@ impl Preparer {
             .map(|(index, growing)| {
                 let Growing { body, gather } = growing
                     .into_inner()
-                    .map_err(|_| Error::internal("a native encode worker panicked"))?;
+                    .map_err(|_| Error::internal("a Cask encode worker panicked"))?;
                 let column = match body {
                     Body::Coded(mut local, _) => {
                         local.done();

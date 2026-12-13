@@ -405,7 +405,7 @@ fn io(error: std::io::Error) -> Error {
 }
 
 fn invalid(message: &str) -> Error {
-    Error::invalid_input(format!("invalid brew native file: {message}"))
+    Error::invalid_input(format!("invalid brew Cask file: {message}"))
 }
 
 /// Adds a sequence of byte counts without an overflow the caller has to think about.

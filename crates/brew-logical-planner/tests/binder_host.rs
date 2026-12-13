@@ -140,7 +140,7 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
         panic!("expected Bound::Query");
     };
     plan.validate()?;
-    assert!(plan.to_string().contains("Get memory.main.items"), "{plan}");
+    assert!(plan.to_string().contains("TableScan memory.main.items"), "{plan}");
     Ok(())
 }
 

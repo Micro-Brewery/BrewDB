@@ -35,7 +35,7 @@ fn size(path: &str) -> u64 {
 
 /// A committed table `c` of twenty thousand rows and an empty table for each of `empty`.
 fn schema(path: &str, empty: &[&str]) {
-    let database = Database::open(path).expect("a file name starts a native database");
+    let database = Database::open(path).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE c (id INTEGER, s VARCHAR)").expect("creates c");
     database
         .execute("INSERT INTO c SELECT range::INTEGER, 'c' || (range * 7919) FROM range(20000)")

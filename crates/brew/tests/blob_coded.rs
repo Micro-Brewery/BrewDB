@@ -44,7 +44,7 @@ fn a_blob_column_is_coded_in_the_file_and_reads_back_as_the_rows_it_was_given() 
     assert_eq!(expected[1], vec![vec![Value::BigInt(1385)]], "the filter finds its rows");
 
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute(&format!("CREATE TABLE t AS {ROWS}")).expect("loads");
         database.execute("CHECKPOINT").expect("commits");
         for (sql, expected) in QUERIES.iter().zip(&expected) {
@@ -92,7 +92,7 @@ fn a_blob_column_with_too_many_values_for_a_dictionary_still_reads_back_as_it_we
     let expected = queries.iter().map(|sql| rows(&memory, sql)).collect::<Vec<_>>();
     assert_eq!(expected[2], vec![vec![Value::BigInt(123)]], "the filter finds its row");
 
-    let database = Database::open(name).expect("a file name starts a native database");
+    let database = Database::open(name).expect("a file name starts a Cask database");
     database.execute(&format!("CREATE TABLE t AS {load}")).expect("loads");
     database.execute("CHECKPOINT").expect("commits");
     drop(database);

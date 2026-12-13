@@ -37,7 +37,7 @@ pub use crate::rt::abi::StateHeader;
 /// Where a pipeline's rows come from.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
-    /// A base table, by its `Get` node.
+    /// A base table, by its `TableScan` node.
     Scan {
         /// The node in the original plan.
         node: NodeRef,
@@ -760,7 +760,7 @@ mod tests {
             "  Project #2 [#1.0::VARCHAR AS SearchPhrase, #1.1::BIGINT AS c]\n",
             "    Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]\n",
             "      Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-            "        Get memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]\n",
+            "        TableScan memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]\n",
         ));
         assert_eq!(g.stages.len(), 2, "{g}");
         let Stage::Pipeline(agg) = &g.stages[0] else { panic!("{g}") };
@@ -779,7 +779,7 @@ mod tests {
         let g = graph(concat!(
             "Project #2 [#1.0::BIGINT AS revenue]\n",
             "  Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n",
-            "    Get memory.main.a AS a #0 [x::INTEGER]\n",
+            "    TableScan memory.main.a AS a #0 [x::INTEGER]\n",
         ));
         assert_eq!(g.stages.len(), 1, "{g}");
         assert_eq!(g.columns()[0].name, "revenue");
@@ -790,7 +790,7 @@ mod tests {
         let g = graph(concat!(
             "Filter (#1.0::INTEGER > 3::INTEGER)::BOOLEAN\n",
             "  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n",
-            "    Get memory.main.a AS a #0 [x::INTEGER]\n",
+            "    TableScan memory.main.a AS a #0 [x::INTEGER]\n",
         ));
         let Stage::Pipeline(p) = &g.stages[0] else { panic!("{g}") };
         assert_eq!(p.steps(), [Step::Init, Step::Body]);
@@ -807,8 +807,8 @@ mod tests {
             "Aggregate #3 groups=[] aggregates=[count_star()::BIGINT]\n",
             "  Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN\n",
             "    Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "      Get memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
-            "      Get memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
+            "      TableScan memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
+            "      TableScan memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
         ));
         assert_eq!(g.stages.len(), 2, "{g}");
         let Stage::Pipeline(build) = &g.stages[0] else { panic!("{g}") };
@@ -836,8 +836,8 @@ mod tests {
             "Aggregate #3 groups=[] aggregates=[sum(#0.1::INTEGER)::BIGINT]\n",
             "  Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, ",
             "(#0.1::INTEGER <> #1.1::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
-            "    Get memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
+            "    TableScan memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
+            "    TableScan memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
         ));
         let Stage::Pipeline(probe) = &g.stages[1] else { panic!("{g}") };
         let [Op::Probe(p)] = &probe.ops[..] else { panic!("{g}") };
@@ -847,8 +847,8 @@ mod tests {
 
         let g = graph(concat!(
             "Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER, y::INTEGER]\n",
         ));
         let Stage::Pipeline(build) = &g.stages[0] else { panic!("{g}") };
         assert!(matches!(&build.sink, Sink::Build { payload, .. } if payload.is_empty()), "{g}");
@@ -862,8 +862,8 @@ mod tests {
         let g = graph(concat!(
             "Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, ",
             "(#0.1::INTEGER <> #1.1::INTEGER)::BOOLEAN] build=left\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER, y::INTEGER, z::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER, y::INTEGER, z::INTEGER]\n",
         ));
         assert_eq!(g.stages.len(), 3, "{g}");
         let Stage::Pipeline(build) = &g.stages[0] else { panic!("{g}") };
@@ -889,8 +889,8 @@ mod tests {
     fn a_join_that_builds_on_its_left_keeps_the_columns_in_order() {
         let g = graph(concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, x::VARCHAR]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, x::VARCHAR]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         let Stage::Pipeline(probe) = &g.stages[1] else { panic!("{g}") };
         assert!(matches!(&probe.source, Source::Scan { table, .. } if table.ends_with(".r")));

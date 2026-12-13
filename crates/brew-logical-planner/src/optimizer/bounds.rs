@@ -100,13 +100,13 @@ pub struct Moved {
 /// conjunct to read left the whole predicate running above the scan for the sake of a shortcut that
 /// would not have fired on it anyway.
 ///
-/// Only [`crate::plan::Get`]. A `read_parquet` wants the same thing and reads its rows through a different
+/// Only [`crate::plan::TableScan`]. A `read_parquet` wants the same thing and reads its rows through a different
 /// loop, so it is its own piece of work rather than a second arm here.
 #[must_use]
 pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<Moved> {
     let logical::Filter { input, predicate } =
         (plan.node(filter)).downcast_ref::<logical::Filter>().copied()?;
-    if !{ (plan.node(input)).is::<logical::Get>() } {
+    if !{ (plan.node(input)).is::<logical::TableScan>() } {
         return None;
     }
     let index = scanned(plan, input)?;
@@ -210,8 +210,8 @@ pub fn scanned(plan: &Plan, node: crate::plan::NodeRef) -> Option<u32> {
                     == Some(brew_functions::TableFunction::ReadParquet))
                 .then_some(index)
             }
-        } else if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        } else if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             Some(index)
         } else {
@@ -313,8 +313,9 @@ mod tests {
 
     /// The tests a filter over a one column scan reads as, with the filter written as text.
     fn read(predicate: &str) -> Vec<super::Test> {
-        let text =
-            format!("Filter {predicate}\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n");
+        let text = format!(
+            "Filter {predicate}\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n"
+        );
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         let Some(logical::Filter { input, predicate }) =
@@ -381,7 +382,7 @@ mod tests {
 
     #[test]
     fn a_node_that_is_not_a_scan_has_no_bounds_to_ask_about() {
-        let text = "Filter (#0.0::INTEGER < 5::INTEGER)::BOOLEAN\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let text = "Filter (#0.0::INTEGER < 5::INTEGER)::BOOLEAN\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let plan = Plan::parse(text).expect("parses");
         let Some(logical::Filter { input, predicate }) =
             (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
@@ -395,12 +396,12 @@ mod tests {
     /// predicate reading as tests does not stop the comparison beside it.
     #[test]
     fn each_conjunct_of_a_moved_filter_reads_as_tests_of_its_own() {
-        let text = "Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER <> 9::INTEGER)::BOOLEAN)::BOOLEAN\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+        let text = "Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER <> 9::INTEGER)::BOOLEAN)::BOOLEAN\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         let plan = Plan::parse(text).expect("parses");
         let moved = super::into_scan(&plan, plan.root()).expect("a filter over a stored table");
         assert!(!moved.whole);
         assert_eq!(moved.conjuncts, vec![Some(vec![test(0, Op::Greater, 1)]), None]);
-        let one = "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  Get memory.main.t AS t #0 [a::INTEGER]\n";
+        let one = "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let plan = Plan::parse(one).expect("parses");
         let moved = super::into_scan(&plan, plan.root()).expect("a filter over a stored table");
         assert!(moved.whole && moved.conjuncts.is_empty(), "no `AND`, nothing to split");
@@ -409,7 +410,7 @@ mod tests {
     /// The needles a filter over a two column string scan reads as, with the filter written as text.
     fn needled(predicate: &str) -> Vec<(usize, Vec<u8>)> {
         let text = format!(
-            "Filter {predicate}\n  Get memory.main.t AS t #0 [URL::VARCHAR, Title::VARCHAR]\n"
+            "Filter {predicate}\n  TableScan memory.main.t AS t #0 [URL::VARCHAR, Title::VARCHAR]\n"
         );
         let plan =
             Plan::parse(&text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));

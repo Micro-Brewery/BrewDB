@@ -7,7 +7,7 @@
 //! into a build failure rather than a habit.
 
 //! [`MemoryTable`] and the hot/frozen stripe, delete-vector and undo structures define row storage
-//! and visibility primitives. `brew-native` owns persistent pages and directories. Their current
+//! and visibility primitives. `brew-storage-cask` owns persistent pages and directories. Their current
 //! contracts are consolidated in `docs/specs/storage/00-README.md`.
 
 pub mod arena;

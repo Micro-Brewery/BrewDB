@@ -1135,16 +1135,16 @@ mod tests {
                 "Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, ",
                 "(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  CrossProduct\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.t AS t #0 [a::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::BIGINT]\n",
                 "  Join INNER on=[(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )
         );
     }
@@ -1155,10 +1155,10 @@ mod tests {
         // so the plan is kept rather than rebuilt into the same shape with different node numbers.
         let text = concat!(
             "Join INNER on=[(#3.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "  Get memory.main.w AS w #3 [d::BIGINT]\n",
+            "  TableScan memory.main.w AS w #3 [d::BIGINT]\n",
             "  Join INNER on=[(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "    Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1171,9 +1171,9 @@ mod tests {
             "Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, ",
             "(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  CrossProduct\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "    Get memory.main.x AS x #2 [c::BIGINT]\n",
-            "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.x AS x #2 [c::BIGINT]\n",
+            "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1186,9 +1186,9 @@ mod tests {
             "Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, ",
             "(#2.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  CrossProduct\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-            "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+            "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1201,9 +1201,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
             "  Join LEFT on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-            "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+            "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1225,19 +1225,19 @@ mod tests {
                 "  Join INNER on=[(#3.0::BIGINT = #0.0::BIGINT)::BOOLEAN, ",
                 "(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "    CrossProduct\n",
-                "      Get memory.main.w AS w #3 [d::BIGINT]\n",
-                "      Get memory.main.u AS u #1 [b::BIGINT]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT, e::BIGINT, f::BIGINT]\n",
-                "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "      TableScan memory.main.w AS w #3 [d::BIGINT]\n",
+                "      TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT, e::BIGINT, f::BIGINT]\n",
+                "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#3.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.w AS w #3 [d::BIGINT]\n",
+                "  TableScan memory.main.w AS w #3 [d::BIGINT]\n",
                 "  Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
                 "    Join INNER on=[(#0.2::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.t AS t #0 [a::BIGINT, e::BIGINT, f::BIGINT]\n",
-                "      Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "      TableScan memory.main.t AS t #0 [a::BIGINT, e::BIGINT, f::BIGINT]\n",
+                "      TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )
         );
     }
@@ -1252,16 +1252,16 @@ mod tests {
             ordered(concat!(
                 "CrossProduct\n",
                 "  CrossProduct\n",
-                "    Get memory.main.w AS w #3 [d::BIGINT]\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.w AS w #3 [d::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )),
             concat!(
                 "CrossProduct\n",
-                "  Get memory.main.w AS w #3 [d::BIGINT]\n",
+                "  TableScan memory.main.w AS w #3 [d::BIGINT]\n",
                 "  CrossProduct\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )
         );
     }
@@ -1274,9 +1274,9 @@ mod tests {
         let text = concat!(
             "CrossProduct\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1291,9 +1291,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::BIGINT = #3.1::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "    Get memory.main.w AS w #3 [d::BIGINT, e::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.w AS w #3 [d::BIGINT, e::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [a::BIGINT]\n",
         );
         // Nobody counted anything, so the pass has nothing to say and the region stays as written.
         assert_eq!(ordered(text), text);
@@ -1303,10 +1303,10 @@ mod tests {
             counted(text, &[("u", "b", 2), ("w", "d", 2), ("t", "a", 1000), ("w", "e", 100_000)]),
             concat!(
                 "Join INNER on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
-                "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #3.1::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.w AS w #3 [d::BIGINT, e::BIGINT]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.w AS w #3 [d::BIGINT, e::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
             )
         );
     }
@@ -1319,17 +1319,17 @@ mod tests {
                 "  Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN, ",
                 "(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "    CrossProduct\n",
-                "      Get memory.main.t AS t #0 [a::BIGINT]\n",
-                "      Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "      TableScan memory.main.t AS t #0 [a::BIGINT]\n",
+                "      TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )),
             concat!(
                 "Project #4 [#0.0::BIGINT AS a]\n",
                 "  Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [a::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::BIGINT]\n",
                 "    Join INNER on=[(#1.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "      Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "      Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "      TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "      TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )
         );
     }
@@ -1346,18 +1346,18 @@ mod tests {
             ordered(concat!(
                 "Join INNER on=[(#0.1::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
-                "    Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "    TableScan memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
+                "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
                 "  Filter (#2.0::BIGINT = 3::BIGINT)::BOOLEAN\n",
-                "    Get memory.main.v AS v #2 [c::BIGINT]\n",
+                "    TableScan memory.main.v AS v #2 [c::BIGINT]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.1::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
-                "    Get memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
+                "    TableScan memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
                 "    Filter (#2.0::BIGINT = 3::BIGINT)::BOOLEAN\n",
-                "      Get memory.main.v AS v #2 [c::BIGINT]\n",
-                "  Get memory.main.u AS u #1 [b::BIGINT]\n",
+                "      TableScan memory.main.v AS v #2 [c::BIGINT]\n",
+                "  TableScan memory.main.u AS u #1 [b::BIGINT]\n",
             )
         );
     }
@@ -1370,9 +1370,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.1::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "  Get memory.main.v AS v #2 [c::BIGINT]\n",
+            "    TableScan memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "  TableScan memory.main.v AS v #2 [c::BIGINT]\n",
         );
         assert_eq!(ordered(text), text);
     }
@@ -1387,10 +1387,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#1.0::BIGINT = #0.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.w AS w #0 [d::BIGINT]\n",
+            "    TableScan memory.main.w AS w #0 [d::BIGINT]\n",
             "    Filter (#1.1::BIGINT = 3::BIGINT)::BOOLEAN\n",
-            "      Get memory.main.u AS u #1 [b::BIGINT, r::BIGINT]\n",
-            "  Get memory.main.t AS t #2 [a::BIGINT]\n",
+            "      TableScan memory.main.u AS u #1 [b::BIGINT, r::BIGINT]\n",
+            "  TableScan memory.main.t AS t #2 [a::BIGINT]\n",
         );
         let columns = [("w", "d", 10), ("u", "b", 10), ("u", "r", 10), ("t", "a", 10)];
         let ordered = counted(text, &columns);
@@ -1411,9 +1411,9 @@ mod tests {
             "(#2.1::BIGINT = #1.1::BIGINT)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
             "    Filter (#0.1::VARCHAR = 'keep'::VARCHAR)::BOOLEAN\n",
-            "      Get memory.main.part AS part #0 [pk::BIGINT, label::VARCHAR]\n",
-            "    Get memory.main.fact AS fact #1 [pk::BIGINT, sk::BIGINT]\n",
-            "  Get memory.main.pairs AS pairs #2 [pk::BIGINT, sk::BIGINT]\n",
+            "      TableScan memory.main.part AS part #0 [pk::BIGINT, label::VARCHAR]\n",
+            "    TableScan memory.main.fact AS fact #1 [pk::BIGINT, sk::BIGINT]\n",
+            "  TableScan memory.main.pairs AS pairs #2 [pk::BIGINT, sk::BIGINT]\n",
         );
         let mut facts = Facts::new();
         for (table, rows) in [("part", 10_000), ("fact", 300_000), ("pairs", 40_000)] {
@@ -1455,10 +1455,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::BIGINT = #2.0::BIGINT)::BOOLEAN, ",
             "(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "  Get memory.main.w AS w #0 [d::BIGINT]\n",
+            "  TableScan memory.main.w AS w #0 [d::BIGINT]\n",
             "  Join INNER on=[(#2.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.u AS u #1 [b::BIGINT]\n",
-            "    Get memory.main.t AS t #2 [a::BIGINT]\n",
+            "    TableScan memory.main.u AS u #1 [b::BIGINT]\n",
+            "    TableScan memory.main.t AS t #2 [a::BIGINT]\n",
         );
         let ordered = ordered(text);
         assert_eq!(ordered.matches(" = ").count(), 2, "{ordered}");
@@ -1470,8 +1470,8 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN, ",
             "(#0.1::BIGINT = #1.1::BIGINT)::BOOLEAN]\n",
-            "  Get memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
-            "  Get memory.main.u AS u #1 [b::BIGINT, c::BIGINT]\n",
+            "  TableScan memory.main.w AS w #0 [d::BIGINT, e::BIGINT]\n",
+            "  TableScan memory.main.u AS u #1 [b::BIGINT, c::BIGINT]\n",
         );
         let ordered = ordered(text);
         assert_eq!(ordered.matches(" = ").count(), 2, "{ordered}");

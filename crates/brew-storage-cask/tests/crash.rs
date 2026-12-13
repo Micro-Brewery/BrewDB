@@ -143,7 +143,7 @@ fn crashes(fs: &SimFilesystem) -> Vec<Crash> {
 }
 
 fn scratch(worker: usize) -> PathBuf {
-    std::env::temp_dir().join(format!("brew-native-crash-{}-{worker}.brew", std::process::id()))
+    std::env::temp_dir().join(format!("brew-cask-crash-{}-{worker}.brew", std::process::id()))
 }
 
 /// Fails the load at every call in `indices` and checks what each crash leaves, answering how

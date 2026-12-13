@@ -41,7 +41,7 @@ impl Pair {
         }
         let name = path.to_str().expect("a UTF-8 temporary path");
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             for sql in tables {
                 writing.execute(sql).expect("the file table is made");
             }
@@ -88,7 +88,8 @@ impl Pair {
             .flatten()
             .map(|value| value.to_string())
             .collect::<String>();
-        let scan = plan.lines().find(|line| line.trim_start().starts_with("Get ")).expect("a scan");
+        let scan =
+            plan.lines().find(|line| line.trim_start().starts_with("TableScan ")).expect("a scan");
         scan.ends_with("[0 rows, 0s wall]")
     }
 }

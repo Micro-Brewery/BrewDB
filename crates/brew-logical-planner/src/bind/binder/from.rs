@@ -576,7 +576,7 @@ impl<'a> Binder<'a> {
             let names = [resolved.catalog.as_str(), &resolved.schema, &resolved.table];
             self.plan.note_table(index, names, self.want_ascending);
         }
-        let node = self.add_node(logical::Get {
+        let node = self.add_node(logical::TableScan {
             catalog: catalog_name,
             schema,
             table: table_name,
@@ -619,8 +619,8 @@ impl<'a> Binder<'a> {
     /// Has the scan `node` produce its row number, as the column after its last, once a `rowid`
     /// reads it.
     pub(crate) fn number_scan(&mut self, node: NodeRef) {
-        let Some(logical::Get { columns, .. }) =
-            (self.plan.node(node)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { columns, .. }) =
+            (self.plan.node(node)).downcast_ref::<logical::TableScan>().copied()
         else {
             return;
         };
@@ -630,8 +630,8 @@ impl<'a> Binder<'a> {
         }
         fields.push(Field::required(FILE_ROW_NUMBER.to_string(), LogicalType::BigInt));
         let widened = self.plan.add_fields(&fields);
-        if let Some(logical::Get { columns, .. }) =
-            (self.plan.node_mut(node)).downcast_mut::<logical::Get>()
+        if let Some(logical::TableScan { columns, .. }) =
+            (self.plan.node_mut(node)).downcast_mut::<logical::TableScan>()
         {
             *columns = widened;
         }

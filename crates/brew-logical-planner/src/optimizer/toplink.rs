@@ -230,8 +230,8 @@ mod tests {
         "TopN 3 offset 2 [#2.0::BIGINT DESC NULLS LAST]\n",
         "  Project #2 [#0.2::BIGINT AS total, #1.1::VARCHAR AS name]\n",
         "    Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-        "      Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
-        "      Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
+        "      TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
+        "      TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
     );
 
     #[test]
@@ -243,8 +243,8 @@ mod tests {
                 "  Project #2 [#0.2::BIGINT AS total, #1.1::VARCHAR AS name]\n",
                 "    Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
                 "      TopN 5 offset 0 [#0.2::BIGINT DESC NULLS LAST]\n",
-                "        Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
-                "      Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
+                "        TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
+                "      TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
             )
         );
     }
@@ -276,9 +276,9 @@ mod tests {
             "TopN 3 offset 0 [#2.0::BIGINT DESC NULLS LAST]\n",
             "  Project #2 [#0.2::BIGINT AS total, #1.1::VARCHAR AS name]\n",
             "    Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
+            "      TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
             "      Filter (#1.0::BIGINT > 5::BIGINT)::BOOLEAN\n",
-            "        Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
+            "        TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
         );
         assert_eq!(rewritten(text, &context(verified())), text);
     }
@@ -289,8 +289,8 @@ mod tests {
             "TopN 3 offset 0 [#0.2::BIGINT DESC NULLS LAST]\n",
             "  Filter (#1.1::VARCHAR = 'x'::VARCHAR)::BOOLEAN\n",
             "    Join INNER on=[(#0.1::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "      Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
-            "      Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
+            "      TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
+            "      TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
         );
         assert_eq!(rewritten(text, &context(verified())), text);
     }
@@ -302,9 +302,9 @@ mod tests {
         let text = concat!(
             "TopN 20 offset 0 [#3.1::HUGEINT DESC NULLS LAST]\n",
             "  Join INNER on=[(#1.0::BIGINT = #3.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
+            "    TableScan memory.main.customer AS customer #1 [c_custkey::BIGINT, c_name::VARCHAR]\n",
             "    Aggregate #3 groups=[#0.1::BIGINT] aggregates=[sum(#0.2::BIGINT)::HUGEINT]\n",
-            "      Get memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
+            "      TableScan memory.main.orders AS orders #0 [o_orderkey::BIGINT, o_custkey::BIGINT, o_total::BIGINT]\n",
         );
         let done = rewritten(text, &context(verified()));
         assert!(

@@ -21,7 +21,7 @@ const FIXED_HEADER: usize = 8 + 2 + 2 + 8 + 2 + 4 + 1;
 const PAGE_HEADER: usize = 4 + 4 + 8 + 8;
 const RUN_HEADER: usize = 8 + 4;
 
-/// Attach a row-preserving run projection to an existing native table.
+/// Attach a row-preserving run projection to an existing Cask table.
 ///
 /// The builder retains every source row's covered value and multiplicity. Consecutive equal
 /// order values share their eight-byte order value, and uniform covered runs use lossless
@@ -730,7 +730,7 @@ mod tests {
             Field::required("user", LogicalType::BigInt),
             Field::required("region", LogicalType::Integer),
         ];
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         for (users, regions) in [
             (vec![9_i64, 2, 9, 1], vec![7_i32, 1, 7, 2]),
             (vec![2_i64, 2, 5, 9, 5, 8, 8], vec![2_i32, 2, 1, 1, 2, 1, 1]),
@@ -744,7 +744,7 @@ mod tests {
             .expect("matching columns");
             writer.append(&chunk).expect("append rows");
         }
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         build_run_projection(&path, "events", "user", "region").expect("build run projection");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         assert!(reader.table().sections().iter().any(|section| {
@@ -832,9 +832,9 @@ mod tests {
             Vector::from_values(LogicalType::Integer, &regions).expect("regions"),
         ])
         .expect("matching columns");
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         writer.append(&chunk).expect("append rows");
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         build_run_projection(&path, "events", "user", "region").expect("build run projection");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         let expected = (0..300).map(|region| (region, 1)).collect::<Vec<_>>();
@@ -854,7 +854,7 @@ mod tests {
             Field::required("user", LogicalType::BigInt),
             Field::required("region", LogicalType::Integer),
         ];
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         for batch in 0..150 {
             let users = (0..1000)
                 .map(|row| Value::BigInt(i64::from(batch * 500 + row / 2)))
@@ -870,7 +870,7 @@ mod tests {
                 )
                 .expect("append rows");
         }
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         build_run_projection(&path, "events", "user", "region").expect("build run projection");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         let scan = reader.run_projection_scan(0, 1).expect("open projection").expect("projection");
@@ -900,11 +900,11 @@ mod tests {
             Vector::from_values(LogicalType::Integer, &regions).expect("regions"),
         ])
         .expect("matching columns");
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         for _ in 0..150 {
             writer.append(&chunk).expect("append rows");
         }
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         build_run_projection(&path, "events", "user", "region").expect("build run projection");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         assert!(reader.table().sections().iter().any(|section| {

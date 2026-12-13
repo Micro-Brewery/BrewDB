@@ -199,7 +199,7 @@ pub trait Sink: Send + Sync + fmt::Debug {
 
     /// How many rows this sink would like one morsel to hold, or zero for no preference.
     ///
-    /// A sink that pays for every morsel boundary says so here. A load into a native file writes a
+    /// A sink that pays for every morsel boundary says so here. A load into a Cask file writes a
     /// stripe per morsel at the least, one at a time behind the writer's lock, so a Parquet file of
     /// eight thousand row groups loads as eight thousand row stripes unless the scan gathers them.
     /// A query has no such cost and gathering only takes threads away from it, so the default is no.

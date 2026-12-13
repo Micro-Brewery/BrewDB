@@ -21,7 +21,7 @@
 //! allowed to do what nothing above it is.
 //!
 //! It is also why the cutoff cannot travel the way a pushed down filter travels.
-//! [`crate::scan::source::NativeScanCursor::testing`] settles its tests on the first call and keeps them, because a
+//! [`crate::scan::source::CaskScanCursor::testing`] settles its tests on the first call and keeps them, because a
 //! filter that answered one thing while the morsels were cut and another while they were read would
 //! be a scan whose work was divided by one set of rows and done over a different one. A cutoff is
 //! the opposite: it is worth nothing until rows have been read and it only tightens afterwards. So
@@ -283,9 +283,9 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
             let matched_relation = plan.node(at);
 
             if let Some((index,)) = matched_relation
-                .downcast_ref::<logical::Get>()
+                .downcast_ref::<logical::TableScan>()
                 .copied()
-                .map(|logical::Get { index, .. }| (index,))
+                .map(|logical::TableScan { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
                         .downcast_ref::<logical::TableFunction>()
@@ -523,7 +523,7 @@ mod tests {
     #[test]
     fn a_key_computed_from_a_column_is_measured_through_the_expression() {
         let cutoff = armed(&format!(
-            "TopN 10 offset 0 [#1.0::TIMESTAMP ASC NULLS LAST]\n  Project #1 [{STAMPED} AS e]\n    Get memory.main.t AS t #0 [x::BIGINT]"
+            "TopN 10 offset 0 [#1.0::TIMESTAMP ASC NULLS LAST]\n  Project #1 [{STAMPED} AS e]\n    TableScan memory.main.t AS t #0 [x::BIGINT]"
         ));
         assert_eq!(cutoff.ordered(0), Some((0, Op::LessOrEqual)));
         assert_eq!(cutoff.probe(0), None, "nothing has been reached yet");
@@ -545,7 +545,7 @@ mod tests {
     #[test]
     fn descending_measures_the_high_end_through_the_expression() {
         let cutoff = armed(&format!(
-            "TopN 10 offset 0 [{STAMPED} DESC NULLS LAST]\n  Get memory.main.t AS t #0 [x::BIGINT]"
+            "TopN 10 offset 0 [{STAMPED} DESC NULLS LAST]\n  TableScan memory.main.t AS t #0 [x::BIGINT]"
         ));
         cutoff.reached(stamp(1_000));
         let (_, op, worst, through) =
@@ -563,12 +563,12 @@ mod tests {
             "\"+\"(#0.0::BIGINT, #0.0::BIGINT)::BIGINT",
         ] {
             let cutoff = armed(&format!(
-                "TopN 10 offset 0 [{key} ASC NULLS LAST]\n  Get memory.main.t AS t #0 [x::BIGINT]"
+                "TopN 10 offset 0 [{key} ASC NULLS LAST]\n  TableScan memory.main.t AS t #0 [x::BIGINT]"
             ));
             assert!(!cutoff.armed(), "{key}");
         }
         let cutoff = armed(&format!(
-            "TopN 10 offset 0 [{STAMPED} ASC NULLS FIRST]\n  Get memory.main.t AS t #0 [x::BIGINT]"
+            "TopN 10 offset 0 [{STAMPED} ASC NULLS FIRST]\n  TableScan memory.main.t AS t #0 [x::BIGINT]"
         ));
         assert!(!cutoff.armed(), "nulls first");
     }

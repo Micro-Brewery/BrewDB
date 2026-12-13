@@ -1,7 +1,7 @@
 //! A string column read back out of a file, used as a key.
 //!
 //! A `VARCHAR` that is still in memory is a run of bytes with the lengths beside it. The same column
-//! read back out of a native file is a dictionary of the distinct values with a code per row, and
+//! read back out of a Cask file is a dictionary of the distinct values with a code per row, and
 //! the nulls are in the validity beside the codes rather than being values of their own. Both forms
 //! stand for the same column and everything above them is supposed to answer the same, which means
 //! the form is invisible right up until one of the paths has no arm for it.
@@ -26,7 +26,7 @@ fn written(tag: &str, statements: &[&str]) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!("brew-reread-{tag}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let database =
-        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a native database");
+        Database::open(path.to_str().expect("a UTF-8 temporary path")).expect("a Cask database");
     for sql in statements {
         database.execute(sql).unwrap_or_else(|error| panic!("{sql} failed: {error}"));
     }

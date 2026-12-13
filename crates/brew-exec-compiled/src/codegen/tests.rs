@@ -111,7 +111,7 @@ fn a_filter_and_a_projection_write_the_rows_that_pass() {
     let g = graph(concat!(
         "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n",
         "  Filter (#0.0::INTEGER > 3::INTEGER)::BOOLEAN\n",
-        "    Get memory.main.a AS a #0 [x::INTEGER]\n",
+        "    TableScan memory.main.a AS a #0 [x::INTEGER]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let query = generate(&g, &mut rt).expect("generates");
@@ -140,7 +140,7 @@ fn a_grouped_count_over_strings_makes_one_group_per_value() {
     let g = graph(concat!(
         "Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT, min(#0.1::INTEGER)::INTEGER]\n",
         "  Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN\n",
-        "    Get memory.main.hits AS hits #0 [s::VARCHAR, n::INTEGER]\n",
+        "    TableScan memory.main.hits AS hits #0 [s::VARCHAR, n::INTEGER]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let query = generate(&g, &mut rt).expect("generates");
@@ -173,7 +173,7 @@ fn a_grouped_count_over_strings_makes_one_group_per_value() {
 fn an_ungrouped_aggregate_updates_the_one_row() {
     let g = graph(concat!(
         "Aggregate #1 groups=[] aggregates=[sum(#0.0::INTEGER)::HUGEINT, count(#0.0::INTEGER)::BIGINT, max(#0.0::INTEGER)::INTEGER]\n",
-        "  Get memory.main.a AS a #0 [x::INTEGER]\n",
+        "  TableScan memory.main.a AS a #0 [x::INTEGER]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let query = generate(&g, &mut rt).expect("generates");
@@ -200,7 +200,7 @@ fn an_ungrouped_aggregate_updates_the_one_row() {
 fn a_function_with_no_translator_runs_the_vectorized_engines_kernel_through_a_vcall() {
     let g = graph(concat!(
         "Project #1 [replace(#0.0::VARCHAR, 'a'::VARCHAR, 'xyz'::VARCHAR)::VARCHAR AS r]\n",
-        "  Get memory.main.a AS a #0 [s::VARCHAR]\n",
+        "  TableScan memory.main.a AS a #0 [s::VARCHAR]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let query = generate(&g, &mut rt).expect("generates");
@@ -234,7 +234,7 @@ fn a_function_with_no_translator_runs_the_vectorized_engines_kernel_through_a_vc
 fn a_function_with_no_arguments_is_refused_by_name() {
     let g = graph(concat!(
         "Project #1 [random()::DOUBLE AS r]\n",
-        "  Get memory.main.a AS a #0 [s::VARCHAR]\n",
+        "  TableScan memory.main.a AS a #0 [s::VARCHAR]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let refusal = generate(&g, &mut rt).expect_err("refused");
@@ -249,8 +249,8 @@ fn put(st: &mut [u8], at: u32, word: u64) {
 fn a_join_builds_its_table_and_probes_it_once_per_match() {
     let g = graph(concat!(
         "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-        "  Get memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
-        "  Get memory.main.r AS r #1 [a::INTEGER, s::VARCHAR]\n",
+        "  TableScan memory.main.l AS l #0 [a::INTEGER, x::INTEGER]\n",
+        "  TableScan memory.main.r AS r #1 [a::INTEGER, s::VARCHAR]\n",
     ));
     let mut rt = Rt::new(Cancel::new());
     let query = generate(&g, &mut rt).expect("generates");
@@ -363,7 +363,7 @@ fn register_range_calls(expr: &mut Expr, registry: &mut brew_expr::function::Fun
 fn registered_builtin_arithmetic_keeps_decimal_range_guards_and_generated_code() {
     let text = concat!(
         "Project #1 [\"*\"(#0.0::DECIMAL(18,0), \"-\"(100::DECIMAL(18,0), #0.1::DECIMAL(18,0))::DECIMAL(18,0))::DECIMAL(18,0) AS n]\n",
-        "  Get memory.main.a AS a #0 [x::DECIMAL(18,0), y::DECIMAL(18,0)]\n",
+        "  TableScan memory.main.a AS a #0 [x::DECIMAL(18,0), y::DECIMAL(18,0)]\n",
     );
     let legacy = graph(text);
     let mut registered = graph(text);
@@ -453,7 +453,7 @@ fn registered_like_retains_dictionary_predicate_column_reads() {
 fn registered_builtin_like_keeps_the_same_generated_body() {
     let text = concat!(
         "Project #1 [\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AS matched]\n",
-        "  Get memory.main.a AS a #0 [s::VARCHAR]\n",
+        "  TableScan memory.main.a AS a #0 [s::VARCHAR]\n",
     );
     let legacy = graph(text);
     let mut registered = graph(text);

@@ -28,7 +28,7 @@ use crate::execution::{
     Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
 };
 use crate::persistence::{
-    NativeSink, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
+    CaskSink, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
     persist_main, replayable, seal, sketch, split, stored, vacuum_main, written_database,
 };
 use crate::query::{
@@ -73,7 +73,7 @@ impl Shared {
             if let Some(answer) = self.cached_simple(sql, cancel)? {
                 return Ok(answer);
             }
-            if let Some(answer) = self.cached_native_aggregate(sql, cancel)? {
+            if let Some(answer) = self.cached_cask_aggregate(sql, cancel)? {
                 return Ok(answer);
             }
             let session = cancel.session(self.session());
@@ -756,7 +756,7 @@ impl Shared {
                 let state = WriteGuard::downgrade(state);
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
                 if parameters.is_empty() {
-                    self.remember_native_aggregate(sql, stmt, &plan, &state);
+                    self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
                 let budget = self.budget();
@@ -1007,7 +1007,7 @@ impl Shared {
                         let fields = create.columns.clone();
                         let limit = self.instance.memory.limit();
                         let sink = Arc::new(if alone {
-                            NativeSink::create(
+                            CaskSink::create(
                                 path,
                                 create.name.clone(),
                                 fields,
@@ -1016,7 +1016,7 @@ impl Shared {
                                 Vec::new(),
                             )?
                         } else {
-                            NativeSink::open(
+                            CaskSink::open(
                                 path,
                                 create.name.clone(),
                                 fields,
@@ -1049,7 +1049,7 @@ impl Shared {
                             crate::persisted_store().open_catalog(path, None)?.table(&table)?;
                         let mut state = self.write();
                         state.create_table(create.name.clone(), create.columns)?;
-                        state.row_storage_mut(&create.name)?.commit_native(reader)?;
+                        state.row_storage_mut(&create.name)?.commit_cask(reader)?;
                         let written = state.row_storage(&create.name)?.rows().len();
                         return QueryResult::created(Some(written));
                     }
@@ -1303,7 +1303,7 @@ impl Shared {
                         let limit = self.instance.memory.limit();
                         let keys = target.guards();
                         let sink = Arc::new(if alone {
-                            NativeSink::create(
+                            CaskSink::create(
                                 path,
                                 target.name().clone(),
                                 fields,
@@ -1312,7 +1312,7 @@ impl Shared {
                                 keys,
                             )?
                         } else {
-                            NativeSink::open(
+                            CaskSink::open(
                                 path,
                                 target.name().clone(),
                                 fields,
@@ -1330,7 +1330,7 @@ impl Shared {
                             &self.instance.memory,
                             &seams,
                             &session,
-                            Arc::<NativeSink>::clone(&sink),
+                            Arc::<CaskSink>::clone(&sink),
                         )?;
                         let ran = query.run_loading(cancel, &self.instance.pool);
                         drop(query);
@@ -1344,7 +1344,7 @@ impl Shared {
                                     .open_catalog(path, None)?
                                     .table(&table)?;
                                 let added = reader.row_count();
-                                state.row_storage_mut(&insert.name)?.commit_native(reader)?;
+                                state.row_storage_mut(&insert.name)?.commit_cask(reader)?;
                                 self.unlogged();
                                 return QueryResult::changed(added);
                             }

@@ -226,8 +226,8 @@ fn subject_scan(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             (index == key.table).then_some((at, key))
         } else if let Some(logical::Filter { input, predicate }) =
@@ -360,9 +360,9 @@ fn reached(plan: &Plan, at: NodeRef, key: ColumnBinding) -> bool {
             let matched_relation = plan.node(at);
 
             if let Some((index,)) = matched_relation
-                .downcast_ref::<logical::Get>()
+                .downcast_ref::<logical::TableScan>()
                 .copied()
-                .map(|logical::Get { index, .. }| (index,))
+                .map(|logical::TableScan { index, .. }| (index,))
                 .or_else(|| {
                     matched_relation
                         .downcast_ref::<logical::TableFunction>()
@@ -421,8 +421,8 @@ fn scanned(plan: &Plan, at: NodeRef, key: ColumnBinding) -> Option<(NodeRef, Col
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { index, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { index, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             (index == key.table).then_some((at, key))
         } else if let Some(logical::Filter { input, .. }) =
@@ -530,13 +530,13 @@ mod tests {
         concat!(
             "Join SEMI on=[(#0.0::INTEGER = #4.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Project #4 [#1.1::INTEGER AS k]\n",
             "    Join SINGLE on=[(#1.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
             "      Join SEMI on=[(#1.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-            "        Get memory.main.w AS w #1 [k::INTEGER, n::INTEGER]\n",
-            "        Get memory.main.t AS t #2 [k::INTEGER]\n",
-            "      Get memory.main.t AS v #3 [k::INTEGER]\n",
+            "        TableScan memory.main.w AS w #1 [k::INTEGER, n::INTEGER]\n",
+            "        TableScan memory.main.t AS t #2 [k::INTEGER]\n",
+            "      TableScan memory.main.t AS v #3 [k::INTEGER]\n",
         )
     }
 
@@ -548,7 +548,7 @@ mod tests {
             "{after}"
         );
         assert!(
-            after.contains("Get memory.main.u AS u #5"),
+            after.contains("TableScan memory.main.u AS u #5"),
             "the filtered subject is copied: {after}"
         );
         assert_eq!(after.matches("Join SEMI").count(), 3, "both existing semis stay");
@@ -558,8 +558,8 @@ mod tests {
     #[test]
     fn an_unfiltered_subject_or_expensive_copy_does_not_reduce_candidates() {
         let unfiltered = scalar_candidates().replace(
-            "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n    Get memory.main.u AS u #0",
-            "  Get memory.main.u AS u #0",
+            "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n    TableScan memory.main.u AS u #0",
+            "  TableScan memory.main.u AS u #0",
         );
         assert_eq!(reduced(&unfiltered), unfiltered);
         let expensive = scalar_candidates().replace("memory.main.u AS u", "memory.main.w AS u");
@@ -589,12 +589,12 @@ mod tests {
     #[test]
     fn a_join_restriction_on_the_subject_is_copied_with_its_keys() {
         let text = scalar_candidates().replace(
-            "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             concat!(
                 "  Join INNER on=[(#0.1::INTEGER = #5.0::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
                 "    Filter (#5.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "      Get memory.main.u AS n #5 [k::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.u AS n #5 [k::INTEGER, b::INTEGER]\n",
             )
         );
         let after = reduced(&text);
@@ -621,15 +621,15 @@ mod tests {
         let text = concat!(
             "Join SEMI on=[(#0.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, b::INTEGER]\n",
             "  Project #5 [#1.1::INTEGER AS k]\n",
             "    Join SINGLE on=[(#1.0::INTEGER = #4.0::INTEGER)::BOOLEAN, (#1.1::INTEGER = #4.1::INTEGER)::BOOLEAN]\n",
             "      Join SEMI on=[(#1.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
-            "        Get memory.main.w AS w #1 [k::INTEGER, n::INTEGER]\n",
+            "        TableScan memory.main.w AS w #1 [k::INTEGER, n::INTEGER]\n",
             "        Filter (#2.1::INTEGER = 9::INTEGER)::BOOLEAN\n",
-            "          Get memory.main.u AS p #2 [k::INTEGER, b::INTEGER]\n",
+            "          TableScan memory.main.u AS p #2 [k::INTEGER, b::INTEGER]\n",
             "      Aggregate #4 groups=[#3.0::INTEGER, #3.1::INTEGER] aggregates=[sum(#3.2::INTEGER)::HUGEINT]\n",
-            "        Get memory.main.w AS f #3 [k::INTEGER, n::INTEGER, v::INTEGER]\n",
+            "        TableScan memory.main.w AS f #3 [k::INTEGER, n::INTEGER, v::INTEGER]\n",
         );
         let counts = counts();
         let mut plan = Plan::parse(text).expect("correlated aggregate");
@@ -671,7 +671,7 @@ mod tests {
                             .is_some_and(|project| project.index == 4)
                     } else {
                         plan.node(at)
-                            .downcast_ref::<logical::Get>()
+                            .downcast_ref::<logical::TableScan>()
                             .is_some_and(|get| get.index == 1)
                     }
                 })
@@ -707,21 +707,21 @@ mod tests {
             reached(concat!(
                 "Join INNER on=[(#0.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
-                "    Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
-                "    Get memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+                "    TableScan memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
                 "  Filter (#2.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Join INNER on=[(#0.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
                 "    Join SEMI on=[(#0.1::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
-                "      Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
                 "      Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "        Get memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
-                "    Get memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
+                "        TableScan memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
                 "  Filter (#2.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -731,10 +731,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
-            "    Get memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+            "    TableScan memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
             "  Filter (#2.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(reached(text), text);
     }
@@ -744,9 +744,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
-            "    Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
-            "    Get memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
-            "  Get memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+            "    TableScan memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
+            "  TableScan memory.main.u AS u #2 [k::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(reached(text), text);
     }
@@ -756,10 +756,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.1::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
-            "    Get memory.main.u AS u #0 [k::INTEGER, n::INTEGER]\n",
-            "    Get memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.u AS u #0 [k::INTEGER, n::INTEGER]\n",
+            "    TableScan memory.main.w AS w #1 [k::INTEGER, v::INTEGER]\n",
             "  Filter (#2.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.t AS t #2 [k::INTEGER, b::INTEGER]\n",
+            "    TableScan memory.main.t AS t #2 [k::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(reached(text), text);
     }
@@ -770,21 +770,21 @@ mod tests {
             reached(concat!(
                 "Join INNER on=[(#1.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
                 "    Filter (#1.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "      Get memory.main.u AS u #1 [k::INTEGER, b::INTEGER]\n",
-                "  Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "      TableScan memory.main.u AS u #1 [k::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
             )),
             concat!(
                 "Join INNER on=[(#1.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
                 "  Join INNER on=[(#0.0::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [k::INTEGER, n::INTEGER]\n",
                 "    Filter (#1.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "      Get memory.main.u AS u #1 [k::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.u AS u #1 [k::INTEGER, b::INTEGER]\n",
                 "  Join SEMI on=[(#2.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
-                "    Get memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
+                "    TableScan memory.main.w AS w #2 [k::INTEGER, v::INTEGER]\n",
                 "    Filter (#3.1::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "      Get memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.u AS u #3 [k::INTEGER, b::INTEGER]\n",
             )
         );
     }

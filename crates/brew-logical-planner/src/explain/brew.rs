@@ -993,7 +993,7 @@ mod tests {
         let out = printed(
             concat!(
                 "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             ),
             &[("t", 1000)],
         );
@@ -1005,7 +1005,7 @@ mod tests {
             concat!(
                 "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN  [~200 rows estimated from default] \
                  [pipeline 0] [reference]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER]  [1000 rows exact from row count] [pipeline 0] \
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]  [1000 rows exact from row count] [pipeline 0] \
                  [reference]",
             )
         );
@@ -1016,7 +1016,7 @@ mod tests {
     {
         let plan = concat!(
             "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let quiet = printed(plan, &[("t", 1000)]);
         assert!(!quiet.contains("read to"), "{quiet}");
@@ -1039,7 +1039,7 @@ mod tests {
     fn aggregate(room: Option<u64>, array: Option<(i128, u64)>) -> Plan {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let mut plan = parsed(text);
         if let Some(groups) = room {
@@ -1078,7 +1078,7 @@ mod tests {
         let out = asked(
             concat!(
                 "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             ),
             &[("t", 1000)],
         );
@@ -1099,7 +1099,7 @@ mod tests {
 
     #[test]
     fn a_plan_nobody_measured_says_so_in_the_section_as_well_as_on_the_lines() {
-        let out = asked("Get memory.main.t AS t #0 [a::INTEGER]\n", &[]);
+        let out = asked("TableScan memory.main.t AS t #0 [a::INTEGER]\n", &[]);
         assert!(out.contains("[rows unknown, read to decide]"), "{out}");
         assert!(
             out.contains(
@@ -1114,7 +1114,7 @@ mod tests {
     fn an_operator_nobody_can_estimate_says_so_rather_than_saying_nothing() {
         // Blank would read as zero, and a reader who takes an unknown for an empty relation is the
         // reader this wording exists for.
-        let out = printed("Get memory.main.t AS t #0 [a::INTEGER]\n", &[]);
+        let out = printed("TableScan memory.main.t AS t #0 [a::INTEGER]\n", &[]);
         assert!(tree(&out)[0].contains("[rows unknown]"), "{out}");
     }
 
@@ -1127,7 +1127,7 @@ mod tests {
         // comes out of the grouping is estimated.
         let plan = parsed(concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         let mut facts = Facts::new();
         facts.record("memory", "main", "t", 1000);
@@ -1160,7 +1160,7 @@ mod tests {
         // every one of those comparisons reads as the catalog having counted wrong.
         let plan = parsed(concat!(
             "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         let mut facts = Facts::new();
         facts.record("memory", "main", "t", 1000);
@@ -1197,8 +1197,8 @@ mod tests {
         let out = printed(
             concat!(
                 "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-                "  Get memory.main.small AS small #0 [a::INTEGER]\n",
-                "  Get memory.main.big AS big #1 [a::INTEGER]\n",
+                "  TableScan memory.main.small AS small #0 [a::INTEGER]\n",
+                "  TableScan memory.main.big AS big #1 [a::INTEGER]\n",
             ),
             &[("small", 10), ("big", 5000)],
         );
@@ -1214,7 +1214,7 @@ mod tests {
             "{out}"
         );
         // Indented by depth, so the shape of the tree survives being flattened into lines.
-        assert!(lines[1].starts_with("  Get"), "{out}");
+        assert!(lines[1].starts_with("  TableScan"), "{out}");
     }
 
     #[test]
@@ -1225,8 +1225,8 @@ mod tests {
         let out = printed(
             concat!(
                 "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-                "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-                "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+                "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+                "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
             ),
             &[("l", 10), ("r", 10)],
         );
@@ -1246,8 +1246,8 @@ mod tests {
         let mut plan = parsed(concat!(
             "Project #2 [#0.0::BIGINT AS k]\n",
             "  Join INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]\n",
-            "    Get memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n",
-            "    Get memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n",
+            "    TableScan memory.main.lineitem AS lineitem #0 [l_orderkey::BIGINT]\n",
+            "    TableScan memory.main.orders AS orders #1 [o_orderkey::BIGINT]\n",
         ));
         // This prints a plan rather than optimizing one, so the join is still a join over a
         // relationship the rule would have taken. Which is the case the wording is careful about:
@@ -1287,7 +1287,7 @@ mod tests {
 
     #[test]
     fn a_plan_that_does_not_break_is_one_pipeline_and_says_so() {
-        let out = printed("Get memory.main.t AS t #0 [a::INTEGER]\n", &[("t", 4)]);
+        let out = printed("TableScan memory.main.t AS t #0 [a::INTEGER]\n", &[("t", 4)]);
         assert!(out.contains("[pipeline 0]"), "{out}");
         assert!(
             out.contains("  pipeline 0 waits for nothing, and the answer comes out of it"),
@@ -1300,7 +1300,7 @@ mod tests {
         let out = printed(
             concat!(
                 "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             ),
             &[("t", 100)],
         );
@@ -1316,8 +1316,8 @@ mod tests {
         let out = printed(
             concat!(
                 "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-                "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-                "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+                "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+                "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
             ),
             &[("l", 10), ("r", 10)],
         );
@@ -1331,7 +1331,7 @@ mod tests {
 
     #[test]
     fn with_nothing_registered_the_seam_section_says_what_that_means() {
-        let out = printed("Get memory.main.t AS t #0 [a::INTEGER]\n", &[("t", 4)]);
+        let out = printed("TableScan memory.main.t AS t #0 [a::INTEGER]\n", &[("t", 4)]);
         assert!(out.contains("\nSeams\n"), "{out}");
         assert!(
             out.contains(
@@ -1350,7 +1350,7 @@ mod tests {
         settings.pin(brew_common::seam::SeamId::Sort, "merge");
         let registries = Registries::new();
         let plan = parsed(
-            "Sort [#0.0::INTEGER ASC NULLS LAST]\n  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "Sort [#0.0::INTEGER ASC NULLS LAST]\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         );
         let out = explain_with(
             &plan,

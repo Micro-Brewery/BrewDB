@@ -22,7 +22,7 @@ use crate::txn::Board;
 use crate::persistence::{
     Upkeep, attached_files, persist, persist_main, recover_database, restore_catalog,
 };
-use crate::query::CachedNativeAggregate;
+use crate::query::CachedCaskAggregate;
 use crate::session::*;
 
 /// The name that means no file, which is DuckDB's spelling and SQLite's before it.
@@ -181,11 +181,11 @@ pub(crate) struct DatabaseInstance {
     /// read under, so that a file whose load fails pays for the failure once and not on every
     /// query. See [`crate::mirror`].
     pub(crate) declined: Mutex<BTreeSet<(String, bool)>>,
-    /// A successful setting statement invalidates the one cached native aggregate plan.
+    /// A successful setting statement invalidates the one cached Cask aggregate plan.
     pub(crate) settings_revision: AtomicU64,
     /// How many transactions have begun, a statement outside a block being one of its own.
     pub(crate) transactions: AtomicU64,
-    pub(crate) native_aggregate_plan: Mutex<Option<CachedNativeAggregate>>,
+    pub(crate) cask_aggregate_plan: Mutex<Option<CachedCaskAggregate>>,
     /// What the compiled engine handed back under `SET engine = 'compiled'`, one line per query
     /// and the latest [`REFUSALS_KEPT`] of them, for [`Database::refusals`].
     pub(crate) refusals: Mutex<Vec<String>>,
@@ -409,7 +409,7 @@ impl Database {
             declined: Mutex::default(),
             settings_revision: AtomicU64::new(0),
             transactions: AtomicU64::new(0),
-            native_aggregate_plan: Mutex::default(),
+            cask_aggregate_plan: Mutex::default(),
             refusals: Mutex::default(),
             switches: Mutex::default(),
             triggered: AtomicBool::new(false),
@@ -455,13 +455,13 @@ impl Database {
     /// Opens a database by name.
     ///
     /// `:memory:` and the empty string are an in memory database, which are DuckDB's two spellings
-    /// of it. Anything else names a file in brew's own native format, holding every table of the
+    /// of it. Anything else names a file in brew's own Cask format, holding every table of the
     /// database. A name that does not exist yet is a database with nothing in it, and the file is
     /// written by `CHECKPOINT` and again when the last handle on the database goes away.
     ///
     /// # Errors
     ///
-    /// When the file exists and is not a native database this build can read.
+    /// When the file exists and is not a Cask database this build can read.
     pub fn open(path: &str) -> Result<Self> {
         Self::open_with(path, Config::default())
     }
@@ -472,7 +472,7 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// When the file exists and is not a native database this build can read.
+    /// When the file exists and is not a Cask database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
         crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {
@@ -515,7 +515,7 @@ impl Database {
             declined: Mutex::default(),
             settings_revision: AtomicU64::new(0),
             transactions: AtomicU64::new(0),
-            native_aggregate_plan: Mutex::default(),
+            cask_aggregate_plan: Mutex::default(),
             refusals: Mutex::default(),
             switches: Mutex::default(),
             triggered: AtomicBool::new(false),
@@ -1008,7 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn catalog_snapshot_manager_exposes_memory_and_native_table_storage() {
+    fn catalog_snapshot_manager_exposes_memory_and_cask_table_storage() {
         use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
         use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
@@ -1044,12 +1044,12 @@ mod tests {
         let m_name = QualifiedName::new("memory", "main", "m");
         assert_eq!(mem_db.with_table_storage(&m_name, |s| s.backend_name()).unwrap(), "memory");
 
-        // File-backed database exposes pure catalog metadata via CatalogManager and native storage
+        // File-backed database exposes pure catalog metadata via CatalogManager and Cask storage
         // with exact aggregates and scan via Database::with_table_storage.
         database.execute("CHECKPOINT").unwrap();
         let default_name = database.shared.read().catalog.default_catalog().to_owned();
-        let mgr_native = database.catalog_snapshot_manager().expect("snapshot manager");
-        let cat = mgr_native.get(&default_name).expect("default catalog");
+        let mgr_cask = database.catalog_snapshot_manager().expect("snapshot manager");
+        let cat = mgr_cask.get(&default_name).expect("default catalog");
         let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");
         let entry = schema.lookup(snap, EntryKind::Table, "t").unwrap().expect("table t");
         let tbl = entry.as_table().expect("table entry");
@@ -1069,7 +1069,7 @@ mod tests {
                 (backend, count_star, scan)
             })
             .unwrap();
-        assert_eq!(backend, "native");
+        assert_eq!(backend, "cask");
         assert_eq!(count_star, Some(Value::BigInt(3)));
 
         scan.prepare(&ScanHints::default()).unwrap();

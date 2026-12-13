@@ -94,7 +94,7 @@ fn parts_read(db: &Database) -> usize {
     let sql = "SELECT count(*) FROM t WHERE d >= DATE '2021-06-01' AND d < DATE '2021-07-01'";
     let result = db.query(&format!("EXPLAIN ANALYZE {sql}")).expect("the explain runs");
     let Value::Varchar(text) = result.value_at(0, 1) else { panic!("the plan is text") };
-    let line = text.lines().find(|line| line.contains("Get ")).expect("a scan on the tree");
+    let line = text.lines().find(|line| line.contains("TableScan ")).expect("a scan on the tree");
     let Some(at) = line.find(" parts skipped") else { return usize::MAX };
     let words = line[..at].rsplit(", ").next().expect("the clause");
     let numbers = words

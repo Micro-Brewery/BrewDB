@@ -217,7 +217,8 @@ mod tests {
 
     #[test]
     fn format_explain_dispatches_to_brew_and_postgres_formatters() {
-        let plan = Plan::parse("Get memory.main.t AS t #0 [a::INTEGER]\n").expect("valid plan");
+        let plan =
+            Plan::parse("TableScan memory.main.t AS t #0 [a::INTEGER]\n").expect("valid plan");
         let context = Context::new();
         let settings = Settings::new();
         let registries = Registries::new();
@@ -234,7 +235,7 @@ mod tests {
         let brew =
             format_explain(&input, None, Seams::new(&settings, &registries), Statistics::NotAsked);
         assert_eq!(brew.columns, ExplainColumns::KeyValue { key: "logical_plan" });
-        assert!(brew.text.contains("Get memory.main.t"), "{}", brew.text);
+        assert!(brew.text.contains("TableScan memory.main.t"), "{}", brew.text);
 
         let pg_xml = format_explain(
             &input,

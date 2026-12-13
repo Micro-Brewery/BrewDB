@@ -802,7 +802,7 @@ fn rising(directory: &Directory, rids: &[u32]) -> Result<Option<Vec<Run>>> {
 /// The pieces of a column as one run of codes into the dictionary they all share, or `None` when
 /// they do not all share one.
 ///
-/// A native table keeps a column of few distinct strings as codes into one dictionary for the whole
+/// A Cask table keeps a column of few distinct strings as codes into one dictionary for the whole
 /// table, and every part of it points at the same values. Flattening those turned TPC-H q12's
 /// `o_orderpriority`, five values over a million and a half orders, into a million and a half
 /// strings, and every chunk above the link join then compared the strings where a code would have

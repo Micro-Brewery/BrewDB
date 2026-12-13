@@ -40,7 +40,7 @@ fn fact_rows(database: &Database, sql: &str) -> u64 {
     };
     let line = text
         .lines()
-        .find(|line| line.contains("Get ") && line.contains("fact"))
+        .find(|line| line.contains("TableScan ") && line.contains("fact"))
         .unwrap_or_else(|| panic!("no scan of fact on the tree:\n{text}"));
     let measured = line.rsplit_once("[").map_or("", |(_, last)| last);
     measured

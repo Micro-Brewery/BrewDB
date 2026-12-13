@@ -1,6 +1,6 @@
 //! The encoded forms our own file hands out answer what the same rows answer in memory.
 //!
-//! A column written to a native file does not come back flat. A run of numbers with a narrow range
+//! A column written to a Cask file does not come back flat. A run of numbers with a narrow range
 //! comes back bit packed, and one with few distinct values comes back as a dictionary whose values
 //! are a packed run, and those are the two shapes every numeric column of a stored table arrives
 //! in. Every kernel has a path for each of them and each of those paths is a second implementation
@@ -64,7 +64,7 @@ impl Pair {
         // once the database that wrote it has gone. The writer still has the rows in memory, so
         // asking it anything would be asking the same side of this test twice.
         {
-            let writing = Database::open(name).expect("a file name starts a native database");
+            let writing = Database::open(name).expect("a file name starts a Cask database");
             writing.execute(create).expect("the file table is created");
             writing.execute(ROWS).expect("the file table is filled");
             writing.execute("CHECKPOINT").expect("the file table is committed");

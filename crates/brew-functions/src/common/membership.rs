@@ -1180,7 +1180,7 @@ mod tests {
     }
 
     /// Values a storage reader hands over one at a time, which know the order the writer sorted
-    /// them into. This is the shape a text column of a native file arrives in, and the whole point
+    /// them into. This is the shape a text column of a Cask file arrives in, and the whole point
     /// of the shape is that nothing has to read a value to find out where one sits.
     #[derive(Debug)]
     struct Filed {

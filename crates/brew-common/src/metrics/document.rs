@@ -784,7 +784,7 @@ pub struct Operator {
     /// Parts of the table it read, for an operator that reads one.
     ///
     /// A part is whatever the storage prunes at, which is a chunk of 1024 rows for a table in
-    /// memory and a part of a stripe for a native file. Zero for everything that is not a scan.
+    /// memory and a part of a stripe for a Cask file. Zero for everything that is not a scan.
     pub parts_read: u64,
     /// Parts the statistics ruled out, so they were never read, decoded or filtered.
     ///

@@ -313,7 +313,7 @@ pub(crate) fn build_analyze_pair(
     (sink, source)
 }
 
-/// Snapshots full table column types for every `logical::Get` reachable under `root`.
+/// Snapshots full table column types for every `logical::TableScan` reachable under `root`.
 pub(crate) fn collect_table_columns<'a>(
     plan: &Plan,
     root: NodeRef,
@@ -325,8 +325,8 @@ pub(crate) fn collect_table_columns<'a>(
         resolver: &dyn TableResolver<'a>,
         out: &mut TableColumnMap,
     ) {
-        if let Some(logical::Get { catalog, schema, table, .. }) =
-            plan.node(node).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { catalog, schema, table, .. }) =
+            plan.node(node).downcast_ref::<logical::TableScan>().copied()
         {
             let cat = plan.string(catalog);
             let sch = plan.string(schema);

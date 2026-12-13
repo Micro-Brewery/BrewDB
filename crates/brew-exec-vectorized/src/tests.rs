@@ -140,7 +140,7 @@ fn text(value: &str) -> Value {
     Value::Varchar(value.to_string())
 }
 
-const SCAN: &str = "Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
+const SCAN: &str = "TableScan memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
 
 #[test]
 fn a_scan_produces_the_rows_that_were_put_in() {
@@ -207,7 +207,7 @@ fn a_limit_skips_and_then_counts() {
 #[test]
 fn an_ungrouped_aggregate_over_an_empty_table_still_produces_a_row() {
     let rows = run(
-        "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT, sum(#0.0::INTEGER)::HUGEINT]\n  Get memory.main.empty AS empty #0 [x::INTEGER]",
+        "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT, sum(#0.0::INTEGER)::HUGEINT]\n  TableScan memory.main.empty AS empty #0 [x::INTEGER]",
     );
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0], vec![Value::BigInt(0), Value::Null]);
@@ -279,7 +279,7 @@ fn nulls_group_together_after_a_filter_has_dropped_a_row() {
     let rows = run(concat!(
         "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
         "  Filter (#0.1::INTEGER = 1::INTEGER)::BOOLEAN\n",
-        "    Get memory.main.holes AS holes #0 [x::INTEGER, y::INTEGER]"
+        "    TableScan memory.main.holes AS holes #0 [x::INTEGER, y::INTEGER]"
     ));
     assert_eq!(rows, vec![vec![Value::Null, Value::BigInt(2)]]);
 }
@@ -335,7 +335,7 @@ fn a_sort_breaks_ties_with_the_next_key() {
 fn a_sort_over_several_chunks_keeps_each_row_together() {
     let groups = i32::try_from(VECTOR_SIZE * 4).expect("a small number");
     let catalog = crowd(groups);
-    const CROWD: &str = "Get memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]";
+    const CROWD: &str = "TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]";
     let sorted = |direction, threads| {
         let plan =
             Plan::parse(&format!("Sort [#0.0::INTEGER {direction} NULLS LAST]\n  {CROWD}\n"))
@@ -549,7 +549,7 @@ fn intersect_all_pairs_the_copies_off() {
 #[test]
 fn a_case_arm_is_never_evaluated_for_a_row_it_does_not_apply_to() {
     let rows = run(
-        "Project #1 [CASE WHEN (#0.0::VARCHAR <> 'oops'::VARCHAR)::BOOLEAN THEN CAST(#0.0::VARCHAR)::INTEGER ELSE -1::INTEGER END::INTEGER AS n]\n  Get memory.main.words AS words #0 [s::VARCHAR]",
+        "Project #1 [CASE WHEN (#0.0::VARCHAR <> 'oops'::VARCHAR)::BOOLEAN THEN CAST(#0.0::VARCHAR)::INTEGER ELSE -1::INTEGER END::INTEGER AS n]\n  TableScan memory.main.words AS words #0 [s::VARCHAR]",
     );
     assert_eq!(rows, vec![vec![integer(1)], vec![integer(-1)], vec![integer(2)]]);
 }
@@ -566,7 +566,7 @@ fn a_case_with_no_arm_taken_and_no_else_is_null() {
 #[test]
 fn a_cast_that_cannot_succeed_says_what_it_could_not_convert() {
     let message = failure(
-        "Project #1 [CAST(#0.0::VARCHAR)::INTEGER AS n]\n  Get memory.main.words AS words #0 [s::VARCHAR]",
+        "Project #1 [CAST(#0.0::VARCHAR)::INTEGER AS n]\n  TableScan memory.main.words AS words #0 [s::VARCHAR]",
     );
     assert!(message.contains("Could not convert"), "{message}");
     assert!(message.contains("oops"), "{message}");
@@ -592,7 +592,8 @@ fn a_column_that_is_not_in_the_input_says_which_one() {
 #[test]
 fn a_table_the_catalog_does_not_have_is_caught_when_the_tree_is_built() {
     let catalog = catalog();
-    let plan = Plan::parse("Get memory.main.nope AS nope #0 [x::INTEGER]").expect("well formed");
+    let plan =
+        Plan::parse("TableScan memory.main.nope AS nope #0 [x::INTEGER]").expect("well formed");
     let error = build(&plan, &TestCatalog(&catalog)).expect_err("there is no table called nope");
     assert!(error.message().contains("nope"), "{error}");
 }
@@ -629,8 +630,8 @@ fn every_pipeline_breaker_cuts_the_plan_in_two() {
 fn the_gathered_side_of_a_join_is_a_pipeline_of_its_own_and_it_runs_first() {
     let text = concat!(
         "Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN]\n",
-        "  Get memory.main.t AS t #0 [x::INTEGER]\n",
-        "  Get memory.main.empty AS empty #1 [x::INTEGER]\n",
+        "  TableScan memory.main.t AS t #0 [x::INTEGER]\n",
+        "  TableScan memory.main.empty AS empty #1 [x::INTEGER]\n",
     );
     // The right side into the gather, the left side into the join, and the join's rows out.
     assert_eq!(pipelines(text), 3);
@@ -646,8 +647,8 @@ fn the_gathered_side_of_a_join_is_a_pipeline_of_its_own_and_it_runs_first() {
 fn a_join_a_lookup_answers_stays_in_the_pipeline_its_driving_rows_came_from() {
     let text = concat!(
         "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-        "  Get memory.main.t AS t #0 [x::INTEGER]\n",
-        "  Get memory.main.empty AS empty #1 [x::INTEGER]\n",
+        "  TableScan memory.main.t AS t #0 [x::INTEGER]\n",
+        "  TableScan memory.main.empty AS empty #1 [x::INTEGER]\n",
     );
     // The right side into the gather, and then everything else.
     assert_eq!(pipelines(text), 2);
@@ -660,8 +661,8 @@ fn a_join_a_lookup_answers_stays_in_the_pipeline_its_driving_rows_came_from() {
 fn a_cross_product_stays_in_the_pipeline_its_left_rows_came_from() {
     let text = concat!(
         "CrossProduct\n",
-        "  Get memory.main.t AS t #0 [x::INTEGER]\n",
-        "  Get memory.main.words AS words #1 [s::VARCHAR]\n",
+        "  TableScan memory.main.t AS t #0 [x::INTEGER]\n",
+        "  TableScan memory.main.words AS words #1 [s::VARCHAR]\n",
     );
     assert_eq!(pipelines(text), 2);
     assert_eq!(run(text).len(), 12, "four rows against three");
@@ -733,7 +734,7 @@ fn a_group_is_charged_for_the_room_it_takes_and_not_only_for_what_it_holds() {
     let memory = Memory::unlimited();
     let plan = Plan::parse(
         "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  \
-         Get memory.main.wide AS wide #0 [x::INTEGER]\n",
+         TableScan memory.main.wide AS wide #0 [x::INTEGER]\n",
     )
     .expect("a well formed plan");
     let query =
@@ -839,7 +840,7 @@ fn a_group_by_that_outgrows_its_budget_spills_and_answers_anyway() {
     let groups = i32::try_from(VECTOR_SIZE * 4).expect("a small number");
     const QUERY: &str = "Aggregate #1 groups=[#0.0::INTEGER, #0.1::VARCHAR] \
          aggregates=[count_star()::BIGINT, sum(#0.0::INTEGER)::HUGEINT]\n  \
-         Get memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n";
+         TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n";
     let catalog = crowd(groups);
     let open = Memory::unlimited();
     let want = under(&catalog, QUERY, &open);
@@ -867,7 +868,7 @@ fn a_spilled_row_carries_its_distinct_argument_and_its_filter() {
     const QUERY: &str = "Aggregate #1 groups=[#0.0::INTEGER] \
          aggregates=[count(DISTINCT #0.1::VARCHAR)::BIGINT, \
          count_star(FILTER (#0.0::INTEGER > 1000::INTEGER)::BOOLEAN)::BIGINT]\n  \
-         Get memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n";
+         TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n";
     let catalog = crowd(groups);
     let open = Memory::unlimited();
     let want = under(&catalog, QUERY, &open);
@@ -890,7 +891,7 @@ fn a_budget_too_small_for_one_group_says_so_rather_than_running_forever() {
     let catalog = crowd(i32::try_from(brew_storage::TALLY_VALUES).expect("512 fits") + 1);
     let plan = Plan::parse(
         "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  \
-         Get memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n",
+         TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]\n",
     )
     .expect("a well formed plan");
     let memory = Memory::with_limit(1);
@@ -1048,8 +1049,8 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
     // there are more operators than there are nodes.
     let text = concat!(
         "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-        "  Get memory.main.t AS t #0 [x::INTEGER]\n",
-        "  Get memory.main.empty AS empty #1 [x::INTEGER]\n",
+        "  TableScan memory.main.t AS t #0 [x::INTEGER]\n",
+        "  TableScan memory.main.empty AS empty #1 [x::INTEGER]\n",
     );
     let plan = Plan::parse(text).expect("the plan parses");
     let shape = brew_logical_planner::Shape::of(&plan);
@@ -1079,7 +1080,7 @@ fn the_ids_the_builder_tags_its_counters_with_are_the_ones_the_plan_says() {
 
 #[test]
 fn physical_plan_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
-    let plan = Plan::parse("Project #2 [#1.1::INTEGER AS n, #1.0::VARCHAR AS s, #1.1::INTEGER AS again]\n  Filter (#1.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Project #1 [#0.1::VARCHAR AS s, #0.0::INTEGER AS n]\n      Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]").expect("logical plan");
+    let plan = Plan::parse("Project #2 [#1.1::INTEGER AS n, #1.0::VARCHAR AS s, #1.1::INTEGER AS again]\n  Filter (#1.1::INTEGER > 1::INTEGER)::BOOLEAN\n    Project #1 [#0.1::VARCHAR AS s, #0.0::INTEGER AS n]\n      TableScan memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]").expect("logical plan");
     let catalog = catalog();
     let resolver = TestCatalog(&catalog);
     let original = plan.to_string();
@@ -1103,7 +1104,8 @@ fn physical_plan_reuses_the_logical_plan_across_runs_and_reordered_inputs() {
 
 #[test]
 fn physical_empty_projection_preserves_cardinality_and_source_identity() {
-    let plan = Plan::parse("Project #1 []\n  Get memory.main.t AS t #0 []").expect("zero columns");
+    let plan =
+        Plan::parse("Project #1 []\n  TableScan memory.main.t AS t #0 []").expect("zero columns");
     let catalog = catalog();
     let resolver = TestCatalog(&catalog);
     assert!(!crate::physical_explain(&plan, &resolver).expect("physical plan").contains("Legacy"));
@@ -1315,9 +1317,10 @@ mod custom_table_storage {
     fn custom_table_storage_projected_select_via_table_scan() {
         for honor_projection in [true, false] {
             let store = custom_store(honor_projection);
-            let plan =
-                Plan::parse("Get memory.main.custom AS custom #0 [label::VARCHAR, id::INTEGER]")
-                    .expect("projected plan");
+            let plan = Plan::parse(
+                "TableScan memory.main.custom AS custom #0 [label::VARCHAR, id::INTEGER]",
+            )
+            .expect("projected plan");
             let query = build(&plan, &TestCatalog(&store)).expect("query builds");
             let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("query runs");
             assert_eq!(
@@ -1338,7 +1341,7 @@ mod custom_table_storage {
         let store = custom_store(true);
         let text = concat!(
             "Filter ((#0.0::INTEGER > 10::INTEGER)::BOOLEAN AND (#0.1::VARCHAR <> 'skip'::VARCHAR)::BOOLEAN)::BOOLEAN\n",
-            "  Get memory.main.custom AS custom #0 [id::INTEGER, label::VARCHAR]",
+            "  TableScan memory.main.custom AS custom #0 [id::INTEGER, label::VARCHAR]",
         );
         let plan = Plan::parse(text).expect("filtered plan");
         let explained =
@@ -1377,7 +1380,7 @@ mod custom_table_storage {
         for honor_projection in [true, false] {
             let store = custom_store(honor_projection);
             let plan = Plan::parse(
-                "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Get memory.main.custom AS custom #0 []",
+                "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  TableScan memory.main.custom AS custom #0 []",
             )
             .expect("count(*) plan");
             let query = build(&plan, &TestCatalog(&store)).expect("query builds");

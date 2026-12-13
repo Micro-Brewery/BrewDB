@@ -1,8 +1,8 @@
-//! Showing the planner what a native table already wrote down about itself.
+//! Showing the planner what a Cask table already wrote down about itself.
 //!
 //! Every stripe carries the two ends and the null count of every column, in the directory, in
 //! memory from the moment the file is opened. The scan has been reading them since the format
-//! existed and the planner has never seen them, so a query over a native table was ordered from the
+//! existed and the planner has never seen them, so a query over a Cask table was ordered from the
 //! same constants a query over a table nobody had measured would get.
 //!
 //! Two things come out of that directory here. [`Stripes`] answers how many rows a set of tests
@@ -18,7 +18,7 @@
 //! # What q05 actually needed
 //!
 //! The filter is the easy half. The `o_orderdate` range over SF1 keeps 227,597 rows of 1,500,000.
-//! Through Parquet the footer gives 227,556 and through the native file the estimate was 60,000,
+//! Through Parquet the footer gives 227,556 and through the Cask file the estimate was 60,000,
 //! which is the constant for a range nobody could read. [`Stripes`] closes that: the same query now
 //! estimates 227,556 from the stripe bounds, off the true answer by forty one rows in two hundred
 //! thousand.
@@ -29,7 +29,7 @@
 //! gives way to `left * right / keys` where both key columns have one. DuckDB writes distinct counts
 //! into a Parquet footer, so the Parquet plan divides the customer against supplier join by the 25
 //! nations and scores it at sixty million, which is enough for the search to put customer against
-//! orders first instead. The native file stated no count for an integer column, the divisor fell
+//! orders first instead. The Cask file stated no count for an integer column, the divisor fell
 //! back to the table's own row count, and the same join scored 150,000. So the search took it first
 //! and built the twelve million row intermediate that is the whole of q05's time.
 //!
@@ -58,7 +58,7 @@ use brew_storage::zones::{SampledZones, VectorPredicate};
 
 use crate::{Bucket, Reader};
 
-/// The bounds of a committed native table, as the planner asks for them.
+/// The bounds of a committed Cask table, as the planner asks for them.
 ///
 /// Holds the reader rather than a copy of the bounds. A reader is a handful of reference counts and
 /// cloning one shares the caches it has already filled, where copying the bounds out would be every
@@ -153,7 +153,7 @@ impl Zones for Stripes {
     }
 
     fn nulls(&self, column: usize) -> Stat<u64> {
-        // Every stripe of a native file states its null count, so this is exact or the column is
+        // Every stripe of a Cask file states its null count, so this is exact or the column is
         // not there. A reader that cannot answer its own directory fails the scan a moment later
         // with the same error, and the planner is not the place to raise it.
         self.reader
@@ -275,7 +275,7 @@ impl Zones for Stripes {
     }
 }
 
-/// How many distinct values each column of a native table holds, for the columns it can say.
+/// How many distinct values each column of a Cask table holds, for the columns it can say.
 ///
 /// Two sources, and a column with neither is left out rather than guessed at. An absent column
 /// reads back as unknown and the estimator falls back to the table's row count, which is what every
@@ -417,7 +417,7 @@ pub fn widths(reader: &Reader) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// What a native table's frequency synopsis says about one value, as the planner asks for it.
+/// What a Cask table's frequency synopsis says about one value, as the planner asks for it.
 ///
 /// Holds the reader for the reason [`Stripes`] does. The synopsis is small where it exists at all,
 /// but it exists per column and copying every column's into every plan would be paying for the

@@ -49,7 +49,7 @@ pub(crate) fn eligible(order: &LogicalType, covered: &LogicalType) -> bool {
     ) && matches!(covered, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer)
 }
 
-/// Build a row-valued, sorted, covering projection inside an existing native file.
+/// Build a row-valued, sorted, covering projection inside an existing Cask file.
 ///
 /// The caller chooses columns by name. This is an explicit storage operation whose build time,
 /// peak memory, and bytes must be charged to the workload that asks for it. No SQL aggregate is
@@ -388,7 +388,7 @@ mod tests {
             Field::required("user", LogicalType::BigInt),
             Field::required("region", LogicalType::Integer),
         ];
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         for (users, regions) in
             [(vec![9_i64, 2, 9], vec![7_i32, 1, 7]), (vec![2_i64, 2, 5], vec![2_i32, 2, 1])]
         {
@@ -401,7 +401,7 @@ mod tests {
             .expect("matching columns");
             writer.append(&chunk).expect("append rows");
         }
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         assert_eq!(reader.grouped_distinct_projection(0, 1, 10).expect("no projection"), None);
         drop(reader);
@@ -424,7 +424,7 @@ mod tests {
             Field::required("user", LogicalType::BigInt),
             Field::required("region", LogicalType::Integer),
         ];
-        let mut writer = Writer::create(&path, "events", fields).expect("create native file");
+        let mut writer = Writer::create(&path, "events", fields).expect("create Cask file");
         let mut pairs = HashSet::new();
         for first in (0..75_000_i64).step_by(1_000) {
             let source = (first..first + 1_000)
@@ -441,7 +441,7 @@ mod tests {
             .expect("matching columns");
             writer.append(&chunk).expect("append rows");
         }
-        writer.finish().expect("commit native file");
+        writer.finish().expect("commit Cask file");
         build_sorted_projection(&path, "events", "user", "region").expect("build projection");
         let reader = Catalog::open(&path).expect("catalog").table("events").expect("table");
         let mut expected = HashMap::<i32, u64>::new();

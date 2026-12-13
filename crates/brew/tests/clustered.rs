@@ -59,7 +59,7 @@ fn loaded(tag: &str, declare: Option<Clustering>) -> (Database, std::path::PathB
         std::env::temp_dir().join(format!("brew-clustered-{tag}-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
-    let database = Database::open(name).expect("a file name starts a native database");
+    let database = Database::open(name).expect("a file name starts a Cask database");
     database.execute("SET threads = 1").expect("sets the thread count");
     database.execute(&format!("CREATE TABLE lineitem {SHAPE}")).expect("creates");
     if let Some(clustering) = declare {
@@ -86,7 +86,7 @@ fn scan_line(database: &Database, sql: &str) -> String {
     };
     text.lines()
         .take_while(|line| !line.is_empty())
-        .find(|line| line.contains("Get "))
+        .find(|line| line.contains("TableScan "))
         .unwrap_or_else(|| panic!("no scan on the tree:\n{text}"))
         .to_owned()
 }
@@ -249,7 +249,7 @@ fn a_silent_declaration_loaded_from_a_countable_source_takes_the_width_the_rows_
         std::env::temp_dir().join(format!("brew-clustered-fitted-{}.brew", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
-    let database = Database::open(name).expect("a file name starts a native database");
+    let database = Database::open(name).expect("a file name starts a Cask database");
     database.execute("SET threads = 1").expect("sets the thread count");
 
     // The source, checkpointed so that its directory holds the count and the ranges. Without the
@@ -327,7 +327,7 @@ fn a_clustering_declared_through_the_setting_reaches_the_file_and_survives_a_reo
     let query = format!("SELECT count(*), sum(l_orderkey) FROM lineitem {QUARTER}");
 
     let wanted = {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute("SET threads = 1").expect("sets the thread count");
         database.execute(&format!("CREATE TABLE lineitem {SHAPE}")).expect("creates");
         database
@@ -433,7 +433,7 @@ fn a_table_ordered_through_its_parent_is_stored_in_the_parent_order() {
     let name = path.to_str().expect("a UTF-8 temporary path");
     let through = "lineitem(l_orderkey) -> orders(o_orderkey)";
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute("SET threads = 1").expect("sets the thread count");
         database
             .execute("CREATE TABLE orders (o_orderkey BIGINT, o_orderdate DATE)")
@@ -498,7 +498,7 @@ fn a_table_ordered_through_its_parent_keeps_a_link_that_closes_its_groups_by_run
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute("SET threads = 1").expect("sets the thread count");
         database
             .execute("CREATE TABLE orders (o_orderkey BIGINT, o_orderdate DATE)")
@@ -558,7 +558,7 @@ fn a_table_ordered_through_its_parent_by_a_text_key_is_stored_in_the_parent_orde
     let _ = std::fs::remove_file(&path);
     let name = path.to_str().expect("a UTF-8 temporary path");
     {
-        let database = Database::open(name).expect("a file name starts a native database");
+        let database = Database::open(name).expect("a file name starts a Cask database");
         database.execute("SET threads = 1").expect("sets the thread count");
         database.execute("CREATE TABLE orders (o_key VARCHAR, o_day DATE)").expect("creates");
         database.execute("CREATE TABLE lines (l_key VARCHAR, l_at INTEGER)").expect("creates");

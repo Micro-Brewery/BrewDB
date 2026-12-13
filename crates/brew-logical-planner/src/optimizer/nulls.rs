@@ -316,8 +316,8 @@ mod tests {
             "\
 Filter {predicate}
   Join {keyword} on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 "
         );
         let plan =

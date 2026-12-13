@@ -376,7 +376,7 @@ impl Counts {
 
     /// Counts one vector into one column, for a caller that has the columns and not the chunk.
     ///
-    /// The native writer is that caller. It buffers a stripe as chunks and then hands one column of
+    /// The Cask writer is that caller. It buffers a stripe as chunks and then hands one column of
     /// all of them to each encode worker, so a worker has a vector and a column number and no chunk
     /// whose column numbering matches this counter's. Going through [`Self::add`] would mean giving
     /// every worker the whole chunk and a counter as wide as the table, and then every worker would
@@ -401,7 +401,7 @@ impl Counts {
     /// Takes in what `later` counted, column by column, as though this had read its rows itself.
     ///
     /// The same rule as [`Counting::absorb`]: the tally lists come out in the order this had read
-    /// the rows only when `later` counted the rows that came after these. The native writer counts
+    /// the rows only when `later` counted the rows that came after these. The Cask writer counts
     /// a stripe on the thread that encodes it and absorbs the stripes as they reach the writer,
     /// which is the order it counted them in before it did that. A column `later` does not have is
     /// left as it is.

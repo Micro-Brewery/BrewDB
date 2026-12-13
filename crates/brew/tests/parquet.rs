@@ -554,7 +554,7 @@ fn the_count_starts_again_at_zero_in_every_file_of_a_glob() {
 }
 
 #[test]
-fn a_dictionary_column_loaded_into_a_native_file_reads_back_as_the_file_has_it() {
+fn a_dictionary_column_loaded_into_a_cask_file_reads_back_as_the_file_has_it() {
     // `s` arrives as codes into each row group's dictionary, with nulls, and the writer codes those
     // straight to its own codes without spelling out a row. Every row, every null and every group
     // has to come back as the file has them, and through a reopen, so from the pages and not from
@@ -576,7 +576,7 @@ fn a_dictionary_column_loaded_into_a_native_file_reads_back_as_the_file_has_it()
     let groups =
         rows(&file, &format!("SELECT s, count(*) FROM {} GROUP BY s ORDER BY s", fixture()));
     {
-        let database = Database::open(&name).expect("a file name starts a native database");
+        let database = Database::open(&name).expect("a file name starts a Cask database");
         database
             .execute(&format!("CREATE TABLE loaded AS SELECT a, s FROM {}", fixture()))
             .expect("loads");

@@ -16,16 +16,16 @@ fn a_database_opens_by_name_and_two_spellings_mean_memory() {
 }
 
 #[test]
-fn a_file_name_opens_a_native_database() {
+fn a_file_name_opens_a_cask_database() {
     let path = std::env::temp_dir().join(format!("brew-api-open-{}.brew", std::process::id()));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("a file name starts a native database");
+        .expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t (a INTEGER)").expect("creates");
     database.execute("INSERT INTO t VALUES (1), (2), (3)").expect("inserts");
     database.execute("CHECKPOINT").expect("commits");
     drop(database);
     let reopened = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the native database reopens");
+        .expect("the Cask database reopens");
     assert_eq!(reopened.value("SELECT sum(a) FROM t").expect("reads"), Value::HugeInt(6));
     std::fs::remove_file(path).expect("removes the temporary database");
 }
@@ -34,7 +34,7 @@ fn a_file_name_opens_a_native_database() {
 fn several_tables_go_into_one_file_and_come_back_out_of_it() {
     let path = std::env::temp_dir().join(format!("brew-api-many-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE a (x INTEGER, s VARCHAR)").expect("creates");
     database.execute("INSERT INTO a VALUES (1, 'one'), (2, 'two')").expect("inserts");
     database.execute("CREATE TABLE b (y BIGINT)").expect("creates the second");
@@ -42,7 +42,7 @@ fn several_tables_go_into_one_file_and_come_back_out_of_it() {
     database.execute("CHECKPOINT").expect("commits both tables at once");
     drop(database);
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(reopened.value("SELECT sum(x) FROM a").expect("reads"), Value::HugeInt(3));
     assert_eq!(reopened.value("SELECT sum(y) FROM b").expect("reads"), Value::HugeInt(60));
     // Across the two, so that this is a database of two tables rather than two databases that
@@ -59,7 +59,7 @@ fn several_tables_go_into_one_file_and_come_back_out_of_it() {
     reopened.execute("CHECKPOINT").expect("commits three");
     drop(reopened);
 
-    let again = Database::open(&name).expect("the native database reopens again");
+    let again = Database::open(&name).expect("the Cask database reopens again");
     assert_eq!(again.value("SELECT sum(z) FROM c").expect("reads"), Value::HugeInt(5));
     assert_eq!(
         again.value("SELECT sum(x) FROM a").expect("the first is still there"),
@@ -89,7 +89,7 @@ fn a_committed_table_is_carried_forward_and_not_written_again() {
         let path = std::env::temp_dir()
             .join(format!("brew-api-append-{rows}-{}.brew", std::process::id()));
         let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-        let database = Database::open(&name).expect("a file name starts a native database");
+        let database = Database::open(&name).expect("a file name starts a Cask database");
         database
             .execute(&format!(
                 "CREATE TABLE big AS SELECT i AS a, i * 2 AS b FROM range(0, {rows}) t(i)"
@@ -108,7 +108,7 @@ fn a_committed_table_is_carried_forward_and_not_written_again() {
         );
         assert_eq!(database.value("SELECT sum(a) FROM one").expect("reads"), Value::HugeInt(1));
         drop(database);
-        let reopened = Database::open(&name).expect("the native database reopens");
+        let reopened = Database::open(&name).expect("the Cask database reopens");
         assert_eq!(
             reopened.value("SELECT count(*) FROM big").expect("reads after reopening"),
             Value::BigInt(rows as i64)
@@ -140,19 +140,19 @@ fn a_committed_table_is_carried_forward_and_not_written_again() {
 fn a_load_beside_a_committed_table_reaches_the_file_without_a_checkpoint() {
     let path = std::env::temp_dir().join(format!("brew-api-stream-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let first = Database::open(&name).expect("a file name starts a native database");
+    let first = Database::open(&name).expect("a file name starts a Cask database");
     first.execute("CREATE TABLE a (x INTEGER)").expect("creates");
     first.execute("INSERT INTO a SELECT * FROM range(100)").expect("inserts");
     drop(first);
 
-    let second = Database::open(&name).expect("the native database reopens");
+    let second = Database::open(&name).expect("the Cask database reopens");
     second.execute("CREATE TABLE b (y INTEGER, s VARCHAR)").expect("creates the second");
     second
         .execute("INSERT INTO b SELECT i, 'row' || i FROM range(0, 100) t(i)")
         .expect("inserts into the second");
     drop(second);
 
-    let third = Database::open(&name).expect("the native database reopens again");
+    let third = Database::open(&name).expect("the Cask database reopens again");
     assert_eq!(
         third.value("SELECT count(*) FROM b").expect("the second table is in the file"),
         Value::BigInt(100)
@@ -180,13 +180,13 @@ fn a_load_beside_a_committed_table_reaches_the_file_without_a_checkpoint() {
 fn a_create_table_as_select_reaches_the_file_without_a_checkpoint() {
     let path = std::env::temp_dir().join(format!("brew-api-ctas-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let first = Database::open(&name).expect("a file name starts a native database");
+    let first = Database::open(&name).expect("a file name starts a Cask database");
     first
         .execute("CREATE TABLE a AS SELECT i AS x, 'row' || i AS s FROM range(0, 100) t(i)")
         .expect("creates and fills");
     drop(first);
 
-    let second = Database::open(&name).expect("the native database reopens");
+    let second = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(
         second.value("SELECT count(*) FROM a").expect("the first table is in the file"),
         Value::BigInt(100)
@@ -196,7 +196,7 @@ fn a_create_table_as_select_reaches_the_file_without_a_checkpoint() {
         .expect("creates the second beside the first");
     drop(second);
 
-    let third = Database::open(&name).expect("the native database reopens again");
+    let third = Database::open(&name).expect("the Cask database reopens again");
     assert_eq!(
         third.value("SELECT count(*) FROM b").expect("the second table is in the file"),
         Value::BigInt(50)
@@ -222,7 +222,7 @@ fn a_create_table_as_select_reaches_the_file_without_a_checkpoint() {
 fn a_create_table_as_select_that_fails_leaves_no_table() {
     let path = std::env::temp_dir().join(format!("brew-api-ctas-err-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database
         .execute("CREATE TABLE t AS SELECT CAST('x' || i AS INTEGER) AS c FROM range(0, 100) r(i)")
         .expect_err("x1 is not an integer");
@@ -245,7 +245,7 @@ fn a_file_takes_one_table_after_another_and_reads_back_every_one() {
     let path = std::env::temp_dir().join(format!("brew-api-slots-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
     for table in 1..=5 {
-        let database = Database::open(&name).expect("the native database opens");
+        let database = Database::open(&name).expect("the Cask database opens");
         database
             .execute(&format!(
                 "CREATE TABLE t{table} AS SELECT i AS a, 'row' || i AS s FROM range(0, 100) x(i)"
@@ -254,7 +254,7 @@ fn a_file_takes_one_table_after_another_and_reads_back_every_one() {
         database.execute("CHECKPOINT").expect("commits");
         drop(database);
     }
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     for table in 1..=5 {
         assert_eq!(
             reopened
@@ -283,7 +283,7 @@ fn a_file_takes_one_table_after_another_and_reads_back_every_one() {
 fn a_dropped_table_is_gone_from_the_file_and_the_rest_are_not() {
     let path = std::env::temp_dir().join(format!("brew-api-drop-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     for table in ["a", "b", "c"] {
         database
             .execute(&format!("CREATE TABLE {table} AS SELECT {} AS x", table.len()))
@@ -294,7 +294,7 @@ fn a_dropped_table_is_gone_from_the_file_and_the_rest_are_not() {
     database.execute("CHECKPOINT").expect("commits the drop");
     drop(database);
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(
         reopened.value("SELECT sum(x) FROM a").expect("the first is there"),
         Value::HugeInt(1)
@@ -321,7 +321,7 @@ fn a_dropped_table_is_gone_from_the_file_and_the_rest_are_not() {
 fn the_last_table_can_be_dropped_and_the_file_says_so() {
     let path = std::env::temp_dir().join(format!("brew-api-last-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t AS SELECT 1 AS x").expect("creates");
     database.execute("CHECKPOINT").expect("commits");
     database.execute("DROP TABLE t").expect("drops the only table");
@@ -340,7 +340,7 @@ fn the_last_table_can_be_dropped_and_the_file_says_so() {
     reopened.execute("CHECKPOINT").expect("commits");
     drop(reopened);
 
-    let again = Database::open(&name).expect("the native database reopens");
+    let again = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(again.value("SELECT sum(x) FROM u").expect("the new table"), Value::HugeInt(2));
     drop(again);
     std::fs::remove_file(path).expect("removes the temporary database");
@@ -355,7 +355,7 @@ fn the_last_table_can_be_dropped_and_the_file_says_so() {
 fn a_database_on_a_file_is_written_when_the_last_handle_goes_away() {
     let path = std::env::temp_dir().join(format!("brew-api-close-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     // Two tables and then the rows, which is the shape that keeps them in memory until the write
     // below. One table and a load goes straight to the file as it runs, and a test over that would
     // pass whether the database wrote anything on the way out or not.
@@ -377,7 +377,7 @@ fn a_database_on_a_file_is_written_when_the_last_handle_goes_away() {
     wal.push(".wal");
     assert!(!std::path::Path::new(&wal).exists(), "the last handle checkpointed the log away");
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(
         reopened.value("SELECT sum(x) FROM t").expect("both rows are in the file"),
         Value::HugeInt(12)
@@ -392,14 +392,14 @@ fn a_database_on_a_file_is_written_when_the_last_handle_goes_away() {
 fn close_writes_the_file_and_says_whether_it_worked() {
     let path = std::env::temp_dir().join(format!("brew-api-explicit-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t (x INTEGER)").expect("creates");
     database.execute("CREATE TABLE u (y INTEGER)").expect("creates the second");
     database.execute("INSERT INTO t VALUES (3)").expect("inserts");
     database.close().expect("the file is written and nothing went wrong");
     assert!(path.exists(), "the file is there as soon as close returns");
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(reopened.value("SELECT sum(x) FROM t").expect("the row"), Value::HugeInt(3));
     // Closing a database that is already on the disk is the checkpoint that finds nothing to do.
     reopened.close().expect("closing a second time writes nothing and works");
@@ -415,7 +415,7 @@ fn close_writes_the_file_and_says_whether_it_worked() {
 fn a_read_only_database_leaves_the_file_alone() {
     let path = std::env::temp_dir().join(format!("brew-api-frozen-{}.brew", std::process::id()));
     let name = path.to_str().expect("a UTF-8 temporary path").to_owned();
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t AS SELECT 1 AS x").expect("creates");
     database.close().expect("writes the file");
     let written = std::fs::metadata(&path).expect("the file is there").len();
@@ -431,7 +431,7 @@ fn a_read_only_database_leaves_the_file_alone() {
     frozen.close().expect("closing writes nothing");
     assert_eq!(std::fs::metadata(&path).expect("the file").len(), written, "the file is untouched");
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     assert_eq!(
         reopened.value("SELECT sum(x) FROM t").expect("the file is what it was"),
         Value::HugeInt(1)
@@ -531,7 +531,7 @@ fn a_declared_row_order_survives_a_checkpoint_and_a_reopen() {
     ];
     let stage_zero = Clustering::new(vec![2, 0, 1], Width::Month, &columns).expect("valid");
 
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database
         .execute("CREATE TABLE lineitem (l_orderkey BIGINT, l_linenumber INTEGER, l_shipdate DATE)")
         .expect("creates");
@@ -551,7 +551,7 @@ fn a_declared_row_order_survives_a_checkpoint_and_a_reopen() {
     database.execute("CHECKPOINT").expect("commits");
     drop(database);
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     reopened.with_catalog(|catalog| {
         let table = catalog.resolve(&["lineitem"]).expect("resolves");
         assert_eq!(
@@ -583,7 +583,7 @@ fn declaring_an_order_after_a_checkpoint_gets_the_file_rewritten() {
     let columns = [Field::new("a", LogicalType::Integer), Field::new("d", LogicalType::Date)];
     let asked = Clustering::new(vec![1], Width::Year, &columns).expect("valid");
 
-    let database = Database::open(&name).expect("a file name starts a native database");
+    let database = Database::open(&name).expect("a file name starts a Cask database");
     database.execute("CREATE TABLE t (a INTEGER, d DATE)").expect("creates");
     database.execute("INSERT INTO t VALUES (1, DATE '2020-01-01')").expect("inserts");
     database.execute("CHECKPOINT").expect("commits once, with no declaration");
@@ -594,7 +594,7 @@ fn declaring_an_order_after_a_checkpoint_gets_the_file_rewritten() {
     database.execute("CHECKPOINT").expect("commits again, for the declaration alone");
     drop(database);
 
-    let reopened = Database::open(&name).expect("the native database reopens");
+    let reopened = Database::open(&name).expect("the Cask database reopens");
     reopened.with_catalog(|catalog| {
         let table = catalog.resolve(&["t"]).expect("resolves");
         assert_eq!(catalog.table(&table).expect("there").clustering(), Some(&asked));

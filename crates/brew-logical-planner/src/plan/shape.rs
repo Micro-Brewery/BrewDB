@@ -481,7 +481,7 @@ mod tests {
     fn a_plan_with_nothing_that_buffers_is_one_pipeline() {
         let (plan, shape) = shaped(concat!(
             "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         assert_eq!(shape.pipelines(), 1);
         assert_eq!(shape.pipeline(plan.root()), 0);
@@ -492,7 +492,7 @@ mod tests {
     fn a_sort_ends_the_pipeline_below_it_and_the_one_above_waits() {
         let (plan, shape) = shaped(concat!(
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         assert_eq!(shape.pipelines(), 2);
         assert_eq!(shape.pipeline(plan.root()), 1, "the sort is the sink of the one below");
@@ -504,8 +504,8 @@ mod tests {
     fn a_join_is_two_pipelines_in_the_order_they_have_to_run() {
         let (plan, shape) = shaped(concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipelines(), 3);
@@ -520,8 +520,8 @@ mod tests {
     fn a_join_told_to_build_on_its_left_runs_that_side_first() {
         let (plan, shape) = shaped(concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         let (left, right) = (left.unwrap(), right.unwrap());
@@ -537,8 +537,8 @@ mod tests {
     fn a_cross_product_keeps_its_left_side_where_it_was() {
         let (plan, shape) = shaped(concat!(
             "CrossProduct\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.pipelines(), 2);
@@ -552,7 +552,7 @@ mod tests {
     fn a_materialisation_is_the_sink_of_the_pipeline_that_fills_it() {
         let (plan, shape) = shaped(concat!(
             "MaterializedCte c @0 [a::INTEGER]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             "  Project #2 [#1.0::INTEGER AS a]\n",
             "    CteScan c @0 #1 [a::INTEGER]\n",
         ));
@@ -568,7 +568,7 @@ mod tests {
     fn the_pipeline_that_waits_is_the_one_the_read_is_in() {
         let (plan, shape) = shaped(concat!(
             "MaterializedCte c @0 [a::INTEGER]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
             "    CteScan c @0 #1 [a::INTEGER]\n",
         ));
@@ -586,7 +586,7 @@ mod tests {
     fn a_body_that_reads_nothing_waits_for_nothing() {
         let (_, shape) = shaped(concat!(
             "MaterializedCte c @0 [a::INTEGER]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             "  Project #2 [1::INTEGER AS one]\n",
             "    Dummy\n",
         ));
@@ -600,7 +600,7 @@ mod tests {
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
             "  Limit 10 offset 0\n",
             "    Sort [#0.0::INTEGER DESC NULLS FIRST]\n",
-            "      Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         assert_eq!(shape.pipelines(), 3);
         assert_eq!(shape.pipeline(plan.root()), 1);
@@ -614,7 +614,7 @@ mod tests {
         let (plan, shape) = shaped(concat!(
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
             "  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         let filter = plan.node(plan.root()).input(0).unwrap();
         let get = plan.node(filter).input(0).unwrap();
@@ -629,8 +629,8 @@ mod tests {
     fn a_node_with_two_inputs_is_two_operators_and_the_first_side_is_numbered_first() {
         let (plan, shape) = shaped(concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         let (left, right) = (plan.node(plan.root()).input(0), plan.node(plan.root()).input(1));
         assert_eq!(shape.operator(plan.root()), 0);
@@ -645,7 +645,7 @@ mod tests {
         let (_, shape) = shaped(concat!(
             "Sort [#0.0::INTEGER ASC NULLS LAST]\n",
             "  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
         ));
         assert_eq!(shape.consumer(0), None, "the sort is what the answer is read from");
         assert_eq!(shape.consumer(1), Some(0));
@@ -659,8 +659,8 @@ mod tests {
     fn the_gathered_side_feeds_the_operator_that_holds_it_rather_than_the_join() {
         let (_, shape) = shaped(concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n",
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n",
         ));
         assert_eq!(shape.consumer(0), None, "the join produces the answer");
         assert_eq!(shape.consumer(1), Some(0), "the gather hands the held side to the join");
@@ -676,7 +676,7 @@ mod tests {
         let (_, shape) = shaped(concat!(
             "Project #2 [#3.0::INTEGER AS a]\n",
             "  MaterializedCte c @0 [a::INTEGER]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             "    CteScan c @0 #1 [a::INTEGER]\n",
         ));
         assert_eq!(shape.consumer(0), None);

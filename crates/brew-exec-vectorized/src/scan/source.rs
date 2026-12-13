@@ -107,7 +107,7 @@ pub(crate) struct Frequencies {
 }
 
 impl Frequencies {
-    /// Builds exact aggregate rows supplied by a certified native derived-group synopsis.
+    /// Builds exact aggregate rows supplied by a certified Cask derived-group synopsis.
     pub(crate) fn records(schema: Schema, records: Vec<Vec<Value>>) -> Result<Self> {
         let types = schema.types();
         let mut chunks = Vec::with_capacity(records.len().div_ceil(VECTOR_SIZE));
@@ -406,7 +406,7 @@ fn poisoned<T>(_: T) -> Error {
 /// as the difference between 20 GB and 200 MB on ClickBench.
 ///
 /// A morsel here is one stored chunk, because that is the unit the table hands back and reading
-/// half of one costs the same as reading all of it. Over a native file with enough stripes to go
+/// half of one costs the same as reading all of it. Over a Cask file with enough stripes to go
 /// round it is a whole stripe instead, which is sixty four chunks, for the reason [`CaskScanCursor::stripes`]
 /// gives.
 ///
@@ -1461,7 +1461,7 @@ impl Pushed {
     }
 }
 
-/// How a native scan cuts its parts into morsels.
+/// How a Cask scan cuts its parts into morsels.
 ///
 /// A run is a range of part numbers and a morsel covers one run. The ranges are built out of the
 /// parts the zone maps leave alive, so a run holds work rather than holding whatever happened to sit
@@ -3225,7 +3225,7 @@ impl<'a> CaskScanCursor<'a> {
     /// worth doing: this runs on the one thread every worker is waiting for, and a table in memory
     /// puts a hundred and twenty chunks in a row group, so on twenty million rows the walk was
     /// 19,532 lookups to arrive at 163 numbers the groups were already holding. It does not show up
-    /// in a query time, and the reason to say so is that the same walk on a native file is sixty
+    /// in a query time, and the reason to say so is that the same walk on a Cask file is sixty
     /// four parts to a stripe and nobody would have thought to look.
     fn bounded(&self) -> (Vec<Live>, usize) {
         let probes = self.testing();
@@ -5919,11 +5919,11 @@ mod tests {
         assert!(handout.take().is_none());
     }
 
-    /// A native file of `parts` parts of `rows` rows each, and the catalog table over it.
+    /// A Cask file of `parts` parts of `rows` rows each, and the catalog table over it.
     ///
     /// The file is written rather than faked because the thing under test is what the scan does
     /// with the stripes the format puts the parts in, and only the format knows where those are.
-    fn native(label: &str, parts: usize, rows: usize) -> (CaskTable, std::path::PathBuf) {
+    fn cask(label: &str, parts: usize, rows: usize) -> (CaskTable, std::path::PathBuf) {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time advances")
@@ -5955,16 +5955,16 @@ mod tests {
             Vec::new(),
             Vec::new(),
         )
-        .expect("a native table");
+        .expect("a Cask table");
         (table, path)
     }
 
     /// A scan of a table, built the way the builder builds one.
     fn scan_of(table: &CaskTable) -> CaskScanCursor<'_> {
-        let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
+        let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6006,8 +6006,8 @@ mod tests {
     /// reads too small to keep the disk busy. A morsel that is a whole stripe gives the page to one
     /// worker and there is nothing left to race for.
     #[test]
-    fn a_native_scan_with_stripes_enough_for_every_worker_hands_out_stripes() {
-        let (table, path) = native("stripes", 512, 50);
+    fn a_cask_scan_with_stripes_enough_for_every_worker_hands_out_stripes() {
+        let (table, path) = cask("stripes", 512, 50);
         let scan = scan_of(&table);
         let stripes = table.rows().stripe_parts();
         assert_eq!(stripes.len(), 8, "eight full stripes of sixty four parts");
@@ -6028,8 +6028,8 @@ mod tests {
     /// A stripe per worker would leave every worker but one with nothing at all, and the duplicate
     /// reads it saves are worth less than the rest of the machine.
     #[test]
-    fn a_native_scan_with_one_stripe_hands_out_parts() {
-        let (table, path) = native("one-stripe", 64, 400);
+    fn a_cask_scan_with_one_stripe_hands_out_parts() {
+        let (table, path) = cask("one-stripe", 64, 400);
         let scan = scan_of(&table);
         assert_eq!(table.rows().stripe_parts().len(), 1, "one stripe and more workers than that");
 
@@ -6042,12 +6042,12 @@ mod tests {
         std::fs::remove_file(path).expect("remove scratch file");
     }
 
-    /// A scan of a native table with bounds tests on its only column, the way a filter compiles one.
+    /// A scan of a Cask table with bounds tests on its only column, the way a filter compiles one.
     fn pruned_scan(table: &CaskTable, tests: Vec<(usize, Op, Bound)>) -> CaskScanCursor<'_> {
-        let plan = Plan::parse("Get memory.main.items AS items #0 [id::INTEGER]")
+        let plan = Plan::parse("TableScan memory.main.items AS items #0 [id::INTEGER]")
             .expect("the plan text round trips");
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(plan.root())).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("the plan is a get");
         };
@@ -6071,8 +6071,8 @@ mod tests {
     /// is cut up, because a morsel per stripe would have given one worker everything and the other
     /// nothing, which is how ClickBench 39 came to be faster on one thread than on sixteen.
     #[test]
-    fn a_native_scan_divides_the_stripe_that_survives_pruning() {
-        let (table, path) = native("pruned", 128, 400);
+    fn a_cask_scan_divides_the_stripe_that_survives_pruning() {
+        let (table, path) = cask("pruned", 128, 400);
         assert_eq!(table.rows().stripe_parts().len(), 2, "two full stripes of sixty four parts");
         let scan = pruned_scan(&table, vec![(0, Op::GreaterOrEqual, Bound::Int(25_600))]);
 
@@ -6422,16 +6422,17 @@ mod tests {
     /// The plan is written out and parsed rather than assembled, so the predicate this applies is
     /// the one a query would really have produced, casts and all.
     fn applying<'a>(table: &'a CaskTable, predicate: &str) -> (Plan, CaskScanCursor<'a>) {
-        let plan =
-            Plan::parse(&format!("Filter {predicate}\n  Get memory.main.t AS t #0 [n::INTEGER]"))
-                .expect("the plan text round trips");
+        let plan = Plan::parse(&format!(
+            "Filter {predicate}\n  TableScan memory.main.t AS t #0 [n::INTEGER]"
+        ))
+        .expect("the plan text round trips");
         let Some(logical::Filter { input, predicate }) =
             (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("under a get");
         };
@@ -6477,7 +6478,7 @@ mod tests {
         .expect("two columns");
         let stored = |predicate: &str| {
             let plan = Plan::parse(&format!(
-                "Filter {predicate}\n  Get memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
+                "Filter {predicate}\n  TableScan memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
             ))
             .expect("the plan text round trips");
             let Some(logical::Filter { input, predicate }) =
@@ -6485,8 +6486,8 @@ mod tests {
             else {
                 panic!("the plan is a filter");
             };
-            let Some(logical::Get { index, columns, .. }) =
-                (plan.node(input)).downcast_ref::<logical::Get>().copied()
+            let Some(logical::TableScan { index, columns, .. }) =
+                (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
             else {
                 panic!("under a get")
             };
@@ -6564,7 +6565,7 @@ mod tests {
             .collect::<Vec<_>>();
         table.append_rows(&rows).expect("rows");
         let plan = Plan::parse(
-            "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  Get memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
+            "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  TableScan memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
         )
         .expect("the plan text round trips");
         let Some(logical::Filter { input, predicate }) =
@@ -6572,8 +6573,8 @@ mod tests {
         else {
             panic!("the plan is a filter");
         };
-        let Some(logical::Get { index, columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        let Some(logical::TableScan { index, columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
         else {
             panic!("under a get")
         };
@@ -7035,7 +7036,7 @@ mod tests {
         assert_eq!(cutting(0, 0), Vec::new());
     }
 
-    /// What a load asks a scan to gather up to. See `NativeSink` in the `brew` crate.
+    /// What a load asks a scan to gather up to. See `CaskSink` in the `brew` crate.
     const LOAD: usize = 131_072;
 
     /// A scan with one thread that a load asked to gather takes the fixture's two groups as one
@@ -7130,7 +7131,7 @@ mod tests {
     /// of them are here rather than only in the comment, because a constant with a benchmark behind
     /// it should fail a test when somebody changes it without running one.
     #[test]
-    fn native_workers_grow_with_the_rows_there_are_to_divide() {
+    fn cask_workers_grow_with_the_rows_there_are_to_divide() {
         for (rows, workers) in [
             (0, 1),
             (1_000, 1),
@@ -7154,7 +7155,7 @@ mod tests {
     /// about a dozen times what reading it cost, and at a weight of one the whole query ran on one
     /// thread of thirty two.
     #[test]
-    fn native_workers_grow_with_the_work_behind_each_row() {
+    fn cask_workers_grow_with_the_work_behind_each_row() {
         for (rows, weight, workers) in [
             (24_576, 1, 1),
             (24_576, 2, 2),

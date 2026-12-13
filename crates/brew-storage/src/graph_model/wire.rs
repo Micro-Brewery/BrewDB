@@ -3,7 +3,7 @@
 //! docs/specs/graph/03-the-file-format.md section 3.3 asks for a fixed header carrying what the build
 //! observed, then the form's own payload. This module is that layout and nothing else: it does not
 //! know what a section is, what an extent is or where in a file the bytes go, because
-//! `brew-native` is the crate that knows those and it is above this one.
+//! `brew-storage-cask` is the crate that knows those and it is above this one.
 //!
 //! The header is forty bytes and not the twenty four section 3.3 quotes. Three reasons, and the
 //! difference is worth naming rather than quietly absorbing. `base` has to be an `i128` because a

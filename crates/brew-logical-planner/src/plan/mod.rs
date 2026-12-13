@@ -23,7 +23,7 @@
 //!     Sort [#1.1::BIGINT DESC NULLS LAST]
 //!       Aggregate #1 groups=[#0.0::VARCHAR] aggregates=[count_star()::BIGINT]
 //!         Filter (#0.0::VARCHAR <> ''::VARCHAR)::BOOLEAN
-//!           Get memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]
+//!           TableScan memory.main.hits AS hits #0 [SearchPhrase::VARCHAR]
 //! ```
 //!
 //! [`Plan::parse`] reads that back, and printing the result produces the same text. That fixed
@@ -99,9 +99,9 @@ pub type PipelineRef = u32;
 
 pub use crate::operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain,
-    ExpressionRoot, ExpressionScope, Fetch, Filter, Get, GroupingSets, Join, LateralFunction,
-    Limit, LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor,
-    MaterializedCte, Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction,
-    TableVisibility, TopN, Values, Window,
+    ExpressionRoot, ExpressionScope, Fetch, Filter, GroupingSets, Join, LateralFunction, Limit,
+    LimitPercent, LimitTies, LinkJoin, LogicalOperator, LogicalOperatorVisitor, MaterializedCte,
+    Project, RecursiveCte, SetOp, Sort, TableFetch, TableFunction, TableScan, TableVisibility,
+    TopN, Values, Window,
 };
 pub use arena::InsertOperator;

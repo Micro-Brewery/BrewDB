@@ -82,7 +82,7 @@ impl Rows {
     pub fn stored_parts(&self, column: usize) -> Result<Vec<StoredPart>> {
         match self {
             Self::Memory(_) => Ok(Vec::new()),
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.stored_parts(column)
             }
         }
@@ -157,7 +157,7 @@ impl Rows {
     /// parts that hold any of them.
     fn places(&self, numbers: &[u64]) -> Result<Vec<Place>> {
         let (reader, gone) = match self {
-            Self::Native(reader) | Self::Grown(reader, _) => (reader, None),
+            Self::Cask(reader) | Self::Grown(reader, _) => (reader, None),
             Self::Masked(reader, gone, _) => (reader, Some(&**gone)),
             Self::Memory(_) => {
                 return Err(Error::internal("rows named in a table that is not a file"));
@@ -254,7 +254,7 @@ impl Rows {
     ) -> Result<()> {
         let places = self.places(numbers)?;
         let (reader, mut gone) = match self {
-            Self::Native(reader) | Self::Grown(reader, _) => {
+            Self::Cask(reader) | Self::Grown(reader, _) => {
                 (reader.clone(), Gone::none(reader.parts()))
             }
             Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
@@ -277,7 +277,7 @@ impl Rows {
         let empty = Self::Memory(MemoryTable::new(Vec::new()));
         let tail = match std::mem::replace(self, empty) {
             Self::Grown(_, tail) | Self::Masked(_, _, tail) => tail,
-            Self::Native(_) | Self::Memory(_) => Self::tail_of(reader.as_ref()),
+            Self::Cask(_) | Self::Memory(_) => Self::tail_of(reader.as_ref()),
         };
         *self = Self::Masked(reader, Arc::new(gone), tail);
         Ok(())
@@ -287,11 +287,11 @@ impl Rows {
     ///
     /// # Errors
     ///
-    /// If the rows are not a native or masked file, the numbers do not rise, or a number is past
+    /// If the rows are not a Cask or masked file, the numbers do not rise, or a number is past
     /// the table.
     pub fn take_masked(&mut self, numbers: &[u64]) -> Result<()> {
         let (reader, mut gone) = match self {
-            Self::Native(reader) => (reader.clone(), Gone::none(reader.parts())),
+            Self::Cask(reader) => (reader.clone(), Gone::none(reader.parts())),
             Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
             _ => return Err(Error::internal("rows taken out of a table that is not a file")),
         };
@@ -322,7 +322,7 @@ impl Rows {
         *self = if gone.total() >= reader.row_count() {
             Self::Memory(Self::tail_of(reader.as_ref()))
         } else if gone.is_empty() && !gone.is_patched() {
-            Self::Native(reader)
+            Self::Cask(reader)
         } else {
             Self::masked(reader, Arc::new(gone))
         };
@@ -339,7 +339,7 @@ impl Rows {
     pub fn remove_picked(&mut self, picks: &[(usize, Vec<u32>)], workers: usize) -> Result<bool> {
         let filed = match self {
             Self::Memory(_) => 0,
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.parts()
             }
         };
@@ -348,7 +348,7 @@ impl Rows {
         let mut moved = false;
         if split > 0 {
             let (reader, mut gone) = match self {
-                Self::Native(reader) | Self::Grown(reader, _) => {
+                Self::Cask(reader) | Self::Grown(reader, _) => {
                     (reader.clone(), Gone::none(reader.parts()))
                 }
                 Self::Masked(reader, gone, _) => (reader.clone(), Gone::clone(gone)),
@@ -365,11 +365,11 @@ impl Rows {
             }
             let empty = Self::Memory(MemoryTable::new(Vec::new()));
             *self = match std::mem::replace(self, empty) {
-                Self::Native(_) if gone.total() >= reader.row_count() => {
+                Self::Cask(_) if gone.total() >= reader.row_count() => {
                     moved = true;
                     Self::Memory(Self::tail_of(reader.as_ref()))
                 }
-                Self::Native(_) => Self::masked(reader, Arc::new(gone)),
+                Self::Cask(_) => Self::masked(reader, Arc::new(gone)),
                 Self::Grown(_, tail) | Self::Masked(_, _, tail) => {
                     Self::Masked(reader, Arc::new(gone), tail)
                 }
@@ -458,7 +458,7 @@ impl Rows {
                 let part = spot.part - reader.parts();
                 return rows.put_row(part, spot.place as usize, targets, values);
             }
-            Self::Native(_) | Self::Grown(..) | Self::Masked(..) => {}
+            Self::Cask(_) | Self::Grown(..) | Self::Masked(..) => {}
         }
         self.patch_kept(fields, &[spot.number], targets, std::slice::from_ref(row))?;
         Ok(true)
@@ -515,7 +515,7 @@ impl Rows {
         // are written where they are.
         let parts = match self {
             Self::Memory(_) => 0,
-            Self::Native(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
+            Self::Cask(reader) | Self::Grown(reader, _) | Self::Masked(reader, ..) => {
                 reader.parts()
             }
         };

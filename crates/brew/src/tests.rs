@@ -5490,7 +5490,7 @@ fn a_plan_prints_parent_before_child() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines[0].starts_with("Project"), "{text}");
     assert!(lines[1].trim_start().starts_with("Filter"), "{text}");
-    assert!(lines[2].trim_start().starts_with("Get memory.main.t"), "{text}");
+    assert!(lines[2].trim_start().starts_with("TableScan memory.main.t"), "{text}");
 }
 
 /// A predicate nothing can satisfy is answered without reading the table. The plan is the assertion
@@ -5500,12 +5500,12 @@ fn a_plan_prints_parent_before_child() {
 fn a_query_that_cannot_match_answers_nothing_without_reading_the_table() {
     let db = database();
     let text = db.plan("SELECT x FROM t WHERE false").unwrap();
-    assert!(!text.contains("Get memory.main.t"), "{text}");
+    assert!(!text.contains("TableScan memory.main.t"), "{text}");
     assert_eq!(rows(&db, "SELECT x FROM t WHERE false"), Vec::<Vec<Value>>::new());
     assert_eq!(rows(&db, "SELECT x FROM t LIMIT 0"), Vec::<Vec<Value>>::new());
     db.execute("SET disabled_optimizers = 'empty_result_pullup'").unwrap();
     let text = db.plan("SELECT x FROM t WHERE false").unwrap();
-    assert!(text.contains("Get memory.main.t"), "{text}");
+    assert!(text.contains("TableScan memory.main.t"), "{text}");
     assert_eq!(rows(&db, "SELECT x FROM t WHERE false"), Vec::<Vec<Value>>::new());
     assert_eq!(rows(&db, "SELECT x FROM t LIMIT 0"), Vec::<Vec<Value>>::new());
 }
@@ -7386,7 +7386,7 @@ fn a_checkpoint_builds_a_key_map_over_the_parent_of_every_declared_relationship(
         "and the map that was built is read back without being built again"
     );
     drop(reopened);
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 #[test]
@@ -7650,7 +7650,7 @@ fn operator<'a>(
 /// The operators of a small query and what each of them reported.
 ///
 /// There is no filter operator in here to read, and there is no way to write one over a stored
-/// table any more: a filter sitting directly on a `Get` is applied by the scan and gets no operator
+/// table any more: a filter sitting directly on a `TableScan` is applied by the scan and gets no operator
 /// of its own, whatever its predicate is. So the scan is both halves of this, and the rows flowing
 /// from one operator to the next are read off the projection above it instead.
 #[test]
@@ -8293,7 +8293,7 @@ fn a_table_built_from_a_query_keeps_the_dictionary_the_query_produced() {
 #[test]
 fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
     let path = std::env::temp_dir().join(format!(
-        "brew-native-checkpoint-{}-{}.rdb",
+        "brew-cask-checkpoint-{}-{}.rdb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8301,7 +8301,7 @@ fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE hits (id INTEGER, name VARCHAR)").expect("the table is made");
     database
         .execute("INSERT INTO hits VALUES (1, 'one'), (2, NULL), (3, 'three')")
@@ -8311,7 +8311,7 @@ fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
     assert!(
         database
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_native()
+                storage.row_storage().expect("row storage").rows().is_cask()
             })
             .expect("the table is there")
     );
@@ -8319,12 +8319,12 @@ fn a_file_backed_insert_streams_into_a_snapshot_that_a_new_process_can_read() {
     drop(database);
 
     let reopened = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the committed native database reopens");
+        .expect("the committed Cask database reopens");
     assert_eq!(
         rows(&reopened, "SELECT count(*), sum(id), min(name) FROM hits"),
         vec![vec![Value::BigInt(3), Value::HugeInt(6), Value::Varchar("one".into())]]
     );
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 /// A table with a primary key is loaded as a stream too, with its keys checked before the file says
@@ -8341,15 +8341,15 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE seen (id INTEGER PRIMARY KEY, name VARCHAR)").unwrap();
     database.execute("CREATE TABLE kept (id INTEGER PRIMARY KEY, name VARCHAR UNIQUE)").unwrap();
     database.execute("CHECKPOINT").unwrap();
-    let native = |name: &str| {
+    let cask = |name: &str| {
         let name = brew_catalog::QualifiedName::new("memory", "main", name);
         database
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_native()
+                storage.row_storage().expect("row storage").rows().is_cask()
             })
             .expect("the table is there")
     };
@@ -8363,7 +8363,7 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
     );
     assert_eq!(rows(&database, "SELECT count(*) FROM seen"), vec![vec![Value::BigInt(0)]]);
     database.execute("INSERT INTO seen SELECT i, 'x' FROM range(10000) AS r(i)").unwrap();
-    assert!(native("seen"), "the load streamed into the file");
+    assert!(cask("seen"), "the load streamed into the file");
     // The keys of the empty table, built by the refused load, are not the keys of the full one.
     assert_eq!(
         refusal(&database, "INSERT INTO seen VALUES (42, 'y')"),
@@ -8378,7 +8378,7 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
         vec![vec![Value::BigInt(10001), Value::BigInt(10001)]]
     );
     drop(reopened);
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 /// A schema committed by an earlier session is still loaded as a stream rather than through memory.
@@ -8397,7 +8397,7 @@ fn a_keyed_insert_streams_and_a_repeated_key_is_refused_the_way_the_pin_does() {
 #[test]
 fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
     let path = std::env::temp_dir().join(format!(
-        "brew-native-empty-reload-{}-{}.rdb",
+        "brew-cask-empty-reload-{}-{}.rdb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8405,7 +8405,7 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE hits (id INTEGER, name VARCHAR)").expect("the table is made");
     database.execute("CHECKPOINT").expect("the empty table is committed on its own");
     drop(database);
@@ -8419,7 +8419,7 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
     assert!(
         reopened
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_native()
+                storage.row_storage().expect("row storage").rows().is_cask()
             })
             .expect("the table is there")
     );
@@ -8431,7 +8431,7 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
         rows(&again, "SELECT count(*), sum(id), min(name) FROM hits"),
         vec![vec![Value::BigInt(3), Value::HugeInt(6), Value::Varchar("one".into())]]
     );
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 /// The same load with a table beside it in the file, whose rows the new generation carries forward.
@@ -8444,7 +8444,7 @@ fn an_insert_into_a_committed_empty_table_streams_into_the_file() {
 #[test]
 fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
     let path = std::env::temp_dir().join(format!(
-        "brew-native-empty-neighbour-{}-{}.rdb",
+        "brew-cask-empty-neighbour-{}-{}.rdb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8452,7 +8452,7 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE kept (id INTEGER)").expect("the neighbour is made");
     database.execute("INSERT INTO kept VALUES (7), (8)").expect("the neighbour gets rows");
     database.execute("CREATE TABLE hits (id INTEGER, name VARCHAR)").expect("the target is made");
@@ -8466,7 +8466,7 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
     assert!(
         reopened
             .with_table_storage(&name, |storage| {
-                storage.row_storage().expect("row storage").rows().is_native()
+                storage.row_storage().expect("row storage").rows().is_cask()
             })
             .expect("the table is there")
     );
@@ -8480,7 +8480,7 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
         rows(&again, "SELECT count(*), sum(id) FROM kept"),
         vec![vec![Value::BigInt(2), Value::HugeInt(15)]]
     );
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 /// A temporary table never reaches the file, so reopening the file does not find one.
@@ -8491,7 +8491,7 @@ fn a_committed_empty_table_streams_beside_a_table_that_holds_rows() {
 #[test]
 fn a_temporary_table_is_not_written_into_a_file_backed_database() {
     let path = std::env::temp_dir().join(format!(
-        "brew-native-temporary-{}-{}.rdb",
+        "brew-cask-temporary-{}-{}.rdb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8499,7 +8499,7 @@ fn a_temporary_table_is_not_written_into_a_file_backed_database() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE kept (id INTEGER)").expect("the stored table is made");
     database.execute("INSERT INTO kept VALUES (1), (2)").expect("the stored rows go in");
     database
@@ -8511,19 +8511,19 @@ fn a_temporary_table_is_not_written_into_a_file_backed_database() {
     drop(database);
 
     let reopened = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the committed native database reopens");
+        .expect("the committed Cask database reopens");
     assert_eq!(rows(&reopened, "SELECT count(*) FROM kept"), vec![vec![Value::BigInt(2)]]);
     assert_eq!(
         rows(&reopened, "SELECT table_name FROM duckdb_tables() ORDER BY table_name"),
         vec![vec![text("kept")]]
     );
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 #[test]
-fn a_native_frequency_synopsis_answers_count_topn() {
+fn a_cask_frequency_synopsis_answers_count_topn() {
     let path = std::env::temp_dir().join(format!(
-        "brew-native-frequency-{}-{}.rdb",
+        "brew-cask-frequency-{}-{}.rdb",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8531,7 +8531,7 @@ fn a_native_frequency_synopsis_answers_count_topn() {
             .as_nanos()
     ));
     let database = Database::open(path.to_str().expect("a UTF-8 temporary path"))
-        .expect("the new native database opens");
+        .expect("the new Cask database opens");
     database.execute("CREATE TABLE hits (id BIGINT)").expect("the table is made");
     database
         .execute(
@@ -8560,7 +8560,7 @@ fn a_native_frequency_synopsis_answers_count_topn() {
         ]
     );
     drop(database);
-    std::fs::remove_file(path).expect("the temporary native database is removed");
+    std::fs::remove_file(path).expect("the temporary Cask database is removed");
 }
 
 #[test]

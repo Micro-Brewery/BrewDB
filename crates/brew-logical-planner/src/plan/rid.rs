@@ -120,7 +120,7 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         fn visit_grouping_sets(&mut self, _: &logical::GroupingSets) {
             self.out = Carried::none();
         }
-        fn visit_get(&mut self, op: &logical::Get) {
+        fn visit_table_scan(&mut self, op: &logical::TableScan) {
             self.out = Carried::of(op.index);
         }
         fn visit_table_fetch(&mut self, op: &logical::TableFetch) {
@@ -278,7 +278,7 @@ mod tests {
             Field::new("b", LogicalType::Integer),
         ]);
         let name = plan.intern("t");
-        plan.add_node(logical::Get {
+        plan.add_node(logical::TableScan {
             catalog: name,
             schema: name,
             table: name,

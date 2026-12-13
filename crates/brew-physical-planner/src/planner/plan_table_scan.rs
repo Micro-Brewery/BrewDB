@@ -1,4 +1,4 @@
-//! Physical scan generation for a logical `Get`.
+//! Physical scan generation for a logical `TableScan`.
 
 use std::sync::Arc;
 
@@ -8,8 +8,11 @@ use brew_logical_planner::Plan;
 
 use crate::{PhysicalOperator, Schema, TableReference, TableScan};
 
-pub(super) fn plan_get(plan: &Plan, op: &logical::Get) -> Result<Arc<dyn PhysicalOperator>> {
-    let logical::Get { catalog, schema, table, index, columns, .. } = *op;
+pub(super) fn plan_table_scan(
+    plan: &Plan,
+    op: &logical::TableScan,
+) -> Result<Arc<dyn PhysicalOperator>> {
+    let logical::TableScan { catalog, schema, table, index, columns, .. } = *op;
     let table = TableReference {
         catalog: plan.string(catalog).to_owned(),
         schema: plan.string(schema).to_owned(),

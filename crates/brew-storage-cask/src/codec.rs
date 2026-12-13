@@ -1,4 +1,4 @@
-//! Native format page, directory, dictionary, and statistics codecs.
+//! Cask format page, directory, dictionary, and statistics codecs.
 
 use super::*;
 
@@ -61,7 +61,7 @@ pub(crate) fn type_tag(ty: &LogicalType) -> Result<u8> {
         LogicalType::Map(key, value) => type_tag(key).and(type_tag(value)).map(|_| 38),
         LogicalType::Union(members) => fields_tag(members, 39),
         LogicalType::Array(element, _) => type_tag(element).map(|_| 40),
-        _ => Err(Error::not_implemented(format!("native storage for {ty}"))),
+        _ => Err(Error::not_implemented(format!("Cask storage for {ty}"))),
     }
 }
 
@@ -4002,7 +4002,7 @@ pub(crate) fn encode(vector: &Vector, settling: &mut Settling) -> Result<Vec<u8>
             }
             out.extend_from_slice(&bytes);
         }
-        _ => return Err(Error::not_implemented(format!("native page for {ty}"))),
+        _ => return Err(Error::not_implemented(format!("Cask page for {ty}"))),
     }
     Ok(out)
 }
@@ -5107,7 +5107,7 @@ pub(crate) fn open_global_dictionary(
     }
     // Read where the file is mapped, and let go of a stretch at a time as the checksum passes it,
     // so that opening the column leaves only the pages its reads land in, for the reason on
-    // [`NativeText::offsets`].
+    // [`CaskText::offsets`].
     let mapped = map.and_then(|map| Some((map, map.get(page.offset, index_len)?)));
     let mut read = None;
     let (index, sum) = if let Some((map, index)) = mapped {
@@ -5151,7 +5151,7 @@ pub(crate) fn open_global_dictionary(
     if gram_end > page.length as usize {
         return Err(invalid("global dictionary signatures exceed their page"));
     }
-    let grams = gram_hash.map(|hash| NativeGrams {
+    let grams = gram_hash.map(|hash| CaskGrams {
         start: page.offset + body_len as u64,
         length: gram_len,
         width: gram_width,
@@ -5220,7 +5220,7 @@ pub(crate) fn open_global_dictionary(
     }
     Vector::external_text(
         ty.clone(),
-        Arc::new(NativeText {
+        Arc::new(CaskText {
             file,
             _hold: hold,
             values: count,
@@ -5962,7 +5962,7 @@ pub(crate) fn decode(
             push_values(&mut values, ty, &ends)?;
             Data::Varlen(values)
         }
-        _ => return Err(Error::not_implemented(format!("native page for {ty}"))),
+        _ => return Err(Error::not_implemented(format!("Cask page for {ty}"))),
     };
     if cur.at != bytes.len() {
         return Err(invalid("page has trailing bytes"));

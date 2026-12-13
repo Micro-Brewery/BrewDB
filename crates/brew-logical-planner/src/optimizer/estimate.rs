@@ -105,7 +105,7 @@ pub enum Key<'a> {
 /// counted rather than sampled or guessed, the estimates are what this module makes out of them,
 /// and the two want different names or a reader has to work out which one a variable holds.
 ///
-/// A side table rather than a field on [`crate::plan::Get`], and a plain count rather than a handle on the
+/// A side table rather than a field on [`crate::plan::TableScan`], and a plain count rather than a handle on the
 /// catalog. Both of those are so that a plan stays a value: the optimizer's own tests build plans
 /// out of text with no database anywhere near them, `Plan::parse` of a printed plan gives back the
 /// plan it was printed from, and neither of those survives a node that carries a number only a
@@ -310,7 +310,7 @@ pub const CARDINALITY: Use = Use::Decide;
 ///
 /// `COUNT(DISTINCT c)` is the read that would declare [`Use::Answer`] here, and it is not written
 /// yet. When it is, the class rule refuses everything but an exact count, which is a file of one row
-/// group or a native table's dictionary, per `docs/specs/stats/05-every-query.md` section 5.1.
+/// group or a Cask table's dictionary, per `docs/specs/stats/05-every-query.md` section 5.1.
 pub const DISTINCT: Use = Use::Decide;
 
 /// How a frequency count is read: to pick between plans, like every other number here.
@@ -546,8 +546,8 @@ pub fn rows_stat_into(
         // The catalog counted these rather than estimating them, so the count is the count. That
         // is the one exact number a plan starts from today and it is why the histogram does not
         // read all unknown: a scan knows, and everything above it stops knowing.
-        if let Some(logical::Get { catalog, schema, table, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { catalog, schema, table, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             stats.get(&Key::Rows {
                 catalog: plan.string(catalog),
@@ -980,7 +980,7 @@ fn kept(
     // than from either, which is what `Propagation` is for. A reader chasing a bad estimate wants to
     // know which supplier to go and look at without reading the predicate back.
     // A distinct count says where it came from rather than naming one source for all of them. It is
-    // a native table's dictionary, or what a Parquet writer counted per row group, or the sketch a
+    // a Cask table's dictionary, or what a Parquet writer counted per row group, or the sketch a
     // table in memory builds as its rows arrive, and a reader chasing a bad estimate wants to know
     // which of the three to go and look at. Two conditions whose counts came from different places
     // say `Propagation` for the same reason a fraction two suppliers contributed to does.
@@ -1352,8 +1352,8 @@ fn condition(
         return None;
     }
     let names = {
-        if let Some(logical::Get { columns, .. }) =
-            (plan.node(input)).downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { columns, .. }) =
+            (plan.node(input)).downcast_ref::<logical::TableScan>().copied()
         {
             plan.field_list(columns)
         } else {
@@ -1570,7 +1570,7 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
         let carried = {
             let matched_relation = plan.node(at);
 
-            if matched_relation.is::<logical::Get>() {
+            if matched_relation.is::<logical::TableScan>() {
                 return rows_stat(plan, at, stats).value().copied();
             } else if let Some((list,)) = matched_relation
                 .downcast_ref::<logical::Project>()
@@ -1604,7 +1604,7 @@ fn held_by(plan: &Plan, binding: ColumnBinding, stats: &Facts) -> Option<u64> {
 fn scanned_rows(plan: &Plan, node: NodeRef, stats: &Facts) -> Option<u64> {
     let mut at = node;
     for _ in 0..16 {
-        if (plan.node(at)).is::<logical::Get>() {
+        if (plan.node(at)).is::<logical::TableScan>() {
             return rows_stat(plan, at, stats).value().copied();
         }
         match (plan.node(at).arity(), plan.node(at).input(0)) {
@@ -1663,9 +1663,9 @@ fn scanned_fields(plan: &Plan, input: NodeRef) -> Option<&[Field]> {
         let matched_relation = plan.node(input);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { columns, .. }| (columns,))
+            .map(|logical::TableScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::TableFunction>()
@@ -2029,7 +2029,7 @@ fn common(
 /// exists does not.
 ///
 /// Only an exact distinct count divides. Where the number of values is a ceiling rather than a count,
-/// which is what a native file's integer column gets out of the span between its two ends, the
+/// which is what a Cask file's integer column gets out of the span between its two ends, the
 /// division is over more values than the column has and comes out under the truth by that factor. A
 /// native column of a thousand values between 1 and 1999 gets 1999 from the span, and its tail of
 /// 4,890 rows divided by the 1,487 values that ceiling leaves is three rows where the answer is ten.
@@ -2147,9 +2147,9 @@ fn asked<'a>(
         let matched_relation = plan.node(input);
 
         if let Some((columns,)) = matched_relation
-            .downcast_ref::<logical::Get>()
+            .downcast_ref::<logical::TableScan>()
             .copied()
-            .map(|logical::Get { columns, .. }| (columns,))
+            .map(|logical::TableScan { columns, .. }| (columns,))
             .or_else(|| {
                 matched_relation
                     .downcast_ref::<logical::TableFunction>()
@@ -2242,8 +2242,8 @@ fn follow(
     {
         let matched_relation = plan.node(at);
 
-        if let Some(logical::Get { catalog, schema, table, index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        if let Some(logical::TableScan { catalog, schema, table, index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
         {
             {
                 let Some(field) = plan.field_list(columns).get(position) else {
@@ -2257,7 +2257,7 @@ fn follow(
                 if matches!(distinct, Stat::Known { .. }) {
                     return distinct;
                 }
-                // What the store said about itself, which for a native table is the dictionary for
+                // What the store said about itself, which for a Cask table is the dictionary for
                 // a string column and the span between the two ends for an integer one. Second to
                 // `ANALYZE`, because `ANALYZE` counted the column and this bounds it.
                 let measured = plan.distinct_measured(index, &field.name);
@@ -2559,8 +2559,8 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
                     predicates.push(predicate);
                     at = input;
                 }
-            } else if let Some(logical::Get { index, columns, .. }) =
-                matched_relation.downcast_ref::<logical::Get>().copied()
+            } else if let Some(logical::TableScan { index, columns, .. }) =
+                matched_relation.downcast_ref::<logical::TableScan>().copied()
             {
                 break 'named_loop (index, columns);
             } else {
@@ -2595,8 +2595,8 @@ pub fn named(plan: &Plan, near: NodeRef, conditions: &[ExprRef]) -> Option<(f64,
     }
     let (key, far) = pair?;
     let key = &plan.field_list(columns).get(key.column as usize)?.name;
-    let logical::Get { columns: held, .. } =
-        (plan.node(producer(plan, far.table)?)).downcast_ref::<logical::Get>().copied()?;
+    let logical::TableScan { columns: held, .. } =
+        (plan.node(producer(plan, far.table)?)).downcast_ref::<logical::TableScan>().copied()?;
     let column = &plan.field_list(held).get(far.column as usize)?.name;
     let mut kept: Option<Vec<Bound>> = None;
     for &predicate in &predicates {
@@ -2718,8 +2718,8 @@ fn degree(plan: &Plan, at: NodeRef, column: ColumnBinding, depth: u32) -> Option
             matched_relation.downcast_ref::<logical::Filter>().copied()
         {
             degree(plan, input, column, depth)
-        } else if let Some(logical::Get { index, columns, .. }) =
-            matched_relation.downcast_ref::<logical::Get>().copied()
+        } else if let Some(logical::TableScan { index, columns, .. }) =
+            matched_relation.downcast_ref::<logical::TableScan>().copied()
             && (index == column.table)
         {
             {
@@ -2934,7 +2934,7 @@ mod tests {
 
     /// A one column scan of the named table, which is what most of these sit on.
     fn scan(table: &str, index: u32) -> String {
-        format!("Get memory.main.{table} AS {table} #{index} [a::INTEGER]\n")
+        format!("TableScan memory.main.{table} AS {table} #{index} [a::INTEGER]\n")
     }
 
     /// The tables named here, sized as given, and nothing else measured.
@@ -3028,7 +3028,7 @@ mod tests {
 
     /// A filter of the given predicate over a two column scan of `t`.
     fn filtered(predicate: &str) -> String {
-        format!("Filter {predicate}\n  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n")
+        format!("Filter {predicate}\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n")
     }
 
     /// A join of two one column scans on their one column, which is what the counted tests sit on.
@@ -3080,7 +3080,7 @@ mod tests {
 
     /// A scan of two integer columns, for the tests that group by more than one of them.
     fn wide_scan(table: &str, index: u32) -> String {
-        format!("Get memory.main.{table} AS {table} #{index} [a::INTEGER, b::INTEGER]\n")
+        format!("TableScan memory.main.{table} AS {table} #{index} [a::INTEGER, b::INTEGER]\n")
     }
 
     #[test]
@@ -3479,7 +3479,7 @@ mod tests {
         // each of them, so a measurement of some other table says nothing about this one.
         let text = concat!(
             "LateralFunction range args=[#0.0::INTEGER] #1 [a::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER]\n"
+            "  TableScan memory.main.t AS t #0 [a::INTEGER]\n"
         );
         let mut plan = Plan::parse(text).expect("a lateral function");
         plan.measure(1, Stat::exact(4096, Provenance::RowCount));
@@ -3564,14 +3564,14 @@ mod tests {
         let part = if filter {
             concat!(
                 "  Filter (#1.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
-                "    Get memory.main.part AS part #1 [a::INTEGER]\n"
+                "    TableScan memory.main.part AS part #1 [a::INTEGER]\n"
             )
         } else {
-            "  Get memory.main.part AS part #1 [a::INTEGER]\n"
+            "  TableScan memory.main.part AS part #1 [a::INTEGER]\n"
         };
         format!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n{}{part}",
-            "  Get memory.main.lineitem AS lineitem #0 [a::INTEGER]\n"
+            "  TableScan memory.main.lineitem AS lineitem #0 [a::INTEGER]\n"
         )
     }
 
@@ -3620,10 +3620,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.lineitem AS lineitem #0 [a::INTEGER]\n",
+            "    TableScan memory.main.lineitem AS lineitem #0 [a::INTEGER]\n",
             "    Filter (#1.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "      Get memory.main.part AS part #1 [a::INTEGER]\n",
-            "  Get memory.main.supplier AS supplier #2 [a::INTEGER]\n"
+            "      TableScan memory.main.part AS part #1 [a::INTEGER]\n",
+            "  TableScan memory.main.supplier AS supplier #2 [a::INTEGER]\n"
         );
         let tables = &[("lineitem", 6_000_000), ("part", 200_000), ("supplier", 10_000)];
         assert_eq!(estimate(text, tables), Some(1_200_000));
@@ -3638,10 +3638,10 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.lineitem AS lineitem #0 [a::INTEGER]\n",
+            "    TableScan memory.main.lineitem AS lineitem #0 [a::INTEGER]\n",
             "    Filter (#1.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "      Get memory.main.part AS part #1 [a::INTEGER]\n",
-            "  Get memory.main.supplier AS supplier #2 [a::INTEGER]\n"
+            "      TableScan memory.main.part AS part #1 [a::INTEGER]\n",
+            "  TableScan memory.main.supplier AS supplier #2 [a::INTEGER]\n"
         );
         let stats = facts(&[("lineitem", 6_000_000), ("part", 200_000), ("supplier", 10_000)]);
         let plan = Plan::parse(text).expect("the plan parses");
@@ -3664,8 +3664,8 @@ mod tests {
         let after = concat!(
             "Join SEMI on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
-            "  Get memory.main.u AS u #1 [a::INTEGER]\n"
+            "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.u AS u #1 [a::INTEGER]\n"
         );
         assert_eq!(whole(&before, tables), Some(1_000));
         assert_eq!(whole(after, tables), Some(1_000));
@@ -3693,8 +3693,8 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, ",
             "(#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER, b::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER, b::INTEGER]\n"
+            "  TableScan memory.main.l AS l #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER, b::INTEGER]\n"
         );
         let tables = &[("l", 1_000_000), ("r", 1_000_000)];
         let counts = &[("l", "a", 10), ("l", "b", 10), ("r", "a", 10), ("r", "b", 10)];
@@ -3709,9 +3709,9 @@ mod tests {
             "Join INNER on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN, ",
             "(#1.0::INTEGER = #2.0::INTEGER)::BOOLEAN]\n",
             "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n",
-            "    Get memory.main.u AS u #1 [a::INTEGER]\n",
-            "  Get memory.main.v AS v #2 [a::INTEGER]\n"
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            "    TableScan memory.main.u AS u #1 [a::INTEGER]\n",
+            "  TableScan memory.main.v AS v #2 [a::INTEGER]\n"
         );
         let tables = &[("t", 1000), ("u", 1000), ("v", 1000)];
         let counts = &[("t", "a", 100), ("u", "a", 100), ("v", "a", 100)];
@@ -3729,8 +3729,8 @@ mod tests {
         // would claim more rows than the join can produce. Nothing is divided by at all here.
         let text = concat!(
             "Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.l AS l #0 [a::INTEGER]\n",
-            "  Get memory.main.r AS r #1 [a::INTEGER]\n"
+            "  TableScan memory.main.l AS l #0 [a::INTEGER]\n",
+            "  TableScan memory.main.r AS r #1 [a::INTEGER]\n"
         );
         let tables = &[("l", 150_000), ("r", 10_000)];
         let counts = &[("l", "a", 25), ("r", "a", 25)];
@@ -3744,9 +3744,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#1.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
             "  Project #1 [#0.0::INTEGER AS a]\n",
-            "    Get memory.main.customer AS customer #0 [a::INTEGER]\n",
+            "    TableScan memory.main.customer AS customer #0 [a::INTEGER]\n",
             "  Project #3 [#2.0::INTEGER AS a]\n",
-            "    Get memory.main.supplier AS supplier #2 [a::INTEGER]\n"
+            "    TableScan memory.main.supplier AS supplier #2 [a::INTEGER]\n"
         );
         let tables = &[("customer", 150_000), ("supplier", 10_000)];
         let counts = &[("customer", "a", 25), ("supplier", "a", 25)];
@@ -3760,9 +3760,9 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#1.0::INTEGER = #3.0::INTEGER)::BOOLEAN]\n",
             "  Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS a]\n",
-            "    Get memory.main.customer AS customer #0 [a::INTEGER]\n",
+            "    TableScan memory.main.customer AS customer #0 [a::INTEGER]\n",
             "  Project #3 [#2.0::INTEGER AS a]\n",
-            "    Get memory.main.supplier AS supplier #2 [a::INTEGER]\n"
+            "    TableScan memory.main.supplier AS supplier #2 [a::INTEGER]\n"
         );
         let tables = &[("customer", 150_000), ("supplier", 10_000)];
         let counts = &[("customer", "a", 25), ("supplier", "a", 25)];
@@ -3851,7 +3851,7 @@ mod tests {
         let text = concat!(
             "Filter (#1.0::INTEGER = 3::INTEGER)::BOOLEAN\n",
             "  Project #1 [#0.0::INTEGER AS a]\n",
-            "    Get memory.main.t AS t #0 [a::INTEGER]\n"
+            "    TableScan memory.main.t AS t #0 [a::INTEGER]\n"
         );
         assert_eq!(counted(text, &[("t", 100_000)], &[("t", "a", 50)]), Some(2_000));
     }
@@ -3886,7 +3886,7 @@ mod tests {
 
     #[test]
     fn a_filter_says_which_of_the_three_places_its_count_came_from() {
-        // A distinct count is a native table's dictionary, what a Parquet writer counted per row
+        // A distinct count is a Cask table's dictionary, what a Parquet writer counted per row
         // group, or the sketch a table in memory builds as its rows arrive. The estimate names the
         // one it read rather than naming the same one every time, because a reader chasing a bad
         // estimate has to know which of the three to go and look at.
@@ -4031,7 +4031,7 @@ mod tests {
         // Two strings have no distance between them, so the bounds read no range over them and
         // `mi_idx.info > '5.0'` was the constant fifth. The store counts it on a sample instead,
         // and a constant written first asks the store the same question turned round.
-        let scan = "Get memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR]\n";
+        let scan = "TableScan memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR]\n";
         for (condition, function) in [
             ("#0.0::VARCHAR > '5.0'::VARCHAR", ">"),
             ("'5.0'::VARCHAR > #0.0::VARCHAR", "<"),
@@ -4057,7 +4057,7 @@ mod tests {
 
     /// A two column scan, whose columns the stub above numbers the other way round.
     fn bounded_scan() -> String {
-        "Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n".to_string()
+        "TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n".to_string()
     }
 
     /// The estimate for a plan whose table zero is the given store.
@@ -4398,8 +4398,8 @@ mod tests {
     fn grouped_join(held: &Arc<Counted>) -> Stat<u64> {
         let text = "Join INNER on=[(#2.0::INTEGER = #0.0::INTEGER)::BOOLEAN]\n  \
                     Aggregate #2 groups=[#1.0::INTEGER] aggregates=[]\n    \
-                    Get memory.main.s AS s #1 [x::INTEGER]\n  \
-                    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
+                    TableScan memory.main.s AS s #1 [x::INTEGER]\n  \
+                    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n";
         let stats = facts(&[("t", 1_500_000), ("s", 10)]);
         let mut plan =
             Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
@@ -4575,7 +4575,7 @@ mod tests {
 
     #[test]
     fn a_ceiling_on_the_values_is_not_a_count_and_does_not_divide_the_tail() {
-        // What a native file's integer column gets: the span between its two ends, which is a
+        // What a Cask file's integer column gets: the span between its two ends, which is a
         // ceiling and not a count. Dividing by it divides by more values than the column has and
         // lands under the truth by exactly that factor, so the bound answers instead. A thousand
         // values inside a span of ten thousand is a tenth, and a tail estimated at a tenth of its
@@ -4741,8 +4741,8 @@ mod tests {
         let text = concat!(
             "Join INNER on=[(#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
             "  Filter (#0.0::VARCHAR = 'mini biography'::VARCHAR)::BOOLEAN\n",
-            "    Get memory.main.info_type AS it #0 [name::VARCHAR, id::INTEGER]\n",
-            "  Get memory.main.person_info AS pi #1 [b::INTEGER, a::INTEGER]\n"
+            "    TableScan memory.main.info_type AS it #0 [name::VARCHAR, id::INTEGER]\n",
+            "  TableScan memory.main.person_info AS pi #1 [b::INTEGER, a::INTEGER]\n"
         );
         let stats = facts(&[("info_type", 113), ("person_info", 1_500_000)]);
         let mut plan =

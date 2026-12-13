@@ -89,7 +89,7 @@ fn input() -> (Schema, Chunk) {
 /// failure can be pasted into a plan and vice versa.
 fn projection(exprs: &str) -> (Plan, Vec<ExprRef>) {
     let text =
-        format!("Project #1 [{exprs}]\n  Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]");
+        format!("Project #1 [{exprs}]\n  TableScan memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]");
     let plan = Plan::parse(&text).expect("a well formed plan");
     let Some(logical::Project { exprs, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
@@ -151,7 +151,7 @@ const CHARGE: &str = "\"*\"(\"*\"(CAST(#0.0::DECIMAL(15,2))::DECIMAL(18,2), \
 /// The fused answer, the unfused one and the tree walk's, over one chunk.
 fn three_ways(chunk: &Chunk, schema: &Schema) -> [brew_common::Result<Vec<Value>>; 3] {
     let text = format!(
-        "Project #1 [{CHARGE}]\n  Get memory.main.t AS t #0 \
+        "Project #1 [{CHARGE}]\n  TableScan memory.main.t AS t #0 \
          [p::DECIMAL(15,2), d::DECIMAL(15,2), t::DECIMAL(15,2)]"
     );
     let plan = Plan::parse(&text).expect("a well formed plan");
@@ -194,7 +194,7 @@ fn a_timestamp_plus_whole_seconds_agrees_with_the_interval_it_stands_for() {
     ];
     let x = Vector::from_values(LogicalType::BigInt, &counts).expect("six counts");
     let chunk = Chunk::new(vec![x]).expect("one column");
-    let text = "Project #1 [\"+\"(0::TIMESTAMP, to_seconds(CAST(#0.0::BIGINT)::DOUBLE)::INTERVAL)::TIMESTAMP AS e]\n  Get memory.main.t AS t #0 [x::BIGINT]";
+    let text = "Project #1 [\"+\"(0::TIMESTAMP, to_seconds(CAST(#0.0::BIGINT)::DOUBLE)::INTERVAL)::TIMESTAMP AS e]\n  TableScan memory.main.t AS t #0 [x::BIGINT]";
     let plan = Plan::parse(text).expect("a well formed plan");
     let Some(logical::Project { exprs, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
@@ -1066,7 +1066,7 @@ fn a_shorter_chunk_after_a_longer_one_is_evaluated_at_its_own_length() {
 fn an_aggregate_is_refused_when_it_is_prepared() {
     let (schema, _) = input();
     let text = "Aggregate #1 groups=[] aggregates=[sum(#0.0::INTEGER)::HUGEINT]\n  \
-                Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
+                TableScan memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
     let plan = Plan::parse(text).expect("a well formed plan");
     let Some(logical::Aggregate { aggregates, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()

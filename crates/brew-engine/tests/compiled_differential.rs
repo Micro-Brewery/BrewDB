@@ -234,7 +234,7 @@ fn catalog() -> DatabaseState {
     state
 }
 
-const SCAN: &str = "Get memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
+const SCAN: &str = "TableScan memory.main.t AS t #0 [x::INTEGER, s::VARCHAR]";
 
 fn rows(chunks: &[Chunk]) -> Vec<Vec<Value>> {
     chunks.iter().flat_map(|c| (0..c.len()).map(|i| c.row(i).collect::<Vec<_>>())).collect()
@@ -360,7 +360,7 @@ fn a_named_tier_compiles_a_pipeline_when_it_starts_and_not_before() {
 
 #[test]
 fn a_morsel_with_no_null_runs_the_version_that_checks_none_and_one_with_a_null_does_not() {
-    let clean = "Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, sum(#0.0::INTEGER)::HUGEINT, min(#0.0::INTEGER)::INTEGER]\n  Get memory.main.big AS big #0 [x::INTEGER]";
+    let clean = "Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, sum(#0.0::INTEGER)::HUGEINT, min(#0.0::INTEGER)::INTEGER]\n  TableScan memory.main.big AS big #0 [x::INTEGER]";
     same(clean, true);
     let options = Options { tier: Tier::Interp, ..Options::default() };
     let report = answer(clean, options).expect("the aggregate runs").report;
@@ -371,7 +371,7 @@ fn a_morsel_with_no_null_runs_the_version_that_checks_none_and_one_with_a_null_d
 
 #[test]
 fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_three() {
-    let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Get memory.main.clean AS clean #0 [x::INTEGER]";
+    let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  TableScan memory.main.clean AS clean #0 [x::INTEGER]";
     let (first, _) = both(text);
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
@@ -435,7 +435,7 @@ fn a_grouped_aggregate_over_strings_matches_the_vectorized_engine() {
 
 #[test]
 fn strings_around_the_inline_length_group_and_compare_as_the_vectorized_engine_does() {
-    let scan = "Get memory.main.names AS names #0 [s::VARCHAR, k::INTEGER]";
+    let scan = "TableScan memory.main.names AS names #0 [s::VARCHAR, k::INTEGER]";
     let aggs = "aggregates=[count_star()::BIGINT, sum(#0.1::INTEGER)::HUGEINT]";
     same(&format!("Aggregate #1 groups=[#0.0::VARCHAR] {aggs}\n  {scan}"), false);
     same(&format!("Aggregate #1 groups=[#0.0::VARCHAR, #0.1::INTEGER] {aggs}\n  {scan}"), false);
@@ -461,7 +461,7 @@ fn strings_around_the_inline_length_group_and_compare_as_the_vectorized_engine_d
 
 #[test]
 fn sums_and_averages_past_the_range_of_a_bigint_match_the_vectorized_engine() {
-    let scan = "Get memory.main.huge AS huge #0 [k::INTEGER, v::BIGINT]";
+    let scan = "TableScan memory.main.huge AS huge #0 [k::INTEGER, v::BIGINT]";
     let aggs = "aggregates=[sum(#0.1::BIGINT)::HUGEINT, avg(#0.1::BIGINT)::DOUBLE, count(#0.1::BIGINT)::BIGINT]";
     same(&format!("Aggregate #1 groups=[#0.0::INTEGER] {aggs}\n  {scan}"), false);
     same(&format!("Aggregate #1 groups=[] {aggs}\n  {scan}"), false);
@@ -470,7 +470,7 @@ fn sums_and_averages_past_the_range_of_a_bigint_match_the_vectorized_engine() {
 #[test]
 fn a_grouped_aggregate_over_runs_of_one_key_matches_the_vectorized_engine() {
     let aggs = "aggregates=[count_star()::BIGINT, count(#0.1::INTEGER)::BIGINT, sum(#0.1::INTEGER)::HUGEINT, min(#0.1::INTEGER)::INTEGER]";
-    let scan = "Get memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER]";
+    let scan = "TableScan memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER]";
     same(&format!("Aggregate #1 groups=[#0.0::BIGINT] {aggs}\n  {scan}"), false);
     same(&format!("Aggregate #1 groups=[#0.0::BIGINT, #0.1::INTEGER] {aggs}\n  {scan}"), false);
 }
@@ -478,7 +478,7 @@ fn a_grouped_aggregate_over_runs_of_one_key_matches_the_vectorized_engine() {
 #[test]
 fn a_sum_and_an_average_of_a_smallint_match_the_vectorized_engine() {
     let aggs = "aggregates=[sum(#0.2::SMALLINT)::HUGEINT, avg(#0.2::SMALLINT)::DOUBLE, count_star()::BIGINT]";
-    let scan = "Get memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER, h::SMALLINT]";
+    let scan = "TableScan memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER, h::SMALLINT]";
     same(&format!("Aggregate #1 groups=[#0.0::BIGINT] {aggs}\n  {scan}"), false);
     same(&format!("Aggregate #1 groups=[] {aggs}\n  {scan}"), true);
 }
@@ -486,7 +486,7 @@ fn a_sum_and_an_average_of_a_smallint_match_the_vectorized_engine() {
 #[test]
 fn a_grouped_aggregate_over_more_keys_than_a_worker_holds_matches_the_vectorized_engine() {
     let group = "Aggregate #1 groups=[#0.0::BIGINT] aggregates=[count_star()::BIGINT, sum(#0.1::INTEGER)::HUGEINT, min(#0.1::INTEGER)::INTEGER]";
-    let scan = "Get memory.main.wide AS wide #0 [k::BIGINT, j::INTEGER]";
+    let scan = "TableScan memory.main.wide AS wide #0 [k::BIGINT, j::INTEGER]";
     same(&format!("{group}\n  {scan}"), false);
     same(
         &format!(
@@ -507,7 +507,9 @@ fn an_ungrouped_aggregate_matches_the_vectorized_engine_on_rows_and_on_none() {
     let aggs = "aggregates=[count_star()::BIGINT, sum(#0.0::INTEGER)::HUGEINT, avg(#0.0::INTEGER)::DOUBLE, min(#0.0::INTEGER)::INTEGER]";
     same(&format!("Aggregate #1 groups=[] {aggs}\n  {SCAN}"), true);
     same(
-        &format!("Aggregate #1 groups=[] {aggs}\n  Get memory.main.empty AS empty #0 [x::INTEGER]"),
+        &format!(
+            "Aggregate #1 groups=[] {aggs}\n  TableScan memory.main.empty AS empty #0 [x::INTEGER]"
+        ),
         true,
     );
 }
@@ -518,12 +520,14 @@ fn a_sum_into_a_bigint_as_a_split_aggregate_makes_one_matches_the_vectorized_eng
     same(&format!("Aggregate #1 groups=[#0.1::VARCHAR] {aggs}\n  {SCAN}"), false);
     same(&format!("Aggregate #1 groups=[] {aggs}\n  {SCAN}"), true);
     same(
-        &format!("Aggregate #1 groups=[] {aggs}\n  Get memory.main.empty AS empty #0 [x::INTEGER]"),
+        &format!(
+            "Aggregate #1 groups=[] {aggs}\n  TableScan memory.main.empty AS empty #0 [x::INTEGER]"
+        ),
         true,
     );
     // The vectorized engine answers this one from the table's statistics when it builds, with the
     // error the compiled engine gives after reading the rows.
-    let scan = "Get memory.main.huge AS huge #0 [k::INTEGER, v::BIGINT]";
+    let scan = "TableScan memory.main.huge AS huge #0 [k::INTEGER, v::BIGINT]";
     let error = compiled(&format!(
         "Aggregate #1 groups=[] aggregates=[sum(#0.1::BIGINT)::BIGINT]\n  {scan}"
     ))
@@ -544,8 +548,8 @@ fn a_count_distinct_matches_the_vectorized_engine() {
 
 #[test]
 fn a_count_distinct_over_many_values_and_many_groups_matches_the_vectorized_engine() {
-    let wide = "Get memory.main.wide AS wide #0 [k::BIGINT, j::INTEGER]";
-    let runs = "Get memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER, h::SMALLINT]";
+    let wide = "TableScan memory.main.wide AS wide #0 [k::BIGINT, j::INTEGER]";
+    let runs = "TableScan memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER, h::SMALLINT]";
     for (groups, arg, scan) in [
         ("", "#0.0::BIGINT", wide),
         ("#0.1::INTEGER", "#0.0::BIGINT", wide),
@@ -572,7 +576,7 @@ fn a_top_n_over_groups_matches_the_vectorized_engine_in_order() {
     );
     // Many groups have the same count, so the edge the top is cut at moves through ties.
     same(
-        "TopN 7 offset 2 [#1.1::BIGINT ASC NULLS LAST, #1.0::BIGINT DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::BIGINT] aggregates=[count_star()::BIGINT]\n    Get memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER]",
+        "TopN 7 offset 2 [#1.1::BIGINT ASC NULLS LAST, #1.0::BIGINT DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::BIGINT] aggregates=[count_star()::BIGINT]\n    TableScan memory.main.runs AS runs #0 [k::BIGINT, j::INTEGER]",
         true,
     );
     same(
@@ -585,7 +589,7 @@ fn a_top_n_over_groups_matches_the_vectorized_engine_in_order() {
 
 #[test]
 fn an_overflow_is_the_error_the_vectorized_engine_raises() {
-    let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Get memory.main.big AS big #0 [x::INTEGER]";
+    let text = "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  TableScan memory.main.big AS big #0 [x::INTEGER]";
     let plan = Plan::parse(text).expect("a well formed plan");
     let cat = catalog();
     let first = brew_exec_vectorized::build(&plan, &&cat)
@@ -672,7 +676,8 @@ fn an_error_a_function_raises_is_the_error_the_vectorized_engine_raises() {
     assert!(error.to_string().contains("(x // 0)"), "{error}");
 }
 
-const DEC: &str = "Get memory.main.dec AS dec #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]";
+const DEC: &str =
+    "TableScan memory.main.dec AS dec #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]";
 
 #[test]
 fn decimal_sums_products_and_averages_match_the_vectorized_engine() {
@@ -696,7 +701,7 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
         "\"+\"(1.00::DECIMAL(18,2), CAST(#0.2::DECIMAL(15,2))::DECIMAL(18,2))::DECIMAL(18,2))::DECIMAL(18,6)",
     );
     let text = format!(
-        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[sum({charge})::DECIMAL(38,6), avg(#0.1::DECIMAL(15,2))::DOUBLE]\n  Get memory.main.lines AS lines #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]"
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[sum({charge})::DECIMAL(38,6), avg(#0.1::DECIMAL(15,2))::DOUBLE]\n  TableScan memory.main.lines AS lines #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]"
     );
     same(&text, false);
     let catalog = catalog();
@@ -730,7 +735,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
         "Aggregate #1 groups=[] aggregates=[sum(\"*\"(\"*\"(CAST(#0.1::DECIMAL(15,2))::DECIMAL(18,2), ",
         "\"-\"(1.00::DECIMAL(18,2), CAST(#0.2::DECIMAL(15,2))::DECIMAL(18,2))::DECIMAL(18,2))::DECIMAL(18,4), ",
         "\"+\"(1.00::DECIMAL(18,2), CAST(#0.2::DECIMAL(15,2))::DECIMAL(18,2))::DECIMAL(18,2))::DECIMAL(18,6))::DECIMAL(38,6)]\n",
-        "  Get memory.main.lines AS lines #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]",
+        "  TableScan memory.main.lines AS lines #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]",
     );
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
@@ -785,7 +790,7 @@ fn decimal_casts_and_comparisons_match_the_vectorized_engine() {
         "Project #1 [CAST(#0.1::DECIMAL(15,2))::DECIMAL(15,1) AS a, CAST(#0.1::DECIMAL(15,2))::DOUBLE AS b, ",
         "\"-\"(#0.2::DECIMAL(15,2))::DECIMAL(15,2) AS c]\n",
         "  Filter (#0.2::DECIMAL(15,2) >= 0.05::DECIMAL(15,2))::BOOLEAN\n",
-        "    Get memory.main.dec AS dec #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]",
+        "    TableScan memory.main.dec AS dec #0 [k::INTEGER, p::DECIMAL(15,2), r::DECIMAL(15,2)]",
     );
     same(text, false);
 }

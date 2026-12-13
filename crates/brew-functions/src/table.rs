@@ -1287,7 +1287,7 @@ pub fn describe_fields() -> Vec<Field> {
 /// part, which is the one number in the row nothing else says.
 ///
 /// `has_updates` is false and `persistent` is true on everything, and both will mean something the
-/// day a native table has a delta region to report. They are here rather than left out because the
+/// day a Cask table has a delta region to report. They are here rather than left out because the
 /// width of a result is part of the result.
 #[must_use]
 pub fn storage_info_fields() -> Vec<Field> {

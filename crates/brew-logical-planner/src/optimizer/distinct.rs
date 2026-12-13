@@ -373,12 +373,12 @@ mod tests {
         assert_eq!(
             staged(concat!(
                 "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Aggregate #1 groups=[] aggregates=[count(#2.0::INTEGER)::BIGINT]\n",
                 "  Aggregate #2 groups=[#0.0::INTEGER] aggregates=[]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -388,12 +388,12 @@ mod tests {
         assert_eq!(
             staged(concat!(
                 "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::INTEGER)::BIGINT]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count(#2.1::INTEGER)::BIGINT]\n",
                 "  Aggregate #2 groups=[#0.0::INTEGER, #0.1::INTEGER] aggregates=[]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -403,12 +403,12 @@ mod tests {
         assert_eq!(
             staged(concat!(
                 "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT, sum(DISTINCT #0.0::INTEGER)::HUGEINT]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Aggregate #1 groups=[] aggregates=[count(#2.0::INTEGER)::BIGINT, sum(#2.0::INTEGER)::HUGEINT]\n",
                 "  Aggregate #2 groups=[#0.0::INTEGER] aggregates=[]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -417,7 +417,7 @@ mod tests {
     fn an_aggregate_with_no_distinct_in_it_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(staged(text), text);
     }
@@ -426,7 +426,7 @@ mod tests {
     fn a_plain_call_beside_a_distinct_one_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT, count_star()::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(staged(text), text);
     }
@@ -435,7 +435,7 @@ mod tests {
     fn two_distinct_calls_over_different_arguments_are_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT, count(DISTINCT #0.1::INTEGER)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(staged(text), text);
     }
@@ -444,7 +444,7 @@ mod tests {
     fn a_distinct_call_with_a_filter_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::INTEGER FILTER #0.2::BOOLEAN)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::BOOLEAN]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER, c::BOOLEAN]\n",
         );
         assert_eq!(staged(text), text);
     }
@@ -453,7 +453,7 @@ mod tests {
     fn a_grouped_count_distinct_over_one_bigint_is_left_alone() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
         );
         assert_eq!(staged(text), text, "the row loop has a set of i64 for exactly this");
     }
@@ -462,7 +462,7 @@ mod tests {
     fn an_ungrouped_count_distinct_over_one_bigint_uses_the_radix_operator() {
         let text = concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
         );
         assert_eq!(staged(text), text, "the execution operator has a fixed integer exchange");
     }
@@ -472,12 +472,12 @@ mod tests {
         assert_eq!(
             staged(concat!(
                 "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::BIGINT, #0.0::INTEGER)::BIGINT]\n",
-                "  Get memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
+                "  TableScan memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
             )),
             concat!(
                 "Aggregate #1 groups=[#2.0::INTEGER] aggregates=[count(#2.1::BIGINT, #2.2::INTEGER)::BIGINT]\n",
                 "  Aggregate #2 groups=[#0.0::INTEGER, #0.1::BIGINT, #0.0::INTEGER] aggregates=[]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::BIGINT]\n",
             ),
             "two arguments are an encoded row either way"
         );
@@ -487,7 +487,7 @@ mod tests {
     fn running_it_twice_is_running_it_once() {
         let text = concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::INTEGER)::BIGINT]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         let once = staged(text);
         assert_eq!(staged(&once), once);
@@ -508,12 +508,12 @@ mod tests {
             grouped(concat!(
                 "Distinct on=[]\n",
                 "  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#2.0::INTEGER AS b, #2.1::INTEGER AS a]\n",
                 "  Aggregate #2 groups=[#0.1::INTEGER, #0.0::INTEGER] aggregates=[]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -524,13 +524,13 @@ mod tests {
             grouped(concat!(
                 "Distinct on=[]\n",
                 "  Project #1 [\"+\"(#0.0::INTEGER, #0.1::INTEGER)::INTEGER AS s]\n",
-                "    Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )),
             concat!(
                 "Project #1 [#3.0::INTEGER AS s]\n",
                 "  Aggregate #3 groups=[#2.0::INTEGER] aggregates=[]\n",
                 "    Project #2 [\"+\"(#0.0::INTEGER, #0.1::INTEGER)::INTEGER AS s]\n",
-                "      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
             )
         );
     }
@@ -539,7 +539,7 @@ mod tests {
     fn a_distinct_on_is_left_alone() {
         let text = concat!(
             "Distinct on=[#0.0::INTEGER]\n",
-            "  Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]\n",
         );
         assert_eq!(grouped(text), text);
     }

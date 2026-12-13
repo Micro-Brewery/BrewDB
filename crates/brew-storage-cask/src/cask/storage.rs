@@ -31,7 +31,7 @@ impl CaskTable {
     #[must_use]
     pub fn as_storage(&self) -> Arc<dyn TableStorage> {
         match &self.rows {
-            Rows::Native(reader) => reader.to_table_storage(),
+            Rows::Cask(reader) => reader.to_table_storage(),
             Rows::Memory(mem) => {
                 Arc::new(MemoryTableStorage::from_table(self.columns.clone(), mem.clone()))
             }
@@ -64,7 +64,7 @@ impl CaskTable {
             Rows::Masked(reader, gone, _) if gone.is_patched() => {
                 reader.clustering().is_none() && self.clustering.is_none()
             }
-            Rows::Native(reader) | Rows::Masked(reader, ..) => {
+            Rows::Cask(reader) | Rows::Masked(reader, ..) => {
                 reader.clustering() == self.clustering.as_ref()
             }
         }
@@ -76,7 +76,7 @@ impl CaskTable {
     pub fn file_declares_clustering(&self) -> bool {
         match &self.rows {
             Rows::Memory(_) => false,
-            Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
+            Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
                 reader.clustering() == self.clustering.as_ref()
             }
         }
@@ -113,7 +113,7 @@ impl CaskTable {
     pub fn declared_is_stored(&self, columns: &[Field], stored_constraints: &Constraints) -> bool {
         match &self.rows {
             Rows::Memory(_) => true,
-            Rows::Native(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
+            Rows::Cask(reader) | Rows::Grown(reader, _) | Rows::Masked(reader, ..) => {
                 let stored = reader.fields().iter().map(|field| field.not_null);
                 stored.eq(columns.iter().map(|column| column.not_null))
                     && reader.constraints() == stored_constraints
@@ -326,12 +326,12 @@ impl RowStorageMut for CaskTable {
         CaskTable::put_back(self, rows);
     }
 
-    fn commit_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
-        CaskTable::commit_native(self, reader)
+    fn commit_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+        CaskTable::commit_cask(self, reader)
     }
 
-    fn rebind_native(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
-        CaskTable::rebind_native(self, reader)
+    fn rebind_cask(&mut self, reader: Arc<dyn PersistedTable>) -> Result<()> {
+        CaskTable::rebind_cask(self, reader)
     }
 
     fn refuse_keys_since(&mut self, before: &dyn RowStorage, chunks: &[Chunk]) -> Result<()> {
@@ -445,7 +445,7 @@ impl TableStorage for CaskTable {
     fn backend_name(&self) -> &'static str {
         match &self.rows {
             Rows::Memory(_) => "memory",
-            Rows::Native(_) | Rows::Grown(_, _) | Rows::Masked(_, _, _) => "native",
+            Rows::Cask(_) | Rows::Grown(_, _) | Rows::Masked(_, _, _) => "cask",
         }
     }
 

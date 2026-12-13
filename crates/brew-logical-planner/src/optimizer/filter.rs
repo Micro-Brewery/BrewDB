@@ -689,7 +689,7 @@ fn node(plan: &mut Plan, at: NodeRef, pending: Vec<ExprRef>, tables: &mut Tables
         } else
         // The bottom. A scan takes a predicate into its own filter list in E2 and cannot yet, so
         // what reaches here becomes a filter sitting directly on the scan.
-        if (matched_relation.is::<logical::Get>())
+        if (matched_relation.is::<logical::TableScan>())
             || (matched_relation.is::<logical::Values>())
             || (matched_relation.is::<logical::TableFunction>())
             || (matched_relation.is::<logical::LateralFunction>())
@@ -1796,12 +1796,12 @@ mod tests {
         let before = "\
 Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
   Project #1 [#0.0::INTEGER AS x]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #1 [#0.0::INTEGER AS x]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1812,12 +1812,12 @@ Project #1 [#0.0::INTEGER AS x]
         let before = "\
 Filter (#1.0::INTEGER > 2::INTEGER)::BOOLEAN
   Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]
   Filter (\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER > 2::INTEGER)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1829,7 +1829,7 @@ Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]
         let text = "\
 Filter (#1.0::DOUBLE > 0.5::DOUBLE)::BOOLEAN
   Project #1 [random()::DOUBLE AS r]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -1839,12 +1839,12 @@ Filter (#1.0::DOUBLE > 0.5::DOUBLE)::BOOLEAN
         let before = "\
 Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
   Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1854,13 +1854,13 @@ Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]
         let before = "\
 Filter ((#1.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#1.1::BIGINT > 2::BIGINT)::BOOLEAN)::BOOLEAN
   Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Filter (#1.1::BIGINT > 2::BIGINT)::BOOLEAN
   Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]
     Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1870,12 +1870,12 @@ Filter (#1.1::BIGINT > 2::BIGINT)::BOOLEAN
         let before = "\
 Filter CAST(#1.0::\"NULL\")::BOOLEAN
   Project #1 [NULL::\"NULL\" AS a]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #1 [NULL::\"NULL\" AS a]
   Filter NULL::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1887,7 +1887,7 @@ Project #1 [NULL::\"NULL\" AS a]
         let text = "\
 Filter FALSE::BOOLEAN
   Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -1896,11 +1896,11 @@ Filter FALSE::BOOLEAN
     fn a_filter_that_keeps_nothing_leaves_the_rest_of_the_conjunction_out() {
         let before = "\
 Filter (FALSE::BOOLEAN AND (#0.0::INTEGER > 1::INTEGER)::BOOLEAN)::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Filter FALSE::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1909,11 +1909,11 @@ Filter FALSE::BOOLEAN
     fn the_same_predicate_twice_comes_out_once() {
         let before = "\
 Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.0::INTEGER > 1::INTEGER)::BOOLEAN)::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1923,7 +1923,7 @@ Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
         // Two calls are two numbers, so this is not the same question asked twice.
         let text = "\
 Filter ((random()::DOUBLE > 0.5::DOUBLE)::BOOLEAN AND (random()::DOUBLE > 0.5::DOUBLE)::BOOLEAN)::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER]
+  TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -1936,12 +1936,12 @@ Filter ((random()::DOUBLE > 0.5::DOUBLE)::BOOLEAN AND (random()::DOUBLE > 0.5::D
 Filter NULL::BOOLEAN
   Project #1 [#0.0::INTEGER AS a]
     Filter NULL::BOOLEAN
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #1 [#0.0::INTEGER AS a]
   Filter NULL::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1951,12 +1951,12 @@ Project #1 [#0.0::INTEGER AS a]
         let before = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Sort [#0.0::INTEGER ASC NULLS LAST]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Sort [#0.0::INTEGER ASC NULLS LAST]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -1967,7 +1967,7 @@ Sort [#0.0::INTEGER ASC NULLS LAST]
         let text = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Limit 2 offset 0
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -1982,13 +1982,13 @@ Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
 Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
   Limit 4 offset 0
     Project #1 [#0.0::INTEGER AS x]
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #1 [#0.0::INTEGER AS x]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
     Limit 4 offset 0
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2004,7 +2004,7 @@ Filter (#2.0::INTEGER > 1::INTEGER)::BOOLEAN
     Project #2 [#1.0::INTEGER AS x]
       Limit 9 offset 0
         Project #1 [#0.0::INTEGER AS x]
-          Get memory.main.t AS t #0 [a::INTEGER]
+          TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Project #2 [#1.0::INTEGER AS x]
@@ -2012,7 +2012,7 @@ Project #2 [#1.0::INTEGER AS x]
     Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
       Limit 4 offset 0
         Limit 9 offset 0
-          Get memory.main.t AS t #0 [a::INTEGER]
+          TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2026,7 +2026,7 @@ Project #2 [#1.0::INTEGER AS x]
 Filter (#1.0::DOUBLE > 1.0::DOUBLE)::BOOLEAN
   Limit 4 offset 0
     Project #1 [random()::DOUBLE AS r]
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -2040,7 +2040,7 @@ Filter (#1.0::DOUBLE > 1.0::DOUBLE)::BOOLEAN
 Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
   Limit #1.1::INTEGER offset 0
     Project #1 [#0.0::INTEGER AS x, #0.1::INTEGER AS n]
-      Get memory.main.t AS t #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -2053,7 +2053,7 @@ Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Limit 2 offset 0
     Limit 5 offset 1
-      Get memory.main.t AS t #0 [a::INTEGER]
+      TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -2063,19 +2063,19 @@ Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
         let before = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Distinct on=[]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let after = "\
 Distinct on=[]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
 
         let on = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Distinct on=[#0.0::INTEGER]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         assert_eq!(pushed(on), on);
     }
@@ -2085,11 +2085,11 @@ Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
         let before = "\
 Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
   Filter (#0.1::VARCHAR = 'a'::VARCHAR)::BOOLEAN
-    Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]
+    TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]
 ";
         let after = "\
 Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::VARCHAR = 'a'::VARCHAR)::BOOLEAN)::BOOLEAN
-  Get memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]
+  TableScan memory.main.t AS t #0 [a::INTEGER, b::VARCHAR]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2100,8 +2100,8 @@ Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::VARCHAR = 'a'::VARCHAR)
             "Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 3::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n",
             "  Join INNER on=[(#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]\n",
             "    Filter ((#0.2::INTEGER > 5::INTEGER)::BOOLEAN AND ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n",
-            "      Get memory.main.t AS t #0 [a::INTEGER, k::INTEGER, v::INTEGER]\n",
-            "    Get memory.main.u AS u #1 [a::INTEGER, k::INTEGER]\n",
+            "      TableScan memory.main.t AS t #0 [a::INTEGER, k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.u AS u #1 [a::INTEGER, k::INTEGER]\n",
         );
         let once = pushed(before);
         assert_eq!(pushed(&once), once);
@@ -2111,8 +2111,8 @@ Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::VARCHAR = 'a'::VARCHAR)
     fn a_derived_join_condition_is_not_added_beside_its_explicit_copy() {
         let before = concat!(
             "Join LEFT on=[(((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#1.1::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#1.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN, (#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n",
-            "  Get memory.main.t AS t #0 [k::INTEGER]\n",
-            "  Get memory.main.u AS u #1 [k::INTEGER, v::INTEGER]\n",
+            "  TableScan memory.main.t AS t #0 [k::INTEGER]\n",
+            "  TableScan memory.main.u AS u #1 [k::INTEGER, v::INTEGER]\n",
         );
         let once = pushed(before);
         assert_eq!(pushed(&once), once);
@@ -2124,17 +2124,17 @@ Filter ((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.1::VARCHAR = 'a'::VARCHAR)
         let before = "\
 Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         // Each side takes the predicate written against it and the copy of the other one that the
         // join's own equality implies, which is `crate::optimizer::transitive`.
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
   Filter ((#1.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2144,13 +2144,13 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2163,13 +2163,13 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::
         // equality and the lookup path wants every entry to be one.
         let before = "\
 Join INNER on=[((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2181,8 +2181,8 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::
         // split. This is the same line `split` already holds for a filter.
         let before = "\
 Join LEFT on=[((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN OR (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2193,13 +2193,13 @@ Join LEFT on=[((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN OR (#0.1::INTEGER = #1.1
         // is decided by the same thing before and after. The kind is what would give that away.
         let before = "\
 Join LEFT on=[((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2214,8 +2214,8 @@ Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER = #1.1::I
         let before = "\
 Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER IS NOT DISTINCT FROM NULL::\"NULL\")::BOOLEAN)::BOOLEAN
   Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         // The predicate over `b` stays above the join and the one over `a` goes into `a`. The third
         // filter is the copy of the second that the join's equality implies, which may go into `b`
@@ -2224,9 +2224,9 @@ Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER IS NOT DISTINCT
 Filter (#1.0::INTEGER IS NOT DISTINCT FROM NULL::\"NULL\")::BOOLEAN
   Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
     Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER]
     Filter (#1.0::INTEGER = 1::INTEGER)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2240,8 +2240,8 @@ Filter (#1.0::INTEGER IS NOT DISTINCT FROM NULL::\"NULL\")::BOOLEAN
         let text = "\
 Filter (#0.0::INTEGER IS NOT DISTINCT FROM #1.0::INTEGER)::BOOLEAN
   Join LEFT on=[(#0.1::INTEGER = #1.1::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(text), text);
     }
@@ -2251,8 +2251,8 @@ Filter (#0.0::INTEGER IS NOT DISTINCT FROM #1.0::INTEGER)::BOOLEAN
         let full = "\
 Filter (#0.0::INTEGER IS NOT DISTINCT FROM NULL::\"NULL\")::BOOLEAN
   Join FULL on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(full), full);
 
@@ -2261,8 +2261,8 @@ Filter (#0.0::INTEGER IS NOT DISTINCT FROM NULL::\"NULL\")::BOOLEAN
         let positional = "\
 Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN
   Join POSITIONAL on=[]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(positional), positional);
     }
@@ -2275,8 +2275,8 @@ Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN
         let before = "\
 Filter (#1.0::INTEGER = 2::INTEGER)::BOOLEAN
   Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         // The predicate then goes into the side it could not have been pushed into a moment before,
         // and `crate::optimizer::transitive` writes the copy of it that the join's equality implies. Both of
@@ -2284,9 +2284,9 @@ Filter (#1.0::INTEGER = 2::INTEGER)::BOOLEAN
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.0::INTEGER = 2::INTEGER)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
   Filter (#1.0::INTEGER = 2::INTEGER)::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2298,17 +2298,17 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#1.0::INTEGER IS DISTINCT FROM NULL::\"NULL\")::BOOLEAN
   Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         // Once it is an inner join, `crate::optimizer::transitive` says the same thing about `a.a`, since the
         // join's equality makes a null on one side a null on the other.
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.0::INTEGER IS DISTINCT FROM NULL::\"NULL\")::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
   Filter (#1.0::INTEGER IS DISTINCT FROM NULL::\"NULL\")::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2320,15 +2320,15 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN
   Join FULL on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         let after = "\
 Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
   Filter (#1.0::INTEGER = 1::INTEGER)::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2338,14 +2338,14 @@ Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         let after = "\
 CrossProduct
   Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2358,14 +2358,14 @@ CrossProduct
         let before = "\
 Filter ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.1::INTEGER > 5::INTEGER)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2377,13 +2377,13 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#0.0::INTEGER IS NOT DISTINCT FROM #1.0::INTEGER)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER IS NOT DISTINCT FROM #1.0::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2396,8 +2396,8 @@ Join INNER on=[(#0.0::INTEGER IS NOT DISTINCT FROM #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2409,8 +2409,8 @@ Filter (#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN
         let before = "\
 Filter (#0.0::INTEGER = \"+\"(#1.0::INTEGER, 1::INTEGER)::INTEGER)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2423,14 +2423,14 @@ Filter (#0.0::INTEGER = \"+\"(#1.0::INTEGER, 1::INTEGER)::INTEGER)::BOOLEAN
         let before = "\
 Filter ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2443,8 +2443,8 @@ Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN
         let before = "\
 Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2457,13 +2457,13 @@ Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN
         let before = "\
 Filter (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN]
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2477,15 +2477,15 @@ Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER < #1.1::
         let before = "\
 Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
     Filter ((#0.1::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
         // And again on what came out, because the pass runs more than once and the plan it settles
@@ -2501,7 +2501,7 @@ Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGE
         let lines: Vec<&str> = plan.lines().collect();
         let at = lines
             .iter()
-            .position(|line| line.trim_start().starts_with("Get memory.main.t AS a"))
+            .position(|line| line.trim_start().starts_with("TableScan memory.main.t AS a"))
             .expect("a scan of a");
         lines[at - 1].trim_start().to_owned()
     }
@@ -2517,7 +2517,7 @@ Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGE
             )
         };
         let before = format!(
-            "Filter ({} OR {} OR {})::BOOLEAN\n  CrossProduct\n    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]\n    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]\n",
+            "Filter ({} OR {} OR {})::BOOLEAN\n  CrossProduct\n    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]\n    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]\n",
             branch(1, 11, 7),
             branch(10, 20, 8),
             branch(20, 30, 9)
@@ -2539,7 +2539,7 @@ Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGE
         // in leave that one value out the same way.
         for (first, second) in [("<= 5", ">= 10"), ("< 10", "> 10")] {
             let before = format!(
-                "Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER {first}::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER {second}::INTEGER)::BOOLEAN AND (#0.1::INTEGER <= 20::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n  CrossProduct\n    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]\n    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]\n"
+                "Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER {first}::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER {second}::INTEGER)::BOOLEAN AND (#0.1::INTEGER <= 20::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN\n  CrossProduct\n    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]\n    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]\n"
             );
             let after = pushed(&before);
             assert!(over_a(&after).contains(" OR "), "{after}");
@@ -2555,8 +2555,8 @@ Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGE
         let before = "\
 Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR (#1.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2571,16 +2571,16 @@ Filter (((#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 1::INTEGE
         let before = "\
 Filter (((#0.1::INTEGER = 7::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.1::INTEGER = 7::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.1::INTEGER = 7::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.1::INTEGER = 7::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter (#0.1::INTEGER = 7::INTEGER)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
     Filter ((#1.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2593,16 +2593,16 @@ Filter (((#0.1::INTEGER = 7::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER):
         let before = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
     Filter ((#1.0::INTEGER = 2::INTEGER)::BOOLEAN OR (#1.0::INTEGER = 1::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
         // The pass runs more than once and has to settle. Every visit reads the disjunction back
@@ -2618,15 +2618,15 @@ Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER):
         let before = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2637,7 +2637,7 @@ Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER):
         // predicate this rule would derive is a weaker copy of it evaluated in the same place.
         let before = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 3::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2649,15 +2649,15 @@ Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER = 2::INTEGER):
         let before = "\
 Filter (((#0.0::DOUBLE < random()::DOUBLE)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::DOUBLE < random()::DOUBLE)::BOOLEAN AND (#1.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::DOUBLE, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::DOUBLE, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.0::DOUBLE < random()::DOUBLE)::BOOLEAN AND (#1.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::DOUBLE < random()::DOUBLE)::BOOLEAN AND (#1.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::DOUBLE, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::DOUBLE, b::INTEGER]
     Filter ((#1.0::INTEGER = 2::INTEGER)::BOOLEAN OR (#1.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2670,16 +2670,16 @@ Filter (((#0.0::DOUBLE < random()::DOUBLE)::BOOLEAN AND (#1.0::INTEGER = 2::INTE
         let before = "\
 Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)::BOOLEAN)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR (((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 7::INTEGER)::BOOLEAN)::BOOLEAN AND (#1.0::INTEGER = 8::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)::BOOLEAN)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR (((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 7::INTEGER)::BOOLEAN)::BOOLEAN AND (#1.0::INTEGER = 8::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 7::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN AND ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 2::INTEGER)::BOOLEAN)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
     Filter ((#1.0::INTEGER = 9::INTEGER)::BOOLEAN OR (#1.0::INTEGER = 8::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2694,16 +2694,16 @@ Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER > 5::INTEGER)
         let before = "\
 Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 2::INTEGER)::BOOLEAN)::BOOLEAN AND ((#0.1::INTEGER <= 5::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN OR ((((#0.0::INTEGER = 3::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN AND (2::INTEGER < #0.1::INTEGER)::BOOLEAN)::BOOLEAN AND ((#0.1::INTEGER < 9::INTEGER)::BOOLEAN AND (#1.1::INTEGER > 0::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 2::INTEGER)::BOOLEAN)::BOOLEAN AND ((#0.1::INTEGER <= 5::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN OR ((((#0.0::INTEGER = 3::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN AND (2::INTEGER < #0.1::INTEGER)::BOOLEAN)::BOOLEAN AND ((#0.1::INTEGER < 9::INTEGER)::BOOLEAN AND (#1.1::INTEGER > 0::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 2::INTEGER)::BOOLEAN AND (#0.1::INTEGER <= 5::INTEGER)::BOOLEAN)::BOOLEAN OR (((#0.0::INTEGER = 3::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN AND (2::INTEGER < #0.1::INTEGER)::BOOLEAN AND (#0.1::INTEGER < 9::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN AND ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 4::INTEGER)::BOOLEAN)::BOOLEAN AND (#0.1::INTEGER >= 2::INTEGER)::BOOLEAN AND (#0.1::INTEGER < 9::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
     Filter ((#1.0::INTEGER = 9::INTEGER)::BOOLEAN OR (#1.1::INTEGER > 0::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
         assert_eq!(pushed(after), after);
@@ -2717,16 +2717,16 @@ Filter ((((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#0.1::INTEGER >= 2::INTEGER
         let before = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 3::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 2::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN OR ((#0.0::INTEGER = 3::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER)::BOOLEAN)::BOOLEAN)::BOOLEAN
   CrossProduct
     Filter ((#0.0::INTEGER = 1::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 2::INTEGER)::BOOLEAN OR (#0.0::INTEGER = 3::INTEGER)::BOOLEAN)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
     Filter (#1.0::INTEGER = 9::INTEGER)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2738,14 +2738,14 @@ Filter (((#0.0::INTEGER = 1::INTEGER)::BOOLEAN AND (#1.0::INTEGER = 9::INTEGER):
         // pair, and without it the operator builds a table.
         let before = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
   Filter (#1.1::INTEGER > 5::INTEGER)::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2757,8 +2757,8 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         // delete it.
         let before = "\
 Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2770,8 +2770,8 @@ Join LEFT on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER > 5::INTE
         // are on opposite sides of this rule.
         let before = "\
 Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2780,14 +2780,14 @@ Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER > 5::INTE
     fn a_semi_join_moves_a_condition_that_reads_its_left_side() {
         let before = "\
 Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.1::INTEGER > 5::INTEGER)::BOOLEAN
-    Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2798,14 +2798,14 @@ Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         // that fails the condition answers nothing, so it may as well not be there.
         let before = "\
 Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         let after = "\
 Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
   Filter (#1.1::INTEGER > 5::INTEGER)::BOOLEAN
-    Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+    TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2818,8 +2818,8 @@ Join ANTI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         // `SELECT 3 IN (SELECT x FROM (VALUES (1), (NULL)))` answering 0 instead of NULL.
         let before = "\
 Join MARK on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2830,8 +2830,8 @@ Join MARK on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTE
         // but a join that pairs every row with every row.
         let before = "\
 Join INNER on=[(#1.0::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2841,8 +2841,8 @@ Join INNER on=[(#1.0::INTEGER > 5::INTEGER)::BOOLEAN]
         // A full join preserves both sides, so neither side may lose a row.
         let before = "\
 Join FULL on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTEGER)::BOOLEAN]
-  Get memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS a #0 [a::INTEGER, b::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER, b::INTEGER]
 ";
         assert_eq!(pushed(before), before);
     }
@@ -2855,16 +2855,16 @@ Join FULL on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#1.1::INTEGER > 5::INTE
 Filter (#2.0::INTEGER > 5::INTEGER)::BOOLEAN
   Project #2 [#1.0::INTEGER AS x]
     Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
-      Get memory.main.t AS a #0 [a::INTEGER]
-      Get memory.main.t AS b #1 [a::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         let after = "\
 Project #2 [#1.0::INTEGER AS x]
   Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
     Filter (#0.0::INTEGER > 5::INTEGER)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER]
     Filter (#1.0::INTEGER > 5::INTEGER)::BOOLEAN
-      Get memory.main.t AS b #1 [a::INTEGER]
+      TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2875,15 +2875,15 @@ Project #2 [#1.0::INTEGER AS x]
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
     Sort [#0.0::INTEGER ASC NULLS LAST]
-      Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         let after = "\
 Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
   Sort [#0.0::INTEGER ASC NULLS LAST]
     Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN
-      Get memory.main.t AS a #0 [a::INTEGER]
-  Get memory.main.t AS b #1 [a::INTEGER]
+      TableScan memory.main.t AS a #0 [a::INTEGER]
+  TableScan memory.main.t AS b #1 [a::INTEGER]
 ";
         assert_eq!(pushed(before), after);
     }
@@ -2893,7 +2893,7 @@ Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]
         let before = "\
 Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN
   Project #1 [#0.0::INTEGER AS x]
-    Get memory.main.t AS t #0 [a::INTEGER]
+    TableScan memory.main.t AS t #0 [a::INTEGER]
 ";
         let once = pushed(before);
         assert_eq!(pushed(&once), once);

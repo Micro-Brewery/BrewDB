@@ -4,7 +4,7 @@ use brew_logical_planner::{
     ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef, ExpressionScope,
     LogicalOperator, NodeRef, Plan,
 };
-use brew_logical_planner::{Filter, Get};
+use brew_logical_planner::{Filter, TableScan};
 use std::fmt::{self, Write};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,7 +70,8 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         Field::new("a", LogicalType::Integer),
         Field::new("b", LogicalType::Integer),
     ]);
-    let input = plan.add_node(Get { catalog, schema, table, alias: table, index: 0, columns });
+    let input =
+        plan.add_node(TableScan { catalog, schema, table, alias: table, index: 0, columns });
     let first = plan.add_constant(Value::Integer(1));
     let second = plan.add_constant(Value::Integer(2));
     let expression = plan.add_expression(
@@ -98,7 +99,7 @@ fn full_optimization_rewrites_extension_expressions_and_preserves_opaque_boundar
         panic!("the expression contract participates in constant folding");
     };
     assert_eq!(plan.value(value), &Value::Boolean(false));
-    let get = plan.node(owner.input).downcast_ref::<Get>().expect("the input remains a scan");
+    let get = plan.node(owner.input).downcast_ref::<TableScan>().expect("the input remains a scan");
     assert_eq!(
         plan.field_list(get.columns).len(),
         2,

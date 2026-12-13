@@ -206,7 +206,7 @@ mod tests {
     use crate::optimizer::pass::{Context, Pass};
 
     /// One table of one column called `a`, named the way the printer names one.
-    const SCAN: &str = "Get memory.main.t AS t #0 [a::INTEGER]";
+    const SCAN: &str = "TableScan memory.main.t AS t #0 [a::INTEGER]";
 
     /// A store of one column called `a` whose ends are whatever a test says.
     #[derive(Debug)]
