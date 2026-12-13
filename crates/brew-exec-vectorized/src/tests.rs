@@ -1261,7 +1261,7 @@ mod custom_table_storage {
             }
         }
 
-        fn create_scan(
+        fn create_scanner(
             &self,
             _txn: &TxnContext,
             request: &ScanRequest,

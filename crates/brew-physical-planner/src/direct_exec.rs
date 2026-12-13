@@ -2434,7 +2434,7 @@ mod tests {
         fn capabilities(&self) -> ScanCapabilities {
             ScanCapabilities::default()
         }
-        fn create_scan(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+        fn create_scanner(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn DataSource>> {
             Err(Error::not_implemented("mock"))
         }
         fn create_writer(&self, _: &TxnContext) -> Result<Box<dyn TableWriter>> {

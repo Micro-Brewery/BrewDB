@@ -182,7 +182,11 @@ impl TableStorage for ExternalTable {
         }
     }
 
-    fn create_scan(&self, _txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+    fn create_scanner(
+        &self,
+        _txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn DataSource>> {
         let chunks = self
             .chunks
             .read()

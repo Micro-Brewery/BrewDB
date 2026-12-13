@@ -2899,7 +2899,7 @@ pub(crate) fn committed_slot<F: Positional + ?Sized>(
     // and the number this build wants is the only thing that tells the reader whether to
     // rebuild the file or to go back to the binary that wrote it.
     if &header[..8] != MAGIC {
-        return Err(invalid("the header does not begin with a brew Cask magic"));
+        return Err(invalid("the header does not begin with the Cask magic bytes"));
     }
     if !READABLE.contains(&version) {
         return Err(invalid(&format!(
@@ -4896,7 +4896,9 @@ impl Reader {
             return Ok(true);
         }
         if candidates.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::internal("Cask code candidates are not sorted and unique"));
+            return Err(Error::internal(
+                "Cask dictionary code candidates are not sorted and unique",
+            ));
         }
         let stripe = self.stripe_of(part)?;
         let Some(page) = stripe.memberships.get(column) else {

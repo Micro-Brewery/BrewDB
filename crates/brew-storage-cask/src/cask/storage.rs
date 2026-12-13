@@ -10,7 +10,7 @@ use brew_common::{Clustering, ColumnFacts, Field, Result, Value};
 use brew_vector::Chunk;
 
 use brew_storage::MemoryTable;
-use brew_storage::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use brew_storage::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use brew_storage::engine::{
     ExactAggregate, KeyRelation, PointLookup, RowLookup, RowStorage, RowStorageMut, TableStorage,
     TableWriter, TxnContext,
@@ -478,11 +478,25 @@ impl TableStorage for CaskTable {
     }
 
     fn capabilities(&self) -> ScanCapabilities {
-        self.as_storage().capabilities()
+        // This is queried while binding. Building a memory storage handle here
+        // would clone the entire in-memory table just to read six flags.
+        let persisted = !matches!(self.rows, Rows::Memory(_));
+        ScanCapabilities {
+            projection_pushdown: true,
+            filter_pushdown: persisted,
+            limit_pushdown: true,
+            late_materialization: persisted,
+            emits_row_ids: persisted,
+            preserves_order: true,
+        }
     }
 
-    fn create_scan(&self, txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>> {
-        self.as_storage().create_scan(txn, request)
+    fn create_scanner(
+        &self,
+        txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
+        self.as_storage().create_scanner(txn, request)
     }
 
     fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {

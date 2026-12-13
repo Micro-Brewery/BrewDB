@@ -1502,7 +1502,7 @@ impl Rows {
     /// How many rows hold each value, for the planner to ask about one of them.
     ///
     /// The file half only. A table in memory has the lists too, but reaching them needs the column
-    /// names and those are in the catalog entry rather than here, so `Table::frequencies` is what
+    /// names and those are in the catalog entry rather than here, so `CaskTable::frequencies` is what
     /// the binder asks and this is half of what it answers with.
     #[must_use]
     pub fn frequencies(&self) -> Option<Arc<dyn Frequencies>> {
@@ -1516,7 +1516,7 @@ impl Rows {
     /// How many distinct values each column holds, for the columns the file can say.
     ///
     /// Only the file, because this is the half that reads its own column names out of the stored
-    /// schema. A table in memory does not have its names here, so `Table::distincts` is where the
+    /// schema. A table in memory does not have its names here, so `CaskTable::distincts` is where the
     /// two are put together and it is what the binder asks.
     #[must_use]
     pub fn distincts(&self) -> Vec<(String, Stat<u64>)> {

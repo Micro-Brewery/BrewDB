@@ -2,7 +2,7 @@
 //!
 //! Living in `brew-storage` (Rank 3) allows `brew-catalog` (Rank 4) and `brew-storage-cask`
 //! (Rank 4) to remain equal sibling crates with zero dependency on each other, while preserving
-//! zero-overhead native fast paths (zone-map pruning, frequency synopses, sealed key runs, and
+//! Cask fast paths (zone-map pruning, frequency synopses, sealed key runs, and
 //! sparse row reads) across the catalog seam.
 
 use std::any::Any;

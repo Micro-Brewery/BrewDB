@@ -3697,6 +3697,7 @@ impl<'a> DataSourceScanCursor<'a> {
             })
             .collect();
         let request = ScanRequest {
+            count_only: false,
             columns: projected.clone(),
             filters: request_filters,
             limit: None,

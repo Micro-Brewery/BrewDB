@@ -9,7 +9,7 @@ use std::any::Any;
 use std::fmt::Debug;
 use std::sync::Arc;
 
-use crate::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
+use crate::datasource::{ScanCapabilities, ScanRequest, TableScanner, TableStatistics};
 use crate::key_set::{KeySpec, Seen};
 use crate::memory::MemoryTable;
 use crate::persisted::{Constraints, PersistedTable, StoredPart};
@@ -516,17 +516,47 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Pushdown and ordering capabilities supported during scans.
     fn capabilities(&self) -> ScanCapabilities;
 
-    /// Creates a scan [`DataSource`] for the given transaction snapshot and scan request.
+    /// Classify a comparison without opening a scanner. Legacy pruning is always advisory.
+    fn filter_pushdown(
+        &self,
+        _test: &brew_common::bounds::Test,
+    ) -> crate::datasource::FilterPushdown {
+        if self.capabilities().filter_pushdown {
+            crate::datasource::FilterPushdown::Inexact
+        } else {
+            crate::datasource::FilterPushdown::Unsupported
+        }
+    }
+
+    /// Creates a scan [`TableScanner`] for the given transaction snapshot and scan request.
     ///
     /// # Errors
     /// Returns an error if column projection or filter pushdown cannot be bound.
-    fn create_scan(&self, txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>>;
+    fn create_scanner(
+        &self,
+        txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>>;
 
-    /// Opens a transactional writer for mutating rows.
+    /// Compatibility entry point for callers using the original scan name.
+    ///
+    /// # Errors
+    /// Propagates scanner creation errors.
+    fn create_scan(
+        &self,
+        txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
+        self.create_scanner(txn, request)
+    }
+
+    /// Opens a transactional writer for mutating rows. Read-only relations reject writes by default.
     ///
     /// # Errors
     /// Returns an error if the table or transaction is read-only.
-    fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>>;
+    fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+        Err(brew_common::Error::transaction("cannot write to a read-only table"))
+    }
 
     /// Optional random-access row lookup capability for late materialization.
     fn row_lookup(&self) -> Option<Arc<dyn RowLookup>> {
