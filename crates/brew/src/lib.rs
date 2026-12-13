@@ -144,7 +144,11 @@ pub mod functions {
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
         TableFunctionView, WriteBindArgs, WriteOption, Written,
     };
-    pub use brew_storage::engine::{TableStorage, TableWriter, TxnContext, TxnId};
+    pub use brew_storage::engine::{
+        TableStorage, TableWriter, TxnContext, TxnId, WriteContext, WriteOutput, WriteResult,
+        WrittenFile,
+    };
+    pub use brew_storage::format::{WrittenColumnStats, WrittenFileStats};
     pub use brew_storage::table_scanner::{
         FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
         ScanStatus, TableScanner, TableStatistics,

@@ -4,3 +4,5 @@
 pub mod functions;
 pub mod scan;
 pub use functions::register_builtins;
+
+mod write;

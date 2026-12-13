@@ -104,6 +104,13 @@ impl TableFunction for Reader {
             _ => &[],
         }
     }
+    fn bind_write(
+        &self,
+        args: &brew_functions::table_function::WriteBindArgs<'_>,
+    ) -> Result<Arc<dyn TableStorage>> {
+        crate::write::bind_write(self.format_keys(), args)
+    }
+
     fn description(&self) -> &str {
         match self.0 {
             Declaration::ReadParquet => "Read one or more Parquet files",

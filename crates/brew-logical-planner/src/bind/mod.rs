@@ -28,7 +28,6 @@ mod counted;
 mod explain;
 mod expr;
 mod expr_dispatcher;
-mod field_ids;
 mod figure;
 pub mod fold;
 mod host;
@@ -42,7 +41,6 @@ mod orderedset;
 mod ordinality;
 mod overcall;
 mod parameters;
-mod partition;
 mod pgcalls;
 mod pivot;
 mod query_text;
@@ -72,7 +70,6 @@ pub use host::{BindContext, BindEnv, StatementBinder, default_dialect};
 pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};
-pub use partition::{Existing, NamePiece, Partitioned, Returns};
 pub use registry::registration_name_conflict;
 pub use statement::{
     Attach, BindDispatchContext, BindRequest, Bound, Call, Checks, Conflict, ConflictAction,

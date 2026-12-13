@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
 use brew_common::{Cancel, Error, Field, LogicalType, Result, Session, SqlState, Value};
-use brew_logical_planner::bind::{Bound, Parameters, Returns, Write, missing_relation};
+use brew_logical_planner::bind::{Bound, Parameters, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
@@ -825,28 +825,20 @@ impl Shared {
             Bound::CopyTo(mut copy) => {
                 // `COPY ... TO` only reads the state, matching `Bound::Query` and `Bound::Explain`.
                 let state = WriteGuard::downgrade(state);
-                let (optimize_ns, rewrite_ns) = optimized(&mut copy.plan, &context)
-                    .inspect_err(|_| crate::export::query_failed(&copy))?;
+                let (optimize_ns, rewrite_ns) = optimized(&mut copy.plan, &context)?;
                 let budget = self.budget();
                 let under = Under::new(budget, context.facts(), &seams, &session, Rows::ForACaller)
                     .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
-                let result = run(sql, &copy.plan, &state, &cancel.internal(), under)
-                    .inspect_err(|_| crate::export::query_failed(&copy))?;
-                drop(state);
-                let zone = session.session_time_zone();
-                let threads = self.instance.pool.threads();
-                let random = session
-                    .random()
-                    .ok_or_else(|| Error::internal("COPY requires its connection random source"))?;
-                let (rows, files) = crate::export::write(&copy, &result, zone, threads, random)?;
-                match copy.partitioned.returns {
-                    Returns::Count => QueryResult::changed(rows),
-                    Returns::Files => QueryResult::copied_files(
-                        rows,
-                        files.into_iter().map(|file| file.path).collect(),
-                    ),
-                    Returns::Stats => crate::export::statistics(files),
-                }
+                crate::export::write(
+                    copy.target.as_ref(),
+                    self.instance.pool.threads(),
+                    cancel,
+                    || {
+                        let result = run(sql, &copy.plan, &state, &cancel.internal(), under);
+                        drop(state);
+                        result
+                    },
+                )
             }
             Bound::Setting(setting)
                 if setting.pragma && setting.name.eq_ignore_ascii_case("device_card_refresh") =>
