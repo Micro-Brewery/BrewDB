@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result};
-use brew_storage::datasource::{DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus};
+use brew_storage::table_scanner::{
+    DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
+};
 use brew_vector::Chunk;
 
 /// Execution resources and cooperative cancellation context passed into pipeline execution.

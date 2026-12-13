@@ -19,6 +19,8 @@ pub struct SystemTableContext<'a> {
     pub session: &'a Session,
     /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
     pub memory: &'a Memory,
+    /// Registrations visible when this statement was bound.
+    pub table_functions: Option<&'a crate::table_function::TableFunctionView>,
     /// Registered operator seam strategies for `brew_strategies()`.
     pub strategies: &'a [brew_common::seam::StrategyRow],
     /// Optimizer pass names exposed by `duckdb_optimizers()`.
@@ -29,7 +31,7 @@ impl<'a> SystemTableContext<'a> {
     /// Creates a minimal [`SystemTableContext`] with empty strategy and optimizer slices.
     #[must_use]
     pub const fn new(session: &'a Session, memory: &'a Memory) -> Self {
-        Self { session, memory, strategies: &[], optimizers: &[] }
+        Self { session, memory, strategies: &[], optimizers: &[], table_functions: None }
     }
 
     /// Attaches registered operator seam strategies for `brew_strategies()`.

@@ -170,7 +170,10 @@ fn scalar(row: FunctionRow) -> FunctionEntry {
 /// than being padded out to upstream's length with names nothing reads.
 fn tables() -> Vec<FunctionEntry> {
     let mut entries = Vec::new();
-    for function in TABLE_FUNCTIONS {
+    for function in TableFunction::ALL {
+        if !function.reachable_as_a_function() {
+            continue;
+        }
         for count in positional_counts(*function) {
             let mut parameters = positional(count);
             let mut parameter_types: Vec<String> =
@@ -234,7 +237,7 @@ fn tables() -> Vec<FunctionEntry> {
             entries.push(table_entry(*function, parameters, parameter_types));
         }
     }
-    for (alias, function) in TABLE_ALIASES {
+    for (alias, function) in TableFunction::ALIASES {
         let rows: Vec<FunctionEntry> = entries
             .iter()
             .filter(|entry| entry.name == function.name())
@@ -269,73 +272,6 @@ fn table_entry(
         stability: None,
     }
 }
-
-/// The table functions, in no particular order, since [`function_entries`] sorts.
-const TABLE_FUNCTIONS: &[TableFunction] = &[
-    TableFunction::Range,
-    TableFunction::GenerateSeries,
-    TableFunction::Unnest,
-    TableFunction::JsonEach,
-    TableFunction::JsonTree,
-    TableFunction::ReadParquet,
-    TableFunction::ReadCsv,
-    TableFunction::ReadJson,
-    TableFunction::ReadNdjson,
-    TableFunction::ReadJsonObjects,
-    TableFunction::ReadNdjsonObjects,
-    TableFunction::ReadSingleJsonFile,
-    TableFunction::ReadText,
-    TableFunction::ReadBlob,
-    TableFunction::Glob,
-    TableFunction::ParquetMetadata,
-    TableFunction::ParquetSchema,
-    TableFunction::ParquetKvMetadata,
-    TableFunction::ParquetFileMetadata,
-    TableFunction::ParquetFullMetadata,
-    TableFunction::ParquetBloomProbe,
-    TableFunction::BrewStrategies,
-    TableFunction::BrewLinks,
-    TableFunction::BrewDeviceCard,
-    TableFunction::BrewWriteMetrics,
-    TableFunction::BrewCodecMetrics,
-    TableFunction::BrewStatementMetrics,
-    TableFunction::DuckdbKeywords,
-    TableFunction::DuckdbTypes,
-    TableFunction::DuckdbFunctions,
-    TableFunction::DuckdbSettings,
-    TableFunction::DuckdbDatabases,
-    TableFunction::DuckdbSchemas,
-    TableFunction::DuckdbTables,
-    TableFunction::DuckdbViews,
-    TableFunction::DuckdbTriggers,
-    TableFunction::DuckdbSequences,
-    TableFunction::DuckdbIndexes,
-    TableFunction::DuckdbDependencies,
-    TableFunction::DuckdbConstraints,
-    TableFunction::DuckdbColumns,
-    TableFunction::DuckdbExtensions,
-    TableFunction::DuckdbOptimizers,
-    TableFunction::DuckdbDialects,
-    TableFunction::DuckdbGrammarExtensions,
-    TableFunction::DuckdbVariables,
-    TableFunction::DuckdbPreparedStatements,
-    TableFunction::PragmaTableInfo,
-    TableFunction::PragmaShow,
-    TableFunction::PragmaStorageInfo,
-    TableFunction::PragmaVersion,
-    TableFunction::PragmaPlatform,
-    TableFunction::PragmaUserAgent,
-    TableFunction::PragmaDatabaseSize,
-];
-
-/// The second name each of the file readers answers to.
-const TABLE_ALIASES: &[(&str, TableFunction)] = &[
-    ("parquet_scan", TableFunction::ReadParquet),
-    ("read_csv_auto", TableFunction::ReadCsv),
-    ("read_json_auto", TableFunction::ReadJson),
-    ("read_ndjson_auto", TableFunction::ReadNdjson),
-    ("read_json_objects_auto", TableFunction::ReadJsonObjects),
-];
 
 /// How many positional arguments a table function takes, one count per row it produces.
 fn positional_counts(function: TableFunction) -> Vec<usize> {

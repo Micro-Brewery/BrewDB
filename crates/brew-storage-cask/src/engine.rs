@@ -1,5 +1,5 @@
 //! Cask single-file columnar [`StorageEngine`], [`AttachedStorage`], [`TableStorage`],
-//! [`DataSource`], [`RowLookup`], and [`ExactAggregate`] implementation over [`Catalog`] and
+//! [`TableScanner`], [`RowLookup`], and [`ExactAggregate`] implementation over [`Catalog`] and
 //! [`Reader`].
 
 use std::any::Any;
@@ -12,10 +12,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use brew_common::bounds::{Bound, Frequencies, Zones};
 use brew_common::{Clustering, ColumnFacts, Error, Field, Provenance, Result, Stat, Value};
 use brew_io::vfs::Location;
-use brew_storage::datasource::{
-    ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
-    ScanRequest, SourceStatus, TableStatistics,
-};
 use brew_storage::engine::{
     AttachedStorage, ExactAggregate, ExactAggregateOp, RowLookup, StorageEngine, StorageOptions,
     TableStorage, TableWriter, TxnContext,
@@ -23,6 +19,10 @@ use brew_storage::engine::{
 use brew_storage::persisted::{
     Constraints, FrequencyCodes, FrequencyOccurrences, FrequencyPrefix, GoneRows, PersistedTable,
     StoredPart,
+};
+use brew_storage::table_scanner::{
+    ColumnStatistics, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
+    ScanStatus, TableScanner, TableStatistics,
 };
 use brew_storage::{Probe, Range};
 use brew_vector::encoding::sequence::Sequence;
@@ -218,7 +218,7 @@ impl RowLookup for CaskRowLookup {
 }
 
 #[derive(Debug)]
-struct CaskDataSource {
+struct CaskTableScanner {
     schema: Vec<Field>,
     columns: Vec<usize>,
     reader: Arc<Reader>,
@@ -239,16 +239,16 @@ struct CaskScanCursor {
 }
 
 impl LocalScanCursor for CaskScanCursor {
-    fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+    fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
         loop {
             if let Some(limit) = self.limit
                 && self.emitted.load(Ordering::Relaxed) >= limit
             {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             }
             let part = self.next_part.fetch_add(1, Ordering::Relaxed);
             if part >= self.part_count {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             }
             let chunk = self.reader.read(part, &self.columns)?;
             if chunk.is_empty() {
@@ -257,21 +257,21 @@ impl LocalScanCursor for CaskScanCursor {
             if let Some(limit) = self.limit {
                 let prev = self.emitted.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 if prev >= limit {
-                    return Ok(SourceStatus::Finished);
+                    return Ok(ScanStatus::Finished);
                 }
                 let remaining = (limit - prev) as usize;
                 if chunk.len() > remaining {
                     *out = chunk.select(&Selection::identity(remaining))?;
-                    return Ok(SourceStatus::HaveMore);
+                    return Ok(ScanStatus::HaveMore);
                 }
             }
             *out = chunk;
-            return Ok(SourceStatus::HaveMore);
+            return Ok(ScanStatus::HaveMore);
         }
     }
 }
 
-impl DataSource for CaskDataSource {
+impl TableScanner for CaskTableScanner {
     fn name(&self) -> &'static str {
         "cask_scan"
     }
@@ -476,7 +476,11 @@ impl TableStorage for CaskTableStorage {
         }
     }
 
-    fn create_scan(&self, _txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+    fn create_scanner(
+        &self,
+        _txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
         let fields = self.reader.table().fields();
         let columns = if request.columns.is_empty() {
             (0..fields.len()).collect()
@@ -493,7 +497,7 @@ impl TableStorage for CaskTableStorage {
         };
         let projected_schema = columns.iter().map(|&col| fields[col].clone()).collect();
         let part_count = self.reader.parts();
-        Ok(Arc::new(CaskDataSource {
+        Ok(Arc::new(CaskTableScanner {
             schema: projected_schema,
             columns,
             reader: Arc::clone(&self.reader),
@@ -1081,6 +1085,7 @@ mod tests {
         let reader = Arc::new(catalog.table("items").expect("table open"));
         let storage = CaskTableStorage::new(reader);
 
+        assert_eq!(CaskStorageEngine::new().name(), "cask");
         assert_eq!(storage.backend_name(), "cask");
         assert_eq!(storage.statistics().row_count(), Some(Stat::exact(3, Provenance::RowCount)));
 
@@ -1097,20 +1102,21 @@ mod tests {
 
         let txn = TxnContext::read_only(TxnId(1), 1);
         let source = storage
-            .create_scan(
+            .create_scanner(
                 &txn,
                 &ScanRequest { columns: vec![0], limit: Some(2), ..Default::default() },
             )
             .expect("scan");
+        assert_eq!(source.name(), "cask_scan");
         let plan = source.prepare(&ScanHints::default()).expect("prepare");
         assert_eq!(plan.estimated_rows, Some(3));
         let mut cursor = source.init_local().expect("cursor");
         let mut out = Chunk::empty(&[LogicalType::BigInt]);
-        assert_eq!(cursor.next_chunk(&mut out).expect("next"), SourceStatus::HaveMore);
+        assert_eq!(cursor.next_chunk(&mut out).expect("next"), ScanStatus::HaveMore);
         assert_eq!(out.len(), 2);
         assert_eq!(out.value_at(0, 0), Value::BigInt(10));
         assert_eq!(out.value_at(1, 0), Value::BigInt(20));
-        assert_eq!(cursor.next_chunk(&mut out).expect("done"), SourceStatus::Finished);
+        assert_eq!(cursor.next_chunk(&mut out).expect("done"), ScanStatus::Finished);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

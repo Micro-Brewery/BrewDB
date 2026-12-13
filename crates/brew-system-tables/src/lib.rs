@@ -91,7 +91,7 @@ pub fn query_rows<'a>(
         }
         "brew_links" => links::links(context.session, catalog, resolver)?,
         "duckdb_types" => types::typenames(catalog)?,
-        "duckdb_functions" => functions::functionnames(catalog)?,
+        "duckdb_functions" => functions::functionnames(catalog, context.table_functions)?,
         "duckdb_databases" => entries::databasenames(catalog)?,
         "duckdb_schemas" => entries::schemanames(catalog)?,
         "duckdb_tables" => entries::tablenames(catalog, resolver)?,

@@ -133,18 +133,20 @@ pub use brew_common::{
 pub use brew_vector::{Chunk, VECTOR_SIZE};
 /// Contracts for user-defined functions registered on a database instance.
 pub mod functions {
+    pub use brew_common::bounds::{Bound, Op, Test};
     pub use brew_expr::function::{
         ErrorBehavior, FunctionDescriptor, FunctionId, FunctionView, NullBehavior, Nullability,
         ReturnField, ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
     };
     pub use brew_functions::regex;
-    pub use brew_storage::datasource::{
-        DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
-        SourceStatus, TableStatistics,
-    };
     pub use brew_storage::table_function::{
         ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
-        TableFunctionBindData, TableFunctionRegistry, TableFunctionView,
+        TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
+        TableFunctionView,
+    };
+    pub use brew_storage::table_scanner::{
+        DataSource, FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
+        ScanRequest, ScanStatus, SourceStatus, TableScanner, TableStatistics,
     };
     pub use brew_vector::Vector;
 }

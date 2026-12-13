@@ -37,7 +37,9 @@ impl Stepping {
     pub fn at(&self, position: usize) -> i64 {
         match self {
             Self::Even { start, step, .. } => {
-                let steps = i64::try_from(position).unwrap_or(i64::MAX);
+                // The table form can span the full signed domain. Keep the low bits of
+                // the product so a negative start can offset a distance larger than i64::MAX.
+                let steps = position as i64;
                 start.wrapping_add(steps.wrapping_mul(*step))
             }
             Self::Listed(stamps) => stamps[position],

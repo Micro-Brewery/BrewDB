@@ -26,7 +26,10 @@ use crate::text;
 /// # Errors
 ///
 /// If the plan asks for a column this table does not have.
-pub(crate) fn functionnames(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+pub(crate) fn functionnames(
+    catalog: &Catalog,
+    registered: Option<&brew_storage::table_function::TableFunctionView>,
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let entries = function_entries();
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -53,6 +56,33 @@ pub(crate) fn functionnames(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Va
             entry.stability.map_or(Value::Null, text),
             Value::Null,
         ]);
+    }
+    if let Some(view) = registered {
+        for (name, canonical) in view.extensions() {
+            rows.push(vec![
+                text(FUNCTION_CATALOG),
+                Value::Null,
+                text(FUNCTION_SCHEMA),
+                text(name),
+                if name == canonical { Value::Null } else { text(canonical) },
+                text("table"),
+                Value::Null,
+                Value::Null,
+                Value::map(LogicalType::Varchar, LogicalType::Varchar, Vec::new()),
+                Value::Null,
+                strings(&[]),
+                strings(&[]),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Boolean(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]);
+        }
     }
     for database in catalog.databases() {
         for schema in database.schemas() {

@@ -92,7 +92,7 @@ fn database_assembles_builtin_and_format_table_functions_and_accepts_custom_regi
     }
 
     assert!(!initial.contains("custom_echo_table"));
-    db.register_table_function(Arc::new(CustomEchoTableFunction));
+    db.register_table_function(Arc::new(CustomEchoTableFunction)).expect("register table function");
 
     // Existing snapshots remain immutable.
     assert!(!initial.contains("custom_echo_table"));

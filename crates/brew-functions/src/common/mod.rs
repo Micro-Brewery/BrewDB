@@ -4,6 +4,7 @@ mod unary;
 
 pub mod batch;
 pub mod cast;
+pub mod coercion;
 pub mod compare;
 pub mod fallback;
 pub mod json;

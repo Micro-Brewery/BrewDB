@@ -1,4 +1,4 @@
-//! In-memory [`StorageEngine`], [`AttachedStorage`], [`TableStorage`], [`DataSource`], and
+//! In-memory [`StorageEngine`], [`AttachedStorage`], [`TableStorage`], [`TableScanner`], and
 //! [`ExactAggregate`] implementation backed by [`MemoryTable`].
 
 use std::any::Any;
@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
-use crate::datasource::{
-    ColumnStatistics, DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints,
-    ScanRequest, SourceStatus, TableStatistics,
+use crate::table_scanner::{
+    ColumnStatistics, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
+    ScanStatus, TableScanner, TableStatistics,
 };
 use brew_common::{Error, Field, Provenance, Result, Stat, Value};
 use brew_io::vfs::Location;
@@ -109,7 +109,7 @@ impl ExactAggregate for MemoryExactAggregate {
 }
 
 #[derive(Debug)]
-struct MemoryDataSource {
+struct MemoryTableScanner {
     schema: Vec<Field>,
     columns: Vec<usize>,
     table: Arc<RwLock<MemoryTable>>,
@@ -130,16 +130,16 @@ struct MemoryScanCursor {
 }
 
 impl LocalScanCursor for MemoryScanCursor {
-    fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus> {
+    fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
         loop {
             if let Some(limit) = self.limit
                 && self.emitted.load(Ordering::Relaxed) >= limit
             {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             }
             let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
             if idx >= self.chunk_count {
-                return Ok(SourceStatus::Finished);
+                return Ok(ScanStatus::Finished);
             }
             let guard = self
                 .table
@@ -153,22 +153,22 @@ impl LocalScanCursor for MemoryScanCursor {
             if let Some(limit) = self.limit {
                 let prev = self.emitted.fetch_add(chunk.len() as u64, Ordering::Relaxed);
                 if prev >= limit {
-                    return Ok(SourceStatus::Finished);
+                    return Ok(ScanStatus::Finished);
                 }
                 let remaining = (limit - prev) as usize;
                 if chunk.len() > remaining {
                     let sel = Selection::identity(remaining);
                     *out = chunk.select(&sel)?;
-                    return Ok(SourceStatus::HaveMore);
+                    return Ok(ScanStatus::HaveMore);
                 }
             }
             *out = chunk;
-            return Ok(SourceStatus::HaveMore);
+            return Ok(ScanStatus::HaveMore);
         }
     }
 }
 
-impl DataSource for MemoryDataSource {
+impl TableScanner for MemoryTableScanner {
     fn name(&self) -> &'static str {
         "memory_scan"
     }
@@ -292,7 +292,11 @@ impl TableStorage for MemoryTableStorage {
         }
     }
 
-    fn create_scan(&self, _txn: &TxnContext, request: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+    fn create_scanner(
+        &self,
+        _txn: &TxnContext,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
         let columns = if request.columns.is_empty() {
             (0..self.schema.len()).collect()
         } else {
@@ -312,7 +316,7 @@ impl TableStorage for MemoryTableStorage {
             .read()
             .map_err(|_| Error::internal("memory table storage lock poisoned"))?
             .chunk_count();
-        Ok(Arc::new(MemoryDataSource {
+        Ok(Arc::new(MemoryTableScanner {
             schema: projected_schema,
             columns,
             table: Arc::clone(&self.table),
@@ -495,7 +499,7 @@ mod tests {
         assert_eq!(exact.evaluate(ExactAggregateOp::Sum(0)), Some(Value::HugeInt(60)));
 
         let source = table
-            .create_scan(
+            .create_scanner(
                 &txn,
                 &ScanRequest { columns: vec![1], limit: Some(2), ..Default::default() },
             )
@@ -504,10 +508,10 @@ mod tests {
         assert_eq!(plan.estimated_rows, Some(3));
         let mut cursor = source.init_local().expect("cursor");
         let mut out = Chunk::empty(&[LogicalType::Varchar]);
-        assert_eq!(cursor.next_chunk(&mut out).expect("next"), SourceStatus::HaveMore);
+        assert_eq!(cursor.next_chunk(&mut out).expect("next"), ScanStatus::HaveMore);
         assert_eq!(out.len(), 2);
         assert_eq!(out.value_at(0, 0), Value::Varchar("a".into()));
         assert_eq!(out.value_at(1, 0), Value::Varchar("b".into()));
-        assert_eq!(cursor.next_chunk(&mut out).expect("done"), SourceStatus::Finished);
+        assert_eq!(cursor.next_chunk(&mut out).expect("done"), ScanStatus::Finished);
     }
 }

@@ -12,7 +12,7 @@ use brew_storage::table_function::{TableFunction as ExtTableFunction, TableFunct
 /// Bound state for a registered [`ExtTableFunction`] stored on a [`Plan`] by relation index.
 #[derive(Debug, Clone)]
 pub struct BoundTableFunction {
-    /// Registered table function that creates the scan [`brew_storage::datasource::DataSource`].
+    /// Registered table function that creates the scan [`brew_storage::table_scanner::DataSource`].
     pub function: Arc<dyn ExtTableFunction>,
     /// Immutable bind data produced during binding.
     pub bind_data: Arc<dyn TableFunctionBindData>,

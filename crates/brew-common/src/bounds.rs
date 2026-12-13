@@ -373,7 +373,7 @@ impl End {
 /// here: the question does not depend on where the minimum and the maximum came from. A Parquet row
 /// group and a chunk of a table in memory get asked the same thing in the same words, and the
 /// planner asks it of both without knowing which it is holding.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Test {
     /// Which column of the store's flat schema, numbered the way the store numbers its columns.
     pub column: usize,

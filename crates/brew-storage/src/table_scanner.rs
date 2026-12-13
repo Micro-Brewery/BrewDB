@@ -1,4 +1,4 @@
-//! DataSource and TableStatistics contracts shared across storage, formats, planning, and execution.
+//! TableScanner and TableStatistics contracts shared across storage, formats, planning, and execution.
 //!
 //! Living at rank 2 inside `brew-storage` guarantees that `brew-pipeline`, `brew-functions`,
 //! `brew-storage-cask`, `brew-formats`, `brew-catalog`, `brew-logical-planner`,
@@ -70,7 +70,7 @@ pub trait TableStatistics: Debug + Send + Sync {
     }
 }
 
-/// Capabilities declared by a [`DataSource`] or [`crate::engine::TableStorage`] for scan pushdown negotiation.
+/// Capabilities declared by a [`TableScanner`] or [`crate::engine::TableStorage`] for scan pushdown negotiation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanCapabilities {
     /// Supports reading only the requested column indices.
@@ -87,10 +87,23 @@ pub struct ScanCapabilities {
     pub preserves_order: bool,
 }
 
+/// A source's guarantee for one comparison on an original schema column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPushdown {
+    /// Do not send the comparison to this source.
+    Unsupported,
+    /// The source may prune rows. SQL must still evaluate the comparison.
+    Inexact,
+    /// The source applies SQL comparison and null semantics before projection and limit.
+    Exact,
+}
+
 /// Logical scan parameters negotiated with a storage backend or table function.
 #[derive(Debug, Clone, Default)]
 pub struct ScanRequest {
-    /// Projected column positions in output order. Empty means all columns or count-only scan.
+    /// Emit row counts without payload columns. An older scanner may still return its full schema.
+    pub count_only: bool,
+    /// Original column positions in output order. Empty means all columns unless count_only is set.
     pub columns: Vec<usize>,
     /// Storage-level range/equality predicate tests pushed down into the scan for pruning.
     pub filters: Vec<Test>,
@@ -102,7 +115,7 @@ pub struct ScanRequest {
     pub preserve_order: bool,
 }
 
-/// Execution-time hints supplied once during [`DataSource::prepare`].
+/// Execution-time hints supplied once during [`TableScanner::prepare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanHints {
     /// Maximum worker threads the scheduler may assign to this scan.
@@ -119,7 +132,7 @@ impl Default for ScanHints {
     }
 }
 
-/// Immutable parallel work plan returned by [`DataSource::prepare`].
+/// Immutable parallel work plan returned by [`TableScanner::prepare`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MorselPlan {
     /// Known number of morsels, if finite and countable up front.
@@ -132,7 +145,7 @@ pub struct MorselPlan {
 
 /// Progress outcome of pulling one chunk from a [`LocalScanCursor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SourceStatus {
+pub enum ScanStatus {
     /// A chunk was produced (it may be empty if filtered out); continue polling.
     HaveMore,
     /// This worker cursor has no more morsels to read.
@@ -147,12 +160,11 @@ pub trait LocalScanCursor: Debug + Send {
     ///
     /// # Errors
     /// Returns an error if reading, decoding, or evaluating pushed filters fails.
-    fn next_chunk(&mut self, out: &mut Chunk) -> Result<SourceStatus>;
+    fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus>;
 }
 
-/// Thread-safe, reusable chunk source implemented by Native storage, Memory tables, Parquet, CSV,
-/// and system views, and consumed directly by both `brew-exec` and `brew-qc`.
-pub trait DataSource: Debug + Send + Sync {
+/// Shared scan state for one invocation. Each worker owns its own local cursor.
+pub trait TableScanner: Debug + Send + Sync {
     /// Diagnostic name of the source (for example `"cask_scan"` or `"parquet_scan"`).
     fn name(&self) -> &'static str;
 
@@ -178,3 +190,6 @@ pub trait DataSource: Debug + Send + Sync {
     /// Returns an error if worker cursor initialization fails.
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>>;
 }
+
+/// Compatibility names for existing table-function implementations.
+pub use self::{ScanStatus as SourceStatus, TableScanner as DataSource};

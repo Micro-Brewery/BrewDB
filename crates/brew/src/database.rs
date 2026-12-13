@@ -28,11 +28,14 @@ impl Database {
         self.engine.functions()
     }
     /// Register a table function (and its declared aliases) on this database instance.
+    ///
+    /// # Errors
+    /// Rejects conflicting names and aliases without publishing a partial registration.
     pub fn register_table_function(
         &self,
         function: std::sync::Arc<dyn crate::functions::TableFunction>,
-    ) {
-        self.engine.register_table_function(function);
+    ) -> Result<crate::functions::FunctionId> {
+        self.engine.register_table_function(function)
     }
     /// Register a replacement-scan hook invoked for unresolved single-part table names.
     pub fn register_replacement_scan(

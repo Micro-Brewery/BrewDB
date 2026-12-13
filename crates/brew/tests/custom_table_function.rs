@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use brew::functions::{ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew::{Database, Field, LogicalType, Result, Value};
-use brew_storage::datasource::{
+use brew_storage::table_scanner::{
     DataSource, LocalScanCursor, MorselPlan, ScanHints, ScanRequest, SourceStatus,
 };
 use brew_vector::{Chunk, Vector};
@@ -139,7 +139,7 @@ impl ReplacementScan for CustomSchemeReplacementScan {
 #[test]
 fn custom_table_function_and_replacement_scan_execute_end_to_end() -> Result<()> {
     let db = Database::new();
-    db.register_table_function(Arc::new(CustomSeqFunction));
+    db.register_table_function(Arc::new(CustomSeqFunction)).expect("register table function");
     db.register_replacement_scan(Arc::new(CustomSchemeReplacementScan));
 
     // Direct invocation with positional + named arguments, filter, and ORDER BY.

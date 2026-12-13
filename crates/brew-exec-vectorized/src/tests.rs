@@ -1125,11 +1125,11 @@ mod custom_table_storage {
     use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Session, Value};
     use brew_logical_planner::Plan;
     use brew_pipeline::Pool;
-    use brew_storage::datasource::{
+    use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
+    use brew_storage::table_scanner::{
         DataSource, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
         SourceStatus, TableStatistics,
     };
-    use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
     use brew_vector::{Chunk, Vector};
 
     use super::rows_of;
@@ -1261,7 +1261,7 @@ mod custom_table_storage {
             }
         }
 
-        fn create_scan(
+        fn create_scanner(
             &self,
             _txn: &TxnContext,
             request: &ScanRequest,

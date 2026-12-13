@@ -530,7 +530,9 @@ struct RawChunk {
 ///
 /// The chunks of a nested column's leaves become one chunk for the column, holding them.
 fn resolve(group: RawGroup, schema: &[SchemaColumn]) -> Result<RowGroup> {
-    let mut columns = Vec::with_capacity(group.columns.len());
+    // A path can occur more than once. Assign each chunk to the next unfilled
+    // schema slot for that path, preserving the file's physical column order.
+    let mut columns = vec![None; schema.len()];
     let mut leaves: Vec<Vec<Option<ColumnChunk>>> = schema
         .iter()
         .map(|column| {
@@ -539,11 +541,15 @@ fn resolve(group: RawGroup, schema: &[SchemaColumn]) -> Result<RowGroup> {
         .collect();
     for chunk in group.columns {
         let place = schema.iter().enumerate().find_map(|(at, column)| match &column.nested {
-            None => (chunk.path.len() == 1 && column.name == chunk.path[0]).then_some((at, None)),
+            None => {
+                (chunk.path.len() == 1 && column.name == chunk.path[0] && columns[at].is_none())
+                    .then_some((at, None))
+            }
             Some(nested) => nested
                 .leaves
                 .iter()
-                .position(|leaf| leaf.path == chunk.path)
+                .enumerate()
+                .position(|(i, leaf)| leaf.path == chunk.path && leaves[at][i].is_none())
                 .map(|leaf| (at, Some(leaf))),
         });
         let Some((column, leaf)) = place else {
@@ -568,7 +574,7 @@ fn resolve(group: RawGroup, schema: &[SchemaColumn]) -> Result<RowGroup> {
             leaves: Vec::new(),
         };
         match leaf {
-            None => columns.push(resolved),
+            None => columns[column] = Some(resolved),
             Some(leaf) => leaves[column][leaf] = Some(resolved),
         }
     }
@@ -579,9 +585,9 @@ fn resolve(group: RawGroup, schema: &[SchemaColumn]) -> Result<RowGroup> {
         let parts = parts.into_iter().collect::<Option<Vec<ColumnChunk>>>().ok_or_else(|| {
             Error::io(format!("a row group missing a leaf of column {}", schema[column].name))
         })?;
-        columns.push(combined(column, parts));
+        columns[column] = Some(combined(column, parts));
     }
-    columns.sort_by_key(|chunk| chunk.column);
+    let columns = columns.into_iter().flatten().collect();
     Ok(RowGroup { columns, rows: group.rows, bytes: group.bytes })
 }
 

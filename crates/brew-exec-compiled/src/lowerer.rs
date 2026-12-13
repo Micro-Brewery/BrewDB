@@ -136,7 +136,7 @@ mod tests {
     use brew_physical_planner::{Operator, PhysicalPlan, TableScan, plan_physical};
     use brew_pipeline::meta::GlobalSinkState;
     use brew_pipeline::{ExecutionContext, LocalSinkState, SinkStatus};
-    use brew_storage::datasource::{
+    use brew_storage::table_scanner::{
         DataSource, LocalScanCursor, MorselPlan, ScanHints, SourceStatus,
     };
     use brew_vector::Chunk;

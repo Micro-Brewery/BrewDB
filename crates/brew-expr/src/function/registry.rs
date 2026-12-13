@@ -9,10 +9,7 @@ use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::Vector;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 fn normalized_name(name: &str) -> Cow<'_, str> {
     if name.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -22,9 +19,7 @@ fn normalized_name(name: &str) -> Cow<'_, str> {
     }
 }
 
-/// Process-unique implementation identity, independent of SQL spelling and registry version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct FunctionId(u64);
+pub use brew_common::function_id::FunctionId;
 /// Distinct execution contracts share registration semantics, not an execution entry point.
 #[derive(Debug, Clone)]
 pub enum FunctionImplementation {
@@ -338,7 +333,7 @@ impl<T> Registry<T> {
             }
         }
 
-        let id = next_id()?;
+        let id = FunctionId::allocate()?;
         let entry = Arc::new(Registration { id, version, descriptor, implementation });
         let mut state = State { version, names: self.view.0.names.clone() };
         for name in names {
@@ -455,7 +450,7 @@ impl FunctionView {
         let mut descriptor = bound.descriptor.clone();
         descriptor.return_nullability = resolved.nullability;
         let bound = Arc::new(Registration {
-            id: next_id()?,
+            id: FunctionId::allocate()?,
             version: bound.version,
             descriptor,
             implementation: bound.implementation.clone(),
@@ -500,7 +495,7 @@ impl FunctionView {
             ));
         }
         Ok(Some(Arc::new(Registration {
-            id: next_id()?,
+            id: FunctionId::allocate()?,
             version: factory.version,
             descriptor: binding.descriptor,
             implementation: FunctionImplementation::Scalar(binding.implementation),
@@ -546,7 +541,7 @@ impl FunctionView {
             ));
         }
         let bound = Arc::new(Registration {
-            id: next_id()?,
+            id: FunctionId::allocate()?,
             version: factory.version,
             descriptor: binding.descriptor,
             implementation: FunctionImplementation::Aggregate(binding.implementation),
@@ -583,7 +578,7 @@ impl FunctionView {
             ));
         }
         let bound = Arc::new(Registration {
-            id: next_id()?,
+            id: FunctionId::allocate()?,
             version: factory.version,
             descriptor: binding.descriptor,
             implementation: FunctionImplementation::Window(binding.implementation),
@@ -620,7 +615,7 @@ impl FunctionView {
             ));
         }
         let bound = Arc::new(Registration {
-            id: next_id()?,
+            id: FunctionId::allocate()?,
             version: factory.version,
             descriptor: binding.descriptor,
             implementation: FunctionImplementation::Scalar(binding.implementation),
@@ -641,14 +636,22 @@ impl From<RegistryView<FunctionImplementation>> for FunctionView {
         }
     }
 }
-fn next_id() -> Result<FunctionId> {
-    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-    NEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map(FunctionId)
-        .map_err(|_| Error::internal("function identities exhausted"))
-}
 impl FunctionRegistry {
+    /// Publish a separately typed family under the same plan-cache version.
+    /// The caller holds the instance lock across both registry updates.
+    ///
+    /// # Errors
+    /// Version exhaustion or a rejected registration leaves the version unchanged.
+    pub fn register_family<T>(&mut self, publish: impl FnOnce() -> Result<T>) -> Result<T> {
+        let version = self
+            .version
+            .checked_add(1)
+            .ok_or_else(|| Error::internal("registry version exhausted"))?;
+        let result = publish()?;
+        self.version = version;
+        Ok(result)
+    }
+
     fn advance(&mut self) -> Result<()> {
         self.version = self
             .version
@@ -848,14 +851,6 @@ impl FunctionRegistry {
         Ok(answer)
     }
 }
-impl FunctionId {
-    /// Arena-local execution key. This is an identity token, never an SQL name lookup.
-    #[must_use]
-    pub fn execution_key(self) -> String {
-        format!("__brew_registered_{}", self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

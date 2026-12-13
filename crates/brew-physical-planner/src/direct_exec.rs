@@ -1842,12 +1842,12 @@ mod tests {
     use brew_common::sequence::{Counter, Options as SeqOptions};
     use brew_common::{Clustering, Error, IdentifierCompare};
     use brew_logical_planner::direct::{Found, Resolved};
-    use brew_storage::datasource::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
     use brew_storage::engine::{TableWriter, TxnContext};
     use brew_storage::key_set::{KeySpec, Seen};
     use brew_storage::memory::MemoryTable;
     use brew_storage::persisted::{Constraints, PersistedTable, StoredPart};
     use brew_storage::rows::Rows;
+    use brew_storage::table_scanner::{DataSource, ScanCapabilities, ScanRequest, TableStatistics};
 
     use super::*;
 
@@ -2012,7 +2012,7 @@ mod tests {
         fn column_statistics(
             &self,
             _column: &str,
-        ) -> Option<brew_storage::datasource::ColumnStatistics> {
+        ) -> Option<brew_storage::table_scanner::ColumnStatistics> {
             None
         }
     }
@@ -2434,7 +2434,7 @@ mod tests {
         fn capabilities(&self) -> ScanCapabilities {
             ScanCapabilities::default()
         }
-        fn create_scan(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn DataSource>> {
+        fn create_scanner(&self, _: &TxnContext, _: &ScanRequest) -> Result<Arc<dyn DataSource>> {
             Err(Error::not_implemented("mock"))
         }
         fn create_writer(&self, _: &TxnContext) -> Result<Box<dyn TableWriter>> {

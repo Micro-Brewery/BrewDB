@@ -56,12 +56,14 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn function_snapshot(&self) -> brew_functions::registry::FunctionSnapshot {
+        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).snapshot()
+    }
+
     pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
-        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
+        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).expressions().view()
     }
-    pub(crate) fn table_function_view(&self) -> brew_storage::table_function::TableFunctionView {
-        self.instance.table_functions.snapshot()
-    }
+
     pub(crate) fn replacement_scans(
         &self,
     ) -> Vec<Arc<dyn brew_storage::table_function::ReplacementScan>> {
@@ -74,10 +76,11 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
+        let snapshot = self.function_snapshot();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
             .with_table_resolver(&state)
-            .with_functions(self.function_view())
-            .with_table_functions(self.table_function_view())
+            .with_functions(snapshot.expressions)
+            .with_table_functions(snapshot.tables)
             .with_replacement_scans(self.replacement_scans());
         brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
@@ -88,10 +91,11 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
+        let snapshot = self.function_snapshot();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
             .with_table_resolver(&state)
-            .with_functions(self.function_view())
-            .with_table_functions(self.table_function_view())
+            .with_functions(snapshot.expressions)
+            .with_table_functions(snapshot.tables)
             .with_replacement_scans(self.replacement_scans())
             .with_outlined(true);
         brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
@@ -116,8 +120,7 @@ impl Shared {
 
 #[derive(Debug)]
 pub(crate) struct DatabaseInstance {
-    pub(crate) functions: Mutex<brew_expr::function::FunctionRegistry>,
-    pub(crate) table_functions: brew_storage::table_function::TableFunctionRegistry,
+    pub(crate) functions: Mutex<brew_functions::registry::FunctionSet>,
     pub(crate) replacement_scans:
         Mutex<Vec<Arc<dyn brew_storage::table_function::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
@@ -275,7 +278,7 @@ impl Database {
         }
         let mut registry =
             self.shared.instance.functions.lock().unwrap_or_else(PoisonError::into_inner);
-        let selected = registry.register_scalar(descriptor, function)?;
+        let selected = registry.expressions().register_scalar(descriptor, function)?;
         self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
         Ok(selected.id())
     }
@@ -286,12 +289,32 @@ impl Database {
     }
 
     /// Register a table function (including any declared aliases) on this database instance.
+    ///
+    /// # Errors
+    /// Rejects aliases or names already owned by a table function or table macro.
     pub fn register_table_function(
         &self,
         function: Arc<dyn brew_storage::table_function::TableFunction>,
-    ) {
-        self.shared.instance.table_functions.register(function);
+    ) -> Result<brew_expr::function::FunctionId> {
+        // Keep the extension alive until both guards drop. On a name conflict its
+        // destructor may call back into the database to inspect other functions.
+        let registration =
+            brew_storage::table_function::TableRegistration::new(Arc::clone(&function))?;
+        let state = self.shared.read();
+        for name in registration.names() {
+            if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
+                || state.catalog.resolve_macro(&[name], Some(true)).is_some()
+            {
+                return Err(brew_common::Error::binder(format!(
+                    "table function registration conflict for {name}"
+                )));
+            }
+        }
+        let mut functions =
+            self.shared.instance.functions.lock().unwrap_or_else(PoisonError::into_inner);
+        let id = functions.register_table(registration)?;
         self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(id)
     }
 
     /// Register a replacement-scan hook invoked for unresolved single-part table names.
@@ -358,7 +381,7 @@ impl Database {
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
     pub fn table_functions(&self) -> brew_storage::table_function::TableFunctionView {
-        self.shared.table_function_view()
+        self.shared.function_snapshot().tables
     }
 
     /// An empty database with the default catalog and schema, held in memory.
@@ -383,12 +406,10 @@ impl Database {
         let settings = Settings::new(config);
         let functions =
             crate::functions::builtins().expect("default function set has no conflicts");
-        let table_functions = crate::functions::builtin_table_functions();
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {
             functions: Mutex::new(functions),
-            table_functions,
             replacement_scans: Mutex::default(),
             storage_engines: RwLock::new(storage_engines),
             state: ReadMostly::new(DatabaseState::new()),
@@ -489,12 +510,10 @@ impl Database {
         let pool = runtime(&config);
         let settings = Settings::new(config);
         let functions = crate::functions::builtins()?;
-        let table_functions = crate::functions::builtin_table_functions();
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {
             functions: Mutex::new(functions),
-            table_functions,
             replacement_scans: Mutex::default(),
             storage_engines: RwLock::new(storage_engines),
             state: ReadMostly::new(state),
@@ -683,6 +702,48 @@ mod tests {
 
     use super::Database;
     use crate::persistence::publish;
+
+    #[test]
+    fn rejected_table_function_drops_outside_registry_lock() {
+        use brew_storage::table_function::{
+            TableFunction, TableFunctionArgs, TableFunctionBindData,
+        };
+        use brew_storage::table_scanner::{ScanRequest, TableScanner};
+        use std::sync::Arc;
+
+        #[derive(Debug)]
+        struct Conflict(Database);
+
+        impl TableFunction for Conflict {
+            fn name(&self) -> &str {
+                "range"
+            }
+            fn bind(
+                &self,
+                _: &TableFunctionArgs,
+            ) -> brew_common::Result<Arc<dyn TableFunctionBindData>> {
+                unreachable!()
+            }
+            fn create_scan(
+                &self,
+                _: &Arc<dyn TableFunctionBindData>,
+                _: &ScanRequest,
+            ) -> brew_common::Result<Arc<dyn TableScanner>> {
+                unreachable!()
+            }
+        }
+
+        impl Drop for Conflict {
+            fn drop(&mut self) {
+                // A blocking call to functions() here would hang on regression.
+                assert!(self.0.shared.instance.functions.try_lock().is_ok());
+            }
+        }
+
+        let db = Database::new();
+        let error = db.register_table_function(Arc::new(Conflict(db.clone()))).unwrap_err();
+        assert!(error.message().contains("conflict for range"));
+    }
 
     #[test]
     fn connection_handles_share_one_instance_without_sharing_new_session_state() {
@@ -1011,8 +1072,8 @@ mod tests {
     fn catalog_snapshot_manager_exposes_memory_and_cask_table_storage() {
         use brew_catalog::{CatalogSnapshot, EntryKind, QualifiedName};
         use brew_common::Value;
-        use brew_storage::datasource::{ScanHints, ScanRequest, SourceStatus};
         use brew_storage::engine::{ExactAggregateOp, TxnContext, TxnId};
+        use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
         use brew_vector::Chunk;
 
         let path = std::env::temp_dir().join(format!(
@@ -1064,7 +1125,10 @@ mod tests {
                 let count_star =
                     storage.exact_aggregate().and_then(|a| a.evaluate(ExactAggregateOp::CountStar));
                 let scan = storage
-                    .create_scan(&txn, &ScanRequest { columns: vec![0], ..ScanRequest::default() })
+                    .create_scanner(
+                        &txn,
+                        &ScanRequest { columns: vec![0], ..ScanRequest::default() },
+                    )
                     .unwrap();
                 (backend, count_star, scan)
             })
@@ -1076,7 +1140,7 @@ mod tests {
         let mut cursor = scan.init_local().unwrap();
         let mut out = Chunk::empty(&[]);
         let mut sum = 0i64;
-        while cursor.next_chunk(&mut out).unwrap() == SourceStatus::HaveMore {
+        while cursor.next_chunk(&mut out).unwrap() == ScanStatus::HaveMore {
             for r in 0..out.len() {
                 if let Value::BigInt(v) = out.value_at(r, 0) {
                     sum += v;
