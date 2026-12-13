@@ -57,6 +57,12 @@ impl Query<'_> {
         }
     }
 
+    /// Nested plans can carry the outer statement's SQL for diagnostics. Only the outer
+    /// statement owns the cache entry for that text.
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.external_output
+    }
+
     pub(crate) fn document(&self, sql: &str) -> brew_common::metrics::Document {
         let mut document = brew_common::metrics::Document::new(sql);
         document.query.query_id = Some(self.query_id);
