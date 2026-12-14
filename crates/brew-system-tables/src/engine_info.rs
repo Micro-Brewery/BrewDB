@@ -14,11 +14,11 @@
 //! boolean columns report brew's own state (`core_functions` and `parquet` are loaded and
 //! installed; everything else is `NOT_INSTALLED`).
 
-use brew_common::{Field, LogicalType, Result, Value};
-use brew_functions::{
+use crate::fields::{
     dialect_fields, extension_fields, grammar_extension_fields, optimizer_fields, platform_fields,
     user_agent_fields, version_fields,
 };
+use brew_common::{Field, LogicalType, Result, Value};
 
 use crate::text;
 

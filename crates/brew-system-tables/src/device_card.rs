@@ -13,8 +13,8 @@
 
 use std::path::Path;
 
+use crate::fields::device_card_fields;
 use brew_common::{Error, Field, Result, Value};
-use brew_functions::device_card_fields;
 use brew_io::device::{Card, card};
 
 use crate::text;

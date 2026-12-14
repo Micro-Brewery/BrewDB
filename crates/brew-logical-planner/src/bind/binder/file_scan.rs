@@ -56,7 +56,7 @@ struct DeclaredCall<'a> {
 }
 
 enum Read {
-    Fixed(Vec<Field>),
+    Fixed(Vec<Field>, RegisteredTable),
     File(FunctionId, Arc<dyn TableStorage>),
 }
 
@@ -327,7 +327,7 @@ impl<'a> Binder<'a> {
             cast = expanded;
             Read::File(selected.id(), storage)
         } else if let Columns::Fixed(fields) = resolved.columns {
-            Read::Fixed(fields)
+            Read::Fixed(fields, selected)
         } else {
             return Err(Error::internal("non-file function resolved a file schema"));
         };
@@ -859,7 +859,12 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let index = self.fresh_index();
         let fields = match read {
-            Read::Fixed(fields) => fields,
+            Read::Fixed(fields, selected) => {
+                if matches!(function.execution, TableExecution::System(_)) {
+                    self.plan.system_functions.insert(index, selected);
+                }
+                fields
+            }
             Read::File(id, storage) => {
                 if let Some(rows) = storage.statistics().row_count().filter(Stat::is_known) {
                     self.plan.measure(index, rows);

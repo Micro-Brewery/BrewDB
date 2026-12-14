@@ -1,12 +1,7 @@
+//! Materialized batches for small metadata scans.
+use super::TableFunctionBindData;
 use super::scan::{ExactRowStatistics, projection_indices};
-use super::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, keyword_categories, keyword_fields,
-};
-use crate::functioncatalog::{
-    FUNCTION_CATALOG, FUNCTION_SCHEMA, function_entries, function_fields,
-};
-use crate::typecatalog::{TYPE_NAMES, type_category, type_fields, type_size};
-use brew_common::{Error, Field, LogicalType, Result, Value};
+use brew_common::{Error, Field, Result, Value};
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
     TableScanner, TableStatistics,
@@ -127,13 +122,6 @@ impl TableScanner for MetadataTableScanner {
     }
 }
 
-fn require_zero_args(args: &TableFunctionArgs, fn_name: &str) -> Result<()> {
-    if !args.positional.is_empty() || !args.named.is_empty() {
-        return Err(Error::invalid_input(format!("{fn_name} takes no arguments")));
-    }
-    Ok(())
-}
-
 /// Turn metadata into projected vectors. Zero columns must still emit rows.
 ///
 /// # Errors
@@ -166,8 +154,18 @@ pub fn metadata_chunks(
         .collect()
 }
 
-fn rows_to_chunks(schema: &[Field], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
-    metadata_chunks("metadata", schema, rows, &(0..schema.len()).collect::<Vec<_>>())
+/// Materialize a small, reusable table with exact cardinality.
+pub fn bind_metadata(
+    schema: Vec<Field>,
+    rows: &[Vec<Value>],
+) -> Result<Arc<dyn TableFunctionBindData>> {
+    let chunks =
+        metadata_chunks("metadata", &schema, rows, &(0..schema.len()).collect::<Vec<_>>())?;
+    Ok(Arc::new(StaticRowsBindData {
+        schema,
+        chunks,
+        stats: ExactRowStatistics { rows: rows.len() as u64 },
+    }))
 }
 
 /// Build metadata rows after validating the projection. The callback sees
@@ -195,7 +193,8 @@ pub fn metadata_scan(
     ))
 }
 
-fn create_static_scan(
+/// Build a scanner over immutable metadata batches.
+pub fn create_static_scan(
     source_name: &'static str,
     bind_data: &Arc<dyn TableFunctionBindData>,
     request: &ScanRequest,
@@ -235,284 +234,4 @@ fn metadata_scanner(
             emitted: AtomicU64::new(0),
         }),
     })
-}
-
-/// Built-in SQL keyword metadata table function (`duckdb_keywords()`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DuckdbKeywordsTableFunction;
-
-impl TableFunction for DuckdbKeywordsTableFunction {
-    fn declaration(&self) -> Option<super::TableDeclaration> {
-        Some(super::TableDeclaration {
-            capture_catalog: false,
-            ..super::TableDeclaration::new(
-                "duckdb_keywords",
-                super::TableExecution::System(super::SystemInput::None),
-            )
-        })
-    }
-    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
-        let function = "duckdb_keywords";
-        if !arguments.is_empty() {
-            return Err(nothing_at_all(function, arguments));
-        }
-        Ok(super::ResolvedTable {
-            function,
-            arguments: vec![],
-            columns: super::Columns::Fixed(keyword_fields()),
-        })
-    }
-
-    fn name(&self) -> &str {
-        "duckdb_keywords"
-    }
-
-    fn description(&self) -> &str {
-        "List all SQL keywords recognized by the parser and their categories"
-    }
-
-    fn supports_projection_pushdown(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        require_zero_args(args, "duckdb_keywords")?;
-        let schema = keyword_fields();
-        let mut rows = Vec::new();
-        for (word, classes) in brew_common::generated::keywords::KEYWORDS {
-            for category in keyword_categories(classes) {
-                rows.push(vec![
-                    Value::Varchar(word.to_string()),
-                    Value::Varchar(category.to_string()),
-                ]);
-            }
-        }
-        let count = rows.len() as u64;
-        let chunks = rows_to_chunks(&schema, &rows)?;
-        Ok(Arc::new(StaticRowsBindData {
-            schema,
-            chunks,
-            stats: ExactRowStatistics { rows: count },
-        }))
-    }
-
-    fn create_scanner(
-        &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        create_static_scan("duckdb_keywords", bind_data, request)
-    }
-}
-
-/// Built-in function catalog metadata table function (`duckdb_functions()`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DuckdbFunctionsTableFunction;
-
-impl TableFunction for DuckdbFunctionsTableFunction {
-    fn declaration(&self) -> Option<super::TableDeclaration> {
-        Some(super::TableDeclaration {
-            capture_catalog: true,
-            ..super::TableDeclaration::new(
-                "duckdb_functions",
-                super::TableExecution::System(super::SystemInput::None),
-            )
-        })
-    }
-    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
-        let function = "duckdb_functions";
-        if !arguments.is_empty() {
-            return Err(nothing_at_all(function, arguments));
-        }
-        Ok(super::ResolvedTable {
-            function,
-            arguments: vec![],
-            columns: super::Columns::Fixed(function_fields()),
-        })
-    }
-
-    fn name(&self) -> &str {
-        "duckdb_functions"
-    }
-
-    fn description(&self) -> &str {
-        "List built-in scalar, aggregate, window, and table functions"
-    }
-
-    fn supports_projection_pushdown(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        require_zero_args(args, "duckdb_functions")?;
-        let schema = function_fields();
-        let empty_tags = Value::Map {
-            key: Box::new(LogicalType::Varchar),
-            value: Box::new(LogicalType::Varchar),
-            entries: Vec::new(),
-        };
-        let mut rows = Vec::new();
-        for entry in function_entries() {
-            let params = Value::List {
-                element: LogicalType::Varchar,
-                values: entry.parameters.into_iter().map(Value::Varchar).collect(),
-            };
-            let param_types = Value::List {
-                element: LogicalType::Varchar,
-                values: entry.parameter_types.into_iter().map(Value::Varchar).collect(),
-            };
-            rows.push(vec![
-                Value::Varchar(FUNCTION_CATALOG.to_string()),
-                Value::Null,
-                Value::Varchar(FUNCTION_SCHEMA.to_string()),
-                Value::Varchar(entry.name.to_string()),
-                entry.alias_of.map_or(Value::Null, |a| Value::Varchar(a.to_string())),
-                Value::Varchar(entry.function_type.to_string()),
-                Value::Null,
-                Value::Null,
-                empty_tags.clone(),
-                entry.return_type.map_or(Value::Null, |r| Value::Varchar(r.to_string())),
-                params,
-                param_types,
-                entry.varargs.map_or(Value::Null, |v| Value::Varchar(v.to_string())),
-                Value::Null,
-                entry.has_side_effects.map_or(Value::Null, Value::Boolean),
-                Value::Boolean(true),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                entry.stability.map_or(Value::Null, |s| Value::Varchar(s.to_string())),
-                Value::Null,
-            ]);
-        }
-        let count = rows.len() as u64;
-        let chunks = rows_to_chunks(&schema, &rows)?;
-        Ok(Arc::new(StaticRowsBindData {
-            schema,
-            chunks,
-            stats: ExactRowStatistics { rows: count },
-        }))
-    }
-
-    fn create_scanner(
-        &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        create_static_scan("duckdb_functions", bind_data, request)
-    }
-}
-
-/// Built-in type catalog metadata table function (`duckdb_types()`).
-#[derive(Debug, Default, Clone, Copy)]
-pub struct DuckdbTypesTableFunction;
-
-impl TableFunction for DuckdbTypesTableFunction {
-    fn declaration(&self) -> Option<super::TableDeclaration> {
-        Some(super::TableDeclaration {
-            capture_catalog: false,
-            ..super::TableDeclaration::new(
-                "duckdb_types",
-                super::TableExecution::System(super::SystemInput::None),
-            )
-        })
-    }
-    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
-        let function = "duckdb_types";
-        if !arguments.is_empty() {
-            return Err(nothing_at_all(function, arguments));
-        }
-        Ok(super::ResolvedTable {
-            function,
-            arguments: vec![],
-            columns: super::Columns::Fixed(type_fields()),
-        })
-    }
-
-    fn name(&self) -> &str {
-        "duckdb_types"
-    }
-
-    fn description(&self) -> &str {
-        "List built-in SQL data types and modifier signatures"
-    }
-
-    fn supports_projection_pushdown(&self) -> bool {
-        true
-    }
-
-    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        require_zero_args(args, "duckdb_types")?;
-        let schema = type_fields();
-        let empty_tags = Value::Map {
-            key: Box::new(LogicalType::Varchar),
-            value: Box::new(LogicalType::Varchar),
-            entries: Vec::new(),
-        };
-        let mut rows = Vec::new();
-        for entry in TYPE_NAMES {
-            let size = type_size(entry.logical_type).map_or(Value::Null, Value::BigInt);
-            let category =
-                type_category(entry.logical_type).map_or(Value::Null, |c| Value::Varchar(c.into()));
-            for (sig_idx, sig) in entry.signatures.iter().enumerate() {
-                let oid = if sig_idx == 0 {
-                    entry.oid.map_or(Value::Null, Value::BigInt)
-                } else {
-                    Value::Null
-                };
-                let params = Value::List {
-                    element: LogicalType::Varchar,
-                    values: sig.iter().map(|(n, _)| Value::Varchar((*n).to_string())).collect(),
-                };
-                let param_types = Value::List {
-                    element: LogicalType::Varchar,
-                    values: sig.iter().map(|(_, t)| Value::Varchar((*t).to_string())).collect(),
-                };
-                rows.push(vec![
-                    Value::Varchar("system".into()),
-                    Value::Null,
-                    Value::Varchar("main".into()),
-                    Value::Null,
-                    oid,
-                    Value::Varchar(entry.name.to_string()),
-                    size.clone(),
-                    Value::Varchar(entry.logical_type.to_string()),
-                    category.clone(),
-                    Value::Null,
-                    empty_tags.clone(),
-                    Value::Boolean(true),
-                    Value::Null,
-                    Value::Null,
-                    params,
-                    param_types,
-                    entry.varargs.map_or(Value::Null, |v| Value::Varchar(v.to_string())),
-                ]);
-            }
-        }
-        let count = rows.len() as u64;
-        let chunks = rows_to_chunks(&schema, &rows)?;
-        Ok(Arc::new(StaticRowsBindData {
-            schema,
-            chunks,
-            stats: ExactRowStatistics { rows: count },
-        }))
-    }
-
-    fn create_scanner(
-        &self,
-        bind_data: &Arc<dyn TableFunctionBindData>,
-        request: &ScanRequest,
-    ) -> Result<Arc<dyn TableScanner>> {
-        create_static_scan("duckdb_types", bind_data, request)
-    }
-}
-
-fn nothing_at_all(function: &'static str, arguments: &[LogicalType]) -> Error {
-    let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-    let name = function;
-    Error::binder(format!(
-        "No function matches the given name and argument types '{name}({})'. You might need to \
-         add explicit type casts.\n\tCandidate functions:\n\t\"{name}\"()\n",
-        written.join(", ")
-    ))
 }

@@ -17,9 +17,9 @@
 
 use std::sync::Arc;
 
+use crate::fields::link_fields;
 use brew_catalog::{Catalog, Schema, TableMeta};
 use brew_common::{Field, Result, Session, Value};
-use brew_functions::link_fields;
 use brew_storage::TableResolver;
 use brew_storage::graph_model::{
     Cardinality, Degrees, Edge, Form, Link, Relationship, Side, columns_of, key_of, parse_links,

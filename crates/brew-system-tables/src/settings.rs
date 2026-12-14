@@ -11,12 +11,10 @@
 //! The pin's column is a `VARIANT` and this one is a `VARCHAR`, and `brew_functions::settingcatalog`
 //! is where that is written down.
 
-use brew_common::{Field, LogicalType, Result, Session, Value};
-use brew_functions::{
-    LOCAL, SETTINGS, UNSET, prepared_statement_fields, setting_fields, variable_fields,
-};
-
+use crate::fields::{prepared_statement_fields, variable_fields};
 use crate::text;
+use brew_common::{Field, LogicalType, Result, Session, Value};
+use brew_functions::{LOCAL, SETTINGS, UNSET, setting_fields};
 
 /// Every setting and what this session has it at.
 pub(crate) fn settings(session: &Session) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {

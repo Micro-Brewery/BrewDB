@@ -19,9 +19,9 @@
 //! corpus that reads this table is a `statement ok` that does not look at the rows, and a
 //! sqllogictest record that cares about order says so.
 
+use crate::fields::{keyword_categories, keyword_fields};
 use brew_common::generated::keywords::KEYWORDS;
 use brew_common::{Field, Result, Value};
-use brew_functions::{keyword_categories, keyword_fields};
 
 use crate::text;
 

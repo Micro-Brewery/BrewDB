@@ -1,6 +1,7 @@
 //! Virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_*`).
 #![forbid(unsafe_code)]
 
+pub mod fields;
 mod registration;
 pub use registration::register_builtins;
 mod device_card;
@@ -15,9 +16,9 @@ mod storage_info;
 mod strategies;
 mod types;
 
+use crate::fields::database_size_fields;
 use brew_catalog::Catalog;
-use brew_common::{Error, Field, Memory, Result, Value, human};
-use brew_functions::database_size_fields;
+use brew_common::{Field, Memory, Result, Value, human};
 use brew_storage::{SystemTableContext, SystemTableProvider, TableResolver};
 
 pub use device_card::{device_card, device_card_from_values};
@@ -44,26 +45,8 @@ pub fn query_runtime_rows(
     arg: Option<&str>,
     context: SystemTableContext<'_>,
 ) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
-    let rows = match name {
-        "brew_device_card" => device_card::device_card_arg(arg)?,
-        "brew_strategies" => strategies::strategies(context.strategies)?,
-        "brew_write_metrics" => metrics::write_metrics()?,
-        "brew_codec_metrics" => metrics::codec_metrics()?,
-        "brew_statement_metrics" => metrics::statement_metrics()?,
-        "duckdb_keywords" => keywords::keywords()?,
-        "duckdb_settings" => settings::settings(context.session)?,
-        "duckdb_variables" => settings::variables(context.session)?,
-        "duckdb_prepared_statements" => settings::prepared_statements(context.session)?,
-        "duckdb_extensions" => engine_info::extensions()?,
-        "duckdb_optimizers" => engine_info::optimizers(context.optimizers)?,
-        "duckdb_dialects" => engine_info::dialects()?,
-        "duckdb_grammar_extensions" => engine_info::grammar_extensions()?,
-        "pragma_version" => engine_info::version()?,
-        "pragma_platform" => engine_info::platform()?,
-        "pragma_user_agent" => engine_info::user_agent()?,
-        _ => return Ok(None),
-    };
-    Ok(Some(rows))
+    let Some(table) = registration::selected(name, context) else { return Ok(None) };
+    table.runtime(arg, context)
 }
 
 /// Evaluates a virtual system metadata table (`duckdb_*`, `pragma_*`, `brew_*`) against
@@ -84,33 +67,8 @@ pub fn query_rows<'a>(
     arg: Option<&str>,
     context: SystemTableContext<'_>,
 ) -> Result<Option<(Vec<Field>, Vec<Vec<Value>>)>> {
-    let rows = match name {
-        "pragma_storage_info" => {
-            let written = arg.ok_or_else(|| {
-                Error::internal("pragma_storage_info() requires a table name argument")
-            })?;
-            storage_info::storage_info(catalog, resolver, written)?
-        }
-        "brew_links" => links::links(context.session, catalog, resolver)?,
-        "duckdb_types" => types::typenames(catalog)?,
-        "duckdb_functions" => functions::functionnames(catalog, context.table_functions)?,
-        "duckdb_databases" => entries::databasenames(catalog)?,
-        "duckdb_schemas" => entries::schemanames(catalog)?,
-        "duckdb_tables" => entries::tablenames(catalog, resolver)?,
-        "duckdb_views" => entries::viewnames(catalog)?,
-        "duckdb_triggers" => entries::triggernames(catalog)?,
-        "duckdb_sequences" => entries::sequencenames(catalog)?,
-        "duckdb_indexes" => entries::indexnames(catalog)?,
-        "duckdb_dependencies" => entries::dependencies(catalog)?,
-        "duckdb_constraints" => entries::constraintnames(catalog)?,
-        "duckdb_columns" => entries::columnnames(catalog)?,
-        "pragma_database_size" => database_size(catalog, context.memory)?,
-        "pragma_show_tables" => entries::showtables(catalog)?,
-        "pragma_show_databases" => entries::showdatabases(catalog)?,
-        "pragma_show_tables_expanded" => entries::showtablesexpanded(catalog)?,
-        _ => return query_runtime_rows(name, arg, context),
-    };
-    Ok(Some(rows))
+    let Some(table) = registration::selected(name, context) else { return Ok(None) };
+    table.query(catalog, resolver, arg, context)
 }
 
 /// Convenient [`SystemTableProvider`] wrapper pairing a [`Catalog`] with a [`TableResolver`].

@@ -21,6 +21,10 @@ pub trait TableFunctionMetadata: Debug + Send + Sync {
 /// Runtime context supplied to [`SystemTableProvider::query_rows`].
 #[derive(Debug, Clone, Copy)]
 pub struct SystemTableContext<'a> {
+    /// Implementation selected by the SQL registry. Only its provider knows the concrete type.
+    pub implementation: Option<&'a (dyn std::any::Any + Send + Sync)>,
+    /// Constant arguments evaluated for this call.
+    pub arguments: &'a [&'a Value],
     /// Active session state (settings, search path, declared graph links).
     pub session: &'a Session,
     /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
@@ -37,7 +41,15 @@ impl<'a> SystemTableContext<'a> {
     /// Creates a minimal [`SystemTableContext`] with empty strategy and optimizer slices.
     #[must_use]
     pub const fn new(session: &'a Session, memory: &'a Memory) -> Self {
-        Self { session, memory, strategies: &[], optimizers: &[], table_functions: None }
+        Self {
+            implementation: None,
+            arguments: &[],
+            session,
+            memory,
+            strategies: &[],
+            optimizers: &[],
+            table_functions: None,
+        }
     }
 
     /// Attaches registered operator seam strategies for `brew_strategies()`.

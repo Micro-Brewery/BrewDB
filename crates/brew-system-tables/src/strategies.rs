@@ -5,9 +5,9 @@
 //! [`brew_storage::SystemTableContext::strategies`] so `brew-system-tables` stays at Rank 4 with
 //! zero dependency on `brew-exec-vectorized`.
 
+use crate::fields::strategy_fields;
 use brew_common::seam::{SeamId, StrategyRow};
 use brew_common::{Field, Result, Value};
-use brew_functions::strategy_fields;
 
 use crate::text;
 

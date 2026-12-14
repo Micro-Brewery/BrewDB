@@ -3,6 +3,7 @@ use brew_common::{Field, LogicalType, Result, Value};
 use brew_functions::registry::FunctionRegistry;
 use brew_functions::table::*;
 use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
+use brew_system_tables::fields::*;
 use brew_vector::Chunk;
 use std::sync::OnceLock;
 

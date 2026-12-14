@@ -176,7 +176,7 @@ impl dyn TableFunctionBindData {
 }
 
 /// Contract for any table-valued function or external format reader.
-pub trait TableFunction: Debug + Send + Sync {
+pub trait TableFunction: Any + Debug + Send + Sync {
     /// Canonical lowercase function name.
     fn name(&self) -> &str;
 

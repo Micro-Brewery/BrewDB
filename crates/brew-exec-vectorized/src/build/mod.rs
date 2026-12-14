@@ -2619,28 +2619,6 @@ fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
     }
 }
 
-/// Evaluates `brew_device_card(path[, iterations])` arguments and wraps the rows in [`Metadata`].
-fn constant_table(
-    name: &str,
-    plan: &Plan,
-    args: Slice,
-    index: u32,
-    columns: Slice,
-) -> Result<Metadata> {
-    let values: Vec<&Value> = plan
-        .expr_list(args)
-        .iter()
-        .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
-            Some(constant) => Ok(plan.value(constant.value)),
-            None => Err(Error::not_implemented(format!(
-                "{name}() given an argument that is not a constant"
-            ))),
-        })
-        .collect::<Result<_>>()?;
-    let (fields, rows) = brew_system_tables::device_card_from_values(&values)?;
-    Metadata::new(name, &fields, &rows, plan, index, columns)
-}
-
 impl<'a> Building<'a, '_> {
     /// The id of the operator holding the side of this node that has to finish first.
     ///
@@ -2758,19 +2736,51 @@ impl<'a> Building<'a, '_> {
             return Err(Error::internal("non-metadata function planned as a metadata scan"));
         };
         let name = &op.function_name;
-        if input == SystemInput::Constants {
-            return constant_table(name, plan, args, index, columns);
-        }
         let argument =
             (input == SystemInput::TableName).then(|| pragma_name(plan, args)).transpose()?;
-        self.system_table(
-            name,
-            argument.as_deref(),
-            input == SystemInput::Strategies,
-            plan,
-            index,
-            columns,
-        )
+        let arg = argument.as_deref();
+        let values = if input == SystemInput::Constants {
+            plan.expr_list(args)
+                .iter()
+                .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
+                    Some(constant) => Ok(plan.value(constant.value)),
+                    None => Err(Error::not_implemented(format!(
+                        "{name}() given an argument that is not a constant"
+                    ))),
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        let strategies = input == SystemInput::Strategies;
+        let strategy_rows = if strategies { registries().rows() } else { Vec::new() };
+        let mut context = SystemTableContext::new(self.session, self.memory)
+            .with_strategies(&strategy_rows)
+            .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
+        context.arguments = &values;
+        context.implementation =
+            plan.system_functions.get(&index).map(|entry| entry.implementation().as_ref() as _);
+        context.table_functions = plan.table_function_catalog.as_ref().map(|view| view as _);
+        let provider = self.catalog.system_tables();
+        let resolved = match provider {
+            Some(provider) => provider.query_rows(name, arg, context)?,
+            None => None,
+        };
+        let (fields, rows) = match resolved {
+            Some(table) => table,
+            None => {
+                brew_system_tables::query_runtime_rows(name, arg, context)?.ok_or_else(|| {
+                    if provider.is_none() {
+                        Error::not_implemented(format!(
+                            "system table \"{name}\" requires a registered SystemTableProvider"
+                        ))
+                    } else {
+                        Error::not_implemented(format!("system table \"{name}\" is not registered"))
+                    }
+                })?
+            }
+        };
+        Metadata::new(name, &fields, &rows, plan, index, columns)
     }
 
     /// Everything a link join needs out of the catalog, or the reason it cannot be built.
@@ -2906,42 +2916,6 @@ impl<'a> Building<'a, '_> {
             keys: oriented,
             tested,
         })
-    }
-
-    fn system_table(
-        &self,
-        name: &str,
-        arg: Option<&str>,
-        strategies: bool,
-        plan: &Plan,
-        index: u32,
-        columns: Slice,
-    ) -> Result<Metadata> {
-        let strategy_rows = if strategies { registries().rows() } else { Vec::new() };
-        let mut context = SystemTableContext::new(self.session, self.memory)
-            .with_strategies(&strategy_rows)
-            .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
-        context.table_functions = plan.table_function_catalog.as_ref().map(|view| view as _);
-        let provider = self.catalog.system_tables();
-        let resolved = match provider {
-            Some(provider) => provider.query_rows(name, arg, context)?,
-            None => None,
-        };
-        let (fields, rows) = match resolved {
-            Some(table) => table,
-            None => {
-                brew_system_tables::query_runtime_rows(name, arg, context)?.ok_or_else(|| {
-                    if provider.is_none() {
-                        Error::not_implemented(format!(
-                            "system table \"{name}\" requires a registered SystemTableProvider"
-                        ))
-                    } else {
-                        Error::not_implemented(format!("system table \"{name}\" is not registered"))
-                    }
-                })?
-            }
-        };
-        Metadata::new(name, &fields, &rows, plan, index, columns)
     }
 
     /// The identity key map of the parent over the one column the join is on, as the smallest key

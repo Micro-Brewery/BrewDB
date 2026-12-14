@@ -108,7 +108,7 @@ impl Plan {
                 at = node.input(0).ok_or_else(|| Error::parser("missing file scan below Fetch"))?;
             }
         }
-        plan.table_function_catalog = Some(functions.clone());
+
         Ok(plan)
     }
 
@@ -323,14 +323,21 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 let ordinality = c.eat_word("ordinality");
+                let selected = self.functions.resolve(plan.string(function));
+                let declaration = selected.as_ref().and_then(|r| r.descriptor().declaration());
+                if let Some(selected) = selected
+                    && let Some(sql) = declaration
+                    && matches!(sql.execution, brew_functions::table::TableExecution::System(_))
+                {
+                    plan.system_functions.insert(index, selected);
+                    if sql.capture_catalog {
+                        plan.table_function_catalog = Some(self.functions.clone());
+                    }
+                }
                 Ok(Built::leaf(Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
-                    execution: self
-                        .functions
-                        .resolve(plan.string(function))
-                        .and_then(|r| r.descriptor().declaration())
-                        .map(|sql| sql.execution),
+                    execution: declaration.map(|sql| sql.execution),
                     args,
                     options,
                     settings,

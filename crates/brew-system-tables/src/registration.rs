@@ -1,34 +1,117 @@
-//! SQL declarations owned by the runtime system table provider.
+//! Bind the schema and the row producer together when installing a system table.
+use super::{
+    database_size, device_card, engine_info, entries, functions, keywords, links, metrics,
+    settings, storage_info, strategies, types,
+};
+use crate::fields::*;
+use brew_catalog::Catalog;
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_functions::entrycatalog::*;
 use brew_functions::registry::FunctionRegistry;
 use brew_functions::table::{
     Columns, Describe, ResolvedTable, SystemInput, TableDeclaration, TableExecution, TableFunction,
+    TableFunctionArgs, TableFunctionBindData, bind_metadata, create_static_scan,
 };
-use brew_functions::table::{describe_fields, storage_info_fields, table_info_fields};
-use brew_functions::{
-    codec_metric_fields, database_size_fields, device_card_fields, dialect_fields,
-    extension_fields, grammar_extension_fields, link_fields, optimizer_fields, platform_fields,
-    prepared_statement_fields, setting_fields, statement_metric_fields, strategy_fields,
-    user_agent_fields, variable_fields, version_fields, write_metric_fields,
-};
+use brew_functions::{function_fields, setting_fields, type_fields};
+use brew_storage::system_table::SystemTableRows;
+use brew_storage::table_scanner::{ScanRequest, TableScanner};
+use brew_storage::{SystemTableContext, TableResolver};
 use std::sync::Arc;
 
-#[derive(Debug)]
-struct SystemTable {
-    declaration: TableDeclaration,
+type RuntimeRows = fn(Option<&str>, SystemTableContext<'_>) -> Result<SystemTableRows>;
+type CatalogRows = for<'a> fn(
+    &Catalog,
+    &dyn TableResolver<'a>,
+    Option<&str>,
+    SystemTableContext<'_>,
+) -> Result<SystemTableRows>;
+type StaticRows = fn() -> Result<SystemTableRows>;
+
+#[derive(Clone, Copy, Debug)]
+enum Rows {
+    Runtime(RuntimeRows),
+    Catalog(CatalogRows),
+    Describe(Describe),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SystemTable {
+    sql: TableDeclaration,
     fields: fn() -> Vec<Field>,
+    rows: Rows,
+    standalone: Option<StaticRows>,
+}
+impl SystemTable {
+    const fn new(name: &'static str, fields: fn() -> Vec<Field>, rows: Rows) -> Self {
+        Self {
+            sql: TableDeclaration::new(name, TableExecution::System(SystemInput::None)),
+            fields,
+            rows,
+            standalone: None,
+        }
+    }
+    const fn with_input(mut self, input: SystemInput) -> Self {
+        self.sql.execution = TableExecution::System(input);
+        self
+    }
+    const fn standalone(mut self, produce: StaticRows) -> Self {
+        self.standalone = Some(produce);
+        self
+    }
+    const fn capture_catalog(mut self) -> Self {
+        self.sql.capture_catalog = true;
+        self
+    }
+    const fn pragma(mut self) -> Self {
+        self.sql.pragma_only = true;
+        self
+    }
+    pub(super) fn runtime(
+        &self,
+        arg: Option<&str>,
+        context: SystemTableContext<'_>,
+    ) -> Result<Option<SystemTableRows>> {
+        if let Rows::Runtime(produce) = self.rows {
+            return produce(arg, context).map(Some);
+        }
+        Ok(None)
+    }
+    pub(super) fn query<'a>(
+        &self,
+        catalog: &Catalog,
+        resolver: &dyn TableResolver<'a>,
+        arg: Option<&str>,
+        context: SystemTableContext<'_>,
+    ) -> Result<Option<SystemTableRows>> {
+        if let Rows::Catalog(produce) = self.rows {
+            return produce(catalog, resolver, arg, context).map(Some);
+        }
+        self.runtime(arg, context)
+    }
 }
 impl TableFunction for SystemTable {
     fn name(&self) -> &str {
-        self.declaration.name
+        self.sql.name
     }
     fn declaration(&self) -> Option<TableDeclaration> {
-        Some(self.declaration)
+        let mut sql = self.sql;
+        if let Rows::Describe(mode) = self.rows {
+            sql.describe = Some(mode);
+        }
+        if sql.takes_a_name() {
+            sql.overloads = &[&["VARCHAR"]];
+        }
+        if sql.execution == TableExecution::System(SystemInput::Constants) {
+            sql.overloads = &[&["VARCHAR"], &["VARCHAR", "BIGINT"]];
+        }
+        Some(sql)
     }
     fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
-        let function = self.declaration.name;
-        if self.declaration.takes_a_name() {
+        let function = self.sql.name;
+        if self.sql.execution == TableExecution::System(SystemInput::Constants) {
+            return device_card_call(arguments);
+        }
+        if matches!(self.rows, Rows::Describe(_)) || self.sql.takes_a_name() {
             if !matches!(arguments, [LogicalType::Varchar | LogicalType::Null]) {
                 return Err(one_name(function, arguments));
             }
@@ -41,27 +124,28 @@ impl TableFunction for SystemTable {
             columns: Columns::Fixed((self.fields)()),
         })
     }
+    fn supports_projection_pushdown(&self) -> bool {
+        self.standalone.is_some()
+    }
+    fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
+        let produce = self
+            .standalone
+            .ok_or_else(|| Error::not_implemented(format!("{} requires a session", self.name())))?;
+        if !args.positional.is_empty() || !args.named.is_empty() {
+            return Err(Error::invalid_input(format!("{} takes no arguments", self.name())));
+        }
+        let (schema, rows) = produce()?;
+        bind_metadata(schema, &rows)
+    }
+    fn create_scanner(
+        &self,
+        data: &Arc<dyn TableFunctionBindData>,
+        request: &ScanRequest,
+    ) -> Result<Arc<dyn TableScanner>> {
+        create_static_scan(self.sql.name, data, request)
+    }
 }
-#[derive(Debug)]
-struct DeviceCard;
-impl TableFunction for DeviceCard {
-    fn name(&self) -> &str {
-        "brew_device_card"
-    }
-    fn declaration(&self) -> Option<TableDeclaration> {
-        Some(TableDeclaration {
-            overloads: &[&["VARCHAR"], &["VARCHAR", "BIGINT"]],
-            ..TableDeclaration::new(
-                "brew_device_card",
-                TableExecution::System(SystemInput::Constants),
-            )
-        })
-    }
-    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
-        device_card(arguments)
-    }
-}
-fn device_card(arguments: &[LogicalType]) -> Result<ResolvedTable> {
+fn device_card_call(arguments: &[LogicalType]) -> Result<ResolvedTable> {
     let function = "brew_device_card";
     let path = matches!(arguments.first(), Some(LogicalType::Varchar | LogicalType::Null));
     let count = arguments.get(1).is_none_or(LogicalType::is_integer);
@@ -113,67 +197,217 @@ fn nothing_at_all(function: &'static str, arguments: &[LogicalType]) -> Error {
     ))
 }
 
-/// Publish SQL bindings for the metadata provider.
+static TABLES: &[SystemTable] = &[
+    SystemTable::new(
+        "brew_device_card",
+        device_card_fields,
+        Rows::Runtime(|arg, context| {
+            if context.arguments.is_empty() {
+                device_card::device_card_arg(arg)
+            } else {
+                device_card::device_card_from_values(context.arguments)
+            }
+        }),
+    )
+    .with_input(SystemInput::Constants),
+    SystemTable::new(
+        "brew_strategies",
+        strategy_fields,
+        Rows::Runtime(|_, context| strategies::strategies(context.strategies)),
+    )
+    .with_input(SystemInput::Strategies),
+    SystemTable::new(
+        "brew_write_metrics",
+        write_metric_fields,
+        Rows::Runtime(|_, _| metrics::write_metrics()),
+    ),
+    SystemTable::new(
+        "brew_codec_metrics",
+        codec_metric_fields,
+        Rows::Runtime(|_, _| metrics::codec_metrics()),
+    ),
+    SystemTable::new(
+        "brew_statement_metrics",
+        statement_metric_fields,
+        Rows::Runtime(|_, _| metrics::statement_metrics()),
+    ),
+    SystemTable::new("duckdb_keywords", keyword_fields, Rows::Runtime(|_, _| keywords::keywords()))
+        .standalone(keywords::keywords),
+    SystemTable::new(
+        "duckdb_settings",
+        setting_fields,
+        Rows::Runtime(|_, context| settings::settings(context.session)),
+    ),
+    SystemTable::new(
+        "duckdb_variables",
+        variable_fields,
+        Rows::Runtime(|_, context| settings::variables(context.session)),
+    ),
+    SystemTable::new(
+        "duckdb_prepared_statements",
+        prepared_statement_fields,
+        Rows::Runtime(|_, context| settings::prepared_statements(context.session)),
+    ),
+    SystemTable::new(
+        "duckdb_extensions",
+        extension_fields,
+        Rows::Runtime(|_, _| engine_info::extensions()),
+    ),
+    SystemTable::new(
+        "duckdb_optimizers",
+        optimizer_fields,
+        Rows::Runtime(|_, context| engine_info::optimizers(context.optimizers)),
+    ),
+    SystemTable::new(
+        "duckdb_dialects",
+        dialect_fields,
+        Rows::Runtime(|_, _| engine_info::dialects()),
+    ),
+    SystemTable::new(
+        "duckdb_grammar_extensions",
+        grammar_extension_fields,
+        Rows::Runtime(|_, _| engine_info::grammar_extensions()),
+    ),
+    SystemTable::new(
+        "pragma_version",
+        version_fields,
+        Rows::Runtime(|_, _| engine_info::version()),
+    ),
+    SystemTable::new(
+        "pragma_platform",
+        platform_fields,
+        Rows::Runtime(|_, _| engine_info::platform()),
+    ),
+    SystemTable::new(
+        "pragma_user_agent",
+        user_agent_fields,
+        Rows::Runtime(|_, _| engine_info::user_agent()),
+    ),
+    SystemTable::new(
+        "brew_links",
+        link_fields,
+        Rows::Catalog(|catalog, resolver, _, context| {
+            links::links(context.session, catalog, resolver)
+        }),
+    ),
+    SystemTable::new(
+        "duckdb_types",
+        type_fields,
+        Rows::Catalog(|catalog, _, _, _| types::typenames(catalog)),
+    )
+    .standalone(|| types::typenames(&Catalog::new())),
+    SystemTable::new(
+        "duckdb_functions",
+        function_fields,
+        Rows::Catalog(|catalog, _, _, context| {
+            functions::functionnames(catalog, context.table_functions)
+        }),
+    )
+    .capture_catalog()
+    .standalone(|| functions::functionnames(&Catalog::new(), None)),
+    SystemTable::new(
+        "duckdb_databases",
+        database_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::databasenames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_schemas",
+        schema_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::schemanames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_tables",
+        table_fields,
+        Rows::Catalog(|catalog, resolver, _, _| entries::tablenames(catalog, resolver)),
+    ),
+    SystemTable::new(
+        "duckdb_views",
+        view_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::viewnames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_triggers",
+        trigger_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::triggernames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_sequences",
+        sequence_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::sequencenames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_indexes",
+        index_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::indexnames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_dependencies",
+        dependency_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::dependencies(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_constraints",
+        constraint_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::constraintnames(catalog)),
+    ),
+    SystemTable::new(
+        "duckdb_columns",
+        column_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::columnnames(catalog)),
+    ),
+    SystemTable::new(
+        "pragma_database_size",
+        database_size_fields,
+        Rows::Catalog(|catalog, _, _, context| database_size(catalog, context.memory)),
+    ),
+    SystemTable::new(
+        "pragma_show_tables",
+        show_table_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::showtables(catalog)),
+    )
+    .pragma(),
+    SystemTable::new(
+        "pragma_show_databases",
+        show_database_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::showdatabases(catalog)),
+    )
+    .pragma(),
+    SystemTable::new(
+        "pragma_show_tables_expanded",
+        show_expanded_fields,
+        Rows::Catalog(|catalog, _, _, _| entries::showtablesexpanded(catalog)),
+    )
+    .pragma(),
+    SystemTable::new(
+        "pragma_storage_info",
+        storage_info_fields,
+        Rows::Catalog(|catalog, resolver, arg, _| {
+            storage_info::storage_info(
+                catalog,
+                resolver,
+                arg.ok_or_else(|| {
+                    Error::internal("pragma_storage_info() requires a table name argument")
+                })?,
+            )
+        }),
+    )
+    .with_input(SystemInput::TableName),
+    SystemTable::new("pragma_table_info", table_info_fields, Rows::Describe(Describe::TableInfo)),
+    SystemTable::new("pragma_show", describe_fields, Rows::Describe(Describe::Columns)),
+];
+
+/// Resolve direct provider requests by name. SQL plans carry their selected implementation.
+pub(super) fn selected<'a>(name: &str, context: SystemTableContext<'a>) -> Option<&'a SystemTable> {
+    if let Some(selected) = context.implementation {
+        return selected.downcast_ref::<SystemTable>();
+    }
+    TABLES.iter().find(|table| table.sql.name == name)
+}
+
+/// Publish the SQL bindings and the row producers in one registration.
 pub fn register_builtins(registry: &mut FunctionRegistry) -> Result<()> {
-    use brew_functions::table::{
-        DuckdbFunctionsTableFunction, DuckdbKeywordsTableFunction, DuckdbTypesTableFunction,
-    };
-    registry.register_table_definition(Arc::new(DuckdbKeywordsTableFunction))?;
-    registry.register_table_definition(Arc::new(DuckdbFunctionsTableFunction))?;
-    registry.register_table_definition(Arc::new(DuckdbTypesTableFunction))?;
-    registry.register_table_definition(Arc::new(DeviceCard))?;
-    let mut add = |name,
-                   fields: fn() -> Vec<Field>,
-                   input,
-                   describe: Option<Describe>,
-                   pragma_only|
-     -> Result<()> {
-        let mut declaration = TableDeclaration::new(name, TableExecution::System(input));
-        declaration.pragma_only = pragma_only;
-        declaration.describe = describe;
-        if declaration.takes_a_name() {
-            declaration.overloads = &[&["VARCHAR"]];
-        }
-        registry.register_table_definition(Arc::new(SystemTable { declaration, fields }))?;
-        Ok(())
-    };
-    add("brew_strategies", strategy_fields, SystemInput::Strategies, None, false)?;
-    add("brew_links", link_fields, SystemInput::None, None, false)?;
-    add("brew_write_metrics", write_metric_fields, SystemInput::None, None, false)?;
-    add("brew_codec_metrics", codec_metric_fields, SystemInput::None, None, false)?;
-    add("brew_statement_metrics", statement_metric_fields, SystemInput::None, None, false)?;
-    add("duckdb_settings", setting_fields, SystemInput::None, None, false)?;
-    add("duckdb_databases", database_fields, SystemInput::None, None, false)?;
-    add("duckdb_schemas", schema_fields, SystemInput::None, None, false)?;
-    add("duckdb_tables", table_fields, SystemInput::None, None, false)?;
-    add("duckdb_views", view_fields, SystemInput::None, None, false)?;
-    add("duckdb_triggers", trigger_fields, SystemInput::None, None, false)?;
-    add("duckdb_sequences", sequence_fields, SystemInput::None, None, false)?;
-    add("duckdb_indexes", index_fields, SystemInput::None, None, false)?;
-    add("duckdb_dependencies", dependency_fields, SystemInput::None, None, false)?;
-    add("duckdb_constraints", constraint_fields, SystemInput::None, None, false)?;
-    add("duckdb_columns", column_fields, SystemInput::None, None, false)?;
-    add("duckdb_extensions", extension_fields, SystemInput::None, None, false)?;
-    add("duckdb_optimizers", optimizer_fields, SystemInput::None, None, false)?;
-    add("duckdb_dialects", dialect_fields, SystemInput::None, None, false)?;
-    add("duckdb_grammar_extensions", grammar_extension_fields, SystemInput::None, None, false)?;
-    add("duckdb_variables", variable_fields, SystemInput::None, None, false)?;
-    add("duckdb_prepared_statements", prepared_statement_fields, SystemInput::None, None, false)?;
-    add("pragma_version", version_fields, SystemInput::None, None, false)?;
-    add("pragma_platform", platform_fields, SystemInput::None, None, false)?;
-    add("pragma_user_agent", user_agent_fields, SystemInput::None, None, false)?;
-    add("pragma_database_size", database_size_fields, SystemInput::None, None, false)?;
-    add("pragma_show_tables", show_table_fields, SystemInput::None, None, true)?;
-    add("pragma_show_databases", show_database_fields, SystemInput::None, None, true)?;
-    add("pragma_show_tables_expanded", show_expanded_fields, SystemInput::None, None, true)?;
-    add(
-        "pragma_table_info",
-        table_info_fields,
-        SystemInput::None,
-        Some(Describe::TableInfo),
-        false,
-    )?;
-    add("pragma_show", describe_fields, SystemInput::None, Some(Describe::Columns), false)?;
-    add("pragma_storage_info", storage_info_fields, SystemInput::TableName, None, false)?;
+    for &table in TABLES {
+        registry.register_table_definition(Arc::new(table))?;
+    }
     Ok(())
 }

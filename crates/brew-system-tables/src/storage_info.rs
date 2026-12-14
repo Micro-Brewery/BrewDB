@@ -12,17 +12,17 @@
 //! other, and until this existed there was no way to find out which.
 //!
 //! The columns are DuckDB's sixteen, in DuckDB's order and types, measured against the pin rather
-//! than read off the documentation. `brew_functions::table::storage_info_fields` has the list and
+//! than read off the documentation. `crate::fields::storage_info_fields` has the list and
 //! says what each one means here, because the words are DuckDB's and the storage is ours.
 //!
 //! A table with nothing written down yet produces no rows. Rows that are still in memory have no
 //! encoding to report, since the encoder has not run on them and will not until a checkpoint, so
 //! the honest answer is to leave them out rather than to claim they are stored plain.
 
+use crate::fields::storage_info_fields;
 use brew_catalog::Catalog;
 use brew_common::identifier::identifier_parts;
 use brew_common::{Field, LogicalType, Result, Value};
-use brew_functions::table::storage_info_fields;
 use brew_storage::TableResolver;
 use brew_storage::persisted::StoredPart;
 
