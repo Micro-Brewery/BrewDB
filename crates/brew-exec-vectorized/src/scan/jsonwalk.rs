@@ -15,7 +15,7 @@ use brew_pipeline::Stream;
 use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::schema::Schema;
-use crate::sort::rows;
+use brew_physical_planner::operators::runtime::rows;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// The document and the path one row walks.

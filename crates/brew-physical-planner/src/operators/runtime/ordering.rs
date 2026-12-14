@@ -37,7 +37,7 @@
 //!
 //! # And where the key is
 //!
-//! In the row, as bytes, whenever the key list allows it. [`crate::sort::normal`] writes every key of a
+//! In the row, as bytes, whenever the key list allows it. [`crate::operators::runtime::normal`] writes every key of a
 //! row into one fixed width buffer in an encoding whose byte order is the sort order, with the
 //! direction and the null placement already folded in, so the comparator is a byte compare and the
 //! row is one flat thing rather than a pointer to a heap allocation per row. The `Vec<Value>` path
@@ -110,7 +110,7 @@ use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
-use brew_logical_planner::{Plan, Slice, SortKey};
+use brew_logical_planner::{Plan, SortKey};
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{
@@ -118,15 +118,15 @@ use brew_vector::{
     strings_placeable,
 };
 
-use crate::aggregate::merged::{KEY, ORDER, Run, Sorted, Stretch, order_of, ordering};
-use crate::aggregate::pairs::in_parallel;
-use crate::schema::Schema;
-use crate::sort::key::Digest;
-use crate::sort::normal::{self, Normal};
-use crate::sort::rows;
-use crate::sort::runs::Runs;
-use crate::sort::ties::{self, Leading};
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::operators::runtime::key::Digest;
+use crate::operators::runtime::merged::{KEY, ORDER, Run, Sorted, Stretch, order_of, ordering};
+use crate::operators::runtime::normal::{self, Normal};
+use crate::operators::runtime::parallel::in_parallel;
+use crate::operators::runtime::rows;
+use crate::operators::runtime::runs::Runs;
+use crate::operators::runtime::ties::{self, Leading};
+use crate::{Prepared, Scratch};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///
@@ -151,7 +151,7 @@ pub(crate) type Source = (u32, u32);
 ///
 /// The same three fields as [`Sortable`] with the first one flattened. Nothing here points at
 /// anything: the key is a fixed array in the row, so the whole vector is one allocation and a
-/// comparison is a byte compare over that array. See [`crate::sort::normal`] for what is in it and which
+/// comparison is a byte compare over that array. See [`crate::operators::runtime::normal`] for what is in it and which
 /// key lists can have one.
 pub(crate) type Normalized = (Normal, Arrival, Source);
 
@@ -168,7 +168,7 @@ pub(crate) struct Sort {
     /// How wide each key writes into a normalized key, when the key list has one.
     ///
     /// `None` is the `Value` path, and it is what a string key, a float key or a key list that does
-    /// not fit gets. See [`crate::sort::normal::layout`].
+    /// not fit gets. See [`crate::operators::runtime::normal::layout`].
     widths: Option<Vec<usize>>,
     /// How wide each key writes with its strings as ranks, when the list has no layout without
     /// them and has one with them. See [`Ranked`].
@@ -177,7 +177,7 @@ pub(crate) struct Sort {
     exprs: Prepared,
     /// What order the rows that tie are left in, from the session.
     ties: TieOrder,
-    /// How PostgreSQL holds the first key, when it compares as an integer. See [`crate::sort::ties`].
+    /// How PostgreSQL holds the first key, when it compares as an integer. See [`crate::operators::runtime::ties`].
     leading: Option<Leading>,
     /// The input's types, which are also the output's, since a sort changes no column.
     types: Vec<LogicalType>,
@@ -323,7 +323,7 @@ impl Ranked {
                         let ranks = Buffer::from_vec(ranks.to_vec());
                         // A row at a time only when the column could hold a null, because the
                         // read goes through the codes of a dictionary to the values behind them.
-                        let valid = if crate::join::lookup::has_nulls(column, len) {
+                        let valid = if crate::operators::runtime::key::has_nulls(column, len) {
                             Validity::from_iter(len, |at| !column.is_null_at(at))
                         } else {
                             Validity::AllValid
@@ -737,10 +737,9 @@ impl Sort {
     pub(crate) fn new(
         plan: &Plan,
         input: &Schema,
-        keys: Slice,
+        keys: Vec<SortKey>,
         memory: &Memory,
     ) -> Result<(Self, Sorted)> {
-        let keys = plan.sort_key_list(keys).to_vec();
         let exprs: Vec<_> = keys.iter().map(|key| key.expr).collect();
         let types: Vec<_> = exprs.iter().map(|&expr| plan.expr_type(expr).clone()).collect();
         let out = Sorted::new();
@@ -855,7 +854,7 @@ impl Sort {
         types.push(LogicalType::Blob);
         let mut file = Runs::new("sort", types)?;
         // Cut where the leading key changes, so that a merge can be split into pieces by that key
-        // and each piece reads only its own blocks of this run. See [`crate::aggregate::merged::Pieces`].
+        // and each piece reads only its own blocks of this run. See [`crate::operators::runtime::merged::Pieces`].
         let lead = self.widths.as_ref().and_then(|widths| widths.first().copied()).unwrap_or(0);
         let starts = stretches(&orders, lead);
         let cuts = file.begin_at(total, starts.as_deref().unwrap_or(&[]))?;
@@ -1096,7 +1095,7 @@ impl Sort {
     ///
     /// `order` is the answer as positions in the chunks laid end to end, and `rows` and `sorted`
     /// are the rows it was worked out from, still holding the keys and where each row arrived. See
-    /// [`crate::sort::ties`].
+    /// [`crate::operators::runtime::ties`].
     ///
     /// # Errors
     ///
@@ -1763,7 +1762,7 @@ mod tests {
     use brew_vector::{Validity, Vector};
 
     use super::{Normalized, Ranked, in_order, merged};
-    use crate::sort::normal::{self, WIDTH};
+    use crate::operators::runtime::normal::{self, WIDTH};
 
     /// A key held as codes into one dictionary ranks its rows the way hashing their strings does,
     /// with a string the dictionary holds twice taking one rank and a null row taking any.

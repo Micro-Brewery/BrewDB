@@ -20,8 +20,8 @@ use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
 use crate::join::sideways::{self, Sideways};
-use crate::sort::rows;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::rows;
 
 /// Rows somebody gathered, readable once the pipeline that filled them has finished.
 ///

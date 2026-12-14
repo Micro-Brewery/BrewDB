@@ -15,20 +15,21 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use brew_common::{Value, interval_micros};
+use brew_common::{Result, Value, interval_micros};
+use brew_vector::{Form, Vector};
 
 /// A row of values compared and hashed the way SQL groups rows.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct Key(pub(crate) Vec<Value>);
+pub struct Key(pub Vec<Value>);
 
 /// A map from a row to whatever is being counted about it.
-pub(crate) type RowMap<V> = HashMap<Key, V, BuildHasherDefault<Digest>>;
+pub type RowMap<V> = HashMap<Key, V, BuildHasherDefault<Digest>>;
 
 /// A set of rows, which is what duplicate elimination and `DISTINCT` inside an aggregate both are.
-pub(crate) type RowSet = HashSet<Key, BuildHasherDefault<Digest>>;
+pub type RowSet = HashSet<Key, BuildHasherDefault<Digest>>;
 
 /// A set for the common one-column signed 64-bit key without a row allocation per entry.
-pub(crate) type BigIntSet = HashSet<i64, BuildHasherDefault<Digest>>;
+pub type BigIntSet = HashSet<i64, BuildHasherDefault<Digest>>;
 
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
@@ -64,7 +65,7 @@ impl Hash for Key {
 /// can be made to collide, and the answer to that is a limit on what one query may take, which the
 /// memory budget already is, rather than a hash nobody can predict.
 #[derive(Debug, Default, Clone, Copy)]
-pub(crate) struct Digest(u64);
+pub struct Digest(u64);
 
 /// An odd constant with a well spread bit pattern, which is all the multiply asks of it.
 const ODD: u64 = 0x517c_c1b7_2722_0a95;
@@ -82,7 +83,7 @@ impl Digest {
 /// never builds a [`Digest`] at all, and two hash functions that are meant to be the same one are
 /// two hash functions that will eventually differ. The rule lives here, where the equality it has to
 /// agree with lives.
-pub(crate) fn mix(state: u64, word: u64) -> u64 {
+pub fn mix(state: u64, word: u64) -> u64 {
     (state.rotate_left(5) ^ word).wrapping_mul(ODD)
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn mix(state: u64, word: u64) -> u64 {
 ///
 /// Every table in here buckets on the low bits, and the multiply in `mix` pushes what it mixed the
 /// other way, so a key whose words differ only near the top lands in one bucket without this.
-pub(crate) fn spread(state: u64) -> u64 {
+pub fn spread(state: u64) -> u64 {
     let mut spread = state;
     spread ^= spread >> 32;
     spread = spread.wrapping_mul(ODD);
@@ -144,7 +145,7 @@ impl Hasher for Digest {
 }
 
 /// Whether two values group together.
-pub(crate) fn same(left: &Value, right: &Value) -> bool {
+pub fn same(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
         (Value::Double(a), Value::Double(b)) => a == b || (a.is_nan() && b.is_nan()),
@@ -222,7 +223,7 @@ fn hash_value<H: Hasher>(value: &Value, state: &mut H) {
 }
 
 /// The bit pattern a float hashes as, collapsing the two zeros and every NaN.
-pub(crate) fn canonical(number: f64) -> u64 {
+pub fn canonical(number: f64) -> u64 {
     if number.is_nan() {
         return f64::NAN.to_bits();
     }
@@ -230,6 +231,50 @@ pub(crate) fn canonical(number: f64) -> u64 {
         return 0.0f64.to_bits();
     }
     number.to_bits()
+}
+
+/// Whether a column could hold a null at all, which is the mask for most forms and not for two.
+///
+/// A dictionary and a run length vector keep their nulls in the values they point at and are built
+/// with every row marked present in the mask beside them, so asking the mask about one of those
+/// gets a confident no about a column that is full of nulls. [`Vector::is_null_at`] is the one that
+/// reads through, and this is only here to say when the pass that calls it can be skipped.
+/// [`Vector::none_null`] reads through too, a look at the values' mask rather than a call per row,
+/// and a join's key after a filter is a dictionary over a stored column that has no nulls at all.
+pub fn has_nulls(column: &Vector, rows: usize) -> bool {
+    match column.form() {
+        Form::Dictionary | Form::Rle => !column.none_null(),
+        _ => column.validity().has_nulls(rows),
+    }
+}
+
+/// Fills `key` with one row of `columns`, reusing what the row before it left behind.
+///
+/// The point of filling rather than collecting is the strings. A `Value::Varchar` owns its bytes, so
+/// reading a string column a row at a time takes a buffer from the allocator on every row and gives
+/// it back on the next one, and a group by over `URL` does that a hundred million times to look at
+/// each buffer once. Writing into the buffer that is already there asks for nothing. Every other
+/// value owns nothing, so overwriting one is a move of a few bytes.
+pub fn fill(key: &mut Key, columns: &[Vector], row: usize) -> Result<()> {
+    key.0.truncate(columns.len());
+    for (at, column) in columns.iter().enumerate() {
+        match key.0.get_mut(at) {
+            Some(slot) => set(slot, column, row)?,
+            None => key.0.push(column.try_value_at(row)?),
+        }
+    }
+    Ok(())
+}
+
+/// Puts one column's value at `row` into `slot`, keeping the buffer that is already there if it can.
+pub fn set(slot: &mut Value, column: &Vector, row: usize) -> Result<()> {
+    if let (Value::Varchar(buffer), Some(text)) = (&mut *slot, column.try_text_at(row)?) {
+        buffer.clear();
+        buffer.push_str(text);
+        return Ok(());
+    }
+    *slot = column.try_value_at(row)?;
+    Ok(())
 }
 
 #[cfg(test)]

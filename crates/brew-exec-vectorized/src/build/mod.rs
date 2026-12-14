@@ -77,8 +77,7 @@ use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
 use crate::aggregate::consistent::{Answer, Collect, Reduction};
-use crate::aggregate::cutoff::{self, Cutoff};
-use crate::aggregate::group::{Aggregate, Distinct};
+use crate::aggregate::group::Aggregate;
 use crate::join::gather::{Gather, Keep};
 use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
 use crate::join::lateral::LateralSeries;
@@ -96,12 +95,10 @@ use crate::scan::source::{
 };
 use crate::scan::system::Metadata;
 use crate::scan::unnest::LateralUnnest;
-use crate::scan::window::{Window, Written};
 use crate::schema::Schema;
-use crate::sort::key::{Digest, Key, RowMap};
-use crate::sort::ordering::Sort;
-use crate::sort::topn::TopN;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::cutoff::{self, Cutoff};
+use brew_physical_planner::operators::runtime::key::{Digest, Key, RowMap};
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
@@ -455,7 +452,7 @@ pub fn summarized(
 }
 
 /// The cutoff of a top N that runs outside the vectorized engine, over the rows of a scan the first
-/// engine builds with [`build_cut_into`]. See `crate::aggregate::cutoff` for why a scan may skip the parts
+/// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::runtime::cutoff` for why a scan may skip the parts
 /// it rules out.
 #[derive(Debug)]
 pub struct TopCut(Arc<Cutoff>);
@@ -2513,7 +2510,7 @@ struct Building<'a, 'b> {
     ///
     /// The same walk `sideways` survives, minus the table function: a file scan prunes by row group
     /// of somebody else's file rather than by part of ours, so there is nothing down there for a
-    /// cutoff to be measured against yet. See [`crate::aggregate::cutoff`].
+    /// cutoff to be measured against yet. See [`brew_physical_planner::operators::runtime::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
     /// Aggregates whose parent TopN orders by COUNT descending, its count plus offset, and which
     /// call of the aggregate that count is.

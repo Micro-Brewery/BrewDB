@@ -109,9 +109,9 @@ use crate::join::lookup::{Lookup, MISS, NONE, Scratch};
 use crate::join::side::{Build, PAD, laid_out};
 use crate::join::sideways::{Domain, Sideways};
 use crate::schema::Schema;
-use crate::sort::rows;
 use brew_physical_planner::evaluate_all_in_time_zone;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::rows;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \
@@ -3184,7 +3184,7 @@ pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnB
 /// nothing: a join with no equality in it has no candidates to narrow to and stays on the loop.
 ///
 /// `=` and `IS NOT DISTINCT FROM`, which are the same lookup with opposite null rules. The table
-/// already holds a row under a key that may contain a null, because [`crate::sort::key::Key`] compares
+/// already holds a row under a key that may contain a null, because [`brew_physical_planner::operators::runtime::key::Key`] compares
 /// column by column the way grouping does, so what the two spellings differ in is whether a null
 /// goes into the table at all. That is one flag per column and not a second kind of table.
 fn equalities(

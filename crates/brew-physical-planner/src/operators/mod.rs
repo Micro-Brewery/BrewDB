@@ -1,6 +1,7 @@
 //! Shared physical operators and per-execution operator states covering all 27 logical operators.
 
 mod buffer;
+pub mod runtime;
 pub use buffer::Buffered;
 pub(crate) mod aggregate;
 pub(crate) mod cte;

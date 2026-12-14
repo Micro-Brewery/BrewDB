@@ -41,12 +41,12 @@ use brew_storage::table_scanner::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
-use crate::aggregate::cutoff::{Cutoff, Through};
 use crate::aggregate::table::{Across, hash};
 use crate::join::sideways::{Domain, Keys, Sideways};
 use crate::register::compaction;
 use crate::schema::Schema;
 use brew_physical_planner::evaluate_all_in_time_zone;
+use brew_physical_planner::operators::runtime::cutoff::{Cutoff, Through};
 use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{later_passes, marking_pays};
 
@@ -416,7 +416,7 @@ fn poisoned<T>(_: T) -> Error {
 /// not known until that join's other side has finished. See [`crate::join::sideways`].
 ///
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
-/// row has to be to still be wanted by the top N above. See [`crate::aggregate::cutoff`].
+/// row has to be to still be wanted by the top N above. See [`brew_physical_planner::operators::runtime::cutoff`].
 #[derive(Debug)]
 pub(crate) struct ColumnarScanCursor<'a> {
     rows: &'a dyn RowAccess,
@@ -2973,7 +2973,7 @@ impl<'a> ColumnarScanCursor<'a> {
     ///
     /// Empty for a scan with no top N above it, and empty until some instance of that top N has held
     /// a full set of candidates. It is one test at most, because only the first sort key says
-    /// anything about a whole part. See [`crate::aggregate::cutoff`].
+    /// anything about a whole part. See [`brew_physical_planner::operators::runtime::cutoff`].
     fn cutoff(&self) -> Vec<Probe> {
         let Some(cutoff) = self.cutoff.as_ref() else { return Vec::new() };
         let Some(test) = cutoff.probe(self.index) else { return Vec::new() };
@@ -2981,7 +2981,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// The cutoff of a top N above that orders by an expression over one of this scan's columns,
-    /// with the table column it reads. See [`crate::aggregate::cutoff::Through`].
+    /// with the table column it reads. See [`brew_physical_planner::operators::runtime::cutoff::Through`].
     fn cut_through(&self) -> Option<(usize, Op, Bound, &Through)> {
         let (column, op, worst, through) = self.cutoff.as_ref()?.through(self.index)?;
         Some(((*self.columns.get(column)?)?, op, worst, through))
@@ -3563,7 +3563,7 @@ impl ScanCursor for ColumnarScanCursor<'_> {
         // Asked again for every part this hands back, rather than settled once the way `testing` is,
         // because the top N above fills it while this runs and it only ever tightens. Once per part
         // rather than once per call, since a call that walks a long run of ruled out parts is a call
-        // during which the other workers are still reading and improving it. See [`crate::aggregate::cutoff`].
+        // during which the other workers are still reading and improving it. See [`brew_physical_planner::operators::runtime::cutoff`].
         let cutoff = self.cutoff();
         let through = self.cut_through();
         let at = loop {

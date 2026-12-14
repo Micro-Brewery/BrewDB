@@ -24,6 +24,27 @@ pub struct Distinct {
 }
 
 impl PhysicalOperator for Distinct {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let (distinct, output) = super::runtime::distinct::Distinct::new(
+            ctx.plan,
+            ctx.input(0)?,
+            &self.exprs,
+            resources.memory,
+        )?;
+        Ok(crate::OperatorStates::breaker(
+            Arc::new(distinct.in_session(ctx.session)),
+            Arc::new(output),
+        ))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_distinct(self);
     }

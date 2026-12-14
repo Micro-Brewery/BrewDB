@@ -28,9 +28,9 @@ use brew_vector::Chunk;
 
 use crate::join::gather::{self, Gathering, Rows};
 use crate::schema::Schema;
-use crate::sort::key::{Key, RowMap, RowSet};
-use crate::sort::rows;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::key::{Key, RowMap, RowSet};
+use brew_physical_planner::operators::runtime::rows;
 
 /// A set operation over two inputs.
 #[derive(Debug)]

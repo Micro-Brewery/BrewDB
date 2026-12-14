@@ -73,9 +73,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use brew_common::bounds::{Bound, Op};
 use brew_common::metrics::Reduced;
 use brew_common::{Error, LogicalType, Result, SessionTimeZone};
-use brew_logical_planner::{
-    BuildSide, ColumnBinding, ColumnExpr, ExprRef, JoinKind, NodeRef, Plan,
-};
+use brew_logical_planner::{ColumnBinding, ColumnExpr, ExprRef, NodeRef, Plan};
 use brew_pipeline::Lease;
 use brew_storage::graph_model::link::Form;
 use brew_storage::graph_model::{Adjacency, Edge, KeyMap, Link, PART_ROWS, Pushed, Rids, Spans};
@@ -1862,51 +1860,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
     }
 }
 
-/// The input of a join that a filter on one of its driving columns may go down into.
-///
-/// A join above this one drops a row whose key it has no match for. When this join is an inner
-/// join or a semi join, every row it produces carries its driving row's columns unchanged, so a
-/// driving row the join above would drop can be dropped before this join instead, and the answer
-/// is the same with less work in between. That is the whole of the argument, and it is why the
-/// driving side and not the gathered one: a gathered row is read once per match and dropping it
-/// early says nothing about the rows it would have paired with.
-///
-/// Anything else lets nothing through. An outer join answers for a driving row with no match, a
-/// mark join answers for every driving row, and a semi join turned around gathers its subject and
-/// streams the other side past, so its driving rows are not the ones it produces.
-///
-/// On TPC-H q05 this is what lets the supplier side reach the lineitem scan. The join on the
-/// order key is the one nearest the scan, and without this the filter from the supplier join
-/// above it stopped there, so nine hundred thousand rows paid for the probe of orders to find
-/// out that all but seven thousand had the wrong supplier.
-///
-/// A link join streams its child and finds each row's parent, so an inner or a semi one passes the
-/// child's rows on unchanged and the child is its driving side. On TPC-H q18 that is the orders
-/// scan under the join to customer, which the semi join on the 57 big orders cuts to 57 rows.
-pub(crate) fn through(node: &dyn brew_logical_planner::LogicalOperator) -> Option<NodeRef> {
-    {
-        let matched_relation = node;
-
-        if let Some(logical::Join { left, right, kind, build, .. }) =
-            matched_relation.downcast_ref::<logical::Join>().copied()
-        {
-            match (kind, build) {
-                (JoinKind::Inner, BuildSide::Left) => Some(right),
-                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => Some(left),
-                _ => None,
-            }
-        } else if let Some(logical::LinkJoin {
-            child,
-            kind: JoinKind::Inner | JoinKind::Semi,
-            ..
-        }) = matched_relation.downcast_ref::<logical::LinkJoin>().copied()
-        {
-            Some(child)
-        } else {
-            None
-        }
-    }
-}
+pub(crate) use brew_physical_planner::operators::runtime::cutoff::through;
 
 /// What the build side holds, read off the chunks it was gathered into.
 ///

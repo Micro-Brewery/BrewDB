@@ -116,17 +116,17 @@ use brew_functions::common::{
     Comparison, compare as compare_vectors, rank_at, rank_within, select_against_rank, selection,
 };
 
-use brew_logical_planner::{Plan, Slice, SortKey};
+use brew_logical_planner::{Plan, SortKey};
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::aggregate::cutoff::Cutoff;
-use crate::schema::Schema;
-use crate::sort::ordering::{Place, rank};
-use crate::sort::rows;
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::operators::Buffered;
+use crate::operators::runtime::cutoff::Cutoff;
+use crate::operators::runtime::ordering::{Place, rank};
+use crate::operators::runtime::rows;
+use crate::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
 const SORTED_BOUND: usize = 64;
@@ -139,7 +139,7 @@ struct Candidate {
     cells: Vec<Cell>,
     /// How many of `cells` are the key.
     keyed: usize,
-    arrival: crate::sort::ordering::Arrival,
+    arrival: crate::operators::runtime::ordering::Arrival,
     /// The one key as the integer it is stored as, where the key is one column of a type whose
     /// order is the order of that integer and this row's value of it is not null.
     ///
@@ -278,7 +278,7 @@ fn charge(values: &[Cell]) -> u64 {
 
 /// Where two candidates sit relative to each other, ties settled by where they arrived.
 ///
-/// What [`crate::sort::ordering::settled`] does for the sort's own row, which this cannot use because a
+/// What [`crate::operators::runtime::ordering::settled`] does for the sort's own row, which this cannot use because a
 /// candidate holds its keys as cells rather than as values.
 fn settled(
     keys: &[SortKey],
@@ -342,7 +342,7 @@ fn ordinal_at(ordinal: bool, keys: &[Vector], row: usize) -> Option<i128> {
 
 /// Where two rows of key cells sit relative to each other, under the key list in priority order.
 ///
-/// [`crate::sort::ordering::compare`] over cells. The first key that separates them decides and the rest are
+/// [`crate::operators::runtime::ordering::compare`] over cells. The first key that separates them decides and the rest are
 /// never looked at, which is the reason a key is compared rather than read.
 fn compare(
     keys: &[SortKey],
@@ -421,7 +421,7 @@ pub(crate) struct TopN {
     /// How good a row has to be to still be wanted, told to the scan below as this fills up.
     ///
     /// Empty for a top N with nothing under it that could use one, which is every shape but a scan
-    /// under a filter under a projection. See [`crate::aggregate::cutoff`].
+    /// under a filter under a projection. See [`crate::operators::runtime::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
     out: Buffered,
 }
@@ -469,7 +469,7 @@ impl TopN {
     pub(crate) fn new(
         plan: &Plan,
         input: &Schema,
-        keys: Slice,
+        keys: Vec<SortKey>,
         count: u64,
         offset: u64,
         memory: &Memory,
@@ -479,7 +479,6 @@ impl TopN {
         // degenerates into the sort it would have been.
         let count = usize::try_from(count).unwrap_or(usize::MAX);
         let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-        let keys = plan.sort_key_list(keys).to_vec();
         let exprs: Vec<_> = keys.iter().map(|key| key.expr).collect();
         let ordinal = matches!(exprs.as_slice(), [only] if orders_as_stored(plan.expr_type(*only)));
         let out = Buffered::new();
@@ -791,7 +790,7 @@ fn hold(
     keys: &[Vector],
     chunk: &Chunk,
     row: usize,
-    (arrival, ordinal): (crate::sort::ordering::Arrival, Option<i128>),
+    (arrival, ordinal): (crate::operators::runtime::ordering::Arrival, Option<i128>),
     kept: &mut Vec<Candidate>,
 ) -> Result<u64> {
     let cells = read_row(keys, chunk, row)?;
@@ -859,7 +858,7 @@ struct Where<'a> {
     columns: &'a [Vector],
     chunk: &'a Chunk,
     row: usize,
-    arrival: crate::sort::ordering::Arrival,
+    arrival: crate::operators::runtime::ordering::Arrival,
     ordinal: Option<i128>,
 }
 

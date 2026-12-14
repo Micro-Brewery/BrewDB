@@ -33,6 +33,28 @@ pub struct Window {
 }
 
 impl PhysicalOperator for Window {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let (window, output) = super::runtime::window::Window::new(
+            ctx.plan,
+            ctx.input(0)?,
+            &self,
+            resources.memory,
+            ctx.session.semantics().frame_offsets(),
+        )?;
+        Ok(crate::OperatorStates::breaker(
+            Arc::new(window.in_session(ctx.session)),
+            Arc::new(output),
+        ))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_window(self);
     }

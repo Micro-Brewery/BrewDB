@@ -42,7 +42,7 @@
 //! to reason about which of two equal rows wins.
 //!
 //! Ties between rows that do win are settled by where the row arrived, which is a morsel number and
-//! an offset inside that morsel, see [`crate::sort::ordering::Place`]. Skipping a part changes neither. The
+//! an offset inside that morsel, see [`crate::operators::runtime::ordering::Place`]. Skipping a part changes neither. The
 //! morsel numbering comes from the runs the scan cut before any of this started, and the offset is
 //! counted over the rows the top N was handed, so removing rows that lose leaves every row that wins
 //! in the same order relative to the others as it was. The ten rows that come out are the ten that
@@ -82,9 +82,9 @@ use brew_logical_planner::{
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
-use crate::join::sideways;
-use crate::schema::Schema;
-use brew_physical_planner::Prepared;
+use crate::Prepared;
+use crate::Schema;
+use brew_logical_planner::{BuildSide, JoinKind};
 
 /// The cutoff one top N shares with the scan under it.
 ///
@@ -93,7 +93,7 @@ use brew_physical_planner::Prepared;
 /// part the scan hands back and for writing only when an instance has something better to say than
 /// whatever is already there.
 #[derive(Debug, Default)]
-pub(crate) struct Cutoff {
+pub struct Cutoff {
     /// The scan column the first sort key reads and the comparison a surviving row has to pass.
     ///
     /// Written while the query is built and read afterwards. `None` on everything this refuses, and
@@ -110,7 +110,7 @@ pub(crate) struct Cutoff {
 
 impl Cutoff {
     /// A cutoff nobody has armed, which is what a top N that cannot use one leaves behind.
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -119,12 +119,12 @@ impl Cutoff {
     /// Called at most once, while the query is being built and before anything runs. A second call
     /// is ignored rather than refused, because the only caller is the one place in [`crate::build`]
     /// that makes one of these.
-    pub(crate) fn about(&self, binding: ColumnBinding, op: Op) {
+    pub fn about(&self, binding: ColumnBinding, op: Op) {
         let _ = self.about.set((binding, op));
     }
 
     /// Whether a top N should bother working out its worst candidate for this.
-    pub(crate) fn armed(&self) -> bool {
+    pub fn armed(&self) -> bool {
         self.about.get().is_some()
     }
 
@@ -133,7 +133,7 @@ impl Cutoff {
     /// Tightening rather than replacing, in the direction the ordering runs: ascending keeps the
     /// smallest of what the instances have said and descending keeps the largest. Either is sound on
     /// its own, by the argument in the module doc, and the tightest of them excludes the most.
-    pub(crate) fn reached(&self, bound: Bound) {
+    pub fn reached(&self, bound: Bound) {
         let Some(&(_, op)) = self.about.get() else { return };
         // Read first so that a query whose cutoff has settled, which is almost the whole of one,
         // takes the shared lock and not the exclusive one.
@@ -155,7 +155,7 @@ impl Cutoff {
     /// What the scan asks while it cuts its morsels, to hand out first the parts most likely to hold
     /// the rows the top N wants, so that the cutoff is tight after a few parts rather than after the
     /// scan has walked a stretch of the file in whatever order it was written.
-    pub(crate) fn ordered(&self, index: u32) -> Option<(usize, Op)> {
+    pub fn ordered(&self, index: u32) -> Option<(usize, Op)> {
         let &(binding, op) = self.about.get()?;
         (binding.table == index).then_some((binding.column as usize, op))
     }
@@ -168,7 +168,7 @@ impl Cutoff {
     ///
     /// `None` as well when the key is an expression over the column, since the worst candidate is
     /// then a key and not a value of the column. [`Self::through`] is what such a scan asks instead.
-    pub(crate) fn probe(&self, index: u32) -> Option<(usize, Op, Bound)> {
+    pub fn probe(&self, index: u32) -> Option<(usize, Op, Bound)> {
         if self.through.get().is_some() {
             return None;
         }
@@ -177,7 +177,7 @@ impl Cutoff {
 
     /// The same as [`Self::probe`] for a key that is an expression over the column, with what works
     /// the key out from the column's stored ends.
-    pub(crate) fn through(&self, index: u32) -> Option<(usize, Op, Bound, &Through)> {
+    pub fn through(&self, index: u32) -> Option<(usize, Op, Bound, &Through)> {
         let through = self.through.get()?;
         let (column, op, worst) = self.worst_for(index)?;
         Some((column, op, worst, through))
@@ -206,7 +206,7 @@ impl Cutoff {
 /// key worse than the cutoff has nothing but rows worse than it. The key at an end is worked out by
 /// running the expression over that one value, so it is whatever the query would have computed.
 #[derive(Debug)]
-pub(crate) struct Through {
+pub struct Through {
     /// The expression, prepared against the one column it reads.
     key: Prepared,
     /// The type of that column, which is what a stored end is read back as.
@@ -239,7 +239,7 @@ impl Through {
     /// Ascending, the smallest key in the part is the key of its smallest value, and descending the
     /// largest is the key of its largest. A part with no ends, which is a part of nulls or one whose
     /// ends were not kept, is read.
-    pub(crate) fn beaten(&self, op: Op, worst: &Bound, range: &Range) -> bool {
+    pub fn beaten(&self, op: Op, worst: &Bound, range: &Range) -> bool {
         match op {
             Op::LessOrEqual => range
                 .low
@@ -263,7 +263,7 @@ impl Through {
 /// down to the scan is the one [`crate::join::sideways::beneath`] makes, through filters, projections and
 /// the driving side of a join, except that one projection on the way may compute the key rather
 /// than pass a column on.
-pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> Option<()> {
+pub fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> Option<()> {
     let &SortKey { expr, descending, nulls_first } = plan.sort_key_list(keys).first()?;
     if nulls_first {
         return None;
@@ -329,7 +329,7 @@ pub(crate) fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> 
                 || matched_relation.downcast_ref::<logical::LinkJoin>().is_some()
             {
                 let node = matched_relation;
-                at = sideways::through(node)?
+                at = self::through(node)?
             } else {
                 return None;
             }
@@ -431,6 +431,52 @@ fn tightest(op: Op, held: Bound, bound: Bound) -> Bound {
     match op {
         Op::LessOrEqual => held.smaller(bound),
         _ => held.larger(bound),
+    }
+}
+
+/// The input of a join that a filter on one of its driving columns may go down into.
+///
+/// A join above this one drops a row whose key it has no match for. When this join is an inner
+/// join or a semi join, every row it produces carries its driving row's columns unchanged, so a
+/// driving row the join above would drop can be dropped before this join instead, and the answer
+/// is the same with less work in between. That is the whole of the argument, and it is why the
+/// driving side and not the gathered one: a gathered row is read once per match and dropping it
+/// early says nothing about the rows it would have paired with.
+///
+/// Anything else lets nothing through. An outer join answers for a driving row with no match, a
+/// mark join answers for every driving row, and a semi join turned around gathers its subject and
+/// streams the other side past, so its driving rows are not the ones it produces.
+///
+/// On TPC-H q05 this is what lets the supplier side reach the lineitem scan. The join on the
+/// order key is the one nearest the scan, and without this the filter from the supplier join
+/// above it stopped there, so nine hundred thousand rows paid for the probe of orders to find
+/// out that all but seven thousand had the wrong supplier.
+///
+/// A link join streams its child and finds each row's parent, so an inner or a semi one passes the
+/// child's rows on unchanged and the child is its driving side. On TPC-H q18 that is the orders
+/// scan under the join to customer, which the semi join on the 57 big orders cuts to 57 rows.
+pub fn through(node: &dyn brew_logical_planner::LogicalOperator) -> Option<NodeRef> {
+    {
+        let matched_relation = node;
+
+        if let Some(logical::Join { left, right, kind, build, .. }) =
+            matched_relation.downcast_ref::<logical::Join>().copied()
+        {
+            match (kind, build) {
+                (JoinKind::Inner, BuildSide::Left) => Some(right),
+                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => Some(left),
+                _ => None,
+            }
+        } else if let Some(logical::LinkJoin {
+            child,
+            kind: JoinKind::Inner | JoinKind::Semi,
+            ..
+        }) = matched_relation.downcast_ref::<logical::LinkJoin>().copied()
+        {
+            Some(child)
+        } else {
+            None
+        }
     }
 }
 

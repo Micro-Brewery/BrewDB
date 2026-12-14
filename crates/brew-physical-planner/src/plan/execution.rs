@@ -160,6 +160,8 @@ pub struct ExecutionResources<'s, 'q> {
     pub memory: &'s brew_common::Memory,
     /// Cancellation shared with the executor.
     pub cancel: &'s brew_common::Cancel,
+    /// Optional ordered scan feedback channel for TopN.
+    pub cutoff: Option<Arc<crate::operators::runtime::cutoff::Cutoff>>,
     /// Operator metrics, when a distinct operator is recorded.
     pub counters: Option<&'s Arc<brew_common::metrics::Counters>>,
 }

@@ -1,6 +1,6 @@
 //! What a sort hands its rows to, whether or not they fitted.
 //!
-//! A sort that fits keeps its answer as chunks and this is [`brew_physical_planner::operators::Buffered`] with a
+//! A sort that fits keeps its answer as chunks and this is [`crate::operators::Buffered`] with a
 //! different name. A sort that does not fit writes sorted runs to files as it goes, and then this
 //! is the merge over them, which is the case the module exists for.
 //!
@@ -40,10 +40,10 @@ use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Morsel, Progress};
 use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector};
 
-use crate::sort::runs::{Reader, Runs};
+use crate::operators::runtime::runs::{Reader, Runs};
 
 /// How many bytes of a run's ordering column are the normalized key.
-pub(crate) const KEY: usize = crate::sort::normal::WIDTH;
+pub(crate) const KEY: usize = crate::operators::runtime::normal::WIDTH;
 
 /// How wide a run's ordering column is: the key and then the arrival.
 pub(crate) const ORDER: usize = KEY + 16;

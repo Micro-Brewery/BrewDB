@@ -32,9 +32,9 @@ use crate::aggregate::group::signed_value;
 use crate::aggregate::pairs::{
     self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
 };
-use crate::sort::key::{mix, spread};
-use crate::sort::rows;
 use crate::sort::signed::SignedBlock;
+use brew_physical_planner::operators::runtime::key::{mix, spread};
+use brew_physical_planner::operators::runtime::rows;
 
 const EMPTY: u32 = u32::MAX;
 

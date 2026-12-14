@@ -40,8 +40,8 @@ use crate::aggregate::pairs::{
     self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel,
     scatter_seeded,
 };
-use crate::sort::rows;
 use crate::sort::signed::SignedBlock;
+use brew_physical_planner::operators::runtime::rows;
 
 const EMPTY: u32 = u32::MAX;
 const FLUSH_ROWS: usize = 32_768;

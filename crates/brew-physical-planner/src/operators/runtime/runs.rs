@@ -86,7 +86,7 @@ const VARLEN: u8 = 1;
 /// A file of rows, written a column at a time and then read back a chunk at a time.
 ///
 /// Writing and reading are separate phases and the type does not enforce that, for the same reason
-/// [`Spill`](crate::sort::spill::Spill) does not: the operator writes for as long as its input lasts and
+/// [`Spill`](crate::operators::runtime::spill::Spill) does not: the operator writes for as long as its input lasts and
 /// reads once, and a value that consumed itself on the way to a reader would have to be moved out
 /// of the struct holding it.
 #[derive(Debug)]

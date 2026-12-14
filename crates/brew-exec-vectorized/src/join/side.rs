@@ -3,7 +3,7 @@
 //! A join finds pairs and then has to say what the pairs are. What this replaces said it by building
 //! a `Vec<Value>` per output row: one heap allocation holding one boxed value per column, assembled
 //! by cloning the driving row and the gathered row into it, and transposed back into columns at the
-//! end by [`rows::pack`](crate::sort::rows::pack). On the shape #880 measured that was 825ns per output
+//! end by [`rows::pack`](brew_physical_planner::operators::runtime::rows::pack). On the shape #880 measured that was 825ns per output
 //! row, against a `SELECT sum(i) FROM range(...)` producing the same number of rows in a twentieth
 //! of the time, so the boxing was the whole of the gap and none of it was the join.
 //!

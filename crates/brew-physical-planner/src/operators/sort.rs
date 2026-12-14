@@ -24,6 +24,21 @@ pub struct Sort {
 }
 
 impl PhysicalOperator for Sort {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;
+        let (sort, output) =
+            super::runtime::ordering::Sort::new(ctx.plan, ctx.input(0)?, keys, resources.memory)?;
+        Ok(crate::OperatorStates::breaker(Arc::new(sort.in_session(ctx.session)), Arc::new(output)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_sort(self);
     }
@@ -108,6 +123,30 @@ pub struct TopN {
 }
 
 impl PhysicalOperator for TopN {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;
+        let (mut top, output) = super::runtime::topn::TopN::new(
+            ctx.plan,
+            ctx.input(0)?,
+            keys,
+            self.count,
+            self.offset,
+            resources.memory,
+        )?;
+        if let Some(cutoff) = &resources.cutoff {
+            top = top.telling(Arc::clone(cutoff));
+        }
+        Ok(crate::OperatorStates::breaker(Arc::new(top.in_session(ctx.session)), Arc::new(output)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_top_n(self);
     }
@@ -174,4 +213,19 @@ impl PhysicalOperator for TopN {
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }
+}
+
+fn sort_keys(
+    plan: &brew_logical_planner::Plan,
+    keys: Slice,
+    exprs: &[ExprRef],
+) -> Result<Vec<brew_logical_planner::SortKey>> {
+    let mut keys = plan.sort_key_list(keys).to_vec();
+    if keys.len() != exprs.len() {
+        return Err(Error::internal("sort expression count disagrees with key count"));
+    }
+    for (key, &expr) in keys.iter_mut().zip(exprs) {
+        key.expr = expr;
+    }
+    Ok(keys)
 }

@@ -37,7 +37,7 @@ use std::cmp::Ordering;
 use std::sync::Mutex;
 
 use brew_common::{
-    Error, Field, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
+    Error, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
     SqlState, TieOrder, Value,
 };
 use brew_expr::function::{BoundFunction, WindowPosition};
@@ -48,19 +48,18 @@ use brew_functions::window::{
     ordered::{FramePosition, Placement, ShiftTarget},
 };
 use brew_logical_planner::{
-    ColumnBinding, ExprRef, Plan, Slice, SortKey, WindowBound, WindowExclude, WindowExpr,
-    WindowFrame, WindowUnit,
+    ExprRef, Plan, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
-use crate::sort::ordering::{Arrival, Place, compare};
-use crate::sort::rows;
-use crate::sort::ties::{self, Leading};
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::operators::Buffered;
+use crate::operators::runtime::ordering::{Arrival, Place, compare};
+use crate::operators::runtime::rows;
+use crate::operators::runtime::ties::{self, Leading};
+use crate::{Prepared, Scratch};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,21 +246,6 @@ struct Ranged {
     end: Option<Moved>,
 }
 
-/// A window node as the plan wrote it, which is everything about the window except its input.
-///
-/// These five arrive together and are read together, and carrying them as one thing keeps the call
-/// that turns them into an operator short enough to read.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Written {
-    /// The table index the window's own columns are bound under.
-    pub(crate) index: u32,
-    pub(crate) partition: Slice,
-    pub(crate) order: Slice,
-    pub(crate) frame: WindowFrame,
-    /// The window calls themselves, which all share the partitioning, the order and the frame.
-    pub(crate) expressions: Slice,
-}
-
 /// A window operator: one partitioning, one order, one frame, and the calls that share them.
 #[derive(Debug)]
 pub(crate) struct Window {
@@ -290,7 +274,6 @@ pub(crate) struct Window {
     measured: FrameOffsets,
     /// The input's types followed by one per call, which are the output's.
     types: Vec<LogicalType>,
-    schema: Schema,
     memory: Memory,
     rows: Mutex<Vec<Windowed>>,
     /// The chunks the rows came in, which [`Source`] points into.
@@ -322,11 +305,6 @@ impl Window {
         self
     }
 
-    /// The columns this produces, which are the input's followed by one per call.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-
     /// `measured` comes from the session and is known here because the pin resolves the arithmetic
     /// of a `RANGE` distance when the operator is built, which PostgreSQL does not do at all.
     ///
@@ -339,14 +317,22 @@ impl Window {
     pub(crate) fn new(
         plan: &Plan,
         input: &Schema,
-        written: &Written,
+        written: &crate::Window,
         memory: &Memory,
         measured: FrameOffsets,
     ) -> Result<(Self, Buffered)> {
-        let Written { index, partition, order, frame, expressions } = *written;
-        let order = plan.sort_key_list(order).to_vec();
-        let mut gathered: Vec<ExprRef> = plan.expr_list(partition).to_vec();
-        let partitions = gathered.len();
+        let frame = written.frame;
+        let mut order = plan.sort_key_list(written.order).to_vec();
+        let partitions = written.partition.len as usize;
+        if written.exprs.len() != partitions + order.len() + written.windows.len as usize {
+            return Err(Error::internal("invalid window expression layout"));
+        }
+        let (partition, rest) = written.exprs.split_at(partitions);
+        let (keys, expressions) = rest.split_at(order.len());
+        for (key, &expr) in order.iter_mut().zip(keys) {
+            key.expr = expr;
+        }
+        let mut gathered = partition.to_vec();
         // The partition keys sort ascending with nulls last, which nothing can observe, and the
         // order keys sort the way the query wrote them, which everything can.
         let mut sorting: Vec<SortKey> = gathered
@@ -357,7 +343,7 @@ impl Window {
         gathered.extend(order.iter().map(|key| key.expr));
 
         let mut calls = Vec::new();
-        for &expr in plan.expr_list(expressions) {
+        for &expr in expressions {
             let Some(&WindowExpr { name, args, distinct, filter, ignore_nulls, order: inner }) =
                 plan.expr_as::<WindowExpr>(expr)
             else {
@@ -433,14 +419,6 @@ impl Window {
             }),
         };
 
-        let mut fields = input.fields().to_vec();
-        let mut bindings = input.bindings().to_vec();
-        for (at, call) in calls.iter().enumerate() {
-            fields.push(Field::new(call.name.clone(), call.returns.clone()));
-            let at = u32::try_from(at).expect("a window node this wide cannot be built");
-            bindings.push(ColumnBinding::new(index, at));
-        }
-        let schema = Schema::new(fields, bindings)?;
         let mut types = input.types();
         types.extend(calls.iter().map(|call| call.returns.clone()));
 
@@ -472,7 +450,6 @@ impl Window {
             ranged,
             measured,
             types,
-            schema,
             memory: memory.clone(),
             rows: Mutex::new(Vec::new()),
             chunks: Mutex::new(Vec::new()),
@@ -674,7 +651,7 @@ impl Sink for Window {
 
 impl Window {
     /// The sorted rows with the rows that tie put where PostgreSQL's sort puts them. See
-    /// [`crate::sort::ties`].
+    /// [`crate::operators::runtime::ties`].
     ///
     /// # Errors
     ///
@@ -980,7 +957,7 @@ impl Window {
             } else {
                 here
             };
-            let ordering = crate::sort::ordering::rank(held, &wanted, sort)?;
+            let ordering = crate::operators::runtime::ordering::rank(held, &wanted, sort)?;
             let before =
                 if after { ordering != Ordering::Greater } else { ordering == Ordering::Less };
             if before {

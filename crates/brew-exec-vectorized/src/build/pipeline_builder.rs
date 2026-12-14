@@ -445,99 +445,16 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_sort(&mut self, sort_op: &brew_physical_planner::Sort) {
-                self.out = Some((|| {
-                    let below = self.builder.lower_physical_node(self.physical, sort_op.input)?;
-                    let schema = below.schema.clone();
-                    let (sort, out) =
-                        Sort::new(self.builder.plan, &schema, sort_op.keys, self.builder.memory)?;
-                    let sort = sort.in_session(self.builder.session);
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Sort", None);
-                    let reading = Arc::clone(&counters);
-                    self.builder.close(
-                        below,
-                        self.pipeline,
-                        Arc::new(Watched::new(sort, counters)),
-                    );
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_top_n(&mut self, top_op: &brew_physical_planner::TopN) {
-                self.out = Some((|| {
-                    let plan = self.builder.plan;
-                    let input_logical = self.physical.operators()[top_op.input].logical;
-                    if let Some((aggregate, call)) =
-                        count_top_aggregate(plan, input_logical, top_op.keys)
-                    {
-                        let bound = top_op.count.saturating_add(top_op.offset);
-                        if let Ok(bound) = usize::try_from(bound) {
-                            self.builder.top_counts.push((aggregate, bound, call));
-                        }
-                    }
-                    let cutoff = Cutoff::new();
-                    self.builder.cutoff = Some(Arc::clone(&cutoff));
-                    let below = self.builder.lower_physical_node(self.physical, top_op.input)?;
-                    self.builder.cutoff = None;
-                    let _ = cutoff::arm(&cutoff, plan, input_logical, top_op.keys);
-                    let schema = below.schema.clone();
-                    let (top, out) = TopN::new(
-                        plan,
-                        &schema,
-                        top_op.keys,
-                        top_op.count,
-                        top_op.offset,
-                        self.builder.memory,
-                    )?;
-                    let top = top.telling(cutoff).in_session(self.builder.session);
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "TopN", None);
-                    let reading = Arc::clone(&counters);
-                    self.builder.close(below, self.pipeline, Arc::new(Watched::new(top, counters)));
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_distinct(&mut self, distinct_op: &brew_physical_planner::Distinct) {
-                self.out = Some((|| {
-                    let below =
-                        self.builder.lower_physical_node(self.physical, distinct_op.input)?;
-                    let schema = below.schema.clone();
-                    let (distinct, out) = Distinct::new(
-                        self.builder.plan,
-                        &schema,
-                        distinct_op.on,
-                        self.builder.memory,
-                    )?;
-                    let distinct = distinct.in_session(self.builder.session);
-                    let counters = self.builder.watch(
-                        self.reference,
-                        self.id,
-                        self.pipeline,
-                        "Distinct",
-                        None,
-                    );
-                    let reading = Arc::clone(&counters);
-                    self.builder.close(
-                        below,
-                        self.pipeline,
-                        Arc::new(Watched::new(distinct, counters)),
-                    );
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_distinct(&mut self, _: &brew_physical_planner::Distinct) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_link_join(&mut self, link_op: &brew_physical_planner::LinkJoin) {
@@ -621,39 +538,8 @@ impl<'a> Building<'a, '_> {
                 )));
             }
 
-            fn visit_window(&mut self, win_op: &brew_physical_planner::Window) {
-                self.out = Some((|| {
-                    let below = self.builder.lower_physical_node(self.physical, win_op.input)?;
-                    let written = Written {
-                        index: win_op.index,
-                        partition: win_op.partition,
-                        order: win_op.order,
-                        frame: win_op.frame,
-                        expressions: win_op.windows,
-                    };
-                    let (window, out) = Window::new(
-                        self.builder.plan,
-                        &below.schema,
-                        &written,
-                        self.builder.memory,
-                        self.builder.session.semantics().frame_offsets(),
-                    )?;
-                    let window = window.in_session(self.builder.session);
-                    let schema = window.schema().clone();
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Window", None);
-                    let reading = Arc::clone(&counters);
-                    self.builder.close(
-                        below,
-                        self.pipeline,
-                        Arc::new(Watched::new(window, counters)),
-                    );
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_window(&mut self, _: &brew_physical_planner::Window) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_materialized_cte(&mut self, mat_op: &brew_physical_planner::MaterializedCte) {
@@ -800,6 +686,7 @@ impl<'a> Building<'a, '_> {
         let reference = operator.logical;
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
+        let mut feedback = None;
         let below = match operator.node.inputs() {
             [] => None,
             [child] => {
@@ -807,7 +694,30 @@ impl<'a> Building<'a, '_> {
                     .node
                     .downcast_ref::<brew_physical_planner::Limit>()
                     .and_then(brew_physical_planner::Limit::group_bound);
-                if let Some(max_groups) = max_groups
+                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
+                    && self
+                        .plan
+                        .sort_key_list(top.keys)
+                        .iter()
+                        .map(|key| key.expr)
+                        .eq(top.exprs.iter().copied())
+                {
+                    let input = physical.operators()[*child].logical;
+                    let saved = self.top_counts.len();
+                    if let Some((aggregate, call)) = count_top_aggregate(self.plan, input, top.keys)
+                        && let Ok(bound) = usize::try_from(top.count.saturating_add(top.offset))
+                    {
+                        self.top_counts.push((aggregate, bound, call));
+                    }
+                    let cutoff = Cutoff::new();
+                    self.cutoff = Some(Arc::clone(&cutoff));
+                    let child = self.lower_physical_node(physical, *child);
+                    self.cutoff = None;
+                    self.top_counts.truncate(saved);
+                    let _ = cutoff::arm(&cutoff, self.plan, input, top.keys);
+                    feedback = Some(cutoff);
+                    Some(child?)
+                } else if let Some(max_groups) = max_groups
                     && physical.operators()[*child]
                         .node
                         .downcast_ref::<brew_physical_planner::Aggregate>()
@@ -866,6 +776,7 @@ impl<'a> Building<'a, '_> {
                     memory: self.memory,
                     cancel: self.cancel,
                     counters: counters.as_ref(),
+                    cutoff: feedback,
                 },
             )?,
         };
@@ -1569,24 +1480,16 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
         fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {}
         fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {}
         fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {}
-        fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {
-            self.0 = Some(1);
-        }
-        fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {
-            self.0 = Some(1);
-        }
-        fn visit_distinct(&mut self, _: &brew_physical_planner::Distinct) {
-            self.0 = Some(1);
-        }
+        fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {}
+        fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {}
+        fn visit_distinct(&mut self, _: &brew_physical_planner::Distinct) {}
         fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
             self.0 = Some(1);
         }
         fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
             self.0 = Some(1);
         }
-        fn visit_window(&mut self, _: &brew_physical_planner::Window) {
-            self.0 = Some(1);
-        }
+        fn visit_window(&mut self, _: &brew_physical_planner::Window) {}
         fn visit_lateral_function(&mut self, _: &brew_physical_planner::LateralFunction) {
             self.0 = Some(1);
         }

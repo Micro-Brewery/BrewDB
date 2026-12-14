@@ -25,7 +25,7 @@
 //!
 //! [`fold`] is therefore written so that every form of a column produces the same word for the same
 //! value. What that costs is the type tag: the general path does not mix the discriminant the way
-//! [`Key`](crate::sort::key::Key) does, because a typed arm over a run of `i32` has no discriminant to
+//! [`Key`](brew_physical_planner::operators::runtime::key::Key) does, because a typed arm over a run of `i32` has no discriminant to
 //! mix. It is not needed. Every value in a column has that column's type, so within one column the
 //! tag is a constant, and two key columns of different types are told apart by their position in the
 //! fold and by the comparison that follows the probe.
@@ -36,8 +36,8 @@ use brew_functions::aggregate::NOWHERE;
 use brew_vector::{Data, Packed, Vector};
 use std::sync::Arc;
 
-use crate::sort::key::{canonical, mix, same, spread};
-use crate::sort::rows;
+use brew_physical_planner::operators::runtime::key::{canonical, mix, same, spread};
+use brew_physical_planner::operators::runtime::rows;
 
 /// What the slot half of a bucket holds when the bucket holds nothing.
 const EMPTY: u32 = u32::MAX;
@@ -3657,7 +3657,7 @@ fn fold_value(state: u64, value: &Value) -> u64 {
     }
 }
 
-/// A run of bytes as one word, the way [`Digest`](crate::sort::key::Digest) reads one.
+/// A run of bytes as one word, the way [`Digest`](brew_physical_planner::operators::runtime::key::Digest) reads one.
 ///
 /// The length goes in as well, so that `ab` and `ab\0` are two values rather than one.
 fn bytes_word(bytes: &[u8]) -> u64 {

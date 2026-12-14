@@ -18,7 +18,7 @@ use brew_common::{ALLOCATION, LogicalType, Reservation, Result, Value};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 /// What one buffered row costs, counting the values and the vector holding them.
-pub(crate) fn footprint(row: &[Value]) -> u64 {
+pub fn footprint(row: &[Value]) -> u64 {
     u64::try_from(size_of::<Vec<Value>>()).unwrap_or(u64::MAX) + heap(row)
 }
 
@@ -35,7 +35,7 @@ pub(crate) fn footprint(row: &[Value]) -> u64 {
 /// be filled again. Grouping reads a row into one buffer and copies it out only when the group is
 /// new, and that buffer keeps whatever the longest string it has held needed, so asking this about
 /// it charges every row for the longest row.
-pub(crate) fn heap(row: &[Value]) -> u64 {
+pub fn heap(row: &[Value]) -> u64 {
     let bytes = row.iter().map(Value::footprint).sum::<usize>() + ALLOCATION_USIZE;
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
@@ -46,7 +46,7 @@ pub(crate) fn heap(row: &[Value]) -> u64 {
 /// charge that room twice. A group by asks for the room its aggregate results need before it has
 /// them, because by the time it has them it has taken the memory, and then it has only what each
 /// result owns left to charge.
-pub(crate) fn owned(value: &Value) -> u64 {
+pub fn owned(value: &Value) -> u64 {
     u64::try_from(value.footprint() - size_of::<Value>()).unwrap_or(u64::MAX)
 }
 
@@ -68,7 +68,7 @@ const ALLOCATION_USIZE: usize = ALLOCATION as usize;
 /// # Errors
 ///
 /// [`brew_common::ErrorCode::OutOfMemory`] when the growth passes the limit.
-pub(crate) fn capacity(now: u64, charged: &mut u64, held: &mut Reservation) -> Result<()> {
+pub fn capacity(now: u64, charged: &mut u64, held: &mut Reservation) -> Result<()> {
     let grown = now.saturating_sub(*charged);
     if grown > 0 {
         held.grow(grown)?;
@@ -82,7 +82,7 @@ pub(crate) fn capacity(now: u64, charged: &mut u64, held: &mut Reservation) -> R
 /// Both `HashMap` and `HashSet` are open addressed and refuse to fill past seven eighths, and they
 /// report the seven rather than the eight, so the table on the heap is a bucket and a control byte
 /// for each of eight sevenths of what `capacity` says.
-pub(crate) fn buckets(entries: usize) -> u64 {
+pub fn buckets(entries: usize) -> u64 {
     u64::try_from(entries).unwrap_or(u64::MAX).saturating_mul(8).div_ceil(7)
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn buckets(entries: usize) -> u64 {
 ///
 /// If a value does not belong in the column it was placed in, if a row is not as wide as the type
 /// list, or if the chunks pass the limit the database was opened with.
-pub(crate) fn chunks(
+pub fn chunks(
     types: &[LogicalType],
     rows: &[Vec<Value>],
     held: &mut Reservation,
@@ -125,7 +125,7 @@ pub(crate) fn chunks(
 ///
 /// If a value does not belong in the column it was placed in, or if a row is not as wide as the type
 /// list.
-pub(crate) fn pack(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Chunk> {
+pub fn pack(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Chunk> {
     let mut columns = Vec::with_capacity(types.len());
     for (position, ty) in types.iter().enumerate() {
         let down: Vec<Value> =

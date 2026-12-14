@@ -64,6 +64,7 @@ use brew_vector::{Chunk, Data, Form, Vector};
 
 use crate::aggregate::pairs::{in_parallel, in_parallel_void};
 use crate::aggregate::table::{BATCH, Probe, Table, Walk};
+pub(crate) use brew_physical_planner::operators::runtime::key::has_nulls;
 
 /// The end of a chain, and the row a slot with nothing in it points at.
 pub(crate) const NONE: u32 = u32::MAX;
@@ -2062,21 +2063,6 @@ fn which_are_keyed(keys: &[Vector], rows: usize, nulls: &[bool], keyed: &mut Vec
         for (row, flag) in keyed.iter_mut().enumerate().take(rows) {
             *flag = *flag && !column.is_null_at(row);
         }
-    }
-}
-
-/// Whether a column could hold a null at all, which is the mask for most forms and not for two.
-///
-/// A dictionary and a run length vector keep their nulls in the values they point at and are built
-/// with every row marked present in the mask beside them, so asking the mask about one of those
-/// gets a confident no about a column that is full of nulls. [`Vector::is_null_at`] is the one that
-/// reads through, and this is only here to say when the pass that calls it can be skipped.
-/// [`Vector::none_null`] reads through too, a look at the values' mask rather than a call per row,
-/// and a join's key after a filter is a dictionary over a stored column that has no nulls at all.
-pub(crate) fn has_nulls(column: &Vector, rows: usize) -> bool {
-    match column.form() {
-        Form::Dictionary | Form::Rle => !column.none_null(),
-        _ => column.validity().has_nulls(rows),
     }
 }
 
