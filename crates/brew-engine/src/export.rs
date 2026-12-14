@@ -20,13 +20,24 @@ pub(crate) fn write(
     cancel.check()?;
     let txn = TxnContext::read_write(TxnId(0), 0);
     let mut writer = target.create_writer(&txn)?;
-    let input = query().and_then(|result| {
+    let input = query().and_then(|mut result| {
         let mut rows = 0_u64;
-        for chunk in result.chunks() {
-            cancel.check()?;
+        let mut count = |written| -> Result<()> {
             rows = rows
-                .checked_add(writer.append(chunk)?)
+                .checked_add(written)
                 .ok_or_else(|| Error::internal("COPY row count overflow"))?;
+            Ok(())
+        };
+        if let Some(chunks) = result.take_unique_chunks() {
+            for chunk in chunks {
+                cancel.check()?;
+                count(writer.append_owned(chunk)?)?;
+            }
+        } else {
+            for chunk in result.chunks() {
+                cancel.check()?;
+                count(writer.append(chunk)?)?;
+            }
         }
         cancel.check()?;
         Ok((result, rows))

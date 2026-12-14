@@ -482,6 +482,15 @@ pub trait TableWriter: Debug + Send {
     /// Returns an error if schema validation, constraint checks, or storage writes fail.
     fn append(&mut self, chunk: &Chunk) -> Result<u64>;
 
+    /// Transfer an input batch to a writer that may retain it until publication.
+    /// Writers that encode immediately can use the borrowed implementation.
+    ///
+    /// # Errors
+    /// Returns the same errors as [`Self::append`].
+    fn append_owned(&mut self, chunk: Chunk) -> Result<u64> {
+        self.append(&chunk)
+    }
+
     /// Marks the given row identifiers as deleted and returns the number of rows deleted.
     ///
     /// # Errors

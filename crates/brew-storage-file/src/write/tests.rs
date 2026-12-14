@@ -216,3 +216,22 @@ fn encoder_errors_clean_up_both_new_and_replacement_files() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn directory_writer_retains_the_original_batch_allocation() -> Result<()> {
+    let plan = Arc::new(WritePlan {
+        path: String::new(),
+        fields: fields(),
+        codec: &CSV,
+        format: CopyFormatOptions::Csv(CsvWriteOptions::default()),
+        partitioned: Partitioned { per_thread: true, ..Default::default() },
+        zone: SessionTimeZone::default(),
+        random: None,
+    });
+    let mut writer = FileTableWriter { plan, sink: None, chunks: Vec::new() };
+    let input = chunk(42)?;
+    let columns = input.columns().as_ptr();
+    assert_eq!(writer.append_owned(input)?, 1);
+    assert_eq!(writer.chunks[0].columns().as_ptr(), columns);
+    Ok(())
+}
