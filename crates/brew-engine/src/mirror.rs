@@ -109,7 +109,7 @@ pub(crate) fn ensure(
     let name = key(path, binary_as_string, stamp)?;
     let mirror = directory.join(format!("{name:032x}.brew"));
     if !mirror.exists() {
-        let tables = owner.function_snapshot().tables;
+        let tables = owner.function_view().tables().clone();
         build(path, binary_as_string, config, &directory, &mirror, tables)?;
         // A file written while it was being loaded may have been read half before and half after,
         // and the mirror is named for the before. Nobody would ask for it by that name again, since
@@ -153,7 +153,7 @@ fn build(
         let database = Database::open_with_functions(
             spelled,
             config.with_parquet_mirror(false).with_read_only(false),
-            brew_functions::registry::FunctionSet::with_table_snapshot(tables)?,
+            brew_functions::registry::FunctionRegistry::with_table_snapshot(tables)?,
         )?;
         let quoted = path.replace('\'', "''");
         database.execute(&format!(

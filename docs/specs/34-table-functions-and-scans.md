@@ -6,7 +6,7 @@ A table function resolves a call to a relation. A table storage implementation d
 
 The expression library owns `brew_expr::function::FunctionId` and allocates identities across all function families. Embedding extensions can continue to use `brew::functions::FunctionId`. Only the expression arena needs a string execution key.
 
-The database publishes the expression and table function registries together. Each bind sees one immutable function snapshot. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
+The database publishes one immutable `FunctionView` for every statement. Its table namespace and expression namespace can contain the same name. Both share the plan-cache version. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
 
 `TableFunctionView::resolve` selects a built-in declaration slot or a registered function. The lower-level `get` API covers implementations callable directly with values. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
 
@@ -14,7 +14,7 @@ For a value-dependent schema, the binder requires arguments it can evaluate and 
 
 ## File functions and COPY
 
-The embedding facade registers the readers from `brew-storage-file` in the instance's `FunctionSet`. A function may publish format keys alongside its SQL name and aliases. Both indexes point to one `FunctionId`. A conflict in either index rejects the entire registration. JSON variants retain distinct SQL names while the default reader owns the format keys. The engine receives the assembled registry. A private database building a Parquet mirror inherits the caller's table function snapshot.
+The embedding facade registers the readers from `brew-storage-file` in the instance's `FunctionRegistry`. A function may publish format keys alongside its SQL name and aliases. Both indexes point to one `FunctionId`. A conflict in either index rejects the entire registration. JSON variants retain distinct SQL names while the default reader owns the format keys. The engine receives the assembled registry. A private database building a Parquet mirror inherits the caller's table function snapshot.
 
 | SQL source or destination | Binding |
 | --- | --- |

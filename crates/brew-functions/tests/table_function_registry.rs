@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_functions::table::{TableFunctionArgs, TableFunctionRegistry};
+use brew_functions::registry::FunctionRegistry;
+use brew_functions::table::TableFunctionArgs;
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
@@ -23,16 +24,14 @@ fn collect_all(source: &dyn brew_storage::table_scanner::TableScanner) -> Result
 
 #[test]
 fn table_aliases_and_typed_expressions_share_one_identity_space() -> Result<()> {
-    use brew_functions::registry::FunctionSet;
-
-    let functions = FunctionSet::builtins(|_| Ok(()))?;
-    let snapshot = functions.snapshot();
-    let scalar = snapshot.expressions.resolve("abs", &[LogicalType::Integer])?.unwrap();
-    let table = snapshot.tables.id("read_parquet").unwrap();
-    assert_eq!(snapshot.tables.id("parquet_scan"), Some(table));
+    let functions = FunctionRegistry::builtins(|_| Ok(()))?;
+    let snapshot = functions.view();
+    let scalar = snapshot.resolve("abs", &[LogicalType::Integer])?.unwrap();
+    let table = snapshot.tables().id("read_parquet").unwrap();
+    assert_eq!(snapshot.tables().id("parquet_scan"), Some(table));
     assert_ne!(scalar.id(), table);
-    for name in snapshot.tables.names() {
-        assert_ne!(snapshot.tables.id(&name), Some(scalar.id()));
+    for name in snapshot.tables().names() {
+        assert_ne!(snapshot.tables().id(&name), Some(scalar.id()));
     }
     Ok(())
 }
@@ -48,9 +47,9 @@ fn builtin_function_view_assembles_all_families() -> Result<()> {
 
 #[test]
 fn range_and_generate_series_execute_through_table_function_contract() -> Result<()> {
-    let registry = TableFunctionRegistry::new();
-    register_builtin_table_functions(&registry)?;
-    let view = registry.snapshot();
+    let mut registry = FunctionRegistry::default();
+    register_builtin_table_functions(&mut registry)?;
+    let view = registry.view().tables().clone();
 
     let range_fn = view.get("range").expect("range registered");
     assert!(range_fn.supports_projection_pushdown());

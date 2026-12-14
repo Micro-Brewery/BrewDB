@@ -655,7 +655,7 @@ impl<'a> BindRequest<'a> {
     /// Returns the immutable table-function snapshot attached to this binding request.
     #[must_use]
     pub fn table_functions(&self) -> &'a brew_functions::table::TableFunctionView {
-        &self.parameters.table_functions
+        self.parameters.functions.tables()
     }
 }
 
@@ -3311,7 +3311,7 @@ fn insert(
     // An unknown format is a source error, even when the target is also missing.
     let copy_reader = if let Some(key) = written.copy_format {
         let format = ast.string(key);
-        Some(parameters.table_functions.resolve_format(format).ok_or_else(|| {
+        Some(parameters.functions.tables().resolve_format(format).ok_or_else(|| {
             Error::not_implemented(format!("COPY FROM with FORMAT {format} is not supported yet"))
         })?)
     } else {

@@ -142,8 +142,8 @@ pub mod functions {
     pub use brew_functions::registry::FunctionView;
     pub use brew_functions::table::{
         ReadBindArgs, ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
-        TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
-        TableFunctionView, WriteBindArgs, WriteOption, Written,
+        TableFunctionBindData, TableFunctionSignature, TableFunctionTypes, TableFunctionView,
+        WriteBindArgs, WriteOption, Written,
     };
     pub use brew_storage::engine::{
         TableStorage, TableWriter, TxnContext, TxnId, WriteContext, WriteOutput, WriteResult,

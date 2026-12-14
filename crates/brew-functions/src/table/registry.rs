@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use brew_common::{Error, Result};
 use brew_expr::function::FunctionId;
@@ -17,7 +17,7 @@ fn normalized(key: &str) -> Cow<'_, str> {
     }
 }
 
-/// Lock-free immutable snapshot of a [`TableFunctionRegistry`], safe to share across binding and
+/// Table declarations in a statement snapshot, safe to share across binding and
 /// planning without holding registry locks.
 #[derive(Debug, Clone, Default)]
 pub struct TableFunctionView {
@@ -172,32 +172,14 @@ impl TableRegistration {
     }
 }
 
-/// Thread-safe registry publishing all aliases in one immutable snapshot.
-#[derive(Debug, Default)]
-pub struct TableFunctionRegistry {
-    state: RwLock<TableFunctionView>,
+impl PartialEq for TableFunctionView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.ids, &other.ids)
+    }
 }
-
-impl TableFunctionRegistry {
-    pub(crate) fn from_snapshot(snapshot: TableFunctionView) -> Self {
-        Self { state: RwLock::new(snapshot) }
-    }
-
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// # Errors
-    /// Returns an error for invalid or conflicting names or exhausted identities.
-    pub fn register(&self, function: Arc<dyn TableFunction>) -> Result<FunctionId> {
-        self.install(TableRegistration::new(function)?)
-    }
-
-    /// # Errors
-    /// Rejects the entire registration if any spelling conflicts.
-    pub fn install(&self, registration: TableRegistration) -> Result<FunctionId> {
-        let mut state = self.state.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+impl TableFunctionView {
+    pub(crate) fn install(&mut self, registration: TableRegistration) -> Result<FunctionId> {
+        let state = self;
         if let Some(name) = registration.names().find(|name| state.ids.contains_key(*name)) {
             return Err(Error::binder(format!("table function registration conflict for {name}")));
         }
@@ -227,8 +209,13 @@ impl TableFunctionRegistry {
     ///
     /// # Errors
     /// Rejects duplicate declarations, mismatched aliases and exhausted IDs.
-    pub fn declare_builtin(&mut self, slot: usize, name: &str, aliases: &[&str]) -> Result<()> {
-        let state = self.state.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn declare_builtin(
+        &mut self,
+        slot: usize,
+        name: &str,
+        aliases: &[&str],
+    ) -> Result<()> {
+        let state = self;
         let existing = state.ids.get(name).copied();
         let names = std::iter::once(name).chain(aliases.iter().copied());
         if existing.is_some_and(|(id, builtin)| {
@@ -254,60 +241,12 @@ impl TableFunctionRegistry {
         state.version = version;
         Ok(())
     }
-
-    /// Looks up a table function case-insensitively by canonical name or alias.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn get(&self, name: &str) -> Option<Arc<dyn TableFunction>> {
-        let guard = self.state.read().expect("table function registry lock poisoned");
-        guard.entries.get(normalized(name).as_ref()).cloned()
-    }
-
-    /// Returns whether a table function or alias with `name` is registered.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn contains(&self, name: &str) -> bool {
-        let guard = self.state.read().expect("table function registry lock poisoned");
-        guard.contains(name)
-    }
-
-    /// Monotonic version incremented on each registration.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn version(&self) -> u64 {
-        self.state.read().expect("table function registry lock poisoned").version
-    }
-
-    /// Takes a cheap, lock-free immutable snapshot of all currently registered table functions.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn snapshot(&self) -> TableFunctionView {
-        let guard = self.state.read().expect("table function registry lock poisoned");
-        guard.clone()
-    }
-
-    /// Lists all registered table function names (including aliases) in sorted order.
-    ///
-    /// # Panics
-    /// Panics if the registry lock is poisoned.
-    #[must_use]
-    pub fn names(&self) -> Vec<String> {
-        let guard = self.state.read().expect("table function registry lock poisoned");
-        guard.names()
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::registry::FunctionRegistry;
     use brew_common::{Field, LogicalType, Session};
     use brew_storage::engine::{TableStorage, TxnContext};
     use brew_storage::table_scanner::{ScanRequest, TableScanner};
@@ -401,15 +340,17 @@ mod tests {
             rows
         }
 
-        let mut registry = TableFunctionRegistry::new();
-        registry.declare_builtin(0, "builtin", &["alias"])?;
-        let bound = registry.snapshot();
+        let mut registry = FunctionRegistry::builtins(|_| Ok(()))?;
+        let bound = registry.view().tables().clone();
         std::thread::scope(|scope| {
-            scope.spawn(|| registry.register(Arc::new(DummyTableFunction))).join().unwrap()
+            scope
+                .spawn(|| registry.register_table_definition(Arc::new(DummyTableFunction)))
+                .join()
+                .unwrap()
         })?;
         assert!(spellings(&bound).is_empty());
         assert_eq!(
-            spellings(&registry.snapshot()),
+            spellings(registry.view().tables()),
             ["dummy_alias", "dummy_alt", "dummy_scan"]
                 .map(|name| (name.to_owned(), "dummy_scan".to_owned()))
         );
@@ -418,21 +359,21 @@ mod tests {
 
     #[test]
     fn registry_registers_aliases_and_produces_immutable_snapshots() -> Result<()> {
-        let registry = TableFunctionRegistry::new();
-        assert_eq!(registry.version(), 0);
-        let empty = registry.snapshot();
+        let mut registry = FunctionRegistry::default();
+        assert_eq!(registry.view().version(), 0);
+        let empty = registry.view().tables().clone();
         assert!(empty.is_empty());
 
-        let id = registry.register(Arc::new(DummyTableFunction))?;
-        assert_eq!(registry.snapshot().id("DUMMY_ALT"), Some(id));
-        assert!(registry.register(Arc::new(DummyTableFunction)).is_err());
-        assert_eq!(registry.version(), 1);
-        assert!(registry.contains("dummy_scan"));
-        assert!(registry.contains("DUMMY_ALIAS"));
-        assert!(registry.contains("dummy_alt"));
+        let id = registry.register_table_definition(Arc::new(DummyTableFunction))?;
+        assert_eq!(registry.view().tables().clone().id("DUMMY_ALT"), Some(id));
+        assert!(registry.register_table_definition(Arc::new(DummyTableFunction)).is_err());
+        assert_eq!(registry.view().version(), 1);
+        assert!(registry.view().tables().contains("dummy_scan"));
+        assert!(registry.view().tables().contains("DUMMY_ALIAS"));
+        assert!(registry.view().tables().contains("dummy_alt"));
         assert!(empty.is_empty());
 
-        let snap = registry.snapshot();
+        let snap = registry.view().tables().clone();
         assert_eq!(snap.version(), 1);
         assert_eq!(snap.len(), 3);
         let tf = snap.get("dummy_alt").expect("alias registered");

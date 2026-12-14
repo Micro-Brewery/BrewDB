@@ -40,7 +40,6 @@ pub struct Parameters {
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: brew_functions::registry::FunctionView,
-    pub(crate) table_functions: brew_functions::table::TableFunctionView,
     pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
     pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
@@ -53,21 +52,6 @@ impl<'a> BindingContext<'a> {
         Self {
             parameters,
             functions: functions.into(),
-            table_functions: brew_functions::builtin_table_function_view(),
-            replacement_scans: Vec::new(),
-            expr_dispatcher: default_expr_dispatcher(),
-            bind_context: None,
-        }
-    }
-    pub(crate) fn with_tables(
-        parameters: &'a Parameters,
-        functions: impl Into<brew_functions::registry::FunctionView>,
-        table_functions: brew_functions::table::TableFunctionView,
-    ) -> Self {
-        Self {
-            parameters,
-            functions: functions.into(),
-            table_functions,
             replacement_scans: Vec::new(),
             expr_dispatcher: default_expr_dispatcher(),
             bind_context: None,

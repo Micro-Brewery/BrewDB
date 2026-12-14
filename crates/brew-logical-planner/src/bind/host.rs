@@ -2,8 +2,8 @@
 //! ([`BindEnv`]), and unified [`StatementBinder`] entry point.
 //!
 //! Decouples SQL binding from concrete database/engine structs by exposing every read-only
-//! dependency of the binder layer — catalog, session, scalar/aggregate/window [`FunctionView`],
-//! [`TableFunctionView`], [`SqlDialect`], and [`ScopedStatementDispatcher`] — behind one cohesive
+//! dependency of the binder layer — catalog, session, [`FunctionView`],
+//! [`SqlDialect`], and [`ScopedStatementDispatcher`] — behind one cohesive
 //! trait boundary.
 
 use std::fmt::Debug;
@@ -13,7 +13,7 @@ use brew_catalog::Catalog;
 use brew_common::session::IdentifierCase;
 use brew_common::{Error, Result, Session};
 use brew_functions::registry::FunctionView;
-use brew_functions::table::{ReplacementScan, TableFunctionView};
+use brew_functions::table::ReplacementScan;
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
@@ -72,13 +72,8 @@ pub trait BindContext: Debug + Send + Sync {
     /// Active session settings and language semantics.
     fn session(&self) -> &Session;
 
-    /// Lock-free snapshot of registered scalar, aggregate, and window functions.
+    /// Lock-free snapshot of registered expression and table functions.
     fn functions(&self) -> FunctionView;
-
-    /// Lock-free snapshot of registered table functions and external format readers.
-    fn table_functions(&self) -> TableFunctionView {
-        brew_functions::builtin_table_function_view()
-    }
 
     /// Registered replacement-scan hooks mapping unresolved table names to table functions.
     fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
@@ -125,7 +120,6 @@ pub struct BindEnv<'a> {
     catalog: &'a Catalog,
     session: &'a Session,
     functions: FunctionView,
-    table_functions: TableFunctionView,
     replacement_scans: Vec<Arc<dyn ReplacementScan>>,
     dialect: Option<&'a dyn SqlDialect>,
     dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
@@ -143,8 +137,7 @@ impl<'a> BindEnv<'a> {
         Self {
             catalog,
             session,
-            functions: FunctionView::default(),
-            table_functions: brew_functions::builtin_table_function_view(),
+            functions: FunctionView::standalone(),
             replacement_scans: Vec::new(),
             dialect: None,
             dispatcher: None,
@@ -154,17 +147,10 @@ impl<'a> BindEnv<'a> {
         }
     }
 
-    /// Attaches an explicit scalar/aggregate/window [`FunctionView`] snapshot.
+    /// Attaches an explicit [`FunctionView`] snapshot.
     #[must_use]
     pub fn with_functions(mut self, functions: FunctionView) -> Self {
         self.functions = functions;
-        self
-    }
-
-    /// Attaches an explicit [`TableFunctionView`] snapshot.
-    #[must_use]
-    pub fn with_table_functions(mut self, table_functions: TableFunctionView) -> Self {
-        self.table_functions = table_functions;
         self
     }
 
@@ -232,10 +218,6 @@ impl BindContext for BindEnv<'_> {
 
     fn functions(&self) -> FunctionView {
         self.functions.clone()
-    }
-
-    fn table_functions(&self) -> TableFunctionView {
-        self.table_functions.clone()
     }
 
     fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
@@ -306,14 +288,10 @@ impl<'a> StatementBinder<'a> {
         stmt: &dyn SqlStatement,
         parameters: &Parameters,
     ) -> Result<Bound> {
-        let context = BindingContext::with_tables(
-            parameters,
-            self.context.functions(),
-            self.context.table_functions(),
-        )
-        .with_replacement_scans(self.context.replacement_scans())
-        .with_expr_dispatcher(self.context.expr_dispatcher())
-        .with_bind_context(Some(self.context));
+        let context = BindingContext::new(parameters, self.context.functions())
+            .with_replacement_scans(self.context.replacement_scans())
+            .with_expr_dispatcher(self.context.expr_dispatcher())
+            .with_bind_context(Some(self.context));
         let mut req = BindRequest {
             catalog: self.context.catalog(),
             parameters: &context,
@@ -350,14 +328,10 @@ impl<'a> StatementBinder<'a> {
             [_] => return Err(Error::not_implemented("a statement that is not a query")),
             _ => return Err(Error::not_implemented("a script of more than one statement")),
         };
-        let context = BindingContext::with_tables(
-            parameters,
-            self.context.functions(),
-            self.context.table_functions(),
-        )
-        .with_replacement_scans(self.context.replacement_scans())
-        .with_expr_dispatcher(self.context.expr_dispatcher())
-        .with_bind_context(Some(self.context));
+        let context = BindingContext::new(parameters, self.context.functions())
+            .with_replacement_scans(self.context.replacement_scans())
+            .with_expr_dispatcher(self.context.expr_dispatcher())
+            .with_bind_context(Some(self.context));
         let mut binder =
             Binder::with_context(self.context.catalog(), &context, self.context.session());
         binder.outlined = self.context.outlined();

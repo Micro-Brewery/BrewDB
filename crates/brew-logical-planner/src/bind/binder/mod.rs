@@ -653,7 +653,7 @@ impl<'a> Binder<'a> {
     ) -> Self {
         let mut binder = Self::with(catalog, context.parameters, session);
         binder.functions = Some(context.functions.clone());
-        binder.table_functions = context.table_functions.clone();
+        binder.table_functions = context.functions.tables().clone();
         binder.replacement_scans = context.replacement_scans.clone();
         binder.expr_dispatcher = context.expr_dispatcher;
         binder.bind_context = context.bind_context;
@@ -677,7 +677,9 @@ impl<'a> Binder<'a> {
             catalog,
             parameters,
             functions: parameters.functions().cloned(),
-            table_functions: brew_functions::builtin_table_function_view(),
+            table_functions: parameters
+                .functions()
+                .map_or_else(brew_functions::builtin_table_function_view, |f| f.tables().clone()),
             replacement_scans: Vec::new(),
             expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
             bind_context: None,

@@ -5,9 +5,9 @@ mod metadata;
 use crate::scan::FileTableStorage;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_functions::TableFunction as Declaration;
+use brew_functions::registry::FunctionRegistry;
 use brew_functions::table::{
     NamedParameter, ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData,
-    TableFunctionRegistry,
 };
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{ScanRequest, TableScanner, TableStatistics};
@@ -180,15 +180,15 @@ impl TableFunction for Reader {
 ///
 /// # Errors
 /// Returns an error on conflicting declarations.
-pub fn register_builtins(registry: &TableFunctionRegistry) -> Result<()> {
+pub fn register_builtins(registry: &mut FunctionRegistry) -> Result<()> {
     for function in [Declaration::ReadParquet, Declaration::ReadCsv]
         .into_iter()
         .chain(Declaration::json_readers())
     {
-        registry.register(Arc::new(Reader(function)))?;
+        registry.register_table_definition(Arc::new(Reader(function)))?;
     }
     for function in Declaration::metadata_readers() {
-        registry.register(Arc::new(metadata::FileMetadataFunction(function)))?;
+        registry.register_table_definition(Arc::new(metadata::FileMetadataFunction(function)))?;
     }
     Ok(())
 }
@@ -219,13 +219,15 @@ mod tests {
 
     #[test]
     fn registers_builtin_formats() {
-        let tables = TableFunctionRegistry::new();
-        register_builtins(&tables).unwrap();
+        let mut registry = FunctionRegistry::default();
+        register_builtins(&mut registry).unwrap();
+        let view = registry.view();
+        let tables = view.tables();
         assert!(tables.get("read_parquet").is_some());
         assert!(tables.get("parquet_scan").is_some());
         assert!(tables.get("read_csv").is_some());
         assert!(tables.get("read_csv_auto").is_some());
-        let snapshot = tables.snapshot();
+        let snapshot = tables.clone();
         assert!(snapshot.contains("parquet_scan"));
         assert!(snapshot.contains("read_csv_auto"));
     }
@@ -235,8 +237,10 @@ mod tests {
         let path = temp_path("rows.json");
         std::fs::write(&path, "{ \"id\": 1, \"v\": 7 }\n{ \"id\": 2, \"v\": 8 }\n")
             .map_err(|e| Error::io(e.to_string()))?;
-        let tables = TableFunctionRegistry::new();
-        register_builtins(&tables)?;
+        let mut registry = FunctionRegistry::default();
+        register_builtins(&mut registry)?;
+        let view = registry.view();
+        let tables = view.tables();
         let reader = tables.get("read_ndjson_auto").unwrap();
         let bound = reader.bind(&TableFunctionArgs {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],

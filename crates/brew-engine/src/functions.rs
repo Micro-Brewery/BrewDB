@@ -1,12 +1,12 @@
 //! Assemble the instance registry without importing concrete file readers into brew-functions.
 
 use brew_common::Result;
-use brew_functions::registry::FunctionSet;
+use brew_functions::registry::FunctionRegistry;
 
-pub(crate) fn builtins() -> Result<FunctionSet> {
+pub(crate) fn builtins() -> Result<FunctionRegistry> {
     #[cfg(test)]
-    let functions = FunctionSet::builtins(brew_storage_file::register_builtins);
+    let functions = FunctionRegistry::builtins(brew_storage_file::register_builtins);
     #[cfg(not(test))]
-    let functions = FunctionSet::builtins(|_| Ok(()));
+    let functions = FunctionRegistry::builtins(|_| Ok(()));
     functions
 }

@@ -1,6 +1,8 @@
 //! Immutable views and overload selection for expression functions.
 use super::{AggregateFunctionFactory, ScalarFunctionFactory, WindowFunctionFactory};
+use crate::table::{TableFunction, TableFunctionView, TableRegistration};
 use brew_common::{Error, LogicalType, Result};
+use brew_expr::function::FunctionId;
 use brew_expr::function::{
     AggregateFunction, BoundFunction, FunctionDescriptor, FunctionImplementation, FunctionKind,
     Nullability, Registration, ScalarFunction, Signature, WindowFunction,
@@ -160,6 +162,7 @@ impl<T> Registry<T> {
 /// Engine-owned function registry and binder-visible read-only view.
 #[derive(Debug, Default)]
 pub struct FunctionRegistry {
+    tables: TableFunctionView,
     exact: Registry<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<ScalarFactory>>>,
     aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
@@ -179,6 +182,7 @@ type WindowFactory = Factory<dyn WindowFunctionFactory>;
 /// Snapshot of exact overloads and final-signature factories. Binding is never a row operation.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionView {
+    tables: TableFunctionView,
     exact: RegistryView<FunctionImplementation>,
     factories: Arc<BTreeMap<String, Arc<ScalarFactory>>>,
     aggregates: Arc<BTreeMap<String, Arc<AggregateFactory>>>,
@@ -188,6 +192,7 @@ pub struct FunctionView {
 impl PartialEq for FunctionView {
     fn eq(&self, other: &Self) -> bool {
         self.version == other.version
+            && self.tables == other.tables
             && self.exact == other.exact
             && Arc::ptr_eq(&self.factories, &other.factories)
             && Arc::ptr_eq(&self.aggregates, &other.aggregates)
@@ -195,6 +200,18 @@ impl PartialEq for FunctionView {
     }
 }
 impl FunctionView {
+    /// Table declarations and formats from this same statement snapshot.
+    #[must_use]
+    pub fn tables(&self) -> &TableFunctionView {
+        &self.tables
+    }
+
+    /// Table builtins for standalone binding without any expression extensions.
+    #[must_use]
+    pub fn standalone() -> Self {
+        Self { tables: crate::builtin_table_function_view(), ..Self::default() }
+    }
+
     /// Fallible family assembly shared by standalone binder views. The cached view owns no session.
     pub fn builtin(
         slot: &std::sync::OnceLock<Self>,
@@ -437,6 +454,7 @@ impl From<RegistryView<FunctionImplementation>> for FunctionView {
     fn from(exact: RegistryView<FunctionImplementation>) -> Self {
         let version = exact.version();
         Self {
+            tables: TableFunctionView::default(),
             exact,
             factories: Arc::default(),
             aggregates: Arc::default(),
@@ -446,19 +464,44 @@ impl From<RegistryView<FunctionImplementation>> for FunctionView {
     }
 }
 impl FunctionRegistry {
-    /// Publish a separately typed family under the same plan-cache version.
-    /// The caller holds the instance lock across both registry updates.
-    ///
-    /// # Errors
-    /// Version exhaustion or a rejected registration leaves the version unchanged.
-    pub fn register_family<T>(&mut self, publish: impl FnOnce() -> Result<T>) -> Result<T> {
+    /// Assemble all function families privately before publishing an instance.
+    pub fn builtins(register_external: fn(&mut Self) -> Result<()>) -> Result<Self> {
+        let mut functions = Self::default();
+        super::register_expressions(&mut functions)?;
+        crate::register_builtin_table_functions(&mut functions)?;
+        register_external(&mut functions)?;
+        functions.declare_tables()?;
+        Ok(functions)
+    }
+
+    /// Keep the caller's registered readers for a private mirror loader.
+    pub fn with_table_snapshot(tables: TableFunctionView) -> Result<Self> {
+        let mut functions = Self { tables, ..Self::default() };
+        super::register_expressions(&mut functions)?;
+        Ok(functions)
+    }
+
+    pub(crate) fn declare_tables(&mut self) -> Result<()> {
+        crate::table::declare_tables(&mut self.tables)
+    }
+
+    /// Capture any implementation-supplied names before publishing them.
+    pub fn register_table_definition(
+        &mut self,
+        function: Arc<dyn TableFunction>,
+    ) -> Result<FunctionId> {
+        self.register_table(TableRegistration::new(function)?)
+    }
+
+    /// Publish aliases and format keys under the same plan-cache version as expression calls.
+    pub fn register_table(&mut self, registration: TableRegistration) -> Result<FunctionId> {
         let version = self
             .version
             .checked_add(1)
             .ok_or_else(|| Error::internal("registry version exhausted"))?;
-        let result = publish()?;
+        let id = self.tables.install(registration)?;
         self.version = version;
-        Ok(result)
+        Ok(id)
     }
 
     fn advance(&mut self) -> Result<()> {
@@ -586,6 +629,7 @@ impl FunctionRegistry {
     #[must_use]
     pub fn view(&self) -> FunctionView {
         FunctionView {
+            tables: self.tables.clone(),
             exact: self.exact.view(),
             factories: self.factories.clone(),
             aggregates: self.aggregates.clone(),

@@ -8,9 +8,7 @@ use std::sync::Arc;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Result, Session, Span, Value};
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
-use brew_functions::table::{
-    TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
-};
+use brew_functions::table::{TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew_logical_planner::bind::{
     BindContext, BindDispatchContext, BindEnv, BindRequest, Bound, ExprBindContext, ExprBinderRule,
     Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
@@ -148,10 +146,8 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
 fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result<()> {
     let catalog = Catalog::new();
     let session = Session::new();
-    let functions = brew_functions::builtin_function_view()?;
-    let tables = TableFunctionRegistry::new();
-    brew_functions::register_builtin_table_functions(&tables)?;
-    tables.register(Arc::new(HostCustomTable))?;
+    let mut functions = brew_functions::registry::FunctionRegistry::builtins(|_| Ok(()))?;
+    functions.register_table_definition(Arc::new(HostCustomTable))?;
 
     let mut dispatcher: ScopedStatementDispatcher<BindDispatchContext, Bound> =
         new_statement_dispatcher();
@@ -159,14 +155,13 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
 
     let dialect = brew_parser_duckdb::DuckDbDialect::new();
     let env = BindEnv::new(&catalog, &session)
-        .with_functions(functions)
-        .with_table_functions(tables.snapshot())
+        .with_functions(functions.view())
         .with_dialect(&dialect)
         .with_dispatcher(&dispatcher);
 
     let dyn_ctx: &dyn BindContext = &env;
-    assert!(dyn_ctx.table_functions().contains("host_custom_table"));
-    assert!(dyn_ctx.table_functions().contains("range"));
+    assert!(dyn_ctx.functions().tables().contains("host_custom_table"));
+    assert!(dyn_ctx.functions().tables().contains("range"));
     assert_eq!(dyn_ctx.dialect().name(), "duckdb");
 
     let binder = StatementBinder::new(dyn_ctx);
