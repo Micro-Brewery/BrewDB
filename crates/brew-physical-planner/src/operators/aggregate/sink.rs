@@ -11253,7 +11253,7 @@ mod tests {
     #[test]
     fn a_filtered_sorted_key_closes_its_runs_with_their_extremes() {
         let plan = parsed(
-            "AggregateSink #1 groups=[#0.0::INTEGER] aggregates=[min(#0.0::INTEGER)::INTEGER, \
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.0::INTEGER)::INTEGER, \
              max(#0.0::INTEGER)::INTEGER, count_star()::BIGINT]",
         );
         let (aggregate, _out) = aggregate(&plan);
