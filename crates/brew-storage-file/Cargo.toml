@@ -1,0 +1,23 @@
+[package]
+name = "brew-storage-file"
+description = "File-backed storage, SQL table functions and COPY targets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-formats.workspace = true
+brew-functions.workspace = true
+brew-storage.workspace = true
+brew-vector.workspace = true
+
+[lints]
+workspace = true

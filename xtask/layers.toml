@@ -22,6 +22,7 @@ brew-catalog = 1
 brew-pgwire = 1
 
 # Data representation, expressions, and dialects.
+brew-arrow = 2
 brew-pgtypes = 2
 brew-parser-duckdb = 2
 brew-parser-pg = 3
@@ -37,6 +38,7 @@ brew-pipeline = 3
 # Storage implementations, file formats, and virtual system metadata tables.
 brew-storage-cask = 4
 brew-formats = 4
+brew-storage-file = 5
 brew-system-tables = 4
 
 # Planning and execution.
@@ -56,6 +58,7 @@ brew-protocol-pg = 20
 
 [roles]
 brew-common = foundation
+brew-arrow = core
 brew-io = core
 brew-vector = core
 brew-parser = core
@@ -76,6 +79,7 @@ brew-pgtypes = core
 
 brew-storage-cask = storage-impl
 brew-formats = format-impl
+brew-storage-file = file-storage
 brew-system-tables = core
 
 brew-engine = assembly
@@ -91,14 +95,15 @@ brew-protocol-pg = protocol
 [forbid_roles]
 # Core engine crates must depend only on core abstractions, never concrete dialects,
 # concrete storage engines, file formats, or wire protocols.
-core = dialect, storage-impl, format-impl, protocol
+core = dialect, storage-impl, format-impl, file-storage, protocol
 # Dialect crates must stay mutually isolated.
-dialect = dialect, storage-impl, format-impl, protocol
+dialect = dialect, storage-impl, format-impl, file-storage, protocol
 # Storage implementations and external file formats must stay mutually isolated and dialect-free.
-storage-impl = dialect, format-impl, protocol
-format-impl = dialect, storage-impl, protocol
+storage-impl = dialect, format-impl, file-storage, protocol
+format-impl = dialect, storage-impl, file-storage, protocol
+file-storage = dialect, storage-impl, protocol
 # User-facing surfaces (`brew-cli`, `brew-ffi`, `brew-server`) must go through `brew` / `brew-common`.
-surface = core, dialect, storage-impl, format-impl, assembly, protocol
+surface = core, dialect, storage-impl, format-impl, file-storage, assembly, protocol
 
 [forbid_edges]
 # Core internal boundary inversions, dead/concrete facade leaks, and brew-pgtypes containment.
@@ -116,7 +121,7 @@ brew-pgtypes = brew-vector
 brew-physical-planner = brew-pgtypes
 brew-exec-vectorized = brew-parser, brew-catalog, brew-pgtypes
 brew-exec-compiled = brew-catalog, brew-logical-planner, brew-pgtypes
-brew-engine = brew-pgtypes, brew-storage-cask
+brew-engine = brew-pgtypes, brew-storage-cask, brew-storage-file
 brew = brew-parser, brew-parser-duckdb, brew-pgtypes, brew-formats, brew-exec-compiled, brew-logical-planner
 brew-protocol-pg = brew-functions
 

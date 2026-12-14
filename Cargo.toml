@@ -60,6 +60,7 @@ libm = "0.2.16"
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["v2", "no_thp"] }
 memchr = "2.7.6"
 brew = { version = "=0.10.16", path = "crates/brew" }
+brew-arrow = { version = "=0.10.16", path = "crates/brew-arrow" }
 brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
 brew-logical-planner = { version = "=0.10.16", path = "crates/brew-logical-planner" }
 brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
@@ -82,6 +83,7 @@ brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
 brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }
 brew-server = { version = "=0.10.16", path = "crates/brew-server", default-features = false }
 brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
+brew-storage-file = { version = "=0.10.16", path = "crates/brew-storage-file" }
 brew-storage-cask = { version = "=0.10.16", path = "crates/brew-storage-cask" }
 brew-system-tables = { version = "=0.10.16", path = "crates/brew-system-tables" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }

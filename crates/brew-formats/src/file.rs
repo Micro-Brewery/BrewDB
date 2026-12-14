@@ -23,6 +23,13 @@
 //!
 //!
 
+mod codec;
+
+pub use codec::{
+    CSV, CsvFormat, FileFormat, FileReader, FileWriter, JSON, JsonFormat, PARQUET, ParquetFormat,
+    ReadOptions, for_write,
+};
+
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::Path;
@@ -859,35 +866,35 @@ pub struct DefaultFormatInspector;
 
 impl FormatInspector for DefaultFormatInspector {
     fn parquet_metadata_fields(&self, kind: ParquetMetadataKind) -> Vec<Field> {
-        metadata_table(kind).fields()
+        PARQUET.parquet_metadata_fields(kind)
     }
 
     fn parquet_file_fields(&self, path: &str) -> Result<Vec<Field>> {
-        Ok(open_parquet(path)?.fields())
+        PARQUET.parquet_file_fields(path)
     }
 
     fn parquet_footers(&self, paths: &[String]) -> Result<Footers> {
-        parquet_footers(paths)
+        PARQUET.parquet_footers(paths)
     }
 
     fn parquet_outline(&self, path: &str) -> Result<Footers> {
-        parquet_outline(path)
+        PARQUET.parquet_outline(path)
     }
 
     fn csv_given(&self, options: &[(&str, Value)]) -> Result<Given> {
-        csv_given(options)
+        CSV.csv_given(options)
     }
 
     fn csv_fields(&self, paths: &[String], given: Given) -> Result<(Vec<Field>, usize)> {
-        csv_fields(paths, given)
+        CSV.csv_fields(paths, given)
     }
 
     fn csv_file_fields(&self, path: &str, given: Given) -> Result<Vec<Field>> {
-        Ok(open_csv(path, given)?.fields())
+        CSV.csv_file_fields(path, given)
     }
 
     fn csv_file_empty(&self, path: &str, given: Given) -> Result<bool> {
-        Ok(open_csv(path, given)?.empty())
+        CSV.csv_file_empty(path, given)
     }
 
     fn csv_candidates(
@@ -895,7 +902,7 @@ impl FormatInspector for DefaultFormatInspector {
         value: &Value,
         read: &mut dyn FnMut(&str) -> Result<LogicalType>,
     ) -> Result<Vec<LogicalType>> {
-        csv_candidates(value, read)
+        CSV.csv_candidates(value, read)
     }
 
     fn extras(
@@ -912,25 +919,19 @@ impl FormatInspector for DefaultFormatInspector {
     }
 
     fn json_text(&self, path: &str, compression: FileCompression) -> Result<String> {
-        let compression = match compression {
-            FileCompression::Auto => scan::Compression::Auto,
-            FileCompression::None => scan::Compression::None,
-            FileCompression::Gzip => scan::Compression::Gzip,
-            FileCompression::Zstd => scan::Compression::Zstd,
-        };
-        json_text(path, compression)
+        JSON.json_text(path, compression)
     }
 
     fn open_parquet_reader(&self, path: &str) -> Result<Box<dyn ParquetFileReader>> {
-        Ok(Box::new(open_parquet(path)?))
+        PARQUET.open_parquet_reader(path)
     }
 
     fn open_csv_reader(&self, path: &str, given: Given) -> Result<Box<dyn CsvFileReader>> {
-        Ok(Box::new(open_csv(path, given)?))
+        CSV.open_csv_reader(path, given)
     }
 
     fn csv_split_size(&self) -> u64 {
-        crate::csv::split::size()
+        CSV.csv_split_size()
     }
 
     fn csv_check_agreement(
@@ -940,11 +941,7 @@ impl FormatInspector for DefaultFormatInspector {
         wanted: &[Field],
         held: &[Field],
     ) -> Result<()> {
-        let found = crate::csv::disagreements(wanted, held);
-        if !found.is_empty() {
-            return Err(crate::csv::mismatch(first, path, &found));
-        }
-        Ok(())
+        CSV.csv_check_agreement(first, path, wanted, held)
     }
 
     fn hive_partitions(&self, path: &str) -> BTreeMap<String, String> {
@@ -961,29 +958,7 @@ impl FormatInspector for DefaultFormatInspector {
         paths: &[String],
         time_zone: SessionTimeZone,
     ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
-        let table = metadata_table(kind);
-        let mut rows = Vec::new();
-        for path in paths {
-            let footer = parquet_footer(path)?;
-            if table != MetadataTable::Full {
-                rows.extend(printed_metadata_rows(table, &footer, path, time_zone)?);
-                continue;
-            }
-            let mut row = Vec::with_capacity(MetadataTable::PARTS.len());
-            for part in MetadataTable::PARTS {
-                let fields = part.fields();
-                let values = printed_metadata_rows(part, &footer, path, time_zone)?
-                    .into_iter()
-                    .map(|values| {
-                        let names = fields.iter().map(|field| field.name.clone());
-                        Value::Struct(names.zip(values).collect())
-                    })
-                    .collect();
-                row.push(Value::List { element: LogicalType::Struct(fields), values });
-            }
-            rows.push(row);
-        }
-        Ok((table.fields(), rows))
+        PARQUET.parquet_metadata_rows(kind, paths, time_zone)
     }
 
     fn parquet_bloom_probe(
@@ -993,39 +968,7 @@ impl FormatInspector for DefaultFormatInspector {
         probe: &Value,
         time_zone: SessionTimeZone,
     ) -> Result<Vec<Vec<Value>>> {
-        let held = Vector::from_values(probe.logical_type(), std::slice::from_ref(probe))?;
-        let mut rows = Vec::new();
-        for path in paths {
-            let footer = parquet_footer(path)?;
-            let Some((at, ty, group)) = footer.probe_column(column)? else {
-                return Err(Error::invalid_input(format!("Column {column} not found in {path}")));
-            };
-            if is_nested_type(&ty)
-                && !is_nested_type(&probe.logical_type())
-                && !matches!(probe, Value::Varchar(_))
-            {
-                return Err(Error::invalid_input(format!(
-                    "Failed to cast value: Unimplemented type for cast ({} -> {ty})",
-                    probe.logical_type()
-                )));
-            }
-            let value = cast_in_time_zone(&held, &ty, false, Some(time_zone))
-                .map_err(|error| {
-                    Error::invalid_input(format!("Failed to cast value: {}", error.message()))
-                })?
-                .value_at(0);
-            let value = if group { Value::Null } else { value };
-            let excludes = parquet_bloom_excludes(path, &footer, at, &value)?;
-            for (group, excludes) in excludes.into_iter().enumerate() {
-                let group = i64::try_from(group).unwrap_or(i64::MAX);
-                rows.push(vec![
-                    Value::Varchar(path.clone()),
-                    Value::BigInt(group),
-                    Value::Boolean(excludes),
-                ]);
-            }
-        }
-        Ok(rows)
+        PARQUET.parquet_bloom_probe(paths, column, probe, time_zone)
     }
 
     fn open_writer(
@@ -1035,20 +978,7 @@ impl FormatInspector for DefaultFormatInspector {
         options: &CopyFormatOptions,
         time_zone: SessionTimeZone,
     ) -> Result<Box<dyn FormatWriter>> {
-        let file = std::fs::File::create(path)
-            .map_err(|error| Error::io(format!("Cannot open file \"{path}\": {error}")))?;
-        let out = std::io::BufWriter::new(file);
-        match options {
-            CopyFormatOptions::Csv(csv_options) => {
-                Ok(Box::new(crate::csv::Writer::new(out, fields, csv_options.clone(), time_zone)?))
-            }
-            CopyFormatOptions::Json(json_options) => {
-                Ok(Box::new(crate::json::Writer::new(out, fields, json_options, time_zone)?))
-            }
-            CopyFormatOptions::Parquet(parquet_options) => Ok(Box::new(
-                crate::parquet::ParquetFormatWriter::new(out, fields, parquet_options)?,
-            )),
-        }
+        for_write(options).open_writer(path, fields, options, time_zone)
     }
 
     fn hive_encode_segment(&self, text: &str) -> String {

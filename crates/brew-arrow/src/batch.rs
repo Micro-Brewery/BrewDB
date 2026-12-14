@@ -8,8 +8,8 @@
 use brew_common::{Error, Result};
 use brew_vector::Chunk;
 
-use crate::arrow::array::Array;
-use crate::arrow::types::{Field, Schema};
+use crate::array::Array;
+use crate::types::{Field, Schema};
 
 /// A batch of rows, as Arrow columns.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +107,7 @@ mod tests {
     use brew_vector::{Chunk, Vector};
 
     use super::RecordBatch;
-    use crate::arrow::types::{DataType, Field, Schema};
+    use crate::types::{DataType, Field, Schema};
 
     fn chunk() -> Chunk {
         let ids = Vector::from_values(
