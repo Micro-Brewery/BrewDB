@@ -101,9 +101,7 @@ impl AggregateOptions {
             || (self.order.is_empty() && self.arguments != signature.arguments.len())
             || self.order.iter().any(|key| key.column >= signature.arguments.len())
         {
-            return Err(Error::internal(
-                "aggregate options reference a missing argument",
-            ));
+            return Err(Error::internal("aggregate options reference a missing argument"));
         }
         Ok(())
     }

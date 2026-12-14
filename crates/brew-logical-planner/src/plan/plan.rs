@@ -64,7 +64,7 @@ pub struct Plan {
     bound_table_functions: BTreeMap<u32, BoundTableScan>,
     pub(crate) catalog_requests: BTreeMap<u32, CatalogRequest>,
     /// Only retained by statements that read the function catalog.
-    pub table_function_catalog: Option<brew_functions::table_function::TableFunctionView>,
+    pub table_function_catalog: Option<brew_functions::table::TableFunctionView>,
     root: NodeRef,
     /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
     /// kept beside the pure relational IR pools.

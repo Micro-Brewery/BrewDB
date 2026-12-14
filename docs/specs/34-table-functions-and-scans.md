@@ -63,7 +63,7 @@ A committed reader can supply stable ordinals, dictionary counts and exact aggre
 
 ## Migration and tests
 
-Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal users of `brew_storage::table_function` migrate to `brew_functions::table_function`. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
+Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal callers use `brew_functions::table` for contracts, bindings and scans. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
 
 Implement `create_scanner` on both `TableStorage` and `TableFunction`. Storage engines receive the transaction snapshot. Table functions receive their bind data. Both take a `ScanRequest` and return a `TableScanner` whose local cursors report `ScanStatus`. Import these types from `brew_storage::table_scanner` or, for embedding extensions, `brew::functions`.
 

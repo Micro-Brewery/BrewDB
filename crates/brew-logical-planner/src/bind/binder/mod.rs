@@ -443,8 +443,8 @@ pub(crate) struct Binder<'a> {
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: Option<brew_functions::registry::FunctionView>,
-    pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
+    pub(crate) table_functions: brew_functions::table::TableFunctionView,
+    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
     pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// Optional bind context for read-only storage metadata/statistics lookup.
@@ -488,10 +488,8 @@ pub(crate) struct Binder<'a> {
     /// string literal in the `VALUES` right under it is read by the input function of that type.
     pub(crate) insert_inputs: Option<Vec<u32>>,
     /// COPY FROM resolves its default reader independently of SQL function names.
-    pub(crate) copy_reader: Option<(
-        brew_expr::function::FunctionId,
-        Arc<dyn brew_functions::table_function::TableFunction>,
-    )>,
+    pub(crate) copy_reader:
+        Option<(brew_expr::function::FunctionId, Arc<dyn brew_functions::table::TableFunction>)>,
     /// Destination columns in source order, for readers that can use type hints.
     pub(crate) copy_into: Option<Vec<Field>>,
     /// Whether a `DEFAULT` binds as a null that the statement replaces afterwards, which is what an

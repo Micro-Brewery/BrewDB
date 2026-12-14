@@ -5,9 +5,9 @@ mod metadata;
 use crate::scan::FileTableStorage;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_functions::TableFunction as Declaration;
-use brew_functions::table::NamedParameter;
-use brew_functions::table_function::{
-    ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
+use brew_functions::table::{
+    NamedParameter, ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData,
+    TableFunctionRegistry,
 };
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{ScanRequest, TableScanner, TableStatistics};
@@ -106,7 +106,7 @@ impl TableFunction for Reader {
     }
     fn bind_write(
         &self,
-        args: &brew_functions::table_function::WriteBindArgs<'_>,
+        args: &brew_functions::table::WriteBindArgs<'_>,
     ) -> Result<Arc<dyn TableStorage>> {
         crate::write::bind_write(self.format_keys(), args)
     }

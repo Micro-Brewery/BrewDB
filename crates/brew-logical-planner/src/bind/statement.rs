@@ -654,7 +654,7 @@ impl<'a> BindRequest<'a> {
 
     /// Returns the immutable table-function snapshot attached to this binding request.
     #[must_use]
-    pub fn table_functions(&self) -> &'a brew_functions::table_function::TableFunctionView {
+    pub fn table_functions(&self) -> &'a brew_functions::table::TableFunctionView {
         &self.parameters.table_functions
     }
 }

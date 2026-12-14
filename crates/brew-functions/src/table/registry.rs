@@ -312,7 +312,7 @@ mod tests {
     use brew_storage::engine::{TableStorage, TxnContext};
     use brew_storage::table_scanner::{ScanRequest, TableScanner};
 
-    use crate::table_function::{
+    use crate::table::{
         TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData, TableFunctionStorage,
     };
 

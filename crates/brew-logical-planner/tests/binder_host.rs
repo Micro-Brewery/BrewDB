@@ -8,7 +8,7 @@ use std::sync::Arc;
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Result, Session, Span, Value};
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
-use brew_functions::table_function::{
+use brew_functions::table::{
     TableFunction, TableFunctionArgs, TableFunctionBindData, TableFunctionRegistry,
 };
 use brew_logical_planner::bind::{

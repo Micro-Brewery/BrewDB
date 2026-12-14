@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use brew_common::{Field, LogicalType, Result, Session, Value};
 use brew_functions::registry::FunctionSet;
-use brew_functions::table_function::{
+use brew_functions::table::{
     ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindContext,
     TableFunctionRegistry, TableRegistration, WriteBindArgs, WriteOption,
 };

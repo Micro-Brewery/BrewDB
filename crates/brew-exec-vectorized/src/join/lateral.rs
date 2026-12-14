@@ -26,7 +26,7 @@ use brew_pipeline::Stream;
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;
-use brew_functions::table_functions::series_steps;
+use brew_functions::table::series_steps;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.

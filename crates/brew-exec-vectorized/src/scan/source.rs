@@ -19,7 +19,7 @@ use brew_common::metrics::Counters;
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::stage::{self, Stage};
 use brew_common::{Error, Field, LogicalType, PlanErrors, Result, Session, Value};
-use brew_functions::table_functions::{SeriesBindData, SeriesTableScanner};
+use brew_functions::table::{SeriesBindData, SeriesTableScanner};
 use brew_functions::{FILE_ROW_NUMBER, TableFunction};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,

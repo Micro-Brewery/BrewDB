@@ -9,7 +9,6 @@ pub mod entrycatalog;
 pub mod evaluation;
 pub mod functioncatalog;
 pub use brew_common::implicit;
-mod file_metadata;
 pub mod kernels;
 pub mod nested;
 pub mod pragmacatalog;
@@ -19,8 +18,6 @@ pub mod scalar;
 pub mod settingcatalog;
 pub mod signature;
 pub mod table;
-pub mod table_function;
-pub mod table_functions;
 pub mod typecatalog;
 pub mod window;
 
@@ -33,10 +30,7 @@ pub use functioncatalog::{
     CONSISTENT, FUNCTION_CATALOG, FUNCTION_SCHEMA, FunctionEntry, function_entries, function_fields,
 };
 pub use pragmacatalog::{PRAGMAS, PragmaEntry, pragma_named};
-pub use registry::{
-    builtin_function_view, builtin_table_function_view, register_all_functions,
-    register_builtin_table_functions,
-};
+pub use registry::{builtin_function_view, register_all_functions};
 pub use settingcatalog::{
     Behaviour, GLOBAL, Kept, LOCAL, SETTINGS, SettingEntry, UNLISTED, UNSET, every_setting, kept,
     setting_fields, setting_named, unknown_enum_value, unknown_setting,
@@ -46,12 +40,13 @@ pub use signature::{
     part_type, resolve,
 };
 pub use table::{
-    Columns, FILE_ROW_NUMBER, ResolvedTable, TableFunction, codec_metric_fields, content_fields,
-    database_size_fields, device_card_fields, dialect_fields, extension_fields,
-    grammar_extension_fields, json_walk_fields, keyword_categories, keyword_fields, link_fields,
-    optimizer_fields, platform_fields, prepared_statement_fields, resolve_pragma, resolve_table,
-    series, series_length, statement_metric_fields, strategy_fields, user_agent_fields,
-    variable_fields, version_fields, write_metric_fields,
+    Builtin as TableFunction, Columns, FILE_ROW_NUMBER, ResolvedTable, builtin_table_function_view,
+    codec_metric_fields, content_fields, database_size_fields, device_card_fields, dialect_fields,
+    extension_fields, grammar_extension_fields, json_walk_fields, keyword_categories,
+    keyword_fields, link_fields, optimizer_fields, platform_fields, prepared_statement_fields,
+    register_builtin_table_functions, resolve_pragma, resolve_table, series, series_length,
+    statement_metric_fields, strategy_fields, user_agent_fields, variable_fields, version_fields,
+    write_metric_fields,
 };
 pub use typecatalog::{
     Signature, TYPE_NAMES, TypeEntry, representative, sort_key, type_category, type_fields,

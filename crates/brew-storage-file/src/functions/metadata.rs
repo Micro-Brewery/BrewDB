@@ -6,10 +6,9 @@ use std::time::UNIX_EPOCH;
 
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_formats::file::PARQUET;
-use brew_functions::table::NamedParameter;
-use brew_functions::table_function::{
-    TableFunction as Function, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData,
-    TableFunctionStorage,
+use brew_functions::table::{
+    NamedParameter, TableFunction as Function, TableFunctionArgs, TableFunctionBindContext,
+    TableFunctionBindData, TableFunctionStorage,
 };
 use brew_functions::{Columns, TableFunction};
 use brew_storage::engine::TableStorage;
@@ -288,12 +287,9 @@ impl Function for FileMetadataFunction {
             .downcast_ref::<FileMetadata>()
             .filter(|v| v.name == self.0.name())
             .ok_or_else(|| Error::internal("mismatched file metadata binding"))?;
-        brew_functions::table_functions::metadata_scan(
-            held.name,
-            held.schema(),
-            request,
-            |wanted| held.rows(self.0, wanted),
-        )
+        brew_functions::table::metadata_scan(held.name, held.schema(), request, |wanted| {
+            held.rows(self.0, wanted)
+        })
     }
 }
 

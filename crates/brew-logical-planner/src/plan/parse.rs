@@ -36,7 +36,7 @@ impl Plan {
     /// Rejects malformed plans, missing implementations and incompatible projected fields.
     pub fn parse_with_table_functions(
         text: &str,
-        functions: &brew_functions::table_function::TableFunctionView,
+        functions: &brew_functions::table::TableFunctionView,
         zone: brew_common::SessionTimeZone,
     ) -> Result<Self> {
         let mut plan = Self::parse(text)?;

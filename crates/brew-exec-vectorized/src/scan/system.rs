@@ -63,7 +63,7 @@ impl Metadata {
             positions.push(position);
         }
         let schema = Schema::numbered(wanted, index);
-        let chunks = brew_functions::table_functions::metadata_chunks(name, all, rows, &positions)?;
+        let chunks = brew_functions::table::metadata_chunks(name, all, rows, &positions)?;
         let handout = Handout::new(chunks.len());
         Ok(Self { schema, chunks, handout })
     }

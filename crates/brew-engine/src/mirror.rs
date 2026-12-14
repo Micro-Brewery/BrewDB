@@ -138,7 +138,7 @@ fn build(
     config: Config,
     directory: &Path,
     mirror: &Path,
-    tables: brew_functions::table_function::TableFunctionView,
+    tables: brew_functions::table::TableFunctionView,
 ) -> Result<()> {
     std::fs::create_dir_all(directory).map_err(|error| {
         Error::io(format!("could not make the mirror directory {}: {error}", directory.display()))

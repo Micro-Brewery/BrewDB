@@ -2,7 +2,7 @@
 use super::field_ids;
 use super::partition::{self, Partitioned};
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_functions::table_function::{WriteBindArgs, WriteOption, Written};
+use brew_functions::table::{WriteBindArgs, WriteOption, Written};
 use brew_storage::format::{
     CopyFormatOptions, CsvWriteOptions, JsonWriteOptions, ParquetWriteOptions,
 };

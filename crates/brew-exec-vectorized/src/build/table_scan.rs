@@ -131,7 +131,7 @@ pub(super) fn try_prepare<'a>(
                 let columns = request.columns.iter().copied().map(Some).collect();
                 let invocation;
                 let storage = if let Some(args) = arguments {
-                    use brew_functions::table_function::{
+                    use brew_functions::table::{
                         TableFunctionArgs, TableFunctionBindContext, TableFunctionStorage,
                     };
                     let function = storage

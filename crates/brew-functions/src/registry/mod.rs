@@ -6,7 +6,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::table_function::{TableFunctionRegistry, TableFunctionView, TableRegistration};
+use crate::table::{
+    TableFunctionRegistry, TableFunctionView, TableRegistration, declare_tables,
+    register_builtin_table_functions,
+};
 use brew_common::Result;
 mod declaration;
 mod expression;
@@ -80,11 +83,6 @@ impl FunctionSet {
     }
 }
 
-use crate::table_functions::{
-    DuckdbFunctionsTableFunction, DuckdbKeywordsTableFunction, DuckdbTypesTableFunction,
-    GenerateSeriesTableFunction, RangeTableFunction,
-};
-
 /// Registers all built-in scalar, nested, aggregate, and window functions into `registry`,
 /// resolving text/nested overload ownership and supplying collection aggregate support.
 ///
@@ -119,46 +117,4 @@ pub fn register_all_functions(registry: &mut FunctionRegistry) -> Result<()> {
 pub fn builtin_function_view() -> Result<FunctionView> {
     static BUILTIN: OnceLock<FunctionView> = OnceLock::new();
     FunctionView::builtin(&BUILTIN, register_all_functions)
-}
-
-/// Registers all pure in-memory built-in [`crate::table_function::TableFunction`]
-/// implementations (`range`, `generate_series`, `duckdb_keywords`, `duckdb_functions`,
-/// `duckdb_types`) into `registry`.
-///
-/// External file-format table functions (`read_parquet`, `read_csv`) are registered separately by
-/// `brew-formats::register_builtins`.
-///
-/// # Errors
-/// Returns a registration error on a conflicting builtin.
-pub fn register_builtin_table_functions(registry: &TableFunctionRegistry) -> Result<()> {
-    registry.register(Arc::new(RangeTableFunction))?;
-    registry.register(Arc::new(GenerateSeriesTableFunction))?;
-    registry.register(Arc::new(DuckdbKeywordsTableFunction))?;
-    registry.register(Arc::new(DuckdbFunctionsTableFunction))?;
-    registry.register(Arc::new(DuckdbTypesTableFunction))?;
-    Ok(())
-}
-
-/// Returns a cached, lock-free [`TableFunctionView`] containing all pure built-in table functions.
-///
-/// # Panics
-/// Panics if built-in SQL declarations contain conflicting names or aliases.
-#[must_use]
-pub fn builtin_table_function_view() -> TableFunctionView {
-    static BUILTIN: OnceLock<TableFunctionView> = OnceLock::new();
-    BUILTIN
-        .get_or_init(|| {
-            let mut registry = TableFunctionRegistry::new();
-            register_builtin_table_functions(&registry).expect("valid builtin table functions");
-            declare_tables(&mut registry).expect("valid SQL table declarations");
-            registry.snapshot()
-        })
-        .clone()
-}
-
-fn declare_tables(registry: &mut TableFunctionRegistry) -> Result<()> {
-    for (slot, function) in crate::TableFunction::ALL.iter().enumerate() {
-        registry.declare_builtin(slot, function.name(), function.aliases())?;
-    }
-    Ok(())
 }

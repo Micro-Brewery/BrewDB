@@ -2,10 +2,9 @@
 
 use super::*;
 use brew_expr::function::FunctionId;
-use brew_functions::table::NamedParameter;
-use brew_functions::table_function::TableDispatch;
-use brew_functions::table_function::{
-    ReadBindArgs, ReadCatalog, TableFunctionArgs, TableFunctionBindContext,
+use brew_functions::table::{
+    NamedParameter, ReadBindArgs, ReadCatalog, TableDispatch, TableFunctionArgs,
+    TableFunctionBindContext,
 };
 use brew_storage::engine::TableStorage;
 
@@ -585,12 +584,12 @@ impl<'a> Binder<'a> {
         Ok((parameter.name, value))
     }
 
-    /// Binds a user-registered [`brew_functions::table_function::TableFunction`] into a
+    /// Binds a user-registered [`brew_functions::table::TableFunction`] into a
     /// [`logical::TableFunction`] leaf node with its bound data attached on [`Plan`].
     pub(super) fn bind_registered_table_function(
         &mut self,
         ast: &Ast,
-        selected: (FunctionId, Arc<dyn brew_functions::table_function::TableFunction>),
+        selected: (FunctionId, Arc<dyn brew_functions::table::TableFunction>),
         called_name: &str,
         args: ast::Slice,
         alias: ast::StrRef,
@@ -630,14 +629,14 @@ impl<'a> Binder<'a> {
 
     fn bind_registered_scan(
         &mut self,
-        selected: (FunctionId, Arc<dyn brew_functions::table_function::TableFunction>),
+        selected: (FunctionId, Arc<dyn brew_functions::table::TableFunction>),
         called_name: &str,
         mut positional: Vec<ExprRef>,
         mut named: std::collections::BTreeMap<String, ExprRef>,
         label: &str,
         names: &[&str],
     ) -> Result<(NodeRef, Scope)> {
-        use brew_functions::table_function::{TableFunctionStorage, TableFunctionTypes};
+        use brew_functions::table::{TableFunctionStorage, TableFunctionTypes};
         let (id, function) = selected;
         let given = TableFunctionTypes {
             positional: positional.iter().map(|&e| self.plan.expr_type(e).clone()).collect(),

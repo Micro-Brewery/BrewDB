@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use brew_common::{LogicalType, Session, Value};
 use brew_formats::file::{CSV, FileReader, FileWriter, ReadOptions};
-use brew_functions::table_function::TableFunctionBindContext;
+use brew_functions::table::TableFunctionBindContext;
 use brew_storage::engine::TxnId;
 use brew_storage::format::{CsvWriteOptions, WrittenFileStats};
 use brew_vector::Vector;

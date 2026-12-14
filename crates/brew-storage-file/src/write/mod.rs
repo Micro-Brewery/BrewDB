@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use brew_common::{Cancel, Error, Field, Result, SessionTimeZone, random::Generator};
 use brew_formats::file::{FileFormat, for_write};
-use brew_functions::table_function::WriteBindArgs;
+use brew_functions::table::WriteBindArgs;
 use brew_storage::engine::{
     TableStorage, TableWriter, TxnContext, WriteContext, WriteOutput, WriteResult,
 };

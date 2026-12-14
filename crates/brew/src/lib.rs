@@ -140,7 +140,7 @@ pub mod functions {
     };
     pub use brew_functions::regex;
     pub use brew_functions::registry::FunctionView;
-    pub use brew_functions::table_function::{
+    pub use brew_functions::table::{
         ReadBindArgs, ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
         TableFunctionView, WriteBindArgs, WriteOption, Written,
