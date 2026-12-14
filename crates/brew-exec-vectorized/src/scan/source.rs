@@ -43,9 +43,9 @@ use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;
 use brew_physical_planner::evaluate_all_in_time_zone;
-use brew_physical_planner::operators::runtime::cutoff::{Cutoff, Through};
-use brew_physical_planner::operators::runtime::join::sideways::{Domain, Keys, Sideways};
-use brew_physical_planner::operators::runtime::{Across, hash};
+use brew_physical_planner::operators::common::hash::{Across, hash};
+use brew_physical_planner::operators::join::sideways::{Domain, Keys, Sideways};
+use brew_physical_planner::operators::top_n::cutoff::{Cutoff, Through};
 use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{later_passes, marking_pays};
 use brew_pipeline::compaction_registry as compaction;
@@ -416,7 +416,7 @@ fn poisoned<T>(_: T) -> Error {
 /// not known until that join's other side has finished. See [`crate::join::sideways`].
 ///
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
-/// row has to be to still be wanted by the top N above. See [`brew_physical_planner::operators::runtime::cutoff`].
+/// row has to be to still be wanted by the top N above. See [`brew_physical_planner::operators::top_n::cutoff`].
 #[derive(Debug)]
 pub(crate) struct ColumnarScanCursor<'a> {
     rows: &'a dyn RowAccess,
@@ -689,7 +689,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
     }
     let mut above = vec![false; schema.types().len()];
     let mut read = |expr: ExprRef| {
-        brew_physical_planner::operators::runtime::join::columns(plan, expr, &mut |binding| {
+        brew_physical_planner::operators::join::columns(plan, expr, &mut |binding| {
             if let Some(place) = schema.position_of(binding) {
                 above[place] = true;
             }
@@ -1111,13 +1111,15 @@ fn valued(
     for conjunct in conjuncts {
         let mut inputs = Vec::new();
         let mut unknown = false;
-        brew_physical_planner::operators::runtime::join::columns(plan, conjunct, &mut |binding| {
-            match schema.position_of(binding) {
+        brew_physical_planner::operators::join::columns(
+            plan,
+            conjunct,
+            &mut |binding| match schema.position_of(binding) {
                 Some(at) if !inputs.contains(&at) => inputs.push(at),
                 Some(_) => {}
                 None => unknown = true,
-            }
-        });
+            },
+        );
         let [input] = inputs[..] else { continue };
         if unknown || types[input] != LogicalType::Varchar {
             continue;
@@ -1558,7 +1560,7 @@ impl<'a> ColumnarScanCursor<'a> {
         let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
-            brew_physical_planner::operators::runtime::join::columns(
+            brew_physical_planner::operators::join::columns(
                 plan,
                 pushdown.predicate,
                 &mut |binding| {
@@ -2862,7 +2864,7 @@ impl<'a> ColumnarScanCursor<'a> {
             // Before it is timed, a lookup is taken at three nanoseconds a row, and a row whose
             // eight keys repeat the one before them at a sixth of that.
             let guess = 3.0
-                * brew_physical_planner::operators::runtime::join::sideways::repeated(column)
+                * brew_physical_planner::operators::join::sideways::repeated(column)
                     .mul_add(-0.85, 1.0);
             tests.push((paying.rank(guess), paying, at, domain));
         }
@@ -2979,7 +2981,7 @@ impl<'a> ColumnarScanCursor<'a> {
     ///
     /// Empty for a scan with no top N above it, and empty until some instance of that top N has held
     /// a full set of candidates. It is one test at most, because only the first sort key says
-    /// anything about a whole part. See [`brew_physical_planner::operators::runtime::cutoff`].
+    /// anything about a whole part. See [`brew_physical_planner::operators::top_n::cutoff`].
     fn cutoff(&self) -> Vec<Probe> {
         let Some(cutoff) = self.cutoff.as_ref() else { return Vec::new() };
         let Some(test) = cutoff.probe(self.index) else { return Vec::new() };
@@ -2987,7 +2989,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// The cutoff of a top N above that orders by an expression over one of this scan's columns,
-    /// with the table column it reads. See [`brew_physical_planner::operators::runtime::cutoff::Through`].
+    /// with the table column it reads. See [`brew_physical_planner::operators::top_n::cutoff::Through`].
     fn cut_through(&self) -> Option<(usize, Op, Bound, &Through)> {
         let (column, op, worst, through) = self.cutoff.as_ref()?.through(self.index)?;
         Some(((*self.columns.get(column)?)?, op, worst, through))
@@ -3039,7 +3041,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// Whether a join above holds no key inside part `at`, so the part is never read. See [`Keys`]
-    /// and [`Domain::misses`](brew_physical_planner::operators::runtime::join::sideways::Domain::misses).
+    /// and [`Domain::misses`](brew_physical_planner::operators::join::sideways::Domain::misses).
     fn keyed_away(&self, at: usize) -> bool {
         let rows = self.rows;
         if self.keyed().any(|(column, keys)| rows.ruled_by(at, column, &|range| keys.misses(range)))
@@ -3569,7 +3571,7 @@ impl ScanCursor for ColumnarScanCursor<'_> {
         // Asked again for every part this hands back, rather than settled once the way `testing` is,
         // because the top N above fills it while this runs and it only ever tightens. Once per part
         // rather than once per call, since a call that walks a long run of ruled out parts is a call
-        // during which the other workers are still reading and improving it. See [`brew_physical_planner::operators::runtime::cutoff`].
+        // during which the other workers are still reading and improving it. See [`brew_physical_planner::operators::top_n::cutoff`].
         let cutoff = self.cutoff();
         let through = self.cut_through();
         let at = loop {
@@ -4284,7 +4286,7 @@ mod tests {
         OnceLock, Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings,
         Sideways, VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
-    use brew_physical_planner::operators::runtime::join::sideways::Found;
+    use brew_physical_planner::operators::join::sideways::Found;
 
     /// A series without going through a plan, which is what `Series::new` is for.
     fn series(start: i64, step: i64, rows: u64) -> Series {

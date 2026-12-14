@@ -40,7 +40,9 @@ impl PhysicalOperator for Dummy {
         _ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let one = brew_vector::Chunk::with_rows(Vec::new(), 1)?;
-        Ok(crate::OperatorStates::source(Arc::new(super::values::LiteralRows::new(vec![one]))))
+        Ok(crate::OperatorStates::source(Arc::new(super::common::literals::LiteralRows::new(
+            vec![one],
+        ))))
     }
     fn reads_storage(&self) -> bool {
         false

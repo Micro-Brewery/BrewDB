@@ -2,7 +2,7 @@
 
 use brew_common::metrics::Report;
 use brew_common::seam::Settings;
-pub use brew_physical_planner::operators::runtime::explain::ExplainMetadata;
+pub use brew_physical_planner::operators::explain::ExplainMetadata;
 use brew_storage::TableResolver;
 
 /// Execution-time context passed to [`super::build_with_context`] when lowering a logical/physical

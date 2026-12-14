@@ -143,7 +143,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
         &self,
         _context: &PrepareContext<'_, 'q>,
         _memory: &brew_common::Memory,
-    ) -> Result<crate::operators::runtime::join::BinaryStates<'q>> {
+    ) -> Result<crate::operators::common::BinaryStates<'q>> {
         Err(Error::not_implemented(format!("{} has no paired execution", self.name())))
     }
     /// Logical predicate evaluated inside this operator, if any, for fused metrics.

@@ -1,0 +1,210 @@
+//! Grouped and scalar aggregation.
+mod blocks;
+mod group_count;
+mod group_distinct;
+mod group_mixed;
+mod group_ranged;
+mod group_sum;
+mod pairs;
+mod places;
+mod signed;
+pub(crate) mod sink;
+mod spill;
+
+use crate::plan::validation::single_input;
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use brew_common::{Error, Memory, Result};
+use brew_expr::{ExprRef, Slice};
+use std::sync::Arc;
+
+/// Physical hash/clustered/dense grouped or ungrouped aggregate (`Aggregate`).
+#[derive(Debug, Clone)]
+pub struct Aggregate {
+    /// Child physical node.
+    pub input: usize,
+    /// Table index introduced for group + aggregate output columns.
+    pub index: u32,
+    /// Grouping key expressions slice.
+    pub groups: Slice,
+    /// Aggregate call expressions slice.
+    pub aggregates: Slice,
+    /// Combined grouping + aggregate expression roots.
+    pub exprs: Vec<ExprRef>,
+    /// Output layout.
+    pub output: Schema,
+    /// Properties inherited from child.
+    pub provided: Properties,
+    /// Whether the single grouping key arrives in contiguous runs (from `aggregate_cluster`).
+    pub clustered: bool,
+    /// When `clustered` is true, whether runs are grouped (arbitrary key order) rather than ascending.
+    pub grouped: bool,
+}
+
+impl PhysicalOperator for Aggregate {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        self.prepare_bounded(ctx, resources.memory, AggregateBound::default(), None)
+    }
+
+    fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
+        visitor.visit_aggregate(self);
+    }
+
+    fn role(&self) -> PhysicalRole {
+        PhysicalRole::Breaker
+    }
+
+    fn name(&self) -> &str {
+        "Aggregate"
+    }
+
+    fn inputs(&self) -> &[usize] {
+        std::slice::from_ref(&self.input)
+    }
+
+    fn schema(&self) -> &Schema {
+        &self.output
+    }
+
+    fn properties(&self) -> Properties {
+        self.provided
+    }
+
+    fn expressions(&self) -> &[ExprRef] {
+        &self.exprs
+    }
+
+    fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
+        let _ = context.input(self.input)?;
+        if self.output.width() != (self.groups.len + self.aggregates.len) as usize {
+            return Err(Error::internal(
+                "physical Aggregate output width disagrees with groups+aggregates",
+            ));
+        }
+        Ok(())
+    }
+
+    fn with_new_inputs(
+        &self,
+        inputs: &[usize],
+        context: &OperatorContext<'_>,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        let input = single_input(inputs)?;
+        let child = context.input(input)?;
+        let mut updated = self.clone();
+        updated.input = input;
+        updated.provided = child.node.properties();
+        Ok(Arc::new(updated))
+    }
+
+    fn with_new_expressions(
+        &self,
+        roots: &[ExprRef],
+        _context: &OperatorContext<'_>,
+    ) -> Result<Arc<dyn PhysicalOperator>> {
+        if roots.len() != self.exprs.len() {
+            return Err(Error::internal("physical Aggregate expression rewrite changed arity"));
+        }
+        let mut updated = self.clone();
+        updated.exprs = roots.to_vec();
+        Ok(Arc::new(updated))
+    }
+}
+
+/// Bounds established by operators consuming grouped results.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AggregateBound {
+    /// Upper bound on requested groups, including OFFSET.
+    pub max_groups: Option<usize>,
+    /// How many groups a count descending TopN above can observe, and which call it ranks them by.
+    pub top_counts: Option<(usize, usize)>,
+    /// Minimum count required by a HAVING filter and the call it constrains.
+    pub having_count: Option<(usize, i64)>,
+    /// Minimum total required by a HAVING filter and the call it constrains.
+    pub having_total: Option<(usize, i128)>,
+}
+
+impl Aggregate {
+    /// Bind grouping kernels to the current input layout and downstream bounds.
+    ///
+    /// # Errors
+    /// Returns invalid expression or grouping errors before execution starts.
+    pub fn prepare_bounded<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        memory: &Memory,
+        bound: AggregateBound,
+        counted_input: Option<u64>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let index = self.index;
+        let (groups, calls) = self
+            .exprs
+            .split_at_checked(self.groups.len as usize)
+            .ok_or_else(|| Error::internal("invalid aggregate expression layout"))?;
+        let (aggregate, out) = sink::AggregateSink::new_expressions(
+            ctx.plan,
+            ctx.input(0)?,
+            index,
+            groups,
+            calls,
+            memory,
+        )?;
+        let aggregate = aggregate.in_session(ctx.session);
+        let aggregate = match bound.max_groups {
+            Some(limit) => aggregate.limit_groups(limit),
+            None => aggregate,
+        };
+        let aggregate = match ctx.plan.presized(index).filter(|_| !self.clustered) {
+            Some(groups) => aggregate.presize(match bound.max_groups {
+                Some(limit) => groups.min(u64::try_from(limit).unwrap_or(u64::MAX)),
+                None => groups,
+            }),
+            None => aggregate,
+        };
+        let aggregate = match counted_input {
+            Some(rows) => aggregate.counted_input(rows),
+            None => aggregate,
+        };
+        let aggregate = if ctx.session.rules().enabled(brew_common::Rule::MemoryReservation) {
+            aggregate.reserved()
+        } else {
+            aggregate
+        };
+        let aggregate = match ctx.plan.dense(index) {
+            Some((low, values)) => aggregate.over_range(low, values),
+            None => aggregate,
+        };
+        let aggregate = match ctx.plan.key_ends(index) {
+            Some((low, values)) => aggregate.within(low, values),
+            None => aggregate,
+        };
+        let aggregate = if self.grouped {
+            aggregate.grouped()
+        } else if self.clustered {
+            aggregate.clustered()
+        } else {
+            aggregate
+        };
+        let aggregate = match bound.top_counts {
+            Some((bound, call)) => aggregate.top_counts(bound, call),
+            None => aggregate,
+        };
+        let aggregate = match bound.having_count {
+            Some((call, minimum)) => aggregate.having_count(call, minimum),
+            None => aggregate,
+        };
+        let aggregate = match bound.having_total {
+            Some((call, minimum)) => aggregate.having_total(call, minimum),
+            None => aggregate,
+        };
+
+        Ok(crate::OperatorStates::breaker(Arc::new(aggregate), Arc::new(out)))
+    }
+}

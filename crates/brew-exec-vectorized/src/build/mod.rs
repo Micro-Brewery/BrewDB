@@ -42,7 +42,7 @@
 
 use brew_logical_planner as logical;
 mod context;
-use brew_physical_planner::operators::runtime::explain;
+use brew_physical_planner::operators::explain;
 mod pipeline_builder;
 mod table_scan;
 #[cfg(test)]
@@ -86,14 +86,14 @@ use crate::scan::system::Metadata;
 use crate::schema::Schema;
 use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::cutoff::{self, Cutoff};
-use brew_physical_planner::operators::runtime::join::sideways::{
-    self, Exact, Keyed, Sideways, Stored,
+use brew_physical_planner::operators::common::key::{Digest, Key, RowMap};
+use brew_physical_planner::operators::join::sideways::{self, Exact, Keyed, Sideways, Stored};
+use brew_physical_planner::operators::top_n::cutoff::{self, Cutoff};
+use brew_physical_planner::operators::{
+    common::BinaryStates,
+    join::JoinFilters,
+    link_join::{Linked, Resolve, Tested},
 };
-use brew_physical_planner::operators::runtime::join::{
-    BinaryStates, JoinFilters, Linked, Resolve, Tested,
-};
-use brew_physical_planner::operators::runtime::key::{Digest, Key, RowMap};
 use brew_physical_planner::registries;
 use brew_physical_planner::{Prepared, Scratch};
 
@@ -448,7 +448,7 @@ pub fn summarized(
 }
 
 /// The cutoff of a top N that runs outside the vectorized engine, over the rows of a scan the first
-/// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::runtime::cutoff` for why a scan may skip the parts
+/// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::top_n::cutoff` for why a scan may skip the parts
 /// it rules out.
 #[derive(Debug)]
 pub struct TopCut(Arc<Cutoff>);
@@ -2468,7 +2468,7 @@ struct Building<'a, 'b> {
     ///
     /// The same walk `sideways` survives, minus the table function: a file scan prunes by row group
     /// of somebody else's file rather than by part of ours, so there is nothing down there for a
-    /// cutoff to be measured against yet. See [`brew_physical_planner::operators::runtime::cutoff`].
+    /// cutoff to be measured against yet. See [`brew_physical_planner::operators::top_n::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
     /// Aggregates whose parent TopN orders by COUNT descending, its count plus offset, and which
     /// call of the aggregate that count is.
@@ -2797,17 +2797,13 @@ impl<'a> Building<'a, '_> {
             let scanned = plan.field_list(parent_columns).to_vec();
             let mut read = vec![false; scanned.len()];
             for &test in &tests {
-                brew_physical_planner::operators::runtime::join::columns(
-                    plan,
-                    test,
-                    &mut |binding| {
-                        if binding.table == parent_index
-                            && let Some(slot) = read.get_mut(binding.column as usize)
-                        {
-                            *slot = true;
-                        }
-                    },
-                );
+                brew_physical_planner::operators::join::columns(plan, test, &mut |binding| {
+                    if binding.table == parent_index
+                        && let Some(slot) = read.get_mut(binding.column as usize)
+                    {
+                        *slot = true;
+                    }
+                });
             }
             let missing = || refuse("a filter on a column the parent does not have");
             let mut columns = Vec::with_capacity(scanned.len());

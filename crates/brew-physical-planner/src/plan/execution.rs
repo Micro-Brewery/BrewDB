@@ -166,7 +166,7 @@ pub struct ExecutionResources<'s, 'q> {
     /// Current definition or recursive delta for a CTE scan.
     pub materialized: Option<&'s crate::operators::Buffered>,
     /// Optional ordered scan feedback channel for TopN.
-    pub cutoff: Option<Arc<crate::operators::runtime::cutoff::Cutoff>>,
+    pub cutoff: Option<Arc<crate::operators::top_n::cutoff::Cutoff>>,
     /// Operator metrics, when a distinct operator is recorded.
     pub counters: Option<&'s Arc<brew_common::metrics::Counters>>,
 }
