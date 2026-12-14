@@ -1,6 +1,6 @@
 use super::series::{bind_series, create_series_scan};
 use super::{TableFunction, TableFunctionArgs, TableFunctionBindContext, TableFunctionBindData};
-use crate::TableFunction as Builtin;
+const SPEC: super::SeriesSpec = super::SeriesSpec { name: "range", inclusive: false };
 use brew_common::{Result, SessionTimeZone};
 use brew_storage::table_scanner::{ScanRequest, TableScanner};
 use std::sync::Arc;
@@ -10,12 +10,19 @@ use std::sync::Arc;
 pub struct RangeTableFunction;
 
 impl TableFunction for RangeTableFunction {
-    fn declaration(&self) -> Option<Builtin> {
-        Some(Builtin::Range)
+    fn resolve_sql(
+        &self,
+        _: &str,
+        arguments: &[brew_common::LogicalType],
+    ) -> Result<super::ResolvedTable> {
+        super::series::resolve(SPEC.name, arguments)
+    }
+    fn declaration(&self) -> Option<super::TableDeclaration> {
+        Some(super::series::declaration(SPEC))
     }
 
     fn name(&self) -> &str {
-        "range"
+        SPEC.name
     }
 
     fn description(&self) -> &str {
@@ -31,7 +38,7 @@ impl TableFunction for RangeTableFunction {
     }
 
     fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
-        bind_series(args, Builtin::Range, SessionTimeZone::default())
+        bind_series(args, SPEC, SessionTimeZone::default())
     }
 
     fn bind_with_context(
@@ -39,7 +46,7 @@ impl TableFunction for RangeTableFunction {
         args: &TableFunctionArgs,
         context: TableFunctionBindContext<'_>,
     ) -> Result<Arc<dyn TableFunctionBindData>> {
-        bind_series(args, Builtin::Range, context.session.session_time_zone())
+        bind_series(args, SPEC, context.session.session_time_zone())
     }
 
     fn create_scanner(
@@ -47,6 +54,6 @@ impl TableFunction for RangeTableFunction {
         bind_data: &Arc<dyn TableFunctionBindData>,
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>> {
-        create_series_scan(Builtin::Range, bind_data, request)
+        create_series_scan(SPEC, bind_data, request)
     }
 }

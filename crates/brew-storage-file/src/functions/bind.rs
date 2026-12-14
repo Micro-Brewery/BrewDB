@@ -1,11 +1,12 @@
 //! Binding shared by SQL and registered file readers. Catalog type lookup is supplied by the caller.
+use super::declaration::{FileDefinition, FileKind};
 use crate::scan::{FileTableStorage, json_schema};
 use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
 use brew_formats::file::{CSV, FileFormat, JSON, PARQUET};
 use brew_functions::common::coercion::forced;
 use brew_functions::kernels::json::scan;
 use brew_functions::table::NamedParameter;
-use brew_functions::{FILE_ROW_NUMBER, TableFunction};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{
     Extras, Footers, Given, MAIN_FILE, Retype, TYPES_SET, content_files, csv_columns, csv_types,
     files, union_fields,
@@ -16,13 +17,14 @@ use brew_storage::format::{
 /// # Errors
 /// Reports invalid option types, names and null values.
 pub(super) fn normalize(
+    function: FileDefinition,
     option: NamedParameter,
     value: Value,
     given: &LogicalType,
     copy: bool,
     read: &mut dyn FnMut(&str) -> Result<LogicalType>,
 ) -> Result<Value> {
-    let NamedParameter { function, name: parameter, wanted } = option;
+    let NamedParameter { name: parameter, wanted } = option;
     // The multi file options, which the pin parses in one place for every reader.
     let shared = matches!(
         parameter,
@@ -39,10 +41,10 @@ pub(super) fn normalize(
         return Err(Error::invalid_input("This is not accepted as a newline: "));
     }
     let format = matches!(parameter, "dateformat" | "timestampformat");
-    if value == Value::Null && format && function == TableFunction::ReadCsv {
+    if value == Value::Null && format && function.kind == FileKind::Csv {
         return Err(Error::invalid_input("Could not parse DATEFORMAT: Empty format string"));
     }
-    if value == Value::Null && parameter == "comment" && function == TableFunction::ReadCsv {
+    if value == Value::Null && parameter == "comment" && function.kind == FileKind::Csv {
         return Ok(Value::Varchar(String::new()));
     }
     if value == Value::Null {
@@ -127,7 +129,7 @@ pub(super) fn normalize(
 /// writing the message in front of them, which is what they are, and a harness that compares error
 /// text compares all of it. Anything not measured gets the first one, which is the most general of
 /// the three.
-fn null_parameter(function: TableFunction, parameter: &str) -> String {
+fn null_parameter(function: FileDefinition, parameter: &str) -> String {
     if function.json().is_some() {
         return format!("Cannot use NULL as argument to key \"{parameter}\"");
     }
@@ -186,7 +188,7 @@ pub(super) fn patterns(value: Value, name: &str) -> Result<Vec<String>> {
 /// File discovery is complete before the catalog checks for an existing Cask mirror.
 #[derive(Debug)]
 pub(super) struct FileBinding {
-    function: TableFunction,
+    function: FileDefinition,
     named: FileSettings,
     paths: Vec<String>,
     extras: Extras,
@@ -210,20 +212,14 @@ impl FileBinding {
     /// # Errors
     /// Reports invalid reader options, missing files or inconsistent partition layouts.
     pub(super) fn prepare(
-        function: TableFunction,
+        function: FileDefinition,
         argument: Value,
         named: FileSettings,
         copy: Option<Vec<Field>>,
         read: &mut dyn FnMut(&str) -> Result<LogicalType>,
     ) -> Result<Self> {
-        if !function.scans_files() {
-            return Err(Error::internal("file binding requires a file reader"));
-        }
-        let given = if function == TableFunction::ReadCsv {
-            CSV.csv_given(&named)?
-        } else {
-            Given::default()
-        };
+        let given =
+            if function.kind == FileKind::Csv { CSV.csv_given(&named)? } else { Given::default() };
         if given.fixed && given.types.is_none() && copy.is_none() {
             return Err(Error::binder(
                 "read_csv requires columns to be specified through the 'columns' option. Use \
@@ -234,7 +230,7 @@ impl FileBinding {
         let empty_allowed = function.json().is_some() && scan::allows_empty(&named)?;
         let mut paths = Vec::new();
         for pattern in patterns(argument, function.name())? {
-            if function == TableFunction::ReadSingleJsonFile {
+            if function.json() == Some(scan::Function::Single) {
                 if !std::path::Path::new(&pattern).is_file() {
                     return Err(Error::io(format!(
                         "Cannot open file \"{pattern}\": No such file or directory"
@@ -280,7 +276,7 @@ impl FileBinding {
     /// Only a plain Parquet read has the same columns as a persisted mirror.
     #[must_use]
     pub(super) fn mirror_input(&self) -> Option<(&[String], bool)> {
-        (self.function == TableFunction::ReadParquet
+        (self.function.kind == FileKind::Parquet
             && self.extras.is_empty()
             && !enabled(&self.named, FILE_ROW_NUMBER))
         .then(|| (self.paths.as_slice(), enabled(&self.named, "binary_as_string")))
@@ -302,8 +298,8 @@ impl FileBinding {
         let mut json = None;
         let paths = &self.paths;
         let merge = |a: &LogicalType, b: &LogicalType| forced(a, b).unwrap_or(LogicalType::Varchar);
-        let mut fields = match self.function {
-            TableFunction::ReadCsv => {
+        let mut fields = match self.function.kind {
+            FileKind::Csv => {
                 let fields = if let Some(into) = self.copy {
                     let fields = copy_csv(paths, &self.given, &into, &mut self.named)?;
                     // COPY supplied names and a width after sniffing. Check them against the original options.
@@ -333,7 +329,7 @@ impl FileBinding {
                 }
                 fields
             }
-            TableFunction::ReadParquet => {
+            FileKind::Parquet => {
                 let footers = match outline {
                     Some(outline) => outline,
                     None => PARQUET.parquet_footers(paths)?,
@@ -443,10 +439,10 @@ fn copy_csv(
     Ok(into.to_vec())
 }
 
-pub(super) fn format_for(function: TableFunction) -> &'static dyn FileFormat {
-    match function {
-        TableFunction::ReadCsv => &CSV,
-        TableFunction::ReadParquet => &PARQUET,
+pub(super) fn format_for(function: FileDefinition) -> &'static dyn FileFormat {
+    match function.kind {
+        FileKind::Csv => &CSV,
+        FileKind::Parquet => &PARQUET,
         _ => &JSON,
     }
 }

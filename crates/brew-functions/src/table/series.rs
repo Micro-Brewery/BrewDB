@@ -1,6 +1,6 @@
 use super::scan::{ExactRowStatistics, projection_indices};
+use super::{Columns, ResolvedTable, SeriesSpec, TableDeclaration, TableExecution};
 use super::{TableFunctionArgs, TableFunctionBindData};
-use crate::TableFunction as Builtin;
 use crate::common::cast_value_in_time_zone;
 use crate::kernels::{Stepping, moment_steps, zoned_steps};
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, SqlState, Value};
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// # Errors
 /// Reports invalid bounds and steps before producing any rows for the call.
 pub fn series_steps(
-    function: super::SeriesSpec,
+    function: SeriesSpec,
     mut args: impl ExactSizeIterator<Item = Value>,
     time_zone: SessionTimeZone,
 ) -> Result<Option<Stepping>> {
@@ -38,7 +38,7 @@ pub fn series_steps(
     else {
         return Err(Error::internal("expected BIGINT arguments for an integer series"));
     };
-    let count = crate::series_length(function, start, stop, step)?;
+    let count = series_length(function, start, stop, step)?;
     Ok(Some(Stepping::Even { start, step, count }))
 }
 
@@ -52,7 +52,7 @@ pub fn series_steps(
 ///
 /// An infinite bound, a zero interval, one with mixed signs, and a series past 2^32 moments.
 fn moments(
-    function: super::SeriesSpec,
+    function: SeriesSpec,
     start: &Value,
     stop: &Value,
     step: &Value,
@@ -95,7 +95,7 @@ fn moments(
 /// Bound state for independent executions of a table series.
 #[derive(Debug)]
 pub struct SeriesBindData {
-    function: super::SeriesSpec,
+    function: SeriesSpec,
     schema: Vec<Field>,
     steps: Arc<Stepping>,
     stats: ExactRowStatistics,
@@ -107,7 +107,7 @@ impl SeriesBindData {
     /// # Errors
     /// Propagates errors from [`series_steps`].
     pub fn evaluated(
-        function: super::SeriesSpec,
+        function: SeriesSpec,
         ty: LogicalType,
         args: impl ExactSizeIterator<Item = Value>,
         time_zone: SessionTimeZone,
@@ -294,14 +294,14 @@ impl TableScanner for SeriesTableScanner {
 
 pub(super) fn bind_series(
     args: &TableFunctionArgs,
-    function: Builtin,
+    function: SeriesSpec,
     time_zone: SessionTimeZone,
 ) -> Result<Arc<dyn TableFunctionBindData>> {
     for name in args.named.keys() {
-        crate::table::NamedParameter::lookup(function, function.name(), name)?;
+        crate::table::NamedParameter::lookup(declaration(function), function.name, name)?;
     }
     let types: Vec<_> = args.positional.iter().map(Value::logical_type).collect();
-    let resolved = function.resolve(function.name(), &types)?;
+    let resolved = resolve(function.name, &types)?;
     let values = args
         .positional
         .iter()
@@ -309,7 +309,7 @@ pub(super) fn bind_series(
         .map(|(arg, ty)| cast_value_in_time_zone(arg, ty, false, Some(time_zone)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(SeriesBindData::evaluated(
-        function.series_spec(),
+        function,
         resolved.arguments[0].clone(),
         values.into_iter(),
         time_zone,
@@ -317,13 +317,152 @@ pub(super) fn bind_series(
 }
 
 pub(super) fn create_series_scan(
-    function: Builtin,
+    function: SeriesSpec,
     bind_data: &Arc<dyn TableFunctionBindData>,
     request: &ScanRequest,
 ) -> Result<Arc<dyn TableScanner>> {
     let bound = bind_data
         .downcast_ref::<SeriesBindData>()
-        .filter(|bound| bound.function == function.series_spec())
+        .filter(|bound| bound.function == function)
         .ok_or_else(|| Error::internal("series received mismatched bind data"))?;
     Ok(Arc::new(bound.scanner(request)?))
+}
+
+pub(super) fn declaration(spec: SeriesSpec) -> TableDeclaration {
+    TableDeclaration {
+        overloads: &[&["BIGINT"], &["BIGINT", "BIGINT"], &["BIGINT", "BIGINT", "BIGINT"]],
+        ..TableDeclaration::new(spec.name, TableExecution::Series(spec))
+    }
+}
+pub(super) fn resolve(function: &'static str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
+    let arity = arguments.len();
+    if !(1..=3).contains(&arity) {
+        return Err(Error::binder(format!(
+            "Table function {}() takes between 1 and 3 arguments, {arity} were given",
+            function
+        )));
+    }
+    let moment = |ty: &LogicalType| {
+        matches!(
+            ty,
+            LogicalType::Date
+                | LogicalType::Timestamp
+                | LogicalType::TimestampTz
+                | LogicalType::Null
+        )
+    };
+    let timed = |ty: &LogicalType| {
+        matches!(
+            ty,
+            LogicalType::Date
+                | LogicalType::Timestamp
+                | LogicalType::TimestampTz
+                | LogicalType::Interval
+        )
+    };
+    if arguments.iter().any(timed) {
+        let [start, stop, LogicalType::Interval | LogicalType::Null] = arguments else {
+            return Err(no_series(function, arguments));
+        };
+        if !moment(start) || !moment(stop) {
+            return Err(no_series(function, arguments));
+        }
+        let zoned = *start == LogicalType::TimestampTz || *stop == LogicalType::TimestampTz;
+        let ty = if zoned { LogicalType::TimestampTz } else { LogicalType::Timestamp };
+        return Ok(ResolvedTable {
+            function,
+            arguments: vec![ty.clone(), ty.clone(), LogicalType::Interval],
+            columns: Columns::Fixed(vec![Field::new(function, ty)]),
+        });
+    }
+    Ok(ResolvedTable {
+        function,
+        arguments: vec![LogicalType::BigInt; arity],
+        columns: Columns::Fixed(vec![Field::new(function, LogicalType::BigInt)]),
+    })
+}
+/// The pin's refusal of a `range` or `generate_series` call with a date or an interval in it that
+/// fits neither the whole number overloads nor the moment one, with its five candidates.
+fn no_series(function: &'static str, arguments: &[LogicalType]) -> Error {
+    let name = function;
+    // Quoted on the pin for both names, not only for the one that is a keyword.
+    let spelled = format!("\"{name}\"");
+    let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    Error::binder(format!(
+        "No function matches the given name and argument types '{name}({})'. You might need to \
+         add explicit type casts.\n\tCandidate functions:\n\t{spelled}(BIGINT)\n\t{spelled}(BIGINT, \
+         BIGINT)\n\t{spelled}(BIGINT, BIGINT, BIGINT)\n\t{spelled}(TIMESTAMP, TIMESTAMP, INTERVAL)\n\t\
+         {spelled}(TIMESTAMP WITH TIME ZONE, TIMESTAMP WITH TIME ZONE, INTERVAL)\n",
+        written.join(", ")
+    ))
+}
+/// The values `start`, `stop` and `step` produce, in order.
+///
+/// Whole rather than an iterator because the caller wants them in a vector to build a vector out
+/// of, and because the count is known up front, which is what keeps a three million row `range`
+/// from growing a `Vec` twenty times on the way there.
+///
+/// A step of zero is an error and is the one case that is not simply an empty result. Everything
+/// else that produces nothing produces nothing: a start past a stop with a positive step, a start
+/// before a stop with a negative one, and the two of them equal under `range`.
+///
+/// # Errors
+///
+/// When the step is zero, with DuckDB's own wording.
+pub fn series(function: SeriesSpec, start: i64, stop: i64, step: i64) -> Result<Vec<i64>> {
+    let count = series_length(function, start, stop, step)?;
+    let mut out = Vec::with_capacity(count);
+    let mut at = start;
+    for _ in 0..count {
+        out.push(at);
+        // The count was worked out from the same three numbers, so this cannot pass the stop, and
+        // a saturating add is what keeps a step near the end of the range from wrapping into a
+        // value on the wrong side of it rather than stopping.
+        at = at.saturating_add(step);
+    }
+    Ok(out)
+}
+
+/// How many values the series has, without producing any of them.
+///
+/// The executor wants this and not the values. `range(100000000)` is a hundred row chunks a
+/// hundred thousand times over, and building the whole run first to find out how long it is would
+/// be eight hundred megabytes for a query whose answer is one number.
+///
+/// This is also where the step is checked, so the check happens once rather than in each of the
+/// two callers.
+///
+/// # Errors
+///
+/// When the step is zero, with DuckDB's own wording, and with PostgreSQL's in a PostgreSQL session.
+pub fn series_length(function: SeriesSpec, start: i64, stop: i64, step: i64) -> Result<usize> {
+    if step == 0 {
+        return Err(Error::binder("interval cannot be 0!")
+            .state(SqlState::INVALID_PARAMETER_VALUE)
+            .pg("step size cannot equal zero")
+            .unplaced());
+    }
+    Ok(length(function, start, stop, step))
+}
+
+/// How many values the series has.
+///
+/// In `i128` because `range(-9223372036854775808, 9223372036854775807)` is a legal call whose
+/// length does not fit in an `i64`, and a length that overflows into a negative is a `Vec` capacity
+/// that panics rather than a query that fails.
+fn length(function: SeriesSpec, start: i64, stop: i64, step: i64) -> usize {
+    let start = i128::from(start);
+    let stop = i128::from(stop);
+    let step = i128::from(step);
+    let span = if function.inclusive {
+        if step > 0 { stop - start + 1 } else { stop - start - 1 }
+    } else {
+        stop - start
+    };
+    if (span > 0) != (step > 0) {
+        return 0;
+    }
+    // Rounding away from zero, since a span of five over a step of two is three values and not two.
+    let count = (span + step - step.signum()) / step;
+    usize::try_from(count).unwrap_or(usize::MAX)
 }

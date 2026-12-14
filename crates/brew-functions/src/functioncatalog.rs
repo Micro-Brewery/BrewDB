@@ -125,8 +125,16 @@ pub fn function_fields() -> Vec<Field> {
 /// nothing in it that is a fact about the language.
 #[must_use]
 pub fn function_entries() -> Vec<FunctionEntry> {
+    function_entries_with(&crate::builtin_table_function_view())
+}
+
+/// Render built-in overloads from the statement's table function snapshot.
+#[must_use]
+pub fn function_entries_with(
+    view: &dyn brew_storage::system_table::TableFunctionMetadata,
+) -> Vec<FunctionEntry> {
     let mut entries: Vec<FunctionEntry> = function_rows().into_iter().map(scalar).collect();
-    entries.extend(crate::table::catalog_entries());
+    entries.extend(crate::table::catalog_entries(view));
     entries.sort_by(|left, right| {
         left.name.cmp(right.name).then(left.parameters.len().cmp(&right.parameters.len()))
     });
@@ -229,7 +237,6 @@ const PARAMETER_NAMES: &[(&str, &[&str])] = &[
 #[cfg(test)]
 mod tests {
     use super::{CONSISTENT, function_entries, function_fields};
-    use crate::TableFunction;
 
     #[test]
     fn the_table_is_the_shape_the_pin_returns() {
@@ -278,13 +285,6 @@ mod tests {
         assert_eq!(len.len(), 1);
         assert_eq!(len[0].alias_of, Some("length"));
         assert_eq!(len[0].return_type, Some("BIGINT"));
-        // The two file reader aliases report as their own functions and not as aliases, which is
-        // what the pin does with them.
-        let scan: Vec<&super::FunctionEntry> =
-            entries.iter().filter(|entry| entry.name == "parquet_scan").collect();
-        assert_eq!(scan.len(), 1);
-        assert_eq!(scan[0].alias_of, None);
-        assert_eq!(scan[0].function_type, "table");
     }
 
     #[test]
@@ -329,20 +329,6 @@ mod tests {
             assert_eq!(entry.stability, None);
             assert_eq!(entry.has_side_effects, None);
         }
-        // A file reader's named options go on the end of its positional argument, which is the
-        // shape the pin has and the reason `parameters` is longer than the call is.
-        let csv = entries
-            .iter()
-            .find(|entry| entry.name == "read_csv")
-            .expect("the csv reader is a table function");
-        assert_eq!(csv.parameters[0], "col0");
-        assert_eq!(csv.parameter_types[0], "VARCHAR");
-        // They are the reader's own list in its own order, so a parameter added there shows up here
-        // without this test being told.
-        let named: Vec<&str> =
-            TableFunction::ReadCsv.parameters().iter().map(|(name, _)| *name).collect();
-        assert!(named.contains(&"header"), "{named:?}");
-        assert_eq!(csv.parameters[1..], named);
     }
 
     /// The one scalar whose argument has a name, and the reason it needs one.

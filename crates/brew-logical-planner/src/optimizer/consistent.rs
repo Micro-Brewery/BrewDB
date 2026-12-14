@@ -80,7 +80,7 @@ use crate::plan::{
 use brew_common::bounds::{Bound, Reach, Test, Zones};
 use brew_common::rules::Rule;
 use brew_common::{Field, LogicalType, Result};
-use brew_functions::FILE_ROW_NUMBER;
+use brew_storage::format::FILE_ROW_NUMBER;
 
 use crate::optimizer::estimate::{self, Facts};
 use crate::optimizer::pass::{Context, Pass};

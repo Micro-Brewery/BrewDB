@@ -40,13 +40,12 @@ pub use signature::{
     part_type, resolve,
 };
 pub use table::{
-    Builtin as TableFunction, Columns, FILE_ROW_NUMBER, ResolvedTable, builtin_table_function_view,
-    codec_metric_fields, content_fields, database_size_fields, device_card_fields, dialect_fields,
-    extension_fields, grammar_extension_fields, json_walk_fields, keyword_categories,
-    keyword_fields, link_fields, optimizer_fields, platform_fields, prepared_statement_fields,
-    register_builtin_table_functions, resolve_pragma, resolve_table, series, series_length,
-    statement_metric_fields, strategy_fields, user_agent_fields, variable_fields, version_fields,
-    write_metric_fields,
+    Columns, ResolvedTable, builtin_table_function_view, codec_metric_fields, database_size_fields,
+    device_card_fields, dialect_fields, extension_fields, grammar_extension_fields,
+    json_walk_fields, keyword_categories, keyword_fields, link_fields, optimizer_fields,
+    platform_fields, prepared_statement_fields, register_builtin_table_functions, series,
+    series_length, statement_metric_fields, strategy_fields, user_agent_fields, variable_fields,
+    version_fields, write_metric_fields,
 };
 pub use typecatalog::{
     Signature, TYPE_NAMES, TypeEntry, representative, sort_key, type_category, type_fields,

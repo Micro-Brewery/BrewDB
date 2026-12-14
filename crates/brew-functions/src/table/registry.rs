@@ -1,5 +1,5 @@
 //! Table definitions use the same immutable registry index as expression overloads.
-use super::{Builtin, TableFunction};
+use super::{TableDeclaration, TableFunction};
 use crate::registry::{RegistryView, overload::spellings};
 use brew_common::{Error, Result};
 use brew_expr::function::{FunctionId, Registration};
@@ -9,10 +9,10 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TableDescriptor {
     canonical: String,
-    declaration: Option<Builtin>,
+    declaration: Option<TableDeclaration>,
 }
 impl TableDescriptor {
-    pub fn declaration(&self) -> Option<Builtin> {
+    pub fn declaration(&self) -> Option<TableDeclaration> {
         self.declaration
     }
     pub fn name(&self) -> &str {
@@ -24,6 +24,14 @@ pub type TableFunctionView = RegistryView<Arc<dyn TableFunction>, TableDescripto
 pub type RegisteredTable = Arc<Registration<Arc<dyn TableFunction>, TableDescriptor>>;
 
 impl brew_storage::system_table::TableFunctionMetadata for TableFunctionView {
+    fn visit_signatures(&self, visit: &mut dyn FnMut(&'static str, Vec<String>, Vec<String>)) {
+        for (name, registration) in self.spellings() {
+            let Some(sql) = registration.descriptor().declaration() else { continue };
+            if !sql.pragma_only && name == sql.name {
+                sql.visit_signatures(visit);
+            }
+        }
+    }
     fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str)) {
         for (name, canonical) in self.extensions() {
             visit(name, canonical);

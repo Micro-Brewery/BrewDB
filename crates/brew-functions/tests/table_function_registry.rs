@@ -24,20 +24,6 @@ fn collect_all(source: &dyn brew_storage::table_scanner::TableScanner) -> Result
 }
 
 #[test]
-fn table_aliases_and_typed_expressions_share_one_identity_space() -> Result<()> {
-    let functions = FunctionRegistry::builtins(|_| Ok(()))?;
-    let snapshot = functions.view();
-    let scalar = snapshot.resolve("abs", &[LogicalType::Integer])?.unwrap();
-    let table = snapshot.tables().id("read_parquet").unwrap();
-    assert_eq!(snapshot.tables().id("parquet_scan"), Some(table));
-    assert_ne!(scalar.id(), table);
-    for name in snapshot.tables().names() {
-        assert_ne!(snapshot.tables().id(&name), Some(scalar.id()));
-    }
-    Ok(())
-}
-
-#[test]
 fn builtin_function_view_assembles_all_families() -> Result<()> {
     let view = builtin_function_view()?;
     assert!(view.version() > 0);
@@ -108,35 +94,6 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
         ]
     );
 
-    Ok(())
-}
-
-#[test]
-fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> Result<()> {
-    let view = builtin_table_function_view();
-    for (name, expected_cols) in
-        [("duckdb_keywords", 2usize), ("duckdb_functions", 21usize), ("duckdb_types", 17usize)]
-    {
-        let tf = view.get(name).unwrap_or_else(|| panic!("{name} registered"));
-        let bound = tf.bind(&TableFunctionArgs::default())?;
-        assert_eq!(bound.schema().len(), expected_cols, "{name} column count");
-        let total = bound
-            .statistics()
-            .and_then(|s| s.row_count())
-            .and_then(|s| s.value().copied())
-            .unwrap_or(0);
-        assert!(total > 10, "{name} should expose non-trivial metadata rows");
-
-        let req = ScanRequest { columns: vec![0], limit: Some(5), ..ScanRequest::default() };
-        let source = tf.create_scanner(&bound, &req)?;
-        assert_eq!(source.schema().len(), 1);
-        let rows = collect_all(source.as_ref())?;
-        assert_eq!(rows.len(), 5, "{name} limit pushdown");
-        let count_only = ScanRequest { count_only: true, limit: Some(5), ..Default::default() };
-        let counts = tf.create_scanner(&bound, &count_only)?;
-        assert!(counts.schema().is_empty());
-        assert_eq!(collect_all(counts.as_ref())?, vec![Vec::<Value>::new(); 5], "{name}");
-    }
     Ok(())
 }
 

@@ -19,8 +19,8 @@ use brew_common::metrics::Counters;
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::stage::{self, Stage};
 use brew_common::{Error, Field, LogicalType, PlanErrors, Result, Session, Value};
+use brew_functions::table::SeriesSpec;
 use brew_functions::table::{SeriesBindData, SeriesTableScanner};
-use brew_functions::{FILE_ROW_NUMBER, table::SeriesSpec};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
     ExprRef, FunctionExpr, NodeRef, Plan, Slice,
@@ -32,6 +32,7 @@ use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::RowAccess;
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{ColumnarSnapshot, RunProjectionScanner};
 use brew_storage::table_scanner::{

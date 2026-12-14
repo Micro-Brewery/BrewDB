@@ -22,8 +22,7 @@ pub use overload::{Registry, RegistryView};
 /// External file and system declarations are installed by the database assembly.
 pub fn register_all_functions(registry: &mut FunctionRegistry) -> Result<()> {
     register_expressions(registry)?;
-    crate::register_builtin_table_functions(registry)?;
-    registry.register_declarations()
+    crate::register_builtin_table_functions(registry)
 }
 
 /// Register scalar, nested, aggregate, and window functions,

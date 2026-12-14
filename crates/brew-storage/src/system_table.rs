@@ -12,6 +12,8 @@ use brew_common::{Field, Memory, Result, Session, Value};
 /// Read-only directory of table functions visible to a bound statement.
 /// System tables need SQL spellings and aliases, without access to callable implementations.
 pub trait TableFunctionMetadata: Debug + Send + Sync {
+    /// Visit built-in SQL overloads in the same snapshot as extensions.
+    fn visit_signatures(&self, visit: &mut dyn FnMut(&'static str, Vec<String>, Vec<String>));
     /// Visits each extension name and its canonical name in sorted order.
     fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str));
 }

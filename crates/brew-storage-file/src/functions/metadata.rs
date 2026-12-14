@@ -4,13 +4,14 @@
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
+use super::declaration::{FileDefinition, FileKind};
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_formats::file::PARQUET;
+use brew_functions::table::{Columns, ResolvedTable, TableDeclaration};
 use brew_functions::table::{
     NamedParameter, TableFunction as Function, TableFunctionArgs, TableFunctionBindContext,
     TableFunctionBindData, TableFunctionStorage,
 };
-use brew_functions::{Columns, TableFunction};
 use brew_storage::engine::TableStorage;
 use brew_storage::format::{content_files, files};
 use brew_storage::table_scanner::{ScanRequest, TableScanner};
@@ -19,7 +20,7 @@ use brew_storage::table_scanner::{ScanRequest, TableScanner};
 ///
 /// # Errors
 /// Rejects null inputs. Only content readers permit empty matches.
-fn metadata_paths(function: TableFunction, value: Value) -> Result<Vec<String>> {
+fn metadata_paths(function: FileDefinition, value: Value) -> Result<Vec<String>> {
     if !function.lists_files() {
         match &value {
             Value::Null => {
@@ -96,7 +97,7 @@ impl TableFunctionBindData for FileMetadata {
 impl FileMetadata {
     /// # Errors
     /// Returns an error for malformed arguments, unreadable files or invalid text.
-    fn rows(&self, function: TableFunction, wanted: &[Field]) -> Result<Vec<Vec<Value>>> {
+    fn rows(&self, function: FileDefinition, wanted: &[Field]) -> Result<Vec<Vec<Value>>> {
         if let Some((column, probe)) = &self.probe {
             return PARQUET.parquet_bloom_probe(&self.paths, column, probe, self.zone);
         }
@@ -112,8 +113,8 @@ impl FileMetadata {
 
     /// # Errors
     /// Rejects malformed or unbound textual plan arguments.
-    fn expanded(function: TableFunction, args: &[Value], zone: SessionTimeZone) -> Result<Self> {
-        let count = if function == TableFunction::ParquetBloomProbe { 2 } else { 0 };
+    fn expanded(function: FileDefinition, args: &[Value], zone: SessionTimeZone) -> Result<Self> {
+        let count = if function.kind == FileKind::BloomProbe { 2 } else { 0 };
         let (extra, names) = args
             .split_at_checked(count)
             .ok_or_else(|| Error::internal("parquet_bloom_probe needs a column and probe value"))?;
@@ -131,41 +132,40 @@ impl FileMetadata {
     }
 
     fn from_paths(
-        function: TableFunction,
+        function: FileDefinition,
         paths: Vec<String>,
         extra: &[Value],
         columns: Columns,
         zone: SessionTimeZone,
     ) -> Result<Self> {
-        let probe = match (function, extra) {
-            (TableFunction::ParquetBloomProbe, [Value::Varchar(column), value]) => {
+        let probe = match (function.kind, extra) {
+            (FileKind::BloomProbe, [Value::Varchar(column), value]) => {
                 Some((column.clone(), value.clone()))
             }
-            (TableFunction::ParquetBloomProbe, _) => {
+            (FileKind::BloomProbe, _) => {
                 return Err(Error::internal("parquet_bloom_probe needs a column and probe value"));
             }
             _ => None,
         };
         let fields = match columns {
             Columns::Fixed(fields) => fields,
-            Columns::ParquetMetadata => PARQUET.parquet_metadata_fields(
+            Columns::Storage => PARQUET.parquet_metadata_fields(
                 function
                     .parquet_metadata_kind()
                     .ok_or_else(|| Error::internal("missing footer kind"))?,
             ),
-            _ => return Err(Error::internal("expected a file metadata function")),
         };
         Ok(Self { name: function.name(), fields, paths, probe, zone })
     }
 }
 
-fn contents(function: TableFunction, paths: &[String], wanted: bool) -> Result<Vec<Vec<Value>>> {
+fn contents(function: FileDefinition, paths: &[String], wanted: bool) -> Result<Vec<Vec<Value>>> {
     let name = function.name();
-    if function == TableFunction::Glob {
+    if function.kind == FileKind::Paths {
         let rows = paths.iter().map(|path| vec![Value::Varchar(path.clone())]).collect::<Vec<_>>();
         return Ok(rows);
     }
-    let blob = function == TableFunction::ReadBlob;
+    let blob = function.kind == FileKind::Contents { binary: true };
     let mut rows = Vec::new();
     for path in paths {
         let opened =
@@ -200,7 +200,7 @@ fn contents(function: TableFunction, paths: &[String], wanted: bool) -> Result<V
 
 /// One registered whole-file or Parquet metadata reader.
 #[derive(Debug)]
-pub(super) struct FileMetadataFunction(pub TableFunction);
+pub(super) struct FileMetadataFunction(pub FileDefinition);
 
 impl FileMetadataFunction {
     fn bind_in(
@@ -211,7 +211,7 @@ impl FileMetadataFunction {
         let types = args.positional.iter().map(Value::logical_type).collect::<Vec<_>>();
         let columns = self.0.resolve(self.name(), &types)?.columns;
         for (name, value) in &args.named {
-            let parameter = NamedParameter::lookup(self.0, self.name(), name)?;
+            let parameter = NamedParameter::lookup(self.0.declaration(), self.name(), name)?;
             self.normalize_option(
                 parameter,
                 value.clone(),
@@ -232,8 +232,11 @@ impl FileMetadataFunction {
 }
 
 impl Function for FileMetadataFunction {
-    fn declaration(&self) -> Option<TableFunction> {
-        Some(self.0)
+    fn resolve_sql(&self, spelled: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
+        self.0.resolve(spelled, arguments)
+    }
+    fn declaration(&self) -> Option<TableDeclaration> {
+        Some(self.0.declaration())
     }
 
     fn name(&self) -> &str {
@@ -241,7 +244,7 @@ impl Function for FileMetadataFunction {
     }
 
     fn aliases(&self) -> &[&str] {
-        self.0.aliases()
+        self.0.aliases
     }
 
     fn normalize_option(
@@ -252,7 +255,7 @@ impl Function for FileMetadataFunction {
         copy: bool,
         read: &mut dyn FnMut(&str) -> Result<LogicalType>,
     ) -> Result<Value> {
-        super::bind::normalize(parameter, value, given, copy, read)
+        super::bind::normalize(self.0, parameter, value, given, copy, read)
     }
 
     fn restore_read(
@@ -299,6 +302,11 @@ impl Function for FileMetadataFunction {
 
 #[cfg(test)]
 mod tests {
+    fn metadata(name: &str) -> FileMetadataFunction {
+        FileMetadataFunction(
+            *crate::functions::declaration::METADATA.iter().find(|f| f.name == name).unwrap(),
+        )
+    }
     use super::*;
     use brew_storage::engine::{TxnContext, TxnId};
     use brew_storage::table_scanner::ScanStatus;
@@ -308,12 +316,8 @@ mod tests {
     fn restore_uses_ordered_paths_verbatim() -> Result<()> {
         let paths = ["report[1]", "*.csv", "report[1]"].map(String::from);
         let args = paths.clone().map(Value::Varchar);
-        let storage = Arc::new(FileMetadataFunction(TableFunction::Glob)).restore_read(
-            &args,
-            &[],
-            &[],
-            SessionTimeZone::default(),
-        )?;
+        let storage =
+            Arc::new(metadata("glob")).restore_read(&args, &[], &[], SessionTimeZone::default())?;
         assert_eq!(storage.input_paths(), Some(paths.as_slice()));
         let txn = TxnContext::read_write(TxnId(0), 0);
         let scanner = storage.create_scanner(&txn, &ScanRequest::default())?;
@@ -333,7 +337,7 @@ mod tests {
             env!("CARGO_MANIFEST_DIR")
         );
         let args = [Value::Varchar(file)];
-        let storage = Arc::new(FileMetadataFunction(TableFunction::ReadText)).restore_read(
+        let storage = Arc::new(metadata("read_text")).restore_read(
             &args,
             &[],
             &[],

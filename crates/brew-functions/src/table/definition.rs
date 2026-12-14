@@ -181,8 +181,18 @@ pub trait TableFunction: Debug + Send + Sync {
     fn name(&self) -> &str;
 
     /// Optional SQL binding rules supplied by the owner of the definition.
-    fn declaration(&self) -> Option<super::Builtin> {
+    fn declaration(&self) -> Option<super::TableDeclaration> {
         None
+    }
+
+    /// Resolve argument casts and output columns for an expression-aware SQL declaration.
+    /// Value-based functions use the signature and bind callbacks instead.
+    fn resolve_sql(
+        &self,
+        _spelled: &str,
+        _arguments: &[LogicalType],
+    ) -> Result<super::ResolvedTable> {
+        Err(Error::internal("missing table SQL resolver"))
     }
 
     /// Additional lowercase SQL aliases registered alongside [`Self::name`].

@@ -1,6 +1,8 @@
 //! Virtual system metadata tables (`duckdb_*`, `pragma_*`, `brew_*`).
 #![forbid(unsafe_code)]
 
+mod registration;
+pub use registration::register_builtins;
 mod device_card;
 mod engine_info;
 mod entries;

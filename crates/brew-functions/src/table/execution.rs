@@ -34,6 +34,6 @@ impl TableExecution {
             .resolve(name)?
             .descriptor()
             .declaration()
-            .map(super::Builtin::execution)
+            .map(|sql| sql.execution)
     }
 }

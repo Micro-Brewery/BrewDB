@@ -106,7 +106,12 @@ fn rows_of(chunks: &[brew_vector::Chunk]) -> Vec<Vec<Value>> {
 /// Runs a plan and returns its rows.
 fn run(text: &str) -> Vec<Vec<Value>> {
     let catalog = catalog();
-    let plan = Plan::parse(text).expect("a well formed plan");
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
+    brew_functions::register_builtin_table_functions(&mut functions).unwrap();
+    brew_system_tables::register_builtins(&mut functions).unwrap();
+    let plan =
+        Plan::parse_with_table_functions(text, functions.view().tables(), Default::default())
+            .expect("a well formed plan");
     plan.validate().expect("the plan holds together");
     let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     let chunks = query.collect(&Cancel::new(), &Pool::default()).expect("the query runs");
@@ -116,7 +121,12 @@ fn run(text: &str) -> Vec<Vec<Value>> {
 /// Runs a plan and returns the column names its root produces.
 fn names(text: &str) -> Vec<String> {
     let catalog = catalog();
-    let plan = Plan::parse(text).expect("a well formed plan");
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
+    brew_functions::register_builtin_table_functions(&mut functions).unwrap();
+    brew_system_tables::register_builtins(&mut functions).unwrap();
+    let plan =
+        Plan::parse_with_table_functions(text, functions.view().tables(), Default::default())
+            .expect("a well formed plan");
     let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     query.schema().names()
 }
@@ -124,7 +134,12 @@ fn names(text: &str) -> Vec<String> {
 /// Runs a plan that is expected to fail and returns the message.
 fn failure(text: &str) -> String {
     let catalog = catalog();
-    let plan = Plan::parse(text).expect("a well formed plan");
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
+    brew_functions::register_builtin_table_functions(&mut functions).unwrap();
+    brew_system_tables::register_builtins(&mut functions).unwrap();
+    let plan =
+        Plan::parse_with_table_functions(text, functions.view().tables(), Default::default())
+            .expect("a well formed plan");
     let query = build(&plan, &TestCatalog(&catalog)).expect("the query builds");
     match query.collect(&Cancel::new(), &Pool::default()) {
         Ok(_) => panic!("the query was expected to fail and did not"),
@@ -601,7 +616,12 @@ fn a_table_the_catalog_does_not_have_is_caught_when_the_tree_is_built() {
 /// How many pipelines a plan is cut into.
 fn pipelines(text: &str) -> usize {
     let catalog = catalog();
-    let plan = Plan::parse(text).expect("a well formed plan");
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
+    brew_functions::register_builtin_table_functions(&mut functions).unwrap();
+    brew_system_tables::register_builtins(&mut functions).unwrap();
+    let plan =
+        Plan::parse_with_table_functions(text, functions.view().tables(), Default::default())
+            .expect("a well formed plan");
     build(&plan, &TestCatalog(&catalog)).expect("the query builds").pipelines()
 }
 
@@ -818,7 +838,12 @@ fn crowd(groups: i32) -> TestStore {
 /// is the only one available here, because a `Value` is not ordered and the point is to compare two
 /// runs of the same query rather than to read the answer.
 fn under(catalog: &TestStore, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
-    let plan = Plan::parse(text).expect("a well formed plan");
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
+    brew_functions::register_builtin_table_functions(&mut functions).unwrap();
+    brew_system_tables::register_builtins(&mut functions).unwrap();
+    let plan =
+        Plan::parse_with_table_functions(text, functions.view().tables(), Default::default())
+            .expect("a well formed plan");
     plan.validate().expect("the plan holds together");
     let query = build_with(&plan, &TestCatalog(catalog), &Cancel::new(), memory, &Settings::new())
         .expect("the query builds");

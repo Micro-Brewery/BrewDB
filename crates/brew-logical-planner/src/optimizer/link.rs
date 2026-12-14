@@ -76,7 +76,7 @@ use crate::plan::{
     NodeRef, Plan, Slice, rids_of,
 };
 use brew_common::{Field, LogicalType, Result};
-use brew_functions::FILE_ROW_NUMBER;
+use brew_storage::format::FILE_ROW_NUMBER;
 
 use crate::optimizer::estimate;
 use crate::optimizer::pass::{Context, Pass};

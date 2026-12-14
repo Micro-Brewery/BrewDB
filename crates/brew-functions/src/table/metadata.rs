@@ -242,8 +242,25 @@ fn metadata_scanner(
 pub struct DuckdbKeywordsTableFunction;
 
 impl TableFunction for DuckdbKeywordsTableFunction {
-    fn declaration(&self) -> Option<super::Builtin> {
-        Some(super::Builtin::DuckdbKeywords)
+    fn declaration(&self) -> Option<super::TableDeclaration> {
+        Some(super::TableDeclaration {
+            capture_catalog: false,
+            ..super::TableDeclaration::new(
+                "duckdb_keywords",
+                super::TableExecution::System(super::SystemInput::None),
+            )
+        })
+    }
+    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
+        let function = "duckdb_keywords";
+        if !arguments.is_empty() {
+            return Err(nothing_at_all(function, arguments));
+        }
+        Ok(super::ResolvedTable {
+            function,
+            arguments: vec![],
+            columns: super::Columns::Fixed(keyword_fields()),
+        })
     }
 
     fn name(&self) -> &str {
@@ -293,8 +310,25 @@ impl TableFunction for DuckdbKeywordsTableFunction {
 pub struct DuckdbFunctionsTableFunction;
 
 impl TableFunction for DuckdbFunctionsTableFunction {
-    fn declaration(&self) -> Option<super::Builtin> {
-        Some(super::Builtin::DuckdbFunctions)
+    fn declaration(&self) -> Option<super::TableDeclaration> {
+        Some(super::TableDeclaration {
+            capture_catalog: true,
+            ..super::TableDeclaration::new(
+                "duckdb_functions",
+                super::TableExecution::System(super::SystemInput::None),
+            )
+        })
+    }
+    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
+        let function = "duckdb_functions";
+        if !arguments.is_empty() {
+            return Err(nothing_at_all(function, arguments));
+        }
+        Ok(super::ResolvedTable {
+            function,
+            arguments: vec![],
+            columns: super::Columns::Fixed(function_fields()),
+        })
     }
 
     fn name(&self) -> &str {
@@ -374,8 +408,25 @@ impl TableFunction for DuckdbFunctionsTableFunction {
 pub struct DuckdbTypesTableFunction;
 
 impl TableFunction for DuckdbTypesTableFunction {
-    fn declaration(&self) -> Option<super::Builtin> {
-        Some(super::Builtin::DuckdbTypes)
+    fn declaration(&self) -> Option<super::TableDeclaration> {
+        Some(super::TableDeclaration {
+            capture_catalog: false,
+            ..super::TableDeclaration::new(
+                "duckdb_types",
+                super::TableExecution::System(super::SystemInput::None),
+            )
+        })
+    }
+    fn resolve_sql(&self, _: &str, arguments: &[LogicalType]) -> Result<super::ResolvedTable> {
+        let function = "duckdb_types";
+        if !arguments.is_empty() {
+            return Err(nothing_at_all(function, arguments));
+        }
+        Ok(super::ResolvedTable {
+            function,
+            arguments: vec![],
+            columns: super::Columns::Fixed(type_fields()),
+        })
     }
 
     fn name(&self) -> &str {
@@ -454,4 +505,14 @@ impl TableFunction for DuckdbTypesTableFunction {
     ) -> Result<Arc<dyn TableScanner>> {
         create_static_scan("duckdb_types", bind_data, request)
     }
+}
+
+fn nothing_at_all(function: &'static str, arguments: &[LogicalType]) -> Error {
+    let written: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+    let name = function;
+    Error::binder(format!(
+        "No function matches the given name and argument types '{name}({})'. You might need to \
+         add explicit type casts.\n\tCandidate functions:\n\t\"{name}\"()\n",
+        written.join(", ")
+    ))
 }

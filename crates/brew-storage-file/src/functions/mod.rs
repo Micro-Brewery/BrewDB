@@ -4,17 +4,19 @@ mod metadata;
 
 use crate::scan::FileTableStorage;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
-use brew_functions::TableFunction as Declaration;
+mod declaration;
 use brew_functions::registry::FunctionRegistry;
 use brew_functions::table::{
     NamedParameter, ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData,
 };
+use brew_functions::table::{ResolvedTable, TableDeclaration};
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{ScanRequest, TableScanner, TableStatistics};
+use declaration::{FileDefinition, FileKind};
 use std::sync::Arc;
 
 #[derive(Debug)]
-struct Reader(Declaration);
+struct Reader(FileDefinition);
 
 impl Reader {
     fn storage(
@@ -24,8 +26,9 @@ impl Reader {
     ) -> Result<Arc<FileTableStorage>> {
         let mut named = sql.map_or_else(Vec::new, |sql| sql.options.to_vec());
         for (name, value) in &args.named {
-            let parameter = NamedParameter::lookup(self.0, self.name(), name)?;
+            let parameter = NamedParameter::lookup(self.0.declaration(), self.name(), name)?;
             let normalized = bind::normalize(
+                self.0,
                 parameter,
                 value.clone(),
                 &value.logical_type(),
@@ -90,23 +93,21 @@ impl TableFunctionBindData for BoundFile {
 }
 
 impl TableFunction for Reader {
-    fn declaration(&self) -> Option<Declaration> {
-        Some(self.0)
+    fn resolve_sql(&self, spelled: &str, arguments: &[LogicalType]) -> Result<ResolvedTable> {
+        self.0.resolve(spelled, arguments)
+    }
+    fn declaration(&self) -> Option<TableDeclaration> {
+        Some(self.0.declaration())
     }
 
     fn name(&self) -> &str {
         self.0.name()
     }
     fn aliases(&self) -> &[&str] {
-        self.0.aliases()
+        self.0.aliases
     }
     fn format_keys(&self) -> &[&str] {
-        match self.0 {
-            Declaration::ReadParquet => &["parquet"],
-            Declaration::ReadCsv => &["csv", "tsv"],
-            Declaration::ReadJson => &["json", "jsonl", "ndjson"],
-            _ => &[],
-        }
+        self.0.formats
     }
     fn bind_write(
         &self,
@@ -116,14 +117,14 @@ impl TableFunction for Reader {
     }
 
     fn description(&self) -> &str {
-        match self.0 {
-            Declaration::ReadParquet => "Read one or more Parquet files",
-            Declaration::ReadCsv => "Read one or more CSV files",
+        match self.0.kind {
+            FileKind::Parquet => "Read one or more Parquet files",
+            FileKind::Csv => "Read one or more CSV files",
             _ => "Read JSON documents from files",
         }
     }
     fn supports_filter_pushdown(&self) -> bool {
-        self.0 == Declaration::ReadParquet
+        self.0.kind == FileKind::Parquet
     }
     fn supports_projection_pushdown(&self) -> bool {
         true
@@ -136,7 +137,7 @@ impl TableFunction for Reader {
         copy: bool,
         read: &mut dyn FnMut(&str) -> Result<LogicalType>,
     ) -> Result<Value> {
-        bind::normalize(parameter, value, given, copy, read)
+        bind::normalize(self.0, parameter, value, given, copy, read)
     }
     fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
         Ok(Arc::new(BoundFile(self.storage(args, None)?)))
@@ -185,13 +186,10 @@ impl TableFunction for Reader {
 /// # Errors
 /// Returns an error on conflicting declarations.
 pub fn register_builtins(registry: &mut FunctionRegistry) -> Result<()> {
-    for function in [Declaration::ReadParquet, Declaration::ReadCsv]
-        .into_iter()
-        .chain(Declaration::json_readers())
-    {
+    for &function in declaration::READERS {
         registry.register_table_definition(Arc::new(Reader(function)))?;
     }
-    for function in Declaration::metadata_readers() {
+    for &function in declaration::METADATA {
         registry.register_table_definition(Arc::new(metadata::FileMetadataFunction(function)))?;
     }
     Ok(())
@@ -212,6 +210,9 @@ mod tests {
     use brew_formats::ParquetTableScanner;
     use brew_formats::parquet::Writer as ParquetWriter;
 
+    fn reader(name: &str) -> Reader {
+        Reader(*declaration::READERS.iter().find(|r| r.name == name).unwrap())
+    }
     fn temp_path(suffix: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         let pid = std::process::id();
@@ -355,7 +356,7 @@ mod tests {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],
             named: BTreeMap::new(),
         };
-        let bound = Reader(Declaration::ReadParquet).bind(&args)?;
+        let bound = reader("read_parquet").bind(&args)?;
         assert_eq!(bound.schema().len(), 2);
         assert_eq!(
             bound.statistics().and_then(|s| s.row_count()).and_then(|s| s.value().copied()),
@@ -368,21 +369,21 @@ mod tests {
             filters: vec![Test { column: 0, op: Op::Greater, value: Bound::Int(1000) }],
             ..Default::default()
         };
-        let scanner = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
+        let scanner = reader("read_parquet").create_scanner(&bound, &req)?;
         assert_eq!(
-            Reader(Declaration::ReadParquet).filter_pushdown(&req.filters[0]),
+            reader("read_parquet").filter_pushdown(&req.filters[0]),
             brew_storage::table_scanner::FilterPushdown::Inexact
         );
         let mut out = Chunk::empty(&[]);
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::Finished);
         let req = ScanRequest { count_only: true, ..Default::default() };
-        let scanner = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
+        let scanner = reader("read_parquet").create_scanner(&bound, &req)?;
         assert!(scanner.schema().is_empty());
         assert_eq!(scanner.init_local()?.next_chunk(&mut out)?, ScanStatus::HaveMore);
         assert_eq!(out.len(), 3);
 
         let req = ScanRequest { columns: vec![1, 0], limit: Some(2), ..ScanRequest::default() };
-        let source = Reader(Declaration::ReadParquet).create_scanner(&bound, &req)?;
+        let source = reader("read_parquet").create_scanner(&bound, &req)?;
         assert_eq!(source.schema()[0].name, "name");
         assert_eq!(source.schema()[1].name, "id");
 
@@ -422,11 +423,11 @@ mod tests {
             positional: vec![Value::Varchar(path.to_string_lossy().into_owned())],
             named,
         };
-        let bound = Reader(Declaration::ReadCsv).bind(&args)?;
+        let bound = reader("read_csv").bind(&args)?;
         assert_eq!(bound.schema().len(), 2);
 
         let req = ScanRequest { columns: vec![1], ..ScanRequest::default() };
-        let source = Reader(Declaration::ReadCsv).create_scanner(&bound, &req)?;
+        let source = reader("read_csv").create_scanner(&bound, &req)?;
         source.prepare(&ScanHints::default())?;
         let mut cursor = source.init_local()?;
         let mut out = Chunk::empty(&[]);

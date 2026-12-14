@@ -322,7 +322,7 @@ impl FunctionRegistry {
         super::register_expressions(&mut functions)?;
         crate::register_builtin_table_functions(&mut functions)?;
         register_external(&mut functions)?;
-        functions.register_declarations()?;
+
         Ok(functions)
     }
 
@@ -331,10 +331,6 @@ impl FunctionRegistry {
         let mut functions = Self { tables, ..Self::default() };
         super::register_expressions(&mut functions)?;
         Ok(functions)
-    }
-
-    pub(crate) fn register_declarations(&mut self) -> Result<()> {
-        crate::table::register_declarations(self)
     }
 
     /// Capture any implementation-supplied names before publishing them.

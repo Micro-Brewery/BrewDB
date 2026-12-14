@@ -30,9 +30,8 @@ use brew_common::{
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
 use brew_functions::common::{percentage, row_count};
-use brew_functions::{
-    Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
-};
+use brew_functions::{Columns, FunctionKind, Resolved, kind_of, resolve};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{is_file, is_pattern};
 
 use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case};
@@ -587,7 +586,7 @@ pub(crate) struct Binder<'a> {
     /// Where we are, for an error message that says which clause the writer should look at.
     pub(crate) clause: &'static str,
     /// Whether a name that is no column is read as the string it spells, which is what the pin
-    /// does in the arguments of most table functions. See [`TableFunction::takes_identifiers`].
+    /// does in the arguments of most table functions. See [`brew_functions::table::TableExecution::supports_lateral`].
     pub(crate) identifiers_as_strings: bool,
     /// Whether a Parquet file that could be read through a native mirror is bound from its outline
     /// alone, which is the columns and the row count and none of the row groups.
