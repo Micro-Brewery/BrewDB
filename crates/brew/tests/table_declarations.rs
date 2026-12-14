@@ -92,6 +92,20 @@ fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> R
 #[test]
 fn file_aliases_and_options_come_from_the_selected_reader() {
     let entries = brew_functions::functioncatalog::function_entries_with(&tables());
+    let first_arguments = |name: &str| {
+        entries
+            .iter()
+            .filter(|entry| entry.name == name)
+            .map(|entry| entry.parameter_types[0].as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(first_arguments("read_single_json_file"), ["VARCHAR"]);
+    for name in
+        ["read_json", "read_json_auto", "read_ndjson", "read_json_objects", "read_ndjson_objects"]
+    {
+        assert_eq!(first_arguments(name), ["ANY[]", "VARCHAR", "VARIANT"], "{name}");
+    }
+    assert_eq!(first_arguments("glob"), ["VARCHAR", "ANY[]", "VARIANT"]);
     // The two file reader aliases report as their own functions and not as aliases, which is
     // what the pin does with them.
     let scan: Vec<&brew_functions::FunctionEntry> =

@@ -48,12 +48,16 @@ impl FileDefinition {
         sql.parameters = self.parameters();
         sql.aliases = self.aliases;
         sql.listed_parameters = self.json().map(scan::listed);
-        sql.overloads = if self.kind == FileKind::BloomProbe {
-            &[&["VARCHAR", "VARCHAR", "ANY"]]
-        } else if self.json().is_some() || self.lists_files() {
-            &[&["VARCHAR"], &["ANY[]"], &["VARIANT"]]
-        } else {
-            &[&["VARCHAR"]]
+        sql.overloads = match self.kind {
+            FileKind::BloomProbe => &[&["VARCHAR", "VARCHAR", "ANY"]],
+            FileKind::Json(scan::Function::Single)
+            | FileKind::Csv
+            | FileKind::Parquet
+            | FileKind::Footer(_) => &[&["VARCHAR"]],
+            FileKind::Json(_) => &[&["ANY[]"], &["VARCHAR"], &["VARIANT"]],
+            FileKind::Paths | FileKind::Contents { .. } => {
+                &[&["VARCHAR"], &["ANY[]"], &["VARIANT"]]
+            }
         };
         sql
     }
