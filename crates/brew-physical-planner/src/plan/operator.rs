@@ -214,6 +214,12 @@ pub struct Operator {
 }
 
 impl Operator {
+    /// Logical root of the output subtree, including a filter evaluated by a scan.
+    #[must_use]
+    pub fn logical_output(&self) -> NodeRef {
+        self.node.fused_predicate().unwrap_or(self.logical)
+    }
+
     /// The output layout provided by this node.
     #[must_use]
     pub fn output(&self) -> &Schema {

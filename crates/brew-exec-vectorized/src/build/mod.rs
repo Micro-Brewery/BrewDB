@@ -79,8 +79,8 @@ use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::query::Query;
 use crate::scan::source::{
-    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
-    ScannerCursor, Series, Summary,
+    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, ScannerCursor,
+    Series, Summary,
 };
 use crate::scan::system::Metadata;
 use crate::schema::Schema;
@@ -176,7 +176,7 @@ pub fn build_measured<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report, cutoff: None, explain: None },
         None,
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -199,7 +199,7 @@ pub fn build_with_context<'a>(plan: &'a Plan, ctx: BuildContext<'a, '_>) -> Resu
             explain: ctx.explain,
         },
         None,
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -242,7 +242,7 @@ pub fn build_measured_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -277,7 +277,7 @@ pub fn build_pruned_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
-        Some(plan.root()),
+        true,
         Vec::new(),
     )
 }
@@ -310,7 +310,7 @@ pub fn build_cut_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
-        pruned.then(|| plan.root()),
+        pruned,
         Vec::new(),
     )
 }
@@ -349,7 +349,7 @@ pub fn build_handed_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
-        pruned.then(|| plan.root()),
+        pruned,
         handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
     )
 }
@@ -491,10 +491,52 @@ fn build_measured_with_sink<'a>(
     catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
-    pruning_only: Option<NodeRef>,
+    pruning_only: bool,
     handoffs: Vec<Arc<Sideways<'a>>>,
 ) -> Result<Query<'a>> {
-    build_from(plan, catalog, under, sink, pruning_only, handoffs, plan.root(), Vec::new())
+    let mode = if pruning_only { RootMode::PruneFilter } else { RootMode::Execute };
+    build_from(plan, catalog, under, sink, mode, handoffs, plan.root(), Vec::new())
+}
+
+enum RootMode<'p> {
+    Execute,
+    PruneFilter,
+    CompiledScan(&'p brew_physical_planner::Operator),
+}
+
+/// The caller runs the row predicate in generated code. Use its planned scan occurrence
+/// directly so a physical rewrite cannot revive old logical storage filters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_compiled_scan<'a>(
+    plan: &'a Plan,
+    catalog: &dyn TableResolver<'a>,
+    execution: brew_pipeline::Execution<'_>,
+    seams: &Settings,
+    sink: Arc<dyn GlobalSinkState + 'a>,
+    scan: &brew_physical_planner::Operator,
+    cut: Option<&TopCut>,
+    handoffs: &[Handoff<'a>],
+) -> Result<Query<'a>> {
+    let report = Report::new();
+    let under = BuildUnder {
+        cancel: execution.cancel,
+        memory: execution.budget.memory,
+        seams,
+        session: execution.session,
+        report: &report,
+        cutoff: cut.map(|cut| Arc::clone(&cut.0)),
+        explain: None,
+    };
+    build_from(
+        plan,
+        catalog,
+        under,
+        Some(sink),
+        RootMode::CompiledScan(scan),
+        handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
+        scan.logical,
+        Vec::new(),
+    )
 }
 
 /// One round of a recursive definition: the part of `plan` under `root`, built as a query of its
@@ -519,7 +561,7 @@ pub(crate) fn build_round<'a>(
     };
     let held = held.into_iter().map(|(cte, chunks)| Held { cte, chunks, filling: None }).collect();
     let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
-    build_from(plan, catalog, under, Some(sink), None, Vec::new(), top, held)
+    build_from(plan, catalog, under, Some(sink), RootMode::Execute, Vec::new(), top, held)
 }
 
 /// What a recursive definition needs to build its rounds with, taken from the build of the query
@@ -559,7 +601,7 @@ fn build_from<'a>(
     catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
-    pruning_only: Option<NodeRef>,
+    mode: RootMode<'_>,
     handoffs: Vec<Arc<Sideways<'a>>>,
     top: NodeRef,
     held: Vec<Held>,
@@ -590,17 +632,15 @@ fn build_from<'a>(
         drivers: Vec::new(),
         pruning: Vec::new(),
         needles: Vec::new(),
-        pushing: None,
         sideways: handoffs.next(),
         above: handoffs.collect(),
         armed: Vec::new(),
         cutoff,
         top_counts: Vec::new(),
         marking: None,
-        pruning_only,
         held,
     };
-    let segment = match building.prepare_root(top, sink.is_none())? {
+    let segment = match building.prepare_root(top, sink.is_none(), mode)? {
         pipeline_builder::PreparedRoot::Open(segment) => segment,
         pipeline_builder::PreparedRoot::Terminal(schema) => {
             return Ok(
@@ -2433,16 +2473,6 @@ struct Building<'a, 'b> {
     /// The text the `LIKE` conjuncts of that same filter need every row to hold, travelling the same
     /// one step down and cleared everywhere `pruning` is.
     needles: Vec<(usize, Vec<u8>)>,
-    /// The whole filter, offered to the scan directly below it to apply rather than only to prune
-    /// with.
-    ///
-    /// Travels the same one step down as `pruning` and answers a different question. Pruning is
-    /// always worth handing over, because a test the scan cannot use costs nothing. This is only
-    /// handed over when the scan can apply all of it, since a scan applying some of a filter and no
-    /// filter running above it is rows that should have gone and did not, so the filter arm offers it
-    /// and then reads whether it was taken. Taken is the scan arm leaving `None` here, and that is
-    /// the arm's way of saying the operator above it is not needed.
-    pushing: Option<Pushdown>,
     /// The runtime filter of the join whose driving side is being walked into, for the scan at the
     /// bottom of it.
     ///
@@ -2477,8 +2507,6 @@ struct Building<'a, 'b> {
     /// the scan or the filter operator to mark the rows it keeps rather than cut them. See
     /// [`marks_through`].
     marking: Option<NodeRef>,
-    /// The filter that only prunes the scan under it, for [`build_pruned_into`].
-    pruning_only: Option<NodeRef>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
 }

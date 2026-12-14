@@ -41,14 +41,13 @@ pub use operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain, Fetch,
     FetchTarget, Filter, FilterState, Filtering, GroupingSets, Join, LateralFunction, Limit,
     LimitPercent, LimitTies, LinkJoin, MaterializedCte, Project, ProjectState, Projecting,
-    RecursiveCte, ScanState, SetOp, Sort, TableFunction, TableScan, TableScanSource, TopN, Values,
-    Window,
+    RecursiveCte, ScanPredicate, ScanState, SetOp, Sort, TableFunction, TableScan, TableScanSource,
+    TopN, Values, Window,
 };
 pub use plan::{
-    Boundedness, ExecutionCapabilities, ExecutionResources, ExpressionBinder, FilterMode,
-    InputOrder, Operator, OperatorContext, OperatorStates, PhysicalOperator,
-    PhysicalOperatorVisitor, PhysicalPlan, PhysicalRole, PrepareContext, Properties, ScanCursor,
-    ScanPredicate, Schema, TableReference,
+    Boundedness, ExecutionCapabilities, ExecutionResources, ExpressionBinder, InputOrder, Operator,
+    OperatorContext, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan,
+    PhysicalRole, PrepareContext, Properties, ScanCursor, Schema, TableReference,
 };
 pub use planner::{
     PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,

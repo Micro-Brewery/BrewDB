@@ -1,7 +1,6 @@
-//! Streaming filters and markers for predicates evaluated by a selected scan.
+//! Streaming filters for predicates evaluated above an input.
 
 use crate::plan::validation::single_input;
-use crate::{FilterMode, TableScan};
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::ExprRef;
@@ -12,12 +11,10 @@ use std::sync::Arc;
 pub struct Filter {
     /// Child physical node.
     pub input: usize,
-    /// Original predicate, retained for source mapping even when the scan evaluates it.
+    /// Predicate evaluated on each input batch.
     pub predicate: ExprRef,
     /// Executable predicate bindings for this input.
     pub bindings: InputBindings,
-    /// Selected evaluation placement.
-    pub mode: FilterMode,
     /// Actual input-preserving output layout.
     pub output: Schema,
     /// Provided properties inherited from the input.
@@ -30,19 +27,12 @@ impl PhysicalOperator for Filter {
     }
 
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
-        Ok(if self.mode == FilterMode::Scan {
-            crate::ExecutionCapabilities::PASS_THROUGH
-        } else {
-            crate::ExecutionCapabilities::STREAM
-        })
+        Ok(crate::ExecutionCapabilities::STREAM)
     }
     fn create_state<'a>(
         self: Arc<Self>,
         context: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'a>> {
-        if self.mode == FilterMode::Scan {
-            return Ok(crate::OperatorStates::pass_through());
-        }
         let input = context.input(0)?;
         let expressions = self.bindings.expressions(context.plan);
         let predicate = Prepared::one(&expressions, self.predicate, input)?;
@@ -50,7 +40,7 @@ impl PhysicalOperator for Filter {
     }
 
     fn name(&self) -> &str {
-        if self.mode == FilterMode::Scan { "Filter (in Scan)" } else { "Filter" }
+        "Filter"
     }
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
@@ -62,8 +52,7 @@ impl PhysicalOperator for Filter {
         self.provided
     }
     fn expressions(&self) -> &[ExprRef] {
-        // The scan owns fused predicate evaluation and rewrites it exactly once.
-        if self.mode == FilterMode::Scan { &[] } else { std::slice::from_ref(&self.predicate) }
+        std::slice::from_ref(&self.predicate)
     }
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
@@ -76,15 +65,6 @@ impl PhysicalOperator for Filter {
             ));
         }
         context.expressions.validate(&[self.predicate], child.output(), &self.bindings)?;
-        if self.mode == FilterMode::Scan {
-            let predicate =
-                child.node.downcast_ref::<TableScan>().and_then(|s| s.predicate.as_ref());
-            if !predicate
-                .is_some_and(|p| p.logical == context.logical && p.predicate == self.predicate)
-            {
-                return Err(Error::internal("physical filter placement disagrees with its scan"));
-            }
-        }
         Ok(())
     }
     fn with_new_inputs(
@@ -98,14 +78,6 @@ impl PhysicalOperator for Filter {
         filter.input = input;
         filter.output = child.output().clone();
         filter.provided = child.node.properties();
-        if filter.mode == FilterMode::Scan {
-            filter.predicate = child
-                .node
-                .downcast_ref::<TableScan>()
-                .and_then(|s| s.predicate.as_ref())
-                .ok_or_else(|| Error::internal("fused filter lost its scan predicate"))?
-                .predicate;
-        }
         filter.bindings = context.expressions.bind(&[filter.predicate], &filter.output)?;
         filter.validate(context)?;
         Ok(Arc::new(filter))
@@ -115,12 +87,6 @@ impl PhysicalOperator for Filter {
         roots: &[ExprRef],
         context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
-        if self.mode == FilterMode::Scan {
-            if !roots.is_empty() {
-                return Err(Error::internal("a fused predicate must be rewritten on its scan"));
-            }
-            return self.with_new_inputs(self.inputs(), context);
-        }
         let [predicate] = roots else {
             return Err(Error::internal("physical filter requires one predicate"));
         };

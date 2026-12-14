@@ -6,12 +6,9 @@
 //! layer below does not know yet, and the caller runs the vectorized engine instead. [`Compiled::run`]
 //! then runs the stages in order and returns the answer as chunks.
 //!
-//! A pipeline over a base table reads it through the vectorized engine. The plan is cloned with the
-//! `TableScan` node as its root, built by `brew_exec_vectorized` into a query whose root is a sink of ours, and
-//! every chunk the scan produces is handed to the compiled body as one morsel. When a filter sits
-//! right above the `TableScan`, the scan is built from it with `brew_exec_vectorized::build_pruned_into`, which
-//! uses the filter only to skip the parts the zone maps rule out, so the body sees fewer chunks,
-//! runs the filter itself, and none of the zone maps live in this crate. An aggregate
+//! The host receives the exact physical scan selected for each pipeline. It applies the
+//! predicate's block pruning hints. The generated body evaluates the full expression once
+//! per surviving row. An aggregate
 //! over a scan runs on as many workers as the scan has threads, each with its own state and its
 //! own [`Rt`] made by [`Rt::worker`], and the workers' groups are merged into the query's when
 //! they finish. When only a limit with no order reads the groups, the workers agree on the first
@@ -58,6 +55,7 @@ pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff}
 /// A query the compiled engine has agreed to run.
 #[derive(Debug)]
 pub struct Compiled {
+    physical: PhysicalPlan,
     graph: Graph,
     query: Query,
     tiers: Tiers,
@@ -112,7 +110,7 @@ pub fn compile_physical(
     let generated = started.elapsed().saturating_sub(planned);
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
-    Ok(Compiled { graph, query, tiers, rt })
+    Ok(Compiled { physical: physical.clone(), graph, query, tiers, rt })
 }
 
 /// For each stage, what the statistics say about each column it scans, in the form
@@ -359,8 +357,9 @@ impl Compiled {
                     // An aggregate with no groups the table's statistics answer, as they do for the
                     // vectorized engine, reads no rows.
                     if !self.tiers.rows()
-                        && let Source::Scan { node, .. } = &p.source
-                        && let Some(values) = under.host.summarized_for_scan(*node)?
+                        && let Source::Scan { physical, .. } = &p.source
+                        && let Some(values) =
+                            under.host.summarized_for_scan(&self.physical.operators()[*physical])?
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         let mut chunks = Vec::new();
@@ -420,7 +419,7 @@ impl Compiled {
                         _ => feed,
                     };
                     match &p.source {
-                        Source::Scan { node, .. } => {
+                        Source::Scan { node, physical, .. } => {
                             let handoffs: Vec<ScanHandoff<'_>> = handed
                                 .iter()
                                 .enumerate()
@@ -432,7 +431,7 @@ impl Compiled {
                                     secondary: at > 0,
                                 })
                                 .collect();
-                            feed.scan(*node, under, &handoffs)?;
+                            feed.scan(&self.physical.operators()[*physical], under, &handoffs)?;
                         }
                         Source::Values { rows, columns } => {
                             for part in rows.chunks(brew_vector::VECTOR_SIZE) {

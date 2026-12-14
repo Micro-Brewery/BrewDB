@@ -38,7 +38,7 @@ use crate::rt::like::Like;
 use crate::rt::table::{Agreed, Distinct, GroupTable, Job, LANE_BITS, SetPart};
 use crate::rt::{Ablate, RUNTIME_ERROR, Rt, text};
 use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
-use brew_physical_planner::{NodeRef, ScanHandoff, TopCutoff};
+use brew_physical_planner::{Operator, ScanHandoff, TopCutoff};
 use brew_pipeline::{Lease, Morsel as Cut, Progress, Sink};
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
@@ -732,17 +732,17 @@ impl<'a> Feed<'a> {
         Ok(())
     }
 
-    /// Runs the body over every chunk of a scan by asking the host to drive `scan_node` into this
+    /// Runs the body over every chunk of a scan by asking the host to drive `scan` into this
     /// feed. The host applies zone-map filter pruning, top-N cutoffs, and join-key handoffs.
     pub(crate) fn scan<'p>(
         &'p self,
-        scan_node: NodeRef,
+        scan: &Operator,
         under: Under<'p>,
         handoffs: &[ScanHandoff<'_>],
     ) -> Result<()> {
         let sink = Arc::new(Scan(self));
         under.host.run_scan(
-            scan_node,
+            scan,
             under.execution,
             under.seams,
             sink,

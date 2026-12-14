@@ -155,7 +155,7 @@ impl PhysicalPlan {
                         out,
                         "{} ({detail}) [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root_op.logical,
+                        root_op.logical_output(),
                         operator.logical,
                         operator.output().width()
                     );
@@ -165,7 +165,7 @@ impl PhysicalPlan {
                         out,
                         "{} [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root_op.logical,
+                        root_op.logical_output(),
                         operator.logical,
                         operator.output().width()
                     );

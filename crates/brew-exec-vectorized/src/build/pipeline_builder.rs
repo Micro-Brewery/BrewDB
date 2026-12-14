@@ -33,24 +33,38 @@ impl<'a> Building<'a, '_> {
         &mut self,
         reference: NodeRef,
         allow_terminal: bool,
+        mode: RootMode<'_>,
     ) -> Result<PreparedRoot<'a>> {
-        // Compiled pruning-only handoffs intentionally skip applying the root predicate, only
-        // forwarding its zone-map bounds and needles to the scan underneath.
-        if self.pruning_only == Some(reference) {
-            let Some(logical::Filter { input, predicate }) =
-                self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
-            else {
-                return Err(Error::internal("a pruned scan whose root is not a filter"));
-            };
-            self.pruning = brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
-            self.needles =
-                brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
-            let below = self.prepare_physical(input, false);
-            self.pruning.clear();
-            self.needles.clear();
-            return below;
+        match mode {
+            RootMode::Execute => self.prepare_physical(reference, allow_terminal),
+            RootMode::CompiledScan(operator) => {
+                let mut scan = operator
+                    .node
+                    .downcast_ref::<brew_physical_planner::TableScan>()
+                    .ok_or_else(|| Error::internal("compiled scan requires a TableScan"))?
+                    .clone();
+                if let Some(predicate) = scan.predicate.take() {
+                    self.pruning = predicate.bounds.tests;
+                    self.needles = predicate.bounds.needles;
+                }
+                let scan =
+                    brew_physical_planner::Operator { logical: reference, node: Arc::new(scan) };
+                let physical = PhysicalPlan::new(vec![scan], self.plan)?;
+                self.prepare_plan(&physical, false)
+            }
+            RootMode::PruneFilter => {
+                let Some(logical::Filter { input, predicate }) =
+                    self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
+                else {
+                    return Err(Error::internal("a pruned scan whose root is not a filter"));
+                };
+                self.pruning =
+                    brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
+                self.needles =
+                    brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
+                self.prepare_physical(input, false)
+            }
         }
-        self.prepare_physical(reference, allow_terminal)
     }
 
     fn prepare_physical(
@@ -74,8 +88,11 @@ impl<'a> Building<'a, '_> {
         let root_idx = physical.operators().len() - 1;
         let (terminal, extra_breakers) = physical.admit_execution(allow_terminal)?;
         if !extra_breakers.is_empty() {
-            self.shape =
-                Shape::under_with_breakers(self.plan, physical.root().logical, &extra_breakers);
+            self.shape = Shape::under_with_breakers(
+                self.plan,
+                physical.root().logical_output(),
+                &extra_breakers,
+            );
             for id in self.shape.all() {
                 self.report.pipeline(id);
                 for &before in self.shape.waits_for(id) {
@@ -102,7 +119,6 @@ impl<'a> Building<'a, '_> {
         };
         self.pruning.clear();
         self.needles.clear();
-        self.pushing = None;
         Ok(segment)
     }
 
@@ -206,14 +222,12 @@ impl<'a> Building<'a, '_> {
                             drivers: Vec::new(),
                             pruning: Vec::new(),
                             needles: Vec::new(),
-                            pushing: None,
                             sideways: None,
                             above: Vec::new(),
                             armed: Vec::new(),
                             cutoff: None,
                             top_counts: Vec::new(),
                             marking: None,
-                            pruning_only: None,
                             held: Vec::new(),
                         };
                         let below = child.lower_physical_node(self.physical, explain_op.input)?;
@@ -265,19 +279,15 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_filter(&mut self, filter_op: &brew_physical_planner::Filter) {
-                if filter_op.mode != brew_physical_planner::FilterMode::Stream {
-                    self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
-                    return;
-                }
                 self.out = Some((|| {
                     let operator = &self.physical.operators()[self.at];
                     let plan = self.builder.plan;
                     let input_idx = filter_op.input;
-                    let input_logical = self.physical.operators()[input_idx].logical;
+                    let input_logical = self.physical.operators()[input_idx].logical_output();
                     let logical_predicate = plan
                         .node(self.reference)
                         .downcast_ref::<logical::Filter>()
-                        .map(|f| f.predicate);
+                        .map(|_| filter_op.predicate);
                     if let Some(pred) = logical_predicate {
                         self.builder.pruning =
                             brew_logical_planner::optimizer::bounds::of(plan, input_logical, pred);
@@ -594,7 +604,7 @@ impl<'a> Building<'a, '_> {
                         .map(|key| key.expr)
                         .eq(top.exprs.iter().copied())
                 {
-                    let input = physical.operators()[*child].logical;
+                    let input = physical.operators()[*child].logical_output();
                     let saved = self.top_counts.len();
                     if let Some((aggregate, call)) = count_top_aggregate(self.plan, input, top.keys)
                         && let Ok(bound) = usize::try_from(top.count.saturating_add(top.offset))
@@ -635,11 +645,7 @@ impl<'a> Building<'a, '_> {
                 ));
             }
         };
-        let fused = operator.node.fused_predicate().or_else(|| {
-            (kind == ExecutionCapabilities::SOURCE)
-                .then(|| self.pushing.as_ref().map(|p| p.node))
-                .flatten()
-        });
+        let fused = operator.node.fused_predicate();
         let counters = (kind != ExecutionCapabilities::PASS_THROUGH).then(|| {
             self.watch_doing(
                 reference,
@@ -697,8 +703,8 @@ impl<'a> Building<'a, '_> {
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let plan = self.plan;
-        let child_logical = physical.operators()[link_op.inputs[0]].logical;
-        let parent_logical = physical.operators()[link_op.inputs[1]].logical;
+        let child_logical = physical.operators()[link_op.inputs[0]].logical_output();
+        let parent_logical = physical.operators()[link_op.inputs[1]].logical_output();
         let found = self.linked(
             reference,
             child_logical,
@@ -798,7 +804,7 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         let left_idx = join_op.inputs[0];
         let right_idx = join_op.inputs[1];
-        let right_logical = physical.operators()[right_idx].logical;
+        let right_logical = physical.operators()[right_idx].logical_output();
         let kind = join_op.kind;
         let conditions = join_op.conditions;
 
@@ -808,7 +814,7 @@ impl<'a> Building<'a, '_> {
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
             {
-                let inner_right = physical.operators()[inner_join.inputs[1]].logical;
+                let inner_right = physical.operators()[inner_join.inputs[1]].logical_output();
                 if let Some(first) =
                     walk(plan, self.catalog, inner_join.kind, inner_right, inner_join.conditions)
                     && first.fuses_with(plan, &found)
@@ -835,8 +841,8 @@ impl<'a> Building<'a, '_> {
         let order =
             join_op.input_order().ok_or_else(|| Error::internal("missing join input order"))?;
         let [held_idx, driving_idx] = order.ordered(&join_op.inputs)?;
-        let parent = physical.operators()[held_idx].logical;
-        let driving_logical = physical.operators()[driving_idx].logical;
+        let parent = physical.operators()[held_idx].logical_output();
+        let driving_logical = physical.operators()[driving_idx].logical_output();
         let gathering = self
             .shape
             .build_pipeline(reference)
@@ -902,12 +908,21 @@ impl<'a> Building<'a, '_> {
         let Some(agg_op) = operator.node.downcast_ref::<brew_physical_planner::Aggregate>() else {
             return Err(Error::internal("an aggregate was built from a node that is not one"));
         };
-        let input = physical.operators()[agg_op.input].logical;
+        let child = &physical.operators()[agg_op.input];
+        let input = child.logical_output();
+        // Stored answers inspect the logical predicate. A physical rewrite can
+        // change which rows reach this aggregate without editing that arena.
+        let original = child
+            .node
+            .downcast_ref::<brew_physical_planner::TableScan>()
+            .and_then(|scan| scan.predicate.as_ref())
+            .is_none_or(|p| p.is_original(self.plan));
         let index = agg_op.index;
         let groups = agg_op.groups;
         let aggregates = agg_op.aggregates;
         let stored = self.session.rules().enabled(Rule::StoredAnswers);
-        if bound.max_groups.is_none()
+        if original
+            && bound.max_groups.is_none()
             && bound.having_count.is_none()
             && let Some((reader, order, covered, group_type)) =
                 covering_grouped_distinct(self.plan, self.catalog, input, groups, aggregates)?
@@ -926,7 +941,8 @@ impl<'a> Building<'a, '_> {
                 self.watch(reference, id, pipeline, "Aggregate", Some("covering grouped distinct"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
-        if bound.max_groups.is_none()
+        if original
+            && bound.max_groups.is_none()
             && bound.having_count.is_none()
             && let Some(values) =
                 stored_summary(self.plan, self.catalog, input, groups, aggregates)?
@@ -945,7 +961,8 @@ impl<'a> Building<'a, '_> {
         let schema = agg_op.output.clone();
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
-        if stored
+        if original
+            && stored
             && bound.max_groups.is_none()
             && let Some(records) = stored_host_groups(
                 self.plan,
@@ -961,7 +978,8 @@ impl<'a> Building<'a, '_> {
                 self.watch(reference, id, pipeline, "Aggregate", Some("cask host groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
-        if let Some(wanted) = bound.max_groups
+        if original
+            && let Some(wanted) = bound.max_groups
             && bound.top_counts.is_none()
             && bound.having_count.is_none()
             && let Some(frequencies) =
@@ -972,7 +990,7 @@ impl<'a> Building<'a, '_> {
                 self.watch(reference, id, pipeline, "Aggregate", Some("cask any groups"));
             return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
         }
-        if bound.max_groups.is_none() && bound.having_count.is_none() {
+        if original && bound.max_groups.is_none() && bound.having_count.is_none() {
             let top = bound.top_counts.map(|(bound, _)| bound);
             if let Some(top) = top
                 && let Some(frequencies) = stored_value_frequencies(
@@ -1048,7 +1066,7 @@ impl<'a> Building<'a, '_> {
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let plan = self.plan;
-        let recursive = physical.operators()[rec_op.inputs[1]].logical;
+        let recursive = physical.operators()[rec_op.inputs[1]].logical_output();
         let mut below = self.lower_physical_node(physical, rec_op.inputs[0])?;
         below.after.extend(self.held.iter().filter_map(|held| held.filling));
         let round = Round {
@@ -1488,14 +1506,12 @@ mod tests {
                 drivers: vec![],
                 pruning: vec![],
                 needles: vec![],
-                pushing: None,
                 sideways: None,
                 above: vec![],
                 armed: vec![],
                 cutoff: None,
                 top_counts: vec![],
                 marking: None,
-                pruning_only: None,
                 held: vec![],
             };
             let segment = match building.prepare_plan(physical, true)? {
@@ -1563,6 +1579,37 @@ mod tests {
             run_custom_node(Some(ExecutionCapabilities::STREAM), true)
                 .expect("concurrent execution"),
             vec![vec![Value::Integer(7)], vec![Value::Integer(7)]]
+        );
+    }
+
+    #[test]
+    fn rewritten_scan_keeps_its_original_plan_reusable() {
+        let mut plan = Plan::parse("Filter (#0.0::INTEGER < 0::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [x::INTEGER]").unwrap();
+        let replacement = plan.add_constant(Value::Boolean(true));
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog
+            .create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])
+            .expect("table");
+        catalog
+            .table_mut(&name)
+            .expect("table")
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(7)], vec![Value::Integer(9)]])
+            .expect("rows");
+        let resolver = TestCatalog(&catalog);
+        let physical =
+            brew_physical_planner::plan_physical(&plan, plan.root()).expect("physical plan");
+        let rewritten = physical
+            .rewrite(&plan, &mut |node, context| node.with_new_expressions(&[replacement], context))
+            .unwrap();
+        assert_eq!(
+            run_reused_plan(&plan, &resolver, &rewritten, true).unwrap(),
+            vec![vec![Value::Integer(7), Value::Integer(9)]; 2]
+        );
+        assert_eq!(
+            run_reused_plan(&plan, &resolver, &physical, true).unwrap(),
+            vec![Vec::<Value>::new(); 2]
         );
     }
 

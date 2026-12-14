@@ -102,7 +102,7 @@ impl PhysicalOperator for Explain {
         let child = context.input(input)?;
         let mut updated = self.clone();
         updated.input = input;
-        updated.logical_input = child.logical;
+        updated.logical_input = child.logical_output();
         Ok(Arc::new(updated))
     }
 

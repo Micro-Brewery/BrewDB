@@ -1383,7 +1383,8 @@ mod custom_table_storage {
         let explained =
             crate::physical_explain(&plan, &TestCatalog(&store)).expect("physical explain");
         assert!(
-            explained.contains("Filter") && explained.contains("Scan"),
+            explained.contains("Scan (predicate logical=1)")
+                && explained.contains("physical=0, logical=0"),
             "unexpected physical explain:\n{explained}"
         );
         let report = Report::new();
@@ -1409,6 +1410,8 @@ mod custom_table_storage {
         report.fill(&mut doc);
         let scan_op = doc.operators.iter().find(|op| op.kind == "Scan").expect("scan metrics");
         assert_eq!(scan_op.rows_out, 2, "scan counters must record filtered output rows");
+        assert_eq!(scan_op.parent, None, "the folded root has no separate metrics row");
+        assert!(!doc.operators.iter().any(|op| op.kind == "Filter"));
     }
 
     #[test]

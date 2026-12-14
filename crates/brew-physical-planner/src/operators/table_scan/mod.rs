@@ -5,17 +5,18 @@ pub use arguments::TableFunction;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::bounds::{Bound, Op};
+mod predicate;
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::{ColumnBinding, ExprRef};
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{
     LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
 };
+pub use predicate::ScanPredicate;
 
 use crate::{
     Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,
-    PhysicalRole, PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, TableReference,
+    PhysicalRole, PrepareContext, Properties, ScanCursor, Schema, TableReference,
 };
 
 /// Named argument expressions follow positional ones in deterministic key order.
@@ -57,10 +58,6 @@ pub struct TableScan {
     pub source: TableScanSource,
     /// Bound relation index used by column bindings and the runtime-filter protocol.
     pub index: u32,
-    /// Zone tests selected during physical planning.
-    pub pruning: Vec<(usize, Op, Bound)>,
-    /// LIKE needles selected during physical planning.
-    pub needles: Vec<(usize, Vec<u8>)>,
     /// A filter physically fused into this scan, if chosen.
     pub predicate: Option<ScanPredicate>,
 }
@@ -73,8 +70,6 @@ impl TableScan {
             output,
             source: TableScanSource::Catalog { table, request: None },
             index,
-            pruning: Vec::new(),
-            needles: Vec::new(),
             predicate: None,
         }
     }
@@ -95,8 +90,6 @@ impl TableScan {
             output,
             source: TableScanSource::Scanner(source),
             index: table_index,
-            pruning: Vec::new(),
-            needles: Vec::new(),
             predicate: None,
         })
     }
@@ -181,7 +174,9 @@ impl PhysicalOperator for TableScan {
 
     fn explain_detail(&self) -> Option<String> {
         match &self.source {
-            TableScanSource::Catalog { .. } => None,
+            TableScanSource::Catalog { .. } => {
+                self.predicate.as_ref().map(|p| format!("predicate logical={}", p.logical))
+            }
             TableScanSource::Series(call) | TableScanSource::Metadata(call) => {
                 Some(call.function_name.clone())
             }
@@ -235,19 +230,19 @@ impl PhysicalOperator for TableScan {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
+        if self.predicate.is_some() && self.catalog_source().is_none() {
+            return Err(Error::internal("this scan needs a separate residual filter"));
+        }
         match &self.source {
             TableScanSource::Catalog { .. } => {}
             TableScanSource::Series(call) | TableScanSource::Metadata(call) => {
                 if call.index != self.index || self.output.width() != call.columns.len as usize {
                     return Err(Error::internal("session scan disagrees with its output bindings"));
                 }
-                if self.predicate.is_some() {
-                    return Err(Error::internal("session scan needs a separate residual filter"));
-                }
             }
             TableScanSource::Bound { storage, request, arguments } => {
                 if let Some(args) = arguments
-                    && (args.names.len() > args.expressions.len() || self.predicate.is_some())
+                    && args.names.len() > args.expressions.len()
                 {
                     return Err(Error::internal("invalid table function argument layout"));
                 }
@@ -324,11 +319,7 @@ impl PhysicalOperator for TableScan {
                     {
                         request.filters.clear();
                     }
-                    scan.pruning.clear();
-                    scan.needles.clear();
-                    predicate.tests.clear();
-                    predicate.whole = false;
-                    predicate.conjuncts.clear();
+                    predicate.bounds = Default::default();
                     predicate.predicate = *expr;
                 }
                 predicate.inputs = context.expressions.bind(roots, &scan.output)?;

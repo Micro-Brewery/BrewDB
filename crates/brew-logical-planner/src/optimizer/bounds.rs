@@ -62,14 +62,16 @@ pub fn of(plan: &Plan, input: crate::plan::NodeRef, predicate: ExprRef) -> Vec<T
 /// thing. The two are separate questions and the second one is the dangerous one: a zone that passes
 /// every test proves every row passes only when the tests are the whole predicate, so a scan that
 /// reads `whole` as true when it is not waves rows through that the query wanted thrown away.
-#[derive(Debug, Clone)]
-pub struct Moved {
+#[derive(Debug, Clone, Default)]
+pub struct PredicateBounds {
     /// The conjuncts that read as tests, in the numbering of what the scan produces.
     ///
     /// Empty when nothing read, which is a filter the scan applies with no help from the zone maps.
     pub tests: Vec<Test>,
     /// Whether `tests` is the whole of the predicate.
     pub whole: bool,
+    /// Necessary literal fragments for block pruning. They never prove a match.
+    pub needles: Vec<(usize, Vec<u8>)>,
     /// For each operand of a top level `AND`, in the order the predicate lists them, the tests that
     /// are the whole of that operand, or `None` for an operand that does not read as tests.
     ///
@@ -95,7 +97,7 @@ pub struct Moved {
 /// stored table does the same work in either place, so moving it costs nothing and saves an operator
 /// boundary and a chunk handed across it, and the rows the scan produces are already the rows that
 /// passed. What the tests decide is the extra thing on top, which is whether a chunk can skip the
-/// comparison entirely, and that is what [`Moved::whole`] is for. ClickBench 40 is the case: its
+/// comparison entirely, and that is what [`PredicateBounds::whole`] is for. ClickBench 40 is the case: its
 /// `TraficSourceID IN (-1, 6)` becomes an `OR` and an `OR` reads as no test, and requiring every
 /// conjunct to read left the whole predicate running above the scan for the sake of a shortcut that
 /// would not have fired on it anyway.
@@ -103,7 +105,7 @@ pub struct Moved {
 /// Only [`crate::plan::TableScan`]. A `read_parquet` wants the same thing and reads its rows through a different
 /// loop, so it is its own piece of work rather than a second arm here.
 #[must_use]
-pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<Moved> {
+pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<PredicateBounds> {
     let logical::Filter { input, predicate } =
         (plan.node(filter)).downcast_ref::<logical::Filter>().copied()?;
     if !{ (plan.node(input)).catalog_scan().is_some() } {
@@ -123,12 +125,13 @@ pub fn into_scan(plan: &Plan, filter: crate::plan::NodeRef) -> Option<Moved> {
         _ => Vec::new(),
     };
     let mut tests = Vec::new();
-    // Thrown away rather than kept when the walk stopped early, because a half read predicate is a
-    // list of tests that prove the wrong thing and the only safe use of it is none.
-    if !every_conjunct(plan, predicate, index, &mut tests) {
-        return Some(Moved { tests: Vec::new(), whole: false, conjuncts });
+    let whole = every_conjunct(plan, predicate, index, &mut tests) && !tests.is_empty();
+    if !whole {
+        // Collect every necessary comparison, including any after the first unknown arm.
+        // A block can fail one of these tests even when passing all cannot prove a match.
+        tests = of(plan, input, predicate);
     }
-    Some(Moved { whole: !tests.is_empty(), tests, conjuncts })
+    Some(PredicateBounds { tests, whole, conjuncts, needles: needles(plan, input, predicate) })
 }
 
 /// The text every row a filter keeps has to hold, each with the column of the scan it is in.
@@ -396,6 +399,7 @@ mod tests {
         let plan = Plan::parse(text).expect("parses");
         let moved = super::into_scan(&plan, plan.root()).expect("a filter over a stored table");
         assert!(!moved.whole);
+        assert_eq!(moved.tests, vec![test(0, Op::Greater, 1)]);
         assert_eq!(moved.conjuncts, vec![Some(vec![test(0, Op::Greater, 1)]), None]);
         let one = "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [a::INTEGER]\n";
         let plan = Plan::parse(one).expect("parses");

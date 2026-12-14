@@ -18,5 +18,5 @@ pub use operator::{Operator, PhysicalOperator, PhysicalOperatorVisitor, Physical
 pub use operator_context::{ExpressionBinder, OperatorContext};
 pub use properties::{Boundedness, Properties};
 pub use schema::Schema;
-pub use source::{FilterMode, ScanPredicate, TableReference};
+pub use source::TableReference;
 pub use tree::PhysicalPlan;

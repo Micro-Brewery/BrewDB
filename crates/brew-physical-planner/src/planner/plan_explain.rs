@@ -22,7 +22,7 @@ pub(super) fn plan_explain(
     let fields = op.output_fields();
     Ok(Arc::new(Explain {
         input,
-        logical_input: child.logical,
+        logical_input: child.logical_output(),
         index,
         analyze,
         statistics,

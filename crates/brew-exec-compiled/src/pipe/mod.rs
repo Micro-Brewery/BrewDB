@@ -39,6 +39,8 @@ pub use crate::rt::abi::StateHeader;
 pub enum Source {
     /// A base table, by its `TableScan` node.
     Scan {
+        /// Physical occurrence retained for the scan driver, including rewritten predicates.
+        physical: usize,
         /// The node in the original plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.
@@ -496,7 +498,8 @@ impl Graph {
 
     fn open(&mut self, rel: &Rel) -> Open {
         match rel {
-            Rel::Scan { node, table_ref, table, columns } => Open::over(Source::Scan {
+            Rel::Scan { physical, node, table_ref, table, columns } => Open::over(Source::Scan {
+                physical: *physical,
                 node: *node,
                 table_ref: table_ref.clone(),
                 table: table.clone(),

@@ -1,6 +1,6 @@
 use crate::{
-    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, FilterMode, Join, Limit,
-    MaterializedCte, Project, SetOp, Sort, TopN, Values, plan_physical,
+    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, Join, Limit, MaterializedCte,
+    Project, SetOp, Sort, TopN, Values, plan_physical,
 };
 use brew_common::{ErrorCode, LogicalType, Result};
 use brew_expr::{
@@ -14,20 +14,35 @@ fn planned_scan_filter_project_has_fixed_slots() {
     let plan = Plan::parse("Project #1 [#0.1::INTEGER AS second, #0.0::INTEGER AS first]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let before = plan.to_string();
     let physical = plan_physical(&plan, plan.root()).expect("plan");
-    assert_eq!(physical.operators().len(), 3);
-    assert_eq!(
-        physical.operators()[1].node.downcast_ref::<Filter>().expect("filter").mode,
-        FilterMode::Scan
-    );
-    let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
+    assert_eq!(physical.operators().len(), 2);
+    let input = &physical.operators()[0];
+    let scan = input.node.downcast_ref::<crate::TableScan>().expect("scan");
+    let pushed = scan.predicate.as_ref().expect("predicate");
+    assert_eq!(input.logical_output(), pushed.logical);
+    assert_ne!(input.logical, pushed.logical);
+    assert!(pushed.bounds.whole);
+    let project = physical.operators()[1].node.downcast_ref::<Project>().expect("project");
     let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
     assert_eq!(view.expr_as::<InputExpr>(exprs[0]), Some(&InputExpr::new(1)));
     assert_eq!(view.expr_as::<InputExpr>(exprs[1]), Some(&InputExpr::new(0)));
     assert_eq!(plan.to_string(), before);
     plan.validate().expect("logical arena unchanged");
-    assert!(physical.explain().contains("Filter (in Scan)"));
-    assert!(physical.explain().contains("physical=2, logical=2"));
+    assert!(physical.explain().contains("predicate logical=1"));
+    assert!(physical.explain().contains("physical=1, logical=2"));
+}
+
+#[test]
+fn a_residual_filter_above_a_fused_scan_keeps_both_expressions() {
+    let plan = Plan::parse("Filter (#0.0::INTEGER < 5::INTEGER)::BOOLEAN\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER]").unwrap();
+    let physical = plan_physical(&plan, plan.root()).unwrap();
+    assert_eq!(physical.operators().len(), 2);
+    let scan = &physical.operators()[0];
+    let filter = physical.root().node.downcast_ref::<Filter>().unwrap();
+    assert_eq!(filter.input, 0);
+    assert_eq!(scan.logical_output(), plan.node(plan.root()).inputs().next().unwrap());
+    assert_ne!(scan.node.expressions(), &[filter.predicate]);
+    assert_eq!(physical.root().logical_output(), plan.root());
 }
 
 #[test]
@@ -35,7 +50,6 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
     let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let physical = plan_physical(&plan, plan.root()).expect("plan");
     let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
-    assert_eq!(filter.mode, FilterMode::Stream);
     let predicate = filter.predicate;
     let view = filter.bindings.expressions(&plan);
     let Some(&CompareExpr { left, .. }) = view.expr_as::<CompareExpr>(predicate) else {
@@ -340,8 +354,8 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
     let physical = plan_physical(&plan, plan.root()).expect("physical");
     let scan = physical.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
-    assert!(!scan.pruning.is_empty());
-    assert!(scan.predicate.as_ref().expect("predicate").whole);
+    assert!(!scan.predicate.as_ref().unwrap().bounds.tests.is_empty());
+    assert!(scan.predicate.as_ref().expect("predicate").bounds.whole);
     let rewritten = physical
         .rewrite(&plan, &mut |node, context| {
             if node.downcast_ref::<crate::TableScan>().is_some() {
@@ -353,14 +367,13 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
         .expect("predicate rewrite");
     let scan = rewritten.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
     let predicate = scan.predicate.as_ref().expect("predicate");
-    assert!(scan.pruning.is_empty());
-    assert!(scan.needles.is_empty());
-    assert!(predicate.tests.is_empty());
-    assert!(!predicate.whole);
-    assert!(predicate.conjuncts.is_empty());
+    assert!(predicate.bounds.tests.is_empty());
+    assert!(predicate.bounds.needles.is_empty());
+    assert!(!predicate.bounds.whole);
+    assert!(predicate.bounds.conjuncts.is_empty());
     assert_eq!(predicate.predicate, replacement);
-    let filter = rewritten.operators()[1].node.downcast_ref::<Filter>().expect("filter");
-    assert_eq!(filter.predicate, replacement);
+    assert_eq!(rewritten.operators().len(), 1);
+    assert_eq!(rewritten.root().logical_output(), plan.root());
     // A numeric replacement cannot be accepted as a Boolean filter, even through a node rewrite.
     let numeric = plan.add_constant(brew_common::Value::Integer(7));
     assert!(

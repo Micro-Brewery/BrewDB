@@ -65,8 +65,6 @@ pub(super) fn plan_table_function(
         output: Schema::numbered(plan.field_list(op.columns).to_vec(), op.index),
         source,
         index: op.index,
-        pruning: Vec::new(),
-        needles: Vec::new(),
         predicate: None,
     }))
 }

@@ -62,11 +62,11 @@ pub trait ScanDriver: fmt::Debug + Send + Sync {
     fn walks_siblings(&self) -> bool;
 
     /// Fast-path ungrouped aggregate answer directly from table statistics for an aggregate sitting
-    /// directly above `scan_node` (with at most filters and projections between them).
+    /// directly above `scan` (with at most filters and projections between them).
     ///
     /// # Errors
     /// Propagates errors from reading table metadata.
-    fn summarized_for_scan(&self, scan_node: NodeRef) -> Result<Option<Vec<Value>>>;
+    fn summarized_for_scan(&self, scan: &crate::Operator) -> Result<Option<Vec<Value>>>;
 
     /// Known row count of the base table read by `scan_node`, for tier selection.
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize>;
@@ -93,15 +93,15 @@ pub trait ScanDriver: fmt::Debug + Send + Sync {
         row_ids: &[u64],
     ) -> Result<Chunk>;
 
-    /// Runs the base scan rooted at `scan_node` (including any immediately above pruning filter)
-    /// into `sink`, applying optional top-N cutoff pruning and join-key semi-join handoffs.
+    /// Runs the physical table scan with pruning only. The caller evaluates its row predicate once,
+    /// consuming chunks from `sink` with optional top-N cutoff pruning and join-key semi-join handoffs.
     ///
     /// # Errors
     /// Propagates scan, memory, or cancellation errors.
     #[allow(clippy::too_many_arguments)]
     fn run_scan<'p>(
         &self,
-        scan_node: NodeRef,
+        scan: &crate::Operator,
         execution: Execution<'p>,
         seams: &'p Settings,
         sink: Arc<dyn GlobalSinkState + 'p>,

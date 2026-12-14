@@ -52,7 +52,9 @@ pub use project::{Project, ProjectState, Projecting};
 pub use recursive_cte::{IterationDriver, RecursiveCte};
 pub use set_op::SetOp;
 pub use sort::Sort;
-pub use table_scan::{ScanArguments, ScanState, TableFunction, TableScan, TableScanSource};
+pub use table_scan::{
+    ScanArguments, ScanPredicate, ScanState, TableFunction, TableScan, TableScanSource,
+};
 pub use top_n::TopN;
 pub use values::Values;
 pub use window::Window;

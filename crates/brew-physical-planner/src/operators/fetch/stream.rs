@@ -80,7 +80,7 @@ impl Stream for FetchStream<'_> {
             return Ok(Progress::More);
         }
         let ordinals = self.row.evaluate_one(chunk, &mut local.scratch)?;
-        *chunk = Fetch::gather(chunk, &ordinals, self.keep_input, |rows| match &self.reader {
+        *chunk = Fetch::gather(chunk, ordinals, self.keep_input, |rows| match &self.reader {
             Reader::File(file) => file.read(&mut local.file, rows),
             Reader::Catalog(table) => table.read(rows),
         })?;

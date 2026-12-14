@@ -172,6 +172,13 @@ fn shared_consumer_receives_streams_breakers_and_empty_answers() {
             "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Filter (#0.0::INTEGER > 3::INTEGER)::BOOLEAN\n    {CLEAN}"
         ),
         format!("Filter (#0.0::INTEGER < 0::INTEGER)::BOOLEAN\n  {CLEAN}"),
+        format!(
+            "Filter ((#0.0::INTEGER >= 39980::INTEGER)::BOOLEAN AND (#0.0::INTEGER <> 39992::INTEGER)::BOOLEAN)::BOOLEAN\n  {CLEAN}"
+        ),
+        format!("Filter (#0.0::INTEGER <> 3::INTEGER)::BOOLEAN\n  {CLEAN}"),
+        format!(
+            "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Filter (#0.0::INTEGER < 3::INTEGER)::BOOLEAN\n    {CLEAN}"
+        ),
         format!("Limit 7 offset 2051\n  {CLEAN}"),
         format!("Limit 0 offset 0\n  {CLEAN}"),
         format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}"),
@@ -199,6 +206,13 @@ fn shared_consumer_receives_streams_breakers_and_empty_answers() {
             assert_eq!(reference.digest, actual.digest, "{text}");
         }
         assert_eq!(reference.rows, actual.rows, "{text}");
+        if text.contains("count_star") && text.contains("Filter") {
+            assert_eq!(actual.rows, [vec![Value::BigInt(3)]]);
+        }
+        if text.contains("39992") {
+            assert_eq!(actual.rows.len(), 19);
+            assert!(!actual.rows.contains(&vec![Value::Integer(39992)]));
+        }
         if text == CLEAN {
             assert_eq!(actual.rows.len(), 40_000);
             assert!(actual.batches > 1 && actual.peak_rows < actual.rows.len());
@@ -279,5 +293,40 @@ fn repeated_table_ordinals_reach_the_external_sink_in_input_order() {
         let (seen, ok) = execute(&db, text, compiled, Action::Block, 4);
         ok.unwrap();
         assert_eq!(seen.rows, expected);
+    }
+}
+
+#[test]
+fn compiled_scan_uses_the_rewritten_predicate_for_pruning_and_evaluation() {
+    let db = &catalog();
+    let mut plan =
+        Plan::parse(&format!("Filter (#0.0::INTEGER < 0::INTEGER)::BOOLEAN\n  {CLEAN}")).unwrap();
+    let replacement = plan.add_constant(Value::Boolean(true));
+    let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
+    let rewritten = physical
+        .rewrite(&plan, &mut |node, context| node.with_new_expressions(&[replacement], context))
+        .unwrap();
+    let host = brew_exec_vectorized::scan_driver(&plan, &db);
+    let cancel = Cancel::new();
+    let memory = Memory::unlimited();
+    let pool = Pool::new(4);
+    let session = Session::new();
+    let seams = Settings::new();
+    for (candidate, expected) in [(&rewritten, 40_000), (&physical, 0)] {
+        let query =
+            compile_physical(candidate, &plan, Some(&host), &cancel, Options::default()).unwrap();
+        let answer = query
+            .run(Under {
+                execution: Execution {
+                    query_id: 1,
+                    cancel: &cancel,
+                    budget: Budget { memory: &memory, pool: &pool },
+                    session: &session,
+                },
+                seams: &seams,
+                host: &host,
+            })
+            .unwrap();
+        assert_eq!(answer.chunks.iter().map(Chunk::len).sum::<usize>(), expected);
     }
 }
