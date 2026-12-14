@@ -6,7 +6,7 @@
 //!   schemas, and validation.
 //! - [`planner`]: extensible [`PhysicalPlanner`] / [`PhysicalPlannerRule`] covering all 27
 //!   logical operators with zero legacy fallback, plus compaction policies.
-//! - [`operators`]: shared physical operator descriptors and runtime states for all 27 operator
+//! - [`operators`]: shared physical operator descriptors and runtime states for all 26 operator
 //!   families (with [`TableScan`] unifying catalog tables and abstract data sources).
 //! - [`expr`]: compiled physical expressions, ordering, fusion, and vectorized evaluation.
 //! - [`scan_driver`]: backend-agnostic [`ScanDriver`], [`ColumnStats`], [`TopCutoff`], and
@@ -39,9 +39,9 @@ pub use expr::{
 };
 pub use operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain, Fetch,
-    Filter, FilterState, Filtering, GroupingSets, Join, LateralFunction, Limit, LimitPercent,
-    LimitTies, LinkJoin, MaterializedCte, Project, ProjectState, Projecting, RecursiveCte,
-    ScanState, SetOp, Sort, TableFetch, TableFunction, TableScan, TableScanSource, TopN, Values,
+    FetchTarget, Filter, FilterState, Filtering, GroupingSets, Join, LateralFunction, Limit,
+    LimitPercent, LimitTies, LinkJoin, MaterializedCte, Project, ProjectState, Projecting,
+    RecursiveCte, ScanState, SetOp, Sort, TableFunction, TableScan, TableScanSource, TopN, Values,
     Window,
 };
 pub use plan::{

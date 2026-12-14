@@ -301,7 +301,7 @@ pub enum Rel {
     Fetch {
         /// The input, which carries the ordinals.
         input: Box<Rel>,
-        /// The `TableFetch` node in the plan.
+        /// The `Fetch` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier for the fetched table.
         table_ref: TableReference,
@@ -613,10 +613,13 @@ impl Lower<'_> {
             };
             let (input, bindings) = self.node(limit.input)?;
             Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
-        } else if let Some(fetch) = node.downcast_ref::<physical::TableFetch>() {
+        } else if let Some(fetch) = node.downcast_ref::<physical::Fetch>() {
+            let physical::FetchTarget::Catalog(table_ref) = &fetch.target else {
+                return Err(Refusal::new("Fetch", "file row fetch is not compiled"));
+            };
             if fetch.keep_input {
                 return Err(Refusal::new(
-                    "TableFetch",
+                    "Fetch",
                     "table fetch preserving input columns is not compiled",
                 ));
             }
@@ -624,11 +627,7 @@ impl Lower<'_> {
             let (input, bindings) = self.node(fetch.input)?;
             let row = self.expr(fetch.row, &bindings)?;
             let bindings = numbered(fetch.index, columns.len());
-            let table_ref = TableReference {
-                catalog: expressions.string(fetch.catalog).to_owned(),
-                schema: expressions.string(fetch.schema).to_owned(),
-                table: expressions.string(fetch.table).to_owned(),
-            };
+            let table_ref = table_ref.clone();
             Ok((
                 Rel::Fetch { input: Box::new(input), node: logical_ref, table_ref, row, columns },
                 bindings,

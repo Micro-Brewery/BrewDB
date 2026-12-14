@@ -250,3 +250,34 @@ fn first_output_precedes_the_last_input_and_errors_are_terminal() {
         }
     }
 }
+
+#[test]
+fn fetch_admission_keeps_file_and_retained_input_on_the_vectorized_path() {
+    for (fetch, why) in [
+        ("Fetch args=['items.parquet'::VARCHAR] row=#0.0::BIGINT", "file row fetch"),
+        ("TableFetch memory.main.clean row=#0.0::BIGINT keep_input", "preserving input"),
+        ("TableFetch memory.main.clean row=0::BIGINT", "not a column"),
+    ] {
+        let plan = Plan::parse(&format!(
+            "{fetch} #1 [x::INTEGER]\n  TableScan memory.main.wide AS wide #0 [k::BIGINT]"
+        ))
+        .unwrap();
+        let refusal =
+            brew_engine::compile_plan(&plan, None, &Cancel::new(), Options::default()).unwrap_err();
+        assert_eq!(refusal.what, "Fetch");
+        assert!(refusal.why.contains(why), "{refusal}");
+    }
+}
+
+#[test]
+fn repeated_table_ordinals_reach_the_external_sink_in_input_order() {
+    let db = catalog();
+    let text = "TableFetch memory.main.clean row=#0.0::BIGINT #1 [x::INTEGER]\n  Filter (#0.0::BIGINT < 3::BIGINT)::BOOLEAN\n    TableScan memory.main.wide AS wide #0 [k::BIGINT, j::INTEGER]";
+    let expected: Vec<_> =
+        [0, 1, 2, 0, 1, 2].into_iter().map(|i| vec![Value::Integer(i)]).collect();
+    for compiled in [false, true] {
+        let (seen, ok) = execute(&db, text, compiled, Action::Block, 4);
+        ok.unwrap();
+        assert_eq!(seen.rows, expected);
+    }
+}

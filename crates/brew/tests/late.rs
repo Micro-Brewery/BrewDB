@@ -182,3 +182,35 @@ fn a_file_that_already_counts_its_rows_is_left_alone() {
     let plan = database.plan(&sql).expect("binds");
     assert!(!plan.contains("Fetch"), "{plan}");
 }
+
+#[test]
+fn a_fetch_above_a_join_preserves_driving_columns_and_repeated_rows() {
+    let db = Database::new();
+    db.execute("CREATE TABLE customer AS SELECT i AS ck, 'name-' || i AS name, 'address-' || i AS addr, 'comment-' || i AS comment FROM range(1000) r(i)").unwrap();
+    db.execute("CREATE TABLE totals AS SELECT i % 3 AS ck, i AS rev FROM range(2000) r(i)")
+        .unwrap();
+    let sql = "SELECT c.ck, c.name, t.rev, c.addr, c.comment FROM customer c JOIN totals t ON c.ck=t.ck ORDER BY t.rev DESC LIMIT 12";
+    let plan = db.plan(sql).unwrap();
+    assert!(plan.contains("keep_input"), "{plan}");
+    let expected: Vec<_> = (1988..2000)
+        .rev()
+        .map(|rev| {
+            let ck = rev % 3;
+            vec![
+                Value::BigInt(ck),
+                Value::Varchar(format!("name-{ck}")),
+                Value::BigInt(rev),
+                Value::Varchar(format!("address-{ck}")),
+                Value::Varchar(format!("comment-{ck}")),
+            ]
+        })
+        .collect();
+    assert_eq!(rows(&db, sql), expected);
+    db.execute("SET engine='compiled'").unwrap();
+    assert_eq!(rows(&db, sql), expected);
+    assert!(
+        db.refusals().iter().any(|reason| reason.contains("preserving input")),
+        "{:?}",
+        db.refusals()
+    );
+}

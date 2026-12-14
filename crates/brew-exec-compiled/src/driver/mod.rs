@@ -213,7 +213,7 @@ fn check(graph: &Graph) -> std::result::Result<(), Refusal> {
             }
             Stage::Fetch { row, .. } => {
                 if !matches!(row.kind, Kind::Column(_)) {
-                    return Err(Refusal::new("TableFetch", "a row ordinal that is not a column"));
+                    return Err(Refusal::new("Fetch", "a row ordinal that is not a column"));
                 }
             }
         }

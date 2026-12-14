@@ -1,22 +1,36 @@
-//! File fetch by row ordinal.
+//! Late materialization for a stream of row ordinals.
+mod storage;
 mod stream;
+use crate::TableReference;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::ExprRef;
 use std::sync::Arc;
+pub use storage::CatalogRows;
 
-/// Physical late-materialization file fetch by row ordinal (`Fetch`).
+/// Storage to read after the child has selected row ordinals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchTarget {
+    /// A single file with path arguments in the expression list.
+    File,
+    /// A catalog relation resolved against the execution snapshot.
+    Catalog(TableReference),
+}
+
+/// A unary transform that reads columns in the input's row order.
 #[derive(Debug, Clone)]
 pub struct Fetch {
     /// Child physical node carrying row ordinals.
     pub input: usize,
     /// Table index introduced for fetched columns.
     pub index: u32,
-    /// File path expression list slice.
-    pub args: Slice,
-    /// Output columns slice.
-    pub columns: Slice,
+    /// Where row ordinals are resolved.
+    pub target: FetchTarget,
+    /// Columns supplied by storage, with their own output bindings.
+    pub fetched: Schema,
+    /// Keep the input columns before the fetched columns.
+    pub keep_input: bool,
     /// Input expression holding the `BIGINT` row ordinal.
     pub row: ExprRef,
     /// Owned expressions (args + row).
@@ -25,6 +39,12 @@ pub struct Fetch {
     pub output: Schema,
     /// Output properties.
     pub provided: Properties,
+}
+
+impl Fetch {
+    pub(crate) fn output_for(&self, input: &Schema) -> Schema {
+        if self.keep_input { Schema::concat(input, &self.fetched) } else { self.fetched.clone() }
+    }
 }
 
 impl PhysicalOperator for Fetch {
@@ -37,14 +57,7 @@ impl PhysicalOperator for Fetch {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        let (&row, args) =
-            self.exprs.split_last().ok_or_else(|| Error::internal("missing file fetch ordinal"))?;
-        let mut fetch =
-            stream::FetchStream::new(ctx.plan, ctx.input(0)?, self.index, args, self.columns, row)?
-                .in_session(ctx.session);
-        if let Some(counters) = resources.counters {
-            fetch = fetch.watched(Arc::clone(counters));
-        }
+        let fetch = stream::FetchStream::bind(&self, ctx, resources)?;
         Ok(crate::OperatorStates::stream(Arc::new(fetch)))
     }
 
@@ -77,9 +90,29 @@ impl PhysicalOperator for Fetch {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let _ = context.input(self.input)?;
-        if self.output.width() != self.columns.len as usize {
-            return Err(Error::internal("physical Fetch schema width disagrees with columns"));
+        let child = context.input(self.input)?.output();
+        let Some((&row, args)) = self.exprs.split_last() else {
+            return Err(Error::internal("missing fetch ordinal"));
+        };
+        if row != self.row
+            || context.expressions.expr_type(row) != &brew_common::LogicalType::BigInt
+        {
+            return Err(Error::internal("physical Fetch requires a BIGINT row ordinal"));
+        }
+        context.expressions.bind(&[row], child)?;
+        match self.target {
+            FetchTarget::File => {
+                context.expressions.bind(args, &Schema::empty())?;
+            }
+            FetchTarget::Catalog(_) if !args.is_empty() => {
+                return Err(Error::internal("catalog Fetch has file arguments"));
+            }
+            FetchTarget::Catalog(_) => {}
+        }
+        if self.output != self.output_for(child) {
+            return Err(Error::internal(
+                "physical Fetch output disagrees with the input and fetched columns",
+            ));
         }
         Ok(())
     }
@@ -93,6 +126,7 @@ impl PhysicalOperator for Fetch {
         let child = context.input(input)?;
         let mut updated = self.clone();
         updated.input = input;
+        updated.output = self.output_for(child.output());
         updated.provided = child.node.properties();
         Ok(Arc::new(updated))
     }

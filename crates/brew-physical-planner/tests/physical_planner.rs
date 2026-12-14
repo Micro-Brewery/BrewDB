@@ -421,3 +421,72 @@ fn literal_sources_use_rewritten_expressions_and_independent_cursors() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn logical_file_and_table_fetch_share_a_unary_physical_node() {
+    use crate::{ExecutionCapabilities, Fetch, FetchTarget, PhysicalOperator, PhysicalRole};
+    for (fetch, file, keep) in [
+        ("Fetch args=['items.parquet'::VARCHAR] row=#0.0::BIGINT", true, false),
+        ("TableFetch memory.main.t row=#0.0::BIGINT", false, false),
+        ("TableFetch memory.main.t row=#0.0::BIGINT keep_input", false, true),
+    ] {
+        let plan = Plan::parse(&format!(
+            "{fetch} #1 [s::VARCHAR]\n  TableScan memory.main.ids AS ids #0 [id::BIGINT]"
+        ))
+        .unwrap();
+        let physical = plan_physical(&plan, plan.root()).unwrap();
+        physical.admit_execution(false).unwrap();
+        let node = physical.root().node.downcast_ref::<Fetch>().expect("one Fetch node");
+        assert_eq!(node.name(), "Fetch");
+        assert_eq!(node.inputs(), &[0]);
+        assert_eq!(node.role(), PhysicalRole::Streaming);
+        assert_eq!(node.execution_capabilities().unwrap(), ExecutionCapabilities::STREAM);
+        assert_eq!(node.keep_input, keep);
+        assert_eq!(matches!(node.target, FetchTarget::File), file);
+        assert_eq!(node.schema().width(), if keep { 2 } else { 1 });
+        assert_eq!(node.expressions().len(), if file { 2 } else { 1 });
+        assert_eq!(physical.operators()[0].node.role(), PhysicalRole::Source);
+        assert!(!physical.explain().contains("TableFetch"));
+    }
+}
+
+#[test]
+fn fetch_reads_distinct_ordinals_once_and_restores_join_multiplicity() {
+    use brew_common::Value;
+    use brew_vector::{Chunk, Vector};
+    let ids = Vector::from_values(
+        LogicalType::BigInt,
+        &[Value::BigInt(7), Value::BigInt(2), Value::BigInt(7)],
+    )
+    .unwrap();
+    let input = Chunk::new(vec![ids.clone()]).unwrap();
+    for keep in [true, false] {
+        let out = crate::Fetch::gather(&input, &ids, keep, |rows| {
+            assert_eq!(rows, &[2, 7]);
+            Chunk::new(vec![Vector::from_values(
+                LogicalType::Integer,
+                &[Value::Integer(20), Value::Integer(70)],
+            )?])
+        })
+        .unwrap();
+        let col = usize::from(keep);
+        assert_eq!(out.width(), col + 1);
+        for (at, n) in [70, 20, 70].into_iter().enumerate() {
+            assert_eq!(out.value_at(at, col), Value::Integer(n));
+            if keep {
+                assert_eq!(out.value_at(at, 0), input.value_at(at, 0));
+            }
+        }
+    }
+    for value in [Value::BigInt(-1), Value::Null] {
+        let bad = Vector::from_values(LogicalType::BigInt, &[value]).unwrap();
+        let batch = Chunk::new(vec![bad.clone()]).unwrap();
+        assert!(
+            crate::Fetch::gather(&batch, &bad, false, |_| panic!(
+                "invalid ordinal reached storage"
+            ))
+            .is_err()
+        );
+    }
+    assert!(crate::Fetch::gather(&input, &ids, false, |_| Ok(Chunk::empty(&[]))).is_err());
+}

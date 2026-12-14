@@ -37,7 +37,7 @@ impl<T: PhysicalOperator> AsPhysicalOperator for T {
     }
 }
 
-/// Compile-time exhaustive visitor over all 27 built-in [`PhysicalOperator`] types plus open
+/// Compile-time exhaustive visitor over all 26 built-in [`PhysicalOperator`] types plus open
 /// extensions.
 ///
 /// Built-in physical operators dispatch statically to their typed `visit_*` method via
@@ -74,7 +74,6 @@ pub trait PhysicalOperatorVisitor {
     fn visit_cte_scan(&mut self, op: &crate::CteScan);
     fn visit_recursive_cte(&mut self, op: &crate::RecursiveCte);
     fn visit_fetch(&mut self, op: &crate::Fetch);
-    fn visit_table_fetch(&mut self, op: &crate::TableFetch);
     fn visit_extension(&mut self, op: &dyn PhysicalOperator);
 }
 

@@ -264,10 +264,6 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_table_fetch(&mut self, _: &brew_physical_planner::TableFetch) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
-            }
-
             fn visit_filter(&mut self, filter_op: &brew_physical_planner::Filter) {
                 if filter_op.mode != brew_physical_planner::FilterMode::Stream {
                     self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));

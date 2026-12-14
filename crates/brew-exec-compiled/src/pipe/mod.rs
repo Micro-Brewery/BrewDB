@@ -329,7 +329,7 @@ pub enum Stage {
     Fetch {
         /// The stage.
         input: usize,
-        /// The `TableFetch` node in the plan.
+        /// The `Fetch` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.
         table_ref: TableReference,

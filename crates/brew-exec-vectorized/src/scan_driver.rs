@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use brew_common::seam::Settings;
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{LogicalType, Result, Value};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TableReference, TopCutoff};
@@ -175,30 +175,11 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     ) -> Result<Chunk> {
         let storage =
             self.resolver.resolve_table(&table_ref.catalog, &table_ref.schema, &table_ref.table)?;
-        let positions = columns
-            .iter()
-            .map(|(col_name, _)| {
-                storage.column_index(col_name).ok_or_else(|| {
-                    Error::internal(format!(
-                        "{}.{}.{} has no column {col_name}",
-                        table_ref.catalog, table_ref.schema, table_ref.table
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty.clone()).collect();
-        if let Some(rs) = storage.row_storage() {
-            return rs.rows().rows_at(&types, &positions, row_ids);
-        }
-        let lookup = storage.row_lookup().ok_or_else(|| {
-            Error::not_implemented(format!(
-                "late materialization row fetch is not supported for {} storage",
-                storage.backend_name()
-            ))
-        })?;
-        let mut out = Chunk::empty(&types);
-        lookup.fetch(row_ids, &positions, &mut out)?;
-        Ok(out)
+        brew_physical_planner::operators::CatalogRows::bind(
+            storage,
+            columns.iter().map(|(name, ty)| (*name, ty)),
+        )?
+        .read(row_ids)
     }
 
     fn run_scan<'p>(

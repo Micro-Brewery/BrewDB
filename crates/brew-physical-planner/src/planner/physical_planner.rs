@@ -19,7 +19,7 @@ use super::plan_cte::{plan_cte_scan, plan_materialized_cte, plan_recursive_cte};
 use super::plan_distinct::plan_distinct;
 use super::plan_dummy::plan_dummy;
 use super::plan_explain::plan_explain;
-use super::plan_fetch::{plan_fetch, plan_table_fetch};
+use super::plan_fetch::{Input as FetchInput, plan_fetch};
 use super::plan_filter::plan_filter;
 use super::plan_join::{plan_cross_product, plan_dependent_join, plan_join, plan_link_join};
 use super::plan_limit::{plan_limit, plan_limit_percent, plan_limit_ties};
@@ -378,10 +378,12 @@ fn plan_builtin_with_visitor(
             self.out = Some(plan_recursive_cte(self.plan, op, self.inputs));
         }
         fn visit_fetch(&mut self, op: &logical::Fetch) {
-            self.out = Some(plan_fetch(self.plan, op, self.inputs, self.operators));
+            self.out =
+                Some(plan_fetch(self.plan, FetchInput::File(op), self.inputs, self.operators));
         }
         fn visit_table_fetch(&mut self, op: &logical::TableFetch) {
-            self.out = Some(plan_table_fetch(self.plan, op, self.inputs, self.operators));
+            self.out =
+                Some(plan_fetch(self.plan, FetchInput::Catalog(op), self.inputs, self.operators));
         }
         fn visit_extension(&mut self, op: &dyn LogicalOperator) {
             self.out = Some(Err(Error::not_implemented(format!(

@@ -761,31 +761,11 @@ pub(crate) fn fetch(
         if count == 0 {
             continue;
         }
-        let mut held = Vec::with_capacity(count);
-        // row at a time: these are the ordinals a top N kept, at most 1,024 of them.
-        for i in 0..count {
-            match chunk.column(ordinal)?.value_at(i) {
-                Value::BigInt(n) => held
-                    .push(u64::try_from(n).map_err(|_| Error::internal("a negative row ordinal"))?),
-                other => return Err(Error::internal(format!("a row ordinal of {other:?}"))),
-            }
-        }
-        let mut order: Vec<usize> = (0..count).collect();
-        order.sort_by_key(|&at| held[at]);
-        let mut rows = Vec::with_capacity(count);
-        let mut taken = vec![0_u32; count];
-        for at in order {
-            if rows.last() != Some(&held[at]) {
-                rows.push(held[at]);
-            }
-            taken[at] = u32::try_from(rows.len() - 1).unwrap_or(u32::MAX);
-        }
-        let fetched = host.fetch_rows(table_ref, &specs, &rows)?;
-        let mut vectors = Vec::with_capacity(fetched.width());
-        for at in 0..fetched.width() {
-            vectors.push(fetched.column(at)?.gather(&taken)?);
-        }
-        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, count)?)? {
+        let batch =
+            brew_physical_planner::Fetch::gather(&chunk, chunk.column(ordinal)?, false, |rows| {
+                host.fetch_rows(table_ref, &specs, rows)
+            })?;
+        if super::output::emit(target, &mut out, batch)? {
             break;
         }
     }
