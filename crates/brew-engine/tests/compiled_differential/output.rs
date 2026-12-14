@@ -1,0 +1,252 @@
+//! Both engines must drive the same concrete sink, including backpressure and
+//! early termination. The compiled path bypasses the engine's fallback route.
+
+use std::sync::{Arc, Mutex};
+
+use brew_common::seam::Settings;
+use brew_pipeline::{Blocked, Budget, BufferId, Execution, Lease, Progress, Sink};
+
+use super::*;
+
+const CLEAN: &str = "TableScan memory.main.clean AS clean #0 [x::INTEGER]";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Consume,
+    Block,
+    Fail(usize),
+    Cancel,
+    Stop,
+    FailFinish,
+}
+
+#[derive(Debug, Default)]
+struct Record {
+    batches: usize,
+    calls: usize,
+    waits: usize,
+    preparations: usize,
+    combines: usize,
+    finishes: usize,
+    peak_rows: usize,
+    digest: u64,
+    rows: Vec<Vec<Value>>,
+}
+
+#[derive(Debug)]
+struct Consumer {
+    action: Action,
+    cancel: Cancel,
+    record: Mutex<Record>,
+}
+
+impl Sink for Consumer {
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn parallel(&self) -> bool {
+        false
+    }
+
+    fn stops_early(&self) -> bool {
+        true
+    }
+
+    fn prepare(&self, _: &Lease<'_>) -> Result<()> {
+        self.record.lock().unwrap().preparations += 1;
+        Ok(())
+    }
+
+    fn wait_ready(&self, blocked: Blocked, cancel: &Cancel) -> Result<()> {
+        assert_eq!(blocked, Blocked::Downstream(BufferId(15)));
+        self.record.lock().unwrap().waits += 1;
+        cancel.check()
+    }
+
+    fn sink(&self, chunk: &Chunk, (): &mut ()) -> Result<Progress> {
+        if chunk.is_empty() {
+            return Ok(Progress::More);
+        }
+        let mut seen = self.record.lock().unwrap();
+        seen.calls += 1;
+        if self.action == Action::Block && seen.calls == 1 {
+            return Ok(Progress::Blocked(Blocked::Downstream(BufferId(15))));
+        }
+        if self.action == Action::Fail(seen.batches + 1) {
+            return Err(Error::internal("injected delivery failure"));
+        }
+        seen.batches += 1;
+        seen.peak_rows = seen.peak_rows.max(chunk.len());
+        for i in 0..chunk.len() {
+            let row: Vec<_> = chunk.row(i).collect();
+            for byte in format!("{row:?}").bytes() {
+                seen.digest = seen.digest.wrapping_mul(257).wrapping_add(u64::from(byte));
+            }
+            seen.rows.push(row);
+        }
+        if self.action == Action::Cancel {
+            self.cancel.cancel();
+        }
+        Ok(if self.action == Action::Stop { Progress::Done } else { Progress::More })
+    }
+
+    fn combine(&self, (): ()) -> Result<()> {
+        self.record.lock().unwrap().combines += 1;
+        Ok(())
+    }
+
+    fn finalize(&self, _: &Lease<'_>) -> Result<()> {
+        self.record.lock().unwrap().finishes += 1;
+        if self.action == Action::FailFinish {
+            return Err(Error::internal("injected finalization failure"));
+        }
+        Ok(())
+    }
+}
+
+fn execute(
+    db: &DatabaseState,
+    text: &str,
+    compiled: bool,
+    action: Action,
+    threads: usize,
+) -> (Record, Result<()>) {
+    let plan = Plan::parse(text).expect("a valid plan");
+    let cancel = Cancel::new();
+    let memory = Memory::unlimited();
+    let pool = Pool::new(threads);
+    let seams = Settings::new();
+    let session = Session::new();
+    let consumer = Arc::new(Consumer { action, cancel: cancel.clone(), record: Mutex::default() });
+    let result = if compiled {
+        let host = brew_exec_vectorized::scan_driver(&plan, &db);
+        let query = brew_engine::compile_plan(&plan, Some(&host), &cancel, Options::default())
+            .expect("this test requires actual compiled execution");
+        let under = Under {
+            execution: Execution {
+                query_id: 1,
+                cancel: &cancel,
+                budget: Budget { memory: &memory, pool: &pool },
+                session: &session,
+            },
+            seams: &seams,
+            host: &host,
+        };
+        query.run_into(under, consumer.as_ref()).map(|(_, report)| {
+            assert!(report.functions > 0 && !report.tier.is_empty(), "{report}");
+        })
+    } else {
+        let query = brew_exec_vectorized::build_measured_into(
+            &plan,
+            &db,
+            &cancel,
+            &memory,
+            &seams,
+            &session,
+            consumer.clone(),
+        )
+        .unwrap();
+        assert!(query.next_chunk().unwrap_err().message().contains("no result reader"));
+        query.run(&cancel, &pool)
+    };
+    let seen = Arc::try_unwrap(consumer).expect("sink released").record.into_inner().unwrap();
+    assert_eq!(memory.used(), 0);
+    assert_eq!(seen.preparations, 1);
+    eprintln!(
+        "compiled={compiled} threads={threads} action={action:?} batches={} peak_batch={} peak_memory={} rows={}",
+        seen.batches,
+        seen.peak_rows,
+        memory.peak(),
+        seen.rows.len()
+    );
+    (seen, result)
+}
+
+#[test]
+fn shared_consumer_receives_streams_breakers_and_empty_answers() {
+    let db = catalog();
+    for text in [
+        CLEAN.to_owned(),
+        format!(
+            "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Filter (#0.0::INTEGER > 3::INTEGER)::BOOLEAN\n    {CLEAN}"
+        ),
+        format!("Filter (#0.0::INTEGER < 0::INTEGER)::BOOLEAN\n  {CLEAN}"),
+        format!("Limit 7 offset 2051\n  {CLEAN}"),
+        format!("Limit 0 offset 0\n  {CLEAN}"),
+        format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}"),
+        format!("TopN 17 offset 4 [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}"),
+        format!("Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  {CLEAN}"),
+        format!("Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  {CLEAN}"),
+    ] {
+        let (mut reference, ok) = execute(&db, &text, false, Action::Block, 4);
+        ok.unwrap();
+        let (mut actual, ok) = execute(&db, &text, true, Action::Block, 4);
+        ok.unwrap();
+        for seen in [&reference, &actual] {
+            assert_eq!((seen.combines, seen.finishes), (1, 1));
+            assert_eq!(seen.waits, usize::from(!seen.rows.is_empty()));
+            assert_eq!(seen.calls, seen.waits + seen.batches);
+        }
+        if text.contains("groups=[#") {
+            for seen in [&mut reference, &mut actual] {
+                seen.rows.sort_by_key(|row| match row[0] {
+                    Value::Integer(key) => key,
+                    _ => panic!("expected an integer key"),
+                });
+            }
+        } else {
+            assert_eq!(reference.digest, actual.digest, "{text}");
+        }
+        assert_eq!(reference.rows, actual.rows, "{text}");
+        if text == CLEAN {
+            assert_eq!(actual.rows.len(), 40_000);
+            assert!(actual.batches > 1 && actual.peak_rows < actual.rows.len());
+        }
+    }
+}
+
+#[test]
+fn first_output_precedes_the_last_input_and_errors_are_terminal() {
+    let db = catalog();
+    // The expression fails beyond row 23,647. A collecting adapter would
+    // encounter that error even if its consumer only requested the first batch.
+    let late_error =
+        format!("Project #1 [\"+\"(#0.0::INTEGER, 2147460000::INTEGER)::INTEGER AS y]\n  {CLEAN}");
+    for compiled in [false, true] {
+        for threads in [1, 4] {
+            let (early, ok) = execute(&db, &late_error, compiled, Action::Stop, threads);
+            ok.unwrap();
+            assert_eq!((early.batches, early.finishes), (1, 1));
+            let (partial, error) = execute(&db, &late_error, compiled, Action::Consume, threads);
+            assert!(error.is_err());
+            assert!(partial.batches >= 1);
+            assert_eq!(partial.finishes, 0);
+            let (success, ok) = execute(&db, CLEAN, compiled, Action::Consume, threads);
+            ok.unwrap();
+            assert!(success.batches > 2);
+            for action in
+                [Action::Fail(2), Action::Fail(success.batches), Action::Cancel, Action::FailFinish]
+            {
+                let (seen, result) = execute(&db, CLEAN, compiled, action, threads);
+                let error = result.unwrap_err();
+                assert_eq!(seen.rows, success.rows[..seen.rows.len()]);
+                match action {
+                    Action::Fail(batch) => {
+                        assert!(error.message().contains("delivery failure"));
+                        assert_eq!(
+                            (seen.calls, seen.batches, seen.finishes),
+                            (batch, batch - 1, 0)
+                        );
+                    }
+                    Action::Cancel => assert_eq!((seen.calls, seen.finishes), (1, 0)),
+                    Action::FailFinish => {
+                        assert!(error.message().contains("finalization failure"));
+                        assert_eq!((seen.batches, seen.finishes), (success.batches, 1));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+}

@@ -39,6 +39,14 @@ impl<S: Stream> GlobalOperatorState for S {
 }
 
 impl<S: Sink> GlobalSinkState for S {
+    fn wait_ready_state(
+        &self,
+        blocked: crate::Blocked,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()> {
+        self.wait_ready(blocked, cancel)
+    }
+
     fn local_state(&self) -> OperatorState {
         OperatorState::new(self.local())
     }

@@ -3045,7 +3045,7 @@ impl Stored {
 /// A join reads two. The same string arrives on the build side under one dictionary and on the
 /// probe side under another, with a different code in each, and hashing the codes puts the two
 /// halves of a pair in different buckets. The comparison would still say they are equal, because
-/// [`Column::holds`] compares the bytes when the dictionaries are not the same one, but a probe
+/// `Column::holds` compares the bytes when the dictionaries are not the same one, but a probe
 /// that never reaches the right bucket never asks it. The join would simply produce nothing, which
 /// is the worst shape a bug like this comes in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -14,14 +14,14 @@
 //!
 //! # Why this cannot be a pushed down filter
 //!
-//! [`crate::join::sideways`] is the same shape of thing for joins and it refuses this case by name: a
+//! `sideways` is the same shape of thing for joins and it refuses this case by name: a
 //! `LIMIT` over a `SORT` decides which rows come out by counting them, so a scan that drops rows
 //! under one changes which rows reach the limit. That refusal is about a filter from somewhere else
 //! being pushed under the limit. This is the limit itself, and the argument below is why it is
 //! allowed to do what nothing above it is.
 //!
 //! It is also why the cutoff cannot travel the way a pushed down filter travels.
-//! [`crate::scan::source::ColumnarScanCursor::testing`] settles its tests on the first call and keeps them, because a
+//! `brew_exec_vectorized::scan::source::ColumnarScanCursor::testing` settles its tests on the first call and keeps them, because a
 //! filter that answered one thing while the morsels were cut and another while they were read would
 //! be a scan whose work was divided by one set of rows and done over a different one. A cutoff is
 //! the opposite: it is worth nothing until rows have been read and it only tightens afterwards. So
@@ -42,7 +42,7 @@
 //! to reason about which of two equal rows wins.
 //!
 //! Ties between rows that do win are settled by where the row arrived, which is a morsel number and
-//! an offset inside that morsel, see [`crate::operators::runtime::ordering::Place`]. Skipping a part changes neither. The
+//! an offset inside that morsel, see `crate::operators::runtime::ordering::Place`. Skipping a part changes neither. The
 //! morsel numbering comes from the runs the scan cut before any of this started, and the offset is
 //! counted over the rows the top N was handed, so removing rows that lose leaves every row that wins
 //! in the same order relative to the others as it was. The ten rows that come out are the ten that
@@ -54,7 +54,7 @@
 //! is worse whatever the later keys hold, and a part that ties on the first key says nothing.
 //!
 //! Only a key that reads a column of the scan, through the same walk down a filter and a projection
-//! that [`crate::join::sideways::beneath`] does, or a key that an expression works out from one such
+//! that `sideways::beneath` does, or a key that an expression works out from one such
 //! column without ever putting two of its values the other way round. An expression like that has
 //! no bounds in the file, but it has them at one remove: the key of every row in a part is at least
 //! the key of the part's smallest value and at most the key of its largest, so the expression is
@@ -117,7 +117,7 @@ impl Cutoff {
     /// Says which scan column the ordering is on and which way it runs.
     ///
     /// Called at most once, while the query is being built and before anything runs. A second call
-    /// is ignored rather than refused, because the only caller is the one place in [`crate::build`]
+    /// is ignored rather than refused, because the only caller is the one place in `brew_exec_vectorized::build`
     /// that makes one of these.
     pub fn about(&self, binding: ColumnBinding, op: Op) {
         let _ = self.about.set((binding, op));
@@ -202,7 +202,7 @@ impl Cutoff {
 /// cutoff rules out nearly every part and they take a hundredth of that.
 ///
 /// The expressions taken are the ones that never put two values of their column the other way
-/// round, which [`rising`] decides from their shape, so a part whose smallest value already has a
+/// round, which `rising` decides from their shape, so a part whose smallest value already has a
 /// key worse than the cutoff has nothing but rows worse than it. The key at an end is worked out by
 /// running the expression over that one value, so it is whatever the query would have computed.
 #[derive(Debug)]
@@ -259,8 +259,8 @@ impl Through {
 /// a scan below.
 ///
 /// Nothing is armed for everything this module refuses: a top N with no keys, a `NULLS FIRST`
-/// ordering, and a first key that is neither a column nor an expression [`rising`] takes. The walk
-/// down to the scan is the one [`crate::join::sideways::beneath`] makes, through filters, projections and
+/// ordering, and a first key that is neither a column nor an expression `rising` takes. The walk
+/// down to the scan is the one `sideways::beneath` makes, through filters, projections and
 /// the driving side of a join, except that one projection on the way may compute the key rather
 /// than pass a column on.
 pub fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> Option<()> {

@@ -188,6 +188,13 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
 
 /// Shared execution state used by the driver to invoke a physical sink.
 pub trait GlobalSinkState: Send + Sync + fmt::Debug {
+    /// Wait for a blocked sink. See [`crate::Sink::wait_ready`].
+    ///
+    /// # Errors
+    /// Propagates cancellation or a missing wake-up mechanism.
+    fn wait_ready_state(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel)
+    -> Result<()>;
+
     /// Fresh local state for one instance.
     fn local_state(&self) -> OperatorState;
 

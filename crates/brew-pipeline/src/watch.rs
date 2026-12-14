@@ -245,6 +245,10 @@ impl<K: Sink> Sink for Watched<K> {
         self.inner.stops_early()
     }
 
+    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+        self.inner.wait_ready(blocked, cancel)
+    }
+
     fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress> {
         let taken = rows(chunk);
         let measure = Measure::start(&self.counters);
@@ -458,6 +462,10 @@ impl Sink for SinkRef<'_> {
     fn wants_full(&self) -> bool {
         self.0.wants_full_chunks()
     }
+    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+        self.0.wait_ready_state(blocked, cancel)
+    }
+
     fn sink(&self, chunk: &Chunk, local: &mut OperatorState) -> Result<Progress> {
         self.0.sink_state(chunk, local)
     }

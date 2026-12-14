@@ -17,7 +17,7 @@ use crate::rt::{Rt, text};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
 use brew_functions::common::compare::order;
 use brew_physical_planner::{ScanDriver, TableReference};
-use brew_vector::{Buffer, Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
+use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// One value as compiled code wrote it, zero padded to sixteen bytes, or `None` for a null.
 pub(crate) type Cell = Option<[u8; 16]>;
@@ -93,7 +93,12 @@ pub(crate) fn values(rows: &[Vec<Value>], columns: &[Column]) -> Result<Chunk> {
 
 /// The payload of the join table records `rows` as chunks of `columns`, the rows a semi or anti
 /// join whose left side builds keeps.
-pub(crate) fn kept(rows: &[&[u8]], layout: &JoinLayout, columns: &[Column]) -> Result<Vec<Chunk>> {
+pub(crate) fn kept(
+    rows: &[&[u8]],
+    layout: &JoinLayout,
+    columns: &[Column],
+    target: Option<&super::output::Output<'_>>,
+) -> Result<Vec<Chunk>> {
     let mut out = Vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE));
     for rows in rows.chunks(VECTOR_SIZE) {
         let mut vectors = Vec::with_capacity(columns.len());
@@ -105,7 +110,9 @@ pub(crate) fn kept(rows: &[&[u8]], layout: &JoinLayout, columns: &[Column]) -> R
                 .collect();
             vectors.push(vector(&c.ty, &cells)?);
         }
-        out.push(Chunk::with_rows(vectors, rows.len())?);
+        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, rows.len())?)? {
+            break;
+        }
     }
     Ok(out)
 }
@@ -481,6 +488,7 @@ pub(crate) fn sort(
     keys: &[Key],
     count: Option<u64>,
     offset: u64,
+    target: Option<&super::output::Output<'_>>,
 ) -> Result<Vec<Chunk>> {
     let Some(types) = chunks.first().map(Chunk::types) else {
         return Ok(Vec::new());
@@ -580,22 +588,22 @@ pub(crate) fn sort(
     if let Some(e) = failed {
         return Err(e);
     }
-    let rows: Vec<Vec<Value>> = kept
-        .iter()
-        .skip(skip)
-        .map(|&n| {
-            let (at, i) = place[n as usize];
-            chunks[at as usize].row(i as usize).collect()
-        })
-        .collect();
     let mut out = Vec::new();
-    for part in rows.chunks(VECTOR_SIZE) {
+    for part in kept.get(skip..).unwrap_or_default().chunks(VECTOR_SIZE) {
         let mut vectors = Vec::with_capacity(types.len());
         for (c, ty) in types.iter().enumerate() {
-            let column: Vec<Value> = part.iter().map(|r| r[c].clone()).collect();
+            let column: Vec<Value> = part
+                .iter()
+                .map(|&n| {
+                    let (at, i) = place[n as usize];
+                    chunks[at as usize].value_at(i as usize, c)
+                })
+                .collect();
             vectors.push(Vector::from_values(ty.clone(), &column)?);
         }
-        out.push(Chunk::with_rows(vectors, part.len())?);
+        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, part.len())?)? {
+            break;
+        }
     }
     Ok(out)
 }
@@ -743,6 +751,7 @@ pub(crate) fn fetch(
     columns: &[Column],
     ordinal: usize,
     host: &dyn ScanDriver,
+    target: Option<&super::output::Output<'_>>,
 ) -> Result<Vec<Chunk>> {
     let specs: Vec<(&str, LogicalType)> =
         columns.iter().map(|c| (c.name.as_str(), c.ty.clone())).collect();
@@ -776,36 +785,31 @@ pub(crate) fn fetch(
         for at in 0..fetched.width() {
             vectors.push(fetched.column(at)?.gather(&taken)?);
         }
-        out.push(Chunk::with_rows(vectors, count)?);
+        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, count)?)? {
+            break;
+        }
     }
     Ok(out)
 }
 
 /// The rows of `chunks` in the order they came, `offset` of them skipped and `count` kept.
-pub(crate) fn limit(chunks: Vec<Chunk>, count: Option<u64>, offset: u64) -> Result<Vec<Chunk>> {
-    let mut skip = usize::try_from(offset).unwrap_or(usize::MAX);
-    let mut left = count.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+pub(crate) fn limit(
+    chunks: Vec<Chunk>,
+    count: Option<u64>,
+    offset: u64,
+    target: Option<&super::output::Output<'_>>,
+) -> Result<Vec<Chunk>> {
+    let mut limit = super::output::Limit::new(count, offset);
     let mut out = Vec::new();
     for chunk in chunks {
-        if left == 0 {
+        if limit.done() {
             break;
         }
-        let n = chunk.len();
-        if skip >= n {
-            skip -= n;
-            continue;
+        if let Some(batch) = limit.take(chunk)?
+            && super::output::emit(target, &mut out, batch)?
+        {
+            break;
         }
-        let end = n.min(skip.saturating_add(left));
-        let kept = end - skip;
-        let chunk = if skip == 0 && end == n {
-            chunk
-        } else {
-            let at: Vec<u32> = (skip..end).map(|i| i as u32).collect();
-            chunk.select(&Selection::from_indices(at))?
-        };
-        out.push(chunk);
-        left -= kept;
-        skip = 0;
     }
     Ok(out)
 }

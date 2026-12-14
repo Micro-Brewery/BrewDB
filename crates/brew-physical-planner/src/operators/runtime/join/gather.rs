@@ -149,13 +149,13 @@ pub fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 /// A join takes this one too, for a reason that is nearly the opposite and comes out the same. It
 /// reads its gathered side by position rather than in order, once to build its table and then once
 /// per match, so what it wants is columns it can gather out of. Rows would be an allocation apiece
-/// on the way in and a transpose back into columns on the way out. See [`Build`](crate::operators::runtime::join::side::Build).
+/// on the way in and a transpose back into columns on the way out. See `Build`.
 ///
 /// What it fills is a [`Buffered`], because that is already the source that reads finished chunks
 /// back out and there is no reason for a second one.
 ///
 /// A join also asks it what its key column turned out to hold. See [`Sideways`], and see
-/// [`Keep::fill`] for what that costs.
+/// `Keep::fill` for what that costs.
 #[derive(Debug)]
 pub struct Keep<'a> {
     memory: Memory,

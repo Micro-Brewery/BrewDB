@@ -12,7 +12,7 @@ use std::sync::{
 /// same size and a thread that draws a cheap one should pick up the next piece instead of finishing
 /// early. The calling thread takes a share too.
 ///
-/// `what` only ever reaches an error message, and reads as "nothing <what> 3".
+/// `what` only ever reaches an error message, and reads as "nothing the operator name 3".
 ///
 /// # Errors
 ///

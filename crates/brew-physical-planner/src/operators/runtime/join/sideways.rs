@@ -49,7 +49,7 @@
 //! consumes them has to be the scan of that table with nothing between the two that decides which
 //! rows survive by counting rather than by value. A `LIMIT` over a `SORT` is the case that says so:
 //! filtering the scan under it changes which rows reach the limit, which changes the answer even
-//! though every row removed would have failed the join. [`crate::build`] walks down through a filter
+//! though every row removed would have failed the join. `brew_exec_vectorized::build` walks down through a filter
 //! and a projection and stops at anything else.
 //!
 //! Anything this cannot arm is a query that runs exactly as it did before, because a scan handed
@@ -151,7 +151,7 @@ pub struct Sideways<'a> {
 ///
 /// Both halves are optional and they are optional separately. A side with no keyed row at all has
 /// neither. A side whose key column has no ordered bound, which is a type no [`Bound`] compares,
-/// has no range and may still have a filter. A side too large for [`BUDGET`] has a range and no
+/// has no range and may still have a filter. A side too large for `BUDGET` has a range and no
 /// filter.
 #[derive(Debug, Default)]
 pub struct Found {
@@ -256,7 +256,7 @@ const KEYS: usize = 1 << 12;
 ///
 /// Kept beside the filter or a bitmap, which both answer about a row and say nothing about a part,
 /// and not beside the exact rows, which already skip every part they hold nothing in. Only up to
-/// [`KEYS`].
+/// `KEYS`.
 #[derive(Debug)]
 pub struct Keys {
     keys: Vec<i64>,
@@ -308,7 +308,7 @@ const SPAN: i128 = 1 << 16;
 impl Domain {
     /// A bitmap whose bit `n` stands for key `n`, out of words set that way by somebody else.
     ///
-    /// The one extra word on the end is the always clear bit [`words_for`] leaves room for.
+    /// The one extra word on the end is the always clear bit `words_for` leaves room for.
     pub fn from_words(mut words: Vec<u64>) -> Self {
         let range = words.len() as u64 * 64;
         words.push(0);
@@ -326,7 +326,7 @@ impl Domain {
     /// The bitmap counterpart of [`Keys::misses`], for a set too large to list. On a column stored
     /// in key order, which is every key of a table loaded in the order its identifiers were handed
     /// out, a filtered parent leaves whole parts of the child with no key it holds, and those are
-    /// never read. `false` for an open or non integer range and for one wider than [`SPAN`].
+    /// never read. `false` for an open or non integer range and for one wider than `SPAN`.
     pub fn misses(&self, range: &Range) -> bool {
         let (Some(Bound::Int(low)), Some(Bound::Int(high))) = (&range.low, &range.high) else {
             return false;
@@ -1349,8 +1349,8 @@ fn marked(rows: usize, mut word_of: impl FnMut(usize, usize) -> u64) -> Kept {
 ///
 /// It is only made where the key the build side is hashed on is the parent's stored key column and
 /// the driving column is the child's stored link column, both read as they are with nothing
-/// computed over them. [`crate::build`] checks that, and the link it takes has already been checked
-/// against the parent's generation by [`brew_storage_cask::graph::stored_link`].
+/// computed over them. `brew_exec_vectorized::build` checks that, and the link it takes has already been checked
+/// against the parent's generation by `brew_storage_cask::graph::stored_link`.
 ///
 /// The key map and the link are read out of the file the first time a build side asks for them
 /// rather than when the join is built. Reading one is a checksum and a decode of the whole section,
@@ -1451,7 +1451,7 @@ impl Exact {
     }
 
     /// The same, for a relation that keeps every row its scan reads, which is gathered up to
-    /// [`BARE`] rather than [`GATHERED`].
+    /// `BARE` rather than `GATHERED`.
     pub fn bare(self) -> Self {
         Self { gathered: BARE, ..self }
     }
@@ -1566,7 +1566,7 @@ impl<'a> Sideways<'a> {
     /// Says how the build side's key is read, for the sink that is about to walk it.
     ///
     /// Called at most once, while the query is being built and before anything runs. A second call
-    /// is ignored rather than refused, because the only caller is the one place in [`crate::build`]
+    /// is ignored rather than refused, because the only caller is the one place in `brew_exec_vectorized::build`
     /// that makes one of these and a second arming would be a bug there rather than in a query.
     pub fn keying(&self, keyed: Keyed<'a>) {
         let _ = self.keyed.set(keyed);
@@ -1609,12 +1609,12 @@ impl<'a> Sideways<'a> {
         let _ = self.wanted.set(());
     }
 
-    /// Says the scan reads this handoff as one of several. See [`Sideways::aside`].
+    /// Says the scan reads this handoff as one of several. See `Sideways::aside`.
     pub fn set_aside(&self) {
         let _ = self.aside.set(());
     }
 
-    /// Whether exact rows from this handoff would be placed by the scan. See [`Sideways::aside`].
+    /// Whether exact rows from this handoff would be placed by the scan. See `Sideways::aside`.
     pub fn placed(&self) -> bool {
         self.aside.get().is_none()
     }
@@ -1631,7 +1631,7 @@ impl<'a> Sideways<'a> {
     /// row that scan reads is then a row whose key one of the build side's rows holds, and the
     /// filters and projections between it and the join can drop such a row but cannot make one.
     /// That is what lets the join above answer without looking anything up. See
-    /// [`crate::operators::runtime::join::hash_join::Probe::settled_by`].
+    /// `crate::operators::runtime::join::hash_join::Probe::settled_by`.
     pub fn settles(&self) -> bool {
         self.owned.get().is_some()
             && self.placed()
@@ -1701,10 +1701,10 @@ impl<'a> Sideways<'a> {
     }
 
     /// How many rows of a scan of `index` the kept keys of a consistent reduction reach, when the
-    /// scan could read them as those rows. See [`Listing`].
+    /// scan could read them as those rows. See `Listing`.
     ///
     /// `within` is how many rows the scan already reads one at a time, when another join handed it
-    /// few enough of them. See [`listed_keys`].
+    /// few enough of them. See `listed_keys`.
     pub fn reach(&self, index: u32, within: Option<u64>, threads: usize) -> Option<u64> {
         if self.binding.get()?.table != index {
             return None;
@@ -1784,7 +1784,7 @@ impl<'a> Sideways<'a> {
     }
 
     /// The bitmap kept beside the exact rows, for a scan that cannot place them. See
-    /// [`Found::spare`].
+    /// `Found::spare`.
     pub fn spare(&self, index: u32) -> Option<(usize, &Domain)> {
         let binding = self.binding.get()?;
         if binding.table != index {
@@ -1798,7 +1798,7 @@ impl<'a> Sideways<'a> {
 ///
 /// The join knows its driving column as the projection above the scan binds it, and the scan knows
 /// its own columns, so somebody has to walk between the two. This does, down the two nodes
-/// [`crate::build`] lets a runtime filter through, and it is the same walk for the same reason: a
+/// `brew_exec_vectorized::build` lets a runtime filter through, and it is the same walk for the same reason: a
 /// filter keeps rows and renames nothing, so the binding goes through it untouched, and a projection
 /// rebinds, so the binding becomes whatever the expression in that position is.
 ///
@@ -2931,7 +2931,7 @@ fn domain_of(keyed: &Keyed<'_>, exact: &Exact, chunks: &[Chunk]) -> Result<Optio
 
 /// The smallest and largest key one side of a join holds, widened a chunk at a time.
 ///
-/// The cheap half of [`found`], and the half that survives a column the filter could not be sized
+/// The cheap half of `found`, and the half that survives a column the filter could not be sized
 /// for. Two comparisons a chunk against numbers already in a register.
 #[derive(Debug, Default, Clone)]
 pub struct Extremes {
@@ -2973,7 +2973,7 @@ impl Extremes {
 
 impl Found {
     /// The keys one relation of a consistent reduction kept, as a bitmap whose bit `n` is key `n`,
-    /// for the scan of the relation above it. See [`crate::operators::runtime::aggregate::consistent`].
+    /// for the scan of the relation above it. See `crate::operators::runtime::aggregate::consistent`.
     ///
     /// The range goes with it, so that the zone maps rule out the parts outside it, and so do the
     /// keys as a list when there are few enough of them to list. The bitmap is what the scan tests
@@ -2981,7 +2981,7 @@ impl Found {
     ///
     /// With an [`Exact`] whose table carries the backward adjacency, the scan can read the rows the
     /// keys reach instead, and nothing else. That is left for the scan to choose once every relation
-    /// before it has finished, see [`Listing`].
+    /// before it has finished, see `Listing`.
     pub fn kept(words: Vec<u64>, exact: Option<&Exact>) -> Self {
         let count: u64 = words.iter().map(|word| u64::from(word.count_ones())).sum();
         let low = members(&words).next();

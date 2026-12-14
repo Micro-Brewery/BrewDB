@@ -32,6 +32,7 @@
 mod feed;
 mod finish;
 mod merge;
+mod output;
 mod tier;
 
 use std::time::Instant;
@@ -280,7 +281,38 @@ impl Compiled {
     ///
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
-    pub fn run(mut self, under: Under<'_>) -> Result<Answer> {
+    pub fn run(self, under: Under<'_>) -> Result<Answer> {
+        self.drive(under, None)
+    }
+
+    /// Deliver the final stage in order to a single sink instance. The same codegen,
+    /// scan and breaker stages are used as for [`Self::run`]. Only intermediate results
+    /// are retained. Returns the tier switches and compilation report.
+    ///
+    /// # Errors
+    /// Propagates query and sink errors. An error after delivery is terminal.
+    pub fn run_into(
+        self,
+        under: Under<'_>,
+        sink: &dyn brew_pipeline::GlobalSinkState,
+    ) -> Result<(Switches, Report)> {
+        let (stage, limit) = match self.graph.stages.last() {
+            Some(Stage::Limit { input, count, offset, .. }) => {
+                (*input, output::Limit::new(*count, *offset))
+            }
+            _ => (self.graph.stages.len().saturating_sub(1), output::Limit::new(None, 0)),
+        };
+        let target = output::Output::prepare(sink, under.execution.cancel, limit)?;
+        let result = self.drive(under, Some((stage, &target)))?;
+        target.finish()?;
+        Ok((result.switches, result.report))
+    }
+
+    fn drive(
+        mut self,
+        under: Under<'_>,
+        output: Option<(usize, &output::Output<'_>)>,
+    ) -> Result<Answer> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
         let mut unordered = vec![false; self.graph.stages.len()];
@@ -313,6 +345,12 @@ impl Compiled {
             }
         }
         for (at, stage) in self.graph.stages.iter().enumerate() {
+            let target = match output {
+                Some((index, _)) if at > index => break,
+                Some((index, target)) if index == at => Some(target),
+                _ => None,
+            };
+            under.execution.cancel.check()?;
             let chunks = match stage {
                 Stage::Pipeline(p) => {
                     let body = self.query.bodies[at]
@@ -325,7 +363,9 @@ impl Compiled {
                         && let Some(values) = under.host.summarized_for_scan(*node)?
                         && let Some(chunk) = summary(values, stage.columns())
                     {
-                        outputs.push(Some(vec![chunk]));
+                        let mut chunks = Vec::new();
+                        output::emit(target, &mut chunks, chunk)?;
+                        outputs.push(Some(chunks));
                         continue;
                     }
                     // An earlier stage's rows are taken before the pipeline starts, because how
@@ -364,7 +404,7 @@ impl Compiled {
                         under.execution.cancel,
                         unordered[at],
                     )?;
-                    let feed = feed.sized(rows);
+                    let feed = feed.sized(rows).forward_to(target);
                     let feed = match &topped[at] {
                         Some((keys, count)) => feed.topped(keys, *count),
                         None => feed,
@@ -395,7 +435,11 @@ impl Compiled {
                             feed.scan(*node, under, &handoffs)?;
                         }
                         Source::Values { rows, columns } => {
-                            feed.push(&finish::values(rows, columns)?)?;
+                            for part in rows.chunks(brew_vector::VECTOR_SIZE) {
+                                if feed.push(&finish::values(part, columns)?)? == Progress::Done {
+                                    break;
+                                }
+                            }
                         }
                         Source::Stage { .. } => {
                             for chunk in input.unwrap_or_default() {
@@ -408,13 +452,13 @@ impl Compiled {
                     feed.finish()?
                 }
                 Stage::Sort { input, keys, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, None, 0)?
+                    finish::sort(take(&mut outputs, *input)?, keys, None, 0, target)?
                 }
                 Stage::TopN { input, keys, count, offset, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, Some(*count), *offset)?
+                    finish::sort(take(&mut outputs, *input)?, keys, Some(*count), *offset, target)?
                 }
                 Stage::Limit { input, count, offset, .. } => {
-                    finish::limit(take(&mut outputs, *input)?, *count, *offset)?
+                    finish::limit(take(&mut outputs, *input)?, *count, *offset, target)?
                 }
                 Stage::Marked { build, semi, columns, .. } => {
                     let Some(Out::Build(b)) = self.query.bodies[*build].as_ref().map(|b| &b.sink)
@@ -425,7 +469,7 @@ impl Compiled {
                         .rt
                         .join(b.table)
                         .ok_or_else(|| brew_common::Error::internal("a join table is gone"))?;
-                    finish::kept(&table.kept(*semi), &b.layout, columns)?
+                    finish::kept(&table.kept(*semi), &b.layout, columns, target)?
                 }
                 Stage::Fetch { input, table_ref, row, columns, .. } => {
                     let Kind::Column(ordinal) = row.kind else {
@@ -437,6 +481,7 @@ impl Compiled {
                         columns,
                         ordinal,
                         under.host,
+                        target,
                     )?
                 }
             };

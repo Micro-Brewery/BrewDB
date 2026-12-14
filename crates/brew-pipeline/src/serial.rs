@@ -45,10 +45,7 @@ impl Stop {
 ///
 /// # Errors
 ///
-/// Whatever any operator reports. Also an error if an operator returns
-/// [`Progress::Blocked`], because parking a task needs a scheduler to run something else
-/// meanwhile and the driver here has one thread and nothing to switch to. Nothing in the tree
-/// returns `Blocked` yet.
+/// Whatever any operator reports, including a blocked source, stream or sink without a waiter.
 pub fn run_serial(pipeline: &Pipeline<'_>, cancel: &Cancel) -> Result<()> {
     let stop = Stop::default();
     let alone = Lease::alone();
@@ -58,8 +55,10 @@ pub fn run_serial(pipeline: &Pipeline<'_>, cancel: &Cancel) -> Result<()> {
     pipeline.sink().prepare_once(&alone)?;
     let mut locals = pipeline.locals();
     instance(pipeline, cancel, &stop, &mut locals)?;
+    cancel.check()?;
     pipeline.sink().combine_state(locals.sink)?;
     drain(pipeline, cancel, Some(locals.streams))?;
+    cancel.check()?;
     pipeline.sink().finalize_state(&alone)
 }
 
@@ -79,7 +78,7 @@ pub(crate) fn instance(
 
     'morsels: while let Some(mut morsel) = taken(pipeline, stop) {
         // The rows held back from the morsel before, while the sink still counts them as its.
-        if keeps && released(pipeline, locals)? == Progress::Done {
+        if keeps && released(pipeline, cancel, locals)? == Progress::Done {
             stop.ask();
             break;
         }
@@ -95,7 +94,7 @@ pub(crate) fn instance(
                 progress => progress,
             };
 
-            if through(pipeline, 0, &mut chunk, locals)? == Progress::Done {
+            if through(pipeline, cancel, 0, &mut chunk, locals)? == Progress::Done {
                 stop.ask();
                 break 'morsels;
             }
@@ -107,7 +106,7 @@ pub(crate) fn instance(
 
     // After a stop as well, since what is held below the operator that had enough is still owed
     // to the ones there.
-    if released(pipeline, locals)? == Progress::Done {
+    if released(pipeline, cancel, locals)? == Progress::Done {
         stop.ask();
     }
     Ok(())
@@ -128,11 +127,12 @@ pub(crate) fn instance(
 /// `chunk`, so the caller is left an empty one either way.
 pub(crate) fn through(
     pipeline: &Pipeline<'_>,
+    cancel: &Cancel,
     start: usize,
     chunk: &mut Chunk,
     locals: &mut Locals,
 ) -> Result<Progress> {
-    pushed(pipeline, start, None, chunk, locals)
+    pushed(pipeline, cancel, start, None, chunk, locals)
 }
 
 /// [`through`], with the boundary a held chunk is being let go from.
@@ -141,6 +141,7 @@ pub(crate) fn through(
 /// for ever.
 fn pushed(
     pipeline: &Pipeline<'_>,
+    cancel: &Cancel,
     start: usize,
     mut open: Option<usize>,
     chunk: &mut Chunk,
@@ -166,13 +167,13 @@ fn pushed(
                     let Some(full) = locals.held[at].take(chunk)? else {
                         return Ok(settled(finished));
                     };
-                    let progress = let_go(pipeline, at, full, locals)?;
+                    let progress = let_go(pipeline, cancel, at, full, locals)?;
                     return Ok(settled(finished || progress == Progress::Done));
                 }
                 // Anything held here arrived first, so it goes first.
                 if !locals.held[at].is_empty() {
                     let before = locals.held[at].out()?;
-                    if let_go(pipeline, at, before, locals)? == Progress::Done {
+                    if let_go(pipeline, cancel, at, before, locals)? == Progress::Done {
                         return Ok(Progress::Done);
                     }
                 }
@@ -191,19 +192,11 @@ fn pushed(
 
         // With nothing above owed another look at the chunk it is the sink's to keep, and a sink that
         // holds its chunks, like a load's, keeps it rather than copying every column of it.
-        let sunk = if again.is_empty() {
-            pipeline.sink().sink_taking_state(chunk, &mut locals.sink)?
-        } else {
-            pipeline.sink().sink_state(chunk, &mut locals.sink)?
-        };
-        match sunk {
-            Progress::Blocked(blocked) => return Err(parked(pipeline, blocked)),
-            Progress::Done => {
-                finished = true;
-                forget(locals, streams.len());
-            }
-            // A sink produces nothing, so there is nothing for it to have more of.
-            Progress::More | Progress::Again => {}
+        if deliver(pipeline.sink(), cancel, chunk, &mut locals.sink, again.is_empty())?
+            == Progress::Done
+        {
+            finished = true;
+            forget(locals, streams.len());
         }
 
         // The last one to ask is the one nearest the sink, and it goes first because the operators
@@ -222,6 +215,31 @@ fn pushed(
     Ok(settled(finished))
 }
 
+/// Deliver a batch, retrying only the unaccepted sink call after a wake-up.
+/// Set `taking` if upstream no longer needs the contents of this chunk.
+///
+/// # Errors
+/// Propagates sink, wait and cancellation errors without rerunning upstream work.
+pub fn deliver(
+    sink: &dyn crate::GlobalSinkState,
+    cancel: &Cancel,
+    chunk: &mut Chunk,
+    local: &mut OperatorState,
+    taking: bool,
+) -> Result<Progress> {
+    loop {
+        let progress = if taking {
+            sink.sink_taking_state(chunk, local)?
+        } else {
+            sink.sink_state(chunk, local)?
+        };
+        let Progress::Blocked(blocked) = progress else { return Ok(progress) };
+        cancel.check()?;
+        sink.wait_ready_state(blocked, cancel)?;
+        cancel.check()?;
+    }
+}
+
 /// What a push that may have been told to stop answers.
 fn settled(finished: bool) -> Progress {
     if finished { Progress::Done } else { Progress::More }
@@ -232,12 +250,13 @@ fn settled(finished: bool) -> Progress {
 /// Whoever said stop is at `at` or below it, so the chunks not pushed yet were headed for it.
 fn let_go(
     pipeline: &Pipeline<'_>,
+    cancel: &Cancel,
     at: usize,
     chunks: Vec<Chunk>,
     locals: &mut Locals,
 ) -> Result<Progress> {
     for mut chunk in chunks {
-        if pushed(pipeline, at, Some(at), &mut chunk, locals)? == Progress::Done {
+        if pushed(pipeline, cancel, at, Some(at), &mut chunk, locals)? == Progress::Done {
             return Ok(Progress::Done);
         }
     }
@@ -249,14 +268,14 @@ fn let_go(
 /// Every boundary gets its turn even after somebody says stop, because rows held below the one
 /// that said it already went through it and are owed to what is below. The ones above it were
 /// dropped when it said so.
-fn released(pipeline: &Pipeline<'_>, locals: &mut Locals) -> Result<Progress> {
+fn released(pipeline: &Pipeline<'_>, cancel: &Cancel, locals: &mut Locals) -> Result<Progress> {
     let mut finished = false;
     for at in 0..locals.held.len() {
         if locals.held[at].is_empty() {
             continue;
         }
         let chunks = locals.held[at].out()?;
-        finished |= let_go(pipeline, at, chunks, locals)? == Progress::Done;
+        finished |= let_go(pipeline, cancel, at, chunks, locals)? == Progress::Done;
     }
     Ok(settled(finished))
 }
@@ -312,10 +331,10 @@ pub(crate) fn drain(
         let taking = &mut locals;
         pipeline.streams()[at].drain_once(&mut |chunk| {
             cancel.check()?;
-            through(pipeline, at + 1, chunk, taking)
+            through(pipeline, cancel, at + 1, chunk, taking)
         })?;
         // Before the next operator drains, since what it drains comes after what this one did.
-        released(pipeline, &mut locals)?;
+        released(pipeline, cancel, &mut locals)?;
     }
     pipeline.sink().combine_state(locals.sink)
 }

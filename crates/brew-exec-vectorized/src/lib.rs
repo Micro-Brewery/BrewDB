@@ -1,9 +1,9 @@
 //! Vectorized execution backend lowering physical plans into executable `brew-pipeline` pipelines.
 //!
 //! Organized into domain subsystems:
-//! - `scan`: table/file/system scans, fetch, buffering, streaming, unnest, set ops, and windows.
-//! - `join`: hash joins, link joins, sideways information passing, lateral and recursive joins.
-//! - `build`: physical-to-pipeline vectorized query builder.
+//! - `scan`: storage cursors, scan pruning and metadata fast paths.
+//! - `join`: storage-aware sibling traversal.
+//! - `build`: pipeline topology, scheduling and bindings for shared physical operators.
 //! - [`lowerer`]: extensible [`VectorizedLowerer`] lowering `brew-physical-planner` trees into `MetaPipeline`.
 //! - [`mod@scan_driver`]: [`VectorizedScanDriver`] implementing `brew_physical_planner::ScanDriver`.
 
