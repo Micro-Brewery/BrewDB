@@ -65,3 +65,12 @@ pub(super) fn standalone() -> FunctionView {
     })
     .expect("unique standalone declarations")
 }
+
+/// Expression-only views have no relation namespace. Supply the standalone one at
+/// the binder boundary, retaining any explicitly assembled table snapshot intact.
+pub(super) fn tables(view: Option<&FunctionView>) -> brew_functions::table::TableFunctionView {
+    match view.map(FunctionView::tables) {
+        Some(tables) if !tables.is_empty() => tables.clone(),
+        _ => standalone().tables().clone(),
+    }
+}
