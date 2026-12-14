@@ -112,23 +112,6 @@ impl<'a> Binder<'a> {
                 parts.join(".")
             )));
         }
-        if copy.is_none()
-            && !pragma
-            && let Some(bound) = self.query_function(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
-        if copy.is_none()
-            && !pragma
-            && let Some(bound) = self.all_types(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
-        if !pragma
-            && let Some(bound) = self.vector_types(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
         // The name is looked up before the arguments are bound so that a call of something that is
         // not a table function says that, rather than reporting whatever is wrong with the
         // arguments of a function that was never going to exist.
@@ -155,6 +138,13 @@ impl<'a> Binder<'a> {
                 "Table Function with name {function_name} does not exist!"
             )));
         };
+        if selected.descriptor().is_macro() {
+            let implementation = selected.implementation().as_ref() as &dyn std::any::Any;
+            let expansion = implementation
+                .downcast_ref::<crate::bind::expansion::Expansion>()
+                .ok_or_else(|| Error::internal("unknown relation macro implementation"))?;
+            return numbered((expansion.expand)(self, ast, args, alias, columns)?);
+        }
         let Some(called) = selected.descriptor().declaration() else {
             return numbered(self.bind_registered_table_function(
                 ast,

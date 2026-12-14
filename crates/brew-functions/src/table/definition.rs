@@ -195,6 +195,11 @@ pub trait TableFunction: Any + Debug + Send + Sync {
         Err(Error::internal("missing table SQL resolver"))
     }
 
+    /// A relation macro binds a query in place of opening a scanner.
+    fn is_macro(&self) -> bool {
+        false
+    }
+
     /// Additional lowercase SQL aliases registered alongside [`Self::name`].
     fn aliases(&self) -> &[&str] {
         &[]

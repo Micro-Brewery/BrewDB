@@ -137,7 +137,7 @@ impl<'a> BindEnv<'a> {
         Self {
             catalog,
             session,
-            functions: FunctionView::standalone(),
+            functions: super::expansion::standalone(),
             replacement_scans: Vec::new(),
             dialect: None,
             dispatcher: None,

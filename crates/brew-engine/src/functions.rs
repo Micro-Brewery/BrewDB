@@ -3,11 +3,20 @@
 use brew_common::Result;
 use brew_functions::registry::FunctionRegistry;
 
+/// Compose the database's expression, relation and system functions with its storage providers.
+pub fn builtin_functions(
+    register_storage: fn(&mut FunctionRegistry) -> Result<()>,
+) -> Result<FunctionRegistry> {
+    let mut registry =
+        FunctionRegistry::builtins(brew_logical_planner::bind::register_table_macros)?;
+    brew_system_tables::register_builtins(&mut registry)?;
+    register_storage(&mut registry)?;
+    Ok(registry)
+}
 pub(crate) fn builtins() -> Result<FunctionRegistry> {
-    FunctionRegistry::builtins(|registry| {
-        brew_system_tables::register_builtins(registry)?;
-        #[cfg(test)]
-        brew_storage_file::register_builtins(registry)?;
-        Ok(())
-    })
+    #[cfg(test)]
+    let install = brew_storage_file::register_builtins;
+    #[cfg(not(test))]
+    let install = |_: &mut FunctionRegistry| Ok(());
+    builtin_functions(install)
 }

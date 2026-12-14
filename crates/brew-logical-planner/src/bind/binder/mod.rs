@@ -676,9 +676,10 @@ impl<'a> Binder<'a> {
             catalog,
             parameters,
             functions: parameters.functions().cloned(),
-            table_functions: parameters
-                .functions()
-                .map_or_else(brew_functions::builtin_table_function_view, |f| f.tables().clone()),
+            table_functions: parameters.functions().map_or_else(
+                || super::expansion::standalone().tables().clone(),
+                |f| f.tables().clone(),
+            ),
             replacement_scans: Vec::new(),
             expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
             bind_context: None,

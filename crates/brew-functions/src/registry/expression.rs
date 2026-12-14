@@ -58,12 +58,6 @@ impl FunctionView {
         &self.tables
     }
 
-    /// Table builtins for standalone binding without any expression extensions.
-    #[must_use]
-    pub fn standalone() -> Self {
-        Self { tables: crate::builtin_table_function_view(), ..Self::default() }
-    }
-
     /// Fallible family assembly shared by standalone binder views. The cached view owns no session.
     pub fn builtin(
         slot: &std::sync::OnceLock<Self>,

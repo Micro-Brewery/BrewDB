@@ -11,10 +11,8 @@ fn tables() -> TableFunctionView {
     static TABLES: OnceLock<TableFunctionView> = OnceLock::new();
     TABLES
         .get_or_init(|| {
-            let mut registry = FunctionRegistry::default();
-            register_builtin_table_functions(&mut registry).unwrap();
-            brew_storage_file::register_builtins(&mut registry).unwrap();
-            brew_system_tables::register_builtins(&mut registry).unwrap();
+            let registry =
+                brew_engine::builtin_functions(brew_storage_file::register_builtins).unwrap();
             registry.view().tables().clone()
         })
         .clone()

@@ -53,18 +53,14 @@ const FIXED_VARCHARS: (&str, &str) = ("['a', NULL, 'c']", "['d', 'e', 'f']");
 const STRUCTS: (&str, &str) = ("{'a': NULL, 'b': NULL}", "{'a': 42, 'b': '🦆🦆🦆🦆🦆🦆'}");
 
 impl Binder<'_> {
-    /// The rows of a call to `test_all_types`, or `None` if the call is to something else.
+    /// The rows of a call to `test_all_types`.
     pub(crate) fn all_types(
         &mut self,
         ast: &Ast,
-        called: &str,
         args: ast::Slice,
         alias: ast::StrRef,
         columns: ast::Slice,
-    ) -> Result<Option<(NodeRef, Scope)>> {
-        if !called.eq_ignore_ascii_case("test_all_types") {
-            return Ok(None);
-        }
+    ) -> Result<(NodeRef, Scope)> {
         let written = ast.target_list(args).to_vec();
         let empty = Scope::empty();
         let previous = std::mem::replace(&mut self.clause, "table function arguments");
@@ -127,7 +123,7 @@ impl Binder<'_> {
             let names: Vec<&str> = ast.name(columns).collect();
             scope.rename(&names, label)?;
         }
-        Ok(Some((node, scope)))
+        Ok((node, scope))
     }
 
     /// Which of the two named parameters an argument sets, `true` for `use_large_enum`, and what it

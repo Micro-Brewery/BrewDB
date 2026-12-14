@@ -9,9 +9,13 @@ use std::sync::Arc;
 #[derive(Debug)]
 pub struct TableDescriptor {
     canonical: String,
+    is_macro: bool,
     declaration: Option<TableDeclaration>,
 }
 impl TableDescriptor {
+    pub fn is_macro(&self) -> bool {
+        self.is_macro
+    }
     pub fn declaration(&self) -> Option<TableDeclaration> {
         self.declaration
     }
@@ -55,7 +59,7 @@ impl TableFunctionView {
     }
     pub fn extensions(&self) -> impl Iterator<Item = (&str, &str)> {
         self.spellings()
-            .filter(|(_, r)| r.descriptor().declaration.is_none())
+            .filter(|(_, r)| r.descriptor().declaration.is_none() && !r.descriptor().is_macro)
             .map(|(name, r)| (name, r.descriptor().name()))
     }
     pub fn declarations(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -108,13 +112,18 @@ impl TableRegistration {
         let aliases = function.aliases();
         let names = spellings(&canonical, aliases.iter().copied())?;
         let declaration = function.declaration();
+        if let Some(sql) = declaration
+            && (canonical != sql.name || aliases != sql.aliases)
+        {
+            return Err(Error::binder(format!("inconsistent SQL declaration for {canonical}")));
+        }
         let keys = function.format_keys();
         let formats: BTreeSet<_> = keys.iter().copied().map(str::to_ascii_lowercase).collect();
         if formats.len() != keys.len() || formats.iter().any(|key| key.trim().is_empty()) {
             return Err(Error::binder("empty or repeated table function format"));
         }
         Ok(Self {
-            descriptor: TableDescriptor { canonical, declaration },
+            descriptor: TableDescriptor { canonical, declaration, is_macro: function.is_macro() },
             names,
             formats,
             function,

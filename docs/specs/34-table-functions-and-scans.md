@@ -10,6 +10,12 @@ The database publishes one immutable `FunctionView` for every statement. Its tab
 
 `TableFunctionView` uses the same typed registrations and implicit cast costs as expression functions. The selected registration carries its implementation through binding. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
 
+Each implementation owns its SQL declaration. Series and lateral expansion operators live in `brew-functions/src/table/`. File declarations, aliases, option validation and metadata schemas live in `brew-storage-file/src/functions/`. System tables pair a schema with a row producer in `brew-system-tables`. A bound plan retains the selected system implementation and passes it to the provider at execution. A direct provider call can still ask for a table by name.
+
+The planner installs `query`, `query_table`, `test_all_types` and `test_vector_types` as relation macros in the same namespace. They expand in the caller's scope during binding. The registration prevents an extension from publishing an unreachable alias. These macros have no scan state.
+
+The plan records execution requirements such as an inclusive endpoint, recursive JSON traversal or row fetch support. Optimizers can use these properties for any reader that implements them. `Plan::parse_with_table_functions` restores a printed plan using the caller's snapshot. Plain `Plan::parse` can inspect plan structure without installing external storage.
+
 For a value-dependent schema, the binder requires arguments it can evaluate and calls the function's binding API. An extension with a fixed output schema may implement `signature` to select argument types and fields. The binder inserts casts for positional and named arguments. Deferred calls evaluate the arguments once per execution and check the instantiated schema against the declared fields before scanning. Named values follow positional values in deterministic key order.
 
 ## File functions and COPY
@@ -69,4 +75,4 @@ Implement `create_scanner` on both `TableStorage` and `TableFunction`. Storage e
 
 Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
 
-The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
+The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_declarations.rs`, `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
