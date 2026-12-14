@@ -2,7 +2,7 @@
 //!
 //! `LIMIT 30 PERCENT` over ten rows is three rows. Thirty percent of how many is the whole point:
 //! the share is of everything that arrives, so nothing can come out until the last row has gone in,
-//! which makes this a pipeline breaker where a plain [`Limit`](crate::scan::stream::Limit) is a stream
+//! which makes this a pipeline breaker where a plain [`Limit`](super::limit_state::Limit) is a stream
 //! that hands each chunk on and stops the scan when it has enough.
 //!
 //! The count rounds down. Thirty five percent of ten rows is three and a half rows and comes out as
@@ -43,9 +43,9 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection};
 
-use crate::scan::buffer::Buffered;
-use crate::scan::stream::Edge;
-use brew_physical_planner::{Prepared, Scratch};
+use super::Buffered;
+use super::limit_state::Edge;
+use crate::{Prepared, Scratch};
 
 /// The share while the query runs, which is the [`Edge`] of a plain limit with a fraction in it.
 #[derive(Debug)]

@@ -13,6 +13,12 @@ pub(super) fn plan_values(plan: &Plan, op: &logical::Values) -> Result<Arc<dyn P
     let fields = plan.field_list(columns).to_vec();
     let mut exprs = Vec::new();
     for &row in plan.row_list(rows) {
+        if row.len != columns.len {
+            return Err(brew_common::Error::internal(format!(
+                "a VALUES row of {} expressions in a {} column list",
+                row.len, columns.len
+            )));
+        }
         exprs.extend_from_slice(plan.expr_list(row));
     }
     Ok(Arc::new(Values {

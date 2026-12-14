@@ -5,7 +5,6 @@ pub(crate) mod key;
 pub(crate) mod normal;
 #[path = "sort.rs"]
 pub(crate) mod ordering;
-pub(crate) mod percent;
 pub(crate) mod places;
 pub(crate) mod rows;
 pub(crate) mod runs;

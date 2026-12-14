@@ -108,10 +108,10 @@ use crate::join::gather::{self, Gathering};
 use crate::join::lookup::{Lookup, MISS, NONE, Scratch};
 use crate::join::side::{Build, PAD, laid_out};
 use crate::join::sideways::{Domain, Sideways};
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::rows;
 use brew_physical_planner::evaluate_all_in_time_zone;
+use brew_physical_planner::operators::Buffered;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \

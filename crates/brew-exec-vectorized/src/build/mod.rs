@@ -88,23 +88,20 @@ use crate::join::siblings::{Children, Siblings, Walk};
 use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::query::Query;
 use crate::register::registries;
-use crate::scan::buffer::Buffered;
-use crate::scan::fetch::{Fetch, TableFetch};
 use crate::scan::jsonwalk::LateralJson;
 use crate::scan::setop::SetOp;
 use crate::scan::source::{
-    ColumnarScanCursor, Dummy, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
-    ScannerCursor, Series, Summary, Values,
+    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
+    ScannerCursor, Series, Summary,
 };
-use crate::scan::stream::{Edge, Limit};
 use crate::scan::system::Metadata;
 use crate::scan::unnest::LateralUnnest;
 use crate::scan::window::{Window, Written};
 use crate::schema::Schema;
 use crate::sort::key::{Digest, Key, RowMap};
 use crate::sort::ordering::Sort;
-use crate::sort::percent::{LimitPercent, Portion};
 use crate::sort::topn::TopN;
+use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
@@ -1583,31 +1580,6 @@ impl<'a> Anchored<'a> {
         }
         Ok(())
     }
-}
-
-/// One end of a limit, ready to run.
-///
-/// A number the binder worked out comes over as it is. One it could not is an expression over the
-/// limit's own input, because the binder put the value in a column of every row that reaches here,
-/// and it is compiled now so that the first chunk has nothing to do but evaluate it.
-fn edge(plan: &Plan, bound: brew_logical_planner::Bound, input: &Schema) -> Result<Edge> {
-    Ok(match bound {
-        brew_logical_planner::Bound::All => Edge::All,
-        brew_logical_planner::Bound::Rows(rows) => Edge::Rows(rows),
-        brew_logical_planner::Bound::Read(expr) => {
-            Edge::Read(Box::new(Prepared::one(plan, expr, input)?))
-        }
-    })
-}
-
-/// The share of a limit written as a percentage, ready to run, and the same rule as [`edge`].
-fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> Result<Portion> {
-    Ok(match share {
-        brew_logical_planner::Share::Percent(percent) => Portion::Percent(percent),
-        brew_logical_planner::Share::Read(expr) => {
-            Portion::Read(Box::new(Prepared::one(plan, expr, input)?))
-        }
-    })
 }
 
 /// The stored table one node reads straight through, with no filter and nothing else in the way.

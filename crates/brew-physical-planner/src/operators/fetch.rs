@@ -30,6 +30,32 @@ pub struct Fetch {
 }
 
 impl PhysicalOperator for Fetch {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let (&row, args) =
+            self.exprs.split_last().ok_or_else(|| Error::internal("missing file fetch ordinal"))?;
+        let mut fetch = super::fetch_state::Fetch::new(
+            ctx.plan,
+            ctx.input(0)?,
+            self.index,
+            args,
+            self.columns,
+            row,
+        )?
+        .in_session(ctx.session);
+        if let Some(counters) = resources.counters {
+            fetch = fetch.watched(Arc::clone(counters));
+        }
+        Ok(crate::OperatorStates::stream(Arc::new(fetch)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_fetch(self);
     }
@@ -88,6 +114,7 @@ impl PhysicalOperator for Fetch {
             return Err(Error::internal("physical Fetch expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        updated.row = *roots.last().ok_or_else(|| Error::internal("missing fetch ordinal"))?;
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }
@@ -121,6 +148,34 @@ pub struct TableFetch {
 }
 
 impl PhysicalOperator for TableFetch {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let plan = ctx.plan;
+        let table = resources.tables.resolve_table(
+            plan.string(self.catalog),
+            plan.string(self.schema),
+            plan.string(self.table),
+        )?;
+        let fetch = super::fetch_state::TableFetch::new(
+            plan,
+            ctx.input(0)?,
+            self.index,
+            table,
+            self.columns,
+            self.row,
+            self.keep_input,
+        )?
+        .in_session(ctx.session);
+        Ok(crate::OperatorStates::stream(Arc::new(fetch)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_table_fetch(self);
     }
@@ -184,6 +239,7 @@ impl PhysicalOperator for TableFetch {
             return Err(Error::internal("physical TableFetch expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        updated.row = *roots.last().ok_or_else(|| Error::internal("missing fetch ordinal"))?;
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }

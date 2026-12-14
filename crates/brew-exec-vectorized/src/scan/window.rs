@@ -55,11 +55,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::ordering::{Arrival, Place, compare};
 use crate::sort::rows;
 use crate::sort::ties::{self, Leading};
+use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// What a call reads to answer, which is five entirely different things.

@@ -375,3 +375,49 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
             .is_err()
     );
 }
+
+#[test]
+fn literal_sources_use_rewritten_expressions_and_independent_cursors() -> Result<()> {
+    use brew_common::{Session, Value, seam::Settings};
+    use brew_pipeline::Progress;
+    use brew_vector::Chunk;
+
+    for (text, expected) in [
+        ("Dummy", vec![vec![]]),
+        (
+            "Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]",
+            vec![vec![Value::Integer(2)], vec![Value::Integer(1)]],
+        ),
+        ("Values #0 [] rows=[[], []]", vec![vec![], vec![]]),
+    ] {
+        let plan = Plan::parse(text)?;
+        let physical = plan_physical(&plan, plan.root())?.rewrite(&plan, &mut |op, ctx| {
+            let mut roots = op.expressions().to_vec();
+            roots.reverse();
+            op.with_new_expressions(&roots, ctx)
+        })?;
+        let op = &physical.root().node;
+        assert_eq!(op.execution_capabilities()?, crate::ExecutionCapabilities::SOURCE);
+        assert!(!op.reads_storage());
+        let ctx = crate::PrepareContext {
+            plan: &plan,
+            logical: plan.root(),
+            inputs: &[],
+            seams: &Settings::new(),
+            session: &Session::new(),
+            marking: false,
+        };
+        for _ in 0..2 {
+            let state = op.clone().create_state(&ctx)?.source.expect("source");
+            let mut morsel = state.morsel().expect("literal batch");
+            let mut chunk = Chunk::empty(&[]);
+            assert_eq!(state.read(&mut morsel, &mut chunk)?, Progress::Done);
+            assert_eq!(
+                (0..chunk.len()).map(|row| chunk.row(row).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(state.morsel().is_none());
+        }
+    }
+    Ok(())
+}

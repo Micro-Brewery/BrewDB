@@ -1,7 +1,7 @@
 //! The source every pipeline breaker finalises into.
 //!
 //! An operator that cannot answer until it has seen all of its input finishes by building a list of
-//! chunks, and something has to read that list back out. [`Sink::finalize`] is deliberately not the
+//! chunks, and something has to read that list back out. [`brew_pipeline::Sink::finalize`] is deliberately not the
 //! thing that does it, for the reason its documentation gives: a hash aggregate finalises into a
 //! structure and a separate source reads that structure out in parallel, and fusing the two would
 //! make the parallel read impossible.
@@ -42,7 +42,7 @@ struct Shared {
 /// groups and hands them to a second aggregate, and those 32 MB were still held at the peak of
 /// the second one, which only ever read each of them once.
 #[derive(Debug, Clone)]
-pub(crate) struct Buffered {
+pub struct Buffered {
     shared: Arc<Shared>,
     handed: Arc<AtomicU64>,
     /// Whether a read takes its chunk, which is the shared cursor's way. A [`Buffered::reader`]
@@ -58,7 +58,8 @@ impl Default for Buffered {
 
 impl Buffered {
     /// Nothing yet.
-    pub(crate) fn new() -> Self {
+    #[must_use]
+    pub fn new() -> Self {
         Self::default()
     }
 
@@ -69,17 +70,18 @@ impl Buffered {
     /// the rows are held so that every read of the name gets the whole list, and a read that only
     /// saw the chunks another read had not taken yet would be a wrong answer rather than a slower
     /// one.
-    pub(crate) fn reader(&self) -> Self {
+    #[must_use]
+    pub fn reader(&self) -> Self {
         Self { shared: Arc::clone(&self.shared), handed: Arc::new(AtomicU64::new(0)), takes: false }
     }
 
-    /// Hand the finished chunks over, which is what a [`Sink::finalize`] does with its result.
+    /// Hand the finished chunks over, which is what a [`brew_pipeline::Sink::finalize`] does with its result.
     ///
     /// # Errors
     ///
     /// [`ErrorCode::Internal`](brew_common::ErrorCode::Internal) if a thread panicked while holding
     /// the list.
-    pub(crate) fn fill(&self, chunks: Vec<Chunk>) -> Result<()> {
+    pub fn fill(&self, chunks: Vec<Chunk>) -> Result<()> {
         *self.shared.chunks.lock().map_err(poisoned)? = chunks.into_iter().map(Some).collect();
         Ok(())
     }
@@ -89,7 +91,7 @@ impl Buffered {
     /// # Errors
     ///
     /// The same as [`Buffered::fill`].
-    pub(crate) fn charge(&self, charged: Vec<Reservation>) -> Result<()> {
+    pub fn charge(&self, charged: Vec<Reservation>) -> Result<()> {
         self.shared.charged.lock().map_err(poisoned)?.extend(charged);
         Ok(())
     }
@@ -99,8 +101,16 @@ impl Buffered {
     /// # Errors
     ///
     /// The same as [`Buffered::fill`].
-    pub(crate) fn len(&self) -> Result<usize> {
+    pub fn len(&self) -> Result<usize> {
         Ok(self.shared.chunks.lock().map_err(poisoned)?.len())
+    }
+
+    /// Whether there are no chunks.
+    ///
+    /// # Errors
+    /// The same as [`Buffered::len`].
+    pub fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
     }
 
     /// Every chunk, leaving nothing behind for any handle on the same list.
@@ -113,7 +123,7 @@ impl Buffered {
     ///
     /// The same as [`Buffered::fill`], and an internal error when the shared cursor has taken a
     /// chunk already.
-    pub(crate) fn take(&self) -> Result<(Vec<Chunk>, Vec<Reservation>)> {
+    pub fn take(&self) -> Result<(Vec<Chunk>, Vec<Reservation>)> {
         let chunks = std::mem::take(&mut *self.shared.chunks.lock().map_err(poisoned)?)
             .into_iter()
             .map(|chunk| chunk.ok_or_else(|| Error::internal("a finished chunk was read already")))
@@ -128,7 +138,7 @@ impl Buffered {
     ///
     /// The same as [`Buffered::fill`], and an internal error for a chunk the shared cursor has
     /// taken already.
-    pub(crate) fn at(&self, index: usize) -> Result<Option<Chunk>> {
+    pub fn at(&self, index: usize) -> Result<Option<Chunk>> {
         match self.shared.chunks.lock().map_err(poisoned)?.get(index) {
             Some(Some(chunk)) => Ok(Some(chunk.clone())),
             Some(None) => Err(Error::internal("a finished chunk was read already")),

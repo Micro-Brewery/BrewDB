@@ -1,4 +1,4 @@
-//! The operators that produce rows without an input: the scan, the dummy and the literal rows.
+//! Vectorized table and function scan cursors.
 //!
 //! These are the bottom of every pipeline and they are all [`GlobalSourceState`] implementations, which is a
 //! different shape from the operators above them. A source is shared rather than owned: one object
@@ -46,8 +46,8 @@ use crate::aggregate::table::{Across, hash};
 use crate::join::sideways::{Domain, Keys, Sideways};
 use crate::register::compaction;
 use crate::schema::Schema;
+use brew_physical_planner::evaluate_all_in_time_zone;
 use brew_physical_planner::{Prepared, Scratch};
-use brew_physical_planner::{evaluate_all, evaluate_all_in_time_zone};
 use brew_physical_planner::{later_passes, marking_pays};
 
 /// One morsel per position, handed to whoever asks first.
@@ -4034,113 +4034,6 @@ fn instances_for(rows: usize, weight: usize) -> usize {
     small.max(large).max(1)
 }
 
-/// One row and no columns.
-///
-/// What `SELECT 1` sits on. It produces a chunk of width zero and length one exactly once, which is
-/// the case `Chunk`'s stored row count exists for.
-#[derive(Debug)]
-pub(crate) struct Dummy {
-    schema: Schema,
-    one: Handout,
-}
-
-impl Dummy {
-    pub(crate) fn new() -> Self {
-        Self { schema: Schema::empty(), one: Handout::new(1) }
-    }
-
-    /// What this produces, which is no columns at all.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-}
-
-impl GlobalSourceState for Dummy {
-    fn morsel(&self) -> Option<Morsel> {
-        self.one.take()
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.one.total())
-    }
-
-    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        *out = Chunk::with_rows(Vec::new(), 1)?;
-        morsel.advance(1);
-        Ok(Progress::Done)
-    }
-}
-
-/// Literal rows.
-///
-/// The expressions are evaluated once when the operator is built, over a one row chunk with no
-/// columns, because a `VALUES` row in a bound plan is constants and folded arithmetic and cannot
-/// refer to anything. Evaluating them lazily would buy nothing and would make an error in a literal
-/// arrive on the first `next` rather than where the query says it is.
-#[derive(Debug)]
-pub(crate) struct Values {
-    schema: Schema,
-    chunks: Vec<Chunk>,
-    handout: Handout,
-}
-
-impl Values {
-    /// The rows of a [`brew_logical_planner::Values`](brew_logical_planner::Values), already evaluated.
-    ///
-    /// # Errors
-    ///
-    /// If a row is not as wide as the column list, or anything the expressions report.
-    /// The rows evaluated with the semantics of the query session.
-    pub(crate) fn new(
-        plan: &Plan,
-        index: u32,
-        columns: Slice,
-        rows: Slice,
-        session: &Session,
-    ) -> Result<Self> {
-        let time_zone = session.session_time_zone();
-        let fields = plan.field_list(columns).to_vec();
-        let schema = Schema::numbered(fields, index);
-        let types = schema.types();
-        let source = Schema::empty();
-        let one = Chunk::with_rows(Vec::new(), 1)?;
-        let mut down: Vec<Vec<Value>> = vec![Vec::new(); types.len()];
-        for row in plan.row_list(rows) {
-            let exprs: Vec<ExprRef> = plan.expr_list(*row).to_vec();
-            if exprs.len() != types.len() {
-                return Err(Error::internal(format!(
-                    "a VALUES row of {} expressions in a {} column list",
-                    exprs.len(),
-                    types.len()
-                )));
-            }
-            let evaluated = evaluate_all_in_time_zone(plan, &exprs, &source, &one, time_zone)?;
-            for (position, vector) in evaluated.iter().enumerate() {
-                down[position].push(vector.value_at(0));
-            }
-        }
-        let total = down.first().map_or(0, Vec::len);
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        while start < total {
-            let end = (start + VECTOR_SIZE).min(total);
-            let mut built = Vec::with_capacity(types.len());
-            for (position, ty) in types.iter().enumerate() {
-                built.push(Vector::from_values(ty.clone(), &down[position][start..end])?);
-            }
-            chunks.push(Chunk::with_rows(built, end - start)?);
-            start = end;
-        }
-        let handout = Handout::new(chunks.len());
-        Ok(Self { schema, chunks, handout })
-    }
-
-    /// What these rows are.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-}
-
 /// A session evaluates the arguments once and schedules runs of positions. The shared
 /// scanner produces the same typed vectors as a direct registration call.
 #[derive(Debug)]
@@ -4360,50 +4253,6 @@ impl ScanCursor for FileScanCursor<'_> {
             }
             ScanStatus::Blocked => Err(Error::internal("synchronous file reader blocked")),
         }
-    }
-}
-
-/// The file names a file reading table function was called with.
-///
-/// The binder already refused anything that is not a constant string and already expanded whatever
-/// patterns there were, so a failure here is a plan that was built wrong rather than a statement
-/// somebody wrote wrong, and it says so.
-pub(crate) fn file_arguments(plan: &Plan, args: Slice, function: &str) -> Result<Vec<String>> {
-    let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
-    let source = Schema::empty();
-    let one = Chunk::with_rows(Vec::new(), 1)?;
-    let evaluated = evaluate_all(plan, &exprs, &source, &one)?;
-    let mut paths = Vec::with_capacity(evaluated.len());
-    for vector in &evaluated {
-        match vector.value_at(0) {
-            Value::Varchar(path) => paths.push(path),
-            other => {
-                return Err(Error::internal(format!(
-                    "{}() bound with {other:?} rather than constant file names",
-                    function
-                )));
-            }
-        }
-    }
-    Ok(paths)
-}
-
-impl GlobalSourceState for Values {
-    fn morsel(&self) -> Option<Morsel> {
-        self.handout.take()
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.handout.total())
-    }
-
-    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        *out = match self.chunks.get(position(morsel)) {
-            Some(chunk) => chunk.clone(),
-            None => Chunk::empty(&self.schema.types()),
-        };
-        morsel.advance(1);
-        Ok(Progress::Done)
     }
 }
 
@@ -4831,13 +4680,13 @@ mod tests {
             "{}/../brew-formats/testdata/parquet/mixed.parquet",
             env!("CARGO_MANIFEST_DIR")
         );
+        let paths = vec![path.clone()];
         let path = path.replace('\\', "\\\\").replace('\'', "''");
         let text = format!(
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"
         );
         let plan = Plan::parse(&text).expect("the plan text round trips");
         let call = plan.node(plan.root()).function_scan().unwrap();
-        let paths = super::file_arguments(&plan, call.args, "read_parquet").unwrap();
         let storage = brew_storage_file::scan::FileTableStorage::bind(
             &brew_formats::file::PARQUET,
             "read_parquet",

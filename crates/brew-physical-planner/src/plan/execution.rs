@@ -213,3 +213,27 @@ pub trait ScanCursor: Debug + Send + Sync {
     /// Cost of fused processing beyond the storage read.
     fn weight(&self) -> usize;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ExecutionCapabilities as Roles, InputOrder};
+    use brew_logical_planner::BuildSide;
+
+    #[test]
+    fn terminal_sinks_cannot_feed_a_parent_or_take_a_second_input() {
+        assert!(Roles::SINK.validate_inputs(1, false).is_err());
+        assert!(Roles::SINK.validate_inputs(2, true).is_err());
+        assert!(Roles::BREAKER.validate_inputs(0, false).is_err());
+    }
+
+    #[test]
+    fn build_order_does_not_change_semantic_input_positions() {
+        let inputs = [4, 9];
+        let right = InputOrder::BuildProbe(BuildSide::Right);
+        let left = InputOrder::BuildProbe(BuildSide::Left);
+        assert_eq!(right.ordered(&inputs).unwrap(), [9, 4]);
+        assert_eq!(left.ordered(&inputs).unwrap(), [4, 9]);
+        assert!(left.ordered(&[4, 4]).is_err());
+        assert!(left.ordered(&[4]).is_err());
+    }
+}

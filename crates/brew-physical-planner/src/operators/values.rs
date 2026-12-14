@@ -1,6 +1,9 @@
 //! Physical literal-row source (`Values`).
 
+use brew_pipeline::{GlobalSourceState, Morsel, Progress};
+use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_common::{Error, Result};
 use brew_expr::{ExprRef, Slice};
@@ -25,6 +28,44 @@ pub struct Values {
 }
 
 impl PhysicalOperator for Values {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::SOURCE)
+    }
+
+    fn create_state<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let one = Chunk::with_rows(Vec::new(), 1)?;
+        let source = Schema::empty();
+        let types = self.output.types();
+        let zone = ctx.session.session_time_zone();
+        let rows = self.rows.len as usize;
+        let mut chunks = Vec::with_capacity(rows.div_ceil(VECTOR_SIZE));
+        for start in (0..rows).step_by(VECTOR_SIZE) {
+            let len = (rows - start).min(VECTOR_SIZE);
+            let mut columns = vec![Vec::with_capacity(len); types.len()];
+            for row in start..start + len {
+                let at = row * types.len();
+                let exprs = &self.exprs[at..at + types.len()];
+                let cells = crate::evaluate_all_in_time_zone(ctx.plan, exprs, &source, &one, zone)?;
+                for (column, cell) in columns.iter_mut().zip(cells) {
+                    column.push(cell.value_at(0));
+                }
+            }
+            let vectors = types
+                .iter()
+                .zip(columns)
+                .map(|(ty, column)| Vector::from_values(ty.clone(), &column))
+                .collect::<Result<Vec<_>>>()?;
+            chunks.push(Chunk::with_rows(vectors, len)?);
+        }
+        Ok(crate::OperatorStates::source(Arc::new(LiteralRows::new(chunks))))
+    }
+    fn reads_storage(&self) -> bool {
+        false
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_values(self);
     }
@@ -54,6 +95,9 @@ impl PhysicalOperator for Values {
     }
 
     fn validate(&self, _context: &OperatorContext<'_>) -> Result<()> {
+        if self.output.width().checked_mul(self.rows.len as usize) != Some(self.exprs.len()) {
+            return Err(Error::internal("physical Values expression count disagrees with rows"));
+        }
         if self.output.width() != self.columns.len as usize {
             return Err(Error::internal("physical Values schema width disagrees with columns"));
         }
@@ -82,5 +126,39 @@ impl PhysicalOperator for Values {
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
+    }
+}
+
+/// Prepared constants. Row counts remain explicit even when a row has no columns.
+#[derive(Debug)]
+pub(super) struct LiteralRows {
+    next: AtomicU64,
+    chunks: Vec<Chunk>,
+}
+
+impl LiteralRows {
+    pub(super) fn new(chunks: Vec<Chunk>) -> Self {
+        Self { next: AtomicU64::new(0), chunks }
+    }
+}
+
+impl GlobalSourceState for LiteralRows {
+    fn morsel(&self) -> Option<Morsel> {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        (index < self.chunks.len() as u64).then(|| Morsel::new(index, index, index + 1))
+    }
+
+    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
+        Some(self.chunks.len())
+    }
+
+    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
+        *out = self
+            .chunks
+            .get(morsel.cursor() as usize)
+            .ok_or_else(|| Error::internal("literal row chunk out of range"))?
+            .clone();
+        morsel.advance(1);
+        Ok(Progress::Done)
     }
 }

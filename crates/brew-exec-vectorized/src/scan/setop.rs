@@ -27,10 +27,10 @@ use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
 use crate::join::gather::{self, Gathering, Rows};
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::key::{Key, RowMap, RowSet};
 use crate::sort::rows;
+use brew_physical_planner::operators::Buffered;
 
 /// A set operation over two inputs.
 #[derive(Debug)]

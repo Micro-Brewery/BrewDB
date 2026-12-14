@@ -11,8 +11,8 @@ use brew_pipeline::{GlobalSourceState, Morsel, Progress, Sink};
 use brew_vector::{Chunk, Vector};
 
 use super::group::{Aggregate, Partitioned};
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
+use brew_physical_planner::operators::Buffered;
 
 /// The per-query states share the query's memory account, never a budget per set.
 #[derive(Debug)]

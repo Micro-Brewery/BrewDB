@@ -50,7 +50,6 @@ use crate::aggregate::group_ranged;
 use crate::aggregate::group_sum;
 use crate::aggregate::pairs::{self, together};
 use crate::aggregate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::blocks::{self, Blocks};
 use crate::sort::key::{BigIntSet, Key, RowSet, mix, spread};
@@ -58,6 +57,7 @@ use crate::sort::places::Places;
 use crate::sort::rows;
 use crate::sort::signed::SignedBlock;
 use crate::sort::spill::{Reader, Spill};
+use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// One aggregate call, taken apart once when the operator is built.
@@ -9460,8 +9460,8 @@ mod tests {
         cut_runs, drop_unkept, encoded_count_partition, encoded_hash, first_kept, fixed_partition,
         interior, packed_run_totals, run_total, slot_runs_of, spread_runs, spread_slots,
     };
-    use crate::scan::buffer::Buffered;
     use crate::schema::Schema;
+    use brew_physical_planner::operators::Buffered;
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))

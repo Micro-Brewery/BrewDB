@@ -1,6 +1,6 @@
 //! What a sort hands its rows to, whether or not they fitted.
 //!
-//! A sort that fits keeps its answer as chunks and this is [`crate::scan::buffer::Buffered`] with a
+//! A sort that fits keeps its answer as chunks and this is [`brew_physical_planner::operators::Buffered`] with a
 //! different name. A sort that does not fit writes sorted runs to files as it goes, and then this
 //! is the merge over them, which is the case the module exists for.
 //!

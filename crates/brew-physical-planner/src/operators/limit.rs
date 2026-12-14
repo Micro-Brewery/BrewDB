@@ -2,9 +2,12 @@
 
 use std::sync::Arc;
 
+use super::limit_state::{Edge, Limit as LimitState};
+use super::percent::{LimitPercent as PercentState, Portion};
+use crate::Prepared;
 use brew_common::{Error, Result};
 use brew_expr::{ExprRef, Slice};
-use brew_logical_planner::{Bound, Share};
+use brew_logical_planner::{Bound, Plan, Share};
 
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
@@ -27,6 +30,23 @@ pub struct Limit {
 }
 
 impl PhysicalOperator for Limit {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
+    }
+
+    fn create_state<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let input = ctx.input(0)?;
+        let limit = LimitState::new(
+            edge(ctx.plan, self.count, input)?,
+            edge(ctx.plan, self.offset, input)?,
+        )
+        .in_session(ctx.session);
+        Ok(crate::OperatorStates::stream(Arc::new(limit)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_limit(self);
     }
@@ -86,6 +106,15 @@ impl PhysicalOperator for Limit {
             return Err(Error::internal("physical Limit expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        let mut bounds = roots.iter().rev();
+        if self.offset.read().is_some() {
+            updated.offset =
+                Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing offset"))?);
+        }
+        if self.count.read().is_some() {
+            updated.count =
+                Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
+        }
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }
@@ -109,6 +138,25 @@ pub struct LimitPercent {
 }
 
 impl PhysicalOperator for LimitPercent {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let input = ctx.input(0)?;
+        let (sink, output) = PercentState::new(
+            portion(ctx.plan, self.percent, input)?,
+            edge(ctx.plan, self.offset, input)?,
+            resources.memory,
+            ctx.session,
+        );
+        Ok(crate::OperatorStates::breaker(Arc::new(sink), Arc::new(output)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_limit_percent(self);
     }
@@ -168,6 +216,15 @@ impl PhysicalOperator for LimitPercent {
             return Err(Error::internal("physical LimitPercent expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        let mut bounds = roots.iter().rev();
+        if self.offset.read().is_some() {
+            updated.offset =
+                Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing offset"))?);
+        }
+        if self.percent.read().is_some() {
+            updated.percent =
+                Share::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
+        }
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }
@@ -193,6 +250,28 @@ pub struct LimitTies {
 }
 
 impl PhysicalOperator for LimitTies {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::STREAM)
+    }
+
+    fn create_state<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let input = ctx.input(0)?;
+        let keys = self
+            .exprs
+            .get(..self.keys.len as usize)
+            .ok_or_else(|| Error::internal("missing limit tie expressions"))?;
+        let limit = LimitState::new(
+            edge(ctx.plan, self.count, input)?,
+            edge(ctx.plan, self.offset, input)?,
+        )
+        .with_ties(Prepared::new(ctx.plan, keys, input)?)
+        .in_session(ctx.session);
+        Ok(crate::OperatorStates::stream(Arc::new(limit)))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_limit_ties(self);
     }
@@ -252,7 +331,45 @@ impl PhysicalOperator for LimitTies {
             return Err(Error::internal("physical LimitTies expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        let mut bounds = roots.iter().rev();
+        if self.offset.read().is_some() {
+            updated.offset =
+                Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing offset"))?);
+        }
+        if self.count.read().is_some() {
+            updated.count =
+                Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
+        }
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
+    }
+}
+/// One end of a limit, ready to run.
+///
+/// A number the binder worked out comes over as it is. One it could not is an expression over the
+/// limit's own input, because the binder put the value in a column of every row that reaches here,
+/// and it is compiled now so that the first chunk has nothing to do but evaluate it.
+fn edge(plan: &Plan, bound: Bound, input: &Schema) -> Result<Edge> {
+    Ok(match bound {
+        Bound::All => Edge::All,
+        Bound::Rows(rows) => Edge::Rows(rows),
+        Bound::Read(expr) => Edge::Read(Box::new(Prepared::one(plan, expr, input)?)),
+    })
+}
+
+/// The share of a limit written as a percentage, ready to run, and the same rule as [`edge`].
+fn portion(plan: &Plan, share: Share, input: &Schema) -> Result<Portion> {
+    Ok(match share {
+        Share::Percent(percent) => Portion::Percent(percent),
+        Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
+    })
+}
+
+impl Limit {
+    /// Upper bound on the groups needed by a literal LIMIT directly above an aggregate.
+    #[must_use]
+    pub fn group_bound(&self) -> Option<usize> {
+        let rows = self.count.rows()?.checked_add(self.offset.rows()?)?;
+        usize::try_from(rows).ok()
     }
 }

@@ -122,10 +122,10 @@ use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection, Vector};
 
 use crate::aggregate::cutoff::Cutoff;
-use crate::scan::buffer::Buffered;
 use crate::schema::Schema;
 use crate::sort::ordering::{Place, rank};
 use crate::sort::rows;
+use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.

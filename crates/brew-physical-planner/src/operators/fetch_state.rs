@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use brew_common::metrics::Counters;
-use brew_common::{Error, Field, LogicalType, Result, Session};
+use brew_common::{Error, Field, LogicalType, Result, Session, Value};
 use brew_functions::common::cast;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
@@ -32,10 +32,9 @@ use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::FileRows;
 use brew_vector::{Chunk, Data};
 
-use crate::scan::source::file_arguments;
-use crate::schema::Schema;
+use crate::{Schema, evaluate_all};
 
-use brew_physical_planner::{Prepared, Scratch};
+use crate::{Prepared, Scratch};
 
 /// Reads the rows its input names out of one Parquet file.
 #[derive(Debug)]
@@ -115,10 +114,6 @@ impl<'a> TableFetch<'a> {
             schema,
         })
     }
-
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
 }
 
 impl Stream for TableFetch<'_> {
@@ -190,7 +185,7 @@ impl Fetch {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        args: Slice,
+        args: &[ExprRef],
         columns: Slice,
         row: ExprRef,
     ) -> Result<Self> {
@@ -221,11 +216,6 @@ impl Fetch {
     pub(crate) fn watched(mut self, counters: Arc<Counters>) -> Self {
         self.counters = Some(counters);
         self
-    }
-
-    /// What this fetch produces, which is what the node it replaced produced.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
     }
 
     /// Opens the file and narrows it to the columns this fetch produces.
@@ -335,4 +325,27 @@ impl Stream for Fetch {
         *chunk = Chunk::with_rows(columns, taken.len())?;
         Ok(Progress::More)
     }
+}
+/// The file names a file reading table function was called with.
+///
+/// The binder already refused anything that is not a constant string and already expanded whatever
+/// patterns there were, so a failure here is a plan that was built wrong rather than a statement
+/// somebody wrote wrong, and it says so.
+fn file_arguments(plan: &Plan, exprs: &[ExprRef], function: &str) -> Result<Vec<String>> {
+    let source = Schema::empty();
+    let one = Chunk::with_rows(Vec::new(), 1)?;
+    let evaluated = evaluate_all(plan, exprs, &source, &one)?;
+    let mut paths = Vec::with_capacity(evaluated.len());
+    for vector in &evaluated {
+        match vector.value_at(0) {
+            Value::Varchar(path) => paths.push(path),
+            other => {
+                return Err(Error::internal(format!(
+                    "{}() bound with {other:?} rather than constant file names",
+                    function
+                )));
+            }
+        }
+    }
+    Ok(paths)
 }

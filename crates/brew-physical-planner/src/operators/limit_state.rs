@@ -1,7 +1,7 @@
 //! Legacy LIMIT execution; migrated to its physical operator in R20E.
+use crate::{Prepared, Scratch};
 use brew_common::{Result, Session, Value};
 use brew_functions::common::row_count;
-use brew_physical_planner::{Prepared, Scratch};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, Selection};

@@ -179,11 +179,7 @@ impl<'a> Building<'a, '_> {
 
         impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_> {
             fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
-                let dummy = Dummy::new();
-                let schema = dummy.schema().clone();
-                let counters =
-                    self.builder.watch(self.reference, self.id, self.pipeline, "Dummy", None);
-                self.out = Some(Ok(Segment::new(Arc::new(Watched::new(dummy, counters)), schema)));
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_explain(&mut self, explain_op: &brew_physical_planner::Explain) {
@@ -299,20 +295,8 @@ impl<'a> Building<'a, '_> {
                 })());
             }
 
-            fn visit_values(&mut self, values_op: &brew_physical_planner::Values) {
-                self.out = Some((|| {
-                    let values = Values::new(
-                        self.builder.plan,
-                        values_op.index,
-                        values_op.columns,
-                        values_op.rows,
-                        self.builder.session,
-                    )?;
-                    let schema = values.schema().clone();
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Values", None);
-                    Ok(Segment::new(Arc::new(Watched::new(values, counters)), schema))
-                })());
+            fn visit_values(&mut self, _: &brew_physical_planner::Values) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_lateral_function(&mut self, lat_op: &brew_physical_planner::LateralFunction) {
@@ -323,54 +307,12 @@ impl<'a> Building<'a, '_> {
                 ));
             }
 
-            fn visit_fetch(&mut self, fetch_op: &brew_physical_planner::Fetch) {
-                self.out = Some((|| {
-                    let below = self.builder.lower_physical_node(self.physical, fetch_op.input)?;
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Fetch", None);
-                    let fetch = Fetch::new(
-                        self.builder.plan,
-                        &below.schema,
-                        fetch_op.index,
-                        fetch_op.args,
-                        fetch_op.columns,
-                        fetch_op.row,
-                    )?
-                    .in_session(self.builder.session)
-                    .watched(counters.clone());
-                    let schema = fetch.schema().clone();
-                    Ok(below.then(Arc::new(Watched::new(fetch, counters)), schema))
-                })());
+            fn visit_fetch(&mut self, _: &brew_physical_planner::Fetch) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_table_fetch(&mut self, tf_op: &brew_physical_planner::TableFetch) {
-                self.out = Some((|| {
-                    let below = self.builder.lower_physical_node(self.physical, tf_op.input)?;
-                    let plan = self.builder.plan;
-                    let counters = self.builder.watch(
-                        self.reference,
-                        self.id,
-                        self.pipeline,
-                        "TableFetch",
-                        None,
-                    );
-                    let fetch = TableFetch::new(
-                        plan,
-                        &below.schema,
-                        tf_op.index,
-                        self.builder.catalog.resolve_table(
-                            plan.string(tf_op.catalog),
-                            plan.string(tf_op.schema),
-                            plan.string(tf_op.table),
-                        )?,
-                        tf_op.columns,
-                        tf_op.row,
-                        tf_op.keep_input,
-                    )?
-                    .in_session(self.builder.session);
-                    let schema = fetch.schema().clone();
-                    Ok(below.then(Arc::new(Watched::new(fetch, counters)), schema))
-                })());
+            fn visit_table_fetch(&mut self, _: &brew_physical_planner::TableFetch) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_filter(&mut self, filter_op: &brew_physical_planner::Filter) {
@@ -491,95 +433,16 @@ impl<'a> Building<'a, '_> {
                 ));
             }
 
-            fn visit_limit(&mut self, limit_op: &brew_physical_planner::Limit) {
-                self.out = Some((|| {
-                    let plan = self.builder.plan;
-                    let max_groups = limit_op
-                        .count
-                        .rows()
-                        .zip(limit_op.offset.rows())
-                        .and_then(|(count, offset)| count.checked_add(offset))
-                        .and_then(|count| usize::try_from(count).ok());
-                    let below = if let Some(max_groups) = max_groups
-                        && self.physical.operators()[limit_op.input]
-                            .node
-                            .downcast_ref::<brew_physical_planner::Aggregate>()
-                            .is_some()
-                    {
-                        self.builder.lower_physical_aggregate(
-                            self.physical,
-                            limit_op.input,
-                            AggregateBound {
-                                max_groups: Some(max_groups),
-                                top_counts: None,
-                                having_count: None,
-                                having_total: None,
-                            },
-                        )?
-                    } else {
-                        self.builder.lower_physical_node(self.physical, limit_op.input)?
-                    };
-                    let schema = below.schema.clone();
-                    let limit = Limit::new(
-                        edge(plan, limit_op.count, &schema)?,
-                        edge(plan, limit_op.offset, &schema)?,
-                    )
-                    .in_session(self.builder.session);
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Limit", None);
-                    Ok(below.then(Arc::new(Watched::new(limit, counters)), schema))
-                })());
+            fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_limit_ties(&mut self, ties_op: &brew_physical_planner::LimitTies) {
-                self.out = Some((|| {
-                    let plan = self.builder.plan;
-                    let below = self.builder.lower_physical_node(self.physical, ties_op.input)?;
-                    let schema = below.schema.clone();
-                    let exprs: Vec<ExprRef> =
-                        plan.sort_key_list(ties_op.keys).iter().map(|key| key.expr).collect();
-                    let limit = Limit::new(
-                        edge(plan, ties_op.count, &schema)?,
-                        edge(plan, ties_op.offset, &schema)?,
-                    )
-                    .with_ties(Prepared::new(plan, &exprs, &schema)?)
-                    .in_session(self.builder.session);
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "Limit", None);
-                    Ok(below.then(Arc::new(Watched::new(limit, counters)), schema))
-                })());
+            fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
-            fn visit_limit_percent(&mut self, pct_op: &brew_physical_planner::LimitPercent) {
-                self.out = Some((|| {
-                    let plan = self.builder.plan;
-                    let below = self.builder.lower_physical_node(self.physical, pct_op.input)?;
-                    let schema = below.schema.clone();
-                    let (limit, out) = LimitPercent::new(
-                        portion(plan, pct_op.percent, &schema)?,
-                        edge(plan, pct_op.offset, &schema)?,
-                        self.builder.memory,
-                        self.builder.session,
-                    );
-                    let counters = self.builder.watch(
-                        self.reference,
-                        self.id,
-                        self.pipeline,
-                        "LimitPercent",
-                        None,
-                    );
-                    let reading = Arc::clone(&counters);
-                    self.builder.close(
-                        below,
-                        self.pipeline,
-                        Arc::new(Watched::new(limit, counters)),
-                    );
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_sort(&mut self, sort_op: &brew_physical_planner::Sort) {
@@ -939,7 +802,31 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         let below = match operator.node.inputs() {
             [] => None,
-            [child] => Some(self.lower_physical_node(physical, *child)?),
+            [child] => {
+                let max_groups = operator
+                    .node
+                    .downcast_ref::<brew_physical_planner::Limit>()
+                    .and_then(brew_physical_planner::Limit::group_bound);
+                if let Some(max_groups) = max_groups
+                    && physical.operators()[*child]
+                        .node
+                        .downcast_ref::<brew_physical_planner::Aggregate>()
+                        .is_some()
+                {
+                    Some(self.lower_physical_aggregate(
+                        physical,
+                        *child,
+                        AggregateBound {
+                            max_groups: Some(max_groups),
+                            top_counts: None,
+                            having_count: None,
+                            having_total: None,
+                        },
+                    )?)
+                } else {
+                    Some(self.lower_physical_node(physical, *child)?)
+                }
+            }
             _ => {
                 return Err(Error::internal(
                     "physical execution role has incompatible input arity",
@@ -1668,30 +1555,20 @@ impl<'a> Building<'a, '_> {
 fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
     struct ArityVisitor(Option<usize>);
     impl PhysicalOperatorVisitor for ArityVisitor {
-        fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
-            self.0 = Some(0);
-        }
+        fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {}
         fn visit_explain(&mut self, _: &brew_physical_planner::Explain) {
             self.0 = Some(1);
         }
-        fn visit_values(&mut self, _: &brew_physical_planner::Values) {
-            self.0 = Some(0);
-        }
+        fn visit_values(&mut self, _: &brew_physical_planner::Values) {}
         fn visit_cte_scan(&mut self, _: &brew_physical_planner::CteScan) {
             self.0 = Some(0);
         }
         fn visit_consistent(&mut self, _: &brew_physical_planner::Consistent) {
             self.0 = Some(0);
         }
-        fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {
-            self.0 = Some(1);
-        }
-        fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {
-            self.0 = Some(1);
-        }
-        fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {
-            self.0 = Some(1);
-        }
+        fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {}
+        fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {}
+        fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {}
         fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {
             self.0 = Some(1);
         }
@@ -1713,12 +1590,8 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
         fn visit_lateral_function(&mut self, _: &brew_physical_planner::LateralFunction) {
             self.0 = Some(1);
         }
-        fn visit_fetch(&mut self, _: &brew_physical_planner::Fetch) {
-            self.0 = Some(1);
-        }
-        fn visit_table_fetch(&mut self, _: &brew_physical_planner::TableFetch) {
-            self.0 = Some(1);
-        }
+        fn visit_fetch(&mut self, _: &brew_physical_planner::Fetch) {}
+        fn visit_table_fetch(&mut self, _: &brew_physical_planner::TableFetch) {}
         fn visit_join(&mut self, _: &brew_physical_planner::Join) {
             self.0 = Some(2);
         }
