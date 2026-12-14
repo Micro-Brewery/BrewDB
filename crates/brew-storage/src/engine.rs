@@ -439,6 +439,41 @@ pub trait RowStorageMut: RowStorage + PointLookup {
     fn touch_rows(&mut self, revision: u64);
 }
 
+/// Execution facts used when publishing a buffered write.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteContext<'a> {
+    /// Total reported by successful calls to [`TableWriter::append`].
+    pub rows: u64,
+    /// Maximum worker count available to this statement.
+    pub max_threads: usize,
+    /// Statement cancellation and deadline, still active while flushing data.
+    pub cancel: &'a brew_common::Cancel,
+}
+
+/// The effects of a completed write, including any requested output details.
+#[derive(Debug, Default, PartialEq)]
+pub struct WriteResult {
+    pub rows: u64,
+    pub output: Option<WriteOutput>,
+}
+
+/// Optional details requested by the caller. An empty list retains the requested result shape.
+#[derive(Debug, PartialEq)]
+pub enum WriteOutput {
+    /// The names of the files published by this writer, in output order.
+    Files(Vec<String>),
+    /// Per-file statistics and partition values.
+    Stats(Vec<WrittenFile>),
+}
+
+/// One published file with its encoder statistics and optional partition keys.
+#[derive(Debug, PartialEq)]
+pub struct WrittenFile {
+    pub path: String,
+    pub stats: crate::format::WrittenFileStats,
+    pub partition: Option<Vec<(String, Value)>>,
+}
+
 /// Transactional write handle for inserting, deleting, or updating rows in a [`TableStorage`].
 pub trait TableWriter: Debug + Send {
     /// Appends a batch of rows and returns the number of rows written.
@@ -464,6 +499,17 @@ pub trait TableWriter: Debug + Send {
     /// # Errors
     /// Returns an error if flushing or durability checks fail.
     fn finish(self: Box<Self>) -> Result<()>;
+
+    /// Publishes the write and reports its effects. Existing writers commit via
+    /// [`Self::finish`] and return the accumulated append count. Writers producing
+    /// additional details can override this entry point.
+    ///
+    /// # Errors
+    /// If publishing fails, the writer must clean up any pending output before returning.
+    fn finish_with_result(self: Box<Self>, context: &WriteContext<'_>) -> Result<WriteResult> {
+        self.finish()?;
+        Ok(WriteResult { rows: context.rows, output: None })
+    }
 
     /// Aborts uncommitted writes made through this writer.
     ///

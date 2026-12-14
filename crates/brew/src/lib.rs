@@ -140,10 +140,11 @@ pub mod functions {
     };
     pub use brew_functions::regex;
     pub use brew_functions::table_function::{
-        ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
+        ReadBindArgs, ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
-        TableFunctionView,
+        TableFunctionView, WriteBindArgs, WriteOption, Written,
     };
+    pub use brew_storage::engine::{TableStorage, TableWriter, TxnContext, TxnId};
     pub use brew_storage::table_scanner::{
         FilterPushdown, LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest,
         ScanStatus, TableScanner, TableStatistics,
