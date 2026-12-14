@@ -270,13 +270,6 @@ macro_rules! declare_table_functions {
             pub(crate) const ALIASES: &'static [(&'static str, Self)] =
                 &[$($(($alias, Self::$variant),)*)+];
 
-            /// Read the typed implementation selected by a registry snapshot.
-            #[must_use]
-            pub fn from_slot(slot: usize) -> Option<Self> {
-                Self::ALL.get(slot).copied()
-            }
-
-            /// File readers that decode JSON documents.
             pub fn json_readers() -> impl Iterator<Item = Self> {
                 Self::ALL.iter().copied().filter(|f| f.json().is_some())
             }

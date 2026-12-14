@@ -10,6 +10,10 @@ use std::sync::Arc;
 pub struct GenerateSeriesTableFunction;
 
 impl TableFunction for GenerateSeriesTableFunction {
+    fn declaration(&self) -> Option<Builtin> {
+        Some(Builtin::GenerateSeries)
+    }
+
     fn name(&self) -> &str {
         "generate_series"
     }

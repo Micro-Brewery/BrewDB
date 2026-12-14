@@ -90,6 +90,10 @@ impl TableFunctionBindData for BoundFile {
 }
 
 impl TableFunction for Reader {
+    fn declaration(&self) -> Option<Declaration> {
+        Some(self.0)
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }

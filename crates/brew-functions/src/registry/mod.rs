@@ -5,23 +5,25 @@ use brew_common::Result;
 mod declaration;
 mod expression;
 mod factory;
+pub(crate) mod overload;
 
 pub use declaration::{
     Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,
 };
-pub use expression::{FunctionRegistry, FunctionView, Registry, RegistryView};
+pub use expression::{FunctionRegistry, FunctionView};
 pub use factory::{
     AggregateFunctionBinding, AggregateFunctionFactory, AggregateOptions, FunctionBindArgs,
     ResolvedSignature, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
     WindowFunctionBinding, WindowFunctionFactory,
 };
+pub use overload::{Registry, RegistryView};
 
 /// Register all built-in expression and table functions in an isolated registry.
 /// External file and system declarations are installed by the database assembly.
 pub fn register_all_functions(registry: &mut FunctionRegistry) -> Result<()> {
     register_expressions(registry)?;
     crate::register_builtin_table_functions(registry)?;
-    registry.declare_tables()
+    registry.register_declarations()
 }
 
 /// Register scalar, nested, aggregate, and window functions,

@@ -37,15 +37,37 @@ pub fn builtin_table_function_view() -> TableFunctionView {
         .get_or_init(|| {
             let mut registry = FunctionRegistry::default();
             register_builtin_table_functions(&mut registry).expect("valid builtin table functions");
-            registry.declare_tables().expect("valid SQL table declarations");
+            registry.register_declarations().expect("valid SQL table declarations");
             registry.view().tables().clone()
         })
         .clone()
 }
 
-pub(crate) fn declare_tables(registry: &mut TableFunctionView) -> Result<()> {
-    for (slot, function) in crate::TableFunction::ALL.iter().enumerate() {
-        registry.declare_builtin(slot, function.name(), function.aliases())?;
+impl super::TableFunction for super::Builtin {
+    fn name(&self) -> &str {
+        (*self).name()
+    }
+    fn aliases(&self) -> &[&str] {
+        (*self).aliases()
+    }
+    fn declaration(&self) -> Option<super::Builtin> {
+        Some(*self)
+    }
+}
+pub(crate) fn register_declarations(registry: &mut FunctionRegistry) -> Result<()> {
+    for &definition in super::Builtin::ALL {
+        if let Some(selected) = registry.view().tables().resolve(definition.name()) {
+            if selected.descriptor().declaration() != Some(definition)
+                || selected.implementation().aliases() != definition.aliases()
+            {
+                return Err(brew_common::Error::binder(format!(
+                    "conflicting builtin table declaration for {}",
+                    definition.name()
+                )));
+            }
+        } else {
+            registry.register_table_definition(Arc::new(definition))?;
+        }
     }
     Ok(())
 }

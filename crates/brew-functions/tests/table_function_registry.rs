@@ -1,6 +1,7 @@
 //! Integration tests for unified built-in function and table-function registration.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use brew_common::{LogicalType, Result, Value};
 use brew_functions::registry::FunctionRegistry;
@@ -213,5 +214,51 @@ fn registered_calendar_series_respects_the_binding_session() -> Result<()> {
     let utc = function.bind(&args)?;
     let utc_rows = collect_all(function.create_scanner(&utc, &request)?.as_ref())?;
     assert_eq!(utc_rows, [0, 24].map(|h| vec![Value::TimestampTz(start + h * hour)]));
+    Ok(())
+}
+
+#[test]
+fn table_overloads_use_implicit_cast_cost_and_reject_ties() -> Result<()> {
+    use brew_functions::table::{TableFunction, TableFunctionSignature, TableFunctionTypes};
+
+    #[derive(Debug)]
+    struct Choices(Vec<TableFunctionSignature>);
+    impl TableFunction for Choices {
+        fn name(&self) -> &str {
+            "choices"
+        }
+        fn signatures(&self) -> &[TableFunctionSignature] {
+            &self.0
+        }
+    }
+    let args = |ty| TableFunctionTypes {
+        positional: vec![ty],
+        named: [("step".to_owned(), LogicalType::Integer)].into(),
+    };
+    let implementation = Choices(
+        [LogicalType::SmallInt, LogicalType::TinyInt]
+            .into_iter()
+            .map(|ty| TableFunctionSignature {
+                arguments: args(ty.clone()),
+                fields: vec![brew_common::Field::new("value", ty)],
+            })
+            .collect(),
+    );
+    let mut registry = FunctionRegistry::default();
+    registry.register_table_definition(Arc::new(implementation))?;
+    let view = registry.view();
+    let function = view.tables().get("CHOICES").unwrap();
+    let exact = function.signature(&args(LogicalType::TinyInt))?.unwrap();
+    assert_eq!(exact.fields[0].ty, LogicalType::TinyInt);
+    let mut promoted = args(LogicalType::SmallInt);
+    promoted.named.insert("step".into(), LogicalType::TinyInt);
+    assert_eq!(
+        function.signature(&promoted)?.unwrap().arguments.named["step"],
+        LogicalType::Integer
+    );
+    assert!(
+        function.signature(&args(LogicalType::Null)).unwrap_err().to_string().contains("ambiguous")
+    );
+    assert!(function.signature(&TableFunctionTypes::default()).is_err());
     Ok(())
 }

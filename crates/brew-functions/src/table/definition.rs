@@ -180,6 +180,11 @@ pub trait TableFunction: Debug + Send + Sync {
     /// Canonical lowercase function name.
     fn name(&self) -> &str;
 
+    /// Optional SQL binding rules supplied by the owner of the definition.
+    fn declaration(&self) -> Option<super::Builtin> {
+        None
+    }
+
     /// Additional lowercase SQL aliases registered alongside [`Self::name`].
     fn aliases(&self) -> &[&str] {
         &[]
@@ -223,13 +228,38 @@ pub trait TableFunction: Debug + Send + Sync {
         false
     }
 
+    /// Fixed overloads for functions whose schema follows from their input types.
+    /// A value-dependent reader may leave this empty and implement `bind_read`.
+    fn signatures(&self) -> &[TableFunctionSignature] {
+        &[]
+    }
+
     /// Opt into execution-time arguments when types alone determine the schema.
     /// Returning None keeps value-dependent binding, e.g. for file discovery.
     ///
     /// # Errors
     /// Rejects unsupported argument types, names or arity.
-    fn signature(&self, _given: &TableFunctionTypes) -> Result<Option<TableFunctionSignature>> {
-        Ok(None)
+    fn signature(&self, given: &TableFunctionTypes) -> Result<Option<TableFunctionSignature>> {
+        use crate::registry::overload::{cast_cost, select_overload};
+        let signatures = self.signatures();
+        if signatures.is_empty() {
+            return Ok(None);
+        }
+        let selected = select_overload(self.name(), signatures, |entry| {
+            let wanted = &entry.arguments;
+            if wanted.positional.len() != given.positional.len()
+                || !wanted.named.keys().eq(given.named.keys())
+            {
+                return None;
+            }
+            cast_cost(
+                given.positional.iter().chain(given.named.values()),
+                wanted.positional.iter().chain(wanted.named.values()),
+            )
+        })?;
+        selected.cloned().map(Some).ok_or_else(|| {
+            Error::binder(format!("no matching overload for table function {}", self.name()))
+        })
     }
 
     /// Normalize a constant in the order in which the caller wrote the options.

@@ -1,4 +1,5 @@
 //! Immutable views and overload selection for expression functions.
+use super::overload::{Registry, RegistryView, normalized_name};
 use super::{AggregateFunctionFactory, ScalarFunctionFactory, WindowFunctionFactory};
 use crate::table::{TableFunction, TableFunctionView, TableRegistration};
 use brew_common::{Error, LogicalType, Result};
@@ -7,158 +8,9 @@ use brew_expr::function::{
     AggregateFunction, BoundFunction, FunctionDescriptor, FunctionImplementation, FunctionKind,
     Nullability, Registration, ScalarFunction, Signature, WindowFunction,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-fn normalized_name(name: &str) -> Cow<'_, str> {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        Cow::Owned(name.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(name)
-    }
-}
-
-/// Reusable immutable registry state, also usable for higher-layer factory contracts.
-#[derive(Debug)]
-struct State<T> {
-    version: u64,
-    names: BTreeMap<String, Vec<Arc<Registration<T>>>>,
-}
-/// A read-only view captured at one registry version.
-#[derive(Debug)]
-pub struct RegistryView<T>(Arc<State<T>>);
-impl<T> Clone for RegistryView<T> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-impl<T> PartialEq for RegistryView<T> {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-impl<T> Default for RegistryView<T> {
-    fn default() -> Self {
-        Registry::<T>::default().view()
-    }
-}
-impl<T> RegistryView<T> {
-    #[must_use]
-    pub fn version(&self) -> u64 {
-        self.0.version
-    }
-    #[must_use]
-    pub fn contains(&self, name: &str) -> bool {
-        self.0.names.contains_key(normalized_name(name).as_ref())
-    }
-    /// Resolve exact overloads first, then the lowest implicit cast cost. Ties are errors.
-    pub fn resolve(
-        &self,
-        name: &str,
-        args: &[LogicalType],
-    ) -> Result<Option<Arc<Registration<T>>>> {
-        let Some(entries) = self.0.names.get(normalized_name(name).as_ref()) else {
-            return Ok(None);
-        };
-        let mut best = None;
-        let mut score = i64::MAX;
-        let mut ambiguous = false;
-        for entry in entries {
-            let wanted = &entry.descriptor().signature.arguments;
-            if wanted.len() != args.len() {
-                continue;
-            }
-            let cost = args.iter().zip(wanted).try_fold(0, |sum, (a, b)| {
-                if a == b {
-                    Some(sum)
-                } else {
-                    brew_common::implicit::cost(a, b).map(|n| sum + n.max(1))
-                }
-            });
-            if let Some(cost) = cost {
-                if cost < score {
-                    best = Some(entry.clone());
-                    score = cost;
-                    ambiguous = false;
-                } else if cost == score {
-                    ambiguous = true;
-                }
-            }
-        }
-        if ambiguous {
-            return Err(Error::binder(format!("ambiguous registered overload for {name}")));
-        }
-        Ok(best)
-    }
-}
-/// Copy-on-write registration. Mutations publish one new version after all conflicts are checked.
-#[derive(Debug)]
-pub struct Registry<T> {
-    view: RegistryView<T>,
-}
-impl<T> Default for Registry<T> {
-    fn default() -> Self {
-        Self { view: RegistryView(Arc::new(State { version: 0, names: BTreeMap::new() })) }
-    }
-}
-impl<T> Registry<T> {
-    #[must_use]
-    pub fn view(&self) -> RegistryView<T> {
-        self.view.clone()
-    }
-    /// Atomically register a canonical name, aliases and one overload. No replacement is implicit.
-    pub fn register(
-        &mut self,
-        descriptor: FunctionDescriptor,
-        implementation: T,
-    ) -> Result<Arc<Registration<T>>> {
-        let version = self
-            .view
-            .version()
-            .checked_add(1)
-            .ok_or_else(|| Error::internal("registry version exhausted"))?;
-        self.register_version(descriptor, implementation, version)
-    }
-    fn register_version(
-        &mut self,
-        descriptor: FunctionDescriptor,
-        implementation: T,
-        version: u64,
-    ) -> Result<Arc<Registration<T>>> {
-        if !descriptor.parallel_safe || !descriptor.retry_safe || descriptor.side_effects {
-            return Err(Error::binder(
-                "this registry currently requires parallel-safe, retry-safe functions without side effects",
-            ));
-        }
-        let names: BTreeSet<String> = std::iter::once(&descriptor.name)
-            .chain(&descriptor.aliases)
-            .map(|s| s.to_ascii_lowercase())
-            .collect();
-        if names.len() != descriptor.aliases.len() + 1
-            || names.iter().any(|n| n.is_empty() || n.starts_with("__brew_registered_"))
-        {
-            return Err(Error::binder("empty, repeated or reserved function registration name"));
-        }
-        for name in &names {
-            if self.view.0.names.get(name).is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|e| e.descriptor().signature.arguments == descriptor.signature.arguments)
-            }) {
-                return Err(Error::binder(format!("function registration conflict for {name}")));
-            }
-        }
-
-        let entry = Arc::new(Registration::new(version, descriptor, implementation)?);
-        let mut state = State { version, names: self.view.0.names.clone() };
-        for name in names {
-            state.names.entry(name).or_default().push(entry.clone());
-        }
-        self.view = RegistryView(Arc::new(state));
-        Ok(entry)
-    }
-}
 /// Engine-owned function registry and binder-visible read-only view.
 #[derive(Debug, Default)]
 pub struct FunctionRegistry {
@@ -470,7 +322,7 @@ impl FunctionRegistry {
         super::register_expressions(&mut functions)?;
         crate::register_builtin_table_functions(&mut functions)?;
         register_external(&mut functions)?;
-        functions.declare_tables()?;
+        functions.register_declarations()?;
         Ok(functions)
     }
 
@@ -481,8 +333,8 @@ impl FunctionRegistry {
         Ok(functions)
     }
 
-    pub(crate) fn declare_tables(&mut self) -> Result<()> {
-        crate::table::declare_tables(&mut self.tables)
+    pub(crate) fn register_declarations(&mut self) -> Result<()> {
+        crate::table::register_declarations(self)
     }
 
     /// Capture any implementation-supplied names before publishing them.
@@ -499,7 +351,7 @@ impl FunctionRegistry {
             .version
             .checked_add(1)
             .ok_or_else(|| Error::internal("registry version exhausted"))?;
-        let id = self.tables.install(registration)?;
+        let id = self.tables.install(registration, version)?;
         self.version = version;
         Ok(id)
     }
@@ -702,47 +554,5 @@ impl FunctionRegistry {
         )?;
         self.version = version;
         Ok(answer)
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn generic_registry_alias_conflicts_are_atomic_and_views_keep_implementations() {
-        let mut registry = Registry::default();
-        let mut descriptor =
-            FunctionDescriptor::scalar("one", vec![LogicalType::Integer], LogicalType::Integer);
-        descriptor.aliases = vec!["alias".into()];
-        let original = registry.register(descriptor.clone(), 42_u32).unwrap();
-        let before = registry.view();
-        descriptor.name = "other".into();
-        assert!(registry.register(descriptor, 7).is_err());
-        assert!(!registry.view().contains("other"));
-        assert_eq!(registry.view().version(), before.version());
-        drop(registry);
-        let selected = before.resolve("ALIAS", &[LogicalType::Integer]).unwrap().unwrap();
-        assert_eq!(selected.id(), original.id());
-        assert_eq!(*selected.implementation(), 42);
-        let mut other = Registry::default();
-        let another = other
-            .register(
-                FunctionDescriptor::scalar("one", vec![LogicalType::Integer], LogicalType::Integer),
-                42,
-            )
-            .unwrap();
-        assert_ne!(selected.id(), another.id());
-    }
-    #[test]
-    fn equal_cost_overloads_and_duplicate_aliases_are_refused() {
-        let mut registry = Registry::default();
-        for ty in [LogicalType::TinyInt, LogicalType::SmallInt] {
-            registry
-                .register(FunctionDescriptor::scalar("ambiguous", vec![ty.clone()], ty), ())
-                .unwrap();
-        }
-        assert!(registry.view().resolve("ambiguous", &[LogicalType::Null]).is_err());
-        let mut descriptor = FunctionDescriptor::scalar("duplicate", vec![], LogicalType::Integer);
-        descriptor.aliases = vec!["DUPLICATE".into()];
-        assert!(registry.register(descriptor, ()).is_err());
     }
 }

@@ -3,7 +3,7 @@
 use super::*;
 use brew_expr::function::FunctionId;
 use brew_functions::table::{
-    NamedParameter, ReadBindArgs, ReadCatalog, TableDispatch, TableFunctionArgs,
+    NamedParameter, ReadBindArgs, ReadCatalog, RegisteredTable, TableFunctionArgs,
     TableFunctionBindContext,
 };
 use brew_storage::engine::TableStorage;
@@ -41,6 +41,7 @@ impl ReadCatalog for ReaderCatalog<'_> {
 }
 
 struct BuiltinCall<'a> {
+    selected: RegisteredTable,
     called: TableFunction,
     spelling: &'a str,
     arguments: Vec<ExprRef>,
@@ -56,7 +57,7 @@ struct BuiltinCall<'a> {
 
 enum Read {
     Fixed(Vec<Field>),
-    File(Arc<dyn TableStorage>),
+    File(FunctionId, Arc<dyn TableStorage>),
 }
 
 impl<'a> Binder<'a> {
@@ -131,21 +132,11 @@ impl<'a> Binder<'a> {
         // The name is looked up before the arguments are bound so that a call of something that is
         // not a table function says that, rather than reporting whatever is wrong with the
         // arguments of a function that was never going to exist.
-        let called = match self.table_functions.resolve(function_name) {
-            Some(TableDispatch::Builtin(slot)) => TableFunction::from_slot(slot),
-            Some(TableDispatch::Registered(id, custom)) if !pragma => {
-                return numbered(self.bind_registered_table_function(
-                    ast,
-                    (id, custom),
-                    function_name,
-                    args,
-                    alias,
-                    renamed,
-                )?);
-            }
-            _ => None,
-        };
-        let Some(called) = called else {
+        let selected = self
+            .table_functions
+            .resolve(function_name)
+            .filter(|r| !pragma || r.descriptor().declaration().is_some());
+        let Some(selected) = selected else {
             if pragma {
                 // `PRAGMA database_list` is a view upstream and not a function, and the pragma
                 // namespace holds both, so a name that is not a function gets one more look in the
@@ -163,6 +154,16 @@ impl<'a> Binder<'a> {
             return Err(Error::catalog(format!(
                 "Table Function with name {function_name} does not exist!"
             )));
+        };
+        let Some(called) = selected.descriptor().declaration() else {
+            return numbered(self.bind_registered_table_function(
+                ast,
+                (selected.id(), selected.implementation().clone()),
+                function_name,
+                args,
+                alias,
+                renamed,
+            )?);
         };
         let written = ast.target_list(args).to_vec();
         let empty = Scope::empty();
@@ -182,7 +183,13 @@ impl<'a> Binder<'a> {
                 positional.push(argument.expr);
             } else {
                 let name = ast.string(argument.alias).to_string();
-                written_options.push(self.named_argument(called, function_name, &name, expr)?);
+                written_options.push(self.named_argument(
+                    selected.implementation().as_ref(),
+                    called,
+                    function_name,
+                    &name,
+                    expr,
+                )?);
             }
         }
         self.clause = previous;
@@ -217,6 +224,7 @@ impl<'a> Binder<'a> {
         self.finish_builtin(
             ast,
             BuiltinCall {
+                selected,
                 called,
                 spelling: function_name,
                 arguments: bound,
@@ -236,6 +244,7 @@ impl<'a> Binder<'a> {
     /// arguments. In particular, a hook cannot bypass mirrors or session binding.
     fn finish_builtin(&mut self, ast: &Ast, call: BuiltinCall<'_>) -> Result<(NodeRef, Scope)> {
         let BuiltinCall {
+            selected,
             called,
             spelling: function_name,
             arguments: bound,
@@ -275,9 +284,7 @@ impl<'a> Binder<'a> {
         let written = if ordinality { &[][..] } else { &names[..] };
         let function = resolved.function;
         let read = if function.scans_files() || function.file_metadata() {
-            let reader = self.table_functions.get(function.name()).ok_or_else(|| {
-                Error::binder(format!("file reader {} is not registered", function.name()))
-            })?;
+            let reader = selected.implementation().clone();
             let mut positional = vec![self.file_argument(cast[0])?];
             for &expr in &cast[1..] {
                 positional.push(fold::value_of(&self.plan, expr)?.ok_or_else(|| {
@@ -319,7 +326,7 @@ impl<'a> Binder<'a> {
             }
             expanded.extend(paths.iter().map(|path| self.path_constant(path)));
             cast = expanded;
-            Read::File(storage)
+            Read::File(selected.id(), storage)
         } else if let Columns::Fixed(fields) = resolved.columns {
             Read::Fixed(fields)
         } else {
@@ -558,6 +565,7 @@ impl<'a> Binder<'a> {
     /// Look up the name before folding so an unknown option wins over an invalid value.
     fn named_argument(
         &self,
+        reader: &dyn brew_functions::table::TableFunction,
         function: TableFunction,
         spelled: &str,
         name: &str,
@@ -570,10 +578,6 @@ impl<'a> Binder<'a> {
                 parameter.name
             )));
         };
-        let reader = self
-            .table_functions
-            .get(function.name())
-            .ok_or_else(|| Error::binder(format!("reader {spelled} is not registered")))?;
         let value = reader.normalize_option(
             parameter,
             value,
@@ -752,47 +756,42 @@ impl<'a> Binder<'a> {
             {
                 let label =
                     if alias == NONE { path.to_string() } else { ast.string(alias).to_string() };
-                return match selected {
-                    TableDispatch::Registered(id, function) => {
-                        let names = ast.name(columns).collect::<Vec<_>>();
-                        let args =
-                            pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
-                        self.bind_registered_scan(
-                            (id, function),
-                            &func_name,
-                            args,
-                            Default::default(),
-                            &label,
-                            &names,
-                        )
-                    }
-                    TableDispatch::Builtin(slot) => {
-                        let called = TableFunction::from_slot(slot)
-                            .ok_or_else(|| Error::internal("invalid table declaration"))?;
-                        let arguments =
-                            pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
-                        self.finish_builtin(
-                            ast,
-                            BuiltinCall {
-                                called,
-                                spelling: &func_name,
-                                arguments,
-                                settings: Vec::new(),
-                                label,
-                                alias,
-                                columns,
-                                waiting: self.scalar_subqueries.len(),
-                                pragma: false,
-                                ordinality: false,
-                                integers: false,
-                            },
-                        )
-                    }
+                return if let Some(called) = selected.descriptor().declaration() {
+                    let arguments =
+                        pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
+                    self.finish_builtin(
+                        ast,
+                        BuiltinCall {
+                            selected,
+                            called,
+                            spelling: &func_name,
+                            arguments,
+                            settings: Vec::new(),
+                            label,
+                            alias,
+                            columns,
+                            waiting: self.scalar_subqueries.len(),
+                            pragma: false,
+                            ordinality: false,
+                            integers: false,
+                        },
+                    )
+                } else {
+                    let names = ast.name(columns).collect::<Vec<_>>();
+                    let args = pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
+                    self.bind_registered_scan(
+                        (selected.id(), selected.implementation().clone()),
+                        &func_name,
+                        args,
+                        Default::default(),
+                        &label,
+                        &names,
+                    )
                 };
             }
         }
         let extension = path.rsplit_once('.').map(|(_, after)| after).unwrap_or_default();
-        let Some((id, reader)) = self.table_functions.resolve_format(extension) else {
+        let Some(selected) = self.table_functions.format(extension) else {
             if is_file(path) {
                 // A file that is really there and that nothing here can read is a different mistake
                 // from a name that is not a file, and DuckDB says so with both lines, the second of
@@ -822,7 +821,9 @@ impl<'a> Binder<'a> {
             ast.string(alias).to_string()
         };
         let argument = self.path_constant(path);
-        let Some(TableDispatch::Builtin(slot)) = self.table_functions.resolve(reader.name()) else {
+        let Some(function) = selected.descriptor().declaration() else {
+            let reader = selected.implementation().clone();
+            let id = selected.id();
             let names = ast.name(columns).collect::<Vec<_>>();
             let name = reader.name().to_owned();
             return self.bind_registered_scan(
@@ -834,11 +835,10 @@ impl<'a> Binder<'a> {
                 &names,
             );
         };
-        let function = TableFunction::from_slot(slot)
-            .ok_or_else(|| Error::internal("unknown file declaration"))?;
         self.finish_builtin(
             ast,
             BuiltinCall {
+                selected,
                 called: function,
                 spelling: function.name(),
                 arguments: vec![argument],
@@ -872,7 +872,7 @@ impl<'a> Binder<'a> {
         let index = self.fresh_index();
         let fields = match read {
             Read::Fixed(fields) => fields,
-            Read::File(storage) => {
+            Read::File(id, storage) => {
                 if let Some(rows) = storage.statistics().row_count().filter(Stat::is_known) {
                     self.plan.measure(index, rows);
                 }
@@ -883,7 +883,7 @@ impl<'a> Binder<'a> {
                     self.plan.set_zones(index, zones);
                 }
                 let fields = storage.schema().to_vec();
-                self.plan.bind_scan(index, self.table_functions.id(function.name()), storage);
+                self.plan.bind_scan(index, Some(id), storage);
                 fields
             }
         };

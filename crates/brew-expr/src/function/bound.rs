@@ -16,15 +16,15 @@ pub enum FunctionImplementation {
 }
 /// Selected identity and implementation lease. Independent of later registry changes.
 #[derive(Debug)]
-pub struct Registration<T> {
+pub struct Registration<T, D = FunctionDescriptor> {
     id: FunctionId,
     version: u64,
-    descriptor: FunctionDescriptor,
+    descriptor: D,
     implementation: T,
 }
-impl<T> Registration<T> {
+impl<T, D> Registration<T, D> {
     /// Retain a selected implementation independently of the registry that published it.
-    pub fn new(version: u64, descriptor: FunctionDescriptor, implementation: T) -> Result<Self> {
+    pub fn new(version: u64, descriptor: D, implementation: T) -> Result<Self> {
         Ok(Self { id: FunctionId::allocate()?, version, descriptor, implementation })
     }
 
@@ -37,7 +37,7 @@ impl<T> Registration<T> {
         self.version
     }
     #[must_use]
-    pub fn descriptor(&self) -> &FunctionDescriptor {
+    pub fn descriptor(&self) -> &D {
         &self.descriptor
     }
     #[must_use]
@@ -45,12 +45,12 @@ impl<T> Registration<T> {
         &self.implementation
     }
 }
-impl<T> PartialEq for Registration<T> {
+impl<T, D> PartialEq for Registration<T, D> {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
     }
 }
-impl<T> Eq for Registration<T> {}
+impl<T, D> Eq for Registration<T, D> {}
 /// A registration retained by a plan and its prepared executors.
 pub type BoundFunction = Arc<Registration<FunctionImplementation>>;
 impl Registration<FunctionImplementation> {

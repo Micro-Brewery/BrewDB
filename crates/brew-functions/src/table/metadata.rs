@@ -242,6 +242,10 @@ fn metadata_scanner(
 pub struct DuckdbKeywordsTableFunction;
 
 impl TableFunction for DuckdbKeywordsTableFunction {
+    fn declaration(&self) -> Option<super::Builtin> {
+        Some(super::Builtin::DuckdbKeywords)
+    }
+
     fn name(&self) -> &str {
         "duckdb_keywords"
     }
@@ -289,6 +293,10 @@ impl TableFunction for DuckdbKeywordsTableFunction {
 pub struct DuckdbFunctionsTableFunction;
 
 impl TableFunction for DuckdbFunctionsTableFunction {
+    fn declaration(&self) -> Option<super::Builtin> {
+        Some(super::Builtin::DuckdbFunctions)
+    }
+
     fn name(&self) -> &str {
         "duckdb_functions"
     }
@@ -366,6 +374,10 @@ impl TableFunction for DuckdbFunctionsTableFunction {
 pub struct DuckdbTypesTableFunction;
 
 impl TableFunction for DuckdbTypesTableFunction {
+    fn declaration(&self) -> Option<super::Builtin> {
+        Some(super::Builtin::DuckdbTypes)
+    }
+
     fn name(&self) -> &str {
         "duckdb_types"
     }

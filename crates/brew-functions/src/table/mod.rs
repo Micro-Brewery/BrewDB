@@ -24,9 +24,9 @@ pub use metadata::{
     metadata_chunks, metadata_scan,
 };
 pub use range::RangeTableFunction;
-pub(crate) use registration::declare_tables;
+pub(crate) use registration::register_declarations;
 pub use registration::{builtin_table_function_view, register_builtin_table_functions};
-pub use registry::{TableDispatch, TableFunctionView, TableRegistration};
+pub use registry::{RegisteredTable, TableDescriptor, TableFunctionView, TableRegistration};
 pub use series::{SeriesBindData, SeriesTableScanner, series_steps};
 pub use signature::{
     Columns, FILE_ROW_NUMBER, NamedParameter, ResolvedTable, TableFunction as Builtin,

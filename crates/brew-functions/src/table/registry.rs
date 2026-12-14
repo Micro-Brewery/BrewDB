@@ -1,40 +1,27 @@
-//! Table function declarations and immutable snapshots.
-
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+//! Table definitions use the same immutable registry index as expression overloads.
+use super::{Builtin, TableFunction};
+use crate::registry::{RegistryView, overload::spellings};
+use brew_common::{Error, Result};
+use brew_expr::function::{FunctionId, Registration};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use brew_common::{Error, Result};
-use brew_expr::function::FunctionId;
-
-use super::TableFunction;
-
-fn normalized(key: &str) -> Cow<'_, str> {
-    if key.bytes().any(|c| c.is_ascii_uppercase()) {
-        Cow::Owned(key.to_ascii_lowercase())
-    } else {
-        Cow::Borrowed(key)
+#[derive(Debug)]
+pub struct TableDescriptor {
+    canonical: String,
+    declaration: Option<Builtin>,
+}
+impl TableDescriptor {
+    pub fn declaration(&self) -> Option<Builtin> {
+        self.declaration
+    }
+    pub fn name(&self) -> &str {
+        &self.canonical
     }
 }
 
-/// Table declarations in a statement snapshot, safe to share across binding and
-/// planning without holding registry locks.
-#[derive(Debug, Clone, Default)]
-pub struct TableFunctionView {
-    version: u64,
-    entries: Arc<BTreeMap<String, Arc<dyn TableFunction>>>,
-    ids: Arc<BTreeMap<String, (FunctionId, Option<usize>)>>,
-    canonical: Arc<BTreeMap<FunctionId, String>>,
-    formats: Arc<BTreeMap<String, FunctionId>>,
-}
-
-/// A SQL declaration can require binder or session services even when there is
-/// no standalone implementation. The slot belongs to the declaring library.
-#[derive(Debug, Clone)]
-pub enum TableDispatch {
-    Builtin(usize),
-    Registered(FunctionId, Arc<dyn TableFunction>),
-}
+pub type TableFunctionView = RegistryView<Arc<dyn TableFunction>, TableDescriptor>;
+pub type RegisteredTable = Arc<Registration<Arc<dyn TableFunction>, TableDescriptor>>;
 
 impl brew_storage::system_table::TableFunctionMetadata for TableFunctionView {
     fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str)) {
@@ -43,102 +30,63 @@ impl brew_storage::system_table::TableFunctionMetadata for TableFunctionView {
         }
     }
 }
-
 impl TableFunctionView {
-    /// Resolve once against the statement snapshot. The common lowercase case
-    /// borrows the spelling directly.
-    #[must_use]
-    pub fn resolve(&self, name: &str) -> Option<TableDispatch> {
-        let key = normalized(name);
-        let key = key.as_ref();
-        let &(id, builtin) = self.ids.get(key)?;
-        Some(match builtin {
-            Some(slot) => TableDispatch::Builtin(slot),
-            None => TableDispatch::Registered(id, Arc::clone(self.entries.get(key)?)),
-        })
+    pub fn resolve(&self, name: &str) -> Option<RegisteredTable> {
+        self.overloads(name).first().cloned()
     }
-
-    /// Resolve a registered implementation by SQL spelling, including a builtin
-    /// that also has a declaration slot.
-    #[must_use]
     pub fn by_name(&self, name: &str) -> Option<(FunctionId, Arc<dyn TableFunction>)> {
-        let key = normalized(name);
-        Some((self.ids.get(key.as_ref())?.0, Arc::clone(self.entries.get(key.as_ref())?)))
+        let r = self.resolve(name)?;
+        Some((r.id(), r.implementation().clone()))
     }
-
-    /// Resolve the default implementation for a format in this statement's snapshot.
-    #[must_use]
+    pub fn format(&self, format: &str) -> Option<RegisteredTable> {
+        self.key(format).cloned()
+    }
     pub fn resolve_format(&self, format: &str) -> Option<(FunctionId, Arc<dyn TableFunction>)> {
-        let id = *self.formats.get(normalized(format).as_ref())?;
-        Some((id, Arc::clone(&self.entries[&self.canonical[&id]])))
+        let r = self.key(format)?;
+        Some((r.id(), r.implementation().clone()))
     }
-
-    /// Only extensions need extra rows alongside the builtin overload catalog.
     pub fn extensions(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.ids
-            .iter()
-            .filter(|(_, (_, slot))| slot.is_none())
-            .map(|(name, (id, _))| (name.as_str(), self.canonical[id].as_str()))
+        self.spellings()
+            .filter(|(_, r)| r.descriptor().declaration.is_none())
+            .map(|(name, r)| (name, r.descriptor().name()))
     }
-
-    /// Canonical names and aliases of one implementation share an identity.
-    #[must_use]
-    pub fn id(&self, name: &str) -> Option<FunctionId> {
-        self.ids.get(normalized(name).as_ref()).map(|&(id, _)| id)
-    }
-
-    /// Registered spellings paired with their canonical name, without invoking extension code.
     pub fn declarations(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.ids.iter().map(|(name, (id, _))| (name.as_str(), self.canonical[id].as_str()))
+        self.spellings().map(|(name, r)| (name, r.descriptor().name()))
     }
-
-    /// Monotonic registry version captured when this snapshot was taken.
-    #[must_use]
-    pub fn version(&self) -> u64 {
-        self.version
+    pub fn id(&self, name: &str) -> Option<FunctionId> {
+        Some(self.resolve(name)?.id())
     }
-
-    /// Looks up a table function case-insensitively by canonical name or alias.
-    #[must_use]
     pub fn get(&self, name: &str) -> Option<Arc<dyn TableFunction>> {
-        self.entries.get(normalized(name).as_ref()).cloned()
+        Some(self.resolve(name)?.implementation().clone())
     }
-
-    /// Returns whether a table function or alias with `name` exists in this snapshot.
-    #[must_use]
-    pub fn contains(&self, name: &str) -> bool {
-        self.ids.contains_key(normalized(name).as_ref())
-    }
-
-    /// Returns all registered names (including aliases) in sorted order.
-    #[must_use]
     pub fn names(&self) -> Vec<String> {
-        self.ids.keys().cloned().collect()
+        self.spellings().map(|(name, _)| name.to_owned()).collect()
     }
-
-    /// Standalone implementations only. SQL-only declarations are listed by `names`.
-    #[must_use]
-    pub fn entries(&self) -> &BTreeMap<String, Arc<dyn TableFunction>> {
-        &self.entries
-    }
-
-    /// Number of registered names (including aliases).
-    #[must_use]
     pub fn len(&self) -> usize {
-        self.ids.len()
+        self.spellings().count()
     }
-
-    /// Returns whether no table functions are registered in this snapshot.
-    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
+        self.spellings().next().is_none()
+    }
+    pub(crate) fn install(
+        &mut self,
+        registration: TableRegistration,
+        version: u64,
+    ) -> Result<FunctionId> {
+        if let Some(name) = registration.names().find(|name| self.contains(name)) {
+            return Err(Error::binder(format!("table function registration conflict for {name}")));
+        }
+        let entry =
+            Arc::new(Registration::new(version, registration.descriptor, registration.function)?);
+        let id = entry.id();
+        self.publish(registration.names, registration.formats, entry)?;
+        Ok(id)
     }
 }
-
 /// Capture extension-supplied names and format keys before acquiring any database locks.
 #[derive(Debug)]
 pub struct TableRegistration {
-    canonical: String,
+    descriptor: TableDescriptor,
     names: BTreeSet<String>,
     formats: BTreeSet<String>,
     function: Arc<dyn TableFunction>,
@@ -150,96 +98,23 @@ impl TableRegistration {
     pub fn new(function: Arc<dyn TableFunction>) -> Result<Self> {
         let canonical = function.name().to_ascii_lowercase();
         let aliases = function.aliases();
-        let names: BTreeSet<_> = std::iter::once(canonical.as_str())
-            .chain(aliases.iter().copied())
-            .map(str::to_ascii_lowercase)
-            .collect();
-        if names.len() != aliases.len() + 1
-            || names.iter().any(|n| n.is_empty() || n.starts_with("__brew_registered_"))
-        {
-            return Err(Error::binder("empty, repeated or reserved table function name"));
-        }
+        let names = spellings(&canonical, aliases.iter().copied())?;
+        let declaration = function.declaration();
         let keys = function.format_keys();
         let formats: BTreeSet<_> = keys.iter().copied().map(str::to_ascii_lowercase).collect();
         if formats.len() != keys.len() || formats.iter().any(|key| key.trim().is_empty()) {
             return Err(Error::binder("empty or repeated table function format"));
         }
-        Ok(Self { canonical, names, formats, function })
+        Ok(Self {
+            descriptor: TableDescriptor { canonical, declaration },
+            names,
+            formats,
+            function,
+        })
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.names.iter().map(String::as_str)
-    }
-}
-
-impl PartialEq for TableFunctionView {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.ids, &other.ids)
-    }
-}
-impl TableFunctionView {
-    pub(crate) fn install(&mut self, registration: TableRegistration) -> Result<FunctionId> {
-        let state = self;
-        if let Some(name) = registration.names().find(|name| state.ids.contains_key(*name)) {
-            return Err(Error::binder(format!("table function registration conflict for {name}")));
-        }
-        if let Some(key) = registration.formats.iter().find(|key| state.formats.contains_key(*key))
-        {
-            return Err(Error::binder(format!("table function format conflict for {key}")));
-        }
-        let version = state
-            .version
-            .checked_add(1)
-            .ok_or_else(|| Error::internal("table function registry version exhausted"))?;
-        let id = FunctionId::allocate()?;
-        Arc::make_mut(&mut state.canonical).insert(id, registration.canonical);
-        for key in registration.formats {
-            Arc::make_mut(&mut state.formats).insert(key, id);
-        }
-        for name in registration.names {
-            Arc::make_mut(&mut state.ids).insert(name.clone(), (id, None));
-            Arc::make_mut(&mut state.entries).insert(name, Arc::clone(&registration.function));
-        }
-        state.version = version;
-        Ok(id)
-    }
-
-    /// Finish a private registry before publishing it. A standalone scanner
-    /// registered earlier must agree with the SQL declaration on all spellings.
-    ///
-    /// # Errors
-    /// Rejects duplicate declarations, mismatched aliases and exhausted IDs.
-    pub(crate) fn declare_builtin(
-        &mut self,
-        slot: usize,
-        name: &str,
-        aliases: &[&str],
-    ) -> Result<()> {
-        let state = self;
-        let existing = state.ids.get(name).copied();
-        let names = std::iter::once(name).chain(aliases.iter().copied());
-        if existing.is_some_and(|(id, builtin)| {
-            builtin.is_some()
-                || state.canonical[&id] != name
-                || state.ids.values().filter(|(other, _)| *other == id).count() != aliases.len() + 1
-        }) || names.clone().any(|key| state.ids.get(key).copied() != existing)
-        {
-            return Err(Error::binder(format!("conflicting builtin table declaration for {name}")));
-        }
-        let id = match existing {
-            Some((id, _)) => id,
-            None => FunctionId::allocate()?,
-        };
-        let version = state
-            .version
-            .checked_add(1)
-            .ok_or_else(|| Error::internal("table function registry version exhausted"))?;
-        Arc::make_mut(&mut state.canonical).insert(id, name.to_owned());
-        for key in names {
-            Arc::make_mut(&mut state.ids).insert(key.to_owned(), (id, Some(slot)));
-        }
-        state.version = version;
-        Ok(())
     }
 }
 

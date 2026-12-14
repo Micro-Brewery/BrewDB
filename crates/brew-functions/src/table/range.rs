@@ -10,6 +10,10 @@ use std::sync::Arc;
 pub struct RangeTableFunction;
 
 impl TableFunction for RangeTableFunction {
+    fn declaration(&self) -> Option<Builtin> {
+        Some(Builtin::Range)
+    }
+
     fn name(&self) -> &str {
         "range"
     }

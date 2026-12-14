@@ -232,6 +232,10 @@ impl FileMetadataFunction {
 }
 
 impl Function for FileMetadataFunction {
+    fn declaration(&self) -> Option<TableFunction> {
+        Some(self.0)
+    }
+
     fn name(&self) -> &str {
         self.0.name()
     }
