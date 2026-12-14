@@ -31,7 +31,7 @@ pub struct Parameters {
     /// `EXECUTE`, which the null itself does not carry.
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
-    functions: Option<brew_expr::function::FunctionView>,
+    functions: Option<brew_functions::registry::FunctionView>,
 }
 
 /// A statement's borrowed parameters and the immutable function/table-function environments
@@ -39,7 +39,7 @@ pub struct Parameters {
 #[derive(Debug)]
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: brew_expr::function::FunctionView,
+    pub(crate) functions: brew_functions::registry::FunctionView,
     pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
     pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
     pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
@@ -48,7 +48,7 @@ pub(crate) struct BindingContext<'a> {
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
         parameters: &'a Parameters,
-        functions: impl Into<brew_expr::function::FunctionView>,
+        functions: impl Into<brew_functions::registry::FunctionView>,
     ) -> Self {
         Self {
             parameters,
@@ -61,7 +61,7 @@ impl<'a> BindingContext<'a> {
     }
     pub(crate) fn with_tables(
         parameters: &'a Parameters,
-        functions: impl Into<brew_expr::function::FunctionView>,
+        functions: impl Into<brew_functions::registry::FunctionView>,
         table_functions: brew_functions::table_function::TableFunctionView,
     ) -> Self {
         Self {
@@ -269,14 +269,14 @@ impl Parameters {
     #[must_use]
     pub fn with_functions(
         mut self,
-        functions: impl Into<brew_expr::function::FunctionView>,
+        functions: impl Into<brew_functions::registry::FunctionView>,
     ) -> Self {
         self.functions = Some(functions.into());
         self
     }
     /// The single registry snapshot used throughout binding.
     #[must_use]
-    pub fn functions(&self) -> Option<&brew_expr::function::FunctionView> {
+    pub fn functions(&self) -> Option<&brew_functions::registry::FunctionView> {
         self.functions.as_ref()
     }
 

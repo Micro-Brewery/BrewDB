@@ -60,7 +60,7 @@ impl Shared {
         self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).snapshot()
     }
 
-    pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
+    pub(crate) fn function_view(&self) -> brew_functions::registry::FunctionView {
         self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).expressions().view()
     }
 
@@ -284,7 +284,7 @@ impl Database {
     }
     /// Capture a read-only function registry view.
     #[must_use]
-    pub fn functions(&self) -> brew_expr::function::FunctionView {
+    pub fn functions(&self) -> brew_functions::registry::FunctionView {
         self.shared.function_view()
     }
 

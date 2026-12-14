@@ -2,7 +2,7 @@
 
 ## Definitions and typing
 
-`brew-expr/src/function/declaration.rs` owns `FunctionDefinition<R>`, `Arity`, and declaration/signature rule interfaces. Numeric, text/temporal/JSON, nested, aggregate and window declarations all use that representation. The implementation family owns its rule enum and type algorithms. The same declaration supplies accepted argument counts, catalog type vocabulary, function properties and descriptor construction. `FunctionKind` also has one definition in expr; the old SQL facade reexports it.
+`brew-functions/src/registry/declaration.rs` owns `FunctionDefinition<R>`, `Arity`, and declaration/signature rule interfaces. Numeric, text/temporal/JSON, nested, aggregate and window declarations all use that representation. The implementation family owns its rule enum and type algorithms. The same declaration supplies accepted argument counts, catalog type vocabulary, function properties and descriptor construction. `FunctionKind` also has one definition in expr; the old SQL facade reexports it.
 
 `Signature` is the final argument and return types after overload selection. It is distinct from an overload declaration. `FunctionBindArgs` supplies types, optional known values, and inferred nullability. An empty fact slice means unknown; `None` means no known literal, while `Some(Value::Null)` is a known SQL NULL. `ResolvedSignature` carries the final types and result nullability. `ReturnField` borrows the selected result type and its expression fact. `Nullability::Never`, `Nullable`, and `Unknown` describe expressions, independently of `Field.not_null`, which describes DDL.
 

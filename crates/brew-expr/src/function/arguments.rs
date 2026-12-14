@@ -1,6 +1,6 @@
 //! Phase-specific borrowed function arguments, using the existing Vector representation.
 use super::{Signature, Written};
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{LogicalType, Value};
 use brew_vector::Vector;
 
 /// Inferred expression fact. This is independent of a column's DDL NOT NULL declaration.
@@ -15,42 +15,6 @@ pub enum Nullability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReturnField<'a> {
     pub logical_type: &'a LogicalType,
-    pub nullability: Nullability,
-}
-/// Types and optional facts available before overload selection. Empty fact slices mean unknown.
-/// Known literals are values, including SQL NULL; None means no known literal.
-#[derive(Debug, Clone, Copy)]
-pub struct FunctionBindArgs<'a> {
-    pub types: &'a [LogicalType],
-    pub literals: &'a [Option<Value>],
-    pub nullability: &'a [Nullability],
-}
-impl<'a> FunctionBindArgs<'a> {
-    pub const fn types(types: &'a [LogicalType]) -> Self {
-        Self { types, literals: &[], nullability: &[] }
-    }
-    pub fn validate(&self) -> Result<()> {
-        if (!self.literals.is_empty() && self.literals.len() != self.types.len())
-            || (!self.nullability.is_empty() && self.nullability.len() != self.types.len())
-        {
-            return Err(Error::internal("function argument facts do not match argument types"));
-        }
-        Ok(())
-    }
-    pub fn literal(&self, at: usize) -> Option<&Value> {
-        self.literals.get(at).and_then(Option::as_ref)
-    }
-    pub fn nullable(&self, at: usize) -> Nullability {
-        if let Some(value) = self.literal(at) {
-            return if value.is_null() { Nullability::Nullable } else { Nullability::Never };
-        }
-        self.nullability.get(at).copied().unwrap_or_default()
-    }
-}
-/// A chosen signature and the inferred result fact. Literal-aware factories may refine either.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedSignature {
-    pub signature: Signature,
     pub nullability: Nullability,
 }
 /// Preparation has access to the final signature and literals, once per executor.

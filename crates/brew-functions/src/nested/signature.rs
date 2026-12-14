@@ -1,8 +1,9 @@
 //! Definitions and overload rules owned by collection and nested-type implementations.
 use crate::nested::subscript::STEPPED_STRING;
+pub use crate::registry::Arity;
+use crate::registry::{DeclarationRule, SignatureRule};
 use brew_common::{Error, LogicalType, Result};
-pub use brew_expr::function::Arity;
-use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
+use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -47,7 +48,7 @@ pub enum Shape {
     Sorted,
 }
 
-pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
+pub type Definition = crate::registry::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS

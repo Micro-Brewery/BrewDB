@@ -1,6 +1,7 @@
 //! Overload declarations shared by function families and the SQL catalog.
-use super::{FunctionBindArgs, Nullability, ResolvedSignature, Signature};
+use super::{FunctionBindArgs, ResolvedSignature};
 use brew_common::{LogicalType, Result};
+use brew_expr::function::{Nullability, Signature};
 
 /// Argument counts accepted before a final signature has been selected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,8 +67,8 @@ pub struct FunctionDefinition<R> {
 }
 /// Family-specific typing and catalog vocabulary share the same declaration.
 pub trait DeclarationRule {
-    fn properties(&self, _name: &str) -> super::FunctionProperties {
-        super::FunctionProperties::default()
+    fn properties(&self, _name: &str) -> brew_expr::function::FunctionProperties {
+        brew_expr::function::FunctionProperties::default()
     }
     fn declared(&self, count: usize) -> (Vec<&'static str>, &'static str);
     fn computes_variant(&self) -> bool {
@@ -101,36 +102,42 @@ impl<R> FunctionDefinition<R> {
     }
 }
 impl<R: DeclarationRule> FunctionDefinition<R> {
-    pub fn properties(&self) -> super::FunctionProperties {
+    pub fn properties(&self) -> brew_expr::function::FunctionProperties {
         self.shape.properties(self.name)
     }
     /// Construct descriptor metadata from the same declaration used for typing and the catalog.
     pub fn descriptor(
         &self,
-        kind: super::FunctionKind,
+        kind: brew_expr::function::FunctionKind,
         signature: &Signature,
         aliases: &[(&str, &str)],
-    ) -> super::FunctionDescriptor {
+    ) -> brew_expr::function::FunctionDescriptor {
         let mut descriptor = match kind {
-            super::FunctionKind::Scalar => super::FunctionDescriptor::scalar(
-                self.name,
-                signature.arguments.clone(),
-                signature.returns.clone(),
-            ),
-            super::FunctionKind::Aggregate => super::FunctionDescriptor::aggregate(
-                self.name,
-                signature.arguments.clone(),
-                signature.returns.clone(),
-            ),
-            super::FunctionKind::Window => super::FunctionDescriptor::window(
-                self.name,
-                signature.arguments.clone(),
-                signature.returns.clone(),
-            ),
+            brew_expr::function::FunctionKind::Scalar => {
+                brew_expr::function::FunctionDescriptor::scalar(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                )
+            }
+            brew_expr::function::FunctionKind::Aggregate => {
+                brew_expr::function::FunctionDescriptor::aggregate(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                )
+            }
+            brew_expr::function::FunctionKind::Window => {
+                brew_expr::function::FunctionDescriptor::window(
+                    self.name,
+                    signature.arguments.clone(),
+                    signature.returns.clone(),
+                )
+            }
         };
         let mut properties = self.properties();
-        if kind != super::FunctionKind::Scalar {
-            properties.errors = super::ErrorBehavior::ExecutionOnly;
+        if kind != brew_expr::function::FunctionKind::Scalar {
+            properties.errors = brew_expr::function::ErrorBehavior::ExecutionOnly;
         }
         properties.apply(&mut descriptor);
         descriptor.aliases = function_aliases(self.name, aliases);

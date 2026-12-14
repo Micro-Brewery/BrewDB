@@ -8,7 +8,19 @@ use std::sync::{Arc, OnceLock};
 
 use crate::table_function::{TableFunctionRegistry, TableFunctionView, TableRegistration};
 use brew_common::Result;
-use brew_expr::function::{FunctionRegistry, FunctionView};
+mod declaration;
+mod expression;
+mod factory;
+
+pub use declaration::{
+    Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,
+};
+pub use expression::{FunctionRegistry, FunctionView, Registry, RegistryView};
+pub use factory::{
+    AggregateFunctionBinding, AggregateFunctionFactory, AggregateOptions, FunctionBindArgs,
+    ResolvedSignature, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
+    WindowFunctionBinding, WindowFunctionFactory,
+};
 
 /// One publication boundary for all SQL function families, protected by the instance mutex.
 #[derive(Debug)]

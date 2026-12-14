@@ -904,7 +904,7 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     &spelling,
                     &signature,
-                    brew_expr::function::ScalarBindContext {
+                    brew_functions::registry::ScalarBindContext {
                         session: self.session,
                         sequence: None,
                     },

@@ -1,17 +1,8 @@
 //! Dedicated window contracts over caller-selected partition positions and frames.
-use super::{FunctionDescriptor, Signature};
 use brew_common::{FunctionRules, Result, Value};
 use brew_vector::Vector;
-use std::{fmt::Debug, ops::Range, sync::Arc};
+use std::{fmt::Debug, ops::Range};
 
-pub trait WindowFunctionFactory: Debug + Send + Sync {
-    fn bind(&self, signature: &Signature) -> Result<Option<WindowFunctionBinding>>;
-}
-#[derive(Debug)]
-pub struct WindowFunctionBinding {
-    pub descriptor: FunctionDescriptor,
-    pub implementation: Arc<dyn WindowFunction>,
-}
 /// Ranking positions computed by the operator's ordering. Counts are one-based; peer_end is
 /// exclusive and length is the number of rows in the ranking domain (partition or ordered frame).
 #[derive(Debug, Clone, Copy)]

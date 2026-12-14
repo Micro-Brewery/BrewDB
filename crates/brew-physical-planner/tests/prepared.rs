@@ -732,7 +732,8 @@ fn a_selective_conjunct_evaluates_later_like_on_its_survivors() {
 
 #[test]
 fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
-    use brew_expr::function::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
+    use brew_expr::function::{FunctionDescriptor, ScalarFunction};
+    use brew_functions::registry::FunctionRegistry;
     use brew_logical_planner::{ConjunctionExpr, ConjunctionOp, FunctionExpr};
     use std::sync::{
         Arc,

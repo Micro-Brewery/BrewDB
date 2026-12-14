@@ -1,10 +1,10 @@
 //! Sequence functions retain their catalog counter directly after binding.
+use crate::registry::{
+    FunctionRegistry, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
+};
 use brew_common::sequence::Counter;
 use brew_common::{LogicalType, Result, Value};
-use brew_expr::function::{
-    FunctionDescriptor, FunctionRegistry, NullBehavior, ScalarBindContext, ScalarFunction,
-    ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::{FunctionDescriptor, NullBehavior, ScalarFunction, Signature};
 use brew_vector::Vector;
 use std::sync::Arc;
 #[derive(Debug, Clone, Copy)]

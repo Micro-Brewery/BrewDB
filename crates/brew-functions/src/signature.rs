@@ -98,7 +98,7 @@ impl Fixed {
 ///
 /// `OneOf` is the range with a hole in it. `make_date` takes one argument or three and not two, and
 /// a range that accepted two would bind a call DuckDB refuses and then have nothing to compute.
-use brew_expr::function::Arity;
+use crate::registry::Arity;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {

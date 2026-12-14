@@ -1,6 +1,6 @@
 //! Window assembly; registry storage and identities belong to expr.
+use crate::registry::{FunctionRegistry, FunctionView};
 use brew_common::Result;
-use brew_expr::function::{FunctionRegistry, FunctionView};
 use std::sync::{Arc, OnceLock};
 
 pub fn register_all(registry: &mut FunctionRegistry) -> Result<()> {

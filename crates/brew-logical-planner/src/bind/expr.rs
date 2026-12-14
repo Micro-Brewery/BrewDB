@@ -3221,7 +3221,7 @@ impl Binder<'_> {
                         .collect::<Vec<_>>();
                     f.resolve_with(
                         resolved_name,
-                        brew_expr::function::FunctionBindArgs {
+                        brew_functions::registry::FunctionBindArgs {
                             types: &types,
                             literals: &literals,
                             nullability: &nullability,
@@ -3414,7 +3414,7 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     name,
                     &signature,
-                    brew_expr::function::ScalarBindContext {
+                    brew_functions::registry::ScalarBindContext {
                         session: self.session,
                         sequence: None,
                     },
@@ -3440,7 +3440,7 @@ impl Binder<'_> {
         let literals = [None, fold::value_of(self.plan(), path).ok().flatten()];
         brew_functions::scalar::return_type::json_path(
             name,
-            brew_expr::function::FunctionBindArgs {
+            brew_functions::registry::FunctionBindArgs {
                 types: &types,
                 literals: &literals,
                 nullability: &[],

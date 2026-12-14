@@ -1,9 +1,10 @@
 //! Contract execution, native admission and immutable selection must agree.
 use brew_common::{LogicalType, StateKey, Value};
-use brew_expr::function::{FunctionRegistry, Signature};
+use brew_expr::function::Signature;
 #[cfg(target_arch = "x86_64")]
 use brew_functions::aggregate::Accumulator;
 use brew_functions::aggregate::{builtin_functions, ordered_name};
+use brew_functions::registry::FunctionRegistry;
 use brew_vector::Vector;
 
 #[test]
@@ -104,7 +105,7 @@ fn ordered_calls_keep_their_lowering_and_do_not_share_plain_state() {
         view.bind_aggregate(
             "list",
             &signature,
-            &brew_expr::function::AggregateOptions {
+            &brew_functions::registry::AggregateOptions {
                 arguments: 99,
                 order: vec![],
                 export_state: false

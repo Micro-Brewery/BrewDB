@@ -1,6 +1,6 @@
 # Aggregate function ownership
 
-brew-functions-aggregate owns ordinary aggregate definitions, aliases, overload rules, native state and batch computation. Engine installs the family in its brew-expr FunctionRegistry. The brew-functions catalog delegates aggregate rows, casts and diagnostic candidates to that owner; it does not keep a second aggregate signature table.
+brew-functions-aggregate owns ordinary aggregate definitions, aliases, overload rules, native state and batch computation. Engine installs the family in its `brew_functions::registry::FunctionRegistry`. The brew-functions catalog delegates aggregate rows, casts and diagnostic candidates to that owner; it does not keep a second aggregate signature table.
 
 ## Dependencies and computation
 
@@ -18,7 +18,7 @@ The builtin implementation creates a real AggregateState. Batch updates check ar
 
 Group calls, scalar-subquery list construction and ordinary aggregates inside OVER retain the selected lease in the existing Plan function arena. Display spelling remains separate from the identity token. Plan.string exposes the trusted complete lowering spelling to native consumers, including ordering/export information. A standalone caller supplying a partial function view retains access to builtin aggregates through the aggregate owner's immutable default view.
 
-Public contracts live under brew_expr::function. The crate root declares bound and function; definitions and traits do not live in lib.rs. Aggregate contracts, descriptors, registration and the ListAggregate capability have separate files under src/function/.
+Public contracts live under brew_expr::function. The crate root declares bound and function; definitions and traits do not live in lib.rs. Aggregate execution contracts, descriptors and the ListAggregate capability live under src/function/. Factories and registration live in brew-functions/src/registry/.
 
 ## Native execution and state ABI
 

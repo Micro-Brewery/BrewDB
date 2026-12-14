@@ -292,7 +292,7 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     let mut descriptor =
         FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);
     descriptor.kind = brew_expr::function::FunctionKind::Window;
-    let mut functions = brew_expr::function::FunctionRegistry::default();
+    let mut functions = brew_functions::registry::FunctionRegistry::default();
     functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
     let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions.view());
     let error = brew_logical_planner::bind::bind_with(
@@ -307,7 +307,7 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     // A higher-layer generic registry may hold arbitrary factory payloads. The binder still
     // checks the actual implementation family rather than trusting a mismatched descriptor.
     descriptor.kind = brew_expr::function::FunctionKind::Scalar;
-    let mut generic = brew_expr::function::Registry::default();
+    let mut generic = brew_functions::registry::Registry::default();
     generic
         .register(descriptor, brew_expr::function::FunctionImplementation::Window(Arc::new(Window)))
         .unwrap();
@@ -430,7 +430,7 @@ fn numeric_factory_renders_division_context_only_on_error() {
 #[test]
 fn literal_aware_json_typing_uses_the_same_definition_as_sql_binding() {
     use brew::functions::Nullability;
-    use brew_expr::function::FunctionBindArgs;
+    use brew_functions::registry::FunctionBindArgs;
     let db = Database::new();
     let types = [LogicalType::Varchar, LogicalType::Varchar];
     let literals = [None, Some(Value::Varchar("$[*]".into()))];

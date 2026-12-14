@@ -1,8 +1,7 @@
 //! JSON definitions preserve type-aware builders and the session's rendering zone.
+use crate::registry::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_expr::function::{
-    FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::{Form, Vector};
 use std::sync::Arc;
 #[derive(Debug)]
@@ -59,15 +58,15 @@ impl ScalarFunctionFactory for JsonDefinition {
     }
     fn resolve_field(
         &self,
-        arguments: brew_expr::function::FunctionBindArgs<'_>,
-    ) -> Result<Option<brew_expr::function::ResolvedSignature>> {
+        arguments: crate::registry::FunctionBindArgs<'_>,
+    ) -> Result<Option<crate::registry::ResolvedSignature>> {
         arguments.validate()?;
         let Some(mut signature) = self.resolve(arguments.types)? else { return Ok(None) };
         if arguments.types.len() == 2 && crate::scalar::json::NAMES.contains(&self.name) {
             signature.returns =
                 crate::scalar::return_type::json_path(self.name, arguments, signature.returns)?;
         }
-        Ok(Some(brew_expr::function::ResolvedSignature {
+        Ok(Some(crate::registry::ResolvedSignature {
             signature,
             nullability: brew_expr::function::Nullability::Unknown,
         }))
@@ -78,7 +77,7 @@ impl ScalarFunctionFactory for JsonDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::function::ScalarBindContext<'_>,
+        context: crate::registry::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()

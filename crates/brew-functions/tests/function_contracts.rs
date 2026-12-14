@@ -1,10 +1,13 @@
 //! Rich binding facts and batch boundaries work without a relational plan.
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_expr::function::{
-    FunctionBindArgs, FunctionDescriptor, FunctionRegistry, Nullability, ResolvedSignature,
-    ScalarFunction, ScalarFunctionArgs, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
+    FunctionDescriptor, Nullability, ScalarFunction, ScalarFunctionArgs, Signature,
 };
 use brew_expr::{CaseExpr, ExprArena, FunctionExpr};
+use brew_functions::registry::{
+    FunctionBindArgs, FunctionRegistry, ResolvedSignature, ScalarFunctionBinding,
+    ScalarFunctionFactory,
+};
 use brew_vector::Vector;
 use std::sync::Arc;
 

@@ -197,8 +197,8 @@ mod tests {
         FunctionExpr,
     };
     use crate::function::{
-        BoundFunction, FunctionDescriptor, FunctionRegistry, ScalarFunction, ScalarFunctionArgs,
-        Volatility,
+        BoundFunction, FunctionDescriptor, FunctionImplementation, Registration, ScalarFunction,
+        ScalarFunctionArgs, Volatility,
     };
 
     #[derive(Debug)]
@@ -215,15 +215,10 @@ mod tests {
             FunctionDescriptor::scalar(name, vec![LogicalType::BigInt], LogicalType::BigInt);
         descriptor.volatility = volatility;
         descriptor.side_effects = side_effects;
-        let mut registry = FunctionRegistry::default();
-        registry
-            .register_scalar(descriptor.clone(), Arc::new(DummyScalar))
-            .expect("register test scalar");
-        registry
-            .view()
-            .resolve_exact(name, &[LogicalType::BigInt])
-            .expect("resolve test scalar")
-            .expect("test scalar found")
+        Arc::new(
+            Registration::new(1, descriptor, FunctionImplementation::Scalar(Arc::new(DummyScalar)))
+                .unwrap(),
+        )
     }
 
     #[test]

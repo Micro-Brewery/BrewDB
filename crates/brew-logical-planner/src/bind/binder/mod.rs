@@ -442,7 +442,7 @@ pub(crate) struct Binder<'a> {
     catalog: &'a Catalog,
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: Option<brew_expr::function::FunctionView>,
+    pub(crate) functions: Option<brew_functions::registry::FunctionView>,
     pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
     pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].

@@ -1,9 +1,10 @@
 //! Dedicated window overloads, aliases and catalog spelling, owned with their computation.
+use crate::registry::{Arity, DeclarationRule, SignatureRule};
 use crate::window::kind::{Kind, Looks, Picks, Ranking};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::function::{Arity, DeclarationRule, Signature, SignatureRule};
+use brew_expr::function::Signature;
 
-pub type Definition = brew_expr::function::FunctionDefinition<Kind>;
+pub type Definition = crate::registry::FunctionDefinition<Kind>;
 impl SignatureRule for Kind {
     fn resolve(&self, _definition: &Definition, arguments: &[LogicalType]) -> Result<Signature> {
         let (arguments, returns) = match *self {

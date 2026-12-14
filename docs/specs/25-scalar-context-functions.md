@@ -10,7 +10,8 @@ TextDefinition, TemporalDefinition and JsonDefinition select the final cast argu
 
 | Owner | Responsibility |
 |---|---|
-| brew-expr/function | Signature, descriptor, factory and batch contracts; immutable registry views; retained implementation identity |
+| brew-expr/function | Signatures, descriptors, batch contracts and retained implementation identity |
+| brew-functions/registry | Factories, overload selection and immutable registry views |
 | brew-functions-scalar | Family signatures, computations, literal preparation and explicit service captures |
 | brew-functions-common | Physical validity/form helpers, value hashing and generic sequence stepping; no SQL names or runtime lookup |
 | brew-bind | SQL syntax, casts, unknown literals, literal-dependent result fields and catalog dependency capture |

@@ -1,9 +1,8 @@
 //! Complete dedicated window definitions implement the shared expr contract.
+use crate::registry::{WindowFunctionBinding, WindowFunctionFactory};
 use crate::window::kind::Kind;
 use brew_common::{Error, Result, Value};
-use brew_expr::function::{
-    Signature, WindowFrame, WindowFunction, WindowFunctionBinding, WindowFunctionFactory,
-};
+use brew_expr::function::{Signature, WindowFrame, WindowFunction};
 use brew_vector::Vector;
 use std::sync::Arc;
 

@@ -1,8 +1,11 @@
 //! An extension's literal-dependent return field reaches the real SQL binder.
 use brew_common::{Error, LogicalType, Result, Session, Value};
 use brew_expr::function::{
-    FunctionBindArgs, FunctionDescriptor, FunctionRegistry, Nullability, ResolvedSignature,
-    ScalarFunction, ScalarFunctionArgs, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
+    FunctionDescriptor, Nullability, ScalarFunction, ScalarFunctionArgs, Signature,
+};
+use brew_functions::registry::{
+    FunctionBindArgs, FunctionRegistry, ResolvedSignature, ScalarFunctionBinding,
+    ScalarFunctionFactory,
 };
 use brew_vector::Vector;
 use std::sync::Arc;

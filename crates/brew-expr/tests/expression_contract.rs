@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use brew_common::{LogicalType, Result, Span, Value};
 use brew_expr::function::{
-    BoundFunction, ErrorBehavior, FunctionDescriptor, FunctionRegistry, NullBehavior,
-    ScalarFunction, ScalarFunctionArgs, Volatility,
+    BoundFunction, ErrorBehavior, FunctionDescriptor, FunctionImplementation, NullBehavior,
+    Registration, ScalarFunction, ScalarFunctionArgs, Volatility,
 };
 use brew_expr::{
     AggregateExpr, BoundExprVisitor, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
@@ -36,9 +36,9 @@ fn make_scalar(
     desc.volatility = volatility;
     desc.null_behavior = null_behavior;
     desc.errors = errors;
-    let mut reg = FunctionRegistry::default();
-    reg.register_scalar(desc, Arc::new(NoopScalar)).expect("register scalar");
-    reg.view().resolve_exact(name, &[LogicalType::BigInt]).expect("resolve").expect("registered")
+    Arc::new(
+        Registration::new(1, desc, FunctionImplementation::Scalar(Arc::new(NoopScalar))).unwrap(),
+    )
 }
 
 #[test]

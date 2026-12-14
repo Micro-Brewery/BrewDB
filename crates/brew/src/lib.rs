@@ -135,10 +135,11 @@ pub use brew_vector::{Chunk, VECTOR_SIZE};
 pub mod functions {
     pub use brew_common::bounds::{Bound, Op, Test};
     pub use brew_expr::function::{
-        ErrorBehavior, FunctionDescriptor, FunctionId, FunctionView, NullBehavior, Nullability,
-        ReturnField, ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
+        ErrorBehavior, FunctionDescriptor, FunctionId, NullBehavior, Nullability, ReturnField,
+        ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
     };
     pub use brew_functions::regex;
+    pub use brew_functions::registry::FunctionView;
     pub use brew_functions::table_function::{
         ReadBindArgs, ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionRegistry, TableFunctionSignature, TableFunctionTypes,
