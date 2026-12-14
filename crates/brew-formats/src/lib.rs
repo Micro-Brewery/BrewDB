@@ -13,10 +13,9 @@ pub mod registry;
 
 pub use csv::{Given, Retype};
 pub use file::{
-    DefaultFormatInspector, Footers, MAIN_FILE, TYPES_SET, content_files, csv_candidates,
-    csv_columns, csv_fields, csv_given, csv_types, files, is_file, is_pattern, json_text, open_csv,
-    open_parquet, parquet_bloom_excludes, parquet_footer, parquet_footers, parquet_outline,
-    union_fields,
+    Footers, MAIN_FILE, TYPES_SET, content_files, csv_candidates, csv_columns, csv_fields,
+    csv_given, csv_types, files, is_file, is_pattern, json_text, open_csv, open_parquet,
+    parquet_bloom_excludes, parquet_footer, parquet_footers, parquet_outline, union_fields,
 };
 pub use hive::{
     DEFAULT_PARTITION, Extras, add_extras, encode, encode_value, extras, filename_column,

@@ -44,17 +44,12 @@ pub use execution::compile_plan;
 #[doc(hidden)]
 pub use state::DatabaseState;
 
-/// Registers the process-wide default SQL dialect and external format inspector once so core
-/// planner, executor, and engine subsystems remain decoupled from concrete dialect and format
-/// crates. The composition root (`brew`) registers the default persisted database store at startup.
+/// Register the default SQL dialect. File functions are supplied by the embedding application.
 pub fn ensure_runtime_registered() {
     static REGISTERED: std::sync::Once = std::sync::Once::new();
     REGISTERED.call_once(|| {
         brew_parser::dialect::register_default_dialect(std::sync::Arc::new(
             brew_parser_duckdb::DuckDbDialect::new(),
-        ));
-        brew_storage::format::register_default_format_inspector(std::sync::Arc::new(
-            brew_formats::DefaultFormatInspector,
         ));
         #[cfg(test)]
         brew_storage::persisted::register_default_persisted_store(std::sync::Arc::new(

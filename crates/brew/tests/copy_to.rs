@@ -1679,3 +1679,51 @@ fn uuid_file_names_draw_from_the_copy_connections_seeded_source() {
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn copy_to_uses_the_instance_format_binding_and_preserves_order() -> brew::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use brew::functions::{TableFunction, TableStorage, WriteBindArgs};
+    use brew::{Field, LogicalType, Value};
+    use brew_storage::memory_engine::MemoryTableStorage;
+
+    #[derive(Debug, Default)]
+    struct Capture(AtomicUsize);
+
+    impl TableFunction for Capture {
+        fn name(&self) -> &str {
+            "capture_target"
+        }
+
+        fn format_keys(&self) -> &[&str] {
+            &["capture"]
+        }
+
+        fn bind_write(&self, args: &WriteBindArgs<'_>) -> brew::Result<Arc<dyn TableStorage>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            assert_eq!(args.format, "capture");
+            assert_eq!(args.schema, [Field::new("x", LogicalType::BigInt)]);
+            let keys = args.options.iter().map(|option| option.name.as_str()).collect::<Vec<_>>();
+            assert_eq!(keys, ["format", "z", "a", "z"]);
+            let last = args.options[3].written.as_ref().unwrap();
+            assert_eq!(last.value, Some(Value::Integer(9)));
+            Ok(Arc::new(MemoryTableStorage::new(args.schema.to_vec())))
+        }
+    }
+
+    let db = Database::new();
+    let capture = Arc::new(Capture::default());
+    db.register_table_function(capture.clone())?;
+    let path = file("capture");
+    let sql = format!(
+        "COPY (SELECT range AS x FROM range(3000)) TO '{}' (FORMAT Capture, z 1, a 'word', z 9)",
+        path.display()
+    );
+    assert!(Database::new().execute(&sql).is_err());
+    assert_eq!(db.execute(&sql)?.changes(), Some(3000));
+    assert_eq!(capture.0.load(Ordering::Relaxed), 1);
+    assert!(!path.exists());
+    Ok(())
+}

@@ -13,13 +13,11 @@
 //! So are `RETURN_FILES` and `RETURN_STATS`, which say what the statement answers with.
 
 use brew_common::{Error, LogicalType, Result, Value, parse_size};
-use brew_parser::ast;
-
-use crate::bind::copy::Written;
+use brew_functions::table_function::{WriteOption, Written};
 
 /// How a `COPY ... TO` splits its rows over files. With no columns it writes the one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Partitioned {
+pub(super) struct Partitioned {
     /// The columns of the query that pick the directory, in the order of the levels.
     pub columns: Vec<usize>,
     /// Whether the partition columns are written into the files as well.
@@ -55,20 +53,20 @@ pub struct Partitioned {
 impl Partitioned {
     /// Whether a file is closed once it holds enough, and the rest go to the next one.
     #[must_use]
-    pub fn rotates(&self) -> bool {
+    pub(super) fn rotates(&self) -> bool {
         self.file_size.is_some() || self.batches.is_some()
     }
 
     /// Whether the path names a directory the files are written into rather than the one file.
     #[must_use]
-    pub fn directory(&self) -> bool {
+    pub(super) fn directory(&self) -> bool {
         !self.columns.is_empty() || self.rotates() || self.per_thread
     }
 }
 
 /// What a partitioned `COPY ... TO` does about the files a directory already holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Existing {
+pub(super) enum Existing {
     /// Refuses a directory that holds any file.
     #[default]
     Refuse,
@@ -83,7 +81,7 @@ pub enum Existing {
 
 /// What a `COPY ... TO` answers with.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum Returns {
+pub(super) enum Returns {
     /// How many rows it wrote.
     #[default]
     Count,
@@ -96,7 +94,7 @@ pub enum Returns {
 
 /// One piece of a `FILENAME_PATTERN`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NamePiece {
+pub(super) enum NamePiece {
     /// Text written as it is.
     Text(String),
     /// The number of the file, which is `{i}`.
@@ -133,30 +131,25 @@ const BATCHES: [&str; 2] = ["row_groups_per_file", "batches_per_file"];
 ///
 /// Without `PARTITION_BY` or one of the options that rotate, the options about the files of a
 /// directory have nothing to act on and are taken and dropped, as the pin drops them for one file.
-pub(crate) fn partitioning(
-    copy: &ast::CopyTo,
-    typed: &[Option<Written>],
+pub(super) fn partitioning<'a>(
+    options: &'a [WriteOption],
     names: &[String],
     format: &str,
-) -> Result<(Partitioned, ast::CopyTo)> {
-    let partitioned = copy.options.iter().any(|(name, _)| name == "partition_by");
+) -> Result<(Partitioned, Vec<&'a WriteOption>)> {
+    let partitioned = options.iter().any(|option| option.name == "partition_by");
     let mut out = Partitioned { extension: format.to_string(), ..Partitioned::default() };
-    let mut rest = copy.clone();
-    rest.options.clear();
-    rest.values.clear();
+    let mut rest = Vec::new();
     let (mut overwrite, mut ignore, mut append) = (false, false, false);
     let (mut pattern, mut tmp, mut chosen) = (None, false, false);
-    for (index, (name, value)) in copy.options.iter().enumerate() {
-        let name = name.as_str();
+    for option in options {
+        let name = option.name.as_str();
+        let value = &option.text;
         let here = READ_HERE.contains(&name) || format != "json" && BATCHES.contains(&name);
         if !here {
-            rest.options.push((name.to_string(), value.clone()));
-            if let Some(&expr) = copy.values.get(index) {
-                rest.values.push(expr);
-            }
+            rest.push(option);
             continue;
         }
-        let written = typed.get(index).and_then(Option::as_ref);
+        let written = option.written.as_ref();
         match name {
             "partition_by" => out.columns = columns(value.as_deref(), names)?,
             "write_partition_columns" => out.write_columns = boolean(name, value.as_deref())?,

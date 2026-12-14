@@ -55,7 +55,6 @@ dependencies = [
  "brew-exec-compiled",
  "brew-exec-vectorized",
  "brew-expr",
- "brew-formats",
  "brew-functions",
  "brew-io",
  "brew-logical-planner",

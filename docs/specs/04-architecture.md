@@ -13,7 +13,7 @@ A query arrives as text or as a prepared plan. The parser produces an AST, the b
        \          |              |
         \         |         brew-server (protocol-agnostic host)
          \        |        /
-          brew  (embedding API, connections, prepared statements)
+          brew  (embedding API, connections, prepared statements, file registration)
             |
       brew-engine  (database, sessions, backend coordination)
         /                      \
@@ -23,7 +23,8 @@ brew-exec-vectorized     brew-exec-compiled   (equal sibling backends, rank 13)
                    |
          brew-logical-planner   (plan/, operators/, bind/, optimizer/)
         /          |          \
-brew-storage-cask  brew-formats  brew-system-tables   (equal siblings, rank 4)
+brew-storage-file (rank 5)     brew-system-tables (rank 4)
+  brew-formats (rank 4)       brew-storage-cask (rank 4)
         \          |          /
 brew-pipeline  brew-functions  brew-storage       (rank 3)
         |          |          |
