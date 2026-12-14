@@ -68,7 +68,7 @@ impl ConstantSemantics for Builtins {
 pub use crate::scalar::properties::VOLATILE;
 pub fn volatile_function(name: &str) -> bool {
     crate::scalar::properties::named(name).volatility != brew_expr::function::Volatility::Immutable
-        || crate::kernels::pgproc::volatile(name)
+        || crate::kernels::pg_proc::volatile(name)
 }
 
 /// The prefix of the name of a kernel that the binder writes by hand for a function of a
@@ -86,7 +86,7 @@ fn planner_folds(name: &str, count: usize) -> bool {
     static SOURCES: std::sync::OnceLock<std::collections::HashMap<&str, bool>> =
         std::sync::OnceLock::new();
     let folds = |proc: &brew_pgtypes::Proc| proc.volatility == b'i' && !proc.retset;
-    if let Some(src) = name.strip_prefix(crate::kernels::pgproc::PREFIX) {
+    if let Some(src) = name.strip_prefix(crate::kernels::pg_proc::PREFIX) {
         let sources = SOURCES.get_or_init(|| {
             let mut sources = std::collections::HashMap::new();
             for proc in brew_pgtypes::builtin_procs().iter().filter(|proc| proc.kind == b'f') {

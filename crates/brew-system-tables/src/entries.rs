@@ -3,7 +3,7 @@
 //! `duckdb_databases()`, `duckdb_schemas()`, `duckdb_tables()`, `duckdb_views()` and
 //! `duckdb_columns()`, the metadata tables whose rows come out of the catalog rather than out of a
 //! list this binary was compiled with.
-//! `brew_functions::entrycatalog` has their columns, because the binder resolves the call and needs
+//! `brew_functions::catalog::entries` has their columns, because the binder resolves the call and needs
 //! the columns before there is a catalog in reach, and the rows are here because this is where one is.
 //!
 //! `duckdb_columns()` lists a view's columns as well as a table's. What it reads is the list the

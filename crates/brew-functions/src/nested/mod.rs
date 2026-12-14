@@ -21,9 +21,9 @@ mod definition;
 mod registration;
 pub use registration::{TextOverload, register_all, register_with, takes_text_overload};
 
-mod pg_function;
 #[doc(hidden)]
-pub mod pgarray;
+pub mod pg_array;
+mod pg_function;
 
 pub mod lambda;
 

@@ -1,14 +1,14 @@
 //! `duckdb_settings()`, `duckdb_variables()`, and `duckdb_prepared_statements()`.
 //!
 //! Which settings exist, what each one is for, and what type it takes are static and live in
-//! `brew_functions::settingcatalog`. What each one is now belongs to whoever ran `SET`, so it
+//! `brew_functions::catalog::settings`. What each one is now belongs to whoever ran `SET`, so it
 //! arrives in the [`Session`] passed through [`brew_storage::SystemTableContext`].
 //!
 //! A session that has never been filled in reports null rather than a default. The embedding API
 //! fills the session in, so every value read through `brew` is a real one.
 //!
 //! `value` and `typed_value` hold the same text, which is what the pin does on 191 of its 192 rows.
-//! The pin's column is a `VARIANT` and this one is a `VARCHAR`, and `brew_functions::settingcatalog`
+//! The pin's column is a `VARIANT` and this one is a `VARCHAR`, and `brew_functions::catalog::settings`
 //! is where that is written down.
 
 use crate::fields::{prepared_statement_fields, variable_fields};

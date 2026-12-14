@@ -14,7 +14,7 @@ use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_
 use brew_vector::{Data, Form, Vector};
 
 use crate::common::batch::{finish, over_valid};
-use crate::scalar::datetime::{
+use crate::scalar::date_time::{
     self, MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, Part,
     days_in_month, infinite_day, infinite_stamp, iso_year_of,
 };
@@ -233,7 +233,7 @@ fn whole_months(start: i64, end: i64) -> Result<i64> {
             start = i64::from(moved) * MICROS_PER_DAY + start_time;
         }
     }
-    match datetime::age(&Value::Timestamp(end), &Value::Timestamp(start))? {
+    match date_time::age(&Value::Timestamp(end), &Value::Timestamp(start))? {
         Value::Interval { months, .. } => Ok(i64::from(months)),
         _ => Ok(0),
     }

@@ -17,7 +17,7 @@ pub mod peel;
 pub mod prepare;
 pub mod select;
 pub mod shape;
-pub mod sortkey;
+pub mod sort_key;
 pub mod temporal;
 pub mod variant;
 

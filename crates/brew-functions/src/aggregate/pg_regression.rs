@@ -13,7 +13,7 @@
 
 use brew_common::{Error, Result, Value};
 
-use crate::aggregate::pgvariance::{transition, transition_of};
+use crate::aggregate::pg_variance::{transition, transition_of};
 use crate::common::arithmetic::pg_overflow as overflow;
 
 /// The C functions of this module that a call reaches, sorted.

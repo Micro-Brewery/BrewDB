@@ -68,7 +68,7 @@ use crate::plan::{
     AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, Plan,
 };
 use brew_common::{LogicalType, Result, Span};
-use brew_functions::signature;
+use brew_functions::registry::signature;
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};

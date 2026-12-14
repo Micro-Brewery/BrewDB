@@ -8,7 +8,7 @@
 //! nested, and it may read only the grouped columns, which is checked here since it is computed
 //! with the rows and not over the groups.
 //!
-//! The call is handed to the states of `brew_functions::kernels::pgorderedset` under the names of
+//! The call is handed to the states of `brew_functions::aggregate::pg_ordered_set` under the names of
 //! PostgreSQL's final functions, made into an ordered name so that the sort keys come with them.
 //! A percentile is its value and then its fraction, `mode` is its value, and a hypothetical-set
 //! call is its keys and then its direct arguments, each cast to the type it shares with its key.

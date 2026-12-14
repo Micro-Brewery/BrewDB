@@ -3,7 +3,7 @@
 pub mod functions;
 pub use functions as aggregate;
 mod arg_extreme;
-mod bitstring;
+mod bit_string;
 mod digest;
 mod general;
 mod hash;
@@ -12,17 +12,17 @@ pub mod histogram;
 #[doc(hidden)]
 pub mod list_aggregate;
 mod lttb;
-mod pgorderedset;
+mod pg_ordered_set;
 #[doc(hidden)]
-pub mod pgregression;
-mod pgstringagg;
+pub mod pg_regression;
+mod pg_string_agg;
 #[doc(hidden)]
-pub mod pgvariance;
+pub mod pg_variance;
 mod quantile;
 mod statistics;
 mod tally;
 mod timed;
-mod topk;
+mod top_k;
 
 pub use aggregate::{
     Accumulator, EXPORTED, NOWHERE, PlaceSums, coded_run, finalize_name, finish_run, group_tally,

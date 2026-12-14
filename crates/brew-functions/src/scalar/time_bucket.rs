@@ -12,7 +12,7 @@
 
 use brew_common::{Error, Result, Value, civil_from_days, days_from_civil};
 
-use crate::scalar::datetime::{MICROS_PER_DAY, infinite_day, infinite_stamp, shifted_stamp};
+use crate::scalar::date_time::{MICROS_PER_DAY, infinite_day, infinite_stamp, shifted_stamp};
 
 /// 2000-01-03 in microseconds since 1970.
 const ORIGIN_MICROS: i64 = 10_959 * MICROS_PER_DAY;

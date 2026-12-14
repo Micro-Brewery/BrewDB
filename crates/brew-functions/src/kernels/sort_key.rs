@@ -1,9 +1,9 @@
 //! Legacy SQL sort-key adapters over the shared typed encoders.
 
-use crate::common::sortkey::{Order, encode, payload, typed_payload as scalar};
+use crate::common::sort_key::{Order, encode, payload, typed_payload as scalar};
 use brew_common::{Error, LogicalType, Result, Value};
 
-pub use crate::common::sortkey::fixed_width;
+pub use crate::common::sort_key::fixed_width;
 
 /// `index_key(path, name, key, ...)`, the key the pin's ART index holds a row under.
 ///

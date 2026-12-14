@@ -31,7 +31,7 @@ pub(crate) fn functionnames(
     registered: Option<&dyn brew_storage::system_table::TableFunctionMetadata>,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let entries = registered
-        .map_or_else(function_entries, brew_functions::functioncatalog::function_entries_with);
+        .map_or_else(function_entries, brew_functions::catalog::functions::function_entries_with);
     let mut rows = Vec::with_capacity(entries.len());
     for entry in entries {
         rows.push(vec![

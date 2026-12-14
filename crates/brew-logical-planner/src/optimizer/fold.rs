@@ -46,8 +46,8 @@ use crate::plan::{
     ConstantExpr, ExprRef, FunctionExpr, NodeRef, Plan, Slice, SortKey,
 };
 use brew_common::{LogicalType, Result, Value};
-pub use brew_functions::evaluation::VOLATILE;
-use brew_functions::evaluation::value_of;
+pub use brew_functions::kernels::evaluation::VOLATILE;
+use brew_functions::kernels::evaluation::value_of;
 
 use crate::optimizer::pass::{Context, Pass, top_down};
 use crate::optimizer::walk;

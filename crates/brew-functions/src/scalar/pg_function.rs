@@ -30,7 +30,7 @@ impl PgDefinition {
             signature.returns.clone(),
         );
         descriptor.volatility = self.volatility;
-        if crate::scalar::pgdatetime::ZONED.contains(&self.source)
+        if crate::scalar::pg_date_time::ZONED.contains(&self.source)
             && descriptor.volatility == brew_expr::function::Volatility::Immutable
         {
             descriptor.volatility = brew_expr::function::Volatility::Stable;
@@ -61,7 +61,7 @@ impl ScalarFunctionFactory for PgDefinition {
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()
-            || !crate::scalar::pgdatetime::ZONED.contains(&self.source)
+            || !crate::scalar::pg_date_time::ZONED.contains(&self.source)
         {
             return Ok(None);
         }
@@ -76,7 +76,7 @@ impl ScalarFunction for PgFunction {
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }
-        if crate::scalar::pgdatetime::ZONED.contains(&self.source)
+        if crate::scalar::pg_date_time::ZONED.contains(&self.source)
             && let Some(answer) = crate::scalar::zoned::call_in_time_zone(
                 self.name.as_ref(),
                 args,
@@ -122,7 +122,7 @@ impl ScalarFunction for PgFunction {
         true
     }
     fn builtin_lowering(&self) -> Option<&str> {
-        (self.zone.is_utc() || !crate::scalar::pgdatetime::ZONED.contains(&self.source))
+        (self.zone.is_utc() || !crate::scalar::pg_date_time::ZONED.contains(&self.source))
             .then_some(self.name.as_ref())
     }
     fn supports_compiled_vcall(&self) -> bool {

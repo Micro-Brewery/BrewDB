@@ -9,7 +9,7 @@
 use brew_common::{Error, Result, Value};
 
 use crate::scalar::cast::narrow;
-use crate::scalar::datetime::{MICROS_PER_DAY, MICROS_PER_SECOND};
+use crate::scalar::date_time::{MICROS_PER_DAY, MICROS_PER_SECOND};
 
 /// The whole seconds and the microseconds past them, the way upstream splits a double.
 fn split_seconds(seconds: f64) -> Result<(i32, i32)> {

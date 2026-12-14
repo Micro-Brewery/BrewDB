@@ -25,7 +25,7 @@ impl Definition {
         signature: &Signature,
         random: Option<Arc<Generator>>,
     ) -> ScalarFunctionBinding {
-        let strict = !crate::nested::pgarray::NULLS.contains(&self.source);
+        let strict = !crate::nested::pg_array::NULLS.contains(&self.source);
         let mut descriptor = FunctionDescriptor::scalar(
             self.name.as_ref(),
             signature.arguments.clone(),
@@ -59,7 +59,7 @@ impl Definition {
 }
 impl ScalarFunctionFactory for Definition {
     fn bind(&self, signature: &Signature) -> Result<Option<ScalarFunctionBinding>> {
-        Ok((!crate::nested::pgarray::VOLATILE.contains(&self.source))
+        Ok((!crate::nested::pg_array::VOLATILE.contains(&self.source))
             .then(|| self.selected(signature, None)))
     }
     fn bind_scoped(
@@ -67,7 +67,7 @@ impl ScalarFunctionFactory for Definition {
         signature: &Signature,
         context: ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
-        if !crate::nested::pgarray::VOLATILE.contains(&self.source) {
+        if !crate::nested::pg_array::VOLATILE.contains(&self.source) {
             return Ok(None);
         }
         let valid = match (self.source, signature.arguments.as_slice()) {
@@ -91,7 +91,7 @@ impl Function {
         if self.strict && args.iter().any(Value::is_null) {
             return Ok(Value::Null);
         }
-        crate::nested::pgarray::proc_with_source(
+        crate::nested::pg_array::proc_with_source(
             self.source,
             args,
             &self.returns,

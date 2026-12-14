@@ -10,7 +10,7 @@ The crate depends on `brew-common`, `brew-vector`, `brew-encoding` and `brew-pgt
 | compare, logic, select | Value ordering, three-valued predicates, dictionary/rank and mask selection paths |
 | membership | Prepared literal sets and their batch and selection operations |
 | prepare, peel | Held comparison literals and dictionary lookup/memo state |
-| sortkey | Typed sort/index bytes and the scalar payload shared with top-k |
+| sort_key | Typed sort/index bytes and the scalar payload shared with top-k |
 | arithmetic, interval | Shared overflow diagnostics and interval field arithmetic/scaling |
 | formatting | Floating digit generation and rendering shared by scalar formatting and aggregate diagnostics |
 | json, variant | Parsing, serialization and typed conversion shared by casts and function families |

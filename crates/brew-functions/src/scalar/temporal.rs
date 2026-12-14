@@ -3,7 +3,7 @@ use crate::common::batch::{finish, over_valid};
 use crate::common::number::{approximate, integral, pow10};
 use crate::common::shape::{first, identity, nulls_of, single};
 use crate::common::{by_form, cast, hash};
-use crate::scalar::datetime::{self, Count, Part};
+use crate::scalar::date_time::{self, Count, Part};
 use crate::scalar::execution::divided_by_zero;
 use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
 use brew_expr::function::Written;
@@ -51,7 +51,7 @@ pub fn made_interval<A: Fn(usize) -> usize>(
     if returns != &LogicalType::Interval {
         return Ok(None);
     }
-    let unit = datetime::Unit::of(name)?;
+    let unit = date_time::Unit::of(name)?;
     match data {
         Data::Float64(counts) => {
             counted(rows, base, returns, |index| unit.count(Count::Real(counts[at(index)])))
@@ -108,13 +108,13 @@ pub fn shift_of(
 }
 
 pub fn stamp_seconds(stamp: i64, count: i64) -> Result<i64> {
-    const EXACT: u64 = (1 << 53) / datetime::MICROS_PER_SECOND.unsigned_abs();
+    const EXACT: u64 = (1 << 53) / date_time::MICROS_PER_SECOND.unsigned_abs();
     if count.unsigned_abs() <= EXACT {
-        return datetime::nudged_stamp(stamp, count * datetime::MICROS_PER_SECOND);
+        return date_time::nudged_stamp(stamp, count * date_time::MICROS_PER_SECOND);
     }
     #[expect(clippy::cast_precision_loss, reason = "the double is what the cast would have made")]
-    let (_, _, micros) = datetime::interval("to_seconds", Count::Real(count as f64))?;
-    datetime::nudged_stamp(stamp, micros)
+    let (_, _, micros) = date_time::interval("to_seconds", Count::Real(count as f64))?;
+    date_time::nudged_stamp(stamp, micros)
 }
 
 pub fn stamp_seconds_of(
@@ -141,12 +141,12 @@ fn opened_integer(side: &Vector) -> Result<Option<Vector>> {
 }
 
 fn stamp_seconds_quick(out: &mut [i64], row: impl Fn(usize) -> (i64, i64)) -> bool {
-    const EXACT: i64 = (1 << 53) / datetime::MICROS_PER_SECOND;
-    let held = datetime::OLDEST_TIMESTAMP..=datetime::NEWEST_TIMESTAMP;
+    const EXACT: i64 = (1 << 53) / date_time::MICROS_PER_SECOND;
+    let held = date_time::OLDEST_TIMESTAMP..=date_time::NEWEST_TIMESTAMP;
     let mut wild = false;
     for (index, slot) in out.iter_mut().enumerate() {
         let (stamp, count) = row(index);
-        let (moved, over) = stamp.overflowing_add(count.wrapping_mul(datetime::MICROS_PER_SECOND));
+        let (moved, over) = stamp.overflowing_add(count.wrapping_mul(date_time::MICROS_PER_SECOND));
         wild |= over
             | !(-EXACT..=EXACT).contains(&count)
             | !held.contains(&stamp)
@@ -258,7 +258,7 @@ where
             (other[at_right(index)], one[at_left(index)])
         };
         let count = i64::from(count);
-        out[index] = datetime::shifted_days(day, 0, if subtract { -count } else { count })?;
+        out[index] = date_time::shifted_days(day, 0, if subtract { -count } else { count })?;
         Ok(())
     })?;
     finish(returns, Data::Int32(out.into()), validity)
@@ -316,7 +316,7 @@ where
     let mut out = vec![0i64; rows];
     let validity = over_valid(rows, base, |index| {
         let (months, days, micros) = intervals[at_interval(index)];
-        out[index] = datetime::shifted_stamp(
+        out[index] = date_time::shifted_stamp(
             stamps[at_stamp(index)],
             i64::from(months) * sign,
             i64::from(days) * sign,
@@ -393,8 +393,8 @@ pub fn date_of(
 
 fn holds_infinity(data: &Data) -> bool {
     match data {
-        Data::Int32(days) => days.iter().any(|&day| datetime::infinite_day(day)),
-        Data::Int64(micros) => micros.iter().any(|&stamp| datetime::infinite_stamp(stamp)),
+        Data::Int32(days) => days.iter().any(|&day| date_time::infinite_day(day)),
+        Data::Int64(micros) => micros.iter().any(|&stamp| date_time::infinite_stamp(stamp)),
         _ => false,
     }
 }
@@ -507,7 +507,7 @@ fn date_runs<A: Fn(usize) -> usize>(
         (LogicalType::Date, Data::Int32(days), true) if *returns == LogicalType::Timestamp => {
             let mut out = vec![0i64; rows];
             let validity = over_valid(rows, base, |index| {
-                out[index] = datetime::checked_midnight(part.truncate_days(days[at(index)])?)?;
+                out[index] = date_time::checked_midnight(part.truncate_days(days[at(index)])?)?;
                 Ok(())
             })?;
             finish(returns, Data::Int64(out.into()), validity)
@@ -523,16 +523,18 @@ fn date_runs<A: Fn(usize) -> usize>(
         (LogicalType::Timestamp, Data::Int64(micros), false) => {
             let mut out = vec![0i64; rows];
             let validity = match part {
-                Part::Hour => clock::<{ datetime::MICROS_PER_DAY }, { datetime::MICROS_PER_HOUR }>(
-                    micros, &at, base, &mut out,
-                )?,
+                Part::Hour => {
+                    clock::<{ date_time::MICROS_PER_DAY }, { date_time::MICROS_PER_HOUR }>(
+                        micros, &at, base, &mut out,
+                    )?
+                }
                 Part::Minute => clock::<
-                    { datetime::MICROS_PER_HOUR },
-                    { datetime::MICROS_PER_MINUTE },
+                    { date_time::MICROS_PER_HOUR },
+                    { date_time::MICROS_PER_MINUTE },
                 >(micros, &at, base, &mut out)?,
                 Part::Second => clock::<
-                    { datetime::MICROS_PER_MINUTE },
-                    { datetime::MICROS_PER_SECOND },
+                    { date_time::MICROS_PER_MINUTE },
+                    { date_time::MICROS_PER_SECOND },
                 >(micros, &at, base, &mut out)?,
                 _ => over_valid(rows, base, |index| {
                     out[index] = part.of_micros(micros[at(index)])?;
@@ -547,13 +549,13 @@ fn date_runs<A: Fn(usize) -> usize>(
                 Part::Microsecond => floored::<1>(micros, &at, base, &mut out)?,
                 Part::Millisecond => floored::<1_000>(micros, &at, base, &mut out)?,
                 Part::Second | Part::Epoch => {
-                    floored::<{ datetime::MICROS_PER_SECOND }>(micros, &at, base, &mut out)?
+                    floored::<{ date_time::MICROS_PER_SECOND }>(micros, &at, base, &mut out)?
                 }
                 Part::Minute => {
-                    floored::<{ datetime::MICROS_PER_MINUTE }>(micros, &at, base, &mut out)?
+                    floored::<{ date_time::MICROS_PER_MINUTE }>(micros, &at, base, &mut out)?
                 }
                 Part::Hour => {
-                    floored::<{ datetime::MICROS_PER_HOUR }>(micros, &at, base, &mut out)?
+                    floored::<{ date_time::MICROS_PER_HOUR }>(micros, &at, base, &mut out)?
                 }
                 _ => over_valid(rows, base, |index| {
                     out[index] = part.truncate_micros(micros[at(index)])?;
@@ -606,14 +608,14 @@ pub fn date_value(name: &str, spec: &Value, when: &Value, returns: &LogicalType)
     // An infinity has no calendar fields, so every part of it is null and truncating it leaves it
     // where it is. The part is still parsed first, so a misspelled one is refused the same way.
     let infinite = match when {
-        Value::Date(days) => datetime::infinite_day(*days),
-        Value::Timestamp(micros) | Value::TimestampTz(micros) => datetime::infinite_stamp(*micros),
+        Value::Date(days) => date_time::infinite_day(*days),
+        Value::Timestamp(micros) | Value::TimestampTz(micros) => date_time::infinite_stamp(*micros),
         _ => false,
     };
     // A date truncated for a timestamp answer is its midnight, the infinities included, and a
     // midnight past the end of the timestamps is refused.
     let midnight = |days: i32| match returns {
-        LogicalType::Timestamp => datetime::checked_midnight(days).map(Value::Timestamp),
+        LogicalType::Timestamp => date_time::checked_midnight(days).map(Value::Timestamp),
         _ => Ok(Value::Date(days)),
     };
     if infinite {
@@ -721,7 +723,7 @@ pub fn date_value(name: &str, spec: &Value, when: &Value, returns: &LogicalType)
         (true, Value::Timestamp(micros)) => part.truncate_micros(*micros).map(Value::Timestamp),
         // The truncation comes back zoned, because `date_trunc` answers the type it was handed and
         // the plan holds that type next to the value. Which moment it lands on is the calendar's
-        // question and so is the session time zone's, the same as the shift in `datetime`.
+        // question and so is the session time zone's, the same as the shift in `date_time`.
         (true, Value::TimestampTz(micros)) => part.truncate_micros(*micros).map(Value::TimestampTz),
         (true, Value::Interval { months, days, micros }) => {
             let (months, days, micros) = part.truncate_interval(*months, *days, *micros)?;
@@ -761,7 +763,7 @@ pub fn made_civil_value(year: &Value, month: &Value, day: &Value) -> Result<Valu
     }
     let days = days_from_civil(fitted, month, day);
     // The two ends of the range are the infinities, so a date that lands on one is out of range.
-    if datetime::infinite_day(days) || civil_from_days(days) != (fitted, month, day) {
+    if date_time::infinite_day(days) || civil_from_days(days) != (fitted, month, day) {
         return Err(out_of_range());
     }
     Ok(Value::Date(days))
@@ -775,7 +777,7 @@ pub fn interval_value(name: &str, count: &Value) -> Result<Value> {
             None => return Err(Error::internal(format!("{name} of a {}", other.logical_type()))),
         },
     };
-    let (months, days, micros) = datetime::interval(name, count)?;
+    let (months, days, micros) = date_time::interval(name, count)?;
     Ok(Value::Interval { months, days, micros })
 }
 
@@ -812,46 +814,48 @@ pub fn value(
     }
     if let ("isinf" | "isfinite", [value]) = (name, args) {
         let infinite = match value {
-            Value::Date(day) => datetime::infinite_day(*day),
-            Value::Timestamp(stamp) | Value::TimestampTz(stamp) => datetime::infinite_stamp(*stamp),
+            Value::Date(day) => date_time::infinite_day(*day),
+            Value::Timestamp(stamp) | Value::TimestampTz(stamp) => {
+                date_time::infinite_stamp(*stamp)
+            }
             _ => return Err(Error::internal("non-temporal infinity test")),
         };
         return Ok(Value::Boolean(infinite == (name == "isinf")));
     }
     match (name, args) {
-        ("-", [only @ Value::Interval { .. }]) => datetime::negated(only),
+        ("-", [only @ Value::Interval { .. }]) => date_time::negated(only),
         ("not", [only]) => match only.as_bool() {
             Some(held) => Ok(Value::Boolean(!held)),
             None => Err(Error::internal(format!("not of a {}", only.logical_type()))),
         },
         // Date arithmetic is above the numeric arithmetic because the two share a spelling, and
         // it is the argument types that tell them apart, the same way the signature does it.
-        ("+" | "-", [left, right]) if datetime::is_shift(left, right) => {
-            datetime::shift(left, right, name == "-")
+        ("+" | "-", [left, right]) if date_time::is_shift(left, right) => {
+            date_time::shift(left, right, name == "-")
         }
         ("+" | "-", [left @ Value::Interval { .. }, right @ Value::Interval { .. }]) => {
-            datetime::combine(left, right, name == "-")
+            date_time::combine(left, right, name == "-")
         }
-        ("+" | "-", [left, right]) if datetime::is_counted(left, right) => {
-            datetime::counted(left, right, name == "-")
+        ("+" | "-", [left, right]) if date_time::is_counted(left, right) => {
+            date_time::counted(left, right, name == "-")
         }
         ("-", [left @ Value::Date(_), right @ Value::Date(_)])
         | ("-", [left @ Value::Timestamp(_), right @ Value::Timestamp(_)])
         | ("-", [left @ Value::TimestampTz(_), right @ Value::TimestampTz(_)]) => {
-            datetime::apart(left, right)
+            date_time::apart(left, right)
         }
-        ("+", [left, right]) if datetime::is_joined(left, right) => datetime::joined(left, right),
+        ("+", [left, right]) if date_time::is_joined(left, right) => date_time::joined(left, right),
         // The zero divisor is caught here rather than inside the scaling, because this is where
         // the written expression is and the sentence names the expression rather than the values.
         ("/", [left, right])
-            if datetime::is_scale(left, right) && approximate(right) == Some(0.0) =>
+            if date_time::is_scale(left, right) && approximate(right) == Some(0.0) =>
         {
             // The symbol is a single slash and not [`Op::Divide`]'s double one, since this is
             // the one division by zero `/` reports rather than answering an infinity.
             Err(divided_by_zero(written, "/", left, right))
         }
-        ("*" | "/", [left, right]) if datetime::is_scale(left, right) => {
-            datetime::scaled(left, right, name == "/")
+        ("*" | "/", [left, right]) if date_time::is_scale(left, right) => {
+            date_time::scaled(left, right, name == "/")
         }
         ("date_part", [Value::List { values, .. }, when]) => {
             let LogicalType::Struct(fields) = returns else {
@@ -864,9 +868,9 @@ pub fn value(
             Ok(Value::Struct(parts))
         }
         ("date_part" | "date_trunc", [spec, when]) => date_value(name, spec, when, returns),
-        ("age", [later, earlier]) => datetime::age(later, earlier),
+        ("age", [later, earlier]) => date_time::age(later, earlier),
         ("trunc", [only]) => truncated(only),
-        (_, [count]) if datetime::is_interval(name) => interval_value(name, count),
+        (_, [count]) if date_time::is_interval(name) => interval_value(name, count),
         ("make_date", [Value::Struct(fields)]) => {
             let field = |wanted: &str| {
                 fields.iter().find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|(_, v)| v)
@@ -888,21 +892,21 @@ pub fn value(
         ("make_date", [days]) => made_date_value(days),
         ("make_date", [year, month, day]) => made_civil_value(year, month, day),
         ("dayname" | "monthname" | "last_day" | "nanosecond" | "epoch_us" | "epoch_ns", [when]) => {
-            datetime::read_off(name, when)
+            date_time::read_off(name, when)
         }
-        ("epoch_ms", [when]) if *returns == LogicalType::BigInt => datetime::read_off(name, when),
+        ("epoch_ms", [when]) if *returns == LogicalType::BigInt => date_time::read_off(name, when),
         ("strftime", [left, right]) => crate::scalar::strftime::value(left, right),
-        ("time_bucket", [_, _] | [_, _, _]) => crate::scalar::timebucket::value(args),
+        ("time_bucket", [_, _] | [_, _, _]) => crate::scalar::time_bucket::value(args),
         (
             "make_time" | "make_timestamp" | "make_timestamp_ns" | "make_timestamp_ms"
             | "make_timestamptz" | "to_timestamp",
             _,
-        ) => crate::scalar::maketime::value(name, args),
+        ) => crate::scalar::make_time::value(name, args),
         ("normalized_interval", [Value::Interval { months, days, micros }]) => {
             Ok(hash::normalized_interval(*months, *days, *micros))
         }
         ("date_diff" | "datediff" | "date_sub" | "datesub", [part, start, end]) => {
-            crate::scalar::datediff::value(name, part, start, end)
+            crate::scalar::date_diff::value(name, part, start, end)
         }
         ("strptime" | "try_strptime", [text, format]) => {
             crate::scalar::strptime::value(text, format, returns, name == "strptime")
@@ -942,7 +946,7 @@ pub fn call<V: AsRef<Vector>>(
             return Ok(v);
         }
         if matches!(name, "date_diff" | "datediff" | "date_sub" | "datesub")
-            && let Some(v) = crate::scalar::datediff::vectorized(name, &refs, returns, rows)?
+            && let Some(v) = crate::scalar::date_diff::vectorized(name, &refs, returns, rows)?
         {
             return Ok(v);
         }
@@ -1046,7 +1050,7 @@ fn unary_data<A: Fn(usize) -> usize>(
         "epoch_ms" if *returns == LogicalType::Timestamp => {
             made_timestamp(data, at, base, rows, returns)
         }
-        name if datetime::is_interval(name) => made_interval(name, data, at, base, rows, returns),
+        name if date_time::is_interval(name) => made_interval(name, data, at, base, rows, returns),
         _ => Ok(None),
     }
 }

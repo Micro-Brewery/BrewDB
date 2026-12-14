@@ -18,7 +18,7 @@ By `function_type`, as rows and as distinct names:
 | window | 13 | 13 |
 | table_macro | 4 | 4 |
 
-brewdb's table is 65 entries in `crates/brew-functions/src/signature.rs` lines 243 to 529: 59 scalar and 6 aggregate, plus 9 alias pairs in `ALIASES` at lines 1167 to 1198 and 5 table functions in `crates/brew-functions/src/table/` at the time of the comparison, one of which, `brew_strategies`, is not a DuckDB function at all. Zero window functions, zero macros, zero pragmas.
+brewdb's table is 65 entries in `crates/brew-functions/src/registry/signature.rs` lines 243 to 529: 59 scalar and 6 aggregate, plus 9 alias pairs in `ALIASES` at lines 1167 to 1198 and 5 table functions in `crates/brew-functions/src/table/` at the time of the comparison, one of which, `brew_strategies`, is not a DuckDB function at all. Zero window functions, zero macros, zero pragmas.
 
 Unweighted, that is 65 of 1159, or 5.6 percent. That number is the one to publish and it is also the one that misleads most, for the reason in the next section.
 

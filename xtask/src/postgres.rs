@@ -11,7 +11,7 @@
 //! `guc_tables.c` give the configuration parameters of `brew-common`, `cmdtaglist.h` gives the
 //! command tags of `brew-pgwire`, `pg_type.dat` gives the type OIDs of `brew-pgtypes`,
 //! `pg_proc.dat` and `pg_operator.dat` give its functions and its operators,
-//! `unicode_norm_table.h` gives the Unicode normalization tables of `brew-kernels`,
+//! `unicode_norm_table.h` gives the Unicode normalization tables of `brew-functions`,
 //! `unicode_case_table.h`, `unicode_category_table.h` and `unicode_category.h` give its Unicode
 //! case and category tables, and the
 //! samples of `pg_hba.conf`, `pg_ident.conf` and `postgresql.conf` are the files that
@@ -212,12 +212,12 @@ const GENERATED: [Generated; 18] = [
         generate: |texts| pgcollation(&texts[0]),
     },
     Generated {
-        output: "crates/brew-functions/src/scalar/pgnormalize/table.rs",
+        output: "crates/brew-functions/src/scalar/pg_normalize/table.rs",
         inputs: &["crates/brew-functions/vendor/unicode_norm_table.h"],
         generate: norm::tables,
     },
     Generated {
-        output: "crates/brew-functions/src/scalar/pgunicode/table.rs",
+        output: "crates/brew-functions/src/scalar/pg_unicode/table.rs",
         inputs: &[
             "crates/brew-functions/vendor/unicode_case_table.h",
             "crates/brew-functions/vendor/unicode_category_table.h",

@@ -1,7 +1,7 @@
 //! Scalar/list generators retained with the generator implementation until R15.
 use crate::common::number::integral;
 use crate::common::series::{series_length, too_long};
-use crate::scalar::datetime;
+use crate::scalar::date_time;
 pub use crate::scalar::series::{Stepping, moment_steps};
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Buffer, Data, Validity, Vector};
@@ -79,7 +79,7 @@ fn stepped(
         moment(stop)?,
         interval,
         &mut stamps,
-        datetime::shifted_stamp,
+        date_time::shifted_stamp,
     )?;
     let zoned = matches!(start, Value::TimestampTz(_));
     Ok(stamps
@@ -189,7 +189,7 @@ fn timed(
             to,
             interval,
             &mut child,
-            datetime::shifted_stamp,
+            date_time::shifted_stamp,
         )?;
         entries.push((at, entry(count)?));
     }

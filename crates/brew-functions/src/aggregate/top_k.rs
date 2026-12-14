@@ -22,7 +22,7 @@ use brew_common::{Error, Field, LogicalType, Result, Value};
 
 use crate::aggregate::hash::bytes;
 use crate::aggregate::quantile::{Column, Whole};
-use crate::common::sortkey::{double_bits, signed, sort_key};
+use crate::common::sort_key::{double_bits, signed, sort_key};
 
 /// How many values are watched for each one the call asks for.
 const VALID: u8 = 1;

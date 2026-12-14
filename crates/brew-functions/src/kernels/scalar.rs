@@ -15,7 +15,7 @@ pub(crate) use crate::common::batch::{finish, over_valid};
 use crate::kernels::aggregate::{divide_mean, exactly};
 use crate::kernels::cast;
 use crate::kernels::compare::{self, Comparison};
-use crate::kernels::datetime;
+use crate::kernels::date_time;
 use crate::kernels::fallback::{self, Kernel};
 use crate::kernels::hash;
 use crate::kernels::histogram;
@@ -136,7 +136,7 @@ fn run<V: AsRef<Vector>>(
     }
     if matches!(name, "date_diff" | "datediff" | "date_sub" | "datesub") {
         let refs: Vec<&Vector> = args.iter().map(AsRef::as_ref).collect();
-        if let Some(vector) = crate::kernels::datediff::vectorized(name, &refs, returns, rows)? {
+        if let Some(vector) = crate::kernels::date_diff::vectorized(name, &refs, returns, rows)? {
             return Ok(vector);
         }
     }
@@ -203,8 +203,8 @@ fn specialized<V: AsRef<Vector>>(
     if regexp::is_regexp(name) {
         return regexp::vectorized(name, hoisted.regexp(), args, returns, rows);
     }
-    if crate::kernels::pgregexp::is_pg_regexp(name) {
-        return crate::kernels::pgregexp::vectorized(
+    if crate::kernels::pg_regexp::is_pg_regexp(name) {
+        return crate::kernels::pg_regexp::vectorized(
             name,
             hoisted.pg_regexp(),
             args,
@@ -322,7 +322,7 @@ fn one_of<A: Fn(usize) -> usize>(
         "epoch_ms" if *returns == LogicalType::Timestamp => {
             made_timestamp(data, at, base, rows, returns)
         }
-        name if datetime::is_interval(name) => made_interval(name, data, at, base, rows, returns),
+        name if date_time::is_interval(name) => made_interval(name, data, at, base, rows, returns),
         _ => numeric::unary_data(name, data, at, base, rows, returns, arg),
     }
 }
@@ -513,7 +513,7 @@ fn written_over<T: Copy>(values: &[T], words: &[u64], one: T) -> Vec<T> {
 //
 // The benchmark view turns every stored `EventTime` into a timestamp through `to_seconds`, and on
 // the row at a time path that cost six times what DuckDB spends on it, most of it in making a
-// `Value` of each count and each interval. The arithmetic is [`datetime::Unit::count`], the same
+// `Value` of each count and each interval. The arithmetic is [`date_time::Unit::count`], the same
 // one that path calls, so the answers and the errors are the ones it gives.
 
 // The intervals `make` gives for every row that is not null.
@@ -631,8 +631,8 @@ pub const OFFSET_ROWS: &str = "__brew_offset_rows";
 // A timestamp with an interval added to it or taken off it, over runs of both.
 //
 // This is the other half of the benchmark view's `EventTime`, the epoch plus the interval
-// `to_seconds` made, and it is [`datetime::shifted_stamp`] on each row, which is what the row at a
-// time path reaches through `datetime::shift`. A date or a time on the moving side is left to that
+// `to_seconds` made, and it is [`date_time::shifted_stamp`] on each row, which is what the row at a
+// time path reaches through `date_time::shift`. A date or a time on the moving side is left to that
 // path, since neither comes back as the type it went in as.
 
 // `stamp + to_seconds(CAST(count AS DOUBLE))` with a whole count, which the prepared expression
@@ -718,7 +718,7 @@ fn mean_total(value: &Value) -> Option<i128> {
 // A date with a count of days added to it or taken off it, over runs of both.
 //
 // The benchmark view's `EventDate` is the epoch plus the stored day count, and this is
-// [`datetime::counted`] on each row, which is what the row at a time path reaches. ClickBench q41
+// [`date_time::counted`] on each row, which is what the row at a time path reaches. ClickBench q41
 // hands the answer's seventy five thousand rows to that path one `Value` at a time without it.
 // A count can only be taken off a date and not the other way round, the same as the signature.
 
@@ -751,8 +751,8 @@ fn mean_total(value: &Value) -> Option<i128> {
 // case folding spellings, a `to_lowercase` of the pattern.
 pub fn needs_rows(name: &str) -> bool {
     crate::kernels::draws(name)
-        || (name.starts_with(crate::kernels::pgproc::PREFIX)
-            && !crate::kernels::pgproc::volatile(name))
+        || (name.starts_with(crate::kernels::pg_proc::PREFIX)
+            && !crate::kernels::pg_proc::volatile(name))
 }
 
 // `rows` answers for one call of `name` with no argument, which [`needs_rows`] said yes to.
@@ -789,7 +789,7 @@ pub fn call_values(
             Some(&crate::kernels::list_aggregate::CollectionAggregate),
         );
     }
-    if let Some(value) = crate::kernels::pgproc::call(name, args, returns)? {
+    if let Some(value) = crate::kernels::pg_proc::call(name, args, returns)? {
         return Ok(value);
     }
     if let Some(value) = crate::kernels::aggregate::state_call(name, args, returns)? {
@@ -809,28 +809,28 @@ pub fn call_values(
     {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pginput::call(name, args)? {
+    if let Some(value) = crate::kernels::pg_input::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pgjson::call(name, args)? {
+    if let Some(value) = crate::kernels::pg_json::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pgjsonbsubs::call(name, args)? {
+    if let Some(value) = crate::kernels::pg_jsonb_subscript::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pgjsonbuild::writer(name, args)? {
+    if let Some(value) = crate::kernels::pg_json_build::writer(name, args)? {
         return Ok(value);
     }
-    if name == crate::kernels::pgjsonbuild::TIME {
-        return crate::kernels::pgjsonbuild::time(args, brew_common::SessionTimeZone::default());
+    if name == crate::kernels::pg_json_build::TIME {
+        return crate::kernels::pg_json_build::time(args, brew_common::SessionTimeZone::default());
     }
-    if let Some(value) = crate::kernels::pgregexp::call(name, args)? {
+    if let Some(value) = crate::kernels::pg_regexp::call(name, args)? {
         return Ok(value);
     }
 
     // The binder folds only the calls that read no `timestamptz`, which read no zone.
     if let Some(value) =
-        crate::kernels::pgformat::call_value(name, args, brew_common::SessionTimeZone::default())?
+        crate::kernels::pg_format::call_value(name, args, brew_common::SessionTimeZone::default())?
     {
         return Ok(value);
     }
@@ -939,8 +939,8 @@ pub fn call_values(
     }
     // A sort key writes a null like any other value.
     match name {
-        "create_sort_key" => return crate::kernels::sortkey::create(args, returns),
-        "index_key" => return crate::kernels::sortkey::index_key(args),
+        "create_sort_key" => return crate::kernels::sort_key::create(args, returns),
+        "index_key" => return crate::kernels::sort_key::index_key(args),
         _ => {}
     }
     // `hash` hashes a null like any other value.

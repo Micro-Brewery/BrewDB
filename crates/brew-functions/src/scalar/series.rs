@@ -11,6 +11,6 @@ pub fn moment_steps(
         start,
         end,
         interval,
-        crate::scalar::datetime::shifted_stamp,
+        crate::scalar::date_time::shifted_stamp,
     )
 }

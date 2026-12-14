@@ -196,7 +196,7 @@ impl<'a> Binder<'a> {
         };
         if let Some(proc) = series
             && !ENGINE_SERIES.contains(&proc.src)
-            && let Some(array) = brew_functions::kernels::pgproc::rows_of(proc.src)
+            && let Some(array) = brew_functions::kernels::pg_proc::rows_of(proc.src)
             && let Some(returns) = brew_pgtypes::logical_type(proc.result)
         {
             let list = self.pgproc_kernel(array, &bound, LogicalType::List(Box::new(returns)))?;

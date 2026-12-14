@@ -23,8 +23,8 @@ use brew_common::{
     RowComparisons, RowNulls, Semantics, Session, SqlState, StateKey, TypeNames, UnknownTypes,
     Value, is_clustering_setting, looks_like_rule, rule_names,
 };
-use brew_functions::kernels::pgjson::JsonSet;
-use brew_functions::kernels::pgregexp::Function;
+use brew_functions::kernels::pg_json::JsonSet;
+use brew_functions::kernels::pg_regexp::Function;
 use brew_functions::{FunctionKind, kind_of, part_type, resolve};
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
@@ -205,7 +205,7 @@ impl Binder<'_> {
                 .with_span(self.current_span));
         }
         let Some(proc) = brew_pgtypes::cast_function(source, target)
-            .filter(|proc| brew_functions::kernels::pgproc::cast(proc.src))
+            .filter(|proc| brew_functions::kernels::pg_proc::cast(proc.src))
         else {
             return Ok(None);
         };
@@ -3633,7 +3633,7 @@ impl Binder<'_> {
             bound[at] = self.add_constant(Value::Varchar(sort_modifier(&modifier)?.to_string()));
             let ty = self.plan().expr_type(bound[at - 1]).clone();
             width = width
-                .zip(brew_functions::common::sortkey::fixed_width(&ty))
+                .zip(brew_functions::common::sort_key::fixed_width(&ty))
                 .map(|(sum, one)| sum + one);
             fields.push(Field::new(format!("k{}", at / 2), ty));
         }
@@ -6029,7 +6029,7 @@ const STRICT_MATH: &[&str] = &[
 
 /// Whether any operand calls a non-immutable function according to its retained descriptor.
 pub(crate) fn volatile(plan: &Plan, expr: ExprRef) -> bool {
-    brew_functions::evaluation::volatile(plan, expr)
+    brew_functions::kernels::evaluation::volatile(plan, expr)
 }
 
 /// The names that read one part of a date, and the part each one reads.

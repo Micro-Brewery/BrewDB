@@ -1199,8 +1199,8 @@ pub fn hoist(name: &str, literals: &[Option<Value>]) -> Option<Hoisted> {
     if regexp::is_regexp(name) {
         return regexp::hoist(name, literals).map(|call| Hoisted::Regexp(Box::new(call)));
     }
-    if crate::scalar::pgregexp::is_pg_regexp(name) {
-        return crate::scalar::pgregexp::hoist(name, literals)
+    if crate::scalar::pg_regexp::is_pg_regexp(name) {
+        return crate::scalar::pg_regexp::hoist(name, literals)
             .map(|call| Hoisted::PgRegexp(Box::new(call)));
     }
     let [_, Some(Value::Varchar(spelling))] = literals else {
@@ -1832,10 +1832,10 @@ pub fn value(name: &str, args: &[Value], _returns: &LogicalType) -> Result<Value
     if let Some(value) = text::postgres(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::scalar::pginput::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_input::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::scalar::pgregexp::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_regexp::call(name, args)? {
         return Ok(value);
     }
     if let Some(value) = split::before_nulls(name, args) {
@@ -2039,8 +2039,14 @@ fn specialized<V: AsRef<Vector>>(
     if regexp::is_regexp(name) {
         return regexp::vectorized(name, hoisted.regexp(), args, returns, rows);
     }
-    if crate::scalar::pgregexp::is_pg_regexp(name) {
-        return crate::scalar::pgregexp::vectorized(name, hoisted.pg_regexp(), args, returns, rows);
+    if crate::scalar::pg_regexp::is_pg_regexp(name) {
+        return crate::scalar::pg_regexp::vectorized(
+            name,
+            hoisted.pg_regexp(),
+            args,
+            returns,
+            rows,
+        );
     }
     if matches!(name, "substring" | "substr") {
         return substring_of(args, returns, rows);

@@ -1,9 +1,5 @@
-//! Compatibility catalog and overload facade for the migrating function families.
-//!
-//! Numeric, text, temporal, JSON and context definitions are owned by brew-functions-scalar.
-//! Nested and aggregate definitions are owned by their respective function crates.
-//! Dedicated window definitions and computation are owned by brew-functions-window.
-//! SQL-specific literal typing stays with the binder; no computation depends on this facade.
+//! SQL signatures and overload resolution across builtin function families.
+//! The binder handles literal typing before resolving a call.
 
 pub use crate::scalar::family_signature::json_text_at;
 use crate::scalar::family_signature::{
@@ -98,7 +94,7 @@ impl Fixed {
 ///
 /// `OneOf` is the range with a hole in it. `make_date` takes one argument or three and not two, and
 /// a range that accepted two would bind a call DuckDB refuses and then have nothing to compute.
-use crate::registry::Arity;
+use super::Arity;
 
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -1056,7 +1052,7 @@ pub struct FunctionRow {
 ///
 /// Rows come out in the order the table is written in, which is by family. The caller sorts.
 ///
-/// [`resolve`]: crate::signature::resolve
+/// [`resolve`]: crate::registry::signature::resolve
 #[must_use]
 pub fn function_rows() -> Vec<FunctionRow> {
     let mut rows = Vec::new();

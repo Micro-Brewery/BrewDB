@@ -1,14 +1,14 @@
 //! What `duckdb_functions()` says about each function this engine knows.
 //!
 //! Twenty one columns and one row per name per argument count, over the scalar and aggregate names
-//! in [`crate::signature`] and the table functions in [`crate::table`]. It is the same kind of table
+//! in [`crate::registry::signature`] and the table functions in [`crate::table`]. It is the same kind of table
 //! as `duckdb_types()`: a client reads it to find out what the engine supports, so it lists what the
 //! engine has rather than what the pinned binary has.
 //!
 //! # An overload here is a name and a count, not a name and a pair of types
 //!
 //! This is the one place where brew's table and upstream's are shaped differently rather than just
-//! different lengths, and it follows from a decision [`crate::signature`] made first. That table
+//! different lengths, and it follows from a decision [`crate::registry::signature`] made first. That table
 //! resolves by shape: `+` is one entry saying both arguments promote and the result is what they
 //! promote to. Upstream carries an entry per pair of argument types, because it carries an
 //! implementation per pair, so it reports 44 rows for `+` naming concrete types where this reports
@@ -47,7 +47,7 @@
 
 use brew_common::{Field, LogicalType};
 
-use crate::signature::{FunctionKind, FunctionRow, function_rows};
+use crate::registry::signature::{FunctionKind, FunctionRow, function_rows};
 
 /// What one row of `duckdb_functions()` says, before it is turned into values.
 #[derive(Debug, Clone, PartialEq, Eq)]

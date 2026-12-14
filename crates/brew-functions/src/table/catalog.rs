@@ -1,6 +1,6 @@
 //! Render the overloads registered in the statement's immutable function view.
 use super::TableDeclaration;
-use crate::functioncatalog::{FunctionEntry, positional};
+use crate::catalog::functions::{FunctionEntry, positional};
 use brew_common::LogicalType;
 use brew_storage::system_table::TableFunctionMetadata;
 

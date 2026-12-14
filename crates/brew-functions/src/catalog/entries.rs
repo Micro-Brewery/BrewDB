@@ -3,7 +3,7 @@
 //! `duckdb_databases()`, `duckdb_schemas()`, `duckdb_tables()`, `duckdb_views()` and
 //! `duckdb_columns()`. Only the columns are here, because unlike the other metadata tables the rows
 //! are not a fact about the binary. They are whatever is in the catalog, so they are built in
-//! `brew_exec` where the catalog is in reach and this crate is only the half both ends agree on.
+//! `brew_system_tables` where the catalog is in reach and this crate is only the half both ends agree on.
 //!
 //! # Every one of these tables has an oid column and brew fills them in
 //!
@@ -285,7 +285,7 @@ pub fn column_fields() -> Vec<Field> {
     ]
 }
 
-/// The canonical name of a type, which is what [`crate::typecatalog::type_oid`] is keyed by.
+/// The canonical name of a type, which is what [`crate::catalog::types::type_oid`] is keyed by.
 ///
 /// The type written out, minus whatever modifiers it carries. `DECIMAL(9,2)` and `DECIMAL(38,10)`
 /// are both the same type as far as `data_type_id` is concerned, and so are a list of integers and a

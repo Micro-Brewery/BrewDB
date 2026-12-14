@@ -6,6 +6,7 @@ mod declaration;
 mod expression;
 mod factory;
 pub(crate) mod overload;
+pub mod signature;
 
 pub use declaration::{
     Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,

@@ -91,7 +91,7 @@ fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> R
 
 #[test]
 fn file_aliases_and_options_come_from_the_selected_reader() {
-    let entries = brew_functions::functioncatalog::function_entries_with(&tables());
+    let entries = brew_functions::catalog::functions::function_entries_with(&tables());
     let first_arguments = |name: &str| {
         entries
             .iter()

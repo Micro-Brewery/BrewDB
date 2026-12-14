@@ -82,7 +82,7 @@ impl ScalarFunctionFactory for JsonDefinition {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()
             || (!crate::scalar::json::BUILDERS.contains(&self.name)
-                && self.name != crate::scalar::pgjsonbuild::TIME)
+                && self.name != crate::scalar::pg_json_build::TIME)
         {
             return Ok(None);
         }
@@ -95,17 +95,17 @@ impl JsonFunction {
         if let Some(value) = crate::scalar::json::call(self.name, args, &self.returns)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjson::call(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_json::call(self.name, args)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjsonbsubs::call(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_jsonb_subscript::call(self.name, args)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjsonbuild::writer(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_json_build::writer(self.name, args)? {
             return Ok(value);
         }
-        if self.name == crate::scalar::pgjsonbuild::TIME {
-            return crate::scalar::pgjsonbuild::time(args, self.zone);
+        if self.name == crate::scalar::pg_json_build::TIME {
+            return crate::scalar::pg_json_build::time(args, self.zone);
         }
         Err(Error::internal(format!("unrecognized JSON definition {}", self.name)))
     }
@@ -155,7 +155,7 @@ impl ScalarFunction for JsonFunction {
     }
     fn builtin_lowering(&self) -> Option<&str> {
         (!crate::scalar::json::BUILDERS.contains(&self.name)
-            && self.name != crate::scalar::pgjsonbuild::TIME)
+            && self.name != crate::scalar::pg_json_build::TIME)
             .then_some(self.name)
     }
     fn supports_compiled_vcall(&self) -> bool {

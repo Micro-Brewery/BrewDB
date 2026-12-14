@@ -5,7 +5,7 @@ use crate::common::{
     number::{approximate, beyond, digits, fit, integral, pow10, rescale},
     shape::{first, identity, nulls_of, single},
 };
-use crate::scalar::{bits, bitstring, math, pgmath};
+use crate::scalar::{bit_string, bits, math, pg_math};
 use brew_common::{Error, LogicalType, Result, SqlState, Value, bignum};
 use brew_expr::function::Written;
 use brew_vector::{Data, Form, Validity, Vector};
@@ -1323,7 +1323,7 @@ pub fn unary_data<A: Fn(usize) -> usize>(
             sign_of(name, data, at, base, rows, returns, arg)
         }
         "~" | "bit_count" => bits_of(name == "~", data, at, &base, rows, returns),
-        _ => match name.strip_prefix("__brew_pgproc_").and_then(pgmath::float_unary) {
+        _ => match name.strip_prefix("__brew_pgproc_").and_then(pg_math::float_unary) {
             Some(body) => math::over_float(body, data, at, base, rows, returns),
             None => math::vectorized(name, data, at, base, rows, returns),
         },
@@ -1341,10 +1341,10 @@ pub fn row(
         return Ok(Value::Null);
     }
     if let Some(src) = name.strip_prefix("__brew_pgproc_") {
-        if let Some(v) = pgmath::call(src, args).map_err(Error::unplaced)? {
+        if let Some(v) = pg_math::call(src, args).map_err(Error::unplaced)? {
             return Ok(v);
         }
-        if let Some(v) = crate::scalar::pgcodec::call(src, args).map_err(Error::unplaced)? {
+        if let Some(v) = crate::scalar::pg_codec::call(src, args).map_err(Error::unplaced)? {
             return Ok(v);
         }
     }
@@ -1371,7 +1371,7 @@ pub fn value(
             row(if subtract { "-" } else { "+" }, &[one, other], returns, written)
         })());
     }
-    if let Some(v) = bitstring::value(name, args) {
+    if let Some(v) = bit_string::value(name, args) {
         return Some(v);
     }
     if let Some(v) = math::value(name, args, returns) {

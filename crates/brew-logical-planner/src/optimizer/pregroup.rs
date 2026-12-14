@@ -69,7 +69,7 @@ use crate::plan::{
 };
 use brew_common::rules::Rule;
 use brew_common::{LogicalType, Result};
-use brew_functions::signature;
+use brew_functions::registry::signature;
 
 use crate::optimizer::eager::rebind;
 use crate::optimizer::estimate::{self, Facts};

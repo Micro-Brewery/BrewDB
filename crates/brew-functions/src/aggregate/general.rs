@@ -22,20 +22,20 @@ use brew_pgtypes::Numeric;
 use crate::aggregate::aggregate::Accumulator;
 use crate::aggregate::aggregate::export::Merge;
 use crate::aggregate::arg_extreme::{ArgExtreme, Key};
-use crate::aggregate::bitstring::Gathered;
+use crate::aggregate::bit_string::Gathered;
 use crate::aggregate::digest::Digest;
 use crate::aggregate::hash::Sketch;
 use crate::aggregate::histogram::Binned;
 use crate::aggregate::lttb::{Plot, Points};
-use crate::aggregate::pgorderedset::OrderedSet;
-use crate::aggregate::pgregression::FloatPairs;
-use crate::aggregate::pgstringagg::Delimited;
-use crate::aggregate::pgvariance::{ExactSpread, FloatSpread};
+use crate::aggregate::pg_ordered_set::OrderedSet;
+use crate::aggregate::pg_regression::FloatPairs;
+use crate::aggregate::pg_string_agg::Delimited;
+use crate::aggregate::pg_variance::{ExactSpread, FloatSpread};
 use crate::aggregate::quantile::{self, Column, Held, Holistic, Sample};
 use crate::aggregate::statistics::{Moment, Paired, Pairing, Powers};
 use crate::aggregate::tally::Tally;
 use crate::aggregate::timed::Timed;
-use crate::aggregate::topk::TopK;
+use crate::aggregate::top_k::TopK;
 use crate::common::compare::order_with_nulls;
 use crate::common::number::{approximate, fit, integral};
 
@@ -66,7 +66,7 @@ pub(crate) enum General {
     /// `min` and `max` over an `ENUM`, which keep the place of the label rather than the label,
     /// since an enum is ordered by where its labels were declared.
     Placed { held: Option<usize>, least: bool, returns: LogicalType },
-    /// `bitstring_agg`, in [`crate::aggregate::bitstring`].
+    /// `bitstring_agg`, in [`crate::aggregate::bit_string`].
     Gathered(Gathered),
     /// `approx_count_distinct`, in [`crate::aggregate::hash`].
     Sketched(Sketch),
@@ -102,13 +102,13 @@ pub(crate) enum General {
     Sampled { sample: Box<Sample>, fraction: Option<Box<Value>>, returns: LogicalType },
     /// `approx_quantile`, which keeps a t-digest of the values.
     Digested { digest: Box<Digest>, fraction: Option<Box<Value>>, returns: LogicalType },
-    /// `approx_top_k`, which watches the most counted values, in [`crate::aggregate::topk`].
+    /// `approx_top_k`, which watches the most counted values, in [`crate::aggregate::top_k`].
     Top { top: Box<TopK>, element: LogicalType },
     /// `lttb`, which holds every point and thins them when the answer is asked for, in
     /// [`crate::aggregate::lttb`].
     Plotted { plot: Box<Plot>, returns: LogicalType },
     /// PostgreSQL's ordered-set and hypothetical-set aggregates, `percentile_cont(0.5) WITHIN
-    /// GROUP (ORDER BY x)` and `rank(3) WITHIN GROUP (ORDER BY x)`, in [`crate::aggregate::pgorderedset`].
+    /// GROUP (ORDER BY x)` and `rank(3) WITHIN GROUP (ORDER BY x)`, in [`crate::aggregate::pg_ordered_set`].
     Set(Box<OrderedSet>),
     /// The `arg_min` and `arg_max` spellings, which keep the row with the least or greatest key,
     /// or the best `n` of them when the call passes a count, and answer in [`crate::aggregate::arg_extreme`].
@@ -117,14 +117,14 @@ pub(crate) enum General {
     Paired(Paired),
     /// `skewness`, `kurtosis` and `kurtosis_pop`, in [`crate::aggregate::statistics`].
     Powers(Powers),
-    /// The variance family of a PostgreSQL session over an exact type, in [`crate::aggregate::pgvariance`].
+    /// The variance family of a PostgreSQL session over an exact type, in [`crate::aggregate::pg_variance`].
     ExactSpread(Box<ExactSpread>),
-    /// The variance family of a PostgreSQL session over a double, in [`crate::aggregate::pgvariance`].
+    /// The variance family of a PostgreSQL session over a double, in [`crate::aggregate::pg_variance`].
     FloatSpread(FloatSpread),
     /// `corr`, the covariances and the `regr_*` family of a PostgreSQL session, in
-    /// [`crate::aggregate::pgregression`].
+    /// [`crate::aggregate::pg_regression`].
     FloatPairs(FloatPairs),
-    /// `string_agg` of a PostgreSQL session, in [`crate::aggregate::pgstringagg`].
+    /// `string_agg` of a PostgreSQL session, in [`crate::aggregate::pg_string_agg`].
     Delimited(Delimited),
     /// `fsum` and `favg`, a sum with Kahan's running error, in the pin's steps.
     Kahan { value: f64, err: f64, count: u64, average: bool },

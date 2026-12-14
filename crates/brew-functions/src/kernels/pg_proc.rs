@@ -9,8 +9,8 @@
 use brew_common::{LogicalType, Result, Value};
 
 use crate::kernels::{
-    pgarray, pgdatetime, pgformattype, pgjsonbuild, pgjsonfuncs, pgmath, pgnormalize, pgregression,
-    pgseries, pgstring, pgunicode, pgvariance, pgwindow,
+    pg_array, pg_date_time, pg_format_type, pg_json_build, pg_json_functions, pg_math,
+    pg_normalize, pg_regression, pg_series, pg_string, pg_unicode, pg_variance, pg_window,
 };
 
 /// The prefix of the name of a kernel of a C function.
@@ -18,60 +18,60 @@ pub const PREFIX: &str = "__brew_pgproc_";
 
 /// The C functions of each module of kernels, sorted.
 const SOURCES: [&[&str]; 14] = [
-    pgmath::SOURCES,
-    crate::scalar::pgcodec::SOURCES,
-    pgvariance::SOURCES,
-    pgregression::SOURCES,
-    pgdatetime::SOURCES,
-    pgstring::SOURCES,
-    pgnormalize::SOURCES,
-    pgunicode::SOURCES,
-    pgarray::SOURCES,
-    pgformattype::SOURCES,
-    pgseries::SOURCES,
-    pgwindow::SOURCES,
-    pgjsonbuild::SOURCES,
-    pgjsonfuncs::SOURCES,
+    pg_math::SOURCES,
+    crate::scalar::pg_codec::SOURCES,
+    pg_variance::SOURCES,
+    pg_regression::SOURCES,
+    pg_date_time::SOURCES,
+    pg_string::SOURCES,
+    pg_normalize::SOURCES,
+    pg_unicode::SOURCES,
+    pg_array::SOURCES,
+    pg_format_type::SOURCES,
+    pg_series::SOURCES,
+    pg_window::SOURCES,
+    pg_json_build::SOURCES,
+    pg_json_functions::SOURCES,
 ];
 
 /// The C functions of each module that are not strict, as `proisstrict` has them.
 const NULLS: [&[&str]; 6] = [
-    pgstring::NULLS,
-    pgarray::NULLS,
-    pgformattype::NULLS,
-    pgwindow::NULLS,
-    pgjsonbuild::NULLS,
-    pgjsonfuncs::NULLS,
+    pg_string::NULLS,
+    pg_array::NULLS,
+    pg_format_type::NULLS,
+    pg_window::NULLS,
+    pg_json_build::NULLS,
+    pg_json_functions::NULLS,
 ];
 
 /// Whether the kernel of the C function `src` writes the elements of its first argument, an
 /// array, which it then takes with each element as text by the output function of its type.
 pub fn outputs(src: &str) -> bool {
-    pgarray::OUTPUTS.contains(&src)
+    pg_array::OUTPUTS.contains(&src)
 }
 
 /// Whether the kernel of the C function `src` takes each argument of a polymorphic type, `record`
 /// or `any` as its JSON text, which the binder writes by the rules of `datum_to_json_internal`.
 pub fn datums(src: &str) -> bool {
-    pgjsonbuild::DATUMS.contains(&src)
+    pg_json_build::DATUMS.contains(&src)
 }
 
 /// Whether the kernel of the C function `src` takes the OID of the collation of the call as one
 /// more argument, a `BIGINT`, after the declared ones.
 pub fn collated(src: &str) -> bool {
-    pgunicode::COLLATED.contains(&src)
+    pg_unicode::COLLATED.contains(&src)
 }
 
 /// Whether an operator whose function is the C function `src` is the kernel of the function,
 /// because the operator of the engine with the same name answers in another way.
 pub fn operator(src: &str) -> bool {
-    pgmath::OPERATORS.contains(&src) || pgjsonfuncs::OPERATORS.contains(&src)
+    pg_math::OPERATORS.contains(&src) || pg_json_functions::OPERATORS.contains(&src)
 }
 
 /// Whether a cast whose function is the C function `src` is the kernel of the function, because
 /// the cast of the engine answers in another way.
 pub fn cast(src: &str) -> bool {
-    pgjsonfuncs::CASTS.binary_search(&src).is_ok()
+    pg_json_functions::CASTS.binary_search(&src).is_ok()
 }
 
 /// Whether the C function `src` has a kernel.
@@ -88,15 +88,15 @@ fn sees_nulls(src: &str) -> bool {
 /// Whether the kernel `name` is of a volatile C function, whose value the arguments do not decide,
 /// so that a plan does not fold it or copy it.
 pub fn volatile(name: &str) -> bool {
-    name.strip_prefix(PREFIX).is_some_and(|src| pgarray::VOLATILE.contains(&src))
+    name.strip_prefix(PREFIX).is_some_and(|src| pg_array::VOLATILE.contains(&src))
 }
 
 /// The C function with a kernel that gives as an array the rows of the C function `src`, which
 /// returns a set. A call of `src` is an unnest of that array.
 pub fn rows_of(src: &str) -> Option<&'static str> {
-    pgstring::ROWS
+    pg_string::ROWS
         .iter()
-        .chain(pgseries::ROWS)
+        .chain(pg_series::ROWS)
         .find(|(rows, _)| *rows == src)
         .map(|&(_, array)| array)
 }
@@ -116,46 +116,46 @@ pub(crate) fn call(name: &str, args: &[Value], returns: &LogicalType) -> Result<
 /// The value of the kernel of the C function `src` over `args`, which are not null where the
 /// function is strict.
 fn kernel(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Value>> {
-    if let Some(value) = pgmath::call(src, args)? {
+    if let Some(value) = pg_math::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = crate::scalar::pgcodec::call(src, args)? {
+    if let Some(value) = crate::scalar::pg_codec::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgdatetime::call(src, args)? {
+    if let Some(value) = pg_date_time::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgstring::call(src, args)? {
+    if let Some(value) = pg_string::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgnormalize::call(src, args)? {
+    if let Some(value) = pg_normalize::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgunicode::call(src, args)? {
+    if let Some(value) = pg_unicode::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgformattype::call(src, args)? {
+    if let Some(value) = pg_format_type::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgvariance::call(src, args)? {
+    if let Some(value) = pg_variance::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgregression::call(src, args)? {
+    if let Some(value) = pg_regression::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgseries::call(src, args)? {
+    if let Some(value) = pg_series::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgwindow::call(src, args)? {
+    if let Some(value) = pg_window::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgjsonbuild::call(src, args)? {
+    if let Some(value) = pg_json_build::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pgjsonfuncs::call(src, args)? {
+    if let Some(value) = pg_json_functions::call(src, args)? {
         return Ok(Some(value));
     }
-    pgarray::proc_call(src, args, returns)
+    pg_array::proc_call(src, args, returns)
 }
 
 #[cfg(test)]
@@ -171,14 +171,14 @@ mod tests {
 
     #[test]
     fn a_function_that_takes_json_text_has_a_kernel() {
-        for src in pgjsonbuild::DATUMS {
+        for src in pg_json_build::DATUMS {
             assert!(has(src), "{src}");
         }
     }
 
     #[test]
     fn an_operator_that_is_a_kernel_has_one() {
-        for src in pgmath::OPERATORS {
+        for src in pg_math::OPERATORS {
             assert!(has(src), "{src}");
         }
     }

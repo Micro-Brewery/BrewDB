@@ -24,7 +24,7 @@ use brew_common::{Error, LogicalType, Result, SqlState, Value};
 use brew_vector::{Data, Vector};
 
 use crate::common::batch::{finish, over_valid};
-use crate::scalar::pgunicode;
+use crate::scalar::pg_unicode;
 use crate::scalar::shape::nulls_of;
 
 /// One of the calls of this module.
@@ -396,7 +396,7 @@ impl Call {
             return Err(error.unplaced());
         }
         // `pg_regcomp` takes the locale of the collation before it reads the pattern.
-        let ctype = pgunicode::ctype(collation)?;
+        let ctype = pg_unicode::ctype(collation)?;
         let regex = Regex::postgres(pattern, flags, ctype).map_err(Error::unplaced)?;
         Ok(Self {
             pattern: pattern.to_owned(),

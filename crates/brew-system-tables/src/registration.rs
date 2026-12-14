@@ -6,7 +6,7 @@ use super::{
 use crate::fields::*;
 use brew_catalog::Catalog;
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_functions::entrycatalog::*;
+use brew_functions::catalog::entries::*;
 use brew_functions::registry::FunctionRegistry;
 use brew_functions::table::{
     Columns, Describe, ResolvedTable, SystemInput, TableDeclaration, TableExecution, TableFunction,

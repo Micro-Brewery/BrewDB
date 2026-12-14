@@ -28,7 +28,7 @@ The compiled single-row vcall ABI and builtin lowering tags are unchanged. The r
 
 ## Common expression semantics
 
-`brew-expr/src/function/evaluation.rs` evaluates bound expressions through `ExprAccess`; it imports no Plan or concrete builtin library. Its statically dispatched `ConstantSemantics` provider supplies casts, comparisons, conjunctions and unmigrated builtin calls. `brew-functions::evaluation` provides those builtin computations below Plan. Retained registered calls use their own descriptors and implementation leases.
+`brew-expr/src/function/evaluation.rs` evaluates bound expressions through `ExprAccess`; it imports no Plan or concrete builtin library. Its statically dispatched `ConstantSemantics` provider supplies casts, comparisons, conjunctions and unmigrated builtin calls. `brew_functions::kernels::evaluation` provides those builtin computations below Plan. Retained registered calls use their own descriptors and implementation leases.
 
 The binder retains relational traversal and PostgreSQL eager planning-error policy. The optimizer calls the shared value evaluator and may abandon a failed optional fold; binder consumers that require a value still report the error. CASE selection, TRY's caught errors, lambda scope, enum/type-aware calls, time-zone refusal and generated-column deferral keep their existing behavior. The plan adapter's value reads continue to honor prepared parameter tracking.
 

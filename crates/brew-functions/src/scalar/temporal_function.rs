@@ -17,7 +17,7 @@ struct TemporalFunction {
 }
 fn uses_session_zone(name: &str, signature: &Signature) -> bool {
     matches!(name, "timezone" | "make_timestamptz")
-        || crate::scalar::pgformat::formats(name)
+        || crate::scalar::pg_format::formats(name)
         || signature.returns == LogicalType::TimestampTz
         || signature.arguments.contains(&LogicalType::TimestampTz)
 }
