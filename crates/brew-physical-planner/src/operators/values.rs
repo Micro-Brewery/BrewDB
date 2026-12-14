@@ -27,14 +27,11 @@ pub struct Values {
     pub provided: Properties,
 }
 
-impl PhysicalOperator for Values {
-    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
-        Ok(crate::ExecutionCapabilities::SOURCE)
-    }
-
-    fn create_state<'q>(
-        self: Arc<Self>,
+impl Values {
+    fn evaluate_rows<'q>(
+        &self,
         ctx: &crate::PrepareContext<'_, '_>,
+        cancel: &brew_common::Cancel,
     ) -> Result<crate::OperatorStates<'q>> {
         let one = Chunk::with_rows(Vec::new(), 1)?;
         let source = Schema::empty();
@@ -42,7 +39,10 @@ impl PhysicalOperator for Values {
         let zone = ctx.session.session_time_zone();
         let rows = self.rows.len as usize;
         let mut chunks = Vec::with_capacity(rows.div_ceil(VECTOR_SIZE));
+        // row at a time: each VALUES cell owns a different expression, including
+        // volatile calls. Evaluate in SQL row order before packing each column.
         for start in (0..rows).step_by(VECTOR_SIZE) {
+            cancel.check()?;
             let len = (rows - start).min(VECTOR_SIZE);
             let mut columns = vec![Vec::with_capacity(len); types.len()];
             for row in start..start + len {
@@ -62,6 +62,28 @@ impl PhysicalOperator for Values {
         }
         Ok(crate::OperatorStates::source(Arc::new(LiteralRows::new(chunks))))
     }
+}
+
+impl PhysicalOperator for Values {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::SOURCE)
+    }
+
+    fn create_state<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_, '_>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        self.evaluate_rows(ctx, &brew_common::Cancel::new())
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        self.evaluate_rows(ctx, resources.cancel)
+    }
+
     fn reads_storage(&self) -> bool {
         false
     }
