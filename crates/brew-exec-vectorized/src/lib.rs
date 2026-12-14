@@ -13,7 +13,6 @@ mod build;
 mod join;
 pub mod lowerer;
 mod query;
-mod register;
 mod scan;
 pub mod scan_driver;
 mod schema;
@@ -21,6 +20,7 @@ mod schema;
 #[cfg(test)]
 mod tests;
 
+pub use brew_physical_planner::registries;
 pub use brew_physical_planner::{Prepared, Scratch, evaluate, evaluate_all, written};
 pub use build::{
     BuildContext, ExplainMetadata, Handoff, TableResolver, TopCut, build, build_cut_into,
@@ -29,6 +29,5 @@ pub use build::{
 };
 pub use lowerer::{LoweredStage, ScanLowerer, VectorizedLowerer, VectorizedOperatorLowerer};
 pub use query::Query;
-pub use register::registries;
 pub use scan_driver::{VectorizedScanDriver, scan_driver};
 pub use schema::Schema;

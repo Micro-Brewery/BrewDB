@@ -158,6 +158,10 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     fn source_name(&self) -> Option<&str> {
         None
     }
+    /// Label for a selected execution kernel in the operator report.
+    fn execution_name(&self) -> &str {
+        self.name()
+    }
     /// Diagnostic name of this operator.
     fn name(&self) -> &str;
     /// Child node indices, in semantic input order.

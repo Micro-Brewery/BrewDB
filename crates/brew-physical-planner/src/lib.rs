@@ -21,7 +21,9 @@ pub mod expr;
 pub mod operators;
 pub mod plan;
 pub mod planner;
+mod register;
 pub mod scan_driver;
+pub use register::registries;
 
 #[cfg(test)]
 #[path = "../tests/physical_plan.rs"]

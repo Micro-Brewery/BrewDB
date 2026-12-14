@@ -34,7 +34,26 @@ pub struct Explain {
     pub provided: Properties,
 }
 
+impl Explain {
+    /// Whether to execute the child once and report its measurements.
+    #[must_use]
+    pub fn measures_input(&self) -> bool {
+        self.postgres.map_or(self.analyze, |opts| opts.analyze)
+    }
+}
+
 impl PhysicalOperator for Explain {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        if self.codegen {
+            return Err(Error::not_implemented("EXPLAIN (CODEGEN) requires the compiled engine"));
+        }
+        Ok(if self.measures_input() {
+            crate::ExecutionCapabilities::BREAKER
+        } else {
+            crate::ExecutionCapabilities::STATIC
+        })
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_explain(self);
     }

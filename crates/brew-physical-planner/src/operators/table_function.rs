@@ -1,5 +1,7 @@
 //! Session-dependent table scan expressions and lateral table-function operator.
 
+use super::runtime::{jsonwalk::LateralJson, lateral::LateralSeries, unnest::LateralUnnest};
+use brew_functions::table::TableExecution;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
@@ -16,7 +18,7 @@ pub struct TableFunction {
     /// Canonical lowercase function name token.
     pub function: StrRef,
     /// Implementation chosen at binding.
-    pub execution: brew_functions::table::TableExecution,
+    pub execution: TableExecution,
     /// Human-readable function name for EXPLAIN and diagnostics.
     pub function_name: String,
     /// Positional argument expressions slice.
@@ -43,7 +45,7 @@ pub struct LateralFunction {
     /// Canonical lowercase function name token.
     pub function: StrRef,
     /// Implementation chosen at binding.
-    pub execution: brew_functions::table::TableExecution,
+    pub execution: TableExecution,
     /// Human-readable function name for EXPLAIN.
     pub function_name: String,
     /// Positional argument expressions slice.
@@ -65,6 +67,80 @@ pub struct LateralFunction {
 }
 
 impl PhysicalOperator for LateralFunction {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        match self.execution {
+            TableExecution::ExpandList
+            | TableExecution::JsonWalk { .. }
+            | TableExecution::Series(_) => Ok(crate::ExecutionCapabilities::STREAM),
+            _ => Err(Error::internal("unexpected execution for lateral function")),
+        }
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let plan = ctx.plan;
+        let input = ctx.input(0)?;
+        let args = self
+            .exprs
+            .get(..self.args.len as usize)
+            .ok_or_else(|| Error::internal("invalid lateral argument count"))?;
+        let (stream, schema): (Arc<dyn brew_pipeline::GlobalOperatorState>, Schema) =
+            match self.execution {
+                TableExecution::ExpandList => {
+                    let op = LateralUnnest::new(
+                        plan,
+                        input,
+                        self.index,
+                        args,
+                        self.columns,
+                        self.ordinality,
+                        resources.cancel,
+                    )?
+                    .in_session(ctx.session);
+                    let schema = op.schema().clone();
+                    (Arc::new(op), schema)
+                }
+                TableExecution::JsonWalk { recursive } => {
+                    let op = LateralJson::new(
+                        plan,
+                        input,
+                        self.index,
+                        (&self.function_name, recursive),
+                        args,
+                        self.columns,
+                        self.ordinality,
+                        resources.cancel,
+                    )?
+                    .in_session(ctx.session);
+                    let schema = op.schema().clone();
+                    (Arc::new(op), schema)
+                }
+                TableExecution::Series(spec) => {
+                    let op = LateralSeries::new(
+                        plan,
+                        input,
+                        self.index,
+                        spec,
+                        args,
+                        self.columns,
+                        self.ordinality,
+                        resources.cancel,
+                    )?
+                    .in_session(ctx.session);
+                    let schema = op.schema().clone();
+                    (Arc::new(op), schema)
+                }
+                _ => return Err(Error::internal("unexpected execution for lateral function")),
+            };
+        if schema != self.output {
+            return Err(Error::internal("lateral function layout disagrees with plan"));
+        }
+        Ok(crate::OperatorStates::stream(stream))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_lateral_function(self);
     }
@@ -75,6 +151,19 @@ impl PhysicalOperator for LateralFunction {
 
     fn name(&self) -> &str {
         "LateralFunction"
+    }
+
+    fn execution_name(&self) -> &str {
+        match self.execution {
+            TableExecution::ExpandList => "Unnest",
+            TableExecution::JsonWalk { .. } => "JsonWalk",
+            TableExecution::Series(_) => "Series",
+            _ => self.name(),
+        }
+    }
+
+    fn source_name(&self) -> Option<&str> {
+        (self.execution != TableExecution::ExpandList).then_some(&self.function_name)
     }
 
     fn explain_detail(&self) -> Option<String> {

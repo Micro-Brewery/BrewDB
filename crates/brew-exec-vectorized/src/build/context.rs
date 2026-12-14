@@ -2,34 +2,8 @@
 
 use brew_common::metrics::Report;
 use brew_common::seam::Settings;
-use brew_logical_planner::optimizer::pass::Context as OptimizerContext;
+pub use brew_physical_planner::operators::runtime::explain::ExplainMetadata;
 use brew_storage::TableResolver;
-
-/// Read-only planning phase timings and optimizer context passed to `physical::Explain`.
-#[derive(Debug, Clone, Copy)]
-pub struct ExplainMetadata<'a> {
-    /// Optimizer pass context holding cardinality facts and pass decisions.
-    pub context: &'a OptimizerContext,
-    /// Parse phase duration in nanoseconds.
-    pub parse_ns: u64,
-    /// Bind phase duration in nanoseconds.
-    pub bind_ns: u64,
-    /// Rewrite phase duration in nanoseconds.
-    pub rewrite_ns: u64,
-    /// Optimize phase duration in nanoseconds.
-    pub optimize_ns: u64,
-}
-
-impl ExplainMetadata<'_> {
-    /// Total planning duration across parse, bind, rewrite, and optimize phases.
-    #[must_use]
-    pub const fn planning_ns(&self) -> u64 {
-        self.parse_ns
-            .saturating_add(self.bind_ns)
-            .saturating_add(self.rewrite_ns)
-            .saturating_add(self.optimize_ns)
-    }
-}
 
 /// Execution-time context passed to [`super::build_with_context`] when lowering a logical/physical
 /// plan into vectorized pipelines.

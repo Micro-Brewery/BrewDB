@@ -23,8 +23,8 @@ use brew_vector::selection::Selection;
 use brew_vector::vector::NO_ROW;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::{Prepared, Scratch};
 
 /// One `unnest` of one or more lists per input row, with the input row beside every element.
 #[derive(Debug)]
@@ -81,13 +81,12 @@ impl LateralUnnest {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        args: Slice,
+        exprs: &[ExprRef],
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
     ) -> Result<Self> {
         let fields = plan.field_list(columns).to_vec();
-        let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
         if fields.len() != exprs.len() + usize::from(ordinality) {
             return Err(Error::internal(format!(
                 "unnest() of {} lists with {} columns",
@@ -99,7 +98,7 @@ impl LateralUnnest {
         let produced = Schema::numbered(fields, index);
         let schema = Schema::concat(input, &produced);
         Ok(Self {
-            args: Prepared::new(plan, &exprs, input)?,
+            args: Prepared::new(plan, exprs, input)?,
             elements,
             schema,
             ordinality,

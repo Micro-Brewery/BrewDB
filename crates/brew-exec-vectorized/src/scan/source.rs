@@ -41,7 +41,6 @@ use brew_storage::table_scanner::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
-use crate::register::compaction;
 use crate::schema::Schema;
 use brew_physical_planner::evaluate_all_in_time_zone;
 use brew_physical_planner::operators::runtime::cutoff::{Cutoff, Through};
@@ -49,6 +48,7 @@ use brew_physical_planner::operators::runtime::join::sideways::{Domain, Keys, Si
 use brew_physical_planner::operators::runtime::{Across, hash};
 use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{later_passes, marking_pays};
+use brew_pipeline::compaction_registry as compaction;
 
 /// One morsel per position, handed to whoever asks first.
 ///

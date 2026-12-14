@@ -22,6 +22,9 @@ impl ExecutionCapabilities {
     /// A marker whose work is already performed by its input.
     pub const PASS_THROUGH: Self = Self(8);
 
+    /// Format a plan without opening or executing its child.
+    pub const STATIC: Self = Self(16);
+
     /// A unary sink whose finalized output starts a dependent pipeline.
     pub const BREAKER: Self = Self(Self::SINK.0 | Self::SOURCE.0);
 
@@ -32,7 +35,7 @@ impl ExecutionCapabilities {
     pub fn validate_inputs(self, inputs: usize, terminal: bool) -> Result<()> {
         let arity = match self {
             Self::SOURCE => 0,
-            Self::STREAM | Self::PASS_THROUGH | Self::BREAKER => 1,
+            Self::STREAM | Self::PASS_THROUGH | Self::BREAKER | Self::STATIC => 1,
             Self::SINK if terminal => 1,
             Self::SINK => {
                 return Err(Error::internal("a terminal sink cannot feed another operator"));
@@ -160,6 +163,8 @@ pub struct ExecutionResources<'s, 'q> {
     pub memory: &'s brew_common::Memory,
     /// Cancellation shared with the executor.
     pub cancel: &'s brew_common::Cancel,
+    /// Current definition or recursive delta for a CTE scan.
+    pub materialized: Option<&'s crate::operators::Buffered>,
     /// Optional ordered scan feedback channel for TopN.
     pub cutoff: Option<Arc<crate::operators::runtime::cutoff::Cutoff>>,
     /// Operator metrics, when a distinct operator is recorded.

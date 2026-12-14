@@ -35,6 +35,7 @@ pub use grouping_sets::GroupingSets;
 pub use join::{CrossProduct, DependentJoin, Join, LinkJoin};
 pub use limit::{Limit, LimitPercent, LimitTies};
 pub use project::{Project, ProjectState, Projecting};
+pub use runtime::recursive::IterationDriver;
 pub use set_op::SetOp;
 pub use sort::{Sort, TopN};
 pub use table_function::{LateralFunction, TableFunction};

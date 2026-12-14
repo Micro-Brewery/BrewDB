@@ -42,7 +42,7 @@
 
 use brew_logical_planner as logical;
 mod context;
-mod explain;
+use brew_physical_planner::operators::runtime::explain;
 mod pipeline_builder;
 mod table_scan;
 #[cfg(test)]
@@ -76,23 +76,17 @@ use brew_storage::engine::TableStorage;
 use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
-use crate::join::lateral::LateralSeries;
-use crate::join::recursive::{Fixpoint, Fold};
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::query::Query;
-use crate::register::registries;
-use crate::scan::jsonwalk::LateralJson;
 use crate::scan::source::{
     ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
     ScannerCursor, Series, Summary,
 };
 use crate::scan::system::Metadata;
-use crate::scan::unnest::LateralUnnest;
 use crate::schema::Schema;
 use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::runtime::cutoff::{self, Cutoff};
-use brew_physical_planner::operators::runtime::join::gather::Keep;
 use brew_physical_planner::operators::runtime::join::sideways::{
     self, Exact, Keyed, Sideways, Stored,
 };
@@ -100,6 +94,7 @@ use brew_physical_planner::operators::runtime::join::{
     BinaryStates, JoinFilters, Linked, Resolve, Tested,
 };
 use brew_physical_planner::operators::runtime::key::{Digest, Key, RowMap};
+use brew_physical_planner::registries;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
@@ -527,13 +522,6 @@ pub(crate) fn build_round<'a>(
     build_from(plan, catalog, under, Some(sink), None, Vec::new(), top, held)
 }
 
-/// Whether anything under `at` reads the materialisation numbered `cte`.
-fn reads_cte(plan: &Plan, at: NodeRef, cte: u32) -> bool {
-    let node = plan.node(at);
-    node.downcast_ref::<logical::CteScan>().is_some_and(|scan| scan.cte == cte)
-        || node.inputs().any(|child| reads_cte(plan, child, cte))
-}
-
 /// What a recursive definition needs to build its rounds with, taken from the build of the query
 /// it is in.
 #[derive(Debug)]
@@ -542,13 +530,6 @@ pub(crate) struct Round<'a> {
     pub(crate) catalog: Arc<dyn TableResolver<'a> + 'a>,
     /// The side that runs once per round.
     pub(crate) recursive: NodeRef,
-    /// The number its reads of the round before go by.
-    pub(crate) cte: u32,
-    /// The number its `recurring.` reads go by, when it has any.
-    pub(crate) recurring: Option<u32>,
-    /// Whether the side reads neither the round before nor `recurring.`, so that it makes the
-    /// same rows every time and one round is all it runs.
-    pub(crate) once: bool,
     pub(crate) cancel: Cancel,
     pub(crate) memory: Memory,
     pub(crate) seams: Settings,
@@ -556,6 +537,20 @@ pub(crate) struct Round<'a> {
     /// The materialisations outside the definition that it can read, which are filled before it
     /// starts.
     pub(crate) outer: Vec<(u32, Buffered)>,
+}
+
+impl<'q> brew_physical_planner::operators::IterationDriver<'q> for Round<'q> {
+    fn run(
+        &self,
+        mut bindings: Vec<(u32, Buffered)>,
+        sink: Arc<dyn GlobalSinkState + 'q>,
+        lease: &brew_pipeline::Lease<'_>,
+    ) -> Result<()> {
+        let report = Report::new();
+        let mut held = self.outer.clone();
+        held.append(&mut bindings);
+        build_round(self, &report, held, sink)?.run_on(&self.cancel, lease)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

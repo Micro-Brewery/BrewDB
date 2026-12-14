@@ -33,19 +33,41 @@
 
 use std::sync::{Arc, Mutex};
 
-use brew_common::metrics::Report;
 use brew_common::{Error, LogicalType, Reservation, Result, Value};
 use brew_functions::aggregate::Accumulator;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use crate::build::{Round, build_round};
-use crate::schema::Schema;
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::join::gather::{self, Gather, Gathering};
-use brew_physical_planner::operators::runtime::key::{Key, RowMap, RowSet, same};
-use brew_physical_planner::operators::runtime::rows;
+use crate::Schema;
+use crate::operators::Buffered;
+use crate::operators::runtime::join::gather::{self, Gather, Gathering};
+use crate::operators::runtime::key::{Key, RowMap, RowSet, same};
+use crate::operators::runtime::rows;
+
+/// Runs the recursive term once using the current lease and fresh CTE readers.
+pub trait IterationDriver<'q>: std::fmt::Debug + Send + Sync {
+    /// Execute one term, forwarding its rows to the supplied sink.
+    ///
+    /// # Errors
+    /// Propagate cancellation or any preparation and execution error from this round.
+    fn run(
+        &self,
+        bindings: Vec<(u32, Buffered)>,
+        sink: Arc<dyn brew_pipeline::GlobalSinkState + 'q>,
+        lease: &Lease<'_>,
+    ) -> Result<()>;
+}
+
+#[derive(Debug)]
+pub(crate) struct Round<'q> {
+    pub(crate) cte: u32,
+    pub(crate) recurring: Option<u32>,
+    pub(crate) once: bool,
+    pub(crate) memory: brew_common::Memory,
+    pub(crate) cancel: brew_common::Cancel,
+    pub(crate) driver: Box<dyn IterationDriver<'q> + 'q>,
+}
 
 /// The sink at the end of the anchor, whose finish runs the rounds.
 #[derive(Debug)]
@@ -112,7 +134,7 @@ impl<'a> Fixpoint<'a> {
         let mut charged = self.round.memory.reservation();
         let table = Buffered::new();
         table.fill(rows::chunks(&self.working, working, &mut charged)?)?;
-        let mut held = self.round.outer.clone();
+        let mut held = Vec::with_capacity(2);
         held.push((self.round.cte, table));
         if let Some(recurring) = self.round.recurring {
             let snapshot = Buffered::new();
@@ -120,9 +142,7 @@ impl<'a> Fixpoint<'a> {
             held.push((recurring, snapshot));
         }
         let (gather, made) = Gather::new(&self.round.memory);
-        let report = Report::new();
-        let query = build_round(&self.round, &report, held, Arc::new(gather))?;
-        query.run_on(&self.round.cancel, lease)?;
+        self.round.driver.run(held, Arc::new(gather), lease)?;
         made.take()
     }
 }

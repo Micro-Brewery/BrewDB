@@ -25,9 +25,9 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
+use crate::Schema;
+use crate::{Prepared, Scratch};
 use brew_functions::table::series_steps;
-use brew_physical_planner::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.
 #[derive(Debug)]
@@ -85,7 +85,7 @@ impl LateralSeries {
         input: &Schema,
         index: u32,
         function: SeriesSpec,
-        args: Slice,
+        exprs: &[ExprRef],
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
@@ -113,10 +113,9 @@ impl LateralSeries {
         }
         let produced = Schema::numbered(fields.clone(), index);
         let schema = Schema::concat(input, &produced);
-        let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
         Ok(Self {
             function,
-            args: Prepared::new(plan, &exprs, input)?,
+            args: Prepared::new(plan, exprs, input)?,
             produced: made,
             schema,
             time_zone: SessionTimeZone::default(),

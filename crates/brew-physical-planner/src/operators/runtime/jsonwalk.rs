@@ -14,9 +14,9 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, VECTOR_SIZE};
 
-use crate::schema::Schema;
-use brew_physical_planner::operators::runtime::rows;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::operators::runtime::rows;
+use crate::{Prepared, Scratch};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);
@@ -74,7 +74,7 @@ impl LateralJson {
         input: &Schema,
         index: u32,
         (name, tree): (&str, bool),
-        args: Slice,
+        exprs: &[ExprRef],
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
@@ -92,11 +92,10 @@ impl LateralJson {
             .collect::<Result<Vec<_>>>()?;
         let produced = Schema::numbered(fields, index);
         let schema = Schema::concat(input, &produced);
-        let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
         Ok(Self {
             tree,
             picks,
-            args: Prepared::new(plan, &exprs, input)?,
+            args: Prepared::new(plan, exprs, input)?,
             types: schema.types(),
             schema,
             ordinality,

@@ -9,9 +9,10 @@
 //!   [`ExplainAnalyzeSource`] which reads the child [`Report`] and emits the formatted output.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::{Explain as PhysicalExplain, PhysicalPlan};
 use brew_common::metrics::{Document, Report};
 use brew_common::seam::Settings;
 use brew_common::{LogicalType, Memory, Result, Session, Value};
@@ -21,36 +22,60 @@ use brew_logical_planner::explain::{
 };
 use brew_logical_planner::optimizer::pass::Context as OptimizerContext;
 use brew_logical_planner::{self as logical, NodeRef, Plan};
-use brew_physical_planner::{Explain as PhysicalExplain, PhysicalPlan};
 use brew_pipeline::{GlobalSourceState, Lease, Morsel, Progress, Sink};
 use brew_storage::TableResolver;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-use super::context::ExplainMetadata;
+/// Read-only planning phase timings and optimizer context passed to `physical::Explain`.
+#[derive(Debug, Clone, Copy)]
+pub struct ExplainMetadata<'a> {
+    /// Optimizer pass context holding cardinality facts and pass decisions.
+    pub context: &'a OptimizerContext,
+    /// Parse phase duration in nanoseconds.
+    pub parse_ns: u64,
+    /// Bind phase duration in nanoseconds.
+    pub bind_ns: u64,
+    /// Rewrite phase duration in nanoseconds.
+    pub rewrite_ns: u64,
+    /// Optimize phase duration in nanoseconds.
+    pub optimize_ns: u64,
+}
+
+impl ExplainMetadata<'_> {
+    /// Total planning duration across parse, bind, rewrite, and optimize phases.
+    #[must_use]
+    pub const fn planning_ns(&self) -> u64 {
+        self.parse_ns
+            .saturating_add(self.bind_ns)
+            .saturating_add(self.rewrite_ns)
+            .saturating_add(self.optimize_ns)
+    }
+}
+
 use crate::register::registries;
-use crate::scan::source::Handout;
-use crate::schema::Schema;
+
+use crate::Schema;
 
 /// Pre-resolved full table column types keyed by `(catalog, schema, table)`.
-pub(crate) type TableColumnMap = HashMap<(String, String, String), Vec<LogicalType>>;
+pub type TableColumnMap = HashMap<(String, String, String), Vec<LogicalType>>;
 
 /// Static leaf source yielding pre-formatted `EXPLAIN` chunks built during pipeline construction.
 #[derive(Debug)]
-pub(crate) struct ExplainChunks {
+pub struct ExplainChunks {
     schema: Schema,
-    one: Handout,
+    one: AtomicBool,
     chunks: Mutex<VecDeque<Chunk>>,
 }
 
 impl ExplainChunks {
-    pub(crate) fn new(schema: Schema, chunks: VecDeque<Chunk>) -> Self {
-        Self { schema, one: Handout::new(1), chunks: Mutex::new(chunks) }
+    pub fn new(schema: Schema, chunks: VecDeque<Chunk>) -> Self {
+        Self { schema, one: AtomicBool::new(false), chunks: Mutex::new(chunks) }
     }
 }
 
 impl GlobalSourceState for ExplainChunks {
     fn morsel(&self) -> Option<Morsel> {
-        self.one.take()
+        (!self.one.swap(true, Ordering::Relaxed)).then(|| Morsel::new(0, 0, 1))
     }
 
     fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
@@ -64,7 +89,10 @@ impl GlobalSourceState for ExplainChunks {
 }
 
 /// Builds a static [`ExplainChunks`] leaf source for a non-`ANALYZE` `physical::Explain`.
-pub(crate) fn build_static_explain<'a>(
+///
+/// # Errors
+/// A requested representation could not be formatted.
+pub fn build_static_explain<'a>(
     plan: &'a Plan,
     physical: &PhysicalPlan,
     explain_op: &PhysicalExplain,
@@ -126,7 +154,7 @@ pub(crate) fn build_static_explain<'a>(
 /// Consumes and discards child chunks without buffering the full result set in memory, while
 /// optionally counting text wire-protocol bytes for PostgreSQL `EXPLAIN (ANALYZE, SERIALIZE)`.
 #[derive(Debug)]
-pub(crate) struct ExplainAnalyzeSink {
+pub struct ExplainAnalyzeSink {
     measure_bytes: bool,
     session: Session,
     output_bytes: Arc<AtomicU64>,
@@ -160,7 +188,7 @@ impl Sink for ExplainAnalyzeSink {
 
 /// Source emitting formatted `EXPLAIN ANALYZE` output once all child pipelines have completed.
 #[derive(Debug)]
-pub(crate) struct ExplainAnalyzeSource {
+pub struct ExplainAnalyzeSource {
     inner: Plan,
     context: OptimizerContext,
     table_columns: TableColumnMap,
@@ -177,7 +205,7 @@ pub(crate) struct ExplainAnalyzeSource {
     statistics: bool,
     postgres: Option<PostgresOptions>,
     schema: Schema,
-    one: Handout,
+    one: AtomicBool,
     chunks: Mutex<Option<VecDeque<Chunk>>>,
 }
 
@@ -236,7 +264,7 @@ impl ExplainAnalyzeSource {
 
 impl GlobalSourceState for ExplainAnalyzeSource {
     fn morsel(&self) -> Option<Morsel> {
-        self.one.take()
+        (!self.one.swap(true, Ordering::Relaxed)).then(|| Morsel::new(0, 0, 1))
     }
 
     fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
@@ -255,23 +283,22 @@ impl GlobalSourceState for ExplainAnalyzeSource {
 }
 
 /// Parameters constructing a paired [`ExplainAnalyzeSink`] and [`ExplainAnalyzeSource`].
-pub(crate) struct AnalyzeBuild<'a> {
-    pub(crate) plan: &'a Plan,
-    pub(crate) explain_op: &'a PhysicalExplain,
-    pub(crate) table_columns: TableColumnMap,
-    pub(crate) seams: &'a Settings,
-    pub(crate) session: &'a Session,
-    pub(crate) memory: &'a Memory,
-    pub(crate) metadata: Option<ExplainMetadata<'a>>,
-    pub(crate) report: Arc<Report>,
-    pub(crate) build_wall_ns: u64,
-    pub(crate) build_cpu_ns: u64,
+#[derive(Debug)]
+pub struct AnalyzeBuild<'a> {
+    pub plan: &'a Plan,
+    pub explain_op: &'a PhysicalExplain,
+    pub table_columns: TableColumnMap,
+    pub seams: &'a Settings,
+    pub session: &'a Session,
+    pub memory: &'a Memory,
+    pub metadata: Option<ExplainMetadata<'a>>,
+    pub report: Arc<Report>,
+    pub build_wall_ns: u64,
+    pub build_cpu_ns: u64,
 }
 
 /// Creates a paired `(ExplainAnalyzeSink, ExplainAnalyzeSource)` for `EXPLAIN ANALYZE`.
-pub(crate) fn build_analyze_pair(
-    build: AnalyzeBuild<'_>,
-) -> (ExplainAnalyzeSink, ExplainAnalyzeSource) {
+pub fn build_analyze_pair(build: AnalyzeBuild<'_>) -> (ExplainAnalyzeSink, ExplainAnalyzeSource) {
     let mut inner = build.plan.clone();
     inner.set_root(build.explain_op.logical_input);
 
@@ -307,14 +334,14 @@ pub(crate) fn build_analyze_pair(
         statistics: build.explain_op.statistics,
         postgres: build.explain_op.postgres,
         schema: build.explain_op.output.clone(),
-        one: Handout::new(1),
+        one: AtomicBool::new(false),
         chunks: Mutex::new(None),
     };
     (sink, source)
 }
 
 /// Snapshots full table column types for every `logical::TableScan` reachable under `root`.
-pub(crate) fn collect_table_columns<'a>(
+pub fn collect_table_columns<'a>(
     plan: &Plan,
     root: NodeRef,
     resolver: &dyn TableResolver<'a>,
