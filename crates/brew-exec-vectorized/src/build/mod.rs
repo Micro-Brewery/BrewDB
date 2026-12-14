@@ -76,15 +76,12 @@ use brew_storage::engine::TableStorage;
 use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
-use crate::aggregate::consistent::{Answer, Collect, Reduction};
-use crate::aggregate::group::Aggregate;
 use crate::join::gather::{Gather, Keep};
 use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
 use crate::join::lateral::LateralSeries;
 use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
 use crate::join::recursive::{Fixpoint, Fold};
 use crate::join::siblings::{Children, Siblings, Walk};
-use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::query::Query;
 use crate::register::registries;
 use crate::scan::jsonwalk::LateralJson;
@@ -96,8 +93,12 @@ use crate::scan::source::{
 use crate::scan::system::Metadata;
 use crate::scan::unnest::LateralUnnest;
 use crate::schema::Schema;
+use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::runtime::cutoff::{self, Cutoff};
+use brew_physical_planner::operators::runtime::join::sideways::{
+    self, Exact, Keyed, Sideways, Stored,
+};
 use brew_physical_planner::operators::runtime::key::{Digest, Key, RowMap};
 use brew_physical_planner::{Prepared, Scratch};
 
@@ -488,17 +489,6 @@ struct BuildUnder<'b> {
     cutoff: Option<Arc<Cutoff>>,
     /// Optional read-only planning metadata consumed by `physical::Explain` operators.
     explain: Option<ExplainMetadata<'b>>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct AggregateBound {
-    max_groups: Option<usize>,
-    /// How many groups a count descending TopN above can observe, and which call it ranks them by.
-    top_counts: Option<(usize, usize)>,
-    having_count: Option<(usize, i64)>,
-    /// A call and the least raw answer a group needs to pass a `HAVING` above, see
-    /// [`total_having_aggregate`].
-    having_total: Option<(usize, i128)>,
 }
 
 fn build_measured_with_sink<'a>(

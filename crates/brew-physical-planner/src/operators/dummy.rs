@@ -37,7 +37,7 @@ impl PhysicalOperator for Dummy {
 
     fn create_state<'q>(
         self: Arc<Self>,
-        _ctx: &crate::PrepareContext<'_>,
+        _ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let one = brew_vector::Chunk::with_rows(Vec::new(), 1)?;
         Ok(crate::OperatorStates::source(Arc::new(super::values::LiteralRows::new(vec![one]))))

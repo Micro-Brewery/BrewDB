@@ -2,16 +2,13 @@
 //!
 //! Organized into domain subsystems:
 //! - `scan`: table/file/system scans, fetch, buffering, streaming, unnest, set ops, and windows.
-//! - `aggregate`: hash tables, grouped aggregates, distinct, and cutoff paths.
 //! - `join`: hash joins, link joins, sideways information passing, lateral and recursive joins.
-//! - `sort`: sorting, top-N, tie handling, normalized keys, and external spill runs.
 //! - `build`: physical-to-pipeline vectorized query builder.
 //! - [`lowerer`]: extensible [`VectorizedLowerer`] lowering `brew-physical-planner` trees into `MetaPipeline`.
 //! - [`mod@scan_driver`]: [`VectorizedScanDriver`] implementing `brew_physical_planner::ScanDriver`.
 
 #![forbid(unsafe_code)]
 
-mod aggregate;
 mod build;
 mod join;
 pub mod lowerer;
@@ -20,7 +17,6 @@ mod register;
 mod scan;
 pub mod scan_driver;
 mod schema;
-mod sort;
 
 #[cfg(test)]
 mod tests;

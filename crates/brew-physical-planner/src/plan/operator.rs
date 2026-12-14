@@ -116,7 +116,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     /// Returns preparation errors, or rejects an unsupported execution role.
     fn create_state<'a>(
         self: Arc<Self>,
-        _context: &PrepareContext<'_>,
+        _context: &PrepareContext<'_, '_>,
     ) -> Result<OperatorStates<'a>> {
         Err(Error::not_implemented(format!("physical operator {} is not executable", self.name())))
     }
@@ -126,7 +126,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     /// Propagates storage, resource and state binding errors.
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        context: &PrepareContext<'_>,
+        context: &PrepareContext<'_, 'q>,
         _resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<OperatorStates<'q>> {
         self.create_state(context)

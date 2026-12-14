@@ -15,7 +15,7 @@
 use std::ops::Deref;
 use std::sync::Mutex;
 
-use crate::aggregate::table::UNSEEN;
+use crate::operators::runtime::aggregate::table::UNSEEN;
 
 /// How many maps the pool keeps. One per thread that folds at once is all it ever needs, and a
 /// map past this is freed the ordinary way.

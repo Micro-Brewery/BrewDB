@@ -39,7 +39,7 @@ impl PhysicalOperator for Window {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let (window, output) = super::runtime::window::Window::new(

@@ -36,7 +36,7 @@ impl PhysicalOperator for Limit {
 
     fn create_state<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let input = ctx.input(0)?;
         let limit = LimitState::new(
@@ -144,7 +144,7 @@ impl PhysicalOperator for LimitPercent {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let input = ctx.input(0)?;
@@ -256,7 +256,7 @@ impl PhysicalOperator for LimitTies {
 
     fn create_state<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let input = ctx.input(0)?;
         let keys = self

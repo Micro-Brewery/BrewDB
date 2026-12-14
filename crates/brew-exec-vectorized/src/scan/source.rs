@@ -41,12 +41,12 @@ use brew_storage::table_scanner::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
-use crate::aggregate::table::{Across, hash};
-use crate::join::sideways::{Domain, Keys, Sideways};
 use crate::register::compaction;
 use crate::schema::Schema;
 use brew_physical_planner::evaluate_all_in_time_zone;
 use brew_physical_planner::operators::runtime::cutoff::{Cutoff, Through};
+use brew_physical_planner::operators::runtime::join::sideways::{Domain, Keys, Sideways};
+use brew_physical_planner::operators::runtime::{Across, hash};
 use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{later_passes, marking_pays};
 
@@ -2857,7 +2857,9 @@ impl<'a> ColumnarScanCursor<'a> {
             let Ok(column) = chunk.column(at) else { continue };
             // Before it is timed, a lookup is taken at three nanoseconds a row, and a row whose
             // eight keys repeat the one before them at a sixth of that.
-            let guess = 3.0 * crate::join::sideways::repeated(column).mul_add(-0.85, 1.0);
+            let guess = 3.0
+                * brew_physical_planner::operators::runtime::join::sideways::repeated(column)
+                    .mul_add(-0.85, 1.0);
             tests.push((paying.rank(guess), paying, at, domain));
         }
         // The bitmap that costs least for each row it throws away goes first, so the dearer ones
@@ -3033,7 +3035,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// Whether a join above holds no key inside part `at`, so the part is never read. See [`Keys`]
-    /// and [`Domain::misses`](crate::join::sideways::Domain::misses).
+    /// and [`Domain::misses`](brew_physical_planner::operators::runtime::join::sideways::Domain::misses).
     fn keyed_away(&self, at: usize) -> bool {
         let rows = self.rows;
         if self.keyed().any(|(column, keys)| rows.ruled_by(at, column, &|range| keys.misses(range)))
@@ -4278,7 +4280,7 @@ mod tests {
         OnceLock, Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings,
         Sideways, VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
-    use crate::join::sideways::Found;
+    use brew_physical_planner::operators::runtime::join::sideways::Found;
 
     /// A series without going through a plan, which is what `Series::new` is for.
     fn series(start: i64, step: i64, rows: u64) -> Series {

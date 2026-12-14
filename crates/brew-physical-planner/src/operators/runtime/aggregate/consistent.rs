@@ -100,9 +100,7 @@ use brew_pipeline::{Lease, Morsel, Progress};
 use brew_storage::engine::TableStorage;
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::join::sideways::{Found, Sideways};
-use crate::scan::source::Handout;
-use crate::schema::Schema;
+use crate::operators::runtime::join::sideways::{Found, Sideways};
 
 /// The keys below this go in the bitmap, and everything else in the hash set.
 ///
@@ -818,8 +816,7 @@ fn fetch(
 #[derive(Debug)]
 pub(crate) struct Answer<'a> {
     shared: Arc<Reduction>,
-    schema: Schema,
-    one: Handout,
+    started: AtomicBool,
     /// Per extreme, the table and column it is read from when it is read late.
     fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
     /// Where the shape of the key sets is reported, when the plan is watched.
@@ -827,14 +824,13 @@ pub(crate) struct Answer<'a> {
 }
 
 impl<'a> Answer<'a> {
-    /// The source for a node whose relations are `shared`, producing `schema`, with the extremes
+    /// The source for a node whose relations are `shared`, with the extremes
     /// `fetches` names read late.
     pub(crate) fn new(
         shared: Arc<Reduction>,
-        schema: Schema,
         fetches: Vec<Option<(&'a dyn TableStorage, usize)>>,
     ) -> Self {
-        Self { shared, schema, one: Handout::new(1), fetches, counters: None }
+        Self { shared, started: AtomicBool::new(false), fetches, counters: None }
     }
 
     /// Reports the shape of the key sets. See [`KeySets`].
@@ -842,11 +838,6 @@ impl<'a> Answer<'a> {
     pub(crate) fn watched(mut self, counters: Arc<Counters>) -> Self {
         self.counters = Some(counters);
         self
-    }
-
-    /// What this produces, which is one column per extreme.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
     }
 
     /// The extremes, or nothing when the join turned out to be empty.
@@ -1086,11 +1077,11 @@ fn sweep(
 
 impl GlobalSourceState for Answer<'_> {
     fn morsel(&self) -> Option<Morsel> {
-        self.one.take()
+        (!self.started.swap(true, Ordering::Relaxed)).then(|| Morsel::new(0, 0, 1))
     }
 
     fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.one.total())
+        Some(1)
     }
 
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {

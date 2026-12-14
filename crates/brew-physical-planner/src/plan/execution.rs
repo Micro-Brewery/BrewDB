@@ -168,9 +168,9 @@ pub struct ExecutionResources<'s, 'q> {
 
 /// Borrowed preparation inputs; none of these are retained by a reusable operator.
 #[derive(Debug)]
-pub struct PrepareContext<'a> {
+pub struct PrepareContext<'a, 'q> {
     /// Original expression owner.
-    pub plan: &'a Plan,
+    pub plan: &'q Plan,
     /// Logical identity for metrics and existing compaction policy.
     pub logical: NodeRef,
     /// Layouts in semantic input order, even when the right side executes first.
@@ -183,7 +183,7 @@ pub struct PrepareContext<'a> {
     pub marking: bool,
 }
 
-impl<'a> PrepareContext<'a> {
+impl<'a> PrepareContext<'a, '_> {
     /// Layout at the requested semantic input position.
     ///
     /// # Errors

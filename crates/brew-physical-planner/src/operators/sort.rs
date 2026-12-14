@@ -30,7 +30,7 @@ impl PhysicalOperator for Sort {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;
@@ -129,7 +129,7 @@ impl PhysicalOperator for TopN {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;

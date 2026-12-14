@@ -102,15 +102,15 @@ use brew_pipeline::{Lease, Progress};
 use brew_pipeline::{Sink, Stream};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::pairs::in_parallel;
 use crate::join::extents::{Extents, Spread};
 use crate::join::gather::{self, Gathering};
-use crate::join::lookup::{Lookup, MISS, NONE, Scratch};
-use crate::join::side::{Build, PAD, laid_out};
-use crate::join::sideways::{Domain, Sideways};
 use crate::schema::Schema;
 use brew_physical_planner::evaluate_all_in_time_zone;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::join::lookup::{Lookup, MISS, NONE, Scratch};
+use brew_physical_planner::operators::runtime::join::side::{Build, PAD, laid_out};
+use brew_physical_planner::operators::runtime::join::sideways::{Domain, Sideways};
+use brew_physical_planner::operators::runtime::parallel::in_parallel;
 use brew_physical_planner::operators::runtime::rows;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
@@ -1613,7 +1613,7 @@ impl<'a> Probe<'a> {
     ///
     /// The gathered side's key expression, which is what the range is measured over, and the driving
     /// column it is compared against, which is what a scan can be told about.
-    /// [`Sideways`](crate::join::sideways::Sideways) has the argument for each of the three refusals here:
+    /// [`Sideways`](brew_physical_planner::operators::runtime::join::sideways::Sideways) has the argument for each of the three refusals here:
     /// the kind has to be one that drops a driving row with no match, the equality has to be the
     /// rule under which a null key matches nothing, and the driving half has to be a column rather
     /// than an expression, because a range about a value says nothing about what an expression over
@@ -1681,7 +1681,9 @@ impl<'a> Probe<'a> {
         // A key that cannot hold a null has nothing to say, and asking it a row at a time read
         // through a filter's codes for every row that missed, which is nearly every line of
         // `partsupp` in q16.
-        let driving = driving.filter(|key| crate::join::lookup::has_nulls(key, rows));
+        let driving = driving.filter(|key| {
+            brew_physical_planner::operators::runtime::join::lookup::has_nulls(key, rows)
+        });
         let mut marks = vec![false; rows];
         let mut known = vec![true; rows];
         // No check in here for one equality. It is one slot read and one validity read per row

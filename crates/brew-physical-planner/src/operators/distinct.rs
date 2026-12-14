@@ -30,7 +30,7 @@ impl PhysicalOperator for Distinct {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let (distinct, output) = super::runtime::distinct::Distinct::new(

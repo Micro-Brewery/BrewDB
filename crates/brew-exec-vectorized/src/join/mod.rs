@@ -6,8 +6,5 @@ pub(crate) mod gather;
 pub(crate) mod hash_join;
 pub(crate) mod lateral;
 pub(crate) mod linkjoin;
-pub(crate) mod lookup;
 pub(crate) mod recursive;
 pub(crate) mod siblings;
-pub(crate) mod side;
-pub(crate) mod sideways;

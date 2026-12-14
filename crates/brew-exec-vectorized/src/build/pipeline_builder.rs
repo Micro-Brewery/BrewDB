@@ -425,12 +425,8 @@ impl<'a> Building<'a, '_> {
                 ));
             }
 
-            fn visit_grouping_sets(&mut self, operator: &brew_physical_planner::GroupingSets) {
-                self.out = Some(self.builder.lower_physical_grouping_sets(
-                    self.physical,
-                    self.at,
-                    operator,
-                ));
+            fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
+                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
             fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {
@@ -632,19 +628,10 @@ impl<'a> Building<'a, '_> {
             self.prepare_execution(physical, at, kind)?;
         let pipeline = self.shape.pipeline(reference);
         match (kind, role, below) {
-            (
-                ExecutionCapabilities::BREAKER,
-                OperatorStates { source: Some(source), sink: Some(sink), .. },
-                Some(below),
-            ) => {
+            (ExecutionCapabilities::BREAKER, state, Some(below)) => {
                 let counters =
                     counters.ok_or_else(|| Error::internal("missing operator counters"))?;
-                self.close(below, pipeline, brew_pipeline::watch_sink(sink, Arc::clone(&counters)));
-                Ok(Segment::reading(
-                    brew_pipeline::watch_source(source, counters),
-                    operator.output().clone(),
-                    pipeline,
-                ))
+                self.connect_breaker(below, pipeline, state, operator.output().clone(), counters)
             }
             (ExecutionCapabilities::SOURCE, OperatorStates { source: Some(source), .. }, None) => {
                 let segment = Segment::new(
@@ -674,6 +661,27 @@ impl<'a> Building<'a, '_> {
             ) => Ok(below),
             _ => Err(Error::internal("physical operator prepared a different execution role")),
         }
+    }
+
+    fn connect_breaker(
+        &mut self,
+        below: Segment<'a>,
+        pipeline: PipelineRef,
+        state: OperatorStates<'a>,
+        schema: Schema,
+        counters: Arc<Counters>,
+    ) -> Result<Segment<'a>> {
+        let OperatorStates {
+            sink: Some(sink),
+            source: Some(source),
+            stream: None,
+            pass_through: false,
+        } = state
+        else {
+            return Err(Error::internal("missing sink or source for pipeline breaker"));
+        };
+        self.close(below, pipeline, brew_pipeline::watch_sink(sink, Arc::clone(&counters)));
+        Ok(Segment::reading(brew_pipeline::watch_source(source, counters), schema, pipeline))
     }
 
     fn prepare_execution(
@@ -1097,37 +1105,6 @@ impl<'a> Building<'a, '_> {
         Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
     }
 
-    fn lower_physical_grouping_sets(
-        &mut self,
-        physical: &PhysicalPlan,
-        at: usize,
-        operator: &brew_physical_planner::GroupingSets,
-    ) -> Result<Segment<'a>> {
-        self.sideways = None;
-        self.above.clear();
-        self.cutoff = None;
-        let below = self.lower_physical_node(physical, operator.input)?;
-        let (aggregate, out) = crate::aggregate::grouping_sets::GroupingSets::new(
-            self.plan,
-            &below.schema,
-            operator,
-            self.memory,
-            self.session,
-            self.cancel,
-        )?;
-        let reference = physical.operators()[at].logical;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        let counters = self.watch(reference, id, pipeline, "GroupingSets", None);
-        let reading = Arc::clone(&counters);
-        self.close(below, pipeline, Arc::new(Watched::new(aggregate, counters)));
-        Ok(Segment::reading(
-            brew_pipeline::watch_source(out, reading),
-            operator.output.clone(),
-            pipeline,
-        ))
-    }
-
     fn lower_physical_aggregate(
         &mut self,
         physical: &PhysicalPlan,
@@ -1182,57 +1159,7 @@ impl<'a> Building<'a, '_> {
         let below = self.lower_physical_node(physical, agg_op.input);
         self.marking = None;
         let below = below?;
-        let (aggregate, out) =
-            Aggregate::new(self.plan, &below.schema, index, groups, aggregates, self.memory)?;
-        let aggregate = aggregate.in_session(self.session);
-        let aggregate = match bound.max_groups {
-            Some(limit) => aggregate.limit_groups(limit),
-            None => aggregate,
-        };
-        let aggregate = match self.plan.presized(index).filter(|_| !self.plan.clustered(index)) {
-            Some(groups) => aggregate.presize(match bound.max_groups {
-                Some(limit) => groups.min(u64::try_from(limit).unwrap_or(u64::MAX)),
-                None => groups,
-            }),
-            None => aggregate,
-        };
-        let aggregate = match count_scan_bound(self.plan, self.catalog, input)? {
-            Some(rows) => aggregate.counted_input(rows),
-            None => aggregate,
-        };
-        let aggregate = if self.session.rules().enabled(Rule::MemoryReservation) {
-            aggregate.reserved()
-        } else {
-            aggregate
-        };
-        let aggregate = match self.plan.dense(index) {
-            Some((low, values)) => aggregate.over_range(low, values),
-            None => aggregate,
-        };
-        let aggregate = match self.plan.key_ends(index) {
-            Some((low, values)) => aggregate.within(low, values),
-            None => aggregate,
-        };
-        let aggregate = if self.plan.grouped(index) {
-            aggregate.grouped()
-        } else if self.plan.clustered(index) {
-            aggregate.clustered()
-        } else {
-            aggregate
-        };
-        let aggregate = match bound.top_counts {
-            Some((bound, call)) => aggregate.top_counts(bound, call),
-            None => aggregate,
-        };
-        let aggregate = match bound.having_count {
-            Some((call, minimum)) => aggregate.having_count(call, minimum),
-            None => aggregate,
-        };
-        let aggregate = match bound.having_total {
-            Some((call, minimum)) => aggregate.having_total(call, minimum),
-            None => aggregate,
-        };
-        let schema = aggregate.schema().clone();
+        let schema = agg_op.output.clone();
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         if stored
@@ -1311,9 +1238,21 @@ impl<'a> Building<'a, '_> {
             }
         }
         let counters = self.watch(reference, id, pipeline, "Aggregate", None);
-        let reading = Arc::clone(&counters);
-        self.close(below, pipeline, Arc::new(Watched::new(aggregate, counters)));
-        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
+        let context = PrepareContext {
+            plan: self.plan,
+            logical: reference,
+            inputs: &[&below.schema],
+            seams: self.seams,
+            session: self.session,
+            marking: false,
+        };
+        let state = agg_op.prepare_bounded(
+            &context,
+            self.memory,
+            bound,
+            count_scan_bound(self.plan, self.catalog, input)?,
+        )?;
+        self.connect_breaker(below, pipeline, state, schema, counters)
     }
 
     fn lower_physical_recursive_cte(
@@ -1380,17 +1319,6 @@ impl<'a> Building<'a, '_> {
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let tree = plan.reducer(cons_op.reducer);
-        let fields = plan.field_list(cons_op.columns).to_vec();
-        let types = fields.iter().map(|field| field.ty.clone()).collect();
-        let shared = Arc::new(Reduction::new(tree, types, memory)?);
-        let feeds: Vec<Vec<(usize, u32, Arc<Sideways<'a>>)>> = (0..tree.leaves.len())
-            .map(|at| {
-                shared
-                    .readers(at)
-                    .map(|(reader, column)| (reader, column, Sideways::new()))
-                    .collect()
-            })
-            .collect();
         let fetches = tree
             .extremes
             .iter()
@@ -1408,55 +1336,33 @@ impl<'a> Building<'a, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let reducing = self.session.rules().enabled(Rule::GraphReduction);
-        let mut filled: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
-        for (at, leaf) in tree.leaves.iter().enumerate() {
-            let own = self.shape.pipeline(leaf.input);
-            let position = u32::try_from(at)
-                .map_err(|_| Error::internal("a join tree of more than u32::MAX relations"))?;
-            for &(_, column, ref feed) in
-                feeds.iter().flatten().filter(|(reader, ..)| *reader == at)
-            {
-                if let Some(binding) = relation_column(plan, leaf.input, column) {
+        let counters = self.watch(reference, id, pipeline, "Consistent", None);
+        let stages = cons_op.prepare_reduction(plan, memory, fetches, Arc::clone(&counters))?;
+        let mut filled = Vec::with_capacity(stages.inputs.len());
+        for stage in stages.inputs {
+            let own = self.shape.pipeline(stage.logical);
+            for (column, feed) in stage.filters {
+                if let Some(binding) = relation_column(plan, stage.logical, column) {
                     if reducing
-                        && let Some(exact) = listing(plan, self.catalog, leaf.input, binding)
+                        && let Some(exact) = listing(plan, self.catalog, stage.logical, binding)
                     {
                         feed.exactly(exact);
                     }
                     feed.about(binding);
-                    self.above.push(Arc::clone(feed));
+                    self.above.push(feed);
                 }
             }
-            let below = self.prepare_physical(leaf.input, false);
+            let below = self.prepare_physical(stage.logical, false);
             self.above.clear();
             let mut below = below?.into_segment()?;
-            below.after.extend(
-                tree.children(position)
-                    .filter(|&(child, _)| child < position)
-                    .map(|(child, _)| filled[child as usize]),
-            );
-            if let Some(edge) = leaf.parent.filter(|_| tree.trailing(position)) {
-                below.after.push(filled[edge.leaf as usize]);
-            }
-            for (source, edges) in feeds.iter().enumerate().take(at) {
-                if edges.iter().any(|(reader, ..)| *reader == at)
-                    && !below.after.contains(&filled[source])
-                {
-                    below.after.push(filled[source]);
-                }
-            }
-            let edges = feeds[at].iter().map(|(_, _, feed)| Arc::clone(feed)).collect();
-            let collect = Collect::new(Arc::clone(&shared), at, edges, fetches.clone());
-            self.close(below, own, Arc::new(collect));
+            below.after.extend(stage.after.iter().map(|&at| filled[at]));
+            self.close(below, own, stage.sink);
             filled.push(own);
         }
-        let counters = self.watch(reference, id, pipeline, "Consistent", None);
-        let answer = Answer::new(shared, Schema::numbered(fields, cons_op.index), fetches)
-            .watched(Arc::clone(&counters));
-        let schema = answer.schema().clone();
         Ok(Segment {
-            source: Arc::new(Watched::new(answer, counters)),
+            source: brew_pipeline::watch_source(stages.source, counters),
             streams: Vec::new(),
-            schema,
+            schema: cons_op.output.clone(),
             after: filled,
             reads: false,
         })
@@ -1474,21 +1380,15 @@ fn builtin_physical_arity(node: &dyn PhysicalOperator) -> Option<usize> {
         fn visit_cte_scan(&mut self, _: &brew_physical_planner::CteScan) {
             self.0 = Some(0);
         }
-        fn visit_consistent(&mut self, _: &brew_physical_planner::Consistent) {
-            self.0 = Some(0);
-        }
+        fn visit_consistent(&mut self, _: &brew_physical_planner::Consistent) {}
         fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {}
         fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {}
         fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {}
         fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {}
         fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {}
         fn visit_distinct(&mut self, _: &brew_physical_planner::Distinct) {}
-        fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
-            self.0 = Some(1);
-        }
-        fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
-            self.0 = Some(1);
-        }
+        fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {}
+        fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {}
         fn visit_window(&mut self, _: &brew_physical_planner::Window) {}
         fn visit_lateral_function(&mut self, _: &brew_physical_planner::LateralFunction) {
             self.0 = Some(1);
@@ -1641,7 +1541,7 @@ mod tests {
         }
         fn create_state<'a>(
             self: Arc<Self>,
-            _context: &PrepareContext<'_>,
+            _context: &PrepareContext<'_, '_>,
         ) -> Result<OperatorStates<'a>> {
             let kind = self.execution_capabilities()?;
             if kind.contains(ExecutionCapabilities::SINK) {

@@ -15,8 +15,8 @@ use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, stage}
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::pairs::in_parallel;
-use crate::sort::signed::SignedBlock;
+use crate::operators::runtime::aggregate::pairs::in_parallel;
+use crate::operators::runtime::signed::SignedBlock;
 
 /// 128 range partitions keep each partition's accumulator array under ~200 KiB for 1.5M keys
 /// (100% private L2 resident on modern server cores) and let 40+ workers fold in parallel with

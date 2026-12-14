@@ -39,8 +39,8 @@ use brew_common::{Error, LogicalType, Memory, PhysicalType, Reservation, Result,
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::pairs::in_parallel;
-use crate::sort::signed::SignedBlock;
+use crate::operators::runtime::aggregate::pairs::in_parallel;
+use crate::operators::runtime::signed::SignedBlock;
 
 /// A merge worker needs enough places to read before borrowing a thread pays for itself.
 const MERGE_PLACES_PER_WORKER: usize = 16_384;

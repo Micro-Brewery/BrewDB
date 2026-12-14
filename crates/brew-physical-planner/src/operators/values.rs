@@ -34,7 +34,7 @@ impl PhysicalOperator for Values {
 
     fn create_state<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let one = Chunk::with_rows(Vec::new(), 1)?;
         let source = Schema::empty();

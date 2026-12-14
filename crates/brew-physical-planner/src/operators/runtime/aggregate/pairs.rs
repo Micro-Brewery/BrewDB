@@ -17,14 +17,12 @@
 //! the group hash, so that the counting pass can take a split each and find all of a group's pairs
 //! in the one it took.
 
-pub(crate) use brew_physical_planner::operators::runtime::parallel::{
-    in_parallel, in_parallel_void, together,
-};
+pub(crate) use crate::operators::runtime::parallel::{in_parallel, in_parallel_void, together};
 use std::mem::size_of;
 
 use brew_common::{Error, Memory, Reservation, Result, Stage, stage};
 
-use brew_physical_planner::operators::runtime::key::{mix, spread};
+use crate::operators::runtime::key::{mix, spread};
 
 /// How many radix partitions the pairs are spread over.
 pub(crate) const PARTITIONS: usize = 64;

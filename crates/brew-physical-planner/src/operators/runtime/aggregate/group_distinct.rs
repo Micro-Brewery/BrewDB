@@ -28,13 +28,13 @@ use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value,
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::group::signed_value;
-use crate::aggregate::pairs::{
+use crate::operators::runtime::aggregate::group::signed_value;
+use crate::operators::runtime::aggregate::pairs::{
     self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
 };
-use crate::sort::signed::SignedBlock;
-use brew_physical_planner::operators::runtime::key::{mix, spread};
-use brew_physical_planner::operators::runtime::rows;
+use crate::operators::runtime::key::{mix, spread};
+use crate::operators::runtime::rows;
+use crate::operators::runtime::signed::SignedBlock;
 
 const EMPTY: u32 = u32::MAX;
 
@@ -761,7 +761,10 @@ fn emit(
     memory: &Memory,
 ) -> Result<Output> {
     let timing = stage::Timing::start(Stage::Emit);
-    let mut best = crate::aggregate::group::largest(groups.len(), bound, |slot| counts[slot]);
+    let mut best =
+        crate::operators::runtime::aggregate::group::largest(groups.len(), bound, |slot| {
+            counts[slot]
+        });
     best.sort_unstable();
     let mut output = Vec::with_capacity(best.len());
     for slot in best {
@@ -1464,7 +1467,7 @@ mod tests {
     use brew_common::{LogicalType, Memory, Value};
     use brew_vector::Vector;
 
-    use crate::aggregate::pairs::{Held, Record, Run, distinct_pairs};
+    use crate::operators::runtime::aggregate::pairs::{Held, Record, Run, distinct_pairs};
 
     use super::{Column, Composite, Shape, count_groups, counting_pieces, gathered, sizes_of};
 
@@ -1693,7 +1696,7 @@ mod tests {
 
     /// Every split merged and flattened into rows, sorted so the split order does not show.
     fn rows_of(
-        counted: &[crate::aggregate::pairs::Counted],
+        counted: &[crate::operators::runtime::aggregate::pairs::Counted],
         splits: usize,
         shape: &Shape,
     ) -> Vec<Vec<Value>> {
@@ -1702,7 +1705,7 @@ mod tests {
 
     /// The same, finishing on `degree` threads, which is what decides whether a split gets cut up.
     fn rows_at(
-        counted: &[crate::aggregate::pairs::Counted],
+        counted: &[crate::operators::runtime::aggregate::pairs::Counted],
         splits: usize,
         shape: &Shape,
         degree: usize,

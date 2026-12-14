@@ -31,6 +31,26 @@ pub struct GroupingSets {
 }
 
 impl PhysicalOperator for GroupingSets {
+    fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        Ok(crate::ExecutionCapabilities::BREAKER)
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let (sink, source) = super::runtime::aggregate::grouping_sets::GroupingSets::new(
+            ctx.plan,
+            ctx.input(0)?,
+            &self,
+            resources.memory,
+            ctx.session,
+            resources.cancel,
+        )?;
+        Ok(crate::OperatorStates::breaker(Arc::new(sink), source))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_grouping_sets(self);
     }

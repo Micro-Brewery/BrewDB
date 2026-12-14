@@ -9,7 +9,7 @@
 //!
 //! So the rows go both ways. Each instance folds the numeric side into a table of its own and
 //! buffers a pair record partitioned by the pair hash, and at the end the pairs are deduplicated by
-//! [`crate::aggregate::pairs`] and the survivors are counted into the group tables the numeric side already
+//! [`crate::operators::runtime::aggregate::pairs`] and the survivors are counted into the group tables the numeric side already
 //! built. A surviving pair carries its group hash, and the split it comes back in is picked by the
 //! top bits of that hash, which is the same arithmetic that picked the group's owner, so the split
 //! and the owner are the same number and no group has to be looked for anywhere else.
@@ -36,12 +36,12 @@ use brew_functions::aggregate::Accumulator;
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Vector};
 
-use crate::aggregate::pairs::{
+use crate::operators::runtime::aggregate::pairs::{
     self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel,
     scatter_seeded,
 };
-use crate::sort::signed::SignedBlock;
-use brew_physical_planner::operators::runtime::rows;
+use crate::operators::runtime::rows;
+use crate::operators::runtime::signed::SignedBlock;
 
 const EMPTY: u32 = u32::MAX;
 const FLUSH_ROWS: usize = 32_768;
@@ -750,9 +750,11 @@ impl Table {
 
     fn finish(&mut self, bound: usize, memory: &Memory) -> Result<Output> {
         let timing = stage::Timing::start(Stage::Emit);
-        let best = crate::aggregate::group::largest(self.states.len(), bound, |slot| {
-            self.states[slot].count
-        });
+        let best = crate::operators::runtime::aggregate::group::largest(
+            self.states.len(),
+            bound,
+            |slot| self.states[slot].count,
+        );
         let mut output = Vec::with_capacity(best.len());
         for slot in best {
             let key = self.keys[slot];
@@ -805,7 +807,7 @@ mod tests {
 
     use brew_common::{Memory, Value};
 
-    use crate::aggregate::pairs::{
+    use crate::operators::runtime::aggregate::pairs::{
         Held, PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift,
     };
 
@@ -942,7 +944,7 @@ mod tests {
             for valid in [true, false] {
                 let hash = group_hash(group, valid);
                 assert_eq!(
-                    crate::aggregate::pairs::split_of(hash, PARTITIONS),
+                    crate::operators::runtime::aggregate::pairs::split_of(hash, PARTITIONS),
                     (hash >> shift()) as usize
                 );
             }

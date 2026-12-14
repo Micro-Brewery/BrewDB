@@ -3,16 +3,16 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::{Prepared, Scratch};
 use brew_common::{Cancel, Error, LogicalType, Memory, Result, Session, Value};
 use brew_logical_planner::Plan;
-use brew_physical_planner::{Prepared, Scratch};
 use brew_pipeline::Lease;
 use brew_pipeline::{GlobalSourceState, Morsel, Progress, Sink};
 use brew_vector::{Chunk, Vector};
 
 use super::group::{Aggregate, Partitioned};
-use crate::schema::Schema;
-use brew_physical_planner::operators::Buffered;
+use crate::Schema;
+use crate::operators::Buffered;
 
 /// The per-query states share the query's memory account, never a budget per set.
 #[derive(Debug)]
@@ -47,7 +47,7 @@ impl<'a> GroupingSets<'a> {
     pub(crate) fn new(
         plan: &'a Plan,
         input: &Schema,
-        operator: &brew_physical_planner::GroupingSets,
+        operator: &crate::GroupingSets,
         memory: &Memory,
         session: &Session,
         cancel: &Cancel,

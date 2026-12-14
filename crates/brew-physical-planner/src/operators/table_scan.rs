@@ -157,7 +157,7 @@ impl PhysicalOperator for TableScan {
 
     fn create_state<'a>(
         self: Arc<Self>,
-        _context: &PrepareContext<'_>,
+        _context: &PrepareContext<'_, '_>,
     ) -> Result<OperatorStates<'a>> {
         match &self.source {
             TableScanSource::Scanner(source) => {

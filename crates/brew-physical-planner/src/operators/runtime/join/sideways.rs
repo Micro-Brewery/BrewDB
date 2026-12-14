@@ -82,11 +82,11 @@ use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::pairs::{in_parallel, in_parallel_void};
-use crate::aggregate::table::{Across, hash};
-use crate::join::lookup::has_nulls;
-use crate::schema::Schema;
-use brew_physical_planner::evaluate_all_in_time_zone;
+use crate::Schema;
+use crate::evaluate_all_in_time_zone;
+use crate::operators::runtime::aggregate::pairs::{in_parallel, in_parallel_void};
+use crate::operators::runtime::aggregate::table::{Across, hash};
+use crate::operators::runtime::join::lookup::has_nulls;
 
 /// The most a runtime filter may take, which is thirty two megabytes.
 ///
@@ -122,7 +122,7 @@ fn within_dense_budget(range: u64, rows: usize, bytes: usize) -> bool {
 /// the order the three steps happen in. A [`Sideways`] that was never armed answers nothing to
 /// everything, which is what a join that cannot use one leaves behind.
 #[derive(Debug, Default)]
-pub(crate) struct Sideways<'a> {
+pub struct Sideways<'a> {
     /// How to read the build side's key out of its chunks. Written by the join while the query is
     /// being built, and read by the sink at the end of the build side.
     keyed: OnceLock<Keyed<'a>>,
@@ -154,7 +154,7 @@ pub(crate) struct Sideways<'a> {
 /// has no range and may still have a filter. A side too large for [`BUDGET`] has a range and no
 /// filter.
 #[derive(Debug, Default)]
-pub(crate) struct Found {
+pub struct Found {
     /// The smallest and the largest key, both ends or neither.
     range: Option<(Bound, Bound)>,
     /// The keys themselves, to the precision ten bits each buys.
@@ -258,7 +258,7 @@ const KEYS: usize = 1 << 12;
 /// and not beside the exact rows, which already skip every part they hold nothing in. Only up to
 /// [`KEYS`].
 #[derive(Debug)]
-pub(crate) struct Keys {
+pub struct Keys {
     keys: Vec<i64>,
 }
 
@@ -266,7 +266,7 @@ impl Keys {
     /// Whether no key falls inside a part whose column spans `range`.
     ///
     /// `false` for a range with an open end or one that is not an integer, which keeps the part.
-    pub(crate) fn misses(&self, range: &Range) -> bool {
+    pub fn misses(&self, range: &Range) -> bool {
         let (Some(Bound::Int(low)), Some(Bound::Int(high))) = (&range.low, &range.high) else {
             return false;
         };
@@ -288,7 +288,7 @@ impl Keys {
 /// their range, and the range of a child column that is not in its parent's order is the whole
 /// table.
 #[derive(Debug)]
-pub(crate) struct Domain {
+pub struct Domain {
     /// The parent's smallest key, which is bit zero.
     base: i128,
     /// How many key values from `base` the bitmap covers.
@@ -309,7 +309,7 @@ impl Domain {
     /// A bitmap whose bit `n` stands for key `n`, out of words set that way by somebody else.
     ///
     /// The one extra word on the end is the always clear bit [`words_for`] leaves room for.
-    pub(crate) fn from_words(mut words: Vec<u64>) -> Self {
+    pub fn from_words(mut words: Vec<u64>) -> Self {
         let range = words.len() as u64 * 64;
         words.push(0);
         Self { base: 0, range, words: Arc::new(words) }
@@ -317,7 +317,7 @@ impl Domain {
 
     /// Exposes the bitmap's `(base, range, words)` so a join lookup over the exact same build side
     /// can reuse the bitmap in `Ranked` without re-scanning the key column.
-    pub(crate) fn shared_bitmap(&self) -> (i128, u64, Arc<Vec<u64>>) {
+    pub fn shared_bitmap(&self) -> (i128, u64, Arc<Vec<u64>>) {
         (self.base, self.range, Arc::clone(&self.words))
     }
 
@@ -327,7 +327,7 @@ impl Domain {
     /// in key order, which is every key of a table loaded in the order its identifiers were handed
     /// out, a filtered parent leaves whole parts of the child with no key it holds, and those are
     /// never read. `false` for an open or non integer range and for one wider than [`SPAN`].
-    pub(crate) fn misses(&self, range: &Range) -> bool {
+    pub fn misses(&self, range: &Range) -> bool {
         let (Some(Bound::Int(low)), Some(Bound::Int(high))) = (&range.low, &range.high) else {
             return false;
         };
@@ -378,7 +378,7 @@ impl Domain {
     /// A null key is not one, because a null matches nothing under the rule this is armed for.
     /// `block` is the caller's to keep between chunks, and is only used by the form at the end that
     /// has to widen every key before it can look at one.
-    pub(crate) fn kept(&self, keys: &Vector, rows: usize, block: &mut Vec<i64>) -> Kept {
+    pub fn kept(&self, keys: &Vector, rows: usize, block: &mut Vec<i64>) -> Kept {
         // Both faster forms need the base to fit an `i64`, so that a key's offset from it is the
         // wrapping subtraction [`Self::bit`] is written for, and a range short enough that a key
         // the other side of the wrap cannot land back inside it.
@@ -440,7 +440,7 @@ impl Domain {
     /// the filter before it threw most of the chunk away, which the scan times rather than guesses,
     /// see `Order` in `source.rs`. The rows are moved down in place without a branch on the answer,
     /// since a bitmap that keeps a row in a hundred and one that keeps half of them both run here.
-    pub(crate) fn retain(&self, keys: &Vector, rows: &mut Vec<u32>) {
+    pub fn retain(&self, keys: &Vector, rows: &mut Vec<u32>) {
         fn compact(rows: &mut Vec<u32>, mut held: impl FnMut(usize) -> bool) {
             let mut kept = 0;
             for at in 0..rows.len() {
@@ -522,7 +522,7 @@ impl Domain {
     /// returning the surviving row count. Avoids materializing and copying `Vec<u32>` indices when
     /// a pushed filter already produced a bitmask, and reuses block word-bound skipping for dense
     /// blocks while testing only set bits for sparse blocks.
-    pub(crate) fn retain_mask(&self, keys: &Vector, mask: &mut [u64], rows: usize) -> usize {
+    pub fn retain_mask(&self, keys: &Vector, mask: &mut [u64], rows: usize) -> usize {
         let none_null = keys.none_null();
         let validity = keys.validity();
         let armed = i64::try_from(self.base).ok().filter(|_| self.range < 1 << 62);
@@ -1257,7 +1257,7 @@ fn ascending<T: Copy + Into<i64>>(values: &[T]) -> bool {
 /// row the bitmap does not do, thirty two times the bytes of a bit a row, and a count the loop had
 /// to carry where a popcount a word gets it after the fact.
 #[derive(Debug)]
-pub(crate) struct Kept {
+pub struct Kept {
     bits: Vec<u64>,
     count: usize,
 }
@@ -1281,12 +1281,12 @@ impl Kept {
     }
 
     /// How many rows were kept.
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.count
     }
 
     /// The kept rows in order, which is what a selection is built from.
-    pub(crate) fn indices(&self) -> Vec<u32> {
+    pub fn indices(&self) -> Vec<u32> {
         let mut kept = Vec::with_capacity(self.count);
         for (index, &bits) in self.bits.iter().enumerate() {
             let mut bits = bits;
@@ -1305,7 +1305,7 @@ impl Kept {
 /// length to move on, and the count comes out of a popcount a word rather than being carried.
 /// The share of the leading eights of `keys` that hold one key the eight before them ended on,
 /// which [`Domain::kept`] tests without a lookup. A key that is not a flat `INTEGER` counts none.
-pub(crate) fn repeated(keys: &Vector) -> f64 {
+pub fn repeated(keys: &Vector) -> f64 {
     const EIGHTS: usize = 16;
     let Some(Data::Int32(values)) = keys.data() else { return 0.0 };
     let values = values.as_slice();
@@ -1357,7 +1357,7 @@ fn marked(rows: usize, mut word_of: impl FnMut(usize, usize) -> u64) -> Kept {
 /// the link of `lineitem` to `orders` is six million rows of it, and a join whose build side turns
 /// out to hold every parent never asks. See [`found_for`].
 #[derive(Debug)]
-pub(crate) struct Exact {
+pub struct Exact {
     /// Rows the parent has, which is known before anything is read.
     parents: u64,
     /// Rows the driving table has, when it is one file and so could have a link.
@@ -1384,18 +1384,18 @@ pub(crate) struct Exact {
 
 /// The persisted tables a join's [`Exact`] reads its key map and its link out of.
 #[derive(Debug)]
-pub(crate) struct Stored {
+pub struct Stored {
     /// The parent's persisted table and the column its key map is over.
-    pub(crate) parent: Arc<dyn ColumnarSnapshot>,
-    pub(crate) column: usize,
+    pub parent: Arc<dyn ColumnarSnapshot>,
+    pub column: usize,
     /// The driving table's persisted table and the edge its link is stored under.
-    pub(crate) child: Option<(Arc<dyn ColumnarSnapshot>, Edge)>,
+    pub child: Option<(Arc<dyn ColumnarSnapshot>, Edge)>,
 }
 
 impl Exact {
     /// The key map of the parent and the link from the driving table to it, if there is one.
     #[cfg(test)]
-    pub(crate) fn new(keys: KeyMap, link: Option<Link>) -> Self {
+    pub fn new(keys: KeyMap, link: Option<Link>) -> Self {
         Self {
             parents: keys.len(),
             children: link.as_ref().map(Link::children),
@@ -1410,7 +1410,7 @@ impl Exact {
     }
 
     /// The same, read out of the files when a build side first asks.
-    pub(crate) fn stored(stored: Stored) -> Self {
+    pub fn stored(stored: Stored) -> Self {
         Self {
             parents: stored.parent.row_count() as u64,
             children: stored.child.as_ref().map(|(child, _)| child.row_count() as u64),
@@ -1446,13 +1446,13 @@ impl Exact {
 
     /// The key map of a driving table's own unique column, read out of the file when the keys a
     /// reduction kept first ask, which turns those keys straight into the rows that hold them.
-    pub(crate) fn own(table: Arc<dyn ColumnarSnapshot>, column: usize) -> Self {
+    pub fn own(table: Arc<dyn ColumnarSnapshot>, column: usize) -> Self {
         Self { own: true, ..Self::stored(Stored { parent: table, column, child: None }) }
     }
 
     /// The same, for a relation that keeps every row its scan reads, which is gathered up to
     /// [`BARE`] rather than [`GATHERED`].
-    pub(crate) fn bare(self) -> Self {
+    pub fn bare(self) -> Self {
         Self { gathered: BARE, ..self }
     }
 
@@ -1480,7 +1480,7 @@ impl Exact {
 
     /// The same, with the adjacency handed over already built.
     #[cfg(test)]
-    pub(crate) fn adjacent(keys: KeyMap, adjacency: Adjacency) -> Self {
+    pub fn adjacent(keys: KeyMap, adjacency: Adjacency) -> Self {
         Self {
             parents: keys.len(),
             children: Some(adjacency.children()),
@@ -1532,7 +1532,7 @@ impl Exact {
 /// expression the hash table is built on, evaluated the same way. A caller that runs the build
 /// side itself hands the keys over already made, as the one column of each chunk.
 #[derive(Debug)]
-pub(crate) enum Keyed<'a> {
+pub enum Keyed<'a> {
     /// The key expression over the build side's rows.
     Evaluated { plan: &'a Plan, expr: ExprRef, schema: Schema, time_zone: SessionTimeZone },
     /// The keys themselves, the first column of each chunk.
@@ -1541,17 +1541,12 @@ pub(crate) enum Keyed<'a> {
 
 impl<'a> Keyed<'a> {
     /// The key expression `expr` over rows shaped like `schema`.
-    pub(crate) fn new(
-        plan: &'a Plan,
-        expr: ExprRef,
-        schema: Schema,
-        time_zone: SessionTimeZone,
-    ) -> Self {
+    pub fn new(plan: &'a Plan, expr: ExprRef, schema: Schema, time_zone: SessionTimeZone) -> Self {
         Self::Evaluated { plan, expr, schema, time_zone }
     }
 
     /// The keys of `chunk`.
-    pub(crate) fn keys(&self, chunk: &Chunk) -> Result<Option<Vector>> {
+    pub fn keys(&self, chunk: &Chunk) -> Result<Option<Vector>> {
         match self {
             Self::Evaluated { plan, expr, schema, time_zone } => {
                 let keys = evaluate_all_in_time_zone(plan, &[*expr], schema, chunk, *time_zone)?;
@@ -1564,7 +1559,7 @@ impl<'a> Keyed<'a> {
 
 impl<'a> Sideways<'a> {
     /// A handoff nobody has armed, which is what a join that cannot use one leaves behind.
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
 
@@ -1573,7 +1568,7 @@ impl<'a> Sideways<'a> {
     /// Called at most once, while the query is being built and before anything runs. A second call
     /// is ignored rather than refused, because the only caller is the one place in [`crate::build`]
     /// that makes one of these and a second arming would be a bug there rather than in a query.
-    pub(crate) fn keying(&self, keyed: Keyed<'a>) {
+    pub fn keying(&self, keyed: Keyed<'a>) {
         let _ = self.keyed.set(keyed);
     }
 
@@ -1581,12 +1576,12 @@ impl<'a> Sideways<'a> {
     ///
     /// Separate from [`Sideways::keying`] because the two are read by different operators and a scan
     /// that knows the column has no use for the expression that produced the range.
-    pub(crate) fn about(&self, binding: ColumnBinding) {
+    pub fn about(&self, binding: ColumnBinding) {
         let _ = self.binding.set(binding);
     }
 
     /// How to read the build side's key, for the sink that is about to walk it.
-    pub(crate) fn keyed(&self) -> Option<&Keyed<'a>> {
+    pub fn keyed(&self) -> Option<&Keyed<'a>> {
         self.keyed.get()
     }
 
@@ -1594,38 +1589,38 @@ impl<'a> Sideways<'a> {
     ///
     /// Called at most once, next to [`Sideways::keying`], and only for a join over a relationship
     /// whose link the file holds.
-    pub(crate) fn exactly(&self, exact: Exact) {
+    pub fn exactly(&self, exact: Exact) {
         let _ = self.exact.set(exact);
     }
 
     /// What turns the keys into rows, for the sink, when the join was armed with it.
-    pub(crate) fn exact(&self) -> Option<&Exact> {
+    pub fn exact(&self) -> Option<&Exact> {
         self.exact.get()
     }
 
     /// The driving column this is about, in the scan's own naming, once the join has armed it.
-    pub(crate) fn binding(&self) -> Option<ColumnBinding> {
+    pub fn binding(&self) -> Option<ColumnBinding> {
         self.binding.get().copied()
     }
 
     /// Asks for the build side's keys as a bitmap, for a join above that narrows its own table by
     /// them. Called while the query is being built.
-    pub(crate) fn wanted(&self) {
+    pub fn wanted(&self) {
         let _ = self.wanted.set(());
     }
 
     /// Says the scan reads this handoff as one of several. See [`Sideways::aside`].
-    pub(crate) fn set_aside(&self) {
+    pub fn set_aside(&self) {
         let _ = self.aside.set(());
     }
 
     /// Whether exact rows from this handoff would be placed by the scan. See [`Sideways::aside`].
-    pub(crate) fn placed(&self) -> bool {
+    pub fn placed(&self) -> bool {
         self.aside.get().is_none()
     }
 
     /// Says a scan took this as its own, so the exact rows it makes are the rows that scan reads.
-    pub(crate) fn own(&self) {
+    pub fn own(&self) {
         let _ = self.owned.set(());
     }
 
@@ -1636,26 +1631,26 @@ impl<'a> Sideways<'a> {
     /// row that scan reads is then a row whose key one of the build side's rows holds, and the
     /// filters and projections between it and the join can drop such a row but cannot make one.
     /// That is what lets the join above answer without looking anything up. See
-    /// [`crate::join::hash_join::Probe::settled_by`].
-    pub(crate) fn settles(&self) -> bool {
+    /// [`crate::operators::runtime::join::hash_join::Probe::settled_by`].
+    pub fn settles(&self) -> bool {
         self.owned.get().is_some()
             && self.placed()
             && self.binding().is_some_and(|binding| self.rows(binding.table).is_some())
     }
 
     /// Whether a join above asked for [`Sideways::kept`].
-    pub(crate) fn is_wanted(&self) -> bool {
+    pub fn is_wanted(&self) -> bool {
         self.wanted.get().is_some()
     }
 
     /// The build side's keys as a bitmap, once the build side has finished and made one.
-    pub(crate) fn kept(&self) -> Option<&Domain> {
+    pub fn kept(&self) -> Option<&Domain> {
         let found = self.found.get()?;
         found.domain.as_ref().or(found.held.as_ref())
     }
 
     /// Records what the build side held. Called once, when the build side's pipeline finishes.
-    pub(crate) fn found(&self, found: Found) {
+    pub fn found(&self, found: Found) {
         let _ = self.found.set(found);
     }
 
@@ -1664,7 +1659,7 @@ impl<'a> Sideways<'a> {
     /// Empty unless this was armed, the build side has finished, it found a range, and the column
     /// the range is about is one of this scan's. The positions are positions in the scan's
     /// projection, which is what a binding into a scan's own table index already is.
-    pub(crate) fn tests(&self, index: u32) -> Vec<(usize, Op, Bound)> {
+    pub fn tests(&self, index: u32) -> Vec<(usize, Op, Bound)> {
         let (Some(binding), Some(Some((low, high)))) =
             (self.binding.get(), self.found.get().map(|found| &found.range))
         else {
@@ -1682,7 +1677,7 @@ impl<'a> Sideways<'a> {
     /// `None` on everything the tests above answer nothing about, and also on a build side that was
     /// too large for one. The position is the same projection position, because a row is dropped by
     /// reading the column the scan has just produced rather than by reading the table.
-    pub(crate) fn sifting(&self, index: u32) -> Option<(usize, &Blocked)> {
+    pub fn sifting(&self, index: u32) -> Option<(usize, &Blocked)> {
         let binding = self.binding.get()?;
         if binding.table != index {
             return None;
@@ -1694,7 +1689,7 @@ impl<'a> Sideways<'a> {
     ///
     /// `None` on everything the tests above answer nothing about, and on a join that was not armed
     /// with an [`Exact`] or whose keys could not all be read as integers.
-    pub(crate) fn rows(&self, index: u32) -> Option<&Rids> {
+    pub fn rows(&self, index: u32) -> Option<&Rids> {
         if self.binding.get()?.table != index {
             return None;
         }
@@ -1710,7 +1705,7 @@ impl<'a> Sideways<'a> {
     ///
     /// `within` is how many rows the scan already reads one at a time, when another join handed it
     /// few enough of them. See [`listed_keys`].
-    pub(crate) fn reach(&self, index: u32, within: Option<u64>, threads: usize) -> Option<u64> {
+    pub fn reach(&self, index: u32, within: Option<u64>, threads: usize) -> Option<u64> {
         if self.binding.get()?.table != index {
             return None;
         }
@@ -1719,7 +1714,7 @@ impl<'a> Sideways<'a> {
 
     /// The rows of a scan of `index` the kept keys reach, gathered the first time this is asked,
     /// on up to `threads` threads.
-    pub(crate) fn gather(&self, index: u32, threads: usize) -> Option<&Rids> {
+    pub fn gather(&self, index: u32, threads: usize) -> Option<&Rids> {
         if self.binding.get()?.table != index {
             return None;
         }
@@ -1730,7 +1725,7 @@ impl<'a> Sideways<'a> {
     ///
     /// Asked once by the scan rather than kept up to date, because it is settled when the build side
     /// finishes and nothing changes it after.
-    pub(crate) fn reduction(&self, index: u32) -> Option<Reduced> {
+    pub fn reduction(&self, index: u32) -> Option<Reduced> {
         if self.binding.get()?.table != index {
             return None;
         }
@@ -1748,7 +1743,7 @@ impl<'a> Sideways<'a> {
 
     /// The build side's keys as a sorted list the scan of `index` rules out parts with, and which of
     /// its columns holds the key. See [`Keys`].
-    pub(crate) fn keys(&self, index: u32) -> Option<(usize, &Keys)> {
+    pub fn keys(&self, index: u32) -> Option<(usize, &Keys)> {
         let binding = self.binding.get()?;
         if binding.table != index {
             return None;
@@ -1760,7 +1755,7 @@ impl<'a> Sideways<'a> {
     /// key map, when a reduction has read both. A row of the scan with a parent holds the key that
     /// parent holds, so the scan can take the column from the key map at its rows instead of
     /// decoding it. See `Scan::keys_from_link`.
-    pub(crate) fn linked(&self, index: u32) -> Option<(usize, &Link, &KeyMap)> {
+    pub fn linked(&self, index: u32) -> Option<(usize, &Link, &KeyMap)> {
         let binding = self.binding.get()?;
         if binding.table != index {
             return None;
@@ -1771,7 +1766,7 @@ impl<'a> Sideways<'a> {
 
     /// The build side's keys as a bitmap the scan of `index` tests its rows against, and which of
     /// its columns holds the key. See [`Domain`].
-    pub(crate) fn domain(&self, index: u32) -> Option<(usize, &Domain)> {
+    pub fn domain(&self, index: u32) -> Option<(usize, &Domain)> {
         let binding = self.binding.get()?;
         if binding.table != index {
             return None;
@@ -1790,7 +1785,7 @@ impl<'a> Sideways<'a> {
 
     /// The bitmap kept beside the exact rows, for a scan that cannot place them. See
     /// [`Found::spare`].
-    pub(crate) fn spare(&self, index: u32) -> Option<(usize, &Domain)> {
+    pub fn spare(&self, index: u32) -> Option<(usize, &Domain)> {
         let binding = self.binding.get()?;
         if binding.table != index {
             return None;
@@ -1811,7 +1806,7 @@ impl<'a> Sideways<'a> {
 /// whose column at that position is an expression rather than a column ends it, because a set of
 /// values says nothing about what an expression over them produces, and so does a node the builder
 /// would have refused anyway, which is here as well so that the two cannot drift apart.
-pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBinding> {
+pub fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBinding> {
     let mut at = node;
     let mut binding = binding;
     loop {
@@ -1860,7 +1855,7 @@ pub(crate) fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Opt
     }
 }
 
-pub(crate) use brew_physical_planner::operators::runtime::cutoff::through;
+pub use crate::operators::runtime::cutoff::through;
 
 /// What the build side holds, read off the chunks it was gathered into.
 ///
@@ -1884,7 +1879,7 @@ pub(crate) use brew_physical_planner::operators::runtime::cutoff::through;
 ///
 /// With `placed` false, no exact rows, because the scan reads this handoff as one of several and
 /// places only the rows of its own. The bitmap over the key values is made as it would be.
-pub(crate) fn found_for(
+pub fn found_for(
     keyed: &Keyed<'_>,
     exact: Option<&Exact>,
     chunks: &[Chunk],
@@ -1895,7 +1890,7 @@ pub(crate) fn found_for(
 }
 
 /// Like [`found_for`], running key extraction and dense bitmap construction across `threads`.
-pub(crate) fn found_for_on(
+pub fn found_for_on(
     keyed: &Keyed<'_>,
     exact: Option<&Exact>,
     chunks: &[Chunk],
@@ -2939,7 +2934,7 @@ fn domain_of(keyed: &Keyed<'_>, exact: &Exact, chunks: &[Chunk]) -> Result<Optio
 /// The cheap half of [`found`], and the half that survives a column the filter could not be sized
 /// for. Two comparisons a chunk against numbers already in a register.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Extremes {
+pub struct Extremes {
     low: Option<Bound>,
     high: Option<Bound>,
 }
@@ -2951,7 +2946,7 @@ impl Extremes {
     /// compares with, widens this by nothing. That is right for the nulls, because a null key
     /// matches nothing under the rule this is armed for, and right for the type, because a column
     /// this cannot summarize leaves the range as it was and the range is only ever used to exclude.
-    pub(crate) fn widen(&mut self, keys: &Vector) {
+    pub fn widen(&mut self, keys: &Vector) {
         let range = Range::of(keys);
         if let Some(low) = range.low {
             self.low = Some(match self.low.take() {
@@ -2971,14 +2966,14 @@ impl Extremes {
     ///
     /// Both or neither, because a range with one open end excludes nothing on that side and a caller
     /// that had to check would be a caller that could forget.
-    pub(crate) fn into_range(self) -> Option<(Bound, Bound)> {
+    pub fn into_range(self) -> Option<(Bound, Bound)> {
         Some((self.low?, self.high?))
     }
 }
 
 impl Found {
     /// The keys one relation of a consistent reduction kept, as a bitmap whose bit `n` is key `n`,
-    /// for the scan of the relation above it. See [`crate::aggregate::consistent`].
+    /// for the scan of the relation above it. See [`crate::operators::runtime::aggregate::consistent`].
     ///
     /// The range goes with it, so that the zone maps rule out the parts outside it, and so do the
     /// keys as a list when there are few enough of them to list. The bitmap is what the scan tests
@@ -2987,7 +2982,7 @@ impl Found {
     /// With an [`Exact`] whose table carries the backward adjacency, the scan can read the rows the
     /// keys reach instead, and nothing else. That is left for the scan to choose once every relation
     /// before it has finished, see [`Listing`].
-    pub(crate) fn kept(words: Vec<u64>, exact: Option<&Exact>) -> Self {
+    pub fn kept(words: Vec<u64>, exact: Option<&Exact>) -> Self {
         let count: u64 = words.iter().map(|word| u64::from(word.count_ones())).sum();
         let low = members(&words).next();
         let high = words
@@ -3040,22 +3035,22 @@ impl Found {
         listing.gathered.get_or_init(|| gathered(exact, planned, threads)).as_ref()
     }
 
-    /// A build side that turned out to hold this, for the tests that stand in for one.
-    #[cfg(test)]
-    pub(crate) fn of(range: Option<(Bound, Bound)>, filter: Option<Blocked>) -> Self {
+    /// Restrict the probe side using the build range and optional membership filter.
+    #[must_use]
+    pub fn of(range: Option<(Bound, Bound)>, filter: Option<Blocked>) -> Self {
         Self { range, filter, ..Self::default() }
     }
 
     /// The same, with the keys as a sorted list beside the range.
-    #[cfg(test)]
-    pub(crate) fn listing(range: Option<(Bound, Bound)>, mut keys: Vec<i64>) -> Self {
+    #[must_use]
+    pub fn listing(range: Option<(Bound, Bound)>, mut keys: Vec<i64>) -> Self {
         keys.sort_unstable();
         Self { keys: Some(Keys { keys }), ..Self::of(range, None) }
     }
 
     /// The same, with an exact set of driving rows.
-    #[cfg(test)]
-    pub(crate) fn exactly(range: Option<(Bound, Bound)>, rows: Rids) -> Self {
+    #[must_use]
+    pub fn exactly(range: Option<(Bound, Bound)>, rows: Rids) -> Self {
         Self { range, filter: None, rows: Some(rows), ..Self::default() }
     }
 }

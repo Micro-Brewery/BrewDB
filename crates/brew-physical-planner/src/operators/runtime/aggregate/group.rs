@@ -37,30 +37,28 @@ use brew_functions::aggregate::{
 };
 use brew_functions::common::is_true;
 use brew_logical_planner::{
-    AggregateExpr, CastExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, Slice,
+    AggregateExpr, CastExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan,
 };
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::aggregate::group_count;
-use crate::aggregate::group_distinct;
-use crate::aggregate::group_mixed;
-use crate::aggregate::group_ranged;
-use crate::aggregate::group_sum;
-use crate::aggregate::pairs::{self, together};
-use crate::aggregate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
-use crate::schema::Schema;
-use crate::sort::blocks::{self, Blocks};
-use crate::sort::places::Places;
-use crate::sort::signed::SignedBlock;
-use crate::sort::spill::{Reader, Spill};
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::key::{
-    BigIntSet, Key, RowSet, fill, mix, set, spread,
-};
-use brew_physical_planner::operators::runtime::rows;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::operators::Buffered;
+use crate::operators::runtime::aggregate::group_count;
+use crate::operators::runtime::aggregate::group_distinct;
+use crate::operators::runtime::aggregate::group_mixed;
+use crate::operators::runtime::aggregate::group_ranged;
+use crate::operators::runtime::aggregate::group_sum;
+use crate::operators::runtime::aggregate::pairs::{self, together};
+use crate::operators::runtime::aggregate::table::{Origin, Probe, Table, Walk, held_at, slot_at};
+use crate::operators::runtime::blocks::{self, Blocks};
+use crate::operators::runtime::key::{BigIntSet, Key, RowSet, fill, mix, set, spread};
+use crate::operators::runtime::places::Places;
+use crate::operators::runtime::rows;
+use crate::operators::runtime::signed::SignedBlock;
+use crate::operators::runtime::spill::{Reader, Spill};
+use crate::{Prepared, Scratch};
 
 /// One aggregate call, taken apart once when the operator is built.
 #[derive(Debug, Clone)]
@@ -1498,7 +1496,7 @@ const GATHER_ROWS: usize = 16_384;
 const WINDOW_RATE: usize = 2;
 
 /// The places a map read by value may clear before a row has been folded, which is enough for the
-/// smallest window [`coded_within`](crate::aggregate::table::coded_within) makes and a few times over.
+/// smallest window [`coded_within`](crate::operators::runtime::aggregate::table::coded_within) makes and a few times over.
 const WINDOW_SLACK: usize = 4_096;
 
 /// How much of one set of tables per instance the cache is taken to hold.
@@ -1527,12 +1525,13 @@ impl<'a> Aggregate<'a> {
     ///
     /// If an entry in the aggregate list is not an aggregate, which [`Plan::validate`] rejects and
     /// which is checked again here because this operator has no sensible behaviour if it is wrong.
+    #[cfg(test)]
     pub(crate) fn new(
         plan: &'a Plan,
         input: &Schema,
         index: u32,
-        groups: Slice,
-        aggregates: Slice,
+        groups: brew_expr::Slice,
+        aggregates: brew_expr::Slice,
         memory: &Memory,
     ) -> Result<(Self, Buffered)> {
         Self::new_expressions(
@@ -2029,11 +2028,6 @@ impl<'a> Aggregate<'a> {
         // block at a time, so a bound that keeps most of the groups is left to the filter.
         let kept: Vec<usize> = (0..groups).filter(|&slot| !fails(slot)).collect();
         (kept.len() <= groups / 2).then_some(kept)
-    }
-
-    /// What this operator produces, which is the group expressions followed by the aggregates.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
     }
 
     /// One input chunk, with the group keys, the arguments and the filters evaluated out of it.
@@ -2867,7 +2861,7 @@ impl<'a> Aggregate<'a> {
             coded_on: Vec::new(),
             coded_places: Vec::new(),
             place_sums: PlaceSums::default(),
-            coded_values: crate::aggregate::table::Widened::default(),
+            coded_values: crate::operators::runtime::aggregate::table::Widened::default(),
             slot_runs: Vec::new(),
             coded_spent: 0,
             coded_read: 0,
@@ -2877,7 +2871,7 @@ impl<'a> Aggregate<'a> {
             // aggregate that closes its groups, whose table sees only the first and the last run of
             // each chunk. On TPC-H q02 that was a map grown to 200,000 places for 642 rows.
             coded_free: if share.before_the_split() && !self.closes() {
-                crate::aggregate::table::WIDE_COMBOS
+                crate::operators::runtime::aggregate::table::WIDE_COMBOS
             } else {
                 0
             },
@@ -2897,10 +2891,11 @@ impl<'a> Aggregate<'a> {
         // Only where the table is the one an instance holds before it partitions, for the reason
         // `span` is. A key a chunk has outside the ends builds a map of its own, as it did before,
         // so the ends being wrong costs the map and never an answer.
-        let window = self
-            .ends
-            .filter(|_| share.before_the_split() && !self.alone)
-            .and_then(|(low, values)| crate::aggregate::table::seeded_window(&types, low, values));
+        let window = self.ends.filter(|_| share.before_the_split() && !self.alone).and_then(
+            |(low, values)| {
+                crate::operators::runtime::aggregate::table::seeded_window(&types, low, values)
+            },
+        );
         if let Some((low, places)) = window {
             local.coded_on.push(Origin::Window(low, places));
             local.coded_map = Places::seeded(places);
@@ -3020,19 +3015,24 @@ impl<'a> Aggregate<'a> {
         // The direct map first, because a chunk it answers is a chunk that is never hashed. The
         // whole key of q1 is two dictionary codes with six combinations between them, so the map is
         // six slots long and every row after the first six is a multiply add and a load. See
-        // [`Coded`](crate::aggregate::table::Coded) for why that is the shape a Parquet scan hands over.
+        // [`Coded`](crate::operators::runtime::aggregate::table::Coded) for why that is the shape a Parquet scan hands over.
         //
         // Refused while there is a spill file, because a row that does not fit goes out whole and
         // the map has nothing to say about where it went.
         let direct = if alone
             || over.is_some()
             || closed.is_some()
-            || !crate::aggregate::table::fits_the_map(table.len(), *length)
+            || !crate::operators::runtime::aggregate::table::fits_the_map(table.len(), *length)
         {
             coded_on.clear();
             None
         } else {
-            crate::aggregate::table::coded_within(keys, *length, coded_on, Some(coded_values))
+            crate::operators::runtime::aggregate::table::coded_within(
+                keys,
+                *length,
+                coded_on,
+                Some(coded_values),
+            )
         };
         // A map read by value is paid for out of the rows this table has folded. A window is the
         // caller's to choose, and a key that keeps moving past it, the way a sorted `l_orderkey`
@@ -3138,11 +3138,11 @@ impl<'a> Aggregate<'a> {
                     None if one_at_a_time => codes.hash_of(row),
                     None => {
                         if !hashed {
-                            crate::aggregate::table::hash(
+                            crate::operators::runtime::aggregate::table::hash(
                                 keys,
                                 *length,
                                 hashes,
-                                crate::aggregate::table::Across::OneInput,
+                                crate::operators::runtime::aggregate::table::Across::OneInput,
                             );
                             hashed = true;
                         }
@@ -3206,7 +3206,9 @@ impl<'a> Aggregate<'a> {
                     if place_sums.touched(coded_map)? {
                         for (row, &place) in coded_places[..*length].iter().enumerate() {
                             let place = place as usize;
-                            if place < combos && coded_map[place] == crate::aggregate::table::UNSEEN
+                            if place < combos
+                                && coded_map[place]
+                                    == crate::operators::runtime::aggregate::table::UNSEEN
                             {
                                 let slot = resolve(row)?;
                                 coded_map.set(place, held_at(slot));
@@ -3243,7 +3245,7 @@ impl<'a> Aggregate<'a> {
                 codes.places(*length, coded_places);
                 let mut row = 0;
                 loop {
-                    row = crate::aggregate::table::slots_from(
+                    row = crate::operators::runtime::aggregate::table::slots_from(
                         coded_map,
                         &coded_places[..*length],
                         &mut slots[..*length],
@@ -3286,11 +3288,11 @@ impl<'a> Aggregate<'a> {
                     hashes.clear();
                     hashes.extend_from_slice(prehashed);
                 }
-                None => crate::aggregate::table::hash(
+                None => crate::operators::runtime::aggregate::table::hash(
                     keys,
                     *length,
                     hashes,
-                    crate::aggregate::table::Across::OneInput,
+                    crate::operators::runtime::aggregate::table::Across::OneInput,
                 ),
             }
         }
@@ -3323,7 +3325,7 @@ impl<'a> Aggregate<'a> {
         // has no row anywhere else. Each run is a new group in a table nobody probes, and the rows
         // outside the range stay `NOWHERE` and are folded by the caller through the open table.
         if let Some((from, to)) = closed {
-            crate::aggregate::table::repeats(keys, *length, 0, same);
+            crate::operators::runtime::aggregate::table::repeats(keys, *length, 0, same);
             let mut slot = NOWHERE;
             for row in from..to {
                 if row == from || !same[row] {
@@ -3340,7 +3342,12 @@ impl<'a> Aggregate<'a> {
             && over.is_none()
             && self.max_groups.is_none()
         {
-            crate::aggregate::table::repeats(keys, *length, length.div_ceil(2), same)
+            crate::operators::runtime::aggregate::table::repeats(
+                keys,
+                *length,
+                length.div_ceil(2),
+                same,
+            )
         } else {
             same.clear();
             0
@@ -3352,7 +3359,8 @@ impl<'a> Aggregate<'a> {
         }
         let mut from = 0;
         while by_run && from < leaders.len() {
-            let upto = (from + crate::aggregate::table::BATCH).min(leaders.len());
+            let upto =
+                (from + crate::operators::runtime::aggregate::table::BATCH).min(leaders.len());
             let batch = &leaders[from..upto];
             from = upto;
             leader_slots.clear();
@@ -3391,7 +3399,7 @@ impl<'a> Aggregate<'a> {
         }
         let mut from = 0;
         while closed.is_none() && !by_run && direct.is_none() && !alone && from < *length {
-            let upto = (from + crate::aggregate::table::BATCH).min(*length);
+            let upto = (from + crate::operators::runtime::aggregate::table::BATCH).min(*length);
             table.probe_run(hashes, keys, from, upto, slots, walk);
             from = upto;
             for &row in walk.pending() {
@@ -4128,8 +4136,8 @@ impl<'a> Aggregate<'a> {
         let hashes = source.hashes_of(start..start + length);
         let mut targets = vec![usize::MAX; rows.len()];
         let mut walk = Walk::default();
-        for from in (0..rows.len()).step_by(crate::aggregate::table::BATCH) {
-            let upto = (from + crate::aggregate::table::BATCH).min(rows.len());
+        for from in (0..rows.len()).step_by(crate::operators::runtime::aggregate::table::BATCH) {
+            let upto = (from + crate::operators::runtime::aggregate::table::BATCH).min(rows.len());
             into.table.probe_these(
                 hashes,
                 keys,
@@ -4342,11 +4350,11 @@ impl<'a> Aggregate<'a> {
         if agreed.keys.is_some() {
             return Ok(());
         }
-        crate::aggregate::table::hash(
+        crate::operators::runtime::aggregate::table::hash(
             &rows.keys,
             rows.rows,
             &mut agreed.hashes,
-            crate::aggregate::table::Across::OneInput,
+            crate::operators::runtime::aggregate::table::Across::OneInput,
         );
         // row at a time: a key that is not in the set starts a group in it, which changes what the
         // key after would have found, and the set is at most the limit long so there is no run to
@@ -4380,11 +4388,11 @@ impl<'a> Aggregate<'a> {
         into.settle()?;
         let rows = keys.first().map_or(0, Vector::len);
         let Building { table, states, counts, compact, seen, groups, hashes, .. } = into;
-        crate::aggregate::table::hash(
+        crate::operators::runtime::aggregate::table::hash(
             keys,
             rows,
             hashes,
-            crate::aggregate::table::Across::OneInput,
+            crate::operators::runtime::aggregate::table::Across::OneInput,
         );
         // row at a time: same as the set above, and there are at most a limit's worth of them.
         for (row, &hash) in hashes.iter().enumerate().take(rows) {
@@ -4748,11 +4756,11 @@ impl<'a> Aggregate<'a> {
     /// column of the batch and it happens before any lock is taken by either caller.
     fn split(&self, rows: &Rows, spreading: &mut Spreading) -> Result<Vec<Option<Rows>>> {
         let Spreading { hashes, picks, keyed, spin, split_rows, runs, .. } = spreading;
-        crate::aggregate::table::hash(
+        crate::operators::runtime::aggregate::table::hash(
             &rows.keys,
             rows.rows,
             hashes,
-            crate::aggregate::table::Across::OneInput,
+            crate::operators::runtime::aggregate::table::Across::OneInput,
         );
         for pick in picks.iter_mut() {
             pick.clear();
@@ -6205,7 +6213,7 @@ fn run_total(values: &[i64]) -> i128 {
 /// sit beyond one of those neighbours. Nothing here can check that promise, so the chunk is not
 /// asked to go up.
 ///
-/// The forms are the ones [`crate::aggregate::table::repeats`] compares exactly, in the order it tries them,
+/// The forms are the ones [`crate::operators::runtime::aggregate::table::repeats`] compares exactly, in the order it tries them,
 /// because the fold finds the runs with it and a run it split would be one group closed twice.
 fn interior(key: &Vector, rows: usize, grouped: bool) -> Option<(usize, usize)> {
     if rows < 3 || key.validity().has_nulls(rows) {
@@ -6306,9 +6314,9 @@ pub(crate) struct Building {
     /// What `coded_map` was filled against, which is what says it still means anything.
     ///
     /// Empty when the last chunk was not one the direct map could answer, so the map is rebuilt
-    /// rather than read. See [`Coded`](crate::aggregate::table::Coded).
+    /// rather than read. See [`Coded`](crate::operators::runtime::aggregate::table::Coded).
     coded_on: Vec<Origin>,
-    /// One slot per combination of codes, or [`UNSEEN`](crate::aggregate::table::UNSEEN) where that
+    /// One slot per combination of codes, or [`UNSEEN`](crate::operators::runtime::aggregate::table::UNSEEN) where that
     /// combination has not been seen.
     coded_map: Places,
     /// Which combination each row of the last chunk is, worked out one key column at a time.
@@ -6317,7 +6325,7 @@ pub(crate) struct Building {
     /// added up through the coded map with no slot found per row. See [`PlaceSums`].
     place_sums: PlaceSums,
     /// The values of each integer key column the map reads by value, widened, and their runs.
-    coded_values: crate::aggregate::table::Widened,
+    coded_values: crate::operators::runtime::aggregate::table::Widened,
     /// The last chunk's slots cut into runs of one slot, each its slot and the row it ends before,
     /// when they came in runs long enough to fold a run at a time.
     slot_runs: Vec<(usize, usize)>,
@@ -6333,7 +6341,7 @@ pub(crate) struct Building {
     coded_free: usize,
     /// One flag per row of the last chunk, true where the row's key is the key of the row before.
     ///
-    /// See [`repeats`](crate::aggregate::table::repeats), which fills it, and the run path in
+    /// See [`repeats`](crate::operators::runtime::aggregate::table::repeats), which fills it, and the run path in
     /// [`Aggregate::fold`], which is the only thing that reads it.
     same: Vec<bool>,
     /// The rows of the last chunk that start a run, in row order, when the run path took the chunk.
@@ -7917,7 +7925,8 @@ impl Sink for Aggregate<'_> {
         let total_rows: usize = chunks.iter().map(Chunk::len).sum();
         if chunks.len() > 16 && total_rows > 0 && total_rows <= 65_536 {
             let types = chunks[0].types();
-            let laid = crate::join::side::laid_out(&types, &chunks, false, threads)?;
+            let laid =
+                crate::operators::runtime::join::side::laid_out(&types, &chunks, false, threads)?;
             let mut coalesced = Vec::with_capacity(total_rows.div_ceil(VECTOR_SIZE));
             let mut offset = 0;
             while offset < total_rows {
@@ -9208,8 +9217,8 @@ mod tests {
         drop_unkept, encoded_count_partition, encoded_hash, first_kept, fixed_partition, interior,
         packed_run_totals, run_total, slot_runs_of, spread_runs, spread_slots,
     };
-    use crate::schema::Schema;
-    use brew_physical_planner::operators::Buffered;
+    use crate::Schema;
+    use crate::operators::Buffered;
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))

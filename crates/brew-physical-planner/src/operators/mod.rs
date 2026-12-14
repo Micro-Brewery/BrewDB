@@ -24,7 +24,7 @@ pub(crate) mod table_scan;
 pub(crate) mod values;
 pub(crate) mod window;
 
-pub use aggregate::{Aggregate, Consistent};
+pub use aggregate::{Aggregate, AggregateBound, Consistent, ReductionInput, ReductionPlan};
 pub use cte::{CteScan, MaterializedCte, RecursiveCte};
 pub use distinct::Distinct;
 pub use dummy::Dummy;

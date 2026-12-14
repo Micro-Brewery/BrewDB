@@ -1,4 +1,4 @@
-//! Vectorized aggregation, hash tables, and grouped count/sum/distinct operators.
+//! Shared aggregation, hash tables, and grouped count/sum/distinct operators.
 
 pub(crate) mod consistent;
 pub(crate) mod group;

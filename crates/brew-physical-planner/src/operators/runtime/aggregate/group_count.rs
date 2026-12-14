@@ -12,7 +12,7 @@
 //! one on every record and pays four bytes a row for it.
 //!
 //! The finish splits each radix partition again by more bits of the hash until a split's table sits
-//! in the core's own cache, for the reason [`crate::aggregate::group`]'s fixed exchange does, and keeps only the
+//! in the core's own cache, for the reason [`crate::operators::runtime::aggregate::group`]'s fixed exchange does, and keeps only the
 //! `bound` largest groups of each split. Nothing outside a split can change a split's counts, so the
 //! largest overall are among what the splits keep.
 
@@ -24,12 +24,12 @@ use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value,
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
-use crate::aggregate::group::largest;
-use crate::aggregate::pairs::{PARTITIONS, in_parallel};
-use crate::sort::signed::SignedBlock;
-use brew_physical_planner::operators::runtime::key::{mix, spread};
+use crate::operators::runtime::aggregate::group::largest;
+use crate::operators::runtime::aggregate::pairs::{PARTITIONS, in_parallel};
+use crate::operators::runtime::key::{mix, spread};
+use crate::operators::runtime::signed::SignedBlock;
 
-/// How many records one split of a partition is sized to hold. See [`crate::aggregate::group`]'s
+/// How many records one split of a partition is sized to hold. See [`crate::operators::runtime::aggregate::group`]'s
 /// `FIXED_SPLIT_ROWS`, which this is the same number as for a record of about the same size.
 const SPLIT_ROWS: usize = 16_384;
 
@@ -362,7 +362,8 @@ mod tests {
             for (row, value, count) in [(0, low, 3), (1, high, 7)] {
                 assert_eq!(
                     chunk.column(0).expect("keys").value_at(row),
-                    crate::aggregate::group::signed_value(&ty, value).expect("typed key")
+                    crate::operators::runtime::aggregate::group::signed_value(&ty, value)
+                        .expect("typed key")
                 );
                 assert_eq!(chunk.column(1).expect("counts").value_at(row), Value::BigInt(count));
             }

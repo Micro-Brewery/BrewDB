@@ -36,7 +36,7 @@ impl PhysicalOperator for Fetch {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let (&row, args) =
@@ -154,7 +154,7 @@ impl PhysicalOperator for TableFetch {
 
     fn prepare_state_for_query<'q>(
         self: Arc<Self>,
-        ctx: &crate::PrepareContext<'_>,
+        ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let plan = ctx.plan;

@@ -38,7 +38,7 @@ impl PhysicalOperator for Filter {
     }
     fn create_state<'a>(
         self: Arc<Self>,
-        context: &crate::PrepareContext<'_>,
+        context: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'a>> {
         if self.mode == FilterMode::Scan {
             return Ok(crate::OperatorStates::pass_through());
@@ -165,7 +165,7 @@ impl Filter {
     /// Returns invalid compaction seam settings.
     pub fn prepare_state(
         self: Arc<Self>,
-        context: &crate::PrepareContext<'_>,
+        context: &crate::PrepareContext<'_, '_>,
         predicate: Prepared,
     ) -> Result<Arc<FilterState>> {
         let types = self.output.types();

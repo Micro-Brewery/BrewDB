@@ -19,8 +19,8 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use crate::join::sideways::{self, Sideways};
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::join::sideways::{self, Sideways};
 use brew_physical_planner::operators::runtime::rows;
 
 /// Rows somebody gathered, readable once the pipeline that filled them has finished.
@@ -149,7 +149,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 /// A join takes this one too, for a reason that is nearly the opposite and comes out the same. It
 /// reads its gathered side by position rather than in order, once to build its table and then once
 /// per match, so what it wants is columns it can gather out of. Rows would be an allocation apiece
-/// on the way in and a transpose back into columns on the way out. See [`Build`](crate::join::side::Build).
+/// on the way in and a transpose back into columns on the way out. See [`Build`](brew_physical_planner::operators::runtime::join::side::Build).
 ///
 /// What it fills is a [`Buffered`], because that is already the source that reads finished chunks
 /// back out and there is no reason for a second one.

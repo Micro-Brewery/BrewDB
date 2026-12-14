@@ -37,9 +37,9 @@ use brew_logical_planner::{ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan};
 use brew_pipeline::Lease;
 use brew_vector::{Data, Form, Vector};
 
-use crate::aggregate::pairs::in_parallel;
-use crate::join::lookup::{Lookup, MISS};
 use crate::schema::Schema;
+use brew_physical_planner::operators::runtime::join::lookup::{Lookup, MISS};
+use brew_physical_planner::operators::runtime::parallel::in_parallel;
 
 /// The one comparison a marking join's leftover condition makes, in terms of the two sides.
 #[derive(Debug, Clone, Copy)]

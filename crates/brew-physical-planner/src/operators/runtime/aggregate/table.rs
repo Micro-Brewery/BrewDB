@@ -25,7 +25,7 @@
 //!
 //! [`fold`] is therefore written so that every form of a column produces the same word for the same
 //! value. What that costs is the type tag: the general path does not mix the discriminant the way
-//! [`Key`](brew_physical_planner::operators::runtime::key::Key) does, because a typed arm over a run of `i32` has no discriminant to
+//! [`Key`](crate::operators::runtime::key::Key) does, because a typed arm over a run of `i32` has no discriminant to
 //! mix. It is not needed. Every value in a column has that column's type, so within one column the
 //! tag is a constant, and two key columns of different types are told apart by their position in the
 //! fold and by the comparison that follows the probe.
@@ -36,8 +36,8 @@ use brew_functions::aggregate::NOWHERE;
 use brew_vector::{Data, Packed, Vector};
 use std::sync::Arc;
 
-use brew_physical_planner::operators::runtime::key::{canonical, mix, same, spread};
-use brew_physical_planner::operators::runtime::rows;
+use crate::operators::runtime::key::{canonical, mix, same, spread};
+use crate::operators::runtime::rows;
 
 /// What the slot half of a bucket holds when the bucket holds nothing.
 const EMPTY: u32 = u32::MAX;
@@ -1626,7 +1626,7 @@ pub(crate) fn slot_at(held: u32) -> usize {
 /// Fills each row's slot from `from` on out of `map` at the row's place, and gives the first row
 /// whose place holds nothing, or the end.
 ///
-/// A loop of its own over plain slices, because written in [`crate::aggregate::group`] against the fields it
+/// A loop of its own over plain slices, because written in [`crate::operators::runtime::aggregate::group`] against the fields it
 /// borrows the store into a slot could have changed any of them, so every row loaded the places,
 /// the map and both lengths again. That was a quarter of what the fold itself cost in q01 once it
 /// grouped by four keys (`docs/specs/perf/90`).
@@ -3049,7 +3049,7 @@ impl Stored {
 /// that never reaches the right bucket never asks it. The join would simply produce nothing, which
 /// is the worst shape a bug like this comes in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Across {
+pub enum Across {
     /// One input, so a stable dictionary's codes stand in for the values they point at.
     OneInput,
     /// Two inputs, so every column is hashed by the value itself.
@@ -3065,7 +3065,7 @@ pub(crate) enum Across {
 /// `hashes` is the caller's buffer, kept between chunks so that this does not go to the allocator
 /// once per chunk either. `across` is how many inputs these hashes have to agree with, which is the
 /// one thing the caller knows and this cannot work out for itself.
-pub(crate) fn hash(keys: &[Vector], rows: usize, hashes: &mut Vec<u64>, across: Across) {
+pub fn hash(keys: &[Vector], rows: usize, hashes: &mut Vec<u64>, across: Across) {
     hashes.clear();
     hashes.resize(rows, 0);
     if let ([column], Across::OneInput) = (keys, across)
@@ -3657,7 +3657,7 @@ fn fold_value(state: u64, value: &Value) -> u64 {
     }
 }
 
-/// A run of bytes as one word, the way [`Digest`](brew_physical_planner::operators::runtime::key::Digest) reads one.
+/// A run of bytes as one word, the way [`Digest`](crate::operators::runtime::key::Digest) reads one.
 ///
 /// The length goes in as well, so that `ab` and `ab\0` are two values rather than one.
 fn bytes_word(bytes: &[u8]) -> u64 {
