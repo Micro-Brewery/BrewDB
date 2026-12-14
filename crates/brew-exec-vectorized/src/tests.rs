@@ -473,6 +473,17 @@ fn a_distinct_on_keeps_the_whole_first_row_of_each_key() {
 }
 
 #[test]
+fn a_cross_product_reads_the_build_side_only_after_sort_and_gather() {
+    let rows = run(concat!(
+        "CrossProduct\n",
+        "  Values #0 [a::INTEGER] rows=[[1::INTEGER]]\n",
+        "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #1 [b::INTEGER] rows=[[9::INTEGER], [7::INTEGER]]",
+    ));
+    assert_eq!(rows, [vec![integer(1), integer(7)], vec![integer(1), integer(9)]]);
+}
+
+#[test]
 fn a_cross_product_produces_every_pair() {
     let rows = run(
         "CrossProduct\n  Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]\n  Values #1 [b::INTEGER] rows=[[10::INTEGER], [20::INTEGER], [30::INTEGER]]",

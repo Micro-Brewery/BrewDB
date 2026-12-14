@@ -68,13 +68,13 @@ use brew_storage::Parent;
 use brew_storage::graph_model::{Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
-use crate::register::compaction;
-use crate::schema::Schema;
-use brew_physical_planner::{Prepared, Scratch};
+use crate::Schema;
+use crate::{Prepared, Scratch};
+use brew_pipeline::compaction_registry as compaction;
 
 /// How a link join finds the parent row of a child row.
 #[derive(Debug)]
-pub(crate) enum Resolve {
+pub enum Resolve {
     /// Through the forward link, read out of the child table's file once when the operator was
     /// built, by the child's row id.
     Link(Arc<Link>),
@@ -123,12 +123,12 @@ pub(crate) struct LinkJoin {
 
 /// The filters a parent's scan was under, run on the parent of each child row.
 #[derive(Debug)]
-pub(crate) struct Tested {
+pub struct Tested {
     /// Each column of the parent's scan, as the stored column it is when a test reads it and with
     /// its type. One no test reads is a null of its type rather than a gather nobody looks at.
-    pub(crate) columns: Vec<(Option<usize>, LogicalType)>,
+    pub columns: Vec<(Option<usize>, LogicalType)>,
     /// One per filter, over the parent's scan as its schema, innermost first.
-    pub(crate) tests: Vec<Prepared>,
+    pub tests: Vec<Prepared>,
 }
 
 /// Everything one instance of a link join mutates.
@@ -535,8 +535,8 @@ mod tests {
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoin, Resolve, Tested};
-    use crate::schema::Schema;
-    use brew_physical_planner::Prepared;
+    use crate::Prepared;
+    use crate::Schema;
 
     /// A parent of `rows` rows whose one column is its own row number, so that a gathered value
     /// says which parent row it came from and a wrong link shows up as a wrong number.

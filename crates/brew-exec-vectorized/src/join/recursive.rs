@@ -41,9 +41,9 @@ use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
 use crate::build::{Round, build_round};
-use crate::join::gather::{self, Gather, Gathering};
 use crate::schema::Schema;
 use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::runtime::join::gather::{self, Gather, Gathering};
 use brew_physical_planner::operators::runtime::key::{Key, RowMap, RowSet, same};
 use brew_physical_planner::operators::runtime::rows;
 

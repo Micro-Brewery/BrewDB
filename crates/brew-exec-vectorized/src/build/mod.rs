@@ -65,9 +65,9 @@ use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Sessi
 use brew_functions::aggregate::Accumulator;
 use brew_functions::table::{SystemInput, TableExecution};
 use brew_logical_planner::{
-    AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
-    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
-    PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, PipelineRef, Plan, ROOT,
+    Shape, Slice, seams_of,
 };
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
@@ -76,16 +76,12 @@ use brew_storage::engine::TableStorage;
 use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
-use crate::join::gather::{Gather, Keep};
-use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
 use crate::join::lateral::LateralSeries;
-use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
 use crate::join::recursive::{Fixpoint, Fold};
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::query::Query;
 use crate::register::registries;
 use crate::scan::jsonwalk::LateralJson;
-use crate::scan::setop::SetOp;
 use crate::scan::source::{
     ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
     ScannerCursor, Series, Summary,
@@ -96,8 +92,12 @@ use crate::schema::Schema;
 use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::runtime::cutoff::{self, Cutoff};
+use brew_physical_planner::operators::runtime::join::gather::Keep;
 use brew_physical_planner::operators::runtime::join::sideways::{
     self, Exact, Keyed, Sideways, Stored,
+};
+use brew_physical_planner::operators::runtime::join::{
+    BinaryStates, JoinFilters, Linked, Resolve, Tested,
 };
 use brew_physical_planner::operators::runtime::key::{Digest, Key, RowMap};
 use brew_physical_planner::{Prepared, Scratch};
@@ -830,33 +830,6 @@ fn total_having_aggregate(
         _ => return None,
     };
     Some((input, call, minimum))
-}
-
-fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
-    if kind != JoinKind::Mark {
-        return None;
-    }
-    let logical::Project { exprs, names, .. } =
-        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
-    let positions: Vec<usize> = plan
-        .expr_list(exprs)
-        .iter()
-        .enumerate()
-        .filter_map(|(position, &expr)| {
-            let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(expr)?;
-            (*plan.value(value) == Value::Boolean(true)).then_some(position)
-        })
-        .collect();
-    let position = match positions.as_slice() {
-        [position] => *position,
-        _ => plan
-            .name_list(names)
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(position, &name)| (plan.string(name) == "mark").then_some(position))?,
-    };
-    Some(position)
 }
 
 struct CaskPairFrequencies {
@@ -2515,20 +2488,6 @@ struct Building<'a, 'b> {
     held: Vec<Held>,
 }
 
-/// What a link join reads out of the catalog, gathered before either input is built.
-struct Linked {
-    by: Resolve,
-    parent: Arc<Parent>,
-    /// The stored position and the type of each parent column the join projects, in output order.
-    projected: Vec<(usize, LogicalType)>,
-    /// Those same columns as the schema the bindings above this join resolve against.
-    parent_schema: Schema,
-    /// The equalities the join is on, each as the child's column and the parent's.
-    keys: Vec<(ColumnBinding, ColumnBinding)>,
-    /// The filters the parent's scan was under, when there were any.
-    tested: Option<Tested>,
-}
-
 /// A materialised `WITH` that has been built, for the reads of it under the body being walked.
 struct Held {
     /// The number the plan pairs a read with what it reads by.
@@ -2843,13 +2802,17 @@ impl<'a> Building<'a, '_> {
             let scanned = plan.field_list(parent_columns).to_vec();
             let mut read = vec![false; scanned.len()];
             for &test in &tests {
-                crate::join::hash_join::columns(plan, test, &mut |binding| {
-                    if binding.table == parent_index
-                        && let Some(slot) = read.get_mut(binding.column as usize)
-                    {
-                        *slot = true;
-                    }
-                });
+                brew_physical_planner::operators::runtime::join::columns(
+                    plan,
+                    test,
+                    &mut |binding| {
+                        if binding.table == parent_index
+                            && let Some(slot) = read.get_mut(binding.column as usize)
+                        {
+                            *slot = true;
+                        }
+                    },
+                );
             }
             let missing = || refuse("a filter on a column the parent does not have");
             let mut columns = Vec::with_capacity(scanned.len());

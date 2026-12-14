@@ -3,7 +3,7 @@
 //! TPC-H q21 asks, for each late line of an order, whether some other line of the same order came
 //! from another supplier: `EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey
 //! AND l2.l_suppkey <> l1.l_suppkey)`. The plan gathers `l1`, the smaller side, and marks each of
-//! its rows that some row of `l2` matches, see [`crate::join::hash_join::Marking`]. With the `<>` left over
+//! its rows that some row of `l2` matches, see [`crate::operators::runtime::join::hash_join::Marking`]. With the `<>` left over
 //! that meant a chain walk per driving row, every pair gathered into a chunk, the condition
 //! evaluated over it and the answer read back, which on SF1 was about a billion instructions for
 //! 740 thousand driving rows, three times what DuckDB spends on the whole subquery.
@@ -37,9 +37,9 @@ use brew_logical_planner::{ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan};
 use brew_pipeline::Lease;
 use brew_vector::{Data, Form, Vector};
 
-use crate::schema::Schema;
-use brew_physical_planner::operators::runtime::join::lookup::{Lookup, MISS};
-use brew_physical_planner::operators::runtime::parallel::in_parallel;
+use crate::Schema;
+use crate::operators::runtime::join::lookup::{Lookup, MISS};
+use crate::operators::runtime::parallel::in_parallel;
 
 /// The one comparison a marking join's leftover condition makes, in terms of the two sides.
 #[derive(Debug, Clone, Copy)]

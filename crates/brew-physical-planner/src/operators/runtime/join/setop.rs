@@ -12,7 +12,7 @@
 //! # Two pipelines and an edge
 //!
 //! This is the first operator with two inputs to move behind the push traits, and two inputs is two
-//! pipelines. The right side ends in a [`Gather`](crate::join::gather::Gather), which holds its rows and
+//! pipelines. The right side ends in a [`Gather`](crate::operators::runtime::join::gather::Gather), which holds its rows and
 //! nothing else, and the left side ends here. The order is not a choice: every arm below needs the
 //! whole right side before it can say anything about one left row, which is the dependency edge the
 //! builder records on the pipeline. [`Query::run`](crate::Query::run) takes its order from that
@@ -26,11 +26,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use crate::join::gather::{self, Gathering, Rows};
-use crate::schema::Schema;
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::key::{Key, RowMap, RowSet};
-use brew_physical_planner::operators::runtime::rows;
+use crate::Schema;
+use crate::operators::Buffered;
+use crate::operators::runtime::join::gather::{self, Gathering, Rows};
+use crate::operators::runtime::key::{Key, RowMap, RowSet};
+use crate::operators::runtime::rows;
 
 /// A set operation over two inputs.
 #[derive(Debug)]

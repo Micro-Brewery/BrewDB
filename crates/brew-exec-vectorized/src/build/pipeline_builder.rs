@@ -462,70 +462,12 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_physical_join(self.physical, self.at));
             }
 
-            fn visit_cross_product(&mut self, cross_op: &brew_physical_planner::CrossProduct) {
-                self.out = Some((|| {
-                    let keep_id = self.builder.gathered(self.reference);
-                    let right_logical = self.physical.operators()[cross_op.inputs[1]].logical;
-                    let aside = self.builder.shape.pipeline(right_logical);
-                    let right =
-                        self.builder.lower_physical_node(self.physical, cross_op.inputs[1])?;
-                    let right_schema = right.schema.clone();
-                    let (keep, kept) = Keep::new(self.builder.memory);
-                    let held = self.builder.watch(self.reference, keep_id, aside, "Keep", None);
-                    self.builder.close(right, aside, Arc::new(Watched::new(keep, held)));
-                    let mut left =
-                        self.builder.lower_physical_node(self.physical, cross_op.inputs[0])?;
-                    let cross = CrossProduct::new(&left.schema, &right_schema, kept);
-                    let schema = cross.schema().clone();
-                    let counters = self.builder.watch(
-                        self.reference,
-                        self.id,
-                        self.pipeline,
-                        "CrossProduct",
-                        None,
-                    );
-                    left.after.push(aside);
-                    Ok(left.then(Arc::new(Watched::new(cross, counters)), schema))
-                })());
+            fn visit_cross_product(&mut self, _: &brew_physical_planner::CrossProduct) {
+                self.out = Some(self.builder.lower_pair(self.physical, self.at));
             }
 
-            fn visit_set_op(&mut self, setop_op: &brew_physical_planner::SetOp) {
-                self.out = Some((|| {
-                    let gather_id = self.builder.gathered(self.reference);
-                    let right_logical = self.physical.operators()[setop_op.inputs[1]].logical;
-                    let counting = self.builder.shape.pipeline(right_logical);
-                    let right =
-                        self.builder.lower_physical_node(self.physical, setop_op.inputs[1])?;
-                    let (gather, gathered) = Gather::new(self.builder.memory);
-                    let kept =
-                        self.builder.watch(self.reference, gather_id, counting, "Gather", None);
-                    self.builder.close(right, counting, Arc::new(Watched::new(gather, kept)));
-                    let mut left =
-                        self.builder.lower_physical_node(self.physical, setop_op.inputs[0])?;
-                    let (setop, out) = SetOp::new(
-                        &left.schema,
-                        gathered,
-                        setop_op.kind,
-                        setop_op.all,
-                        setop_op.index,
-                        self.builder.memory,
-                    );
-                    let schema = setop.schema().clone();
-                    let counters =
-                        self.builder.watch(self.reference, self.id, self.pipeline, "SetOp", None);
-                    let reading = Arc::clone(&counters);
-                    left.after.push(counting);
-                    self.builder.close(
-                        left,
-                        self.pipeline,
-                        Arc::new(Watched::new(setop, counters)),
-                    );
-                    Ok(Segment::reading(
-                        Arc::new(Watched::new(out, reading)),
-                        schema,
-                        self.pipeline,
-                    ))
-                })());
+            fn visit_set_op(&mut self, _: &brew_physical_planner::SetOp) {
+                self.out = Some(self.builder.lower_pair(self.physical, self.at));
             }
 
             fn visit_dependent_join(&mut self, _: &brew_physical_planner::DependentJoin) {
@@ -879,36 +821,82 @@ impl<'a> Building<'a, '_> {
             link_op.keyed,
         )?;
         let below = self.lower_physical_node(physical, link_op.inputs[0])?;
-        let child_types = below.schema.types();
-        let parent_types = found.parent_schema.types();
-        let keys: Vec<(usize, usize)> = found
-            .keys
-            .iter()
-            .filter_map(|&(child_key, parent_key)| {
-                let at = below.schema.position_of(child_key)?;
-                let taken = found.parent_schema.position_of(parent_key)?;
-                (child_types.get(at)? == parent_types.get(taken)?).then_some((taken, at))
-            })
-            .collect();
-        let operator = LinkJoin::new(
+        let context = PrepareContext {
             plan,
-            link_op.kind,
-            found.by,
-            found.parent,
-            found.projected,
-            link_op.rid,
-            &below.schema,
-            &found.parent_schema,
-            self.seams,
-            self.memory,
-            self.cancel.clone(),
-        )?
-        .taking_keys(&keys)
-        .testing(found.tested)
-        .in_session(self.session);
-        let schema = operator.schema().clone();
+            logical: reference,
+            inputs: &[&below.schema, &found.parent_schema.clone()],
+            seams: self.seams,
+            session: self.session,
+            marking: false,
+        };
         let counters = self.watch(reference, id, pipeline, "LinkJoin", None);
-        Ok(below.then(Arc::new(Watched::new(operator, counters)), schema))
+        let (state, schema) =
+            link_op.prepare_lookup(&context, &self.resources(Some(&counters)), found)?;
+        self.connect_probe(below, pipeline, state, schema, counters)
+    }
+
+    fn resources<'s>(
+        &'s self,
+        counters: Option<&'s Arc<Counters>>,
+    ) -> brew_physical_planner::ExecutionResources<'s, 'a> {
+        brew_physical_planner::ExecutionResources {
+            tables: self.catalog,
+            memory: self.memory,
+            cancel: self.cancel,
+            counters,
+            cutoff: None,
+        }
+    }
+
+    fn lower_pair(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
+        let op = &physical.operators()[at];
+        let reference = op.logical;
+        let order = op.node.input_order().ok_or_else(|| Error::internal("missing build phase"))?;
+        let [held, driving] = order.ordered(op.node.inputs())?;
+        let gathering = self
+            .shape
+            .build_pipeline(reference)
+            .ok_or_else(|| Error::internal("missing build pipeline"))?;
+        let pipeline = self.shape.pipeline(reference);
+        let right = self.lower_physical_node(physical, held)?;
+        let mut left = self.lower_physical_node(physical, driving)?;
+        let ctx = PrepareContext {
+            plan: self.plan,
+            logical: reference,
+            inputs: &[&left.schema, &right.schema],
+            seams: self.seams,
+            session: self.session,
+            marking: false,
+        };
+        let BinaryStates { build, build_name, schema, probe } =
+            op.node.prepare_pair(&ctx, self.memory)?;
+        let build_counters =
+            self.watch(reference, self.gathered(reference), gathering, build_name, None);
+        self.close(right, gathering, brew_pipeline::watch_sink(build, build_counters));
+        left.after.push(gathering);
+        let counters =
+            self.watch(reference, self.shape.operator(reference), pipeline, op.node.name(), None);
+        self.connect_probe(left, pipeline, probe, schema, counters)
+    }
+
+    fn connect_probe(
+        &mut self,
+        below: Segment<'a>,
+        pipeline: PipelineRef,
+        state: OperatorStates<'a>,
+        schema: Schema,
+        counters: Arc<Counters>,
+    ) -> Result<Segment<'a>> {
+        if let OperatorStates {
+            stream: Some(stream),
+            sink: None,
+            source: None,
+            pass_through: false,
+        } = state
+        {
+            return Ok(below.then(brew_pipeline::watch_stream(stream, counters), schema));
+        }
+        self.connect_breaker(below, pipeline, state, schema, counters)
     }
 
     fn lower_physical_join(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
@@ -923,11 +911,9 @@ impl<'a> Building<'a, '_> {
         let pipeline = self.shape.pipeline(reference);
         let left_idx = join_op.inputs[0];
         let right_idx = join_op.inputs[1];
-        let left_logical = physical.operators()[left_idx].logical;
         let right_logical = physical.operators()[right_idx].logical;
         let kind = join_op.kind;
         let conditions = join_op.conditions;
-        let build = join_op.build;
 
         if self.session.rules().enabled(Rule::GraphReduction)
             && let Some(found) = walk(plan, self.catalog, kind, right_logical, conditions)
@@ -959,150 +945,60 @@ impl<'a> Building<'a, '_> {
             return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
         }
 
-        let marker = mark_binding(plan, right_logical, kind);
-        let swapped = build == BuildSide::Left;
-        let (held_idx, driving_idx) =
-            if swapped { (left_idx, right_idx) } else { (right_idx, left_idx) };
-        let (held_logical, driving_logical) =
-            if swapped { (left_logical, right_logical) } else { (right_logical, left_logical) };
-        let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
-        let kind = if swapped && !marking {
-            kind.mirrored().ok_or_else(|| {
-                Error::internal(format!(
-                    "a {} join was given a build side it has no mirror for",
-                    kind.keyword()
-                ))
-            })?
-        } else {
-            kind
-        };
-        let gather_id = self.gathered(reference);
-        let gathering = self.shape.pipeline(held_logical);
-        let parent = held_logical;
+        let order =
+            join_op.input_order().ok_or_else(|| Error::internal("missing join input order"))?;
+        let [held_idx, driving_idx] = order.ordered(&join_op.inputs)?;
+        let parent = physical.operators()[held_idx].logical;
+        let driving_logical = physical.operators()[driving_idx].logical;
+        let gathering = self
+            .shape
+            .build_pipeline(reference)
+            .ok_or_else(|| Error::internal("missing join build pipeline"))?;
         let above = std::mem::take(&mut self.above);
         let held = self.lower_physical_node(physical, held_idx)?;
         self.above = above;
         let held_schema = held.schema.clone();
-        let sideways = Sideways::new();
-        let ordered = kind == JoinKind::Positional;
-        let (gather, gathered) = Keep::watching(memory, Some(Arc::clone(&sideways)), ordered);
-        let watched = self.watch(reference, gather_id, gathering, "Gather", None);
-        self.close(held, gathering, Arc::new(Watched::new(gather, watched)));
-        self.sideways = Some(Arc::clone(&sideways));
+        let built = join_op.prepare_build(memory);
+        let watched = self.watch(reference, self.gathered(reference), gathering, "Gather", None);
+        self.close(held, gathering, brew_pipeline::watch_sink(Arc::clone(&built.sink), watched));
+        self.sideways = Some(Arc::clone(&built.filter));
         let from = self.armed.len();
-        let mut left = self.lower_physical_node(physical, driving_idx)?;
+        let mut driving = self.lower_physical_node(physical, driving_idx)?;
         self.sideways = None;
         self.above.clear();
-        let below: Vec<Arc<Sideways<'a>>> = self.armed[from..].to_vec();
-        self.armed.push(Arc::clone(&sideways));
-        let side = Gathered { schema: &held_schema, chunks: gathered, marker, swapped };
-        let zone = self.session.session_time_zone();
-        let (catalog, reducing) =
-            (self.catalog, self.session.rules().enabled(Rule::GraphReduction));
-        let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
-            let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
-                sideways::beneath(plan, driving_logical, binding).map(|binding| (key, binding))
-            }) else {
-                return;
-            };
-            if reducing
-                && let Some(exact) =
-                    exact(plan, catalog, Some((parent, key)), driving_logical, binding)
-            {
-                sideways.exactly(exact);
-            }
-            sideways.keying(Keyed::new(plan, key, held_schema.clone(), zone));
-            sideways.about(binding);
+        let inputs = if held_idx == left_idx {
+            [&held_schema, &driving.schema]
+        } else {
+            [&driving.schema, &held_schema]
         };
-        if marking {
-            let made =
-                Marking::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory);
-            let Some((mark, out)) = made else {
-                return Err(Error::internal(format!(
-                    "a {} join was given a build side no lookup can answer it from",
-                    kind.keyword()
-                )));
-            };
-            let mark = mark.in_session(self.session).with_sideways(Arc::clone(&sideways));
-            let mark = match brew_logical_planner::optimizer::eliminate::read_above(
-                plan, reference, parent,
-            ) {
-                Some(read) => {
-                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
-                    mark.read_above(flags)
-                }
-                None => mark,
-            };
-            arm(mark.sideways());
-            let schema = mark.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Mark", None);
-            let reading = Arc::clone(&counters);
-            let mark = mark.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            self.close(left, pipeline, Arc::new(Watched::new(mark, counters)));
-            let reader = Arc::new(Watched::new(out, reading));
-            return Ok(Segment::reading(reader, schema, pipeline));
-        }
-        if let Some(pad) =
-            Padding::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
-        {
-            let pad = pad.in_session(self.session);
-            arm(pad.sideways());
-            let schema = pad.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Pad", None);
-            let pad = pad.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(pad, counters)), schema));
-        }
-        if kind == JoinKind::Single && conditions.is_empty() && !swapped {
-            let broadcast = Broadcast::new(&left.schema, side.schema, side.chunks.clone());
-            let schema = broadcast.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Broadcast", None);
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(broadcast, counters)), schema));
-        }
-        if let Some(probe) =
-            Probe::new(plan, &left.schema, &side, kind, conditions, self.cancel, memory)
-        {
-            let probe = probe.in_session(self.session).with_sideways(Arc::clone(&sideways));
-            arm(probe.sideways());
-            let narrowing = probe
-                .driving_columns()
-                .into_iter()
-                .filter_map(|(at, binding)| {
-                    let binding = sideways::beneath(plan, driving_logical, binding)?;
-                    let found = below.iter().find(|below| below.binding() == Some(binding))?;
-                    found.wanted();
-                    Some((at, Arc::clone(found)))
-                })
-                .collect();
-            let probe = probe.narrowed_by(narrowing);
-            let read =
-                brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent);
-            let probe = match read {
-                Some(read) => {
-                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
-                    let probe = probe.read_above(flags);
-                    if read.is_empty() { probe.settled_by(Arc::clone(&sideways)) } else { probe }
-                }
-                None => probe,
-            };
-            let schema = probe.schema().clone();
-            let counters = self.watch(reference, id, pipeline, "Probe", None);
-            let probe = probe.watched(Arc::clone(&counters));
-            left.after.push(gathering);
-            return Ok(left.then(Arc::new(Watched::new(probe, counters)), schema));
-        }
-        let (join, out) =
-            Join::new(plan, &left.schema, side, kind, conditions, self.cancel, memory);
-        let join = join.in_session(self.session);
-        let schema = join.schema().clone();
-        let counters = self.watch(reference, id, pipeline, "Join", None);
-        let reading = Arc::clone(&counters);
-        let join = join.watched(Arc::clone(&counters));
-        left.after.push(gathering);
-        self.close(left, pipeline, Arc::new(Watched::new(join, counters)));
-        Ok(Segment::reading(Arc::new(Watched::new(out, reading)), schema, pipeline))
+        let ctx = PrepareContext {
+            plan,
+            logical: reference,
+            inputs: &inputs,
+            seams: self.seams,
+            session: self.session,
+            marking: false,
+        };
+        let lookup = |key, binding| {
+            if self.session.rules().enabled(Rule::GraphReduction) {
+                exact(plan, self.catalog, Some((parent, key)), driving_logical, binding)
+            } else {
+                None
+            }
+        };
+        let filters = JoinFilters {
+            relations: [parent, driving_logical],
+            below: &self.armed[from..],
+            exact: &lookup,
+        };
+        let filter = Arc::clone(&built.filter);
+        let (state, schema, counters) =
+            join_op.prepare_probe(&ctx, &self.resources(None), built, filters, |name| {
+                self.watch(reference, id, pipeline, name, None)
+            })?;
+        self.armed.push(filter);
+        driving.after.push(gathering);
+        self.connect_probe(driving, pipeline, state, schema, counters)
     }
 
     fn lower_physical_aggregate(

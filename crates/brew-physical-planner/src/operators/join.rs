@@ -129,6 +129,22 @@ pub struct CrossProduct {
 }
 
 impl PhysicalOperator for CrossProduct {
+    fn prepare_pair<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        memory: &brew_common::Memory,
+    ) -> Result<super::runtime::join::BinaryStates<'q>> {
+        use super::runtime::join::{BinaryStates, gather, hash_join};
+        let (keep, kept) = gather::Keep::new(memory);
+        let cross = hash_join::CrossProduct::new(ctx.input(0)?, ctx.input(1)?, kept);
+        Ok(BinaryStates {
+            build: Arc::new(keep),
+            build_name: "Keep",
+            schema: cross.schema().clone(),
+            probe: crate::OperatorStates::stream(Arc::new(cross)),
+        })
+    }
+
     fn input_order(&self) -> Option<crate::InputOrder> {
         Some(crate::InputOrder::BuildProbe(BuildSide::Right))
     }

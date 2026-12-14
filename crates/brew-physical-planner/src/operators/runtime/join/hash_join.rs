@@ -60,7 +60,7 @@
 //! # Two pipelines and an edge
 //!
 //! A join is two inputs, and two inputs is two pipelines with a dependency between them. One side
-//! ends in a [`Keep`](crate::join::gather::Keep), which holds on to its chunks as the chunks they are and
+//! ends in a [`Keep`](crate::operators::runtime::join::gather::Keep), which holds on to its chunks as the chunks they are and
 //! does nothing else, and the other ends here. The order is not a choice: no row of the second side can be answered until every
 //! row of the first it might match has been seen, and that is the edge the scheduler will read off
 //! the plan. It is the edge the lookup above builds on too: the gathered side is the side the table
@@ -102,16 +102,16 @@ use brew_pipeline::{Lease, Progress};
 use brew_pipeline::{Sink, Stream};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::join::extents::{Extents, Spread};
-use crate::join::gather::{self, Gathering};
-use crate::schema::Schema;
-use brew_physical_planner::evaluate_all_in_time_zone;
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::join::lookup::{Lookup, MISS, NONE, Scratch};
-use brew_physical_planner::operators::runtime::join::side::{Build, PAD, laid_out};
-use brew_physical_planner::operators::runtime::join::sideways::{Domain, Sideways};
-use brew_physical_planner::operators::runtime::parallel::in_parallel;
-use brew_physical_planner::operators::runtime::rows;
+use crate::Schema;
+use crate::evaluate_all_in_time_zone;
+use crate::operators::Buffered;
+use crate::operators::runtime::join::extents::{Extents, Spread};
+use crate::operators::runtime::join::gather::{self, Gathering};
+use crate::operators::runtime::join::lookup::{Lookup, MISS, NONE, Scratch};
+use crate::operators::runtime::join::side::{Build, PAD, laid_out};
+use crate::operators::runtime::join::sideways::{Domain, Sideways};
+use crate::operators::runtime::parallel::in_parallel;
+use crate::operators::runtime::rows;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \
@@ -804,7 +804,7 @@ impl Stream for Broadcast {
 /// because the chunk the driver hands back on the next call holds whatever the operators below left
 /// in it.
 ///
-/// The right side is kept as the chunks it arrived in, by a [`Keep`](crate::join::gather::Keep) at the end
+/// The right side is kept as the chunks it arrived in, by a [`Keep`](crate::operators::runtime::join::gather::Keep) at the end
 /// of the pipeline this one depends on. Rows would have to be built back into chunks here, once, for
 /// nothing.
 #[derive(Debug)]
@@ -1613,7 +1613,7 @@ impl<'a> Probe<'a> {
     ///
     /// The gathered side's key expression, which is what the range is measured over, and the driving
     /// column it is compared against, which is what a scan can be told about.
-    /// [`Sideways`](brew_physical_planner::operators::runtime::join::sideways::Sideways) has the argument for each of the three refusals here:
+    /// [`Sideways`](crate::operators::runtime::join::sideways::Sideways) has the argument for each of the three refusals here:
     /// the kind has to be one that drops a driving row with no match, the equality has to be the
     /// rule under which a null key matches nothing, and the driving half has to be a column rather
     /// than an expression, because a range about a value says nothing about what an expression over
@@ -1681,9 +1681,8 @@ impl<'a> Probe<'a> {
         // A key that cannot hold a null has nothing to say, and asking it a row at a time read
         // through a filter's codes for every row that missed, which is nearly every line of
         // `partsupp` in q16.
-        let driving = driving.filter(|key| {
-            brew_physical_planner::operators::runtime::join::lookup::has_nulls(key, rows)
-        });
+        let driving =
+            driving.filter(|key| crate::operators::runtime::join::lookup::has_nulls(key, rows));
         let mut marks = vec![false; rows];
         let mut known = vec![true; rows];
         // No check in here for one equality. It is one slot read and one validity read per row
@@ -3068,7 +3067,7 @@ fn constant(plan: &Plan, expr: ExprRef) -> bool {
 /// with a catch-all arm: a variant added later that holds expressions has to be added here too, and
 /// a match that compiles while quietly missing one would make a join key out of an expression whose
 /// columns nobody looked at.
-pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
+pub fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)) {
     struct ColumnWalk<'a, F> {
         plan: &'a Plan,
         found: &'a mut F,
@@ -3186,7 +3185,7 @@ pub(crate) fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnB
 /// nothing: a join with no equality in it has no candidates to narrow to and stays on the loop.
 ///
 /// `=` and `IS NOT DISTINCT FROM`, which are the same lookup with opposite null rules. The table
-/// already holds a row under a key that may contain a null, because [`brew_physical_planner::operators::runtime::key::Key`] compares
+/// already holds a row under a key that may contain a null, because [`crate::operators::runtime::key::Key`] compares
 /// column by column the way grouping does, so what the two spellings differ in is whether a null
 /// goes into the table at all. That is one flag per column and not a second kind of table.
 fn equalities(
@@ -3480,7 +3479,7 @@ mod tests {
         Buffered, Chunk, CrossProduct, Gathered, Join, Marking, Padding, Probe, Progress, Schema,
         Side, Sink, Stream, VECTOR_SIZE, equalities, side_of,
     };
-    use crate::join::gather::Keep;
+    use crate::operators::runtime::join::gather::Keep;
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))

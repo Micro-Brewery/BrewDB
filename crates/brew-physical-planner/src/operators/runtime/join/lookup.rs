@@ -64,10 +64,10 @@ use brew_vector::{Chunk, Data, Form, Vector};
 
 use crate::operators::runtime::aggregate::pairs::{in_parallel, in_parallel_void};
 use crate::operators::runtime::aggregate::table::{BATCH, Probe, Table, Walk};
-pub use crate::operators::runtime::key::has_nulls;
+pub(crate) use crate::operators::runtime::key::has_nulls;
 
 /// The end of a chain, and the row a slot with nothing in it points at.
-pub const NONE: u32 = u32::MAX;
+pub(crate) const NONE: u32 = u32::MAX;
 
 /// How many places in `head` a key may take in the direct form, at most, for each gathered row.
 ///
@@ -106,7 +106,7 @@ const SPLIT: usize = 64 * 1024;
 ///
 /// Distinct from a slot rather than encoded as one, because slot zero is a real key and this has to
 /// survive being written into the same run.
-pub const MISS: usize = usize::MAX;
+pub(crate) const MISS: usize = usize::MAX;
 
 /// One partition of the table, built by one thread and probed by whoever lands in it.
 #[derive(Debug)]
@@ -120,7 +120,7 @@ struct Part {
 
 /// The gathered side's rows, by the values the key expressions produce from them.
 #[derive(Debug, Default)]
-pub struct Lookup {
+pub(crate) struct Lookup {
     /// The partitions, by the top bits of the hash. Empty for a side with nothing keyed in it.
     parts: Vec<Part>,
     /// How many of the hash's top bits name the partition. Zero when there is only one.
@@ -825,7 +825,7 @@ impl Lookup {
     /// [`brew_common::ErrorCode::OutOfMemory`] past [`NONE`] gathered rows, which is the row a
     /// chain uses to say it has ended, and whatever storing a key raises. Cancellation is checked a
     /// batch at a time inside each partition.
-    pub fn build(
+    pub(crate) fn build(
         keys: &[Vector],
         rows: usize,
         nulls: &[bool],
@@ -837,7 +837,7 @@ impl Lookup {
 
     /// Like [`Self::build`], optionally reusing a pre-built `Domain` bitmap `(base, range, words)`
     /// from the same build side's sideways filter to avoid rebuilding [`Ranked`].
-    pub fn build_with_bitmap(
+    pub(crate) fn build_with_bitmap(
         keys: &[Vector],
         rows: usize,
         nulls: &[bool],
@@ -1274,7 +1274,7 @@ impl Lookup {
     /// Builds the ordered direct form straight from `chunks` when column `col` was already proven
     /// strictly ascending with no nulls, avoiding laying out a flat key vector. Returns `Ok(None)`
     /// if the key range exceeds the direct/ranked budget so the caller can fall back.
-    pub fn build_ordered_from_chunks(
+    pub(crate) fn build_ordered_from_chunks(
         chunks: &[Chunk],
         col: usize,
         rows: usize,
@@ -1575,8 +1575,8 @@ impl Lookup {
     }
 
     /// Whether a slot is the row it names. See [`Lookup::ordered`].
-    #[must_use]
-    pub fn is_ordered(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn is_ordered(&self) -> bool {
         self.ordered
     }
 
@@ -1586,12 +1586,12 @@ impl Lookup {
     /// keyed in it is a join that evaluates nothing on the driving side either. That is not only
     /// the work saved: a key expression that raises on a row is a key expression raising about a
     /// row that could not have matched anything, which the nested loop this replaces never did.
-    pub fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.kept == 0
     }
 
     /// What this has taken from the allocator, capacity rather than length throughout.
-    pub fn footprint(&self) -> u64 {
+    pub(crate) fn footprint(&self) -> u64 {
         let tables: u64 =
             self.parts.iter().map(|part| part.table.footprint() + part.table.owned()).sum();
         let chain = self.head.capacity() * size_of::<u32>()
@@ -1614,7 +1614,7 @@ impl Lookup {
     ///
     /// The scratch buffers are the caller's because the caller is one instance of the probe and
     /// this table is shared by all of them.
-    pub fn slots(
+    pub(crate) fn slots(
         &self,
         keys: &[Vector],
         rows: usize,
@@ -1775,7 +1775,7 @@ impl Lookup {
     }
 
     /// How many slots a probe can hand out, which is one past the largest.
-    pub fn slot_count(&self) -> usize {
+    pub(crate) fn slot_count(&self) -> usize {
         if self.ordered { self.distinct } else { self.head.len() }
     }
 
@@ -1785,7 +1785,7 @@ impl Lookup {
     /// is then its head and nothing after it, so a probe can answer with the head alone and never
     /// read [`Lookup::next`]. That read is a miss into an array as long as the gathered side, taken
     /// once per driving row only to find the end of a chain that has already ended.
-    pub fn single(&self) -> bool {
+    pub(crate) fn single(&self) -> bool {
         self.distinct == self.kept
     }
 
@@ -1795,7 +1795,7 @@ impl Lookup {
     /// the loop that answers them. Each load is a miss into an array as long as the gathered side
     /// and none of them depends on another, so taken together the processor has many of them in
     /// flight at once, where the row loop had one and waited it out before the next.
-    pub fn firsts(&self, slots: &[usize], into: &mut Vec<u32>) {
+    pub(crate) fn firsts(&self, slots: &[usize], into: &mut Vec<u32>) {
         into.clear();
         if self.ordered {
             // A slot is under `u32::MAX` rows here, and a miss is the one slot that is not.
@@ -1812,7 +1812,7 @@ impl Lookup {
     /// The gathered rows of the chain that starts at `first`, which [`Lookup::firsts`] handed out.
     ///
     /// The same as [`Lookup::matches`] from its second step on. `into` is cleared here.
-    pub fn chain_from(&self, first: u32, into: &mut Vec<u32>) {
+    pub(crate) fn chain_from(&self, first: u32, into: &mut Vec<u32>) {
         into.clear();
         if self.ordered {
             into.extend((first != NONE).then_some(first));
@@ -1833,7 +1833,7 @@ impl Lookup {
     /// Row numbers rather than indices, because what the caller does with them is hand them to
     /// [`Build::gather`](crate::operators::runtime::join::side::Build::gather), and a gather takes a run of `u32`. The chain
     /// is a run of `u32` already, so this is a copy rather than a widening.
-    pub fn matches(&self, slot: usize, into: &mut Vec<u32>) {
+    pub(crate) fn matches(&self, slot: usize, into: &mut Vec<u32>) {
         into.clear();
         if slot == MISS {
             return;
@@ -2028,7 +2028,7 @@ fn part_of(hash: u64, bits: u32) -> usize {
 ///
 /// Held by the instance and reused, so a chunk costs the allocator nothing after the first one.
 #[derive(Debug, Default)]
-pub struct Scratch {
+pub(crate) struct Scratch {
     hashes: Vec<u64>,
     keyed: Vec<bool>,
     walk: Walk,

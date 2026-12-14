@@ -39,11 +39,11 @@ use crate::operators::runtime::aggregate::pairs::{in_parallel, in_parallel_void}
 ///
 /// Past the end of any side, because a side with this many rows in it is refused by [`Build::new`]
 /// before it is built.
-pub const PAD: u32 = u32::MAX;
+pub(crate) const PAD: u32 = u32::MAX;
 
 /// The gathered side of a join, one vector per column.
 #[derive(Debug, Default)]
-pub struct Build {
+pub(crate) struct Build {
     columns: Vec<Vector>,
     rows: usize,
 }
@@ -61,14 +61,18 @@ impl Build {
     ///
     /// [`brew_common::ErrorCode::OutOfRange`] when the side has more rows than a position can name,
     /// and whatever the assembly says when a column is of a type it has no layout for.
-    pub fn new(types: &[LogicalType], chunks: &[Chunk], threads: &Lease<'_>) -> Result<Self> {
+    pub(crate) fn new(
+        types: &[LogicalType],
+        chunks: &[Chunk],
+        threads: &Lease<'_>,
+    ) -> Result<Self> {
         Self::new_wanted(types, chunks, &[], threads)
     }
 
     /// Like [`Build::new`], laying out only columns where `wanted` is empty or `wanted[i]` is true.
     /// Unread columns are stored as zero-cost null constants so join keys that are never read above
     /// the join are neither decoded nor copied into a flat vector.
-    pub fn new_wanted(
+    pub(crate) fn new_wanted(
         types: &[LogicalType],
         chunks: &[Chunk],
         wanted: &[bool],
@@ -85,17 +89,17 @@ impl Build {
     }
 
     /// How many rows are in there.
-    pub fn rows(&self) -> usize {
+    pub(crate) fn rows(&self) -> usize {
         self.rows
     }
 
     /// Column `index` of the side, laid end to end.
-    pub fn column(&self, index: usize) -> Option<&Vector> {
+    pub(crate) fn column(&self, index: usize) -> Option<&Vector> {
         self.columns.get(index)
     }
 
     /// How many bytes the columns are holding.
-    pub fn footprint(&self) -> u64 {
+    pub(crate) fn footprint(&self) -> u64 {
         self.columns
             .iter()
             .map(|column| u64::try_from(column.footprint()).unwrap_or(u64::MAX))
@@ -107,7 +111,7 @@ impl Build {
     /// # Errors
     ///
     /// Whatever the gather says about a column of a type it has no layout for.
-    pub fn gather(&self, at: &[u32]) -> Result<Vec<Vector>> {
+    pub(crate) fn gather(&self, at: &[u32]) -> Result<Vec<Vector>> {
         self.columns.iter().map(|column| column.gather(at)).collect()
     }
 
@@ -121,7 +125,7 @@ impl Build {
     /// # Errors
     ///
     /// The same as [`Build::gather`].
-    pub fn gather_wanted(&self, at: &[u32], wanted: &[bool]) -> Result<Vec<Vector>> {
+    pub(crate) fn gather_wanted(&self, at: &[u32], wanted: &[bool]) -> Result<Vec<Vector>> {
         self.columns
             .iter()
             .enumerate()
@@ -140,7 +144,7 @@ impl Build {
     /// # Errors
     ///
     /// The same as [`Build::gather`].
-    pub fn chunk(&self, at: &[u32]) -> Result<Chunk> {
+    pub(crate) fn chunk(&self, at: &[u32]) -> Result<Chunk> {
         Chunk::with_rows(self.gather(at)?, at.len())
     }
 
@@ -148,7 +152,7 @@ impl Build {
     ///
     /// The row major path out of #880 rather than the columnar one. [`Build::gather`] is what the
     /// stream uses and this is what the `RIGHT` and `FULL` kinds use until they are moved over too.
-    pub fn row(&self, at: u32) -> Vec<Value> {
+    pub(crate) fn row(&self, at: u32) -> Vec<Value> {
         self.columns.iter().map(|column| column.value_at(at as usize)).collect()
     }
 }
@@ -171,7 +175,7 @@ impl Build {
 /// # Errors
 ///
 /// Whatever the assembly says when a column is of a type it has no layout for.
-pub fn laid_out(
+pub(crate) fn laid_out(
     types: &[LogicalType],
     chunks: &[Chunk],
     constants: bool,

@@ -135,6 +135,17 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     fn input_order(&self) -> Option<crate::InputOrder> {
         None
     }
+    /// Bind a pair of inputs that do not require runtime filter feedback.
+    ///
+    /// # Errors
+    /// Rejects unsupported operators and invalid input layouts.
+    fn prepare_pair<'q>(
+        &self,
+        _context: &PrepareContext<'_, 'q>,
+        _memory: &brew_common::Memory,
+    ) -> Result<crate::operators::runtime::join::BinaryStates<'q>> {
+        Err(Error::not_implemented(format!("{} has no paired execution", self.name())))
+    }
     /// Logical predicate evaluated inside this operator, if any, for fused metrics.
     fn fused_predicate(&self) -> Option<NodeRef> {
         None

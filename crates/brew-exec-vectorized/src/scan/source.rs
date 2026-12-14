@@ -689,7 +689,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
     }
     let mut above = vec![false; schema.types().len()];
     let mut read = |expr: ExprRef| {
-        crate::join::hash_join::columns(plan, expr, &mut |binding| {
+        brew_physical_planner::operators::runtime::join::columns(plan, expr, &mut |binding| {
             if let Some(place) = schema.position_of(binding) {
                 above[place] = true;
             }
@@ -1111,12 +1111,12 @@ fn valued(
     for conjunct in conjuncts {
         let mut inputs = Vec::new();
         let mut unknown = false;
-        crate::join::hash_join::columns(plan, conjunct, &mut |binding| match schema
-            .position_of(binding)
-        {
-            Some(at) if !inputs.contains(&at) => inputs.push(at),
-            Some(_) => {}
-            None => unknown = true,
+        brew_physical_planner::operators::runtime::join::columns(plan, conjunct, &mut |binding| {
+            match schema.position_of(binding) {
+                Some(at) if !inputs.contains(&at) => inputs.push(at),
+                Some(_) => {}
+                None => unknown = true,
+            }
         });
         let [input] = inputs[..] else { continue };
         if unknown || types[input] != LogicalType::Varchar {
@@ -1558,11 +1558,15 @@ impl<'a> ColumnarScanCursor<'a> {
         let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
-            crate::join::hash_join::columns(plan, pushdown.predicate, &mut |binding| {
-                if let Some(at) = schema.position_of(binding) {
-                    read[at] = true;
-                }
-            });
+            brew_physical_planner::operators::runtime::join::columns(
+                plan,
+                pushdown.predicate,
+                &mut |binding| {
+                    if let Some(at) = schema.position_of(binding) {
+                        read[at] = true;
+                    }
+                },
+            );
         }
         let types = schema.types();
         let deferrable: Vec<usize> =

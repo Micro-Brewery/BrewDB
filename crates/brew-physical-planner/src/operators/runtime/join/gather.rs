@@ -19,15 +19,15 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::runtime::join::sideways::{self, Sideways};
-use brew_physical_planner::operators::runtime::rows;
+use crate::operators::Buffered;
+use crate::operators::runtime::join::sideways::{self, Sideways};
+use crate::operators::runtime::rows;
 
 /// Rows somebody gathered, readable once the pipeline that filled them has finished.
 ///
 /// Cloning one gives another handle on the same rows.
 #[derive(Debug, Default, Clone)]
-pub(crate) struct Rows {
+pub struct Rows {
     held: Arc<Mutex<Vec<Vec<Value>>>>,
 }
 
@@ -42,14 +42,14 @@ impl Rows {
     ///
     /// [`ErrorCode::Internal`](brew_common::ErrorCode::Internal) if a thread panicked while holding
     /// them.
-    pub(crate) fn take(&self) -> Result<Vec<Vec<Value>>> {
+    pub fn take(&self) -> Result<Vec<Vec<Value>>> {
         Ok(std::mem::take(&mut *self.held.lock().map_err(poisoned)?))
     }
 }
 
 /// A sink that keeps every row it is given.
 #[derive(Debug)]
-pub(crate) struct Gather {
+pub struct Gather {
     memory: Memory,
     out: Rows,
     /// What the gathered rows are charged, kept until this sink is dropped, which is when the
@@ -59,7 +59,7 @@ pub(crate) struct Gather {
 
 /// What one instance of a gather is holding.
 #[derive(Debug)]
-pub(crate) struct Gathering {
+pub struct Gathering {
     rows: Vec<Vec<Value>>,
     charged: Reservation,
     /// What the vector holding the rows has been charged for, so that its doubling is charged once
@@ -69,7 +69,7 @@ pub(crate) struct Gathering {
 
 impl Gather {
     /// A gather and the handle its rows come out of.
-    pub(crate) fn new(memory: &Memory) -> (Self, Rows) {
+    pub fn new(memory: &Memory) -> (Self, Rows) {
         let out = Rows::default();
         let gather =
             Self { memory: memory.clone(), out: out.clone(), charged: Mutex::new(Vec::new()) };
@@ -124,7 +124,7 @@ impl Sink for Gather {
 /// # Errors
 ///
 /// [`brew_common::ErrorCode::OutOfMemory`] when the rows pass the limit.
-pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
+pub fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
     let mut taken = 0;
     // row at a time: this is the `Vec<Vec<Value>>` layout `rows` documents, and section 7.4's row
     // prefix with a payload beside it replaces it everywhere at once.
@@ -149,7 +149,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 /// A join takes this one too, for a reason that is nearly the opposite and comes out the same. It
 /// reads its gathered side by position rather than in order, once to build its table and then once
 /// per match, so what it wants is columns it can gather out of. Rows would be an allocation apiece
-/// on the way in and a transpose back into columns on the way out. See [`Build`](brew_physical_planner::operators::runtime::join::side::Build).
+/// on the way in and a transpose back into columns on the way out. See [`Build`](crate::operators::runtime::join::side::Build).
 ///
 /// What it fills is a [`Buffered`], because that is already the source that reads finished chunks
 /// back out and there is no reason for a second one.
@@ -157,7 +157,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 /// A join also asks it what its key column turned out to hold. See [`Sideways`], and see
 /// [`Keep::fill`] for what that costs.
 #[derive(Debug)]
-pub(crate) struct Keep<'a> {
+pub struct Keep<'a> {
     memory: Memory,
     chunks: Mutex<Vec<Chunk>>,
     /// What the kept chunks are charged, until they are finished and the charge goes with them to
@@ -178,14 +178,14 @@ pub(crate) struct Keep<'a> {
 
 /// What one instance of a keep is holding.
 #[derive(Debug)]
-pub(crate) struct Kept {
+pub struct Kept {
     chunks: Vec<Chunk>,
     charged: Reservation,
 }
 
 impl<'a> Keep<'a> {
     /// A keep and the source its chunks come out of, for an operator that replays them in order.
-    pub(crate) fn new(memory: &Memory) -> (Self, Buffered) {
+    pub fn new(memory: &Memory) -> (Self, Buffered) {
         Self::watching(memory, None, true)
     }
 
@@ -289,12 +289,12 @@ impl Sink for Keep<'_> {
 }
 
 /// A fresh instance's state, for an operator that gathers one of its sides itself.
-pub(crate) fn gathering(memory: &Memory) -> Gathering {
+pub fn gathering(memory: &Memory) -> Gathering {
     Gathering { rows: Vec::new(), charged: memory.reservation(), counted: 0 }
 }
 
 /// What an instance gathered, and what it was charged for it.
-pub(crate) fn into_parts(local: Gathering) -> (Vec<Vec<Value>>, Reservation) {
+pub fn into_parts(local: Gathering) -> (Vec<Vec<Value>>, Reservation) {
     (local.rows, local.charged)
 }
 

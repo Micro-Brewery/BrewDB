@@ -26,6 +26,23 @@ pub struct SetOp {
 }
 
 impl PhysicalOperator for SetOp {
+    fn prepare_pair<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        memory: &brew_common::Memory,
+    ) -> Result<super::runtime::join::BinaryStates<'q>> {
+        use super::runtime::join::{BinaryStates, gather, setop};
+        let (gather, rows) = gather::Gather::new(memory);
+        let (sink, out) =
+            setop::SetOp::new(ctx.input(0)?, rows, self.kind, self.all, self.index, memory);
+        Ok(BinaryStates {
+            build: Arc::new(gather),
+            build_name: "Gather",
+            schema: sink.schema().clone(),
+            probe: crate::OperatorStates::breaker(Arc::new(sink), Arc::new(out)),
+        })
+    }
+
     fn input_order(&self) -> Option<crate::InputOrder> {
         Some(crate::InputOrder::BuildProbe(crate::BuildSide::Right))
     }

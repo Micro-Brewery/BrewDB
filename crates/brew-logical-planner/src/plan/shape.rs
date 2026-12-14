@@ -92,7 +92,7 @@ pub struct Shape {
 struct Placed {
     operator: OperatorRef,
     /// The operator that holds the side which has to finish first, for a node with two inputs.
-    gathered: Option<OperatorRef>,
+    gathered: Option<(OperatorRef, PipelineRef)>,
     pipeline: PipelineRef,
 }
 
@@ -172,7 +172,16 @@ impl Shape {
     /// The same as [`Shape::operator`].
     #[must_use]
     pub fn gathered(&self, node: NodeRef) -> Option<OperatorRef> {
-        self.placed(node).gathered
+        self.placed(node).gathered.map(|(operator, _)| operator)
+    }
+
+    /// Pipeline ending in this node's build sink. The child can itself be a breaker.
+    ///
+    /// # Panics
+    /// The same as [`Shape::operator`].
+    #[must_use]
+    pub fn build_pipeline(&self, node: NodeRef) -> Option<PipelineRef> {
+        self.placed(node).gathered.map(|(_, pipeline)| pipeline)
     }
 
     /// The operator this one's rows go into, or none for the operator that produces the answer.
@@ -263,7 +272,7 @@ impl Shape {
         self.waits_on(second, first);
         self.waits_on(pipeline, second);
         self.of[node as usize] =
-            Some(Placed { operator, gathered: Some(gathered), pipeline: second });
+            Some(Placed { operator, gathered: Some((gathered, first)), pipeline: second });
         // The gathered side's rows go into the operator that holds them rather than straight into
         // the join, which is the one place the operator tree has a shape the plan does not.
         self.walk(layout, held, first, Some(gathered));
@@ -458,7 +467,7 @@ impl Shape {
                     let aside = self.fresh();
                     self.waits_on(pipeline, aside);
                     self.of[node as usize] =
-                        Some(Placed { operator, gathered: Some(gathered), pipeline });
+                        Some(Placed { operator, gathered: Some((gathered, aside)), pipeline });
                     self.walk(layout, right, aside, Some(gathered));
                     self.walk(layout, left, pipeline, Some(operator));
                 }
@@ -551,6 +560,20 @@ mod tests {
         let gathered = shape.gathered(plan.root()).expect("a join holds a side");
         assert_eq!(shape.consumer(shape.operator(left)), Some(gathered));
         assert_eq!(shape.consumer(shape.operator(right)), Some(shape.operator(plan.root())));
+    }
+
+    #[test]
+    fn a_build_sink_follows_the_sort_feeding_it() {
+        let (plan, shape) = shaped(concat!(
+            "CrossProduct\n",
+            "  Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n",
+            "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
+            "    Values #1 [y::INTEGER] rows=[[9::INTEGER], [7::INTEGER]]\n",
+        ));
+        let build = shape.build_pipeline(plan.root()).expect("gather");
+        assert_eq!(shape.waits_for(0), [build]);
+        assert_eq!(shape.waits_for(build), [2]);
+        assert_eq!(shape.pipelines(), 3);
     }
 
     #[test]
