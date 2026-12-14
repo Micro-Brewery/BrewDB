@@ -96,6 +96,12 @@ struct Placed {
     pipeline: PipelineRef,
 }
 
+#[derive(Clone, Copy)]
+struct Layout<'a> {
+    plan: &'a Plan,
+    breakers: &'a [NodeRef],
+}
+
 impl Shape {
     /// Works out the shape of a plan.
     #[must_use]
@@ -109,6 +115,12 @@ impl Shape {
     /// each time.
     #[must_use]
     pub fn under(plan: &Plan, root: NodeRef) -> Self {
+        Self::under_with_breakers(plan, root, &[])
+    }
+
+    /// Include pipeline boundaries introduced by physical extensions over unary logical nodes.
+    #[must_use]
+    pub fn under_with_breakers(plan: &Plan, root: NodeRef, breakers: &[NodeRef]) -> Self {
         let mut shape = Self {
             of: vec![None; plan.node_count()],
             waits: vec![Vec::new()],
@@ -116,7 +128,7 @@ impl Shape {
             consumes: Vec::new(),
             holding: Vec::new(),
         };
-        shape.walk(plan, root, ROOT, None);
+        shape.walk(Layout { plan, breakers }, root, ROOT, None);
         shape
     }
 
@@ -238,7 +250,7 @@ impl Shape {
     /// A node with two inputs, where `held` has to be finished before `driving` can start a row.
     fn two(
         &mut self,
-        plan: &Plan,
+        layout: Layout<'_>,
         node: NodeRef,
         operator: OperatorRef,
         pipeline: PipelineRef,
@@ -254,17 +266,18 @@ impl Shape {
             Some(Placed { operator, gathered: Some(gathered), pipeline: second });
         // The gathered side's rows go into the operator that holds them rather than straight into
         // the join, which is the one place the operator tree has a shape the plan does not.
-        self.walk(plan, held, first, Some(gathered));
-        self.walk(plan, driving, second, Some(operator));
+        self.walk(layout, held, first, Some(gathered));
+        self.walk(layout, driving, second, Some(operator));
     }
 
     fn walk(
         &mut self,
-        plan: &Plan,
+        layout: Layout<'_>,
         node: NodeRef,
         pipeline: PipelineRef,
         into: Option<OperatorRef>,
     ) {
+        let plan = layout.plan;
         let operator = self.number(into);
         {
             let matched_relation = plan.node(node);
@@ -307,13 +320,20 @@ impl Shape {
                         .copied()
                         .map(|logical::Distinct { input, .. }| (input,))
                 })
+                .or_else(|| {
+                    if layout.breakers.contains(&node) {
+                        matched_relation.inputs().next().map(|input| (input,))
+                    } else {
+                        None
+                    }
+                })
             {
                 {
                     let below = self.fresh();
                     self.waits_on(pipeline, below);
                     self.of[node as usize] =
                         Some(Placed { operator, gathered: None, pipeline: below });
-                    self.walk(plan, input, below, Some(operator));
+                    self.walk(layout, input, below, Some(operator));
                 }
             } else
             // Which side a join holds is the plan's own flag, written by `brew_optimizer`'s `sides` pass
@@ -327,7 +347,7 @@ impl Shape {
                 {
                     let (held, driving) =
                         if build == BuildSide::Left { (left, right) } else { (right, left) };
-                    self.two(plan, node, operator, pipeline, held, driving);
+                    self.two(layout, node, operator, pipeline, held, driving);
                 }
             } else if let Some((left, right)) = matched_relation
                 .downcast_ref::<logical::DependentJoin>()
@@ -341,7 +361,7 @@ impl Shape {
                 })
             {
                 {
-                    self.two(plan, node, operator, pipeline, right, left);
+                    self.two(layout, node, operator, pipeline, right, left);
                 }
             } else
             // The definition is held whole and the body reads it, so the node is the sink of the
@@ -366,11 +386,11 @@ impl Shape {
                     let filling = self.fresh();
                     self.of[node as usize] =
                         Some(Placed { operator, gathered: None, pipeline: filling });
-                    self.walk(plan, definition, filling, Some(operator));
+                    self.walk(layout, definition, filling, Some(operator));
                     self.holding.push((cte, filling));
                     // The body produces the answer a chunk at a time and the node it hangs under never
                     // sees those rows, so what consumes them is whatever consumes this node.
-                    self.walk(plan, body, pipeline, into);
+                    self.walk(layout, body, pipeline, into);
                     self.holding.pop();
                 }
             } else
@@ -386,9 +406,9 @@ impl Shape {
                     self.waits_on(pipeline, below);
                     self.of[node as usize] =
                         Some(Placed { operator, gathered: None, pipeline: below });
-                    self.walk(plan, anchor, below, Some(operator));
+                    self.walk(layout, anchor, below, Some(operator));
                     let rounds = self.fresh();
-                    self.walk(plan, recursive, rounds, Some(operator));
+                    self.walk(layout, recursive, rounds, Some(operator));
                 }
             } else if let Some(logical::CteScan { cte, .. }) =
                 matched_relation.downcast_ref::<logical::CteScan>().copied()
@@ -426,7 +446,7 @@ impl Shape {
                             self.waits_on(own, filling[edge.leaf as usize]);
                         }
                         self.waits_on(pipeline, own);
-                        self.walk(plan, leaf.input, own, Some(operator));
+                        self.walk(layout, leaf.input, own, Some(operator));
                         filling.push(own);
                     }
                 }
@@ -439,8 +459,8 @@ impl Shape {
                     self.waits_on(pipeline, aside);
                     self.of[node as usize] =
                         Some(Placed { operator, gathered: Some(gathered), pipeline });
-                    self.walk(plan, right, aside, Some(gathered));
-                    self.walk(plan, left, pipeline, Some(operator));
+                    self.walk(layout, right, aside, Some(gathered));
+                    self.walk(layout, left, pipeline, Some(operator));
                 }
             } else {
                 {
@@ -449,7 +469,7 @@ impl Shape {
                         self.of[node as usize] =
                             Some(Placed { operator, gathered: None, pipeline });
                         for child in other.inputs() {
-                            self.walk(plan, child, pipeline, Some(operator));
+                            self.walk(layout, child, pipeline, Some(operator));
                         }
                     }
                 }

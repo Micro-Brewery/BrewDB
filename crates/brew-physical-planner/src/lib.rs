@@ -43,9 +43,10 @@ pub use operators::{
     Window,
 };
 pub use plan::{
-    Boundedness, ExecutionCapabilities, ExpressionBinder, FilterMode, Operator, OperatorContext,
-    OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan, PhysicalRole,
-    PrepareContext, Properties, ScanCursor, ScanPredicate, Schema, TableReference,
+    Boundedness, ExecutionCapabilities, ExecutionResources, ExpressionBinder, FilterMode,
+    InputOrder, Operator, OperatorContext, OperatorStates, PhysicalOperator,
+    PhysicalOperatorVisitor, PhysicalPlan, PhysicalRole, PrepareContext, Properties, ScanCursor,
+    ScanPredicate, Schema, TableReference,
 };
 pub use planner::{
     PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,

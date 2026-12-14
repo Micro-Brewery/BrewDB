@@ -43,6 +43,10 @@ pub struct Join {
 }
 
 impl PhysicalOperator for Join {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::BuildProbe(self.build))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_join(self);
     }
@@ -125,6 +129,10 @@ pub struct CrossProduct {
 }
 
 impl PhysicalOperator for CrossProduct {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::BuildProbe(BuildSide::Right))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_cross_product(self);
     }
@@ -210,6 +218,10 @@ pub struct LinkJoin {
 }
 
 impl PhysicalOperator for LinkJoin {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::Lookup)
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_link_join(self);
     }

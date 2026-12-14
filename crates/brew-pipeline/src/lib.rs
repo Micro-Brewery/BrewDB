@@ -47,4 +47,4 @@ pub use resources::{Budget, Execution};
 pub use root::{RootPlace, RootReader, RootSink, root, root_in_order};
 pub use serial::run_serial;
 pub use state::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, OperatorState};
-pub use watch::{Resumed, Watched, watch_source, watch_stream};
+pub use watch::{Resumed, Watched, watch_sink, watch_source, watch_stream};

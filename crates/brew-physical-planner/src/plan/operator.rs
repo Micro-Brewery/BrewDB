@@ -120,9 +120,28 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     ) -> Result<OperatorStates<'a>> {
         Err(Error::not_implemented(format!("physical operator {} is not executable", self.name())))
     }
+    /// Prepare execution state that can retain references to query-owned resources.
+    ///
+    /// # Errors
+    /// Propagates storage, resource and state binding errors.
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        context: &PrepareContext<'_>,
+        _resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<OperatorStates<'q>> {
+        self.create_state(context)
+    }
+    /// Ordering of multi-input phases. Unary operators use their capabilities directly.
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        None
+    }
     /// Logical predicate evaluated inside this operator, if any, for fused metrics.
     fn fused_predicate(&self) -> Option<NodeRef> {
         None
+    }
+    /// Whether this source reads a stored relation or file. External sources default to reads.
+    fn reads_storage(&self) -> bool {
+        true
     }
     /// Optional source label used by diagnostics.
     fn source_name(&self) -> Option<&str> {

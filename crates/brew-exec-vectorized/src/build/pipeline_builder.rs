@@ -7,8 +7,33 @@ use brew_physical_planner::{
     PrepareContext,
 };
 
+/// A terminal operator already owns its consumer. Only an open segment needs a root.
+pub(super) enum PreparedRoot<'a> {
+    Open(Segment<'a>),
+    Terminal(Schema),
+}
+
+struct PreparedExecution<'a> {
+    below: Option<Segment<'a>>,
+    role: OperatorStates<'a>,
+    counters: Option<Arc<Counters>>,
+}
+
+impl<'a> PreparedRoot<'a> {
+    fn into_segment(self) -> Result<Segment<'a>> {
+        match self {
+            Self::Open(segment) => Ok(segment),
+            Self::Terminal(_) => Err(Error::internal("expected a row-producing pipeline")),
+        }
+    }
+}
+
 impl<'a> Building<'a, '_> {
-    pub(super) fn prepare_root(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+    pub(super) fn prepare_root(
+        &mut self,
+        reference: NodeRef,
+        allow_terminal: bool,
+    ) -> Result<PreparedRoot<'a>> {
         // Compiled pruning-only handoffs intentionally skip applying the root predicate, only
         // forwarding its zone-map bounds and needles to the scan underneath.
         if self.pruning_only == Some(reference) {
@@ -20,45 +45,60 @@ impl<'a> Building<'a, '_> {
             self.pruning = brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
             self.needles =
                 brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
-            let below = self.prepare_physical(input);
+            let below = self.prepare_physical(input, false);
             self.pruning.clear();
             self.needles.clear();
             return below;
         }
-        self.prepare_physical(reference)
+        self.prepare_physical(reference, allow_terminal)
     }
 
-    pub(super) fn prepare_physical(&mut self, reference: NodeRef) -> Result<Segment<'a>> {
+    fn prepare_physical(
+        &mut self,
+        reference: NodeRef,
+        allow_terminal: bool,
+    ) -> Result<PreparedRoot<'a>> {
         let physical = brew_physical_planner::plan_physical(self.plan, reference)?;
-        let segment = self.prepare_plan(&physical)?;
+        let segment = self.prepare_plan(&physical, allow_terminal)?;
         #[cfg(test)]
         tests::record_prepared_plan(reference);
         Ok(segment)
     }
 
-    fn prepare_plan(&mut self, physical: &PhysicalPlan) -> Result<Segment<'a>> {
-        // Admit the complete graph before a cursor opens or any execution program is prepared.
+    fn prepare_plan(
+        &mut self,
+        physical: &PhysicalPlan,
+        allow_terminal: bool,
+    ) -> Result<PreparedRoot<'a>> {
+        // Admit the complete graph before a cursor opens or any expression runs.
+        let root_idx = physical.operators().len() - 1;
+        let mut terminal = false;
+        let mut extra_breakers = Vec::new();
         let mut consumers = vec![0_usize; physical.operators().len()];
-        for operator in physical.operators() {
-            let expected_arity = if let Some(arity) = builtin_physical_arity(operator.node.as_ref())
-            {
-                arity
-            } else {
-                let kind = operator.node.execution_capabilities()?;
-                match kind {
-                    ExecutionCapabilities::SOURCE => 0,
-                    ExecutionCapabilities::STREAM | ExecutionCapabilities::PASS_THROUGH => 1,
-                    _ => {
-                        return Err(Error::not_implemented(
-                            "physical execution capabilities require a pipeline breaker",
-                        ));
-                    }
-                }
-            };
-            if operator.node.inputs().len() != expected_arity {
+        for (at, operator) in physical.operators().iter().enumerate() {
+            let node = operator.node.as_ref();
+            if node.downcast_ref::<brew_physical_planner::DependentJoin>().is_some() {
                 return Err(Error::internal(
-                    "physical execution role has incompatible input arity",
+                    "a dependent join reached execution before subquery unnesting",
                 ));
+            }
+            if let Some(order) = node.input_order() {
+                order.ordered(node.inputs())?;
+            } else if let Some(arity) = builtin_physical_arity(node) {
+                if node.inputs().len() != arity {
+                    return Err(Error::internal(
+                        "physical execution role has incompatible input arity",
+                    ));
+                }
+            } else {
+                let kind = node.execution_capabilities()?;
+                kind.validate_inputs(node.inputs().len(), at == root_idx && allow_terminal)?;
+                terminal |= kind == ExecutionCapabilities::SINK;
+                if kind == ExecutionCapabilities::BREAKER
+                    && node.role() != brew_physical_planner::PhysicalRole::Breaker
+                {
+                    extra_breakers.push(operator.logical);
+                }
             }
             for &input in operator.node.inputs() {
                 consumers[input] += 1;
@@ -69,12 +109,33 @@ impl<'a> Building<'a, '_> {
                 }
             }
         }
-        let root_idx = physical
-            .operators()
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| Error::internal("physical plan produced no root"))?;
-        let segment = self.lower_physical_node(physical, root_idx)?;
+        if !extra_breakers.is_empty() {
+            self.shape =
+                Shape::under_with_breakers(self.plan, physical.root().logical, &extra_breakers);
+            for id in self.shape.all() {
+                self.report.pipeline(id);
+                for &before in self.shape.waits_for(id) {
+                    self.report.depends(id, before);
+                }
+            }
+        }
+        let segment = if terminal {
+            let PreparedExecution { below, role: state, counters } =
+                self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK)?;
+            let sink = state.sink.ok_or_else(|| Error::internal("missing terminal sink"))?;
+            let below = below.ok_or_else(|| Error::internal("missing terminal input"))?;
+            self.close(
+                below,
+                ROOT,
+                brew_pipeline::watch_sink(
+                    sink,
+                    counters.ok_or_else(|| Error::internal("missing operator counters"))?,
+                ),
+            );
+            PreparedRoot::Terminal(physical.root().output().clone())
+        } else {
+            PreparedRoot::Open(self.lower_physical_node(physical, root_idx)?)
+        };
         self.pruning.clear();
         self.needles.clear();
         self.pushing = None;
@@ -390,7 +451,7 @@ impl<'a> Building<'a, '_> {
                     let context = PrepareContext {
                         plan: self.builder.plan,
                         logical: self.reference,
-                        input: Some(&schema),
+                        inputs: &[&schema],
                         seams: self.builder.seams,
                         session: self.builder.session,
                         marking: self.builder.marking == Some(self.reference),
@@ -817,10 +878,65 @@ impl<'a> Building<'a, '_> {
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
+        let kind = operator.node.execution_capabilities()?;
+        let PreparedExecution { below, role, counters } =
+            self.prepare_execution(physical, at, kind)?;
+        let pipeline = self.shape.pipeline(reference);
+        match (kind, role, below) {
+            (
+                ExecutionCapabilities::BREAKER,
+                OperatorStates { source: Some(source), sink: Some(sink), .. },
+                Some(below),
+            ) => {
+                let counters =
+                    counters.ok_or_else(|| Error::internal("missing operator counters"))?;
+                self.close(below, pipeline, brew_pipeline::watch_sink(sink, Arc::clone(&counters)));
+                Ok(Segment::reading(
+                    brew_pipeline::watch_source(source, counters),
+                    operator.output().clone(),
+                    pipeline,
+                ))
+            }
+            (ExecutionCapabilities::SOURCE, OperatorStates { source: Some(source), .. }, None) => {
+                let segment = Segment::new(
+                    brew_pipeline::watch_source(
+                        source,
+                        counters.ok_or_else(|| Error::internal("missing operator counters"))?,
+                    ),
+                    operator.output().clone(),
+                );
+                Ok(if operator.node.reads_storage() { segment.reads() } else { segment })
+            }
+            (
+                ExecutionCapabilities::STREAM,
+                OperatorStates { stream: Some(stream), .. },
+                Some(below),
+            ) => Ok(below.then(
+                brew_pipeline::watch_stream(
+                    stream,
+                    counters.ok_or_else(|| Error::internal("missing operator counters"))?,
+                ),
+                operator.output().clone(),
+            )),
+            (
+                ExecutionCapabilities::PASS_THROUGH,
+                OperatorStates { pass_through: true, .. },
+                Some(below),
+            ) => Ok(below),
+            _ => Err(Error::internal("physical operator prepared a different execution role")),
+        }
+    }
+
+    fn prepare_execution(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        kind: ExecutionCapabilities,
+    ) -> Result<PreparedExecution<'a>> {
+        let operator = &physical.operators()[at];
+        let reference = operator.logical;
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
-        // Scan, fused Filter (FilterMode::Scan), Project, and any custom executable PhysicalOperator.
-        let kind = operator.node.execution_capabilities()?;
         let below = match operator.node.inputs() {
             [] => None,
             [child] => Some(self.lower_physical_node(physical, *child)?),
@@ -845,46 +961,33 @@ impl<'a> Building<'a, '_> {
                 operator.node.source_name(),
             )
         });
+        let input = below.as_ref().map(|s| &s.schema);
         let context = PrepareContext {
             plan: self.plan,
             logical: reference,
-            input: below.as_ref().map(|s| &s.schema),
+            inputs: input.as_slice(),
             seams: self.seams,
             session: self.session,
             marking: self.marking == Some(reference),
         };
         let role = match table_scan::try_prepare(self, operator, counters.clone())? {
             Some(state) => state,
-            None => operator.node.clone().create_state(&context)?,
+            None => operator.node.clone().prepare_state_for_query(
+                &context,
+                &brew_physical_planner::ExecutionResources {
+                    tables: self.catalog,
+                    memory: self.memory,
+                    cancel: self.cancel,
+                    counters: counters.as_ref(),
+                },
+            )?,
         };
         if role.capabilities() != kind {
             return Err(Error::internal(
                 "physical operator prepared different execution capabilities",
             ));
         }
-        match (kind, role, below) {
-            (ExecutionCapabilities::SOURCE, OperatorStates { source: Some(source), .. }, None) => {
-                Ok(Segment::new(
-                    brew_pipeline::watch_source(source, counters.expect("source counters")),
-                    operator.output().clone(),
-                )
-                .reads())
-            }
-            (
-                ExecutionCapabilities::STREAM,
-                OperatorStates { stream: Some(stream), .. },
-                Some(below),
-            ) => Ok(below.then(
-                brew_pipeline::watch_stream(stream, counters.expect("stream counters")),
-                operator.output().clone(),
-            )),
-            (
-                ExecutionCapabilities::PASS_THROUGH,
-                OperatorStates { pass_through: true, .. },
-                Some(below),
-            ) => Ok(below),
-            _ => Err(Error::internal("physical operator prepared a different execution role")),
-        }
+        Ok(PreparedExecution { below, role, counters })
     }
 
     fn lower_physical_lateral_function(
@@ -1525,9 +1628,9 @@ impl<'a> Building<'a, '_> {
                     self.above.push(Arc::clone(feed));
                 }
             }
-            let below = self.prepare_physical(leaf.input);
+            let below = self.prepare_physical(leaf.input, false);
             self.above.clear();
-            let mut below = below?;
+            let mut below = below?.into_segment()?;
             below.after.extend(
                 tree.children(position)
                     .filter(|&(child, _)| child < position)
@@ -1753,6 +1856,7 @@ mod tests {
         output: Schema,
         provided: brew_physical_planner::Properties,
         capabilities: Option<ExecutionCapabilities>,
+        finished: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl PhysicalOperator for TakeFirst {
@@ -1763,6 +1867,20 @@ mod tests {
             self: Arc<Self>,
             _context: &PrepareContext<'_>,
         ) -> Result<OperatorStates<'a>> {
+            let kind = self.execution_capabilities()?;
+            if kind.contains(ExecutionCapabilities::SINK) {
+                let output = Buffered::new();
+                let sink = Arc::new(CollectFirst {
+                    operator: self,
+                    first: std::sync::OnceLock::new(),
+                    output: output.clone(),
+                });
+                return Ok(if kind == ExecutionCapabilities::BREAKER {
+                    OperatorStates::breaker(sink, Arc::new(output))
+                } else {
+                    OperatorStates::sink(sink)
+                });
+            }
             Ok(OperatorStates::stream(Arc::new(TakeFirstState { operator: self })))
         }
 
@@ -1802,6 +1920,7 @@ mod tests {
                 output: child.output().clone(),
                 provided: child.node.properties(),
                 capabilities: self.capabilities,
+                finished: Arc::clone(&self.finished),
             }))
         }
         fn with_new_expressions(
@@ -1859,6 +1978,49 @@ mod tests {
             self.operator.execute(chunk)
         }
     }
+    /// Publish the first row only at finalize, so reading a breaker too early loses the row.
+    #[derive(Debug)]
+    struct CollectFirst {
+        operator: Arc<TakeFirst>,
+        first: std::sync::OnceLock<Chunk>,
+        output: Buffered,
+    }
+
+    impl brew_pipeline::Sink for CollectFirst {
+        type Local = Option<Chunk>;
+
+        fn parallel(&self) -> bool {
+            false
+        }
+
+        fn local(&self) -> Self::Local {
+            None
+        }
+
+        fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<brew_pipeline::Progress> {
+            if local.is_none() {
+                let mut first = chunk.clone();
+                self.operator.execute(&mut first)?;
+                *local = Some(first);
+            }
+            Ok(brew_pipeline::Progress::More)
+        }
+
+        fn combine(&self, local: Self::Local) -> Result<()> {
+            if let Some(chunk) = local {
+                self.first.set(chunk).expect("one local");
+            }
+            Ok(())
+        }
+
+        fn finalize(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
+            let first = self.first.get().expect("received input");
+            assert_eq!(first.value_at(0, 0), Value::Integer(7));
+            self.operator.finished.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.output.fill(vec![first.clone()])
+        }
+    }
+
     impl TakeFirst {
         fn execute(&self, chunk: &mut Chunk) -> Result<brew_pipeline::Progress> {
             *chunk = chunk.clone().select(&brew_vector::Selection::identity(chunk.len().min(1)))?;
@@ -1870,6 +2032,7 @@ mod tests {
         capabilities: Option<ExecutionCapabilities>,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
+        // A physical extension may introduce a pipeline boundary over a logical stream.
         let plan = Plan::parse("Limit 1 offset 0\n  TableScan memory.main.t AS t #0 [x::INTEGER]")?;
         let mut catalog = TestStore::new();
         let name = QualifiedName::new("memory", "main", "t");
@@ -1884,16 +2047,27 @@ mod tests {
         let mut operators = scan.operators().to_vec();
         let output = operators[0].output().clone();
         let provided = operators[0].node.properties();
+        let finished = Arc::<std::sync::atomic::AtomicUsize>::default();
         operators.push(Operator {
             logical: plan.root(),
-            node: Arc::new(TakeFirst { input: 0, output, provided, capabilities }),
+            node: Arc::new(TakeFirst {
+                input: 0,
+                output,
+                provided,
+                capabilities,
+                finished: Arc::clone(&finished),
+            }),
         });
         let physical = PhysicalPlan::new(operators, &plan)?;
         assert!(physical.explain().contains("TakeFirst"));
         let physical = physical.rewrite(&plan, &mut |node, context| {
             node.with_new_expressions(node.expressions(), context)
         })?;
-        run_reused_plan(&plan, &resolver, &physical, concurrent)
+        let rows = run_reused_plan(&plan, &resolver, &physical, concurrent)?;
+        if capabilities.is_some_and(|c| c.contains(ExecutionCapabilities::SINK)) {
+            assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 2);
+        }
+        Ok(rows)
     }
 
     fn run_reused_plan<'a>(
@@ -1935,7 +2109,15 @@ mod tests {
                 pruning_only: None,
                 held: vec![],
             };
-            let segment = building.prepare_plan(physical)?;
+            let segment = match building.prepare_plan(physical, true)? {
+                PreparedRoot::Terminal(schema) => {
+                    let query = Query::new(building.done, building.drivers, None, schema)?;
+                    assert_eq!(query.pipelines(), 1);
+                    query.run(&cancel, &brew_pipeline::Pool::default())?;
+                    return Ok(Vec::new());
+                }
+                PreparedRoot::Open(segment) => segment,
+            };
             // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
             // conversion (even one returning identical rows) would leave these counts at one.
             for operator in physical.operators() {
@@ -1943,6 +2125,10 @@ mod tests {
                     Arc::strong_count(&operator.node) >= 2,
                     "pipeline must retain the same physical operator"
                 );
+            }
+            if physical.root().node.execution_capabilities()? == ExecutionCapabilities::BREAKER {
+                assert_eq!(segment.after, [1]);
+                assert_eq!(building.shape.waits_for(ROOT), [1]);
             }
             let schema = segment.schema.clone();
             let (sink, reader) = root_in_order(BufferId(0), None);
@@ -2030,13 +2216,27 @@ mod tests {
     }
 
     #[test]
-    fn combined_capabilities_are_rejected_before_opening_resources_until_breakers_are_supported() {
+    fn incompatible_roles_are_rejected_before_opening_resources() {
         SCAN_PREPARATIONS.with(|count| count.set(0));
-        let capabilities = ExecutionCapabilities::SOURCE | ExecutionCapabilities::SINK;
-        assert!(capabilities.contains(ExecutionCapabilities::SOURCE));
-        assert!(capabilities.contains(ExecutionCapabilities::SINK));
-        let error = run_custom_node(Some(capabilities), false).expect_err("unsupported breaker");
-        assert!(error.message().contains("pipeline breaker"), "{error}");
+        let capabilities = ExecutionCapabilities::SOURCE | ExecutionCapabilities::STREAM;
+        let error =
+            run_custom_node(Some(capabilities), false).expect_err("unsupported combination");
+        assert!(error.message().contains("unsupported physical execution capabilities"), "{error}");
         assert_eq!(SCAN_PREPARATIONS.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn terminal_sink_finishes_once_without_a_result_collector() {
+        let rows = run_custom_node(Some(ExecutionCapabilities::SINK), true).expect("terminal");
+        assert_eq!(rows, vec![Vec::<Value>::new(), Vec::new()]);
+    }
+
+    #[test]
+    fn breaker_reads_each_executions_finalized_output() {
+        for concurrent in [false, true] {
+            let rows =
+                run_custom_node(Some(ExecutionCapabilities::BREAKER), concurrent).expect("breaker");
+            assert_eq!(rows, vec![vec![Value::Integer(7)], vec![Value::Integer(7)]]);
+        }
     }
 }

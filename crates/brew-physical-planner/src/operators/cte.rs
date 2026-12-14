@@ -25,6 +25,10 @@ pub struct MaterializedCte {
 }
 
 impl PhysicalOperator for MaterializedCte {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::Materialize)
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_materialized_cte(self);
     }
@@ -198,6 +202,10 @@ pub struct RecursiveCte {
 }
 
 impl PhysicalOperator for RecursiveCte {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::Iterate)
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_recursive_cte(self);
     }

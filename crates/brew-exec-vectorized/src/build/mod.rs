@@ -621,7 +621,14 @@ fn build_from<'a>(
         pruning_only,
         held,
     };
-    let segment = building.prepare_root(top)?;
+    let segment = match building.prepare_root(top, sink.is_none())? {
+        pipeline_builder::PreparedRoot::Open(segment) => segment,
+        pipeline_builder::PreparedRoot::Terminal(schema) => {
+            return Ok(
+                Query::new(building.done, building.drivers, None, schema)?.reading(building.reads)
+            );
+        }
+    };
     let schema = segment.schema.clone();
     // A query whose rows come out of a sort or a top n is already in the order somebody asked for,
     // and holding chunks back to restore the source order would only add latency to an order nobody

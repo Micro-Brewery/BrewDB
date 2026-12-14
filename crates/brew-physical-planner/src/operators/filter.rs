@@ -43,9 +43,7 @@ impl PhysicalOperator for Filter {
         if self.mode == FilterMode::Scan {
             return Ok(crate::OperatorStates::pass_through());
         }
-        let input = context
-            .input
-            .ok_or_else(|| Error::internal("physical filter has no execution input"))?;
+        let input = context.input(0)?;
         let expressions = self.bindings.expressions(context.plan);
         let predicate = Prepared::one(&expressions, self.predicate, input)?;
         Ok(crate::OperatorStates::stream(self.prepare_state(context, predicate)?))

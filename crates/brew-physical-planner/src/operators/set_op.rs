@@ -26,6 +26,10 @@ pub struct SetOp {
 }
 
 impl PhysicalOperator for SetOp {
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        Some(crate::InputOrder::BuildProbe(crate::BuildSide::Right))
+    }
+
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
         visitor.visit_set_op(self);
     }

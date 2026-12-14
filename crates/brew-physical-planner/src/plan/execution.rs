@@ -2,7 +2,7 @@
 
 use crate::Schema;
 use brew_common::seam::Settings;
-use brew_common::{Result, Session};
+use brew_common::{Error, Result, Session};
 use brew_logical_planner::{NodeRef, Plan};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, Morsel, Progress};
 use brew_vector::Chunk;
@@ -21,6 +21,29 @@ impl ExecutionCapabilities {
     pub const SINK: Self = Self(4);
     /// A marker whose work is already performed by its input.
     pub const PASS_THROUGH: Self = Self(8);
+
+    /// A unary sink whose finalized output starts a dependent pipeline.
+    pub const BREAKER: Self = Self(Self::SINK.0 | Self::SOURCE.0);
+
+    /// Check a single-stage operator before binding any execution resources.
+    ///
+    /// # Errors
+    /// Reject incompatible roles, input counts and sinks with downstream consumers.
+    pub fn validate_inputs(self, inputs: usize, terminal: bool) -> Result<()> {
+        let arity = match self {
+            Self::SOURCE => 0,
+            Self::STREAM | Self::PASS_THROUGH | Self::BREAKER => 1,
+            Self::SINK if terminal => 1,
+            Self::SINK => {
+                return Err(Error::internal("a terminal sink cannot feed another operator"));
+            }
+            _ => return Err(Error::not_implemented("unsupported physical execution capabilities")),
+        };
+        if arity != inputs {
+            return Err(Error::internal("physical execution role has incompatible input arity"));
+        }
+        Ok(())
+    }
 
     /// Whether all requested capabilities are available.
     #[must_use]
@@ -63,6 +86,21 @@ impl<'a> OperatorStates<'a> {
         Self { stream: Some(stream), ..Self::default() }
     }
 
+    /// Terminal state. Its owner retrieves the result after the pipeline finishes.
+    #[must_use]
+    pub fn sink(sink: Arc<dyn GlobalSinkState + 'a>) -> Self {
+        Self { sink: Some(sink), ..Self::default() }
+    }
+
+    /// The sink and reader share a fresh result buffer for this execution.
+    #[must_use]
+    pub fn breaker(
+        sink: Arc<dyn GlobalSinkState + 'a>,
+        source: Arc<dyn GlobalSourceState + 'a>,
+    ) -> Self {
+        Self { sink: Some(sink), source: Some(source), ..Self::default() }
+    }
+
     /// A fused marker with no independent evaluation.
     #[must_use]
     pub fn pass_through() -> Self {
@@ -81,6 +119,51 @@ impl<'a> OperatorStates<'a> {
     }
 }
 
+/// Ordering of the two semantic inputs of a physical operator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputOrder {
+    /// Finish the selected build side before probing from the other side.
+    BuildProbe(brew_logical_planner::BuildSide),
+    /// Drive the child and look up matching parent rows directly.
+    Lookup,
+    /// Fill the definition once. Only scans of this CTE depend on its completion.
+    Materialize,
+    /// Finish the anchor once and run the recursive term once per delta.
+    Iterate,
+}
+
+impl InputOrder {
+    /// Return the two physical indices in execution order, apart from direct lookups.
+    ///
+    /// # Errors
+    /// The declared stages must each have their own input.
+    pub fn ordered(self, inputs: &[usize]) -> Result<[usize; 2]> {
+        let [left, right] = inputs else {
+            return Err(Error::internal("expected two physical inputs"));
+        };
+        if left == right {
+            return Err(Error::internal("shared inputs require explicit materialization"));
+        }
+        Ok(match self {
+            Self::BuildProbe(brew_logical_planner::BuildSide::Right) => [*right, *left],
+            _ => [*left, *right],
+        })
+    }
+}
+
+/// Query-owned storage may outlive the short borrow used for preparation.
+#[derive(Debug)]
+pub struct ExecutionResources<'s, 'q> {
+    /// Tables resolved against the execution's snapshot.
+    pub tables: &'s dyn brew_storage::TableResolver<'q>,
+    /// Reservations for this execution.
+    pub memory: &'s brew_common::Memory,
+    /// Cancellation shared with the executor.
+    pub cancel: &'s brew_common::Cancel,
+    /// Operator metrics, when a distinct operator is recorded.
+    pub counters: Option<&'s Arc<brew_common::metrics::Counters>>,
+}
+
 /// Borrowed preparation inputs; none of these are retained by a reusable operator.
 #[derive(Debug)]
 pub struct PrepareContext<'a> {
@@ -88,14 +171,27 @@ pub struct PrepareContext<'a> {
     pub plan: &'a Plan,
     /// Logical identity for metrics and existing compaction policy.
     pub logical: NodeRef,
-    /// Already selected input layout, absent for sources.
-    pub input: Option<&'a Schema>,
+    /// Layouts in semantic input order, even when the right side executes first.
+    pub inputs: &'a [&'a Schema],
     /// Session seam choices.
     pub seams: &'a Settings,
     /// Session expression semantics.
     pub session: &'a Session,
     /// Whether this filter may mark rows for a compatible aggregate.
     pub marking: bool,
+}
+
+impl<'a> PrepareContext<'a> {
+    /// Layout at the requested semantic input position.
+    ///
+    /// # Errors
+    /// The operator requested an absent input.
+    pub fn input(&self, index: usize) -> Result<&'a Schema> {
+        self.inputs
+            .get(index)
+            .copied()
+            .ok_or_else(|| Error::internal("missing physical input layout"))
+    }
 }
 
 /// Storage-specific access for one scan execution, without plan nodes or pipeline roles.
