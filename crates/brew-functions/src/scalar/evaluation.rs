@@ -56,11 +56,11 @@ impl ConstantSemantics for Builtins {
         returns: &LogicalType,
         access: &impl ExprAccess,
     ) -> Result<Option<Value>> {
-        if crate::kernels::json::BUILDERS.contains(&name) {
+        if crate::scalar::json::BUILDERS.contains(&name) {
             let types = args.iter().map(|&a| access.expr_type(a).clone()).collect::<Vec<_>>();
-            return crate::kernels::json::build(name, values, &types, None);
+            return crate::scalar::json::build(name, values, &types, None);
         }
-        crate::kernels::call_values(name, values, returns, None).map(Some)
+        crate::scalar::dispatch::call_values(name, values, returns, None).map(Some)
     }
 }
 
@@ -68,7 +68,7 @@ impl ConstantSemantics for Builtins {
 pub use crate::scalar::properties::VOLATILE;
 pub fn volatile_function(name: &str) -> bool {
     crate::scalar::properties::named(name).volatility != brew_expr::function::Volatility::Immutable
-        || crate::kernels::pg_proc::volatile(name)
+        || crate::scalar::pg_proc::volatile(name)
 }
 
 /// The prefix of the name of a kernel that the binder writes by hand for a function of a
@@ -86,7 +86,7 @@ fn planner_folds(name: &str, count: usize) -> bool {
     static SOURCES: std::sync::OnceLock<std::collections::HashMap<&str, bool>> =
         std::sync::OnceLock::new();
     let folds = |proc: &brew_pgtypes::Proc| proc.volatility == b'i' && !proc.retset;
-    if let Some(src) = name.strip_prefix(crate::kernels::pg_proc::PREFIX) {
+    if let Some(src) = name.strip_prefix(crate::scalar::pg_proc::PREFIX) {
         let sources = SOURCES.get_or_init(|| {
             let mut sources = std::collections::HashMap::new();
             for proc in brew_pgtypes::builtin_procs().iter().filter(|proc| proc.kind == b'f') {

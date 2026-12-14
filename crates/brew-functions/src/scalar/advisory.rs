@@ -1,5 +1,5 @@
 //! PostgreSQL advisory functions bound to one explicit server/session lock scope.
-use crate::registry::{
+use crate::common::{
     FunctionRegistry, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
 };
 use brew_common::advisory::{Key, Level, Locks, Mode, Request};

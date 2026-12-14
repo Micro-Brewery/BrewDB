@@ -2,7 +2,8 @@ use super::scan::{ExactRowStatistics, projection_indices};
 use super::{Columns, ResolvedTable, SeriesSpec, TableDeclaration, TableExecution};
 use super::{TableFunctionArgs, TableFunctionBindData};
 use crate::common::cast_value_in_time_zone;
-use crate::kernels::{Stepping, moment_steps, zoned_steps};
+use crate::scalar::series::{Stepping, moment_steps};
+use crate::scalar::zoned::zoned_steps;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, SqlState, Value};
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,

@@ -3,7 +3,7 @@ use brew_common::{Error, LogicalType, Result, Session, Value};
 use brew_expr::function::{
     FunctionDescriptor, Nullability, ScalarFunction, ScalarFunctionArgs, Signature,
 };
-use brew_functions::registry::{
+use brew_functions::common::{
     FunctionBindArgs, FunctionRegistry, ResolvedSignature, ScalarFunctionBinding,
     ScalarFunctionFactory,
 };
@@ -65,7 +65,7 @@ fn sql_binding_passes_literal_facts_and_retains_the_inferred_return_field() {
             plan.expr_as::<brew_expr::FunctionExpr>(at)
             && plan.function(name).is_some()
         {
-            found.push(brew_functions::kernels::evaluation::value_of(&plan, at).unwrap().unwrap());
+            found.push(brew_functions::scalar::evaluation::value_of(&plan, at).unwrap().unwrap());
         }
     }
     assert_eq!(found, [Value::Varchar("seven".into()), Value::BigInt(7)]);

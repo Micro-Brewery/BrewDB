@@ -42,7 +42,7 @@ use brew_common::bounds::{Test, Zones};
 use brew_common::stat::Direction;
 use brew_common::{Error, Field, LogicalType, Provenance, Result, SessionTimeZone, Stat, Value};
 use brew_functions::common::cast_in_time_zone;
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_io::{File, Filesystem, OpenMode, RealFilesystem};
 use brew_storage::format::{
     CsvFileReader, CsvFileSplit, CsvPartReader, ParquetFileReader, ParquetMetadataKind,

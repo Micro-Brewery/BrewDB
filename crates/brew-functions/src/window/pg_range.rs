@@ -254,7 +254,7 @@ fn stamps(val: &Value, base: &Value, offset: &Value, sub: bool, less: bool) -> R
         let returns = base.logical_type();
         let name = if sub { "-" } else { "+" };
         let args = [base.clone(), offset.clone()];
-        micros(&crate::kernels::call_values(name, &args, &returns, None)?)
+        micros(&crate::scalar::dispatch::call_values(name, &args, &returns, None)?)
     };
     Ok(against(at.cmp(&sum), less))
 }

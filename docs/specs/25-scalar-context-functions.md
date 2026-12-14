@@ -1,6 +1,6 @@
 # Text, temporal, JSON and scoped scalar functions
 
-The scalar implementation package owns text/regex, temporal/time-zone, JSON and their PostgreSQL computations. It depends on brew-expr function contracts and brew-functions-common algorithms. Engine assembles these definitions with the numeric family. Neither the contracts nor common computation depends on engine, catalog or a concrete function package.
+The scalar implementation package owns text/regex, temporal/time-zone, JSON and their PostgreSQL computations. It depends on brew-expr function contracts and `brew_functions::common` algorithms. Engine assembles these definitions with the numeric family. Neither the contracts nor common computation depends on engine, catalog or a concrete function package.
 
 ## Ownership
 
@@ -11,12 +11,12 @@ TextDefinition, TemporalDefinition and JsonDefinition select the final cast argu
 | Owner | Responsibility |
 |---|---|
 | brew-expr/function | Signatures, descriptors, batch contracts and retained implementation identity |
-| brew-functions/registry | Factories, overload selection and immutable registry views |
-| brew-functions-scalar | Family signatures, computations, literal preparation and explicit service captures |
-| brew-functions-common | Physical validity/form helpers, value hashing and generic sequence stepping; no SQL names or runtime lookup |
+| `brew_functions::common` | Factories, overload selection and immutable registry views |
+| `brew_functions::scalar` | Family signatures, computations, literal preparation and explicit service captures |
+| `brew_functions::common` | Physical validity/form helpers, value hashing and generic sequence stepping; no SQL names or runtime lookup |
 | brew-bind | SQL syntax, casts, unknown literals, literal-dependent result fields and catalog dependency capture |
 | brew-engine / brew-server | Existing connection/server resource ownership and lifecycle; assembly and backend admission |
-| brew-kernels / brew-functions | Directed compatibility entries and the families still awaiting migration |
+| `brew_functions::scalar::dispatch` | Scalar and nested calls over vectors and individual values |
 
 Value hashing is shared common computation; aggregate Sketch state remains with the aggregate implementation. Generic stepping takes an explicit calendar-shift callback, so common has no dependency on temporal implementations. Stable session functions continue using the binder's existing Session reads and constant binding, preserving statement/transaction time semantics.
 

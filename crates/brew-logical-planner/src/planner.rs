@@ -5,7 +5,7 @@
 
 use brew_catalog::{Catalog, TableMeta};
 use brew_common::{Result, Session};
-use brew_functions::registry::FunctionView;
+use brew_functions::common::FunctionView;
 use brew_parser::ast::Ast;
 use brew_parser::dialect::{ParseMode, SqlDialect};
 use brew_storage::TableResolver;

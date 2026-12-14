@@ -1052,7 +1052,7 @@ pub struct FunctionRow {
 ///
 /// Rows come out in the order the table is written in, which is by family. The caller sorts.
 ///
-/// [`resolve`]: crate::registry::signature::resolve
+/// [`resolve`]: crate::common::signature::resolve
 #[must_use]
 pub fn function_rows() -> Vec<FunctionRow> {
     let mut rows = Vec::new();

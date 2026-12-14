@@ -1,5 +1,5 @@
 //! Aggregate family assembly. Registry storage and identities belong to brew-expr.
-use crate::registry::{FunctionRegistry, FunctionView};
+use crate::common::{FunctionRegistry, FunctionView};
 use brew_common::Result;
 use std::sync::{Arc, OnceLock};
 
@@ -12,7 +12,7 @@ pub fn base_name(name: &str) -> &str {
 pub fn native_options(
     name: &str,
     argument_count: usize,
-) -> Result<crate::registry::AggregateOptions> {
+) -> Result<crate::common::AggregateOptions> {
     let export_state = name.ends_with(crate::aggregate::EXPORTED);
     let name = name.strip_suffix(crate::aggregate::EXPORTED).unwrap_or(name);
     let (arguments, order) = match crate::aggregate::aggregate::split_ordered(name) {
@@ -27,9 +27,9 @@ pub fn native_options(
             "aggregate ordering references a missing argument",
         ));
     }
-    Ok(crate::registry::AggregateOptions { arguments, order, export_state })
+    Ok(crate::common::AggregateOptions { arguments, order, export_state })
 }
-pub(crate) fn native_name(name: &str, options: &crate::registry::AggregateOptions) -> String {
+pub(crate) fn native_name(name: &str, options: &crate::common::AggregateOptions) -> String {
     let mut name = if options.order.is_empty() {
         name.to_owned()
     } else {

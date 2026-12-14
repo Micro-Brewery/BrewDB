@@ -4,7 +4,7 @@ use crate::scan::{FileTableStorage, json_schema};
 use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
 use brew_formats::file::{CSV, FileFormat, JSON, PARQUET};
 use brew_functions::common::coercion::forced;
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_functions::table::NamedParameter;
 use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{

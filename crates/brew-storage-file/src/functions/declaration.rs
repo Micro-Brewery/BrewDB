@@ -1,6 +1,6 @@
 //! SQL surface and type rules for file readers. Format keys select COPY defaults.
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_functions::table::{Columns, ResolvedTable, TableDeclaration, TableExecution};
 use brew_storage::format::ParquetMetadataKind;
 

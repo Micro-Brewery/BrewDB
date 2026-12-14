@@ -6,7 +6,7 @@ use crate::plan::{
 };
 use brew_common::LogicalType;
 use brew_expr::function::Signature;
-use brew_functions::registry::AggregateOptions;
+use brew_functions::common::AggregateOptions;
 
 pub(super) fn cascade(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let group = plan.node(at).downcast_ref::<logical::GroupingSets>()?.clone();

@@ -255,7 +255,7 @@ pub trait TableFunction: Any + Debug + Send + Sync {
     /// # Errors
     /// Rejects unsupported argument types, names or arity.
     fn signature(&self, given: &TableFunctionTypes) -> Result<Option<TableFunctionSignature>> {
-        use crate::registry::overload::{cast_cost, select_overload};
+        use crate::common::overload::{cast_cost, select_overload};
         let signatures = self.signatures();
         if signatures.is_empty() {
             return Ok(None);

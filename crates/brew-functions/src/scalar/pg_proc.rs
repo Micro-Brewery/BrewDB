@@ -8,10 +8,13 @@
 
 use brew_common::{LogicalType, Result, Value};
 
-use crate::kernels::{
-    pg_array, pg_date_time, pg_format_type, pg_json_build, pg_json_functions, pg_math,
-    pg_normalize, pg_regression, pg_series, pg_string, pg_unicode, pg_variance, pg_window,
+use super::{
+    pg_date_time, pg_format_type, pg_json_build, pg_json_functions, pg_math, pg_normalize,
+    pg_series, pg_string, pg_unicode,
 };
+use crate::aggregate::{pg_regression, pg_variance};
+use crate::nested::pg_array;
+use crate::window::null_treatment;
 
 /// The prefix of the name of a kernel of a C function.
 pub const PREFIX: &str = "__brew_pgproc_";
@@ -29,7 +32,7 @@ const SOURCES: [&[&str]; 14] = [
     pg_array::SOURCES,
     pg_format_type::SOURCES,
     pg_series::SOURCES,
-    pg_window::SOURCES,
+    null_treatment::SOURCES,
     pg_json_build::SOURCES,
     pg_json_functions::SOURCES,
 ];
@@ -39,7 +42,7 @@ const NULLS: [&[&str]; 6] = [
     pg_string::NULLS,
     pg_array::NULLS,
     pg_format_type::NULLS,
-    pg_window::NULLS,
+    null_treatment::NULLS,
     pg_json_build::NULLS,
     pg_json_functions::NULLS,
 ];
@@ -146,7 +149,7 @@ fn kernel(src: &str, args: &[Value], returns: &LogicalType) -> Result<Option<Val
     if let Some(value) = pg_series::call(src, args)? {
         return Ok(Some(value));
     }
-    if let Some(value) = pg_window::call(src, args)? {
+    if let Some(value) = null_treatment::call(src, args)? {
         return Ok(Some(value));
     }
     if let Some(value) = pg_json_build::call(src, args)? {

@@ -1,7 +1,7 @@
 //! Assemble the instance registry without importing concrete file readers into brew-functions.
 
 use brew_common::Result;
-use brew_functions::registry::FunctionRegistry;
+use brew_functions::common::FunctionRegistry;
 
 /// Compose the database's expression, relation and system functions with its storage providers.
 pub fn builtin_functions(

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use brew_catalog::Catalog;
 use brew_common::session::IdentifierCase;
 use brew_common::{Error, Result, Session};
-use brew_functions::registry::FunctionView;
+use brew_functions::common::FunctionView;
 use brew_functions::table::ReplacementScan;
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};

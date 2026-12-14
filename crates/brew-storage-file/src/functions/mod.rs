@@ -5,7 +5,7 @@ mod metadata;
 use crate::scan::FileTableStorage;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 mod declaration;
-use brew_functions::registry::FunctionRegistry;
+use brew_functions::common::FunctionRegistry;
 use brew_functions::table::{
     NamedParameter, ReadBindArgs, TableFunction, TableFunctionArgs, TableFunctionBindData,
 };

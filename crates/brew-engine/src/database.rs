@@ -56,7 +56,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn function_view(&self) -> brew_functions::registry::FunctionView {
+    pub(crate) fn function_view(&self) -> brew_functions::common::FunctionView {
         self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
 
@@ -112,7 +112,7 @@ impl Shared {
 
 #[derive(Debug)]
 pub(crate) struct DatabaseInstance {
-    pub(crate) functions: Mutex<brew_functions::registry::FunctionRegistry>,
+    pub(crate) functions: Mutex<brew_functions::common::FunctionRegistry>,
     pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_functions::table::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
     pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
@@ -275,7 +275,7 @@ impl Database {
     }
     /// Capture a read-only function registry view.
     #[must_use]
-    pub fn functions(&self) -> brew_functions::registry::FunctionView {
+    pub fn functions(&self) -> brew_functions::common::FunctionView {
         self.shared.function_view()
     }
 
@@ -395,7 +395,7 @@ impl Database {
     #[must_use]
     pub fn with_functions(
         config: Config,
-        functions: brew_functions::registry::FunctionRegistry,
+        functions: brew_functions::common::FunctionRegistry,
     ) -> Self {
         crate::ensure_runtime_registered();
         let memory = Memory::new(config.memory_limit());
@@ -501,7 +501,7 @@ impl Database {
     pub fn open_with_functions(
         path: &str,
         config: Config,
-        functions: brew_functions::registry::FunctionRegistry,
+        functions: brew_functions::common::FunctionRegistry,
     ) -> Result<Self> {
         crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {

@@ -146,7 +146,7 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
 fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result<()> {
     let catalog = Catalog::new();
     let session = Session::new();
-    let mut functions = brew_functions::registry::FunctionRegistry::builtins(|_| Ok(()))?;
+    let mut functions = brew_functions::common::FunctionRegistry::builtins(|_| Ok(()))?;
     functions.register_table_definition(Arc::new(HostCustomTable))?;
 
     let mut dispatcher: ScopedStatementDispatcher<BindDispatchContext, Bound> =

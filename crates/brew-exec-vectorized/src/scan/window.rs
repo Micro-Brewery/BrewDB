@@ -953,10 +953,11 @@ impl Window {
         // was taken from that order to begin with.
         let written = if after { self.frame.end } else { self.frame.start };
         let back = matches!(written, WindowBound::Preceding(_));
-        if brew_functions::kernels::came_round(&args[0], &args[1], moved.name == "-") {
+        if brew_functions::scalar::date_time::came_round(&args[0], &args[1], moved.name == "-") {
             return Ok(if back { 0 } else { rows.len() });
         }
-        let wanted = brew_functions::kernels::call_values(moved.name, &args, &moved.returns, None)?;
+        let wanted =
+            brew_functions::scalar::dispatch::call_values(moved.name, &args, &moved.returns, None)?;
         // The arithmetic can answer in a wider type than the key it was handed, and a date key with
         // an interval distance is that case: `DATE + INTERVAL` is a timestamp in both engines, so
         // the place being looked for is a timestamp while every key in the partition is a date. The
@@ -1038,14 +1039,14 @@ impl Window {
             sub = !sub;
             less = !less;
         }
-        brew_functions::kernels::in_range(key, key, offset, sub, less)?;
+        brew_functions::window::pg_range::in_range(key, key, offset, sub, less)?;
         let mut failed = None;
         let mut inside = |row: &Windowed| {
             let here = &row.0[self.partitions];
             if failed.is_some() {
                 return false;
             }
-            match brew_functions::kernels::in_range(here, key, offset, sub, less) {
+            match brew_functions::window::pg_range::in_range(here, key, offset, sub, less) {
                 Ok(inside) => inside,
                 Err(error) => {
                     failed = Some(error);

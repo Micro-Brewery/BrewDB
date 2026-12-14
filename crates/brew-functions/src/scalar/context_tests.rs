@@ -1,4 +1,4 @@
-use crate::registry::{FunctionView, ScalarBindContext};
+use crate::common::{FunctionView, ScalarBindContext};
 use brew_common::advisory::Locks;
 use brew_common::sequence::{Counter, Options};
 use brew_common::session::Postgres;
@@ -145,7 +145,7 @@ fn scoped_factories_refuse_incorrect_final_signatures() {
 
 #[test]
 fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
-    let mut registry = crate::registry::FunctionRegistry::default();
+    let mut registry = crate::common::FunctionRegistry::default();
     crate::scalar::register_all(&mut registry).unwrap();
     let function = registry
         .view()
@@ -163,7 +163,7 @@ fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
 
 #[test]
 fn pure_postgres_and_json_builtins_retain_the_original_compiled_entry() {
-    let mut registry = crate::registry::FunctionRegistry::default();
+    let mut registry = crate::common::FunctionRegistry::default();
     crate::scalar::register_all(&mut registry).unwrap();
     let postgres = registry
         .view()

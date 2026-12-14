@@ -31,7 +31,7 @@ pub struct Parameters {
     /// `EXECUTE`, which the null itself does not carry.
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
-    functions: Option<brew_functions::registry::FunctionView>,
+    functions: Option<brew_functions::common::FunctionView>,
 }
 
 /// A statement's borrowed parameters and the immutable function/table-function environments
@@ -39,7 +39,7 @@ pub struct Parameters {
 #[derive(Debug)]
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: brew_functions::registry::FunctionView,
+    pub(crate) functions: brew_functions::common::FunctionView,
     pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
     pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
@@ -47,7 +47,7 @@ pub(crate) struct BindingContext<'a> {
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
         parameters: &'a Parameters,
-        functions: impl Into<brew_functions::registry::FunctionView>,
+        functions: impl Into<brew_functions::common::FunctionView>,
     ) -> Self {
         Self {
             parameters,
@@ -253,14 +253,14 @@ impl Parameters {
     #[must_use]
     pub fn with_functions(
         mut self,
-        functions: impl Into<brew_functions::registry::FunctionView>,
+        functions: impl Into<brew_functions::common::FunctionView>,
     ) -> Self {
         self.functions = Some(functions.into());
         self
     }
     /// The single registry snapshot used throughout binding.
     #[must_use]
-    pub fn functions(&self) -> Option<&brew_functions::registry::FunctionView> {
+    pub fn functions(&self) -> Option<&brew_functions::common::FunctionView> {
         self.functions.as_ref()
     }
 

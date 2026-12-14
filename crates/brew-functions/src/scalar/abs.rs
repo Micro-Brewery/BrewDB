@@ -1,6 +1,6 @@
 #[cfg(test)]
 mod tests {
-    use crate::registry::FunctionRegistry;
+    use crate::common::FunctionRegistry;
     use crate::scalar::register_all;
     use brew_common::LogicalType;
     use brew_common::Value;

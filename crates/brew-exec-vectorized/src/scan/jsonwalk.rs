@@ -8,7 +8,7 @@
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
 use brew_functions::json_walk_fields;
-use brew_functions::kernels::json::{Entry, entries};
+use brew_functions::scalar::json::{Entry, entries};
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;

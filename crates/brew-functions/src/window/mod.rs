@@ -4,6 +4,7 @@ pub mod fill;
 pub mod kind;
 pub mod null_treatment;
 pub mod ordered;
+pub mod pg_range;
 pub mod ranking;
 pub mod registration;
 pub mod signature;

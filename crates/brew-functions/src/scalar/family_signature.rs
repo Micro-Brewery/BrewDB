@@ -1,6 +1,6 @@
 //! Signatures owned by text, temporal, JSON and scoped scalar definitions.
-pub use crate::registry::Arity;
-use crate::registry::{DeclarationRule, SignatureRule};
+pub use crate::common::Arity;
+use crate::common::{DeclarationRule, SignatureRule};
 use brew_common::{Error, Field, LogicalType, Result};
 use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +100,7 @@ pub enum Shape {
     WidenedTogether(Fixed, Fixed),
 }
 
-pub type Definition = crate::registry::FunctionDefinition<Shape>;
+pub type Definition = crate::common::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS

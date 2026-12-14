@@ -421,7 +421,7 @@ fn json_format(name: &str, value: &Option<String>) -> Result<String> {
             "COPY (FORMAT JSON) parameter \"{name}\" cannot be NULL."
         )));
     }
-    brew_functions::kernels::strftime::Format::parse(format)?;
+    brew_functions::scalar::strftime::Format::parse(format)?;
     Ok(format.clone())
 }
 

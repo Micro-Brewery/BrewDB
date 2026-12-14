@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_functions::registry::FunctionRegistry;
+use brew_functions::common::FunctionRegistry;
 use brew_functions::table::TableFunctionArgs;
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,

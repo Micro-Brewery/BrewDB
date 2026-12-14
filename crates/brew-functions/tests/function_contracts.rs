@@ -4,7 +4,7 @@ use brew_expr::function::{
     FunctionDescriptor, Nullability, ScalarFunction, ScalarFunctionArgs, Signature,
 };
 use brew_expr::{CaseExpr, ExprArena, FunctionExpr};
-use brew_functions::registry::{
+use brew_functions::common::{
     FunctionBindArgs, FunctionRegistry, ResolvedSignature, ScalarFunctionBinding,
     ScalarFunctionFactory,
 };

@@ -1,7 +1,7 @@
 //! Built-in table definitions published to each database.
 use super::TableFunctionView;
 use super::{GenerateSeriesTableFunction, RangeTableFunction, json_walk::JsonWalk, unnest::Unnest};
-use crate::registry::FunctionRegistry;
+use crate::common::FunctionRegistry;
 use brew_common::Result;
 use std::sync::{Arc, OnceLock};
 

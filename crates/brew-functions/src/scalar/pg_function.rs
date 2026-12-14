@@ -1,5 +1,5 @@
 //! PostgreSQL prosrc definitions retain their owning component's null and error semantics.
-use crate::registry::{ScalarFunctionBinding, ScalarFunctionFactory};
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
 use brew_expr::function::{FunctionDescriptor, NullBehavior, ScalarFunction, Signature};
 use brew_vector::{Form, Vector};
@@ -57,7 +57,7 @@ impl ScalarFunctionFactory for PgDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: crate::registry::ScalarBindContext<'_>,
+        context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()

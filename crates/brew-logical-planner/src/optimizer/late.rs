@@ -1032,7 +1032,7 @@ mod tests {
 
     /// What the plan a text prints looks like once the pass has run over it.
     fn deferred(text: &str) -> String {
-        let mut registry = brew_functions::registry::FunctionRegistry::default();
+        let mut registry = brew_functions::common::FunctionRegistry::default();
         registry.register_table_definition(std::sync::Arc::new(WideReader)).unwrap();
         let mut plan = Plan::parse_using(text, registry.view().tables())
             .unwrap_or_else(|error| panic!("{text} did not parse: {error}"));

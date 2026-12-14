@@ -1,10 +1,10 @@
 //! Test the public binding boundary rather than only calling compatibility helpers.
-use crate::registry::{FunctionRegistry, ScalarBindContext};
+use crate::common::{FunctionRegistry, ScalarBindContext};
 use brew_common::{LogicalType as T, Session, Value, random::Generator};
 use brew_expr::function::{Signature, Volatility};
 use brew_vector::Vector;
 use std::sync::Arc;
-fn view() -> crate::registry::FunctionView {
+fn view() -> crate::common::FunctionView {
     let mut registry = FunctionRegistry::default();
     super::register_all(&mut registry).unwrap();
     registry.view()

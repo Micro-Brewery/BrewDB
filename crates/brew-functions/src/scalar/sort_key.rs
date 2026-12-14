@@ -3,8 +3,6 @@
 use crate::common::sort_key::{Order, encode, payload, typed_payload as scalar};
 use brew_common::{Error, LogicalType, Result, Value};
 
-pub use crate::common::sort_key::fixed_width;
-
 /// `index_key(path, name, key, ...)`, the key the pin's ART index holds a row under.
 ///
 /// The binder has found the index, cast each key to the type of its column and put the types last

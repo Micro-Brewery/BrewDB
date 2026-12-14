@@ -1,5 +1,5 @@
 //! Sequence functions retain their catalog counter directly after binding.
-use crate::registry::{
+use crate::common::{
     FunctionRegistry, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
 };
 use brew_common::sequence::Counter;

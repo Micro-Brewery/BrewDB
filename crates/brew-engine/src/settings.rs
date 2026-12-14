@@ -1,7 +1,7 @@
 //! The knobs `SET` turns.
 //!
 //! A setting is not a catalog entry.
-//! It is not named by a query, it has no schema, and the set of them is fixed at compile time, so which names exist lives in `brew_functions::catalog::settings` and this is a match on a name rather than a map.
+//! It is not named by a query, it has no schema, and the set of them is fixed at compile time, so which names exist lives in `brew_functions::table::settings` and this is a match on a name rather than a map.
 //! There are a hundred and ninety two names for a hundred and eighty five settings, because seven of them have a second spelling.
 //! `max_memory` is `memory_limit` and `worker_threads` is `threads`, both ways round, which is what the binary does and what a client that writes the other spelling expects.
 //! [`canonical`] is the one place that mapping lives, so a name arriving through `SET`, through

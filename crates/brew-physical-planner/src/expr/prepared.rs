@@ -41,7 +41,7 @@ use brew_functions::common::{
     Comparison, Connective, Found, Held, Lookup, Members, cast_in_time_zone, combine,
     compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
 };
-use brew_functions::kernels::Recipe;
+use brew_functions::scalar::prepare::Recipe;
 use brew_logical_planner::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
@@ -1279,7 +1279,7 @@ impl Prepared {
                             Step::Registered { function, written, .. } => function
                                 .evaluate_written(&narrowed, live.len(), Some(&|| written.clone())),
                             Step::Function { recipe, written, .. } => {
-                                brew_functions::kernels::call_prepared(
+                                brew_functions::scalar::dispatch::call_prepared(
                                     recipe,
                                     &narrowed,
                                     &self.types[index],
@@ -1366,20 +1366,20 @@ impl Prepared {
             }
             // The calls with no argument to take a row count from, so they are given the chunk's.
             Step::Function { recipe, len: 0, .. }
-                if brew_functions::kernels::needs_rows(recipe.name()) =>
+                if brew_functions::scalar::dispatch::needs_rows(recipe.name()) =>
             {
-                Some(brew_functions::kernels::call_rows(recipe.name(), ty, chunk.len())?)
+                Some(brew_functions::scalar::dispatch::call_rows(recipe.name(), ty, chunk.len())?)
             }
             Step::Function { recipe, written, start, len } => {
                 Some(self.with_operands(*start, *len, chunk, slots, |args| {
-                    match brew_functions::kernels::call_in_time_zone(
+                    match brew_functions::scalar::zoned::call_in_time_zone(
                         recipe.name(),
                         args,
                         ty,
                         self.time_zone,
                     ) {
                         Some(answer) => answer,
-                        None => brew_functions::kernels::call_prepared(
+                        None => brew_functions::scalar::dispatch::call_prepared(
                             recipe,
                             args,
                             ty,
@@ -2010,7 +2010,7 @@ impl Prepared {
 /// The timestamp and the whole count of `stamp + to_seconds(CAST(count AS DOUBLE))`, the shape the
 /// benchmark view writes `INTERVAL (EventTime) SECOND` in, and `None` for anything else.
 ///
-/// It runs as one call, [`brew_functions::kernels`]'s `__brew_stamp_seconds`, rather than as a cast to a
+/// It runs as one call, [`brew_functions::scalar`]'s `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
 fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
     let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
@@ -2050,7 +2050,7 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
 /// third subtracting them, where the sides were 64 bit numbers whose sum or difference is under
 /// twice 10^18 and so cannot overflow either the 64 bits it is computed in or the 19 digits it is
 /// stored as. TPC-H q09's `amount` is this, at 319 thousand rows a run, and the two casts were
-/// about 27 million of its 366 million instructions. It runs as one call, [`brew_functions::kernels`]'s
+/// about 27 million of its 366 million instructions. It runs as one call, [`brew_functions::scalar`]'s
 /// `__brew_widened_add` or `__brew_widened_subtract`, which reads the 64 bit sides and writes the
 /// answer once.
 fn widened(

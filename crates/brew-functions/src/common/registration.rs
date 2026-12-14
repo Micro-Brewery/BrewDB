@@ -1,23 +1,7 @@
-//! Function declarations, overload resolution and immutable statement snapshots.
-use std::sync::{Arc, OnceLock};
-
+//! Assemble the built-in function families into one immutable view.
+use super::{FunctionRegistry, FunctionView};
 use brew_common::Result;
-mod declaration;
-mod expression;
-mod factory;
-pub(crate) mod overload;
-pub mod signature;
-
-pub use declaration::{
-    Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,
-};
-pub use expression::{FunctionRegistry, FunctionView};
-pub use factory::{
-    AggregateFunctionBinding, AggregateFunctionFactory, AggregateOptions, FunctionBindArgs,
-    ResolvedSignature, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
-    WindowFunctionBinding, WindowFunctionFactory,
-};
-pub use overload::{Registry, RegistryView};
+use std::sync::{Arc, OnceLock};
 
 /// Register all built-in expression and table functions in an isolated registry.
 /// External file and system declarations are installed by the database assembly.
@@ -32,7 +16,7 @@ pub fn register_all_functions(registry: &mut FunctionRegistry) -> Result<()> {
 /// # Errors
 ///
 /// Returns an error if any built-in registration conflicts.
-fn register_expressions(registry: &mut FunctionRegistry) -> Result<()> {
+pub(super) fn register_expressions(registry: &mut FunctionRegistry) -> Result<()> {
     crate::aggregate::register_all(registry)?;
     crate::window::register_all(registry)?;
     let mut text = Vec::new();

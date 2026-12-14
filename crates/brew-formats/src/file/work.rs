@@ -9,7 +9,7 @@ use brew_common::bounds::{Bound, Op, Test};
 use brew_common::metrics::Counters;
 use brew_common::{Error, Field, LogicalType, Result, Stat, Value};
 use brew_functions::common::cast;
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_storage::format::{
     CsvFileReader, CsvFileSplit, CsvPartReader, FileCompression, Given, ParquetFileReader,
 };

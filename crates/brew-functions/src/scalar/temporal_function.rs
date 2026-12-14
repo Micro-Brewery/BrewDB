@@ -1,5 +1,5 @@
 //! Temporal definitions bind the session zone without retaining a planner or engine.
-use crate::registry::{ScalarFunctionBinding, ScalarFunctionFactory};
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{LogicalType, Result, SessionTimeZone};
 use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::Vector;
@@ -92,7 +92,7 @@ impl ScalarFunctionFactory for TemporalDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: crate::registry::ScalarBindContext<'_>,
+        context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC and non-zoned DATE/TIMESTAMP calls are value-only specializations and share the signature cache.
         if context.session.session_time_zone().is_utc() || !uses_session_zone(self.name, signature)

@@ -1,14 +1,14 @@
 //! What `duckdb_functions()` says about each function this engine knows.
 //!
 //! Twenty one columns and one row per name per argument count, over the scalar and aggregate names
-//! in [`crate::registry::signature`] and the table functions in [`crate::table`]. It is the same kind of table
+//! in [`crate::common::signature`] and the table functions in [`crate::table`]. It is the same kind of table
 //! as `duckdb_types()`: a client reads it to find out what the engine supports, so it lists what the
 //! engine has rather than what the pinned binary has.
 //!
 //! # An overload here is a name and a count, not a name and a pair of types
 //!
 //! This is the one place where brew's table and upstream's are shaped differently rather than just
-//! different lengths, and it follows from a decision [`crate::registry::signature`] made first. That table
+//! different lengths, and it follows from a decision [`crate::common::signature`] made first. That table
 //! resolves by shape: `+` is one entry saying both arguments promote and the result is what they
 //! promote to. Upstream carries an entry per pair of argument types, because it carries an
 //! implementation per pair, so it reports 44 rows for `+` naming concrete types where this reports
@@ -46,8 +46,9 @@
 //! mutating state. Table functions retain the catalog's NULL property columns.
 
 use brew_common::{Field, LogicalType};
+use brew_storage::system_table::TableFunctionMetadata;
 
-use crate::registry::signature::{FunctionKind, FunctionRow, function_rows};
+use crate::common::signature::{FunctionKind, FunctionRow, function_rows};
 
 /// What one row of `duckdb_functions()` says, before it is turned into values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,13 +131,32 @@ pub fn function_entries() -> Vec<FunctionEntry> {
 
 /// Render built-in overloads from the statement's table function snapshot.
 #[must_use]
-pub fn function_entries_with(
-    view: &dyn brew_storage::system_table::TableFunctionMetadata,
-) -> Vec<FunctionEntry> {
+pub fn function_entries_with(view: &dyn TableFunctionMetadata) -> Vec<FunctionEntry> {
     let mut entries: Vec<FunctionEntry> = function_rows().into_iter().map(scalar).collect();
-    entries.extend(crate::table::catalog_entries(view));
+    entries.extend(table_entries(view));
     entries.sort_by(|left, right| {
         left.name.cmp(right.name).then(left.parameters.len().cmp(&right.parameters.len()))
+    });
+    entries
+}
+
+fn table_entries(view: &dyn TableFunctionMetadata) -> Vec<FunctionEntry> {
+    let mut entries = Vec::new();
+    view.visit_signatures(&mut |name, parameters, parameter_types| {
+        entries.push(FunctionEntry {
+            name,
+            function_type: "table",
+            alias_of: None,
+            // Null, and upstream's is null too. A table function produces columns rather than a value,
+            // so there is no one type to name, and the columns are in `duckdb_columns()` for a table and
+            // in the file for a file reader.
+            return_type: None,
+            parameters,
+            parameter_types,
+            varargs: None,
+            has_side_effects: None,
+            stability: None,
+        })
     });
     entries
 }
@@ -170,7 +190,7 @@ fn scalar(row: FunctionRow) -> FunctionEntry {
 
 /// The names the first `count` arguments go by, which are upstream's for a function whose
 /// parameters have no names of their own.
-pub(crate) fn positional(count: usize) -> Vec<String> {
+pub(super) fn positional(count: usize) -> Vec<String> {
     (0..count).map(|at| format!("col{at}")).collect()
 }
 

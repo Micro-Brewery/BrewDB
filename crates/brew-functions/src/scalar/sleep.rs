@@ -1,5 +1,5 @@
 //! PostgreSQL sleep captures an explicit session cancellation capability.
-use crate::registry::{
+use crate::common::{
     FunctionRegistry, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
 };
 use brew_common::{LogicalType, Result, Value};

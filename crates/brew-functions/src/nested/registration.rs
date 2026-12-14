@@ -1,6 +1,6 @@
 //! Instance assembly of nested definitions, with explicit capabilities supplied by their owners.
+use crate::common::{FunctionRegistry, ScalarFunctionFactory};
 use crate::nested::aggregate::ListAggregate;
-use crate::registry::{FunctionRegistry, ScalarFunctionFactory};
 use brew_common::Result;
 use std::sync::Arc;
 /// Whether a textual overload should be composed with a nested definition at assembly time.

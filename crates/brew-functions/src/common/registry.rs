@@ -313,7 +313,7 @@ impl FunctionRegistry {
     /// Assemble all function families privately before publishing an instance.
     pub fn builtins(register_external: fn(&mut Self) -> Result<()>) -> Result<Self> {
         let mut functions = Self::default();
-        super::register_expressions(&mut functions)?;
+        super::registration::register_expressions(&mut functions)?;
         crate::register_builtin_table_functions(&mut functions)?;
         register_external(&mut functions)?;
 
@@ -323,7 +323,7 @@ impl FunctionRegistry {
     /// Keep the caller's registered readers for a private mirror loader.
     pub fn with_table_snapshot(tables: TableFunctionView) -> Result<Self> {
         let mut functions = Self { tables, ..Self::default() };
-        super::register_expressions(&mut functions)?;
+        super::registration::register_expressions(&mut functions)?;
         Ok(functions)
     }
 

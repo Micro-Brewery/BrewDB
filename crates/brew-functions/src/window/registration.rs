@@ -1,5 +1,5 @@
 //! Window assembly; registry storage and identities belong to expr.
-use crate::registry::{FunctionRegistry, FunctionView};
+use crate::common::{FunctionRegistry, FunctionView};
 use brew_common::Result;
 use std::sync::{Arc, OnceLock};
 

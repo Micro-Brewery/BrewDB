@@ -225,10 +225,10 @@ pub(crate) fn evaluate_in_time_zone(
                 }
                 // `random()`, the UUID makers and the kernels of `pg_proc` with no argument have no
                 // argument to take a row count from, so they are given the chunk's.
-                if brew_functions::kernels::needs_rows(self.plan.string(name))
+                if brew_functions::scalar::dispatch::needs_rows(self.plan.string(name))
                     && self.plan.expr_list(args).is_empty()
                 {
-                    return brew_functions::kernels::call_rows(
+                    return brew_functions::scalar::dispatch::call_rows(
                         self.plan.string(name),
                         &self.ty,
                         self.chunk.len(),
@@ -244,14 +244,14 @@ pub(crate) fn evaluate_in_time_zone(
                 // The renderer runs only if a kernel asks for it, which is only on the row that divides
                 // by zero, so a chunk that computes nothing but answers pays nothing for it.
                 let name = self.plan.string(name);
-                match brew_functions::kernels::call_in_time_zone(
+                match brew_functions::scalar::zoned::call_in_time_zone(
                     name,
                     &args,
                     &self.ty,
                     self.time_zone,
                 ) {
                     Some(answer) => answer,
-                    None => brew_functions::kernels::call(
+                    None => brew_functions::scalar::dispatch::call(
                         name,
                         &args,
                         &self.ty,

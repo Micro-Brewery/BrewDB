@@ -1,5 +1,5 @@
 //! Numeric signatures, aliases and diagnostic candidates owned by the scalar family.
-use crate::registry::{Arity, DeclarationRule, SignatureRule};
+use crate::common::{Arity, DeclarationRule, SignatureRule};
 use brew_common::{Error, LogicalType, MAX_DECIMAL_WIDTH, Result};
 use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy)]
@@ -50,7 +50,7 @@ pub enum Rule {
     Bits,
 }
 
-pub type Definition = crate::registry::FunctionDefinition<Rule>;
+pub type Definition = crate::common::FunctionDefinition<Rule>;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS
 }

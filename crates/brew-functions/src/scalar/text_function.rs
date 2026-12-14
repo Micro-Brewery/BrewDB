@@ -1,5 +1,5 @@
 //! SQL text definitions select their batch evaluator and literal preparation together.
-use crate::registry::{ScalarFunctionBinding, ScalarFunctionFactory};
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use crate::scalar::prepare::Recipe;
 use brew_common::{LogicalType, Result};
 use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};

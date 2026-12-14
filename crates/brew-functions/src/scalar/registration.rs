@@ -1,5 +1,5 @@
 //! Assembly of canonical scalar families and their aliases.
-use crate::registry::FunctionRegistry;
+use crate::common::FunctionRegistry;
 use crate::scalar::functions::Factory;
 use brew_common::Result;
 use std::sync::Arc;
@@ -13,8 +13,8 @@ pub fn register_with_text(
     registry: &mut FunctionRegistry,
     mut text: impl FnMut(
         &'static str,
-        Arc<dyn crate::registry::ScalarFunctionFactory>,
-    ) -> Option<Arc<dyn crate::registry::ScalarFunctionFactory>>,
+        Arc<dyn crate::common::ScalarFunctionFactory>,
+    ) -> Option<Arc<dyn crate::common::ScalarFunctionFactory>>,
 ) -> Result<()> {
     crate::scalar::advisory::register_all(registry)?;
     crate::scalar::sleep::register_all(registry)?;
@@ -22,7 +22,7 @@ pub fn register_with_text(
     crate::scalar::random::register_all(registry)?;
     for definition in crate::scalar::signature::definitions() {
         let numeric = Factory { name: Arc::from(definition.name) };
-        let implementation: Arc<dyn crate::registry::ScalarFunctionFactory> =
+        let implementation: Arc<dyn crate::common::ScalarFunctionFactory> =
             if matches!(definition.name, "+" | "-" | "*" | "/" | "isinf" | "isfinite") {
                 Arc::new(crate::scalar::overload::NumericOrTemporal {
                     numeric,
@@ -188,7 +188,7 @@ pub fn register_with_text(
 }
 
 /// A local binding environment for callers using the standalone binder without engine assembly.
-pub fn context_functions() -> Result<crate::registry::FunctionView> {
+pub fn context_functions() -> Result<crate::common::FunctionView> {
     let mut registry = FunctionRegistry::default();
     crate::scalar::advisory::register_all(&mut registry)?;
     crate::scalar::sleep::register_all(&mut registry)?;
@@ -200,7 +200,7 @@ pub fn context_functions() -> Result<crate::registry::FunctionView> {
 fn register_definition(
     registry: &mut FunctionRegistry,
     name: &str,
-    implementation: Arc<dyn crate::registry::ScalarFunctionFactory>,
+    implementation: Arc<dyn crate::common::ScalarFunctionFactory>,
 ) -> Result<()> {
     registry.register_scalar_definition(
         name,

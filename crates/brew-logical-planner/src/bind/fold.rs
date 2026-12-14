@@ -6,8 +6,8 @@ use crate::plan::{
     LambdaParamExpr, Plan, WindowExpr,
 };
 use brew_common::{Result, Value};
-use brew_functions::kernels::evaluation::planned_value;
-pub use brew_functions::kernels::evaluation::{value_of, value_with_lambdas};
+use brew_functions::scalar::evaluation::planned_value;
+pub use brew_functions::scalar::evaluation::{value_of, value_with_lambdas};
 
 /// Raises the first error of a part of the plan that PostgreSQL works out when it plans the query.
 ///

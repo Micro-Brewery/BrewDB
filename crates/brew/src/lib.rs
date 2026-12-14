@@ -138,8 +138,8 @@ pub mod functions {
         ErrorBehavior, FunctionDescriptor, FunctionId, NullBehavior, Nullability, ReturnField,
         ScalarFunction, ScalarFunctionArgs, ScalarPrepareArgs, Volatility,
     };
+    pub use brew_functions::common::FunctionView;
     pub use brew_functions::regex;
-    pub use brew_functions::registry::FunctionView;
     pub use brew_functions::table::{
         ReadBindArgs, ReplacementScan, TableFunction, TableFunctionArgs, TableFunctionBindContext,
         TableFunctionBindData, TableFunctionSignature, TableFunctionTypes, TableFunctionView,

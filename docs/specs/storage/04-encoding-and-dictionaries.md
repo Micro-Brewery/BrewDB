@@ -46,7 +46,7 @@ Persistence of nested values is implemented. Independent child pages, field proj
 
 VARIANT values use a self-describing binary encoding containing a kind and payload, recursively for arrays and objects. Native scalar-page persistence uses the variable-length layout with an offset per row and the complete encoded values. It does not split fields such as `v.a` into typed subcolumns. [Value encoding](../../../crates/brew-common/src/variant.rs), [native page encoding](../../../crates/brew-native/src/lib.rs)
 
-The compatibility setting `variant_minimum_shredding_size` is a stored knob, not a current shredding implementation. A future shredding design must state field/type selection, residual storage, reconstruction, null/missing semantics and projection behavior. [Setting catalog](../../../crates/brew-functions/src/catalog/settings.rs)
+The compatibility setting `variant_minimum_shredding_size` is a stored knob, not a current shredding implementation. A future shredding design must state field/type selection, residual storage, reconstruction, null/missing semantics and projection behavior. [Setting catalog](../../../crates/brew-functions/src/table/settings.rs)
 
 ## 04.8 Cross-column proposals
 

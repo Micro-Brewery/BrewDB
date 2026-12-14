@@ -153,7 +153,7 @@ fn build(
         let database = Database::open_with_functions(
             spelled,
             config.with_parquet_mirror(false).with_read_only(false),
-            brew_functions::registry::FunctionRegistry::with_table_snapshot(tables)?,
+            brew_functions::common::FunctionRegistry::with_table_snapshot(tables)?,
         )?;
         let quoted = path.replace('\'', "''");
         database.execute(&format!(

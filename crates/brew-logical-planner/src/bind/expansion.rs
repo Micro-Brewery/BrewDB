@@ -3,7 +3,7 @@ use super::binder::Binder;
 use super::scope::Scope;
 use crate::plan::NodeRef;
 use brew_common::Result;
-use brew_functions::registry::{FunctionRegistry, FunctionView};
+use brew_functions::common::{FunctionRegistry, FunctionView};
 use brew_functions::table::TableFunction;
 use brew_parser::{Ast, ast};
 use std::sync::{Arc, OnceLock};

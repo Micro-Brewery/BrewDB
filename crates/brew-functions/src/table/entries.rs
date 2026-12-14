@@ -285,7 +285,7 @@ pub fn column_fields() -> Vec<Field> {
     ]
 }
 
-/// The canonical name of a type, which is what [`crate::catalog::types::type_oid`] is keyed by.
+/// The canonical name of a type, which is what [`crate::table::types::type_oid`] is keyed by.
 ///
 /// The type written out, minus whatever modifiers it carries. `DECIMAL(9,2)` and `DECIMAL(38,10)`
 /// are both the same type as far as `data_type_id` is concerned, and so are a list of integers and a

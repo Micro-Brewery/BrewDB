@@ -11,7 +11,7 @@ use std::io::Write;
 
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_functions::common::cast::{cast_in_time_zone, cast_value};
-use brew_functions::kernels::strftime::Format;
+use brew_functions::scalar::strftime::Format;
 use brew_storage::format::{FormatWriter, JsonWriteOptions, WrittenFileStats};
 use brew_vector::{Chunk, Vector};
 

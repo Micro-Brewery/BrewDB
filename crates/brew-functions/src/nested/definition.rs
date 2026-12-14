@@ -1,6 +1,6 @@
 //! A complete nested definition selects its signature, semantic contract and batch implementation.
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use crate::nested::aggregate::ListAggregate;
-use crate::registry::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{LogicalType, Result};
 use brew_expr::function::{FunctionDescriptor, NullBehavior, ScalarFunction, Signature};
 use brew_vector::Vector;
@@ -38,7 +38,7 @@ impl ScalarFunctionFactory for Definition {
             let mut selected = self.text.as_ref().map_or(Ok(None), |text| text.bind(signature))?;
             if let Some(binding) = &mut selected {
                 binding.descriptor.aliases =
-                    crate::registry::function_aliases(self.name, crate::nested::signature::ALIASES);
+                    crate::common::function_aliases(self.name, crate::nested::signature::ALIASES);
             }
             return Ok(selected);
         }

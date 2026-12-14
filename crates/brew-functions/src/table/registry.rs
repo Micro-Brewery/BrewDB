@@ -1,6 +1,6 @@
 //! Table definitions use the same immutable registry index as expression overloads.
 use super::{TableDeclaration, TableFunction};
-use crate::registry::{RegistryView, overload::spellings};
+use crate::common::{RegistryView, overload::spellings};
 use brew_common::{Error, Result};
 use brew_expr::function::{FunctionId, Registration};
 use std::collections::BTreeSet;
@@ -138,7 +138,7 @@ impl TableRegistration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registry::FunctionRegistry;
+    use crate::common::FunctionRegistry;
     use brew_common::{Field, LogicalType, Session};
     use brew_storage::engine::{TableStorage, TxnContext};
     use brew_storage::table_scanner::{ScanRequest, TableScanner};

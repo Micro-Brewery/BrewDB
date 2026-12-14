@@ -13,8 +13,8 @@
 
 use brew_common::{Error, LogicalType, Result, Value, civil_from_days, days_from_civil};
 
-use crate::kernels::cast;
-use crate::kernels::date_time::{
+use crate::common::cast;
+use crate::scalar::date_time::{
     MICROS_PER_DAY, MICROS_PER_HOUR, MICROS_PER_MINUTE, MICROS_PER_SECOND, infinite_stamp,
     shifted_stamp,
 };

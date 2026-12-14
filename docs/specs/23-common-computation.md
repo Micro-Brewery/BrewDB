@@ -1,6 +1,6 @@
 # Shared function computation
 
-`brew-functions-common` owns type conversion, comparison, Boolean logic, filter selections, membership and sort-byte encoding. Its inputs are values, vectors, resolved types and explicit conversion settings. It has no SQL function registry, instance state, plan or concrete function-family dependency.
+The computation modules in `brew_functions::common` own type conversion, comparison, Boolean logic, filter selections, membership and sort-byte encoding. Their inputs are values, vectors, resolved types and explicit conversion settings. The separate [registration and overload modules](22-function-registry.md) in the same directory assemble the function families.
 
 The crate depends on `brew-common`, `brew-vector`, `brew-encoding` and `brew-pgtypes`. Its rank is 3; `brew-expr` remains rank 2 and builtin function implementations sit at rank 4. Registration contracts remain in [function contracts and registration](22-function-registry.md).
 
@@ -26,8 +26,8 @@ Vectorized evaluation, filtering, sorting and prepared expressions call common d
 
 `fallback` owns the single production counter table, using the existing process-wide atomics. Local unit tests use thread-local tables. Dependent function unit tests enable `test-counters` only through their dev dependency to preserve that isolation across the crate boundary. Default release builds do not enable the feature. The public embedding diagnostics continue to expose the same report and reset operations.
 
-`brew-kernels` retains transitional aliases for the builtin families that have not moved. They reference the common implementation rather than duplicate it. Consumers of shared computation depend directly on common; kernels is not its implementation dependency or a permanent facade.
+Callers use the owning module directly. For example, `scalar::dispatch` evaluates scalar calls, `scalar::prepare` prepares literals, `common::hash` hashes values and `window::pg_range` handles PostgreSQL range frames.
 
-The batch module owns validity-aware output construction and null-slot clearing shared by function implementations. The form module exports the existing static binary form-pairing macro. Numeric SQL adapters and their typed arithmetic loops live in brew-functions-scalar; these shared helpers carry no SQL registration or function identity.
+The batch module owns validity-aware output construction and null-slot clearing shared by function implementations. The form module exports the existing static binary form-pairing macro. Numeric SQL adapters and their typed arithmetic loops live in `brew_functions::scalar`; these shared helpers carry no SQL registration or function identity.
 
 Aggregate implementations use the common interval and floating rendering algorithms directly. SQL printf/format parsing, definitions and registration remain in the scalar family; common contains no SQL name dispatch. [Aggregate ownership](27-aggregate-functions.md) specifies the migrated native state boundary.

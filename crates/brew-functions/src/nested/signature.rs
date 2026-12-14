@@ -1,7 +1,7 @@
 //! Definitions and overload rules owned by collection and nested-type implementations.
+pub use crate::common::Arity;
+use crate::common::{DeclarationRule, SignatureRule};
 use crate::nested::subscript::STEPPED_STRING;
-pub use crate::registry::Arity;
-use crate::registry::{DeclarationRule, SignatureRule};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +48,7 @@ pub enum Shape {
     Sorted,
 }
 
-pub type Definition = crate::registry::FunctionDefinition<Shape>;
+pub type Definition = crate::common::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS
@@ -217,7 +217,7 @@ const DEFINITIONS: &[Definition] = &[
     // and casting that to a string and reading it back would be a way to accept `'two'`.
 
     // The splits, under every name the pin answers to. A null separator is not a null answer, which
-    // is in `crate::kernels::split`.
+    // is in `crate::scalar::split`.
 
     // Every match rather than the first. The third argument is a group number or a list of names,
     // and the two are overloads with different answers, so the types are decided in `every_match`

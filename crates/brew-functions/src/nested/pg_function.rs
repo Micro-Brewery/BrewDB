@@ -1,5 +1,5 @@
 //! PostgreSQL array definitions retain catalog properties and explicitly captured entropy.
-use crate::registry::{ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory};
+use crate::common::{ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, Value, random::Generator};
 use brew_expr::function::{
     ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Signature, Volatility,

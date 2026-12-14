@@ -599,7 +599,7 @@ pub fn bind_statement_functions(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_functions::registry::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
     let context = BindingContext::new(parameters, functions);
@@ -648,7 +648,7 @@ impl<'a> BindRequest<'a> {
 
     /// Returns the immutable function snapshot attached to this binding request.
     #[must_use]
-    pub fn functions(&self) -> &'a brew_functions::registry::FunctionView {
+    pub fn functions(&self) -> &'a brew_functions::common::FunctionView {
         &self.parameters.functions
     }
 
@@ -1154,7 +1154,7 @@ pub fn bind_sql_statement_functions(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_functions::registry::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
     bind_sql_statement_with_dispatcher(
@@ -1178,7 +1178,7 @@ pub fn bind_sql_statement_with_dispatcher(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_functions::registry::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
     dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
 ) -> Result<Bound> {

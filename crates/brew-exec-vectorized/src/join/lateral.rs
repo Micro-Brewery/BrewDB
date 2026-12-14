@@ -18,7 +18,7 @@
 //! plan at all.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone};
-use brew_functions::kernels::Stepping;
+use brew_functions::common::series::Stepping;
 use brew_functions::table::SeriesSpec;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;

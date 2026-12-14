@@ -72,7 +72,7 @@ impl Binder<'_> {
             arguments: arguments.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
             returns: returns.clone(),
         };
-        let context = brew_functions::registry::ScalarBindContext {
+        let context = brew_functions::common::ScalarBindContext {
             session: self.session,
             sequence: sequence.as_ref(),
         };

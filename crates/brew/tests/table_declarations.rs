@@ -1,6 +1,6 @@
 //! SQL signatures and catalogs as assembled by the embedding layer.
 use brew_common::{Field, LogicalType, Result, Value};
-use brew_functions::registry::FunctionRegistry;
+use brew_functions::common::FunctionRegistry;
 use brew_functions::table::*;
 use brew_storage::table_scanner::{ScanHints, ScanRequest, ScanStatus};
 use brew_system_tables::fields::*;
@@ -91,7 +91,7 @@ fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> R
 
 #[test]
 fn file_aliases_and_options_come_from_the_selected_reader() {
-    let entries = brew_functions::catalog::functions::function_entries_with(&tables());
+    let entries = functions::function_entries_with(&tables());
     let first_arguments = |name: &str| {
         entries
             .iter()

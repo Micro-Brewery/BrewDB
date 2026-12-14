@@ -1,8 +1,4 @@
-//! Compatibility dispatch for nested functions and legacy scalar callers.
-//!
-//! Text, temporal, JSON and numeric implementations live in the scalar family. These directed
-//! adapters retain the original vector forms while remaining families migrate through R08–R11.
-//! The name-based facade is removed in R19.
+//! Dispatch scalar and nested calls over vectors or individual values.
 
 use crate::scalar::temporal::{
     count_of, date_of, made_date, made_interval, made_timestamp, shift_of, stamp_seconds,
@@ -11,23 +7,23 @@ use crate::scalar::temporal::{
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Data, Form, NO_ROW, Validity, Vector, picked};
 
-pub(crate) use crate::common::batch::{finish, over_valid};
-use crate::kernels::aggregate::{divide_mean, exactly};
-use crate::kernels::cast;
-use crate::kernels::compare::{self, Comparison};
-use crate::kernels::date_time;
-use crate::kernels::fallback::{self, Kernel};
-use crate::kernels::hash;
-use crate::kernels::histogram;
-use crate::kernels::prepare::{Hoisted, Recipe};
-use crate::kernels::regexp;
-use crate::kernels::shape::{identity, nulls_of};
-use crate::kernels::split;
-use crate::kernels::text;
+use crate::aggregate::functions::{divide_mean, exactly};
+use crate::aggregate::histogram;
+use crate::common::batch::{finish, over_valid};
+use crate::common::cast;
+use crate::common::compare::{self, Comparison};
+use crate::common::fallback::{self, Kernel};
+use crate::common::hash;
+use crate::common::shape::{identity, nulls_of};
 use crate::scalar::compat as numeric;
+use crate::scalar::date_time;
+use crate::scalar::prepare::{Hoisted, Recipe};
+use crate::scalar::regexp;
+use crate::scalar::split;
 use crate::scalar::string::{
     Text, concat_of, cut_of, end_of, like_of, read_text, substring_of, text_of,
 };
+use crate::scalar::text;
 pub use numeric::{PG_FLOAT_ADD, PG_FLOAT_DIVIDE, PG_FLOAT_MULTIPLY, PG_FLOAT_SUBTRACT};
 
 // How the call being evaluated is written, for the one error that quotes it.
@@ -41,7 +37,7 @@ pub use numeric::{PG_FLOAT_ADD, PG_FLOAT_DIVIDE, PG_FLOAT_MULTIPLY, PG_FLOAT_SUB
 // an expression once a chunk to carry it into an error that almost never happens is a cost every
 // chunk pays for a message nobody reads. `None` is a caller with no expression to name, which
 // quotes the two values instead.
-pub use crate::scalar::Written;
+use crate::scalar::Written;
 
 // Calls a scalar function on a batch.
 //
@@ -66,7 +62,7 @@ pub fn call<V: AsRef<Vector>>(
 //
 // The same function as [`call`] and the same answer. What the recipe saves is everything the call
 // would otherwise decide on every chunk from arguments that were literals in the query, which for
-// a regular expression is compiling it. See [`crate::kernels::prepare`].
+// a regular expression is compiling it. See [`crate::scalar::prepare`].
 //
 // # Errors
 //
@@ -104,7 +100,7 @@ fn run<V: AsRef<Vector>>(
             args,
             returns,
             rows,
-            Some(&crate::kernels::list_aggregate::CollectionAggregate),
+            Some(&crate::aggregate::list_aggregate::CollectionAggregate),
         );
     }
     // A batch of no rows has the same answer whichever function this is and whichever form the
@@ -125,28 +121,28 @@ fn run<V: AsRef<Vector>>(
             .collect::<Result<_>>()?;
         return cast::postgres_output(value.as_ref(), &settings);
     }
-    if let Some(answer) = crate::kernels::json::build_vectors(name, args, None) {
+    if let Some(answer) = crate::scalar::json::build_vectors(name, args, None) {
         return answer;
     }
     if name == "strftime" {
         let refs: Vec<&Vector> = args.iter().map(AsRef::as_ref).collect();
-        if let Some(vector) = crate::kernels::strftime::vectorized(&refs, rows)? {
+        if let Some(vector) = crate::scalar::strftime::vectorized(&refs, rows)? {
             return Ok(vector);
         }
     }
     if matches!(name, "date_diff" | "datediff" | "date_sub" | "datesub") {
         let refs: Vec<&Vector> = args.iter().map(AsRef::as_ref).collect();
-        if let Some(vector) = crate::kernels::date_diff::vectorized(name, &refs, returns, rows)? {
+        if let Some(vector) = crate::scalar::date_diff::vectorized(name, &refs, returns, rows)? {
             return Ok(vector);
         }
     }
-    if let Some(vector) = crate::kernels::path::vectorized(name, args, rows)? {
+    if let Some(vector) = crate::scalar::path::vectorized(name, args, rows)? {
         return Ok(vector);
     }
     if matches!(name, "strptime" | "try_strptime") {
         let refs: Vec<&Vector> = args.iter().map(AsRef::as_ref).collect();
         let strict = name == "strptime";
-        if let Some(vector) = crate::kernels::strptime::vectorized(&refs, returns, strict, rows)? {
+        if let Some(vector) = crate::scalar::strptime::vectorized(&refs, returns, strict, rows)? {
             return Ok(vector);
         }
     }
@@ -203,8 +199,8 @@ fn specialized<V: AsRef<Vector>>(
     if regexp::is_regexp(name) {
         return regexp::vectorized(name, hoisted.regexp(), args, returns, rows);
     }
-    if crate::kernels::pg_regexp::is_pg_regexp(name) {
-        return crate::kernels::pg_regexp::vectorized(
+    if crate::scalar::pg_regexp::is_pg_regexp(name) {
+        return crate::scalar::pg_regexp::vectorized(
             name,
             hoisted.pg_regexp(),
             args,
@@ -225,7 +221,7 @@ fn specialized<V: AsRef<Vector>>(
         return coalesced(args, returns, rows);
     }
 
-    if let Some(vector) = crate::kernels::series::vectorized(name, args, returns, rows)? {
+    if let Some(vector) = crate::scalar::series::vectorized(name, args, returns, rows)? {
         return Ok(Some(vector));
     }
 
@@ -746,13 +742,13 @@ fn mean_total(value: &Value) -> Option<i128> {
 
 // A `LIKE` whose pattern has been looked at, which is everything about the call bar the text.
 //
-// This is what [`crate::kernels::prepare`] lifts out of the per chunk path. It is small, and what it saves
+// This is what [`crate::scalar::prepare`] lifts out of the per chunk path. It is small, and what it saves
 // per chunk is the walk over the spelling, the four allocations the walk can make and, for the
 // case folding spellings, a `to_lowercase` of the pattern.
 pub fn needs_rows(name: &str) -> bool {
-    crate::kernels::draws(name)
-        || (name.starts_with(crate::kernels::pg_proc::PREFIX)
-            && !crate::kernels::pg_proc::volatile(name))
+    crate::scalar::random::draws(name)
+        || (name.starts_with(crate::scalar::pg_proc::PREFIX)
+            && !crate::scalar::pg_proc::volatile(name))
 }
 
 // `rows` answers for one call of `name` with no argument, which [`needs_rows`] said yes to.
@@ -761,7 +757,7 @@ pub fn needs_rows(name: &str) -> bool {
 //
 // If the call fails.
 pub fn call_rows(name: &str, returns: &LogicalType, rows: usize) -> Result<Vector> {
-    if crate::kernels::draws(name) {
+    if crate::scalar::random::draws(name) {
         return Err(Error::internal(format!(
             "{name} requires an explicitly bound connection source"
         )));
@@ -786,16 +782,16 @@ pub fn call_values(
             name,
             args,
             returns,
-            Some(&crate::kernels::list_aggregate::CollectionAggregate),
+            Some(&crate::aggregate::list_aggregate::CollectionAggregate),
         );
     }
-    if let Some(value) = crate::kernels::pg_proc::call(name, args, returns)? {
+    if let Some(value) = crate::scalar::pg_proc::call(name, args, returns)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::aggregate::state_call(name, args, returns)? {
+    if let Some(value) = crate::aggregate::functions::state_call(name, args, returns)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::json::call(name, args, returns)? {
+    if let Some(value) = crate::scalar::json::call(name, args, returns)? {
         return Ok(value);
     }
     if let ("__brew_pg_number", [value]) = (name, args) {
@@ -809,28 +805,28 @@ pub fn call_values(
     {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pg_input::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_input::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pg_json::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_json::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pg_jsonb_subscript::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_jsonb_subscript::call(name, args)? {
         return Ok(value);
     }
-    if let Some(value) = crate::kernels::pg_json_build::writer(name, args)? {
+    if let Some(value) = crate::scalar::pg_json_build::writer(name, args)? {
         return Ok(value);
     }
-    if name == crate::kernels::pg_json_build::TIME {
-        return crate::kernels::pg_json_build::time(args, brew_common::SessionTimeZone::default());
+    if name == crate::scalar::pg_json_build::TIME {
+        return crate::scalar::pg_json_build::time(args, brew_common::SessionTimeZone::default());
     }
-    if let Some(value) = crate::kernels::pg_regexp::call(name, args)? {
+    if let Some(value) = crate::scalar::pg_regexp::call(name, args)? {
         return Ok(value);
     }
 
     // The binder folds only the calls that read no `timestamptz`, which read no zone.
     if let Some(value) =
-        crate::kernels::pg_format::call_value(name, args, brew_common::SessionTimeZone::default())?
+        crate::scalar::pg_format::call_value(name, args, brew_common::SessionTimeZone::default())?
     {
         return Ok(value);
     }
@@ -919,7 +915,7 @@ pub fn call_values(
     }
     // `concat_ws` passes a null piece by the same way, though a null separator is a null answer.
     if name == "concat_ws" {
-        return crate::kernels::strings::concat_ws(args);
+        return crate::scalar::strings::concat_ws(args);
     }
     // `list_concat` is the fourth one above the null rule and it follows `concat`'s rule rather than
     // the operator's. A null argument is a list with nothing in it here, so `list_concat([1], NULL)`
@@ -934,13 +930,13 @@ pub fn call_values(
         return answer;
     }
     // The path functions read a null option as the option not given.
-    if let Some(answer) = crate::kernels::path::before_nulls(name, args) {
+    if let Some(answer) = crate::scalar::path::before_nulls(name, args) {
         return answer;
     }
     // A sort key writes a null like any other value.
     match name {
-        "create_sort_key" => return crate::kernels::sort_key::create(args, returns),
-        "index_key" => return crate::kernels::sort_key::index_key(args),
+        "create_sort_key" => return crate::scalar::sort_key::create(args, returns),
+        "index_key" => return crate::scalar::sort_key::index_key(args),
         _ => {}
     }
     // `hash` hashes a null like any other value.
@@ -958,11 +954,11 @@ pub fn call_values(
         let other = histogram::other_bin(&value.logical_type());
         return Ok(Value::Boolean(other.as_ref() == Some(value)));
     }
-    if let Some(answer) = crate::kernels::binning::value(name, args, returns) {
+    if let Some(answer) = crate::scalar::binning::value(name, args, returns) {
         return answer;
     }
 
-    if let Some(answer) = crate::kernels::series::value(name, args, returns) {
+    if let Some(answer) = crate::scalar::series::value(name, args, returns) {
         return answer;
     }
     if let Some(answer) = numeric::value(name, args, returns, written) {

@@ -23,8 +23,8 @@ use brew_common::{
     RowComparisons, RowNulls, Semantics, Session, SqlState, StateKey, TypeNames, UnknownTypes,
     Value, is_clustering_setting, looks_like_rule, rule_names,
 };
-use brew_functions::kernels::pg_json::JsonSet;
-use brew_functions::kernels::pg_regexp::Function;
+use brew_functions::scalar::pg_json::JsonSet;
+use brew_functions::scalar::pg_regexp::Function;
 use brew_functions::{FunctionKind, kind_of, part_type, resolve};
 use brew_parser::ast::{self, BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, NONE, ParsedExprVisitor, ParsedExpression};
@@ -205,7 +205,7 @@ impl Binder<'_> {
                 .with_span(self.current_span));
         }
         let Some(proc) = brew_pgtypes::cast_function(source, target)
-            .filter(|proc| brew_functions::kernels::pg_proc::cast(proc.src))
+            .filter(|proc| brew_functions::scalar::pg_proc::cast(proc.src))
         else {
             return Ok(None);
         };
@@ -2029,7 +2029,7 @@ impl Binder<'_> {
                 *arg = self.by_position(*arg);
             }
         }
-        if let Some(&builder) = brew_functions::kernels::json::BUILDERS
+        if let Some(&builder) = brew_functions::scalar::json::BUILDERS
             .iter()
             .find(|name| brew_catalog::same_name(&written, name))
         {
@@ -2308,7 +2308,7 @@ impl Binder<'_> {
             let at = usize::from(*self.plan().expr_type(bound[0]) != LogicalType::Varchar);
             match fold::value_of(self.plan(), bound[at]) {
                 Ok(Some(Value::Varchar(format))) => {
-                    brew_functions::kernels::strftime::Format::parse(&format)?;
+                    brew_functions::scalar::strftime::Format::parse(&format)?;
                 }
                 Ok(Some(_)) => {}
                 _ => {
@@ -2326,7 +2326,7 @@ impl Binder<'_> {
         if let (Some(name), [_, format]) = (reads, bound.as_slice()) {
             match fold::value_of(self.plan(), *format) {
                 Ok(Some(format)) => {
-                    brew_functions::kernels::strptime::Formats::from_value(&format)?;
+                    brew_functions::scalar::strptime::Formats::from_value(&format)?;
                 }
                 _ => {
                     return Err(Error::binder(format!(
@@ -3221,7 +3221,7 @@ impl Binder<'_> {
                         .collect::<Vec<_>>();
                     f.resolve_with(
                         resolved_name,
-                        brew_functions::registry::FunctionBindArgs {
+                        brew_functions::common::FunctionBindArgs {
                             types: &types,
                             literals: &literals,
                             nullability: &nullability,
@@ -3360,12 +3360,10 @@ impl Binder<'_> {
             returns => self.narrowed_part(resolved.name, &cast, returns),
         };
         let returns = match cast.as_slice() {
-            [_, path] if brew_functions::kernels::json::NAMES.contains(&resolved.name) => {
+            [_, path] if brew_functions::scalar::json::NAMES.contains(&resolved.name) => {
                 self.json_path(resolved.name, *path, returns)?
             }
-            [_, structure]
-                if brew_functions::kernels::json::TRANSFORMS.contains(&resolved.name) =>
-            {
+            [_, structure] if brew_functions::scalar::json::TRANSFORMS.contains(&resolved.name) => {
                 self.json_shape(resolved.name, *structure)?
             }
             _ => returns,
@@ -3414,7 +3412,7 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     name,
                     &signature,
-                    brew_functions::registry::ScalarBindContext {
+                    brew_functions::common::ScalarBindContext {
                         session: self.session,
                         sequence: None,
                     },
@@ -3440,7 +3438,7 @@ impl Binder<'_> {
         let literals = [None, fold::value_of(self.plan(), path).ok().flatten()];
         brew_functions::scalar::return_type::json_path(
             name,
-            brew_functions::registry::FunctionBindArgs {
+            brew_functions::common::FunctionBindArgs {
                 types: &types,
                 literals: &literals,
                 nullability: &[],
@@ -3459,7 +3457,7 @@ impl Binder<'_> {
             )));
         };
         let Value::Varchar(text) = constant else { return Ok(LogicalType::Null) };
-        brew_functions::kernels::json::structure_type(&text, &mut |written| {
+        brew_functions::scalar::json::structure_type(&text, &mut |written| {
             crate::bind::statement::read_type(self.catalog(), written)
         })
     }
@@ -4247,7 +4245,7 @@ impl Binder<'_> {
         if matches!(name, "strptime" | "try_strptime") {
             let Some(&format) = args.get(1) else { return returns };
             let Ok(Some(format)) = fold::value_of(self.plan(), format) else { return returns };
-            return match brew_functions::kernels::strptime::Formats::from_value(&format) {
+            return match brew_functions::scalar::strptime::Formats::from_value(&format) {
                 Ok(Some(formats)) => formats.returns(),
                 _ => returns,
             };
@@ -5667,7 +5665,7 @@ fn negate_comparison(op: CompareOp) -> CompareOp {
 /// The kernel of a float operator of PostgreSQL, which checks the range of the result, for the
 /// operators that have one.
 fn pg_float_operator(op: BinaryOp) -> Option<&'static str> {
-    use brew_functions::kernels::scalar::{
+    use brew_functions::scalar::dispatch::{
         PG_FLOAT_ADD, PG_FLOAT_DIVIDE, PG_FLOAT_MULTIPLY, PG_FLOAT_SUBTRACT,
     };
     Some(match op {
@@ -6029,7 +6027,7 @@ const STRICT_MATH: &[&str] = &[
 
 /// Whether any operand calls a non-immutable function according to its retained descriptor.
 pub(crate) fn volatile(plan: &Plan, expr: ExprRef) -> bool {
-    brew_functions::kernels::evaluation::volatile(plan, expr)
+    brew_functions::scalar::evaluation::volatile(plan, expr)
 }
 
 /// The names that read one part of a date, and the part each one reads.

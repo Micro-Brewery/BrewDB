@@ -8,7 +8,7 @@
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 use brew_common::{Error, Field, FromFunctions, LogicalType, Result, SqlState, Value};
-use brew_functions::kernels::pg_json::JsonSet;
+use brew_functions::scalar::pg_json::JsonSet;
 use brew_parser::{Ast, NONE, ast};
 
 use crate::bind::binder::Binder;

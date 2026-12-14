@@ -1,5 +1,6 @@
 //! Builtin scalar implementations, signatures and registration sets.
 pub mod advisory;
+mod binning;
 #[doc(hidden)]
 pub mod bit_string;
 #[doc(hidden)]
@@ -12,6 +13,8 @@ pub mod codec;
 pub mod date_diff;
 #[doc(hidden)]
 pub mod date_time;
+pub mod dispatch;
+pub mod evaluation;
 #[doc(hidden)]
 pub mod execution;
 #[doc(hidden)]
@@ -40,6 +43,7 @@ pub mod pg_codec;
 pub mod pg_date_time;
 #[doc(hidden)]
 pub mod pg_format;
+mod pg_format_type;
 #[doc(hidden)]
 pub mod pg_input;
 #[doc(hidden)]
@@ -54,8 +58,10 @@ pub mod pg_jsonb_subscript;
 pub mod pg_math;
 #[doc(hidden)]
 pub mod pg_normalize;
+pub mod pg_proc;
 #[doc(hidden)]
 pub mod pg_regexp;
+mod pg_series;
 #[doc(hidden)]
 pub mod pg_string;
 #[doc(hidden)]
@@ -78,6 +84,7 @@ pub mod signature;
 #[doc(hidden)]
 pub mod similarity;
 mod sleep;
+mod sort_key;
 #[doc(hidden)]
 pub mod split;
 #[doc(hidden)]
