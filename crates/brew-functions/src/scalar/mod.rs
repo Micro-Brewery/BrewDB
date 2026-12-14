@@ -1,17 +1,20 @@
 //! Builtin scalar implementations, signatures and registration sets.
 pub mod advisory;
+mod binning;
+#[doc(hidden)]
+pub mod bit_string;
 #[doc(hidden)]
 pub mod bits;
-#[doc(hidden)]
-pub mod bitstring;
 #[doc(hidden)]
 pub mod bytes;
 #[doc(hidden)]
 pub mod codec;
 #[doc(hidden)]
-pub mod datediff;
+pub mod date_diff;
 #[doc(hidden)]
-pub mod datetime;
+pub mod date_time;
+pub mod dispatch;
+pub mod evaluation;
 #[doc(hidden)]
 pub mod execution;
 #[doc(hidden)]
@@ -27,7 +30,7 @@ pub mod hashing;
 #[doc(hidden)]
 pub mod json;
 #[doc(hidden)]
-pub mod maketime;
+pub mod make_time;
 #[doc(hidden)]
 pub mod math;
 #[doc(hidden)]
@@ -35,31 +38,34 @@ pub mod normalize;
 #[doc(hidden)]
 pub mod path;
 #[doc(hidden)]
-pub mod pgcodec;
+pub mod pg_codec;
 #[doc(hidden)]
-pub mod pgdatetime;
+pub mod pg_date_time;
 #[doc(hidden)]
-pub mod pgformat;
+pub mod pg_format;
+mod pg_format_type;
 #[doc(hidden)]
-pub mod pginput;
+pub mod pg_input;
 #[doc(hidden)]
-pub mod pgjson;
+pub mod pg_json;
 #[doc(hidden)]
-pub mod pgjsonbsubs;
+pub mod pg_json_build;
 #[doc(hidden)]
-pub mod pgjsonbuild;
+pub mod pg_json_functions;
 #[doc(hidden)]
-pub mod pgjsonfuncs;
+pub mod pg_jsonb_subscript;
 #[doc(hidden)]
-pub mod pgmath;
+pub mod pg_math;
 #[doc(hidden)]
-pub mod pgnormalize;
+pub mod pg_normalize;
+pub mod pg_proc;
 #[doc(hidden)]
-pub mod pgregexp;
+pub mod pg_regexp;
+mod pg_series;
 #[doc(hidden)]
-pub mod pgstring;
+pub mod pg_string;
 #[doc(hidden)]
-pub mod pgunicode;
+pub mod pg_unicode;
 #[doc(hidden)]
 pub mod prepare;
 #[doc(hidden)]
@@ -78,6 +84,7 @@ pub mod signature;
 #[doc(hidden)]
 pub mod similarity;
 mod sleep;
+mod sort_key;
 #[doc(hidden)]
 pub mod split;
 #[doc(hidden)]
@@ -93,7 +100,7 @@ pub mod temporal;
 #[doc(hidden)]
 pub mod text;
 #[doc(hidden)]
-pub mod timebucket;
+pub mod time_bucket;
 #[doc(hidden)]
 pub mod zoned;
 

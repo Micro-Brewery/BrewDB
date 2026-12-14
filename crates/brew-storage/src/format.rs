@@ -13,6 +13,9 @@ use brew_io::{Filesystem, RealFilesystem, expand};
 use brew_vector::Chunk;
 use brew_vector::compress::Codec;
 
+/// Synthetic row number exposed by readers supporting row fetch.
+pub const FILE_ROW_NUMBER: &str = "file_row_number";
+
 /// The name of the setting the binder writes into a `COPY t FROM` plan to say the column types are
 /// the table's rather than the sniffer's, with the number of columns the table has as its value.
 pub const TYPES_SET: &str = "types_set";

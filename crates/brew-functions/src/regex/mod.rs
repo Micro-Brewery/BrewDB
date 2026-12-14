@@ -20,7 +20,7 @@
 //!
 //! A parser in `parse`, a compiler in `compile` and two machines that run the same program. Pike's
 //! virtual machine in `vm` runs every possibility at once rather than backtracking, and a
-//! backtracker with a memo in `bitstate` walks one possibility at a time and remembers which pairs
+//! backtracker with a memo in `bit_state` walks one possibility at a time and remembers which pairs
 //! of instruction and position it has already tried. Both cost the length of the text times the size
 //! of the program in the worst case, so no pattern can be made to take exponential time in either.
 //! That matters in a database, where the pattern can come out of the data.
@@ -29,7 +29,7 @@
 //! position and something has to cap it, so a small pattern over a short string, which is every
 //! pattern a query writes over every string a column holds, goes to the backtracker, and anything
 //! larger goes to the machine that needs no memo. The two are held to giving the same answer, down
-//! to every capture slot, by a test in `bitstate`.
+//! to every capture slot, by a test in `bit_state`.
 //!
 //! The syntax is RE2's, less the parts of it nothing in SQL reaches: literals, `.`, character sets
 //! with ranges, negation, the Perl classes and the POSIX names, the anchors `^`, `$`, `\A`, `\z`,
@@ -68,7 +68,7 @@
 //! default anyway. Case folding covers ASCII and every character whose fold is a single character,
 //! which leaves out a handful of letters that fold to two.
 
-mod bitstate;
+mod bit_state;
 mod compile;
 mod parse;
 mod postgres;
@@ -362,8 +362,8 @@ pub(crate) fn run(
     whole: bool,
     slots: &mut Vec<Option<usize>>,
 ) -> bool {
-    if bitstate::fits(program, text) {
-        return bitstate::search(program, text, start, whole, slots);
+    if bit_state::fits(program, text) {
+        return bit_state::search(program, text, start, whole, slots);
     }
     match vm::search(program, text, start, whole) {
         Some(found) => {

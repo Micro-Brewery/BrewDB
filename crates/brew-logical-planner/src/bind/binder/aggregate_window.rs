@@ -290,7 +290,7 @@ impl<'a> Binder<'a> {
     /// exact `numeric` sums and answers a `numeric`, and of a `real` or a `double precision` in the
     /// state of `float8_accum` and answers a `double precision`, where the pin answers a DOUBLE
     /// from a Welford state for both. The calls take the names of PostgreSQL's final functions,
-    /// which are the states of [`brew_functions::kernels`] that keep them. `corr`, the covariances and the
+    /// which are the states of [`brew_functions::aggregate`] that keep them. `corr`, the covariances and the
     /// `regr_*` family keep the state of `float8_regr_accum` under the names of their final
     /// functions too, which answers null for a constant column where the pin answers NaN. Any
     /// other call is as resolved.

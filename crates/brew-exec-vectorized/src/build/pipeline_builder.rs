@@ -899,8 +899,8 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let below = self.lower_physical_node(physical, lat_op.input)?;
         let name = plan.string(lat_op.function);
-        let builtin = lat_op.builtin;
-        if builtin == TableFunction::Unnest {
+        let execution = lat_op.execution;
+        if execution == TableExecution::ExpandList {
             let unnest = LateralUnnest::new(
                 plan,
                 &below.schema,
@@ -915,12 +915,12 @@ impl<'a> Building<'a, '_> {
             let counters = self.watch(reference, id, pipeline, "Unnest", None);
             return Ok(below.then(Arc::new(Watched::new(unnest, counters)), schema));
         }
-        if matches!(builtin, TableFunction::JsonEach | TableFunction::JsonTree) {
+        if let TableExecution::JsonWalk { recursive } = execution {
             let walk = LateralJson::new(
                 plan,
                 &below.schema,
                 lat_op.index,
-                builtin,
+                (name, recursive),
                 lat_op.args,
                 lat_op.columns,
                 lat_op.ordinality,
@@ -931,11 +931,14 @@ impl<'a> Building<'a, '_> {
             let counters = self.watch(reference, id, pipeline, "JsonWalk", Some(name));
             return Ok(below.then(Arc::new(Watched::new(walk, counters)), schema));
         }
+        let TableExecution::Series(spec) = execution else {
+            return Err(Error::internal("unexpected execution for lateral function"));
+        };
         let lateral = LateralSeries::new(
             plan,
             &below.schema,
             lat_op.index,
-            builtin,
+            spec,
             lat_op.args,
             lat_op.columns,
             lat_op.ordinality,

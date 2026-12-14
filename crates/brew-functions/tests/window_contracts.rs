@@ -1,8 +1,7 @@
 //! Definition leases and caller-selected frames are independent of an execution operator.
 use brew_common::{FunctionRules, LogicalType, Value};
-use brew_expr::function::{
-    FunctionRegistry, Signature, WindowContext, WindowFrame, WindowPosition,
-};
+use brew_expr::function::{Signature, WindowContext, WindowFrame, WindowPosition};
+use brew_functions::common::FunctionRegistry;
 use brew_vector::Vector;
 
 fn context(row: usize, length: usize) -> WindowContext<'static> {

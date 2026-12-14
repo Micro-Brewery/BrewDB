@@ -6,15 +6,21 @@ A table function resolves a call to a relation. A table storage implementation d
 
 The expression library owns `brew_expr::function::FunctionId` and allocates identities across all function families. Embedding extensions can continue to use `brew::functions::FunctionId`. Only the expression arena needs a string execution key.
 
-The database publishes the expression and table function registries together. Each bind sees one immutable function snapshot. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
+The database publishes one immutable `FunctionView` for every statement. Its table namespace and expression namespace can contain the same name. Both share the plan-cache version. Names and aliases are checked before publication. A failed registration leaves the version and the old snapshot intact. Use the identity returned by `Database::register_table_function` within the registry that produced it. The canonical name and its aliases share that identity. A new version invalidates reused bindings. The SQL catalog and binder read the same declarations.
 
-`TableFunctionView::resolve` selects a built-in declaration slot or a registered function. The lower-level `get` API covers implementations callable directly with values. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
+`TableFunctionView` uses the same typed registrations and implicit cast costs as expression functions. The selected registration carries its implementation through binding. SQL declarations can also require session services or special binding rules. Replacement scans resolve their target in the same snapshot. A physical operator never looks up a function by the name printed in EXPLAIN.
+
+Each implementation owns its SQL declaration. Series and lateral expansion operators live in `brew-functions/src/table/`. File declarations, aliases, option validation and metadata schemas live in `brew-storage-file/src/functions/`. System tables pair a schema with a row producer in `brew-system-tables`. A bound plan retains the selected system implementation and passes it to the provider at execution. A direct provider call can still ask for a table by name.
+
+The planner installs `query`, `query_table`, `test_all_types` and `test_vector_types` as relation macros in the same namespace. They expand in the caller's scope during binding. The registration prevents an extension from publishing an unreachable alias. These macros have no scan state.
+
+The plan records execution requirements such as an inclusive endpoint, recursive JSON traversal or row fetch support. Optimizers can use these properties for any reader that implements them. `Plan::parse_with_table_functions` restores a printed plan using the caller's snapshot. Plain `Plan::parse` can inspect plan structure without installing external storage.
 
 For a value-dependent schema, the binder requires arguments it can evaluate and calls the function's binding API. An extension with a fixed output schema may implement `signature` to select argument types and fields. The binder inserts casts for positional and named arguments. Deferred calls evaluate the arguments once per execution and check the instantiated schema against the declared fields before scanning. Named values follow positional values in deterministic key order.
 
 ## File functions and COPY
 
-The embedding facade registers the readers from `brew-storage-file` in the instance's `FunctionSet`. A function may publish format keys alongside its SQL name and aliases. Both indexes point to one `FunctionId`. A conflict in either index rejects the entire registration. JSON variants retain distinct SQL names while the default reader owns the format keys. The engine receives the assembled registry. A private database building a Parquet mirror inherits the caller's table function snapshot.
+The embedding facade registers the readers from `brew-storage-file` in the instance's `FunctionRegistry`. A function may publish format keys alongside its SQL name and aliases. Both indexes point to one `FunctionId`. A conflict in either index rejects the entire registration. JSON variants retain distinct SQL names while the default reader owns the format keys. The engine receives the assembled registry. A private database building a Parquet mirror inherits the caller's table function snapshot.
 
 | SQL source or destination | Binding |
 | --- | --- |
@@ -63,10 +69,10 @@ A committed reader can supply stable ordinals, dictionary counts and exact aggre
 
 ## Migration and tests
 
-Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal users of `brew_storage::table_function` migrate to `brew_functions::table_function`. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
+Embedding extensions import `TableFunction`, `ReplacementScan`, `TableFunctionView` and related contracts from `brew::functions`. Internal callers use `brew_functions::table` for contracts, bindings and scans. Register extensions with `Database::register_table_function`. System table providers receive a read-only `TableFunctionMetadata` view of the statement snapshot. The unused `SystemTableProvider::table_function` hook has been removed.
 
 Implement `create_scanner` on both `TableStorage` and `TableFunction`. Storage engines receive the transaction snapshot. Table functions receive their bind data. Both take a `ScanRequest` and return a `TableScanner` whose local cursors report `ScanStatus`. Import these types from `brew_storage::table_scanner` or, for embedding extensions, `brew::functions`.
 
 Use `brew::cask` for section inspection. The old public module path forwards to it. Registration returns a result and callers must handle conflicts. Logical visitors implement `visit_table_scan`.
 
-The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.
+The integration suites in `crates/brew/tests` cover registration, replacement, prepared parameters, request negotiation, cancellation and file access in `table_declarations.rs`, `table_function_registration.rs`, `custom_table_function.rs`, `custom_storage.rs`, `prepared.rs`, `lateral.rs` and `parquet.rs`. The logical planner also checks plan parsing and rewrites.

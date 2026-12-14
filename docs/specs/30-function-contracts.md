@@ -2,7 +2,7 @@
 
 ## Definitions and typing
 
-`brew-expr/src/function/declaration.rs` owns `FunctionDefinition<R>`, `Arity`, and declaration/signature rule interfaces. Numeric, text/temporal/JSON, nested, aggregate and window declarations all use that representation. The implementation family owns its rule enum and type algorithms. The same declaration supplies accepted argument counts, catalog type vocabulary, function properties and descriptor construction. `FunctionKind` also has one definition in expr; the old SQL facade reexports it.
+`brew-functions/src/common/declaration.rs` owns `FunctionDefinition<R>`, `Arity`, and declaration/signature rule interfaces. Numeric, text/temporal/JSON, nested, aggregate and window declarations all use that representation. The implementation family owns its rule enum and type algorithms. The same declaration supplies accepted argument counts, catalog type vocabulary, function properties and descriptor construction. `FunctionKind` also has one definition in expr; the old SQL facade reexports it.
 
 `Signature` is the final argument and return types after overload selection. It is distinct from an overload declaration. `FunctionBindArgs` supplies types, optional known values, and inferred nullability. An empty fact slice means unknown; `None` means no known literal, while `Some(Value::Null)` is a known SQL NULL. `ResolvedSignature` carries the final types and result nullability. `ReturnField` borrows the selected result type and its expression fact. `Nullability::Never`, `Nullable`, and `Unknown` describe expressions, independently of `Field.not_null`, which describes DDL.
 
@@ -28,7 +28,7 @@ The compiled single-row vcall ABI and builtin lowering tags are unchanged. The r
 
 ## Common expression semantics
 
-`brew-expr/src/function/evaluation.rs` evaluates bound expressions through `ExprAccess`; it imports no Plan or concrete builtin library. Its statically dispatched `ConstantSemantics` provider supplies casts, comparisons, conjunctions and unmigrated builtin calls. `brew-functions::evaluation` provides those builtin computations below Plan. Retained registered calls use their own descriptors and implementation leases.
+`brew-expr/src/function/evaluation.rs` evaluates bound expressions through `ExprAccess`; it imports no Plan or concrete builtin library. Its statically dispatched `ConstantSemantics` provider supplies casts, comparisons, conjunctions and unmigrated builtin calls. `brew_functions::scalar::evaluation` provides those builtin computations below Plan. Retained registered calls use their own descriptors and implementation leases.
 
 The binder retains relational traversal and PostgreSQL eager planning-error policy. The optimizer calls the shared value evaluator and may abandon a failed optional fold; binder consumers that require a value still report the error. CASE selection, TRY's caught errors, lambda scope, enum/type-aware calls, time-zone refusal and generated-column deferral keep their existing behavior. The plan adapter's value reads continue to honor prepared parameter tracking.
 

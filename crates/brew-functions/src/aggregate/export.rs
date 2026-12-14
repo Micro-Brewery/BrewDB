@@ -101,7 +101,7 @@ pub fn state_layout(
         ]),
         "approx_quantile" => crate::aggregate::digest::digest_layout(),
         "approx_top_k" => match arguments.first() {
-            Some(ty) => crate::aggregate::topk::top_layout(ty),
+            Some(ty) => crate::aggregate::top_k::top_layout(ty),
             None => return Err(not_written(name)),
         },
         "entropy" | "histogram" | "mode" | "approx_count_distinct" => return Err(no_layout(name)),
@@ -548,7 +548,7 @@ impl General {
                 **digest = crate::aggregate::digest::Digest::import(value)?
             }
             Self::Timed(state) => state.import(value)?,
-            Self::Top { top, .. } => **top = crate::aggregate::topk::TopK::import(value)?,
+            Self::Top { top, .. } => **top = crate::aggregate::top_k::TopK::import(value)?,
             Self::Ordered { rows, .. } => {
                 let Value::List { values: held, .. } = value else {
                     return Err(Error::internal(format!("an ordered state holding {value:?}")));

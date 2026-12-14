@@ -9,7 +9,7 @@ use super::{
 use crate::parquet::MetadataTable;
 use brew_common::{Error, Field, LogicalType, Result, SessionTimeZone, Value};
 use brew_functions::common::cast_in_time_zone;
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_storage::format::{
     CopyFormatOptions, CsvFileReader, FileCompression, Footers, Given, ParquetFileReader,
     ParquetMetadataKind,

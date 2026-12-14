@@ -1,5 +1,5 @@
 //! Unified external format readers, writers, and interchange types (Parquet, CSV, JSON, Arrow)
-//! behind [`brew_functions::table_function::TableFunction`] and [`brew_storage::table_scanner::TableScanner`].
+//! behind [`brew_functions::table::TableFunction`] and [`brew_storage::table_scanner::TableScanner`].
 
 #![forbid(unsafe_code)]
 
@@ -22,20 +22,3 @@ pub use hive::{
     hive_value, partitions,
 };
 pub use registry::{CsvTableScanner, ParquetTableScanner};
-
-use parquet::MetadataTable;
-
-/// Maps a Parquet metadata [`brew_functions::TableFunction`] to its [`MetadataTable`] kind.
-#[must_use]
-pub const fn parquet_metadata_table(
-    function: brew_functions::TableFunction,
-) -> Option<MetadataTable> {
-    match function {
-        brew_functions::TableFunction::ParquetMetadata => Some(MetadataTable::Columns),
-        brew_functions::TableFunction::ParquetSchema => Some(MetadataTable::Schema),
-        brew_functions::TableFunction::ParquetKvMetadata => Some(MetadataTable::KeyValue),
-        brew_functions::TableFunction::ParquetFileMetadata => Some(MetadataTable::File),
-        brew_functions::TableFunction::ParquetFullMetadata => Some(MetadataTable::Full),
-        _ => None,
-    }
-}

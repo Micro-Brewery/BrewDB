@@ -13,7 +13,7 @@
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value, time_tz};
 use brew_vector::Vector;
 
-use crate::scalar::datetime::{
+use crate::scalar::date_time::{
     MICROS_PER_DAY, MICROS_PER_SECOND, NEWEST_TIMESTAMP, OLDEST_TIMESTAMP, Part, infinite_stamp,
     shifted_stamp,
 };
@@ -47,19 +47,19 @@ pub fn call_in_time_zone<V: AsRef<Vector>>(
         return Some(rows(&args, returns, |row| made_instant(row, zone)));
     }
     // `to_timestamp` reads a string with no zone in the session zone, from text arguments.
-    if crate::scalar::pgformat::formats(name) {
-        return Some(crate::scalar::pgformat::call_vectors(name, &args, returns, zone));
+    if crate::scalar::pg_format::formats(name) {
+        return Some(crate::scalar::pg_format::call_vectors(name, &args, returns, zone));
     }
     // A `timestamptz` in a `json` value is in the session zone.
-    if name == crate::scalar::pgjsonbuild::TIME {
-        return Some(rows(&args, returns, |row| crate::scalar::pgjsonbuild::time(row, zone)));
+    if name == crate::scalar::pg_json_build::TIME {
+        return Some(rows(&args, returns, |row| crate::scalar::pg_json_build::time(row, zone)));
     }
     // The kernels of `pg_proc` that read the wall clock of an instant, in any zone.
     if let Some(src) = name.strip_prefix("__brew_pgproc_")
-        && crate::scalar::pgdatetime::ZONED.contains(&src)
+        && crate::scalar::pg_date_time::ZONED.contains(&src)
     {
         return Some(rows(&args, returns, |row| {
-            crate::scalar::pgdatetime::zoned_call(src, row, zone)
+            crate::scalar::pg_date_time::zoned_call(src, row, zone)
         }));
     }
     if !args.iter().any(|arg| zoned(arg)) {
@@ -401,7 +401,7 @@ fn moved_time(named: &Value, when: &Value) -> Result<Value> {
 /// `make_timestamptz` of the fields of a wall clock and maybe a zone, as the instant it names.
 fn made_instant(row: &[Value], zone: SessionTimeZone) -> Result<Value> {
     let (fields, named) = row.split_at(6);
-    let wall = crate::scalar::maketime::wall_clock(fields)?;
+    let wall = crate::scalar::make_time::wall_clock(fields)?;
     let zone = match named {
         [Value::Varchar(name)] => zone_named(name)?,
         _ => zone,

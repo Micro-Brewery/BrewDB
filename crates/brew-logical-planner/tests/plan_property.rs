@@ -682,7 +682,7 @@ impl Generator {
                 Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
-                    builtin: None,
+                    execution: None,
                     args,
                     options,
                     settings,

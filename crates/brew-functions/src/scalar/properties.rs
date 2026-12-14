@@ -1,6 +1,16 @@
 //! Properties of named builtin definitions, also used for unmigrated call spellings.
 use brew_expr::function::{ErrorBehavior, FunctionProperties, Volatility};
 
+/// Whether a built-in scalar function can return a non-null result when one of its arguments is
+/// `NULL` (non-strict null semantics).
+///
+/// Optimizer null-rejection analysis consults this function instead of hardcoding dialect-specific
+/// internal function names.
+#[must_use]
+pub fn is_null_tolerant(name: &str) -> bool {
+    matches!(name, "coalesce" | "greatest" | "least" | "__brew_pg_array_fill")
+}
+
 pub const VOLATILE: [&str; 30] = [
     "clock_timestamp",
     "current_connection_id",

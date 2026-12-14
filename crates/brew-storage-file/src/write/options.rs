@@ -2,7 +2,7 @@
 use super::field_ids;
 use super::partition::{self, Partitioned};
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_functions::table_function::{WriteBindArgs, WriteOption, Written};
+use brew_functions::table::{WriteBindArgs, WriteOption, Written};
 use brew_storage::format::{
     CopyFormatOptions, CsvWriteOptions, JsonWriteOptions, ParquetWriteOptions,
 };
@@ -421,7 +421,7 @@ fn json_format(name: &str, value: &Option<String>) -> Result<String> {
             "COPY (FORMAT JSON) parameter \"{name}\" cannot be NULL."
         )));
     }
-    brew_functions::kernels::strftime::Format::parse(format)?;
+    brew_functions::scalar::strftime::Format::parse(format)?;
     Ok(format.clone())
 }
 

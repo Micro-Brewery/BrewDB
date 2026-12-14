@@ -29,6 +29,7 @@ default = []
 qc-clif = ["brew-engine/qc-clif"]
 
 [dev-dependencies]
+brew-system-tables.workspace = true
 brew-parser-duckdb.workspace = true
 brew-logical-planner.workspace = true
 brew-exec-vectorized.workspace = true

@@ -13,7 +13,7 @@
 //! So are `RETURN_FILES` and `RETURN_STATS`, which say what the statement answers with.
 
 use brew_common::{Error, LogicalType, Result, Value, parse_size};
-use brew_functions::table_function::{WriteOption, Written};
+use brew_functions::table::{WriteOption, Written};
 
 /// How a `COPY ... TO` splits its rows over files. With no columns it writes the one file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

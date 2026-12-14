@@ -7,8 +7,8 @@
 //! a path that picks nothing.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
-use brew_functions::kernels::json::{Entry, entries};
-use brew_functions::{TableFunction, json_walk_fields};
+use brew_functions::json_walk_fields;
+use brew_functions::scalar::json::{Entry, entries};
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
@@ -73,17 +73,12 @@ impl LateralJson {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        function: TableFunction,
+        (name, tree): (&str, bool),
         args: Slice,
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
     ) -> Result<Self> {
-        let tree = match function {
-            TableFunction::JsonEach => false,
-            TableFunction::JsonTree => true,
-            _ => return Err(Error::internal(format!("{}() walking a document", function.name()))),
-        };
         let fields = plan.field_list(columns).to_vec();
         let all = json_walk_fields();
         let walked = fields.len().saturating_sub(usize::from(ordinality));
@@ -91,11 +86,7 @@ impl LateralJson {
             .iter()
             .map(|field| {
                 all.iter().position(|held| held.name == field.name).ok_or_else(|| {
-                    Error::internal(format!(
-                        "{}() has no column named {}",
-                        function.name(),
-                        field.name
-                    ))
+                    Error::internal(format!("{}() has no column named {}", name, field.name))
                 })
             })
             .collect::<Result<Vec<_>>>()?;

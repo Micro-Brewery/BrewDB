@@ -63,9 +63,8 @@ impl Database {
     #[must_use]
     pub fn with_config(config: Config) -> Self {
         crate::ensure_cask_store_registered();
-        let functions =
-            brew_functions::registry::FunctionSet::builtins(brew_storage_file::register_builtins)
-                .expect("the built-in function declarations must be unique");
+        let functions = brew_engine::builtin_functions(brew_storage_file::register_builtins)
+            .expect("the built-in function declarations must be unique");
         Self { engine: brew_engine::Database::with_functions(config, functions) }
     }
 
@@ -176,8 +175,7 @@ impl Database {
     /// When the file exists and is not a Cask database this build can read.
     pub fn open_with(path: &str, config: Config) -> Result<Self> {
         crate::ensure_cask_store_registered();
-        let functions =
-            brew_functions::registry::FunctionSet::builtins(brew_storage_file::register_builtins)?;
+        let functions = brew_engine::builtin_functions(brew_storage_file::register_builtins)?;
         brew_engine::Database::open_with_functions(path, config, functions)
             .map(|engine| Self { engine })
     }

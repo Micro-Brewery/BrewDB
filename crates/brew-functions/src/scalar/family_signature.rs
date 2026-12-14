@@ -1,7 +1,8 @@
 //! Signatures owned by text, temporal, JSON and scoped scalar definitions.
+pub use crate::common::Arity;
+use crate::common::{DeclarationRule, SignatureRule};
 use brew_common::{Error, Field, LogicalType, Result};
-pub use brew_expr::function::Arity;
-use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
+use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -99,7 +100,7 @@ pub enum Shape {
     WidenedTogether(Fixed, Fixed),
 }
 
-pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
+pub type Definition = crate::common::FunctionDefinition<Shape>;
 type Entry = Definition;
 pub fn definitions() -> &'static [Definition] {
     DEFINITIONS

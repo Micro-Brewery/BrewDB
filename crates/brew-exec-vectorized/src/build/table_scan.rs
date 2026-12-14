@@ -52,7 +52,10 @@ pub(super) fn try_prepare<'a>(
     let cursor: Box<dyn brew_physical_planner::ScanCursor + 'a> = match &scan.source {
         TableScanSource::Series(call) => Box::new(Series::new(
             building.plan,
-            call.builtin,
+            match call.execution {
+                TableExecution::Series(spec) => spec,
+                _ => return Err(Error::internal("expected series scan")),
+            },
             &call.exprs[..call.args.len as usize],
             call.columns,
             building.session,
@@ -131,7 +134,7 @@ pub(super) fn try_prepare<'a>(
                 let columns = request.columns.iter().copied().map(Some).collect();
                 let invocation;
                 let storage = if let Some(args) = arguments {
-                    use brew_functions::table_function::{
+                    use brew_functions::table::{
                         TableFunctionArgs, TableFunctionBindContext, TableFunctionStorage,
                     };
                     let function = storage

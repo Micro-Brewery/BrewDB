@@ -15,9 +15,9 @@
 //! So is `brew_statement_metrics()`, the phases of the recent statements, which is the same kind of
 //! table over a ring `brew_common::metrics` keeps. The counting is on the statement path in `brew`.
 
+use crate::fields::{codec_metric_fields, statement_metric_fields, write_metric_fields};
 use brew_common::metrics::{LoadProfile, Stage, StageTotals, recent_loads, recent_statements};
 use brew_common::{Field, Result, Value};
-use brew_functions::{codec_metric_fields, statement_metric_fields, write_metric_fields};
 use brew_vector::encoding::tally;
 
 use crate::text;

@@ -18,22 +18,15 @@ use crate::bind::binder::Binder;
 use crate::bind::scope::Scope;
 
 impl Binder<'_> {
-    /// The rows of a call to `query` or `query_table`, or `None` if the call is to neither.
+    /// The rows of a call to `query` or `query_table`.
     pub(crate) fn query_function(
         &mut self,
         ast: &Ast,
-        called: &str,
+        table: bool,
         args: ast::Slice,
         alias: ast::StrRef,
         columns: ast::Slice,
-    ) -> Result<Option<(NodeRef, Scope)>> {
-        let table = if called.eq_ignore_ascii_case("query") {
-            false
-        } else if called.eq_ignore_ascii_case("query_table") {
-            true
-        } else {
-            return Ok(None);
-        };
+    ) -> Result<(NodeRef, Scope)> {
         let written = ast.target_list(args).to_vec();
         let empty = Scope::empty();
         let previous = std::mem::replace(&mut self.clause, "table function arguments");
@@ -107,7 +100,7 @@ impl Binder<'_> {
             let names: Vec<&str> = ast.name(columns).collect();
             scope.rename(&names, &label)?;
         }
-        Ok(Some((node, scope)))
+        Ok((node, scope))
     }
 }
 

@@ -1,8 +1,7 @@
 //! Operator overload assembly selects an owner once, before the batch path.
+use crate::common::{ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{LogicalType, Result};
-use brew_expr::function::{
-    ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::Signature;
 #[derive(Debug)]
 pub(crate) struct NumericOrTemporal {
     pub numeric: crate::scalar::functions::Factory,

@@ -2,10 +2,9 @@
 
 use super::*;
 use brew_expr::function::FunctionId;
-use brew_functions::table::NamedParameter;
-use brew_functions::table_function::TableDispatch;
-use brew_functions::table_function::{
-    ReadBindArgs, ReadCatalog, TableFunctionArgs, TableFunctionBindContext,
+use brew_functions::table::{
+    Describe, NamedParameter, ReadBindArgs, ReadCatalog, RegisteredTable, TableDeclaration,
+    TableExecution, TableFunctionArgs, TableFunctionBindContext,
 };
 use brew_storage::engine::TableStorage;
 
@@ -41,8 +40,9 @@ impl ReadCatalog for ReaderCatalog<'_> {
     }
 }
 
-struct BuiltinCall<'a> {
-    called: TableFunction,
+struct DeclaredCall<'a> {
+    selected: RegisteredTable,
+    called: TableDeclaration,
     spelling: &'a str,
     arguments: Vec<ExprRef>,
     settings: FileSettings,
@@ -56,8 +56,8 @@ struct BuiltinCall<'a> {
 }
 
 enum Read {
-    Fixed(Vec<Field>),
-    File(Arc<dyn TableStorage>),
+    Fixed(Vec<Field>, RegisteredTable),
+    File(FunctionId, Arc<dyn TableStorage>),
 }
 
 impl<'a> Binder<'a> {
@@ -112,41 +112,14 @@ impl<'a> Binder<'a> {
                 parts.join(".")
             )));
         }
-        if copy.is_none()
-            && !pragma
-            && let Some(bound) = self.query_function(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
-        if copy.is_none()
-            && !pragma
-            && let Some(bound) = self.all_types(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
-        if !pragma
-            && let Some(bound) = self.vector_types(ast, function_name, args, alias, columns)?
-        {
-            return numbered(bound);
-        }
         // The name is looked up before the arguments are bound so that a call of something that is
         // not a table function says that, rather than reporting whatever is wrong with the
         // arguments of a function that was never going to exist.
-        let called = match self.table_functions.resolve(function_name) {
-            Some(TableDispatch::Builtin(slot)) => TableFunction::from_slot(slot),
-            Some(TableDispatch::Registered(id, custom)) if !pragma => {
-                return numbered(self.bind_registered_table_function(
-                    ast,
-                    (id, custom),
-                    function_name,
-                    args,
-                    alias,
-                    renamed,
-                )?);
-            }
-            _ => None,
-        };
-        let Some(called) = called else {
+        let selected = self
+            .table_functions
+            .resolve(function_name)
+            .filter(|r| !pragma || r.descriptor().declaration().is_some());
+        let Some(selected) = selected else {
             if pragma {
                 // `PRAGMA database_list` is a view upstream and not a function, and the pragma
                 // namespace holds both, so a name that is not a function gets one more look in the
@@ -165,6 +138,23 @@ impl<'a> Binder<'a> {
                 "Table Function with name {function_name} does not exist!"
             )));
         };
+        if selected.descriptor().is_macro() {
+            let implementation = selected.implementation().as_ref() as &dyn std::any::Any;
+            let expansion = implementation
+                .downcast_ref::<crate::bind::expansion::Expansion>()
+                .ok_or_else(|| Error::internal("unknown relation macro implementation"))?;
+            return numbered((expansion.expand)(self, ast, args, alias, columns)?);
+        }
+        let Some(called) = selected.descriptor().declaration() else {
+            return numbered(self.bind_registered_table_function(
+                ast,
+                (selected.id(), selected.implementation().clone()),
+                function_name,
+                args,
+                alias,
+                renamed,
+            )?);
+        };
         let written = ast.target_list(args).to_vec();
         let empty = Scope::empty();
         let waiting = self.scalar_subqueries.len();
@@ -173,8 +163,10 @@ impl<'a> Binder<'a> {
         let mut positional = Vec::new();
         let mut written_options = Vec::new();
         for argument in written {
-            let identifiers =
-                std::mem::replace(&mut self.identifiers_as_strings, called.takes_identifiers());
+            let identifiers = std::mem::replace(
+                &mut self.identifiers_as_strings,
+                !called.execution.supports_lateral(),
+            );
             let expr = self.bind_expr(ast, argument.expr, &empty);
             self.identifiers_as_strings = identifiers;
             let expr = expr?;
@@ -183,7 +175,13 @@ impl<'a> Binder<'a> {
                 positional.push(argument.expr);
             } else {
                 let name = ast.string(argument.alias).to_string();
-                written_options.push(self.named_argument(called, function_name, &name, expr)?);
+                written_options.push(self.named_argument(
+                    selected.implementation().as_ref(),
+                    called,
+                    function_name,
+                    &name,
+                    expr,
+                )?);
             }
         }
         self.clause = previous;
@@ -198,7 +196,7 @@ impl<'a> Binder<'a> {
         };
         if let Some(proc) = series
             && !ENGINE_SERIES.contains(&proc.src)
-            && let Some(array) = brew_functions::kernels::pgproc::rows_of(proc.src)
+            && let Some(array) = brew_functions::scalar::pg_proc::rows_of(proc.src)
             && let Some(returns) = brew_pgtypes::logical_type(proc.result)
         {
             let list = self.pgproc_kernel(array, &bound, LogicalType::List(Box::new(returns)))?;
@@ -214,10 +212,11 @@ impl<'a> Binder<'a> {
         }
         let integers = series.is_some_and(|proc| proc.src.ends_with("_int4"));
         let label =
-            if alias == NONE { called.name().to_string() } else { ast.string(alias).to_string() };
-        self.finish_builtin(
+            if alias == NONE { called.name.to_string() } else { ast.string(alias).to_string() };
+        self.finish_declared(
             ast,
-            BuiltinCall {
+            DeclaredCall {
+                selected,
                 called,
                 spelling: function_name,
                 arguments: bound,
@@ -235,8 +234,9 @@ impl<'a> Binder<'a> {
 
     /// SQL, filename shorthand and replacement hooks enter with the same typed
     /// arguments. In particular, a hook cannot bypass mirrors or session binding.
-    fn finish_builtin(&mut self, ast: &Ast, call: BuiltinCall<'_>) -> Result<(NodeRef, Scope)> {
-        let BuiltinCall {
+    fn finish_declared(&mut self, ast: &Ast, call: DeclaredCall<'_>) -> Result<(NodeRef, Scope)> {
+        let DeclaredCall {
+            selected,
             called,
             spelling: function_name,
             arguments: bound,
@@ -252,33 +252,28 @@ impl<'a> Binder<'a> {
         let renamed = columns;
         let given: Vec<LogicalType> =
             bound.iter().map(|&expr| self.plan.expr_type(expr).clone()).collect();
-        let resolved = if pragma {
-            called.resolve_pragma(function_name, &given)?
-        } else {
-            called.resolve(function_name, &given)?
-        };
+        let resolved =
+            called.resolve(selected.implementation().as_ref(), function_name, &given, pragma)?;
         let mut cast: Vec<ExprRef> = bound
             .iter()
             .zip(&resolved.arguments)
             .map(|(&expr, ty)| self.checked_cast_to(expr, ty, false))
             .collect::<Result<_>>()?;
 
-        if resolved.function.answered_when_bound() {
+        if called.describe.is_some() {
             let Columns::Fixed(fields) = resolved.columns else {
                 return Err(Error::internal("a pragma that resolved to a file"));
             };
             let [argument] = cast[..] else {
                 return Err(Error::internal("a pragma that resolved to more than one name"));
             };
-            return self.bind_pragma(ast, resolved.function, &fields, argument, alias, columns);
+            return self.bind_pragma(ast, called, &fields, argument, alias, columns);
         }
         let names: Vec<&str> = ast.name(renamed).collect();
         let written = if ordinality { &[][..] } else { &names[..] };
-        let function = resolved.function;
-        let read = if function.scans_files() || function.file_metadata() {
-            let reader = self.table_functions.get(function.name()).ok_or_else(|| {
-                Error::binder(format!("file reader {} is not registered", function.name()))
-            })?;
+        let function = called;
+        let read = if matches!(function.execution, TableExecution::Storage { .. }) {
+            let reader = selected.implementation().clone();
             let mut positional = vec![self.file_argument(cast[0])?];
             for &expr in &cast[1..] {
                 positional.push(fold::value_of(&self.plan, expr)?.ok_or_else(|| {
@@ -320,20 +315,14 @@ impl<'a> Binder<'a> {
             }
             expanded.extend(paths.iter().map(|path| self.path_constant(path)));
             cast = expanded;
-            Read::File(storage)
+            Read::File(selected.id(), storage)
         } else if let Columns::Fixed(fields) = resolved.columns {
-            Read::Fixed(fields)
+            Read::Fixed(fields, selected)
         } else {
             return Err(Error::internal("non-file function resolved a file schema"));
         };
-        let (node, mut scope) = self.table_function_source(
-            resolved.function,
-            &cast,
-            written_options,
-            read,
-            &label,
-            written,
-        )?;
+        let (node, mut scope) =
+            self.table_function_source(called, &cast, written_options, read, &label, written)?;
         let node = self.lateral_over_subqueries(node, waiting);
         if ordinality {
             self.number_rows(node, &mut scope)?;
@@ -359,7 +348,7 @@ impl<'a> Binder<'a> {
         let Some(logical::TableFunction {
             index,
             function,
-            builtin,
+            execution,
             args,
             options,
             settings,
@@ -369,16 +358,7 @@ impl<'a> Binder<'a> {
         else {
             return node;
         };
-        let series = matches!(
-            builtin,
-            Some(
-                TableFunction::Range
-                    | TableFunction::GenerateSeries
-                    | TableFunction::Unnest
-                    | TableFunction::JsonEach
-                    | TableFunction::JsonTree
-            )
-        );
+        let series = execution.is_some_and(TableExecution::supports_lateral);
         if !series {
             return node;
         }
@@ -390,7 +370,7 @@ impl<'a> Binder<'a> {
             input,
             index,
             function,
-            builtin,
+            execution,
             args,
             options,
             settings,
@@ -414,7 +394,7 @@ impl<'a> Binder<'a> {
     pub(super) fn bind_pragma(
         &mut self,
         ast: &Ast,
-        function: TableFunction,
+        function: TableDeclaration,
         fields: &[Field],
         argument: ExprRef,
         alias: ast::StrRef,
@@ -431,7 +411,7 @@ impl<'a> Binder<'a> {
             .transpose()?;
         let mut rows = Vec::with_capacity(described.len());
         for (at, field) in described.iter().enumerate() {
-            let items = if matches!(function, TableFunction::PragmaShow) {
+            let items = if function.describe == Some(Describe::Columns) {
                 self.describing(field)
             } else {
                 let default = table.and_then(|table| {
@@ -449,7 +429,7 @@ impl<'a> Binder<'a> {
         let index = self.fresh_index();
         let node = self.add_node(logical::Values { index, columns: held, rows });
         let label =
-            if alias == NONE { function.name().to_string() } else { ast.string(alias).to_string() };
+            if alias == NONE { function.name.to_string() } else { ast.string(alias).to_string() };
         let mut scope = Scope::empty();
         for (at, field) in fields.iter().enumerate() {
             scope.push(Visible {
@@ -483,12 +463,16 @@ impl<'a> Binder<'a> {
     ///
     /// `pragma_table_info('t' || 'x')` is the pin's `tx` and is turned away here, which is the same
     /// missing constant folding [`Binder::named_argument`] writes about and closes the same day.
-    pub(super) fn pragma_name(&self, argument: ExprRef, function: TableFunction) -> Result<String> {
+    pub(super) fn pragma_name(
+        &self,
+        argument: ExprRef,
+        function: TableDeclaration,
+    ) -> Result<String> {
         let Some(&ConstantExpr { value: reference }) = self.plan.expr_as::<ConstantExpr>(argument)
         else {
             return Err(Error::not_implemented(format!(
                 "{}() given a name that is not a constant",
-                function.name()
+                function.name
             )));
         };
         match self.plan.value(reference) {
@@ -559,7 +543,8 @@ impl<'a> Binder<'a> {
     /// Look up the name before folding so an unknown option wins over an invalid value.
     fn named_argument(
         &self,
-        function: TableFunction,
+        reader: &dyn brew_functions::table::TableFunction,
+        function: TableDeclaration,
         spelled: &str,
         name: &str,
         expr: ExprRef,
@@ -571,10 +556,6 @@ impl<'a> Binder<'a> {
                 parameter.name
             )));
         };
-        let reader = self
-            .table_functions
-            .get(function.name())
-            .ok_or_else(|| Error::binder(format!("reader {spelled} is not registered")))?;
         let value = reader.normalize_option(
             parameter,
             value,
@@ -585,12 +566,12 @@ impl<'a> Binder<'a> {
         Ok((parameter.name, value))
     }
 
-    /// Binds a user-registered [`brew_functions::table_function::TableFunction`] into a
+    /// Binds a user-registered [`brew_functions::table::TableFunction`] into a
     /// [`logical::TableFunction`] leaf node with its bound data attached on [`Plan`].
     pub(super) fn bind_registered_table_function(
         &mut self,
         ast: &Ast,
-        selected: (FunctionId, Arc<dyn brew_functions::table_function::TableFunction>),
+        selected: (FunctionId, Arc<dyn brew_functions::table::TableFunction>),
         called_name: &str,
         args: ast::Slice,
         alias: ast::StrRef,
@@ -630,14 +611,14 @@ impl<'a> Binder<'a> {
 
     fn bind_registered_scan(
         &mut self,
-        selected: (FunctionId, Arc<dyn brew_functions::table_function::TableFunction>),
+        selected: (FunctionId, Arc<dyn brew_functions::table::TableFunction>),
         called_name: &str,
         mut positional: Vec<ExprRef>,
         mut named: std::collections::BTreeMap<String, ExprRef>,
         label: &str,
         names: &[&str],
     ) -> Result<(NodeRef, Scope)> {
-        use brew_functions::table_function::{TableFunctionStorage, TableFunctionTypes};
+        use brew_functions::table::{TableFunctionStorage, TableFunctionTypes};
         let (id, function) = selected;
         let given = TableFunctionTypes {
             positional: positional.iter().map(|&e| self.plan.expr_type(e).clone()).collect(),
@@ -717,7 +698,7 @@ impl<'a> Binder<'a> {
         let node = self.plan.add_node(logical::TableScan::Function(logical::TableFunction {
             index,
             function: function_name,
-            builtin: None,
+            execution: None,
             args,
             options,
             settings,
@@ -753,47 +734,42 @@ impl<'a> Binder<'a> {
             {
                 let label =
                     if alias == NONE { path.to_string() } else { ast.string(alias).to_string() };
-                return match selected {
-                    TableDispatch::Registered(id, function) => {
-                        let names = ast.name(columns).collect::<Vec<_>>();
-                        let args =
-                            pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
-                        self.bind_registered_scan(
-                            (id, function),
-                            &func_name,
-                            args,
-                            Default::default(),
-                            &label,
-                            &names,
-                        )
-                    }
-                    TableDispatch::Builtin(slot) => {
-                        let called = TableFunction::from_slot(slot)
-                            .ok_or_else(|| Error::internal("invalid table declaration"))?;
-                        let arguments =
-                            pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
-                        self.finish_builtin(
-                            ast,
-                            BuiltinCall {
-                                called,
-                                spelling: &func_name,
-                                arguments,
-                                settings: Vec::new(),
-                                label,
-                                alias,
-                                columns,
-                                waiting: self.scalar_subqueries.len(),
-                                pragma: false,
-                                ordinality: false,
-                                integers: false,
-                            },
-                        )
-                    }
+                return if let Some(called) = selected.descriptor().declaration() {
+                    let arguments =
+                        pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
+                    self.finish_declared(
+                        ast,
+                        DeclaredCall {
+                            selected,
+                            called,
+                            spelling: &func_name,
+                            arguments,
+                            settings: Vec::new(),
+                            label,
+                            alias,
+                            columns,
+                            waiting: self.scalar_subqueries.len(),
+                            pragma: false,
+                            ordinality: false,
+                            integers: false,
+                        },
+                    )
+                } else {
+                    let names = ast.name(columns).collect::<Vec<_>>();
+                    let args = pos_args.into_iter().map(|v| self.plan.add_constant(v)).collect();
+                    self.bind_registered_scan(
+                        (selected.id(), selected.implementation().clone()),
+                        &func_name,
+                        args,
+                        Default::default(),
+                        &label,
+                        &names,
+                    )
                 };
             }
         }
         let extension = path.rsplit_once('.').map(|(_, after)| after).unwrap_or_default();
-        let Some((id, reader)) = self.table_functions.resolve_format(extension) else {
+        let Some(selected) = self.table_functions.format(extension) else {
             if is_file(path) {
                 // A file that is really there and that nothing here can read is a different mistake
                 // from a name that is not a file, and DuckDB says so with both lines, the second of
@@ -823,7 +799,9 @@ impl<'a> Binder<'a> {
             ast.string(alias).to_string()
         };
         let argument = self.path_constant(path);
-        let Some(TableDispatch::Builtin(slot)) = self.table_functions.resolve(reader.name()) else {
+        let Some(function) = selected.descriptor().declaration() else {
+            let reader = selected.implementation().clone();
+            let id = selected.id();
             let names = ast.name(columns).collect::<Vec<_>>();
             let name = reader.name().to_owned();
             return self.bind_registered_scan(
@@ -835,13 +813,12 @@ impl<'a> Binder<'a> {
                 &names,
             );
         };
-        let function = TableFunction::from_slot(slot)
-            .ok_or_else(|| Error::internal("unknown file declaration"))?;
-        self.finish_builtin(
+        self.finish_declared(
             ast,
-            BuiltinCall {
+            DeclaredCall {
+                selected,
                 called: function,
-                spelling: function.name(),
+                spelling: function.name,
                 arguments: vec![argument],
                 settings: Vec::new(),
                 label,
@@ -863,7 +840,7 @@ impl<'a> Binder<'a> {
 
     fn table_function_source(
         &mut self,
-        function: TableFunction,
+        function: TableDeclaration,
         args: &[ExprRef],
         written: FileSettings,
         read: Read,
@@ -872,8 +849,13 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let index = self.fresh_index();
         let fields = match read {
-            Read::Fixed(fields) => fields,
-            Read::File(storage) => {
+            Read::Fixed(fields, selected) => {
+                if matches!(function.execution, TableExecution::System(_)) {
+                    self.plan.system_functions.insert(index, selected);
+                }
+                fields
+            }
+            Read::File(id, storage) => {
                 if let Some(rows) = storage.statistics().row_count().filter(Stat::is_known) {
                     self.plan.measure(index, rows);
                 }
@@ -884,7 +866,7 @@ impl<'a> Binder<'a> {
                     self.plan.set_zones(index, zones);
                 }
                 let fields = storage.schema().to_vec();
-                self.plan.bind_scan(index, self.table_functions.id(function.name()), storage);
+                self.plan.bind_scan(index, Some(id), storage);
                 fields
             }
         };
@@ -910,8 +892,8 @@ impl<'a> Binder<'a> {
         if !names.is_empty() {
             scope.rename(names, label)?;
         } else if matches!(
-            function,
-            TableFunction::Range | TableFunction::GenerateSeries | TableFunction::Unnest
+            function.execution,
+            TableExecution::Series(_) | TableExecution::ExpandList
         ) {
             // The PostgreSQL naming, which the pin follows for these three and for no reader: the
             // alias names the one column, and the column keeps answering to its own name too.
@@ -919,11 +901,11 @@ impl<'a> Binder<'a> {
                 column.also = Some(std::mem::replace(&mut column.name, label.to_string()));
             }
         }
-        if function == TableFunction::DuckdbFunctions {
+        if function.capture_catalog {
             self.plan.table_function_catalog = Some(self.table_functions.clone());
         }
-        let builtin = function;
-        let function = self.plan.intern(function.name());
+        let execution = function.execution;
+        let function = self.plan.intern(function.name);
         let args = self.plan.add_expr_list(args);
         let named: Vec<u32> =
             written.iter().map(|(parameter, _)| self.plan.intern(parameter)).collect();
@@ -935,7 +917,7 @@ impl<'a> Binder<'a> {
         let node = self.add_node(logical::TableScan::Function(logical::TableFunction {
             index,
             function,
-            builtin: Some(builtin),
+            execution: Some(execution),
             args,
             options,
             settings,

@@ -16,7 +16,7 @@ pub(super) fn plan_table_function(
         let arguments = bound
             .storage
             .as_any()
-            .downcast_ref::<brew_functions::table_function::TableFunctionStorage>()
+            .downcast_ref::<brew_functions::table::TableFunctionStorage>()
             .filter(|function| function.needs_arguments())
             .map(|_| {
                 let mut expressions = plan.expr_list(op.args).to_vec();
@@ -34,10 +34,10 @@ pub(super) fn plan_table_function(
             request: bound.request.clone(),
         }
     } else {
-        let builtin = op.builtin.ok_or_else(|| {
+        let execution = op.execution.ok_or_else(|| {
             Error::internal(format!("unbound table function {}", plan.string(op.function)))
         })?;
-        if builtin.scans_files() || builtin.file_metadata() {
+        if matches!(execution, brew_functions::table::TableExecution::Storage { .. }) {
             return Err(Error::internal("file plans require Plan::parse_with_table_functions"));
         } else {
             let mut exprs = plan.expr_list(op.args).to_vec();
@@ -45,7 +45,7 @@ pub(super) fn plan_table_function(
             let call = Arc::new(TableFunction {
                 index: op.index,
                 function: op.function,
-                builtin,
+                execution,
                 function_name: plan.string(op.function).to_owned(),
                 args: op.args,
                 options: op.options,
@@ -54,11 +54,7 @@ pub(super) fn plan_table_function(
                 ordinality: op.ordinality,
                 exprs,
             });
-            if matches!(
-                builtin,
-                brew_functions::TableFunction::Range
-                    | brew_functions::TableFunction::GenerateSeries
-            ) {
+            if matches!(execution, brew_functions::table::TableExecution::Series(_)) {
                 crate::TableScanSource::Series(call)
             } else {
                 crate::TableScanSource::Metadata(call)
@@ -84,7 +80,7 @@ pub(super) fn plan_lateral_function(
     let logical::LateralFunction {
         index,
         function,
-        builtin,
+        execution,
         args,
         options,
         settings,
@@ -101,7 +97,7 @@ pub(super) fn plan_lateral_function(
         input,
         index,
         function,
-        builtin: builtin.ok_or_else(|| Error::internal("unbound lateral function"))?,
+        execution: execution.ok_or_else(|| Error::internal("unbound lateral function"))?,
         function_name: plan.string(function).to_owned(),
         args,
         options,

@@ -1,9 +1,7 @@
 //! PostgreSQL prosrc definitions retain their owning component's null and error semantics.
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_expr::function::{
-    FunctionDescriptor, NullBehavior, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory,
-    Signature,
-};
+use brew_expr::function::{FunctionDescriptor, NullBehavior, ScalarFunction, Signature};
 use brew_vector::{Form, Vector};
 use std::sync::Arc;
 pub(crate) type Evaluate = fn(&str, &[Value]) -> Result<Option<Value>>;
@@ -32,7 +30,7 @@ impl PgDefinition {
             signature.returns.clone(),
         );
         descriptor.volatility = self.volatility;
-        if crate::scalar::pgdatetime::ZONED.contains(&self.source)
+        if crate::scalar::pg_date_time::ZONED.contains(&self.source)
             && descriptor.volatility == brew_expr::function::Volatility::Immutable
         {
             descriptor.volatility = brew_expr::function::Volatility::Stable;
@@ -59,11 +57,11 @@ impl ScalarFunctionFactory for PgDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::function::ScalarBindContext<'_>,
+        context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()
-            || !crate::scalar::pgdatetime::ZONED.contains(&self.source)
+            || !crate::scalar::pg_date_time::ZONED.contains(&self.source)
         {
             return Ok(None);
         }
@@ -78,7 +76,7 @@ impl ScalarFunction for PgFunction {
         if rows == 0 {
             return Vector::from_values(self.returns.clone(), &[]);
         }
-        if crate::scalar::pgdatetime::ZONED.contains(&self.source)
+        if crate::scalar::pg_date_time::ZONED.contains(&self.source)
             && let Some(answer) = crate::scalar::zoned::call_in_time_zone(
                 self.name.as_ref(),
                 args,
@@ -124,7 +122,7 @@ impl ScalarFunction for PgFunction {
         true
     }
     fn builtin_lowering(&self) -> Option<&str> {
-        (self.zone.is_utc() || !crate::scalar::pgdatetime::ZONED.contains(&self.source))
+        (self.zone.is_utc() || !crate::scalar::pg_date_time::ZONED.contains(&self.source))
             .then_some(self.name.as_ref())
     }
     fn supports_compiled_vcall(&self) -> bool {

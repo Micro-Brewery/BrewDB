@@ -18,21 +18,21 @@
 //! plan at all.
 
 use brew_common::{Cancel, Error, LogicalType, Result, Session, SessionTimeZone};
-use brew_functions::TableFunction;
-use brew_functions::kernels::Stepping;
+use brew_functions::common::series::Stepping;
+use brew_functions::table::SeriesSpec;
 use brew_logical_planner::{ExprRef, Plan, Slice};
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;
-use brew_functions::table_functions::series_steps;
+use brew_functions::table::series_steps;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// One call of a series function per input row, with the input row beside every value it produced.
 #[derive(Debug)]
 pub(crate) struct LateralSeries {
-    function: TableFunction,
+    function: SeriesSpec,
     /// The arguments, read against a row of the input.
     args: Prepared,
     /// The input's columns followed by the one column a series produces.
@@ -84,18 +84,12 @@ impl LateralSeries {
         plan: &Plan,
         input: &Schema,
         index: u32,
-        function: TableFunction,
+        function: SeriesSpec,
         args: Slice,
         columns: Slice,
         ordinality: bool,
         cancel: &Cancel,
     ) -> Result<Self> {
-        if !matches!(function, TableFunction::Range | TableFunction::GenerateSeries) {
-            return Err(Error::internal(format!(
-                "{}() reading a LATERAL column, which only a series does",
-                function.name()
-            )));
-        }
         // The plan's own field rather than one made up here, so the name is the one the binder gave
         // and a query that renamed the column still finds it. The type is checked rather than taken,
         // because what comes out of this is a BIGINT or a moment and a field that said otherwise
@@ -105,7 +99,7 @@ impl LateralSeries {
         let (Some(field), true) = (fields.first(), fields.len() == wanted) else {
             return Err(Error::internal(format!(
                 "{}() with {} columns rather than {wanted}",
-                function.name(),
+                function.name,
                 fields.len()
             )));
         };
@@ -114,8 +108,7 @@ impl LateralSeries {
         {
             return Err(Error::internal(format!(
                 "{}() producing {} rather than BIGINT or a moment",
-                function.name(),
-                field.ty
+                function.name, field.ty
             )));
         }
         let produced = Schema::numbered(fields.clone(), index);

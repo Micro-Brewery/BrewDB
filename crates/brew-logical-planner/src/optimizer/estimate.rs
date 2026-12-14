@@ -1250,14 +1250,15 @@ fn string_predicate(
     pattern: &str,
 ) -> impl Fn(&brew_vector::Vector) -> Option<Vec<bool>> + use<> {
     let pattern_val = Value::Varchar(pattern.to_owned());
-    let recipe = brew_functions::kernels::Recipe::new(function, &[None, Some(pattern_val.clone())]);
+    let recipe =
+        brew_functions::scalar::prepare::Recipe::new(function, &[None, Some(pattern_val.clone())]);
     move |values: &brew_vector::Vector| {
         let pat_vec = brew_vector::Vector::constant(
             brew_common::LogicalType::Varchar,
             pattern_val.clone(),
             values.len(),
         );
-        let passed = brew_functions::kernels::call_prepared(
+        let passed = brew_functions::scalar::dispatch::call_prepared(
             &recipe,
             &[values, &pat_vec],
             &brew_common::LogicalType::Boolean,

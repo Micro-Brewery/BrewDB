@@ -31,7 +31,7 @@ pub struct Parameters {
     /// `EXECUTE`, which the null itself does not carry.
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
-    functions: Option<brew_expr::function::FunctionView>,
+    functions: Option<brew_functions::common::FunctionView>,
 }
 
 /// A statement's borrowed parameters and the immutable function/table-function environments
@@ -39,35 +39,19 @@ pub struct Parameters {
 #[derive(Debug)]
 pub(crate) struct BindingContext<'a> {
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: brew_expr::function::FunctionView,
-    pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
+    pub(crate) functions: brew_functions::common::FunctionView,
+    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
     pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
 }
 impl<'a> BindingContext<'a> {
     pub(crate) fn new(
         parameters: &'a Parameters,
-        functions: impl Into<brew_expr::function::FunctionView>,
+        functions: impl Into<brew_functions::common::FunctionView>,
     ) -> Self {
         Self {
             parameters,
             functions: functions.into(),
-            table_functions: brew_functions::builtin_table_function_view(),
-            replacement_scans: Vec::new(),
-            expr_dispatcher: default_expr_dispatcher(),
-            bind_context: None,
-        }
-    }
-    pub(crate) fn with_tables(
-        parameters: &'a Parameters,
-        functions: impl Into<brew_expr::function::FunctionView>,
-        table_functions: brew_functions::table_function::TableFunctionView,
-    ) -> Self {
-        Self {
-            parameters,
-            functions: functions.into(),
-            table_functions,
             replacement_scans: Vec::new(),
             expr_dispatcher: default_expr_dispatcher(),
             bind_context: None,
@@ -75,7 +59,7 @@ impl<'a> BindingContext<'a> {
     }
     pub(crate) fn with_replacement_scans(
         mut self,
-        replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
+        replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     ) -> Self {
         self.replacement_scans = replacement_scans;
         self
@@ -269,14 +253,14 @@ impl Parameters {
     #[must_use]
     pub fn with_functions(
         mut self,
-        functions: impl Into<brew_expr::function::FunctionView>,
+        functions: impl Into<brew_functions::common::FunctionView>,
     ) -> Self {
         self.functions = Some(functions.into());
         self
     }
     /// The single registry snapshot used throughout binding.
     #[must_use]
-    pub fn functions(&self) -> Option<&brew_expr::function::FunctionView> {
+    pub fn functions(&self) -> Option<&brew_functions::common::FunctionView> {
         self.functions.as_ref()
     }
 

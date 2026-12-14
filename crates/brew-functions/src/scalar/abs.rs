@@ -1,9 +1,9 @@
 #[cfg(test)]
 mod tests {
+    use crate::common::FunctionRegistry;
     use crate::scalar::register_all;
     use brew_common::LogicalType;
     use brew_common::Value;
-    use brew_expr::function::FunctionRegistry;
     use brew_vector::Vector;
     use brew_vector::{Data, Validity};
     #[test]

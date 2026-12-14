@@ -10,9 +10,9 @@ pub use brew_formats::file::work::positions;
 use brew_formats::file::work::{FileInput, FileScan, Slot};
 use brew_formats::file::{CSV, FileFormat, FormatKind, json_text};
 use brew_formats::hive;
-use brew_functions::FILE_ROW_NUMBER;
-use brew_functions::kernels::json::scan;
+use brew_functions::scalar::json::scan;
 use brew_storage::engine::{TableStorage, TxnContext};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::Given;
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,

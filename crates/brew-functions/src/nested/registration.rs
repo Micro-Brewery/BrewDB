@@ -1,7 +1,7 @@
 //! Instance assembly of nested definitions, with explicit capabilities supplied by their owners.
+use crate::common::{FunctionRegistry, ScalarFunctionFactory};
 use crate::nested::aggregate::ListAggregate;
 use brew_common::Result;
-use brew_expr::function::{FunctionRegistry, ScalarFunctionFactory};
 use std::sync::Arc;
 /// Whether a textual overload should be composed with a nested definition at assembly time.
 pub fn takes_text_overload(name: &str) -> bool {
@@ -43,7 +43,7 @@ pub fn register_with(
             }),
         )?;
     }
-    for &source in crate::nested::pgarray::SOURCES {
+    for &source in crate::nested::pg_array::SOURCES {
         let name = format!("__brew_pgproc_{source}");
         registry.register_scalar_factory(
             &[&name],
@@ -56,9 +56,9 @@ pub fn register_with(
     Ok(())
 }
 const SPECIAL: &[&str] = &[
-    crate::nested::pgarray::ARRAY_FILL,
-    crate::nested::pgarray::ARRAY_SUBSCRIPT,
-    crate::nested::pgarray::ARRAY_SLICE,
+    crate::nested::pg_array::ARRAY_FILL,
+    crate::nested::pg_array::ARRAY_SUBSCRIPT,
+    crate::nested::pg_array::ARRAY_SLICE,
     "list_aggr",
     "map",
     "map_from_entries",

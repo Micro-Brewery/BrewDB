@@ -56,17 +56,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn function_snapshot(&self) -> brew_functions::registry::FunctionSnapshot {
-        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).snapshot()
+    pub(crate) fn function_view(&self) -> brew_functions::common::FunctionView {
+        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).view()
     }
 
-    pub(crate) fn function_view(&self) -> brew_expr::function::FunctionView {
-        self.instance.functions.lock().unwrap_or_else(PoisonError::into_inner).expressions().view()
-    }
-
-    pub(crate) fn replacement_scans(
-        &self,
-    ) -> Vec<Arc<dyn brew_functions::table_function::ReplacementScan>> {
+    pub(crate) fn replacement_scans(&self) -> Vec<Arc<dyn brew_functions::table::ReplacementScan>> {
         self.instance.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
     pub(crate) fn bind_sql_statement(
@@ -76,11 +70,10 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_snapshot();
+        let snapshot = self.function_view();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
             .with_table_resolver(&state)
-            .with_functions(snapshot.expressions)
-            .with_table_functions(snapshot.tables)
+            .with_functions(snapshot)
             .with_replacement_scans(self.replacement_scans());
         brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
     }
@@ -91,11 +84,10 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_snapshot();
+        let snapshot = self.function_view();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
             .with_table_resolver(&state)
-            .with_functions(snapshot.expressions)
-            .with_table_functions(snapshot.tables)
+            .with_functions(snapshot)
             .with_replacement_scans(self.replacement_scans())
             .with_outlined(true);
         brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
@@ -120,9 +112,8 @@ impl Shared {
 
 #[derive(Debug)]
 pub(crate) struct DatabaseInstance {
-    pub(crate) functions: Mutex<brew_functions::registry::FunctionSet>,
-    pub(crate) replacement_scans:
-        Mutex<Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>>,
+    pub(crate) functions: Mutex<brew_functions::common::FunctionRegistry>,
+    pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_functions::table::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
     pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
     /// What every statement reads, under a lock whose readers write no line another thread does,
@@ -278,13 +269,13 @@ impl Database {
         }
         let mut registry =
             self.shared.instance.functions.lock().unwrap_or_else(PoisonError::into_inner);
-        let selected = registry.expressions().register_scalar(descriptor, function)?;
+        let selected = registry.register_scalar(descriptor, function)?;
         self.shared.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
         Ok(selected.id())
     }
     /// Capture a read-only function registry view.
     #[must_use]
-    pub fn functions(&self) -> brew_expr::function::FunctionView {
+    pub fn functions(&self) -> brew_functions::common::FunctionView {
         self.shared.function_view()
     }
 
@@ -294,12 +285,11 @@ impl Database {
     /// Rejects aliases or names already owned by a table function or table macro.
     pub fn register_table_function(
         &self,
-        function: Arc<dyn brew_functions::table_function::TableFunction>,
+        function: Arc<dyn brew_functions::table::TableFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         // Keep the extension alive until both guards drop. On a name conflict its
         // destructor may call back into the database to inspect other functions.
-        let registration =
-            brew_functions::table_function::TableRegistration::new(Arc::clone(&function))?;
+        let registration = brew_functions::table::TableRegistration::new(Arc::clone(&function))?;
         let state = self.shared.read();
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
@@ -318,10 +308,7 @@ impl Database {
     }
 
     /// Register a replacement-scan hook invoked for unresolved single-part table names.
-    pub fn register_replacement_scan(
-        &self,
-        hook: Arc<dyn brew_functions::table_function::ReplacementScan>,
-    ) {
+    pub fn register_replacement_scan(&self, hook: Arc<dyn brew_functions::table::ReplacementScan>) {
         self.shared
             .instance
             .replacement_scans
@@ -380,8 +367,8 @@ impl Database {
 
     /// Capture an immutable, lock-free snapshot of all registered table functions.
     #[must_use]
-    pub fn table_functions(&self) -> brew_functions::table_function::TableFunctionView {
-        self.shared.function_snapshot().tables
+    pub fn table_functions(&self) -> brew_functions::table::TableFunctionView {
+        self.shared.function_view().tables().clone()
     }
 
     /// An empty database with the default catalog and schema, held in memory.
@@ -408,7 +395,7 @@ impl Database {
     #[must_use]
     pub fn with_functions(
         config: Config,
-        functions: brew_functions::registry::FunctionSet,
+        functions: brew_functions::common::FunctionRegistry,
     ) -> Self {
         crate::ensure_runtime_registered();
         let memory = Memory::new(config.memory_limit());
@@ -514,7 +501,7 @@ impl Database {
     pub fn open_with_functions(
         path: &str,
         config: Config,
-        functions: brew_functions::registry::FunctionSet,
+        functions: brew_functions::common::FunctionRegistry,
     ) -> Result<Self> {
         crate::ensure_runtime_registered();
         if path.is_empty() || path == MEMORY {
@@ -725,9 +712,7 @@ mod tests {
 
     #[test]
     fn rejected_table_function_drops_outside_registry_lock() {
-        use brew_functions::table_function::{
-            TableFunction, TableFunctionArgs, TableFunctionBindData,
-        };
+        use brew_functions::table::{TableFunction, TableFunctionArgs, TableFunctionBindData};
         use brew_storage::table_scanner::{ScanRequest, TableScanner};
         use std::sync::Arc;
 

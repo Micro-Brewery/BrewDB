@@ -732,7 +732,8 @@ fn a_selective_conjunct_evaluates_later_like_on_its_survivors() {
 
 #[test]
 fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque() {
-    use brew_expr::function::{FunctionDescriptor, FunctionRegistry, ScalarFunction};
+    use brew_expr::function::{FunctionDescriptor, ScalarFunction};
+    use brew_functions::common::FunctionRegistry;
     use brew_logical_planner::{ConjunctionExpr, ConjunctionOp, FunctionExpr};
     use std::sync::{
         Arc,
@@ -750,7 +751,7 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
         ) -> brew_common::Result<Vector> {
             let brew_expr::function::ScalarFunctionArgs { arguments, rows, .. } = call;
             self.rows.fetch_add(rows, Ordering::Relaxed);
-            brew_functions::kernels::call("~~", arguments, &LogicalType::Boolean, None)
+            brew_functions::scalar::dispatch::call("~~", arguments, &LogicalType::Boolean, None)
         }
         fn handles_strict_nulls(&self) -> bool {
             true

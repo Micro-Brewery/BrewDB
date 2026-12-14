@@ -266,11 +266,10 @@ fn plan_builtin_with_visitor(
     // over one empty row. Give it a real input in the physical graph.
     if let Some(call) = plan.node(reference).function_scan()
         && matches!(
-            call.builtin,
+            call.execution,
             Some(
-                brew_functions::TableFunction::Unnest
-                    | brew_functions::TableFunction::JsonEach
-                    | brew_functions::TableFunction::JsonTree
+                brew_functions::table::TableExecution::ExpandList
+                    | brew_functions::table::TableExecution::JsonWalk { .. }
             )
         )
     {
@@ -282,7 +281,7 @@ fn plan_builtin_with_visitor(
                 input: reference,
                 index: call.index,
                 function: call.function,
-                builtin: call.builtin,
+                execution: call.execution,
                 args: call.args,
                 options: call.options,
                 settings: call.settings,

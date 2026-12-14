@@ -41,18 +41,14 @@ type Columns = [(&'static str, &'static str, String, String)];
 const SMALL_ENUM: &str = "ENUM('DUCK_DUCK_ENUM', 'GOOSE')";
 
 impl Binder<'_> {
-    /// The rows of a call to `test_vector_types`, or `None` if the call is to something else.
+    /// The rows of a call to `test_vector_types`.
     pub(crate) fn vector_types(
         &mut self,
         ast: &Ast,
-        called: &str,
         args: ast::Slice,
         alias: ast::StrRef,
         columns: ast::Slice,
-    ) -> Result<Option<(NodeRef, Scope)>> {
-        if !called.eq_ignore_ascii_case("test_vector_types") {
-            return Ok(None);
-        }
+    ) -> Result<(NodeRef, Scope)> {
         let written = ast.target_list(args).to_vec();
         let previous = std::mem::replace(&mut self.clause, "table function arguments");
         let types = self.vector_arguments(ast, &written);
@@ -92,7 +88,7 @@ impl Binder<'_> {
             let names: Vec<&str> = ast.name(columns).collect();
             scope.rename(&names, label)?;
         }
-        Ok(Some((node, scope)))
+        Ok((node, scope))
     }
 
     /// The types of the positional arguments, with `all_flat` checked and set aside, or the pin's

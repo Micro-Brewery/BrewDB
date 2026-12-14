@@ -1,6 +1,6 @@
 //! Literal-dependent JSON return typing, independent of a binder or catalog.
+use crate::common::FunctionBindArgs;
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_expr::function::FunctionBindArgs;
 
 pub fn json_path(
     name: &str,

@@ -140,6 +140,7 @@ fn alias_conflicts_are_atomic_and_catalog_uses_the_binding_snapshot() -> Result<
     for aliases in [
         &["fresh_alias", "CUSTOM_ECHO_ALIAS"][..],
         &["fresh_alias", "read_json_auto"],
+        &["fresh_alias", "QUERY_TABLE"],
         &["fresh_alias", "FRESH_ALIAS"],
     ] {
         assert!(
@@ -396,6 +397,10 @@ fn snapshot_includes_sql_only_declarations_and_shares_alias_identity() {
     for name in [
         "duckdb_settings",
         "pragma_table_info",
+        "query",
+        "query_table",
+        "test_all_types",
+        "test_vector_types",
         "UNNEST",
         "json_each",
         "glob",
@@ -432,4 +437,28 @@ fn textual_file_scan_uses_the_database_snapshot_without_opening_the_file() -> Re
     )?;
     assert_eq!(plan.bound_table_function(0).unwrap().request.columns, [2, 0]);
     Ok(())
+}
+
+#[test]
+fn registered_query_macros_expand_in_the_callers_scope() -> Result<()> {
+    let db = Database::new();
+    db.execute("CREATE TABLE local_source AS SELECT 42 AS x")?;
+    for sql in [
+        "SELECT x FROM query('SELECT x FROM local_source')",
+        "SELECT x FROM query_table('local_source')",
+    ] {
+        assert_eq!(db.query(sql)?.value_at(0, 0), brew::Value::Integer(42));
+    }
+    Ok(())
+}
+
+#[test]
+fn plan_restore_requires_the_reader_in_the_supplied_snapshot() {
+    let missing = brew_logical_planner::Plan::parse_with_table_functions(
+        "TableFunction read_parquet args=['absent.parquet'::VARCHAR] #0 [a::INTEGER]",
+        &brew_functions::builtin_table_function_view(),
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(missing.to_string().contains("missing reader read_parquet"));
 }

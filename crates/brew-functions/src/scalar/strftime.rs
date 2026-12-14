@@ -263,11 +263,11 @@ impl Format {
     pub fn write_in(&self, when: &Value, zone: Option<(i32, &'static str)>) -> Result<Value> {
         let (days, nanos_of_day) = match when {
             Value::Null => return Ok(Value::Null),
-            Value::Date(day) if crate::scalar::datetime::infinite_day(*day) => {
+            Value::Date(day) if crate::scalar::date_time::infinite_day(*day) => {
                 return Ok(Value::Varchar(when.to_string()));
             }
             Value::Timestamp(stamp) | Value::TimestampTz(stamp) | Value::TimestampNs(stamp)
-                if crate::scalar::datetime::infinite_stamp(*stamp) =>
+                if crate::scalar::date_time::infinite_stamp(*stamp) =>
             {
                 return Ok(Value::Varchar(
                     if *stamp > 0 { "infinity" } else { "-infinity" }.into(),
@@ -344,7 +344,7 @@ impl Moment {
             // year 5 is 0005 and the year 12345 is 12345.
             Spec::Year if (0..=9999).contains(&self.year) => write!(out, "{:04}", self.year),
             Spec::Year => write!(out, "{}", self.year),
-            Spec::IsoYear => write!(out, "{:04}", crate::scalar::datetime::iso_year_of(self.days)),
+            Spec::IsoYear => write!(out, "{:04}", crate::scalar::date_time::iso_year_of(self.days)),
             Spec::HourPadded => write!(out, "{:02}", self.hour),
             Spec::Hour => write!(out, "{}", self.hour),
             Spec::Hour12Padded => write!(out, "{twelve:02}"),
@@ -372,7 +372,7 @@ impl Moment {
             Spec::MondayWeek => {
                 write!(out, "{:02}", (day_of_year + 7 - (weekday + 6) % 7) / 7)
             }
-            Spec::IsoWeek => write!(out, "{:02}", crate::scalar::datetime::iso_week_of(self.days)),
+            Spec::IsoWeek => write!(out, "{:02}", crate::scalar::date_time::iso_week_of(self.days)),
         };
     }
 }

@@ -18,7 +18,7 @@ By `function_type`, as rows and as distinct names:
 | window | 13 | 13 |
 | table_macro | 4 | 4 |
 
-brewdb's table is 65 entries in `crates/brew-functions/src/signature.rs` lines 243 to 529: 59 scalar and 6 aggregate, plus 9 alias pairs in `ALIASES` at lines 1167 to 1198 and 5 table functions in `crates/brew-functions/src/table.rs` lines 34 to 45, one of which, `brew_strategies`, is not a DuckDB function at all. Zero window functions, zero macros, zero pragmas.
+brewdb's table is 65 entries in `crates/brew-functions/src/common/signature.rs` lines 243 to 529: 59 scalar and 6 aggregate, plus 9 alias pairs in `ALIASES` at lines 1167 to 1198 and 5 table functions in `crates/brew-functions/src/table/` at the time of the comparison, one of which, `brew_strategies`, is not a DuckDB function at all. Zero window functions, zero macros, zero pragmas.
 
 Unweighted, that is 65 of 1159, or 5.6 percent. That number is the one to publish and it is also the one that misleads most, for the reason in the next section.
 
@@ -96,7 +96,7 @@ Every one of those is a knob that a second dialect would want set differently, w
 
 The introspection table functions are the surface a tool sees, and brewdb answers none of them. The pinned binary has `duckdb_columns`, `duckdb_constraints`, `duckdb_databases`, `duckdb_dependencies`, `duckdb_extensions`, `duckdb_functions`, `duckdb_indexes`, `duckdb_keywords`, `duckdb_optimizers` at 44 rows, `duckdb_schemas`, `duckdb_secrets`, `duckdb_sequences`, `duckdb_settings`, `duckdb_tables`, `duckdb_types`, `duckdb_variables`, `duckdb_views`, `duckdb_dialects`, `duckdb_grammar_extensions` and about a dozen more, plus the whole `pragma_*` family and `information_schema`. `crates/brew-catalog/src/lib.rs` has none of them and mentions `information_schema` only in a doc comment about name resolution.
 
-This is the cheapest large win in the folder. The catalog data already exists in `crates/brew-catalog`, the table function mechanism already exists in `crates/brew-functions/src/table.rs`, and `brew_strategies` already proves a table function can be backed by an in memory list of rows. Answering `duckdb_functions()` also has a property nothing else here has: it makes the harness in document 09 able to compute its own denominator from our side as well as DuckDB's, which is what turns the coverage number from a spreadsheet into a query.
+This is the cheapest large win in the folder. The catalog data already exists in `crates/brew-catalog`, the table function mechanism already exists in `crates/brew-functions/src/table/`, and `brew_strategies` already proves a table function can be backed by an in memory list of rows. Answering `duckdb_functions()` also has a property nothing else here has: it makes the harness in document 09 able to compute its own denominator from our side as well as DuckDB's, which is what turns the coverage number from a spreadsheet into a query.
 
 ## 2.7 Extensions
 

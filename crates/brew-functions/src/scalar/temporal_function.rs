@@ -1,8 +1,7 @@
 //! Temporal definitions bind the session zone without retaining a planner or engine.
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{LogicalType, Result, SessionTimeZone};
-use brew_expr::function::{
-    FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::Vector;
 use std::sync::Arc;
 #[derive(Debug)]
@@ -18,7 +17,7 @@ struct TemporalFunction {
 }
 fn uses_session_zone(name: &str, signature: &Signature) -> bool {
     matches!(name, "timezone" | "make_timestamptz")
-        || crate::scalar::pgformat::formats(name)
+        || crate::scalar::pg_format::formats(name)
         || signature.returns == LogicalType::TimestampTz
         || signature.arguments.contains(&LogicalType::TimestampTz)
 }
@@ -93,7 +92,7 @@ impl ScalarFunctionFactory for TemporalDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::function::ScalarBindContext<'_>,
+        context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC and non-zoned DATE/TIMESTAMP calls are value-only specializations and share the signature cache.
         if context.session.session_time_zone().is_utc() || !uses_session_zone(self.name, signature)

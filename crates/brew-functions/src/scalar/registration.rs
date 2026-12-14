@@ -1,7 +1,7 @@
 //! Assembly of canonical scalar families and their aliases.
+use crate::common::FunctionRegistry;
 use crate::scalar::functions::Factory;
 use brew_common::Result;
-use brew_expr::function::FunctionRegistry;
 use std::sync::Arc;
 
 /// Assemble builtin scalar families; each definition owns its signature and batch implementation.
@@ -13,8 +13,8 @@ pub fn register_with_text(
     registry: &mut FunctionRegistry,
     mut text: impl FnMut(
         &'static str,
-        Arc<dyn brew_expr::function::ScalarFunctionFactory>,
-    ) -> Option<Arc<dyn brew_expr::function::ScalarFunctionFactory>>,
+        Arc<dyn crate::common::ScalarFunctionFactory>,
+    ) -> Option<Arc<dyn crate::common::ScalarFunctionFactory>>,
 ) -> Result<()> {
     crate::scalar::advisory::register_all(registry)?;
     crate::scalar::sleep::register_all(registry)?;
@@ -22,7 +22,7 @@ pub fn register_with_text(
     crate::scalar::random::register_all(registry)?;
     for definition in crate::scalar::signature::definitions() {
         let numeric = Factory { name: Arc::from(definition.name) };
-        let implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory> =
+        let implementation: Arc<dyn crate::common::ScalarFunctionFactory> =
             if matches!(definition.name, "+" | "-" | "*" | "/" | "isinf" | "isfinite") {
                 Arc::new(crate::scalar::overload::NumericOrTemporal {
                     numeric,
@@ -64,7 +64,7 @@ pub fn register_with_text(
             Arc::new(Factory { name: Arc::from(name.as_str()) }),
         )?;
     }
-    for src in crate::scalar::pgmath::SOURCES.iter().chain(crate::scalar::pgcodec::SOURCES) {
+    for src in crate::scalar::pg_math::SOURCES.iter().chain(crate::scalar::pg_codec::SOURCES) {
         let name = format!("__brew_pgproc_{src}");
         registry.register_scalar_factory(
             &[&name],
@@ -100,7 +100,7 @@ pub fn register_with_text(
             Arc::new(crate::scalar::context::ContextDefinition { name }),
         )?;
     }
-    use crate::scalar::pgregexp::Function;
+    use crate::scalar::pg_regexp::Function;
     for function in [
         Function::Match,
         Function::Like,
@@ -136,12 +136,12 @@ pub fn register_with_text(
         )?;
     }
     for name in [
-        crate::scalar::pgjson::KERNEL,
-        crate::scalar::pgjsonbsubs::KERNEL,
-        crate::scalar::pgjsonbuild::LEAF,
-        crate::scalar::pgjsonbuild::TIME,
-        crate::scalar::pgjsonbuild::ARRAY,
-        crate::scalar::pgjsonbuild::RECORD,
+        crate::scalar::pg_json::KERNEL,
+        crate::scalar::pg_jsonb_subscript::KERNEL,
+        crate::scalar::pg_json_build::LEAF,
+        crate::scalar::pg_json_build::TIME,
+        crate::scalar::pg_json_build::ARRAY,
+        crate::scalar::pg_json_build::RECORD,
     ] {
         register_definition(
             registry,
@@ -150,23 +150,23 @@ pub fn register_with_text(
         )?;
     }
     let sources: [(&[&'static str], &[&str], crate::scalar::pg_function::Evaluate); 6] = [
-        (crate::scalar::pgdatetime::SOURCES, &[], crate::scalar::pgdatetime::call),
+        (crate::scalar::pg_date_time::SOURCES, &[], crate::scalar::pg_date_time::call),
         (
-            crate::scalar::pgstring::SOURCES,
-            crate::scalar::pgstring::NULLS,
-            crate::scalar::pgstring::call,
+            crate::scalar::pg_string::SOURCES,
+            crate::scalar::pg_string::NULLS,
+            crate::scalar::pg_string::call,
         ),
-        (crate::scalar::pgnormalize::SOURCES, &[], crate::scalar::pgnormalize::call),
-        (crate::scalar::pgunicode::SOURCES, &[], crate::scalar::pgunicode::call),
+        (crate::scalar::pg_normalize::SOURCES, &[], crate::scalar::pg_normalize::call),
+        (crate::scalar::pg_unicode::SOURCES, &[], crate::scalar::pg_unicode::call),
         (
-            crate::scalar::pgjsonbuild::SOURCES,
-            crate::scalar::pgjsonbuild::NULLS,
-            crate::scalar::pgjsonbuild::call,
+            crate::scalar::pg_json_build::SOURCES,
+            crate::scalar::pg_json_build::NULLS,
+            crate::scalar::pg_json_build::call,
         ),
         (
-            crate::scalar::pgjsonfuncs::SOURCES,
-            crate::scalar::pgjsonfuncs::NULLS,
-            crate::scalar::pgjsonfuncs::call,
+            crate::scalar::pg_json_functions::SOURCES,
+            crate::scalar::pg_json_functions::NULLS,
+            crate::scalar::pg_json_functions::call,
         ),
     ];
     for (sources, nulls, evaluate) in sources {
@@ -188,7 +188,7 @@ pub fn register_with_text(
 }
 
 /// A local binding environment for callers using the standalone binder without engine assembly.
-pub fn context_functions() -> Result<brew_expr::function::FunctionView> {
+pub fn context_functions() -> Result<crate::common::FunctionView> {
     let mut registry = FunctionRegistry::default();
     crate::scalar::advisory::register_all(&mut registry)?;
     crate::scalar::sleep::register_all(&mut registry)?;
@@ -200,7 +200,7 @@ pub fn context_functions() -> Result<brew_expr::function::FunctionView> {
 fn register_definition(
     registry: &mut FunctionRegistry,
     name: &str,
-    implementation: Arc<dyn brew_expr::function::ScalarFunctionFactory>,
+    implementation: Arc<dyn crate::common::ScalarFunctionFactory>,
 ) -> Result<()> {
     registry.register_scalar_definition(
         name,

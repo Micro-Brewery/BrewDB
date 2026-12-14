@@ -1,8 +1,7 @@
 //! Context scalars with no catalog/plan dependency; stable session reads stay folded by the binder.
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, Value};
-use brew_expr::function::{
-    FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::Vector;
 use std::sync::Arc;
 #[derive(Debug)]
@@ -50,7 +49,7 @@ impl ScalarFunctionFactory for ContextDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        _context: brew_expr::function::ScalarBindContext<'_>,
+        _context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         Ok((self.name == "sleep_ms").then(|| self.selected(signature)))
     }

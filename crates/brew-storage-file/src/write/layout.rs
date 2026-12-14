@@ -327,7 +327,7 @@ fn file_name(pattern: &[NamePiece], number: usize, copy: &WritePlan) -> Result<S
                     .random
                     .as_ref()
                     .ok_or_else(|| Error::internal("COPY requires its connection random source"))?;
-                let drawn = brew_functions::kernels::drawn(random, kind, 1)?;
+                let drawn = brew_functions::scalar::random::drawn(random, kind, 1)?;
                 let text =
                     cast_in_time_zone(&drawn, &LogicalType::Varchar, false, Some(copy.zone))?;
                 if let Value::Varchar(rendered) = text.try_value_at(0)? {

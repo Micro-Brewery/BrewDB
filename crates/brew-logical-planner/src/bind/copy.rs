@@ -4,9 +4,7 @@ use std::sync::Arc;
 
 use brew_catalog::Catalog;
 use brew_common::{Error, Field, LogicalType, Result, Session};
-use brew_functions::table_function::{
-    TableFunctionBindContext, WriteBindArgs, WriteOption, Written,
-};
+use brew_functions::table::{TableFunctionBindContext, WriteBindArgs, WriteOption, Written};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
 use brew_storage::engine::TableStorage;

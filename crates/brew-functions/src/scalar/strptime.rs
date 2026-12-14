@@ -647,7 +647,7 @@ impl Parsed {
             .and_then(|stamp| stamp.checked_add(self.seconds() * 1_000_000))
             .and_then(|stamp| stamp.checked_add((self.nanos + 500) / 1_000));
         match micros {
-            Some(stamp) if !crate::scalar::datetime::infinite_stamp(stamp) => Ok(Some(stamp)),
+            Some(stamp) if !crate::scalar::date_time::infinite_stamp(stamp) => Ok(Some(stamp)),
             _ if strict => Err(Error::conversion("Date and time not in timestamp range")),
             _ => Ok(None),
         }
@@ -675,7 +675,7 @@ impl Parsed {
             };
         };
         match stamp.checked_add(self.seconds() * 1_000_000_000 + self.nanos) {
-            Some(stamp) if !strict && crate::scalar::datetime::infinite_stamp(stamp) => Ok(None),
+            Some(stamp) if !strict && crate::scalar::date_time::infinite_stamp(stamp) => Ok(None),
             Some(stamp) => Ok(Some(stamp)),
             None if strict => {
                 Err(Error::conversion("Overflow exception in date/time -> timestamp_ns conversion"))

@@ -6,12 +6,12 @@
 //! boolean is `true` or `false`, a number is its output text, a date and a timestamp are strings
 //! in the form of ISO 8601, a `json` or a `jsonb` value is its text, an array is a JSON array of
 //! its elements and a row is a JSON object of its fields. Any other value is the string of its
-//! output text. The kernels of `brew_functions::kernels::pgjsonbuild` write each category, and the kernel of
+//! output text. The kernels of `brew_functions::scalar::pg_json_build` write each category, and the kernel of
 //! the function puts the pieces together.
 
 use crate::plan::{ColumnBinding, ExprRef, FunctionExpr, LambdaExpr, LambdaParamExpr};
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
-use brew_functions::kernels::pgjsonbuild::{ARRAY, LEAF, RECORD, TIME};
+use brew_functions::scalar::pg_json_build::{ARRAY, LEAF, RECORD, TIME};
 
 use crate::bind::binder::Binder;
 use crate::bind::pgcalls::exact_oid;

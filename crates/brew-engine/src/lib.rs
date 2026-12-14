@@ -14,6 +14,7 @@ mod execution;
 mod export;
 mod foreign;
 mod functions;
+pub use functions::builtin_functions;
 mod journal;
 mod mirror;
 mod ordered;

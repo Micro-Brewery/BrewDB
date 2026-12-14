@@ -66,7 +66,7 @@ pub fn value(
     returns: &LogicalType,
     aggregate: Option<&dyn ListAggregate>,
 ) -> Result<Value> {
-    if let Some(value) = crate::nested::pgarray::call(name, args, returns)? {
+    if let Some(value) = crate::nested::pg_array::call(name, args, returns)? {
         return Ok(value);
     }
     if let Some(value) = variant::call(name, args)? {

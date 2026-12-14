@@ -16,10 +16,10 @@ use brew_common::{
     Error, FunctionRules, LogicalType, RegexRules, Result, SetFunctions, SqlState, Subscripts,
     Value,
 };
-use brew_functions::kernels::pgarray;
-use brew_functions::kernels::pgjson::JsonSet;
-use brew_functions::kernels::pgjsonbsubs;
-use brew_functions::kernels::pgregexp::{self, Function};
+use brew_functions::nested::pg_array;
+use brew_functions::scalar::pg_json::JsonSet;
+use brew_functions::scalar::pg_jsonb_subscript;
+use brew_functions::scalar::pg_regexp::{self, Function};
 use brew_parser::ast::{BinaryOp, LiteralKind, UnaryOp};
 use brew_parser::{Ast, ast, deparse};
 use brew_pgtypes::keywords::quote_identifier;
@@ -173,7 +173,7 @@ pub(crate) fn rows_function(written: &str) -> bool {
             proc.kind == b'f'
                 && proc.retset
                 && matches!(proc.lang, b'i' | b'c')
-                && brew_functions::kernels::pgproc::rows_of(proc.src).is_some()
+                && brew_functions::scalar::pg_proc::rows_of(proc.src).is_some()
         })
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn kernel_function(written: &str) -> bool {
     let kernel = |proc: &brew_pgtypes::Proc| {
         proc.kind == b'f'
             && matches!(proc.lang, b'i' | b'c')
-            && brew_functions::kernels::pgproc::has(proc.src)
+            && brew_functions::scalar::pg_proc::has(proc.src)
     };
     let body = |proc: &brew_pgtypes::Proc| {
         proc.kind == b'f' && proc.lang == b's' && proc.src != "see system_functions.sql"
@@ -652,7 +652,7 @@ impl Binder<'_> {
                 },
             };
             if !how.names.is_empty()
-                || !brew_functions::kernels::pgproc::has(proc.src)
+                || !brew_functions::scalar::pg_proc::has(proc.src)
                 || !matches!(proc.lang, b'i' | b'c')
             {
                 return Ok(None);
@@ -664,7 +664,7 @@ impl Binder<'_> {
                 args.push(self.argument_as(ast, arguments[index], bound[index], &ty)?);
             }
             // A kernel that builds a `json` value takes the JSON text of each value instead.
-            let datums = brew_functions::kernels::pgproc::datums(proc.src);
+            let datums = brew_functions::scalar::pg_proc::datums(proc.src);
             let keys = datums && proc.src.ends_with("_build_object");
             let mut texts = Vec::with_capacity(candidate.variadic);
             for (at, &value) in bound[fixed..].iter().enumerate() {
@@ -709,7 +709,7 @@ impl Binder<'_> {
         let Some(returns) = brew_pgtypes::logical_type(generic.result) else { return Ok(None) };
         // A kernel that builds a `json` value takes the JSON text of each argument that can be of
         // any type.
-        if brew_functions::kernels::pgproc::datums(proc.src) && candidate.args.len() == bound.len()
+        if brew_functions::scalar::pg_proc::datums(proc.src) && candidate.args.len() == bound.len()
         {
             let mut args = Vec::with_capacity(bound.len());
             for (at, &declared) in candidate.args.iter().enumerate() {
@@ -725,7 +725,7 @@ impl Binder<'_> {
         // of the series of the engine, so it binds only as the argument of the unnest of a select
         // list or of `FROM`.
         let array =
-            proc.retset.then(|| brew_functions::kernels::pgproc::rows_of(proc.src)).flatten();
+            proc.retset.then(|| brew_functions::scalar::pg_proc::rows_of(proc.src)).flatten();
         let engine = proc.retset && array.is_none() && ENGINE_SERIES.contains(&proc.src);
         if (array.is_some() || engine) && !self.in_unnest {
             return Err(self.misplaced_set_function());
@@ -735,7 +735,7 @@ impl Binder<'_> {
         }
         let rows = array;
         let kernel = matches!(proc.lang, b'i' | b'c')
-            && (brew_functions::kernels::pgproc::has(proc.src) || rows.is_some());
+            && (brew_functions::scalar::pg_proc::has(proc.src) || rows.is_some());
         let body = match proc.lang {
             b's' if proc.src != "see system_functions.sql" => {
                 let src = proc.src;
@@ -804,7 +804,7 @@ impl Binder<'_> {
         }
         // A kernel that writes the elements of its array takes them as text, by the output
         // function of their type.
-        if brew_functions::kernels::pgproc::outputs(proc.src)
+        if brew_functions::scalar::pg_proc::outputs(proc.src)
             && let Some(array) = cast.first_mut()
         {
             *array = self.output_texts(*array)?;
@@ -813,7 +813,7 @@ impl Binder<'_> {
             let list = LogicalType::List(Box::new(returns));
             return Ok(Some(self.pgproc_kernel(array, &cast, list)?));
         }
-        if brew_functions::kernels::pgproc::collated(proc.src) {
+        if brew_functions::scalar::pg_proc::collated(proc.src) {
             let oid = self.call_collation(&cast, &format!("{}() function", proc.src))?;
             cast.push(self.add_constant(Value::BigInt(i64::from(oid))));
         }
@@ -892,7 +892,7 @@ impl Binder<'_> {
         args: &[ExprRef],
         returns: LogicalType,
     ) -> Result<ExprRef> {
-        let spelling = format!("{}{src}", brew_functions::kernels::pgproc::PREFIX);
+        let spelling = format!("{}{src}", brew_functions::scalar::pg_proc::PREFIX);
         let signature = brew_expr::function::Signature {
             arguments: args.iter().map(|&arg| self.plan().expr_type(arg).clone()).collect(),
             returns: returns.clone(),
@@ -904,7 +904,7 @@ impl Binder<'_> {
                 functions.bind_scoped_scalar(
                     &spelling,
                     &signature,
-                    brew_expr::function::ScalarBindContext {
+                    brew_functions::common::ScalarBindContext {
                         session: self.session,
                         sequence: None,
                     },
@@ -946,7 +946,7 @@ impl Binder<'_> {
         };
         let Some(proc) = operator.proc() else { return Ok(None) };
         let polymorphic = operator.args.iter().any(|&oid| brew_pgtypes::is_polymorphic(oid));
-        if !(polymorphic || brew_functions::kernels::pgproc::operator(proc.src)) {
+        if !(polymorphic || brew_functions::scalar::pg_proc::operator(proc.src)) {
             return Ok(None);
         }
         self.operator_kernel(ast, operator, &oids, written, bound)
@@ -1079,7 +1079,7 @@ impl Binder<'_> {
         bound: &[ExprRef],
     ) -> Result<Option<ExprRef>> {
         let Some(proc) = operator.proc() else { return Ok(None) };
-        if !matches!(proc.lang, b'i' | b'c') || !brew_functions::kernels::pgproc::has(proc.src) {
+        if !matches!(proc.lang, b'i' | b'c') || !brew_functions::scalar::pg_proc::has(proc.src) {
             return Ok(None);
         }
         let generic = brew_pgtypes::enforce_generic_types(oids, operator.args, operator.result)
@@ -1352,8 +1352,8 @@ impl Binder<'_> {
         bound: &[ExprRef],
     ) -> Result<Option<ExprRef>> {
         let name = match bound.len() {
-            2 if same_name(written, "array_extract") => pgarray::ARRAY_SUBSCRIPT,
-            3 if same_name(written, "array_slice") => pgarray::ARRAY_SLICE,
+            2 if same_name(written, "array_extract") => pg_array::ARRAY_SUBSCRIPT,
+            3 if same_name(written, "array_slice") => pg_array::ARRAY_SLICE,
             _ => return Ok(None),
         };
         let target = self.plan().expr_type(bound[0]).clone();
@@ -1367,7 +1367,7 @@ impl Binder<'_> {
             return Ok(None);
         };
         let returns = match name {
-            pgarray::ARRAY_SUBSCRIPT => (**element).clone(),
+            pg_array::ARRAY_SUBSCRIPT => (**element).clone(),
             _ => target.clone(),
         };
         let mut args = vec![bound[0]];
@@ -1534,7 +1534,7 @@ impl Binder<'_> {
         };
         let path = self.call("list_value", keys)?;
         let array = self.add_constant(Value::Boolean(array));
-        let name = self.plan_mut().intern(pgjsonbsubs::KERNEL);
+        let name = self.plan_mut().intern(pg_jsonb_subscript::KERNEL);
         let args = self.plan_mut().add_expr_list(&[container, path, value, array]);
         Ok(self.add_expression(FunctionExpr { name, args }, LogicalType::Jsonb))
     }
@@ -1645,7 +1645,7 @@ impl Binder<'_> {
         let stack_depth = self.add_constant(stack_depth);
         let (kernel, returns) = match valid {
             true => ("__brew_pg_input_valid", LogicalType::Boolean),
-            false => ("__brew_pg_input_error", brew_functions::kernels::pginput::error_type()),
+            false => ("__brew_pg_input_error", brew_functions::scalar::pg_input::error_type()),
         };
         let name = self.plan_mut().intern(kernel);
         let args = [text, type_name, date_style, interval_style, stack_depth];
@@ -1673,7 +1673,7 @@ impl Binder<'_> {
         }
         let document = self.cast_to(bound, &set.document());
         let called = self.add_constant(Value::Varchar(set.name().to_owned()));
-        let name = self.plan_mut().intern(brew_functions::kernels::pgjson::KERNEL);
+        let name = self.plan_mut().intern(brew_functions::scalar::pg_json::KERNEL);
         let args = self.plan_mut().add_expr_list(&[document, called]);
         Ok(self.add_expression(
             FunctionExpr { name, args },
@@ -1827,7 +1827,7 @@ impl Binder<'_> {
             let ty = if at == 0 { returns.clone() } else { LogicalType::Integer };
             cast.push(self.argument_as(ast, arguments[at], argument, &ty)?);
         }
-        let name = self.plan_mut().intern(brew_functions::kernels::PG_SUBSTR);
+        let name = self.plan_mut().intern(brew_functions::scalar::text::PG_SUBSTR);
         let args = self.plan_mut().add_expr_list(&cast);
         Ok(Some(self.add_expression(FunctionExpr { name, args }, returns)))
     }
@@ -1910,7 +1910,7 @@ impl Binder<'_> {
             cast.push(self.argument_as(ast, arguments[at], bound[at], &dimensions)?);
         }
         let returns = LogicalType::List(Box::new(element));
-        self.selected_call(pgarray::ARRAY_FILL, &cast, returns).map(Some)
+        self.selected_call(pg_array::ARRAY_FILL, &cast, returns).map(Some)
     }
 
     /// The argument `bound`, written as `written`, as a `ty`. A string literal is read by the input
@@ -1965,7 +1965,7 @@ impl Binder<'_> {
     fn similar_escape(&mut self, pattern: ExprRef, escape: ExprRef) -> ExprRef {
         let arguments =
             [pattern, escape].map(|argument| self.cast_to(argument, &LogicalType::Varchar));
-        let name = self.plan_mut().intern(pgregexp::SIMILAR_ESCAPE);
+        let name = self.plan_mut().intern(pg_regexp::SIMILAR_ESCAPE);
         let args = self.plan_mut().add_expr_list(&arguments);
         self.add_expression(FunctionExpr { name, args }, LogicalType::Varchar)
     }

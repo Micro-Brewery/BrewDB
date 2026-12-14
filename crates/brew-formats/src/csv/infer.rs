@@ -49,8 +49,8 @@
 
 use brew_common::{LogicalType, Value};
 use brew_functions::common::{cast_value, plain_timestamp};
-use brew_functions::kernels::strftime::Format;
-use brew_functions::kernels::strptime::{fits_strictly, try_date, try_timestamp};
+use brew_functions::scalar::strftime::Format;
+use brew_functions::scalar::strptime::{fits_strictly, try_date, try_timestamp};
 
 /// The types tried, in the order they are tried. `VARCHAR` is the bottom and is not in here because
 /// it never fails.

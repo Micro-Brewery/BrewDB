@@ -16,7 +16,7 @@ pub struct TableFunction {
     /// Canonical lowercase function name token.
     pub function: StrRef,
     /// Implementation chosen at binding.
-    pub builtin: brew_functions::TableFunction,
+    pub execution: brew_functions::table::TableExecution,
     /// Human-readable function name for EXPLAIN and diagnostics.
     pub function_name: String,
     /// Positional argument expressions slice.
@@ -43,7 +43,7 @@ pub struct LateralFunction {
     /// Canonical lowercase function name token.
     pub function: StrRef,
     /// Implementation chosen at binding.
-    pub builtin: brew_functions::TableFunction,
+    pub execution: brew_functions::table::TableExecution,
     /// Human-readable function name for EXPLAIN.
     pub function_name: String,
     /// Positional argument expressions slice.

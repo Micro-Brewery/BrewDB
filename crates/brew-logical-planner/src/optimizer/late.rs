@@ -51,7 +51,7 @@
 
 use crate::plan as logical;
 use brew_common::{Field, LogicalType, Result, Value};
-use brew_functions::FILE_ROW_NUMBER;
+use brew_storage::format::FILE_ROW_NUMBER;
 use std::collections::{HashMap, HashSet};
 
 use crate::plan::{
@@ -898,7 +898,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     // A column after the ordinality would take its place as the last.
     let logical::TableFunction {
         index,
-        builtin: Some(brew_functions::TableFunction::ReadParquet),
+        execution: Some(brew_functions::table::TableExecution::Storage { row_fetch: true }),
         function: _,
         args,
         options,
@@ -994,7 +994,18 @@ mod tests {
 
     use super::defer;
 
-    /// A wide `read_parquet` with a top N over it, in the shape a view expansion leaves.
+    #[derive(Debug)]
+    struct WideReader;
+    impl brew_functions::table::TableFunction for WideReader {
+        fn name(&self) -> &str {
+            "wide_reader"
+        }
+        fn declaration(&self) -> Option<brew_functions::table::TableDeclaration> {
+            use brew_functions::table::{TableDeclaration, TableExecution};
+            Some(TableDeclaration::new("wide_reader", TableExecution::Storage { row_fetch: true }))
+        }
+    }
+    /// A wide `wide_reader` with a top N over it, in the shape a view expansion leaves.
     ///
     /// `columns` names the file's columns and `keys` is what the top N orders by, written as the
     /// sort key text a dump uses.
@@ -1012,7 +1023,7 @@ mod tests {
             .collect();
         format!(
             "Project #9 [{}]\n  TopN 10 offset 0 [{keys}]\n    Project #3 [{}]\n{extra}      \
-             TableFunction read_parquet args=['hits.parquet'::VARCHAR] #1 [{}]\n",
+             TableFunction wide_reader args=['hits.parquet'::VARCHAR] #1 [{}]\n",
             above.join(", "),
             project.join(", "),
             schema.join(", ")
@@ -1021,8 +1032,10 @@ mod tests {
 
     /// What the plan a text prints looks like once the pass has run over it.
     fn deferred(text: &str) -> String {
-        let mut plan =
-            Plan::parse(text).unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
+        let mut registry = brew_functions::common::FunctionRegistry::default();
+        registry.register_table_definition(std::sync::Arc::new(WideReader)).unwrap();
+        let mut plan = Plan::parse_using(text, registry.view().tables())
+            .unwrap_or_else(|error| panic!("{text} did not parse: {error}"));
         defer(&mut plan);
         plan.validate().unwrap_or_else(|error| panic!("{text} did not stay valid: {error}"));
         plan.to_string()
@@ -1094,7 +1107,7 @@ mod tests {
     #[test]
     fn a_top_n_over_a_base_table_fetches_wide_rows_after_the_limit() {
         let text = wide(&TEN, "#3.0::INTEGER ASC NULLS LAST", "").replace(
-            "TableFunction read_parquet args=['hits.parquet'::VARCHAR] #1",
+            "TableFunction wide_reader args=['hits.parquet'::VARCHAR] #1",
             "TableScan memory.main.t AS t #1",
         );
         let out = deferred(&text);

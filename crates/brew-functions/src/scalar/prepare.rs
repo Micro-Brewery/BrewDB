@@ -30,7 +30,7 @@
 use brew_common::Value;
 
 use crate::scalar::string as scalar;
-use crate::scalar::{pgregexp, regexp};
+use crate::scalar::{pg_regexp, regexp};
 
 /// A scalar call with whatever does not change from chunk to chunk already worked out.
 ///
@@ -58,7 +58,7 @@ pub enum Hoisted {
     /// four hundred is a regular expression.
     Regexp(Box<regexp::Call>),
     /// A compiled regular expression of a PostgreSQL session, with its flags read.
-    PgRegexp(Box<pgregexp::Call>),
+    PgRegexp(Box<pg_regexp::Call>),
 }
 
 impl Recipe {
@@ -123,7 +123,7 @@ impl Hoisted {
         }
     }
 
-    pub fn pg_regexp(&self) -> Option<&pgregexp::Call> {
+    pub fn pg_regexp(&self) -> Option<&pg_regexp::Call> {
         match self {
             Self::PgRegexp(call) => Some(call),
             _ => None,

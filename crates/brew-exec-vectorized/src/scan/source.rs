@@ -19,8 +19,8 @@ use brew_common::metrics::Counters;
 use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::stage::{self, Stage};
 use brew_common::{Error, Field, LogicalType, PlanErrors, Result, Session, Value};
-use brew_functions::table_functions::{SeriesBindData, SeriesTableScanner};
-use brew_functions::{FILE_ROW_NUMBER, TableFunction};
+use brew_functions::table::SeriesSpec;
+use brew_functions::table::{SeriesBindData, SeriesTableScanner};
 use brew_logical_planner::{
     CastExpr, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr, ConjunctionOp, ConstantExpr,
     ExprRef, FunctionExpr, NodeRef, Plan, Slice,
@@ -32,6 +32,7 @@ use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::RowAccess;
 use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{ColumnarSnapshot, RunProjectionScanner};
 use brew_storage::table_scanner::{
@@ -4156,7 +4157,7 @@ const RUN: u64 = 16 * VECTOR_SIZE as u64;
 impl Series {
     pub(crate) fn new(
         plan: &Plan,
-        function: TableFunction,
+        function: SeriesSpec,
         args: &[ExprRef],
         columns: Slice,
         session: &Session,
@@ -4367,11 +4368,7 @@ impl ScanCursor for FileScanCursor<'_> {
 /// The binder already refused anything that is not a constant string and already expanded whatever
 /// patterns there were, so a failure here is a plan that was built wrong rather than a statement
 /// somebody wrote wrong, and it says so.
-pub(crate) fn file_arguments(
-    plan: &Plan,
-    args: Slice,
-    function: TableFunction,
-) -> Result<Vec<String>> {
+pub(crate) fn file_arguments(plan: &Plan, args: Slice, function: &str) -> Result<Vec<String>> {
     let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
     let source = Schema::empty();
     let one = Chunk::with_rows(Vec::new(), 1)?;
@@ -4383,7 +4380,7 @@ pub(crate) fn file_arguments(
             other => {
                 return Err(Error::internal(format!(
                     "{}() bound with {other:?} rather than constant file names",
-                    function.name()
+                    function
                 )));
             }
         }
@@ -4420,7 +4417,7 @@ mod tests {
 
     use brew_common::metrics::Counters;
     use brew_common::{Field, LogicalType, Value};
-    use brew_functions::TableFunction;
+
     use brew_logical_planner::{ColumnBinding, Plan};
     use brew_pipeline::Progress;
     use brew_storage::Blocked;
@@ -4438,7 +4435,7 @@ mod tests {
     fn series(start: i64, step: i64, rows: u64) -> Series {
         let values = [start, start + step * rows as i64, step].map(Value::BigInt);
         let bound = super::SeriesBindData::evaluated(
-            TableFunction::Range,
+            brew_functions::table::SeriesSpec { name: "range", inclusive: false },
             LogicalType::BigInt,
             values.into_iter(),
             Default::default(),
@@ -4840,7 +4837,7 @@ mod tests {
         );
         let plan = Plan::parse(&text).expect("the plan text round trips");
         let call = plan.node(plan.root()).function_scan().unwrap();
-        let paths = super::file_arguments(&plan, call.args, TableFunction::ReadParquet).unwrap();
+        let paths = super::file_arguments(&plan, call.args, "read_parquet").unwrap();
         let storage = brew_storage_file::scan::FileTableStorage::bind(
             &brew_formats::file::PARQUET,
             "read_parquet",

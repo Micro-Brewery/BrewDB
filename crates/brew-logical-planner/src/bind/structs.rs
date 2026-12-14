@@ -532,7 +532,7 @@ impl Binder<'_> {
     /// `struct_indexof`, and `list_zip` with its spelling `array_zip`, or `None` for any other call.
     ///
     /// Each answers a type made out of the fields of its arguments, so the type is worked out here
-    /// and the kernel in `brew_functions::kernels::structs` puts the values where the type says they go.
+    /// and the kernel in `brew_functions::nested::structs` puts the values where the type says they go.
     pub(crate) fn struct_call(
         &mut self,
         written: &str,

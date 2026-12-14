@@ -471,10 +471,11 @@ fn the_planner_gets_the_share_a_pattern_an_equality_or_a_range_keeps_off_a_sampl
     let column = stripes.column("w").expect("the file has that column");
     let eval_fn = |function: &str, pattern: &str| {
         let pat = Value::Varchar(pattern.to_owned());
-        let recipe = brew_functions::kernels::Recipe::new(function, &[None, Some(pat.clone())]);
+        let recipe =
+            brew_functions::scalar::prepare::Recipe::new(function, &[None, Some(pat.clone())]);
         move |values: &Vector| {
             let pat_vec = Vector::constant(LogicalType::Varchar, pat.clone(), values.len());
-            let passed = brew_functions::kernels::call_prepared(
+            let passed = brew_functions::scalar::dispatch::call_prepared(
                 &recipe,
                 &[values, &pat_vec],
                 &LogicalType::Boolean,
@@ -4956,8 +4957,9 @@ fn character_lengths_with_nulls_are_counted_without_keeping_the_dictionary_block
         .with_validity(Validity::from_run(&valid));
 
     let resting = dictionary.footprint();
-    let lens = brew_functions::kernels::call("length", &[&rows], &LogicalType::BigInt, None)
-        .expect("length reads");
+    let lens =
+        brew_functions::scalar::dispatch::call("length", &[&rows], &LogicalType::BigInt, None)
+            .expect("length reads");
     let counted = dictionary.footprint() - resting;
     let blocks = dictionary.len().div_ceil(TEXT_PAYLOAD_VALUES);
     assert!(
@@ -5023,14 +5025,15 @@ fn string_kernels_read_a_stored_dictionary_without_keeping_its_blocks() {
     // reading every value this often makes worth building. A block is tens of bytes a value.
     let resting = starved.footprint();
     let ends = spellings.len() * size_of::<u32>();
-    let lowered = brew_functions::kernels::call("lower", &[&rows], &LogicalType::Varchar, None)
-        .expect("lower reads");
+    let lowered =
+        brew_functions::scalar::dispatch::call("lower", &[&rows], &LogicalType::Varchar, None)
+            .expect("lower reads");
     assert_eq!(answers(&lowered), expected(&|text| text.to_lowercase()), "lower");
     assert!(starved.footprint() <= resting + ends, "lower kept a block it read");
 
     let start = Vector::constant(LogicalType::BigInt, Value::BigInt(3), rows.len());
     let length = Vector::constant(LogicalType::BigInt, Value::BigInt(9), rows.len());
-    let cut = brew_functions::kernels::call(
+    let cut = brew_functions::scalar::dispatch::call(
         "substring",
         &[&rows, &start, &length],
         &LogicalType::Varchar,
@@ -5043,16 +5046,18 @@ fn string_kernels_read_a_stored_dictionary_without_keeping_its_blocks() {
 
     // Every block has been read twice now and dropped the second time as well, which is a
     // column's worth dropped for want of a budget, so the next visit keeps what it reads.
-    let raised = brew_functions::kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
-        .expect("upper reads");
+    let raised =
+        brew_functions::scalar::dispatch::call("upper", &[&rows], &LogicalType::Varchar, None)
+            .expect("upper reads");
     assert_eq!(answers(&raised), expected(&|text| text.to_uppercase()), "upper");
     let payload = spellings.iter().map(String::len).sum::<usize>();
     assert!(
         starved.footprint() >= resting + payload,
         "a visit that has dropped a column's worth of blocks keeps what it reads"
     );
-    let again = brew_functions::kernels::call("upper", &[&rows], &LogicalType::Varchar, None)
-        .expect("upper reads kept blocks");
+    let again =
+        brew_functions::scalar::dispatch::call("upper", &[&rows], &LogicalType::Varchar, None)
+            .expect("upper reads kept blocks");
     assert_eq!(answers(&again), answers(&raised), "the kept blocks answer the same");
     fs::remove_file(path).expect("remove scratch file");
 }

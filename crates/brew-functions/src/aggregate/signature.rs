@@ -1,7 +1,8 @@
 //! Aggregate definitions, overload rules and diagnostics owned by the aggregate family.
+pub use crate::common::Arity;
+use crate::common::{DeclarationRule, SignatureRule};
 use brew_common::{Error, Field, LogicalType, MAX_DECIMAL_WIDTH, Result};
-pub use brew_expr::function::Arity;
-use brew_expr::function::{DeclarationRule, Signature, SignatureRule};
+use brew_expr::function::Signature;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fixed {
     Boolean,
@@ -71,7 +72,7 @@ pub enum Shape {
     /// Boolean aggregates accept inputs that widen to the first type and return the second type.
     Widened(Fixed, Fixed),
 }
-pub type Definition = brew_expr::function::FunctionDefinition<Shape>;
+pub type Definition = crate::common::FunctionDefinition<Shape>;
 type Entry = Definition;
 const fn aggregate(name: &'static str, arity: Arity, shape: Shape, numeric_only: bool) -> Entry {
     Entry { name, arity, shape, numeric_only }

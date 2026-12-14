@@ -1,9 +1,9 @@
 //! PostgreSQL sleep captures an explicit session cancellation capability.
-use brew_common::{LogicalType, Result, Value};
-use brew_expr::function::{
-    FunctionDescriptor, FunctionRegistry, ScalarBindContext, ScalarFunction, ScalarFunctionBinding,
-    ScalarFunctionFactory, Signature,
+use crate::common::{
+    FunctionRegistry, ScalarBindContext, ScalarFunctionBinding, ScalarFunctionFactory,
 };
+use brew_common::{LogicalType, Result, Value};
+use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::Vector;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

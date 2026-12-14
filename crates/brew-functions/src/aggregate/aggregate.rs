@@ -62,7 +62,7 @@ use brew_vector::{Data, Form, Live, Selection, StringView, Validity, Vector};
 use crate::aggregate::arg_extreme::Key;
 use crate::aggregate::general::{General, Measure};
 use crate::aggregate::lttb::{Plot, Points};
-use crate::aggregate::pgorderedset::OrderedSet;
+use crate::aggregate::pg_ordered_set::OrderedSet;
 use crate::aggregate::quantile::{Column, Held};
 use crate::common::compare::extreme_order as order;
 use crate::common::fallback::{self, Kernel};

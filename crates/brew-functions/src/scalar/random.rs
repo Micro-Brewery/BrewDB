@@ -120,18 +120,18 @@ struct BoundRandom {
     operation: Operation,
     source: std::sync::Arc<Generator>,
 }
-impl brew_expr::function::ScalarFunctionFactory for Factory {
+impl crate::common::ScalarFunctionFactory for Factory {
     fn bind(
         &self,
         _signature: &brew_expr::function::Signature,
-    ) -> Result<Option<brew_expr::function::ScalarFunctionBinding>> {
+    ) -> Result<Option<crate::common::ScalarFunctionBinding>> {
         Ok(None)
     }
     fn bind_scoped(
         &self,
         signature: &brew_expr::function::Signature,
-        context: brew_expr::function::ScalarBindContext<'_>,
-    ) -> Result<Option<brew_expr::function::ScalarFunctionBinding>> {
+        context: crate::common::ScalarBindContext<'_>,
+    ) -> Result<Option<crate::common::ScalarFunctionBinding>> {
         let (arguments, returns) = match self.operation {
             Operation::Random => (vec![], LogicalType::Double),
             Operation::Uuid4 | Operation::Uuid7 => (vec![], LogicalType::Uuid),
@@ -156,7 +156,7 @@ impl brew_expr::function::ScalarFunctionFactory for Factory {
                     })?,
                 })
             };
-        Ok(Some(brew_expr::function::ScalarFunctionBinding { descriptor, implementation }))
+        Ok(Some(crate::common::ScalarFunctionBinding { descriptor, implementation }))
     }
 }
 #[derive(Debug)]
@@ -197,7 +197,7 @@ impl brew_expr::function::ScalarFunction for BoundRandom {
         drawn(&self.source, self.name, rows)
     }
 }
-pub(crate) fn register_all(registry: &mut brew_expr::function::FunctionRegistry) -> Result<()> {
+pub(crate) fn register_all(registry: &mut crate::common::FunctionRegistry) -> Result<()> {
     use Operation::{Clock, Random, Seed, Uuid4, Uuid7};
     for (name, operation) in [
         ("random", Random),

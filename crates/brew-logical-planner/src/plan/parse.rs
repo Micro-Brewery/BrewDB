@@ -36,10 +36,10 @@ impl Plan {
     /// Rejects malformed plans, missing implementations and incompatible projected fields.
     pub fn parse_with_table_functions(
         text: &str,
-        functions: &brew_functions::table_function::TableFunctionView,
+        functions: &brew_functions::table::TableFunctionView,
         zone: brew_common::SessionTimeZone,
     ) -> Result<Self> {
-        let mut plan = Self::parse(text)?;
+        let mut plan = Self::parse_using(text, functions)?;
         let mut fetches = Vec::new();
         for at in 0..plan.node_count() {
             let node = plan.node(at as NodeRef);
@@ -47,11 +47,12 @@ impl Plan {
                 fetches.push((fetch.index, fetch.input));
             }
             let Some(call) = node.function_scan().copied() else { continue };
-            let Some(builtin) = call.builtin.filter(|b| b.scans_files() || b.file_metadata())
-            else {
-                continue;
-            };
-            let name = builtin.name();
+            let name = plan.string(call.function);
+            match call.execution {
+                Some(brew_functions::table::TableExecution::Storage { .. }) => {}
+                Some(_) => continue,
+                None => return Err(Error::binder(format!("missing reader {name}"))),
+            }
             let reader = functions
                 .get(name)
                 .ok_or_else(|| Error::binder(format!("missing reader {name}")))?;
@@ -107,7 +108,7 @@ impl Plan {
                 at = node.input(0).ok_or_else(|| Error::parser("missing file scan below Fetch"))?;
             }
         }
-        plan.table_function_catalog = Some(functions.clone());
+
         Ok(plan)
     }
 
@@ -122,11 +123,18 @@ impl Plan {
     /// With the line number and the column, because the thing a person wants from a dump that will
     /// not read back is which character of which operator.
     pub fn parse(text: &str) -> Result<Self> {
+        Self::parse_using(text, &brew_functions::builtin_table_function_view())
+    }
+
+    pub(crate) fn parse_using(
+        text: &str,
+        functions: &brew_functions::table::TableFunctionView,
+    ) -> Result<Self> {
         let lines = split_lines(text)?;
         if lines.is_empty() {
             return Err(Error::parser("a plan has at least one operator".to_string()));
         }
-        let mut reader = Reader { lines, at: 0, plan: Self::without_nodes() };
+        let mut reader = Reader { functions, lines, at: 0, plan: Self::without_nodes() };
         let root = reader.node(0)?;
         if let Some(line) = reader.lines.get(reader.at) {
             return Err(Error::parser(format!(
@@ -174,6 +182,7 @@ fn split_lines(text: &str) -> Result<Vec<Line<'_>>> {
 }
 
 struct Reader<'a> {
+    functions: &'a brew_functions::table::TableFunctionView,
     lines: Vec<Line<'a>>,
     at: usize,
     plan: Plan,
@@ -314,10 +323,21 @@ impl Reader<'_> {
                 let index = read_table_index(c)?;
                 let columns = read_schema(plan, c)?;
                 let ordinality = c.eat_word("ordinality");
+                let selected = self.functions.resolve(plan.string(function));
+                let declaration = selected.as_ref().and_then(|r| r.descriptor().declaration());
+                if let Some(selected) = selected
+                    && let Some(sql) = declaration
+                    && matches!(sql.execution, brew_functions::table::TableExecution::System(_))
+                {
+                    plan.system_functions.insert(index, selected);
+                    if sql.capture_catalog {
+                        plan.table_function_catalog = Some(self.functions.clone());
+                    }
+                }
                 Ok(Built::leaf(Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
-                    builtin: brew_functions::TableFunction::lookup(plan.string(function)),
+                    execution: declaration.map(|sql| sql.execution),
                     args,
                     options,
                     settings,
@@ -327,7 +347,11 @@ impl Reader<'_> {
             }
             "LateralFunction" => {
                 let function = read_name(plan, c)?;
-                let builtin = brew_functions::TableFunction::lookup(plan.string(function));
+                let execution = self
+                    .functions
+                    .resolve(plan.string(function))
+                    .and_then(|r| r.descriptor().declaration())
+                    .map(|sql| sql.execution);
                 c.expect_word("args")?;
                 c.expect("=")?;
                 let args = read_expr_list(plan, c)?;
@@ -340,7 +364,7 @@ impl Reader<'_> {
                         input,
                         index,
                         function,
-                        builtin,
+                        execution,
                         args,
                         options,
                         settings,

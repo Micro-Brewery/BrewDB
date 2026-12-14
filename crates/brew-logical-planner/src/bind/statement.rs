@@ -599,7 +599,7 @@ pub fn bind_statement_functions(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_expr::function::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
     let context = BindingContext::new(parameters, functions);
@@ -648,14 +648,14 @@ impl<'a> BindRequest<'a> {
 
     /// Returns the immutable function snapshot attached to this binding request.
     #[must_use]
-    pub fn functions(&self) -> &'a brew_expr::function::FunctionView {
+    pub fn functions(&self) -> &'a brew_functions::common::FunctionView {
         &self.parameters.functions
     }
 
     /// Returns the immutable table-function snapshot attached to this binding request.
     #[must_use]
-    pub fn table_functions(&self) -> &'a brew_functions::table_function::TableFunctionView {
-        &self.parameters.table_functions
+    pub fn table_functions(&self) -> &'a brew_functions::table::TableFunctionView {
+        self.parameters.functions.tables()
     }
 }
 
@@ -1154,7 +1154,7 @@ pub fn bind_sql_statement_functions(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_expr::function::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
     bind_sql_statement_with_dispatcher(
@@ -1178,7 +1178,7 @@ pub fn bind_sql_statement_with_dispatcher(
     catalog: &Catalog,
     parameters: &Parameters,
     session: &Session,
-    functions: brew_expr::function::FunctionView,
+    functions: brew_functions::common::FunctionView,
     outlined: bool,
     dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
 ) -> Result<Bound> {
@@ -3311,7 +3311,7 @@ fn insert(
     // An unknown format is a source error, even when the target is also missing.
     let copy_reader = if let Some(key) = written.copy_format {
         let format = ast.string(key);
-        Some(parameters.table_functions.resolve_format(format).ok_or_else(|| {
+        Some(parameters.functions.tables().resolve_format(format).ok_or_else(|| {
             Error::not_implemented(format!("COPY FROM with FORMAT {format} is not supported yet"))
         })?)
     } else {

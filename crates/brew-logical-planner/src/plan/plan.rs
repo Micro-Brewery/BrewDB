@@ -63,8 +63,10 @@ pub struct Plan {
     /// Registered table-function bindings keyed by logical relation index (`TableFunction::index`).
     bound_table_functions: BTreeMap<u32, BoundTableScan>,
     pub(crate) catalog_requests: BTreeMap<u32, CatalogRequest>,
+    /// Selected system functions, kept alive for execution of prepared statements.
+    pub system_functions: BTreeMap<u32, brew_functions::table::RegisteredTable>,
     /// Only retained by statements that read the function catalog.
-    pub table_function_catalog: Option<brew_functions::table_function::TableFunctionView>,
+    pub table_function_catalog: Option<brew_functions::table::TableFunctionView>,
     root: NodeRef,
     /// Non-semantic statistics, layout hints, mirror requests, decline reasons, and column origins
     /// kept beside the pure relational IR pools.
@@ -241,6 +243,7 @@ impl Plan {
             bound_table_functions: BTreeMap::new(),
             catalog_requests: BTreeMap::new(),
             table_function_catalog: None,
+            system_functions: BTreeMap::new(),
             root: 0,
             annotations: PlanAnnotations::new(),
             watch: None,

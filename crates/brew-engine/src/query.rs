@@ -673,11 +673,10 @@ impl Shared {
             session.semantics().identifier_case(),
         )?;
         let resolver: &DatabaseState = &state;
-        let snapshot = self.function_snapshot();
+        let snapshot = self.function_view();
         let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
             .with_table_resolver(&resolver)
-            .with_functions(snapshot.expressions)
-            .with_table_functions(snapshot.tables)
+            .with_functions(snapshot)
             .with_replacement_scans(self.replacement_scans());
         let mut plan = brew_logical_planner::bind::StatementBinder::new(&env)
             .bind_query(&parsed.ast, &Parameters::new())?;

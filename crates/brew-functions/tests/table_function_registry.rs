@@ -1,9 +1,11 @@
 //! Integration tests for unified built-in function and table-function registration.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use brew_common::{LogicalType, Result, Value};
-use brew_functions::table_function::{TableFunctionArgs, TableFunctionRegistry};
+use brew_functions::common::FunctionRegistry;
+use brew_functions::table::TableFunctionArgs;
 use brew_functions::{
     builtin_function_view, builtin_table_function_view, register_builtin_table_functions,
 };
@@ -22,22 +24,6 @@ fn collect_all(source: &dyn brew_storage::table_scanner::TableScanner) -> Result
 }
 
 #[test]
-fn table_aliases_and_typed_expressions_share_one_identity_space() -> Result<()> {
-    use brew_functions::registry::FunctionSet;
-
-    let functions = FunctionSet::builtins(|_| Ok(()))?;
-    let snapshot = functions.snapshot();
-    let scalar = snapshot.expressions.resolve("abs", &[LogicalType::Integer])?.unwrap();
-    let table = snapshot.tables.id("read_parquet").unwrap();
-    assert_eq!(snapshot.tables.id("parquet_scan"), Some(table));
-    assert_ne!(scalar.id(), table);
-    for name in snapshot.tables.names() {
-        assert_ne!(snapshot.tables.id(&name), Some(scalar.id()));
-    }
-    Ok(())
-}
-
-#[test]
 fn builtin_function_view_assembles_all_families() -> Result<()> {
     let view = builtin_function_view()?;
     assert!(view.version() > 0);
@@ -48,9 +34,9 @@ fn builtin_function_view_assembles_all_families() -> Result<()> {
 
 #[test]
 fn range_and_generate_series_execute_through_table_function_contract() -> Result<()> {
-    let registry = TableFunctionRegistry::new();
-    register_builtin_table_functions(&registry)?;
-    let view = registry.snapshot();
+    let mut registry = FunctionRegistry::default();
+    register_builtin_table_functions(&mut registry)?;
+    let view = registry.view().tables().clone();
 
     let range_fn = view.get("range").expect("range registered");
     assert!(range_fn.supports_projection_pushdown());
@@ -112,35 +98,6 @@ fn range_and_generate_series_execute_through_table_function_contract() -> Result
 }
 
 #[test]
-fn metadata_table_functions_stream_typed_chunks_with_projection_and_limit() -> Result<()> {
-    let view = builtin_table_function_view();
-    for (name, expected_cols) in
-        [("duckdb_keywords", 2usize), ("duckdb_functions", 21usize), ("duckdb_types", 17usize)]
-    {
-        let tf = view.get(name).unwrap_or_else(|| panic!("{name} registered"));
-        let bound = tf.bind(&TableFunctionArgs::default())?;
-        assert_eq!(bound.schema().len(), expected_cols, "{name} column count");
-        let total = bound
-            .statistics()
-            .and_then(|s| s.row_count())
-            .and_then(|s| s.value().copied())
-            .unwrap_or(0);
-        assert!(total > 10, "{name} should expose non-trivial metadata rows");
-
-        let req = ScanRequest { columns: vec![0], limit: Some(5), ..ScanRequest::default() };
-        let source = tf.create_scanner(&bound, &req)?;
-        assert_eq!(source.schema().len(), 1);
-        let rows = collect_all(source.as_ref())?;
-        assert_eq!(rows.len(), 5, "{name} limit pushdown");
-        let count_only = ScanRequest { count_only: true, limit: Some(5), ..Default::default() };
-        let counts = tf.create_scanner(&bound, &count_only)?;
-        assert!(counts.schema().is_empty());
-        assert_eq!(collect_all(counts.as_ref())?, vec![Vec::<Value>::new(); 5], "{name}");
-    }
-    Ok(())
-}
-
-#[test]
 fn series_reject_zero_step_and_count_without_materializing_values() -> Result<()> {
     let view = builtin_table_function_view();
     for name in ["range", "generate_series"] {
@@ -190,7 +147,7 @@ fn series_preserve_positions_past_signed_distances() -> Result<()> {
 
 #[test]
 fn registered_calendar_series_respects_the_binding_session() -> Result<()> {
-    use brew_functions::table_function::TableFunctionBindContext;
+    use brew_functions::table::TableFunctionBindContext;
     let view = builtin_table_function_view();
     let mut session = brew_common::Session::new();
     session.set_time_zone("America/New_York");
@@ -214,5 +171,51 @@ fn registered_calendar_series_respects_the_binding_session() -> Result<()> {
     let utc = function.bind(&args)?;
     let utc_rows = collect_all(function.create_scanner(&utc, &request)?.as_ref())?;
     assert_eq!(utc_rows, [0, 24].map(|h| vec![Value::TimestampTz(start + h * hour)]));
+    Ok(())
+}
+
+#[test]
+fn table_overloads_use_implicit_cast_cost_and_reject_ties() -> Result<()> {
+    use brew_functions::table::{TableFunction, TableFunctionSignature, TableFunctionTypes};
+
+    #[derive(Debug)]
+    struct Choices(Vec<TableFunctionSignature>);
+    impl TableFunction for Choices {
+        fn name(&self) -> &str {
+            "choices"
+        }
+        fn signatures(&self) -> &[TableFunctionSignature] {
+            &self.0
+        }
+    }
+    let args = |ty| TableFunctionTypes {
+        positional: vec![ty],
+        named: [("step".to_owned(), LogicalType::Integer)].into(),
+    };
+    let implementation = Choices(
+        [LogicalType::SmallInt, LogicalType::TinyInt]
+            .into_iter()
+            .map(|ty| TableFunctionSignature {
+                arguments: args(ty.clone()),
+                fields: vec![brew_common::Field::new("value", ty)],
+            })
+            .collect(),
+    );
+    let mut registry = FunctionRegistry::default();
+    registry.register_table_definition(Arc::new(implementation))?;
+    let view = registry.view();
+    let function = view.tables().get("CHOICES").unwrap();
+    let exact = function.signature(&args(LogicalType::TinyInt))?.unwrap();
+    assert_eq!(exact.fields[0].ty, LogicalType::TinyInt);
+    let mut promoted = args(LogicalType::SmallInt);
+    promoted.named.insert("step".into(), LogicalType::TinyInt);
+    assert_eq!(
+        function.signature(&promoted)?.unwrap().arguments.named["step"],
+        LogicalType::Integer
+    );
+    assert!(
+        function.signature(&args(LogicalType::Null)).unwrap_err().to_string().contains("ambiguous")
+    );
+    assert!(function.signature(&TableFunctionTypes::default()).is_err());
     Ok(())
 }

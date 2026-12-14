@@ -1,8 +1,7 @@
 //! JSON definitions preserve type-aware builders and the session's rendering zone.
+use crate::common::{ScalarFunctionBinding, ScalarFunctionFactory};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_expr::function::{
-    FunctionDescriptor, ScalarFunction, ScalarFunctionBinding, ScalarFunctionFactory, Signature,
-};
+use brew_expr::function::{FunctionDescriptor, ScalarFunction, Signature};
 use brew_vector::{Form, Vector};
 use std::sync::Arc;
 #[derive(Debug)]
@@ -59,15 +58,15 @@ impl ScalarFunctionFactory for JsonDefinition {
     }
     fn resolve_field(
         &self,
-        arguments: brew_expr::function::FunctionBindArgs<'_>,
-    ) -> Result<Option<brew_expr::function::ResolvedSignature>> {
+        arguments: crate::common::FunctionBindArgs<'_>,
+    ) -> Result<Option<crate::common::ResolvedSignature>> {
         arguments.validate()?;
         let Some(mut signature) = self.resolve(arguments.types)? else { return Ok(None) };
         if arguments.types.len() == 2 && crate::scalar::json::NAMES.contains(&self.name) {
             signature.returns =
                 crate::scalar::return_type::json_path(self.name, arguments, signature.returns)?;
         }
-        Ok(Some(brew_expr::function::ResolvedSignature {
+        Ok(Some(crate::common::ResolvedSignature {
             signature,
             nullability: brew_expr::function::Nullability::Unknown,
         }))
@@ -78,12 +77,12 @@ impl ScalarFunctionFactory for JsonDefinition {
     fn bind_scoped(
         &self,
         signature: &Signature,
-        context: brew_expr::function::ScalarBindContext<'_>,
+        context: crate::common::ScalarBindContext<'_>,
     ) -> Result<Option<ScalarFunctionBinding>> {
         // UTC is a value-only specialization and may share the signature cache.
         if context.session.session_time_zone().is_utc()
             || (!crate::scalar::json::BUILDERS.contains(&self.name)
-                && self.name != crate::scalar::pgjsonbuild::TIME)
+                && self.name != crate::scalar::pg_json_build::TIME)
         {
             return Ok(None);
         }
@@ -96,17 +95,17 @@ impl JsonFunction {
         if let Some(value) = crate::scalar::json::call(self.name, args, &self.returns)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjson::call(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_json::call(self.name, args)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjsonbsubs::call(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_jsonb_subscript::call(self.name, args)? {
             return Ok(value);
         }
-        if let Some(value) = crate::scalar::pgjsonbuild::writer(self.name, args)? {
+        if let Some(value) = crate::scalar::pg_json_build::writer(self.name, args)? {
             return Ok(value);
         }
-        if self.name == crate::scalar::pgjsonbuild::TIME {
-            return crate::scalar::pgjsonbuild::time(args, self.zone);
+        if self.name == crate::scalar::pg_json_build::TIME {
+            return crate::scalar::pg_json_build::time(args, self.zone);
         }
         Err(Error::internal(format!("unrecognized JSON definition {}", self.name)))
     }
@@ -156,7 +155,7 @@ impl ScalarFunction for JsonFunction {
     }
     fn builtin_lowering(&self) -> Option<&str> {
         (!crate::scalar::json::BUILDERS.contains(&self.name)
-            && self.name != crate::scalar::pgjsonbuild::TIME)
+            && self.name != crate::scalar::pg_json_build::TIME)
             .then_some(self.name)
     }
     fn supports_compiled_vcall(&self) -> bool {

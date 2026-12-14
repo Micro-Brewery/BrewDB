@@ -30,7 +30,7 @@ use crate::plan::{
 };
 use brew_common::LogicalType;
 
-use brew_functions::evaluation::volatile_function;
+use brew_functions::scalar::evaluation::volatile_function;
 
 /// Rebuilds the tree under `at` bottom up, giving `step` the chance to put something above each node.
 ///
@@ -404,7 +404,7 @@ pub(crate) fn node_columns(
 /// Copying is where it matters. A pass that moves an expression somewhere else is fine either way,
 /// and a pass that writes it down twice has turned one call into two.
 pub fn volatile(plan: &Plan, expr: ExprRef) -> bool {
-    brew_functions::evaluation::volatile(plan, expr)
+    brew_functions::scalar::evaluation::volatile(plan, expr)
 }
 
 /// Whether the value for a row is decided by that row on its own.

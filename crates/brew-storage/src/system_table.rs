@@ -12,6 +12,8 @@ use brew_common::{Field, Memory, Result, Session, Value};
 /// Read-only directory of table functions visible to a bound statement.
 /// System tables need SQL spellings and aliases, without access to callable implementations.
 pub trait TableFunctionMetadata: Debug + Send + Sync {
+    /// Visit built-in SQL overloads in the same snapshot as extensions.
+    fn visit_signatures(&self, visit: &mut dyn FnMut(&'static str, Vec<String>, Vec<String>));
     /// Visits each extension name and its canonical name in sorted order.
     fn visit_extensions(&self, visit: &mut dyn FnMut(&str, &str));
 }
@@ -19,6 +21,10 @@ pub trait TableFunctionMetadata: Debug + Send + Sync {
 /// Runtime context supplied to [`SystemTableProvider::query_rows`].
 #[derive(Debug, Clone, Copy)]
 pub struct SystemTableContext<'a> {
+    /// Implementation selected by the SQL registry. Only its provider knows the concrete type.
+    pub implementation: Option<&'a (dyn std::any::Any + Send + Sync)>,
+    /// Constant arguments evaluated for this call.
+    pub arguments: &'a [&'a Value],
     /// Active session state (settings, search path, declared graph links).
     pub session: &'a Session,
     /// Active query memory tracker (for diagnostics such as `pragma_database_size`).
@@ -35,7 +41,15 @@ impl<'a> SystemTableContext<'a> {
     /// Creates a minimal [`SystemTableContext`] with empty strategy and optimizer slices.
     #[must_use]
     pub const fn new(session: &'a Session, memory: &'a Memory) -> Self {
-        Self { session, memory, strategies: &[], optimizers: &[], table_functions: None }
+        Self {
+            implementation: None,
+            arguments: &[],
+            session,
+            memory,
+            strategies: &[],
+            optimizers: &[],
+            table_functions: None,
+        }
     }
 
     /// Attaches registered operator seam strategies for `brew_strategies()`.

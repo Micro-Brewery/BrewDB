@@ -30,9 +30,8 @@ use brew_common::{
     Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
 use brew_functions::common::{percentage, row_count};
-use brew_functions::{
-    Columns, FILE_ROW_NUMBER, FunctionKind, Resolved, TableFunction, kind_of, resolve,
-};
+use brew_functions::{Columns, FunctionKind, Resolved, kind_of, resolve};
+use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{is_file, is_pattern};
 
 use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case};
@@ -442,9 +441,9 @@ pub(crate) struct Binder<'a> {
     catalog: &'a Catalog,
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: Option<brew_expr::function::FunctionView>,
-    pub(crate) table_functions: brew_functions::table_function::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table_function::ReplacementScan>>,
+    pub(crate) functions: Option<brew_functions::common::FunctionView>,
+    pub(crate) table_functions: brew_functions::table::TableFunctionView,
+    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
     /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
     pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
     /// Optional bind context for read-only storage metadata/statistics lookup.
@@ -488,10 +487,8 @@ pub(crate) struct Binder<'a> {
     /// string literal in the `VALUES` right under it is read by the input function of that type.
     pub(crate) insert_inputs: Option<Vec<u32>>,
     /// COPY FROM resolves its default reader independently of SQL function names.
-    pub(crate) copy_reader: Option<(
-        brew_expr::function::FunctionId,
-        Arc<dyn brew_functions::table_function::TableFunction>,
-    )>,
+    pub(crate) copy_reader:
+        Option<(brew_expr::function::FunctionId, Arc<dyn brew_functions::table::TableFunction>)>,
     /// Destination columns in source order, for readers that can use type hints.
     pub(crate) copy_into: Option<Vec<Field>>,
     /// Whether a `DEFAULT` binds as a null that the statement replaces afterwards, which is what an
@@ -589,7 +586,7 @@ pub(crate) struct Binder<'a> {
     /// Where we are, for an error message that says which clause the writer should look at.
     pub(crate) clause: &'static str,
     /// Whether a name that is no column is read as the string it spells, which is what the pin
-    /// does in the arguments of most table functions. See [`TableFunction::takes_identifiers`].
+    /// does in the arguments of most table functions. See [`brew_functions::table::TableExecution::supports_lateral`].
     pub(crate) identifiers_as_strings: bool,
     /// Whether a Parquet file that could be read through a native mirror is bound from its outline
     /// alone, which is the columns and the row count and none of the row groups.
@@ -655,7 +652,7 @@ impl<'a> Binder<'a> {
     ) -> Self {
         let mut binder = Self::with(catalog, context.parameters, session);
         binder.functions = Some(context.functions.clone());
-        binder.table_functions = context.table_functions.clone();
+        binder.table_functions = super::expansion::tables(Some(&context.functions));
         binder.replacement_scans = context.replacement_scans.clone();
         binder.expr_dispatcher = context.expr_dispatcher;
         binder.bind_context = context.bind_context;
@@ -679,7 +676,7 @@ impl<'a> Binder<'a> {
             catalog,
             parameters,
             functions: parameters.functions().cloned(),
-            table_functions: brew_functions::builtin_table_function_view(),
+            table_functions: super::expansion::tables(parameters.functions()),
             replacement_scans: Vec::new(),
             expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
             bind_context: None,

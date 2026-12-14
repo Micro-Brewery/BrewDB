@@ -1,10 +1,8 @@
 //! Concrete aggregate definitions and contract states. Native executors use the inline ABI.
 use crate::aggregate::Accumulator;
+use crate::common::{AggregateFunctionBinding, AggregateFunctionFactory};
 use brew_common::{Error, Result};
-use brew_expr::function::{
-    AggregateFunction, AggregateFunctionBinding, AggregateFunctionFactory, AggregateState,
-    FunctionDescriptor, Signature,
-};
+use brew_expr::function::{AggregateFunction, AggregateState, FunctionDescriptor, Signature};
 use brew_vector::Vector;
 use std::sync::Arc;
 
@@ -28,7 +26,7 @@ impl AggregateFunctionFactory for Definition {
     fn bind(
         &self,
         signature: &Signature,
-        options: &brew_expr::function::AggregateOptions,
+        options: &crate::common::AggregateOptions,
     ) -> Result<Option<AggregateFunctionBinding>> {
         let execution_name = crate::aggregate::registration::native_name(self.name, options);
         let template = Accumulator::new(&execution_name, &signature.returns)?;

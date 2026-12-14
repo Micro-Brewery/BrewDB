@@ -3,7 +3,7 @@
 //!
 //! The vectorized engine evaluates a bound function call by building a [`Recipe`] from the name and
 //! the arguments that are literals, once, and then handing it the argument vectors with
-//! [`brew_functions::kernels::call_prepared`] for every chunk. A [`Call`] does exactly that, over vectors of
+//! [`brew_functions::scalar::dispatch::call_prepared`] for every chunk. A [`Call`] does exactly that, over vectors of
 //! one row made from the slots the generated code stored the arguments in, so its answers and its
 //! errors are the vectorized engine's by construction rather than by a second implementation that has
 //! to be kept in step.
@@ -21,7 +21,7 @@ use std::fmt::{self, Write};
 use crate::plan::{Column, Expr, Kind};
 use crate::rt::text::{self, Heap};
 use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
-use brew_functions::kernels::Recipe;
+use brew_functions::scalar::prepare::Recipe;
 use brew_vector::{Buffer, Data, StringColumn, Validity, Vector};
 
 /// One call site's function, with the per query work done.
@@ -97,7 +97,7 @@ impl Call {
             let refs: Vec<_> = args.iter().collect();
             function.evaluate(&refs, 1)?
         } else {
-            brew_functions::kernels::call_prepared(
+            brew_functions::scalar::dispatch::call_prepared(
                 &self.recipe,
                 &args,
                 &self.returns,
