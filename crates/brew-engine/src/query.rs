@@ -476,6 +476,7 @@ impl Shared {
                 *binary_as_string,
                 config,
                 self.instance.pages.as_ref(),
+                self,
             )
             .and_then(|found| {
                 let Some((stamp, reader)) = found else { return Ok(false) };
@@ -844,7 +845,6 @@ pub(crate) fn timed<T>(what: impl FnOnce() -> Result<T>) -> Result<(T, u64)> {
 #[cfg(test)]
 mod scan_tests {
     use super::*;
-    use brew_functions::file_scan::FileTableStorage;
     use brew_physical_planner::{TableScan, TableScanSource};
 
     #[test]
@@ -866,7 +866,7 @@ mod scan_tests {
             let TableScanSource::Bound { storage, request, .. } = &scan.source else {
                 panic!("file source must be bound for {from}");
             };
-            assert!(storage.as_any().is::<FileTableStorage>());
+            assert!(storage.file_access().is_some());
             assert_eq!(plan.bound_table_function(scan.index).unwrap().id, Some(id));
             assert_eq!(request.columns, [1, 2]);
             assert_eq!(request.filters.len(), 1);

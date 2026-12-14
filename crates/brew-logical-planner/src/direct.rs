@@ -410,7 +410,7 @@ impl Direct {
 
     /// The rows of `insert` with what it says about a key it finds held left aside.
     fn reading(ast: &Ast, insert: ast::Insert, compare: IdentifierCompare) -> Option<Self> {
-        if insert.copy
+        if insert.copy_format.is_some()
             || insert.source == brew_parser::NONE
             || insert.overriding != ast::Overriding::None
         {
@@ -938,7 +938,7 @@ impl PointWrite {
         let update = ast.insert(at);
         if update.returning.is_some()
             || update.conflict.is_some()
-            || update.copy
+            || update.copy_format.is_some()
             || update.source == brew_parser::NONE
         {
             return None;

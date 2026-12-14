@@ -17,7 +17,6 @@ use brew_functions::table_function::{ReplacementScan, TableFunctionView};
 use brew_parser::ast::{self, Ast};
 use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
-use brew_storage::format::FormatInspector;
 
 use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
@@ -35,9 +34,6 @@ fn ensure_test_defaults() {
         brew_parser::dialect::register_default_dialect(Arc::new(
             brew_parser_duckdb::DuckDbDialect::new(),
         ));
-        brew_storage::format::register_default_format_inspector(Arc::new(
-            brew_formats::DefaultFormatInspector,
-        ));
     });
 }
 
@@ -47,14 +43,6 @@ pub fn default_dialect() -> &'static dyn SqlDialect {
     #[cfg(test)]
     ensure_test_defaults();
     brew_parser::dialect::default_dialect()
-}
-
-/// Returns the registered process-wide default [`FormatInspector`].
-#[must_use]
-pub fn default_format_inspector() -> &'static dyn FormatInspector {
-    #[cfg(test)]
-    ensure_test_defaults();
-    brew_storage::format::default_format_inspector()
 }
 
 /// Parses SQL text using the active default [`SqlDialect`].
@@ -100,11 +88,6 @@ pub trait BindContext: Debug + Send + Sync {
     /// SQL dialect parser used for raw SQL text, view definitions, and macro bodies.
     fn dialect(&self) -> &dyn SqlDialect {
         default_dialect()
-    }
-
-    /// External format inspector used for bind-time Parquet, CSV, Hive, and JSON schema discovery.
-    fn format_inspector(&self) -> &dyn FormatInspector {
-        default_format_inspector()
     }
 
     /// Extensible statement dispatcher mapping open [`SqlStatement`] nodes to [`Bound`].

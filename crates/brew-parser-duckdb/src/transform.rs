@@ -3158,7 +3158,7 @@ impl<'a> Transform<'a> {
             source,
             returning,
             conflict,
-            copy: false,
+            copy_format: None,
             overriding,
             truncate: None,
             filter: NONE,
@@ -3167,18 +3167,10 @@ impl<'a> Transform<'a> {
         Ok(Statement::Insert(index))
     }
 
-    /// `CopyStatement <- 'COPY' CopyVariations`, of which `COPY t FROM 'file'` is done.
-    ///
-    /// It becomes `INSERT INTO t SELECT * FROM read_csv('file', ...)` with the options turned into
-    /// the named parameters `read_csv` takes, which is close to what DuckDB does with it and means
-    /// the load goes down the same road as every other load from a CSV file, split across threads
-    /// and all. The one thing the rewrite leaves out is that the file is read as the table's types,
-    /// and [`Insert::copy`] is how the binder hears about that. The answer is the one an `INSERT`
-    /// gives, a `Count` of the rows written, which is what the pin answers a `COPY` with too.
-    ///
-    /// A `.parquet` file, or `FORMAT parquet`, becomes a `read_parquet` instead, since that reader
-    /// is here and the rewrite is the same. Everything that writes a file, `COPY t TO` and `COPY
-    /// (query) TO`, go to [`Self::copy_to`]. `COPY FROM DATABASE` is refused.
+    /// Lower COPY FROM to an insert from a table function. The spelling in
+    /// the query keeps the displayed SQL for builtins. [`Insert::copy_format`]
+    /// carries the independent format key used for binding, including extensions.
+    /// COPY TO goes to [`Self::copy_to`].
     fn copy_statement(&mut self, node: u32) -> Result<Statement> {
         let select = self.descendant(node, "CopySelect");
         if select != NONE {
@@ -3235,7 +3227,10 @@ impl<'a> Transform<'a> {
             format.to_string()
         });
         let json = matches!(format.as_str(), "json" | "ndjson" | "jsonl");
-        let mut options = CopyOptions::new();
+        let text = self.intern(&path);
+        let path = self.push(LiteralExpr { kind: LiteralKind::String, text });
+        let mut args = vec![Target { expr: path, alias: NONE }];
+        let mut default_tab = format == "tsv";
         for (name, value, listed) in written {
             let parameter = if json {
                 let parameter = copy_json_parameter(&name, value.is_some() || listed.is_some())?;
@@ -3250,8 +3245,14 @@ impl<'a> Transform<'a> {
                 }
             } else if let Some(list) = listed {
                 return self.unsupported(list);
+            } else if !matches!(format.as_str(), "csv" | "tsv" | "parquet") {
+                // Extension option names are interpreted by their registered reader.
+                name.as_str()
             } else {
                 let parameter = copy_parameter(&name)?;
+                if parameter == "delim" {
+                    default_tab = false;
+                }
                 if parameter == "comment" && value.is_none() {
                     return Err(Error::invalid_input(
                         "Copy option \"comment\" requires an argument of type VARCHAR",
@@ -3261,30 +3262,26 @@ impl<'a> Transform<'a> {
             };
             let value = value
                 .unwrap_or_else(|| self.push(LiteralExpr { kind: LiteralKind::True, text: NONE }));
-            options.push((parameter, value));
+            let alias = self.intern(parameter);
+            args.push(Target { expr: value, alias });
+        }
+        if default_tab {
+            let text = self.intern("\t");
+            let expr = self.push(LiteralExpr { kind: LiteralKind::String, text });
+            args.push(Target { expr, alias: self.intern("delim") });
         }
         let reader = match format.as_str() {
-            "csv" => "read_csv",
+            "csv" | "tsv" => "read_csv",
             "json" | "ndjson" | "jsonl" => "read_json",
-            "parquet" if options.is_empty() => "read_parquet",
+            "parquet" if args.len() == 1 => "read_parquet",
             "parquet" => {
                 return Err(Error::not_implemented(
                     "COPY FROM a Parquet file with options other than FORMAT is not supported yet",
                 ));
             }
-            other => {
-                return Err(Error::not_implemented(format!(
-                    "COPY FROM with FORMAT {other} is not supported yet"
-                )));
-            }
+            other => other,
         };
-        let text = self.intern(&path);
-        let path = self.push(LiteralExpr { kind: LiteralKind::String, text });
-        let mut args = vec![Target { expr: path, alias: NONE }];
-        for (parameter, expr) in options {
-            let alias = self.intern(parameter);
-            args.push(Target { expr, alias });
-        }
+        let copy_format = Some(self.intern(&format));
         let args = self.target_slice(args);
         let function = self.intern(reader);
         let function = self.part_slice(vec![function]);
@@ -3303,7 +3300,7 @@ impl<'a> Transform<'a> {
             source,
             returning: None,
             conflict: None,
-            copy: true,
+            copy_format,
             overriding: Overriding::None,
             truncate: None,
             filter: NONE,
@@ -7543,9 +7540,6 @@ impl<'a> Transform<'a> {
     }
 }
 
-/// The options of a `COPY` as the `read_csv` parameters they become, each with its value.
-type CopyOptions = Vec<(&'static str, ExprRef)>;
-
 /// The options of a `COPY` as they were written, each name in lower case with its value if it had
 /// one, and the node of a parenthesized list that did not hold exactly one value.
 type WrittenOptions = Vec<(String, Option<ExprRef>, Option<u32>)>;
@@ -8931,7 +8925,7 @@ mod tests {
         )
         .unwrap();
         let Statement::Insert(index) = ast.statements[0] else { panic!("not an insert") };
-        assert!(ast.insert(index).copy);
+        assert_eq!(ast.string(ast.insert(index).copy_format.unwrap()), "csv");
         assert_eq!(
             round_statement(
                 "COPY name FROM '/data/name.csv' (FORMAT csv, HEADER false, ESCAPE '\\', QUOTE '\"', NULL '')"
@@ -8998,8 +8992,36 @@ mod tests {
         assert!(!{
             let ast = parse_ast("INSERT INTO t VALUES (1)").unwrap();
             let Statement::Insert(index) = ast.statements[0] else { panic!("not an insert") };
-            ast.insert(index).copy
+            ast.insert(index).copy_format.is_some()
         });
+    }
+
+    #[test]
+    fn copy_from_tsv_defaults_to_tab_unless_a_separator_was_given() {
+        assert_eq!(
+            round_statement("COPY t FROM 'in.csv' (FORMAT tsv)"),
+            "INSERT INTO t SELECT * FROM read_csv('in.csv', delim := '\t')"
+        );
+        for spelling in ["DELIMITER", "DELIM", "SEP"] {
+            let query = format!("COPY t FROM 'in.csv' ({spelling} '|', FORMAT tsv)");
+            assert_eq!(
+                round_statement(&query),
+                "INSERT INTO t SELECT * FROM read_csv('in.csv', delim := '|')"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_from_retains_the_format_key_for_statement_binding() {
+        for (query, expected) in [
+            ("COPY t FROM 'data.JSONL'", "json"),
+            ("COPY t FROM 'data' (FORMAT NDJSON)", "ndjson"),
+            ("COPY t FROM 'data.csv' (seed 7, FORMAT Example)", "example"),
+        ] {
+            let ast = parse_ast(query).unwrap();
+            let Statement::Insert(index) = ast.statements[0] else { panic!("not an insert") };
+            assert_eq!(ast.string(ast.insert(index).copy_format.unwrap()), expected);
+        }
     }
 
     #[test]
@@ -9014,7 +9036,6 @@ mod tests {
         for (query, message) in [
             ("COPY t FROM 'in.csv' (FOO 1)", "Unrecognized option \"foo\" for csv"),
             ("COPY t FROM 'in.csv' (ENCODING 'utf-8')", "the option encoding is not supported yet"),
-            ("COPY t FROM 'in.json' (FORMAT xml)", "FORMAT xml is not supported yet"),
             (
                 "COPY t FROM 'in.json' (FILENAME true)",
                 "Unsupported option for COPY FROM: \"filename\"",

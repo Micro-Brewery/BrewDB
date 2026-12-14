@@ -1,5 +1,4 @@
-//! `COPY t FROM 'file'`, which is `INSERT INTO t SELECT * FROM read_csv('file', ...)` read as the
-//! table's types.
+//! COPY FROM binds the selected reader with the destination schema and inserts its rows.
 //!
 //! The file the first test loads is written in the shape the Join Order Benchmark's are, and the
 //! statement is the one its loader runs, so the rows it asserts are the rows DuckDB
@@ -71,6 +70,27 @@ fn the_join_order_benchmark_statement_loads_its_file_the_way_duckdb_does() {
             vec![Value::Integer(3), text("back\\slash"), Value::Null, Value::Integer(7)],
         ]
     );
+}
+
+#[test]
+fn explicit_tsv_uses_tabs_by_default_and_accepts_a_custom_separator() -> brew::Result<()> {
+    let tab = Scratch::new("tab.csv", "1\tfirst,second\n");
+    let pipe = Scratch::new("pipe.tsv", "2|third,fourth\n");
+    let database = Database::new();
+    database.execute("CREATE TABLE loaded (id INTEGER, label VARCHAR)")?;
+    database.execute(&format!("COPY loaded FROM '{}' (FORMAT TSV, HEADER false)", tab.path()))?;
+    database.execute(&format!(
+        "COPY loaded FROM '{}' (SEP '|', FORMAT TSV, HEADER false)",
+        pipe.path()
+    ))?;
+    assert_eq!(
+        rows(&database, "SELECT * FROM loaded ORDER BY id"),
+        [
+            vec![Value::Integer(1), text("first,second")],
+            vec![Value::Integer(2), text("third,fourth")],
+        ]
+    );
+    Ok(())
 }
 
 #[test]
@@ -147,6 +167,11 @@ fn a_copy_that_cannot_happen_says_what_duckdb_says() {
     let database = Database::new();
     database.execute("CREATE TABLE t (a INTEGER)").expect("creates");
     database.execute("CREATE VIEW v AS SELECT 1 AS a").expect("creates the view");
+    let format = database.execute("COPY t FROM 'in.json' (FORMAT xml)").unwrap_err();
+    assert_eq!(
+        format.to_string(),
+        "Not implemented Error: COPY FROM with FORMAT xml is not supported yet"
+    );
     let missing = database.execute("COPY t FROM '/nowhere/at/all.csv'").unwrap_err();
     assert_eq!(
         missing.to_string(),
@@ -253,4 +278,68 @@ fn a_json_copy_refuses_what_the_pin_refuses() {
     let sql = format!("COPY t FROM '{}'", file.path());
     let error = database.execute(&sql).expect_err(&sql).to_string();
     assert!(error.contains("invalid date field format: \"03-27-1996\""), "{error}");
+}
+
+#[test]
+fn copy_from_resolves_the_format_in_the_instance_and_passes_the_target_columns() -> brew::Result<()>
+{
+    use std::sync::Arc;
+
+    use brew::functions::{ReadBindArgs, TableFunction, TableStorage, Vector};
+    use brew::{Chunk, Field, LogicalType};
+    use brew_storage::MemoryTable;
+    use brew_storage::memory_engine::MemoryTableStorage;
+
+    #[derive(Debug)]
+    struct Extension;
+
+    impl TableFunction for Extension {
+        fn name(&self) -> &str {
+            "load_numbers"
+        }
+
+        fn format_keys(&self) -> &[&str] {
+            // The SQL name range already belongs to a different table function.
+            &["range"]
+        }
+
+        fn bind_read(
+            self: Arc<Self>,
+            args: &ReadBindArgs<'_>,
+        ) -> brew::Result<Arc<dyn TableStorage>> {
+            assert_eq!(args.arguments.positional, [text("ignored.csv")]);
+            assert_eq!(args.arguments.named.get("tag"), Some(&text("seven")));
+            let fields = args.target.expect("target column hints for COPY FROM");
+            assert_eq!(fields, [Field::new("id", LogicalType::Integer)]);
+            // The normal insert path must still cast the reader's output.
+            let mut table = MemoryTable::new(vec![LogicalType::BigInt]);
+            table.append(Chunk::new(vec![Vector::from_values(
+                LogicalType::BigInt,
+                &[Value::BigInt(7)],
+            )?])?)?;
+            Ok(Arc::new(MemoryTableStorage::from_table(
+                vec![Field::new("n", LogicalType::BigInt)],
+                table,
+            )))
+        }
+    }
+
+    let database = Database::new();
+    database.register_table_function(Arc::new(Extension))?;
+    database.execute("CREATE TABLE loaded (label VARCHAR DEFAULT 'kept', id INTEGER)")?;
+    let copy = "COPY loaded (id) FROM 'ignored.csv' (TAG 'seven', FORMAT RANGE)";
+    database.execute(copy)?;
+    assert_eq!(
+        rows(&database, "SELECT label, id FROM loaded"),
+        [[text("kept"), Value::Integer(7)]]
+    );
+    assert_eq!(database.value("SELECT count(*) FROM range(3)")?, Value::BigInt(3));
+
+    let other = Database::new();
+    let error = other.execute(copy).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Not implemented Error: COPY FROM with FORMAT range is not supported yet"
+    );
+    Ok(())
 }

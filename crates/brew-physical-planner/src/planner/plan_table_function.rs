@@ -37,8 +37,8 @@ pub(super) fn plan_table_function(
         let builtin = op.builtin.ok_or_else(|| {
             Error::internal(format!("unbound table function {}", plan.string(op.function)))
         })?;
-        if builtin.scans_files() {
-            textual_file_source(plan, op, builtin)?
+        if builtin.scans_files() || builtin.file_metadata() {
+            return Err(Error::internal("file plans require Plan::parse_with_table_functions"));
         } else {
             let mut exprs = plan.expr_list(op.args).to_vec();
             exprs.extend_from_slice(plan.expr_list(op.settings));
@@ -73,49 +73,6 @@ pub(super) fn plan_table_function(
         needles: Vec::new(),
         predicate: None,
     }))
-}
-
-// Textual plans lack the binder's storage side table. Restore their settled literals
-// without opening a reader.
-fn textual_file_source(
-    plan: &Plan,
-    op: &logical::TableFunction,
-    builtin: brew_functions::TableFunction,
-) -> Result<crate::TableScanSource> {
-    let constant = |expr| {
-        let value = plan
-            .expr_as::<logical::ConstantExpr>(expr)
-            .ok_or_else(|| Error::internal("file plan requires constant arguments"))?;
-        Ok::<_, Error>(plan.value(value.value).clone())
-    };
-    let paths = plan
-        .expr_list(op.args)
-        .iter()
-        .map(|&expr| match constant(expr)? {
-            brew_common::Value::Varchar(path) => Ok(path),
-            _ => Err(Error::internal("file plan requires string paths")),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let named = plan
-        .name_list(op.options)
-        .iter()
-        .zip(plan.expr_list(op.settings))
-        .map(|(&name, &expr)| Ok((plan.string(name), constant(expr)?)))
-        .collect::<Result<Vec<_>>>()?;
-    let fields = plan.field_list(op.columns).to_vec();
-    let request = brew_storage::table_scanner::ScanRequest {
-        columns: (0..fields.len()).collect(),
-        count_only: fields.is_empty(),
-        ..Default::default()
-    };
-    let storage = brew_functions::file_scan::FileTableStorage::bind(
-        brew_storage::format::default_format_inspector(),
-        builtin,
-        paths,
-        fields,
-        &named,
-    )?;
-    Ok(crate::TableScanSource::Bound { storage: Arc::new(storage), request, arguments: None })
 }
 
 pub(super) fn plan_lateral_function(

@@ -26,6 +26,18 @@ pub struct TableFunctionArgs {
     pub named: BTreeMap<String, Value>,
 }
 
+/// Catalog services available to a reader while resolving named types.
+pub trait ReadCatalog: Debug {
+    /// # Errors
+    /// Reports type names absent from this catalog.
+    fn read_type(&self, text: &str) -> Result<LogicalType>;
+
+    /// Reuse the schema of a current catalog mirror before opening a file footer.
+    fn mirror_schema(&self, _paths: &[String], _binary_as_string: bool) -> Option<&[Field]> {
+        None
+    }
+}
+
 /// Arguments for binding a relation without opening its scanner.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadBindArgs<'a> {
@@ -36,12 +48,16 @@ pub struct ReadBindArgs<'a> {
     pub target: Option<&'a [Field]>,
     /// Normalized SQL options in source order. Direct callers may use `arguments.named`.
     pub options: &'a [(&'static str, Value)],
+    /// Session catalog, when invoked from the SQL binder.
+    pub catalog: Option<&'a dyn ReadCatalog>,
+    /// Allow a lightweight outline for a possible mirror rebind.
+    pub outlined: bool,
 }
 
 impl<'a> ReadBindArgs<'a> {
     #[must_use]
     pub fn new(arguments: &'a TableFunctionArgs, context: TableFunctionBindContext<'a>) -> Self {
-        Self { arguments, context, target: None, options: &[] }
+        Self { arguments, context, target: None, options: &[], catalog: None, outlined: false }
     }
 }
 
@@ -143,6 +159,11 @@ pub trait TableFunctionBindData: Any + Debug + Send + Sync {
         None
     }
 
+    /// Resolved inputs retained for plan serialization.
+    fn paths(&self) -> Option<&[String]> {
+        None
+    }
+
     /// Optional statistics discovered at bind time (for example from Parquet footers).
     fn statistics(&self) -> Option<&dyn TableStatistics> {
         None
@@ -212,6 +233,35 @@ pub trait TableFunction: Debug + Send + Sync {
     /// Rejects unsupported argument types, names or arity.
     fn signature(&self, _given: &TableFunctionTypes) -> Result<Option<TableFunctionSignature>> {
         Ok(None)
+    }
+
+    /// Normalize a constant in the order in which the caller wrote the options.
+    ///
+    /// # Errors
+    /// Returns an error if the value is invalid for this declaration.
+    fn normalize_option(
+        &self,
+        _parameter: crate::table::NamedParameter,
+        value: Value,
+        _given: &LogicalType,
+        _copy: bool,
+        _read: &mut dyn FnMut(&str) -> Result<LogicalType>,
+    ) -> Result<Value> {
+        Ok(value)
+    }
+
+    /// Restore a serialized read from already expanded arguments and settled settings.
+    ///
+    /// # Errors
+    /// Rejects a malformed plan or an implementation without a replay contract.
+    fn restore_read(
+        self: Arc<Self>,
+        _args: &[Value],
+        _fields: &[Field],
+        _settings: &[(&str, Value)],
+        _zone: brew_common::SessionTimeZone,
+    ) -> Result<Arc<dyn TableStorage>> {
+        Err(Error::binder(format!("cannot restore a read of {}", self.name())))
     }
 
     /// Bind a read into immutable storage. Extensions that supply bind data
@@ -336,6 +386,13 @@ impl<F: TableFunction + ?Sized + 'static> TableStorage for TableFunctionStorage<
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn input_paths(&self) -> Option<&[String]> {
+        match &self.binding {
+            Invocation::Constant(data) => data.paths(),
+            Invocation::Deferred(_) => None,
+        }
     }
 
     fn backend_name(&self) -> &'static str {

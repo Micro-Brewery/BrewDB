@@ -3305,6 +3305,15 @@ fn insert(
     index: ast::InsertRef,
 ) -> Result<Bound> {
     let written = ast.insert(index);
+    // An unknown format is a source error, even when the target is also missing.
+    let copy_reader = if let Some(key) = written.copy_format {
+        let format = ast.string(key);
+        Some(parameters.table_functions.resolve_format(format).ok_or_else(|| {
+            Error::not_implemented(format!("COPY FROM with FORMAT {format} is not supported yet"))
+        })?)
+    } else {
+        None
+    };
     let parts: Vec<&str> = ast.name(written.name).collect();
     let name = written_target(ast, catalog, &written, &parts)?;
     if catalog.entry(&name)? == Entry::View {
@@ -3382,12 +3391,14 @@ fn insert(
         }
         // A `COPY t FROM 'file'` reads the file as the columns it lands in, the way DuckDB does,
         // so a value that does not fit is the reader's conversion error on its line rather than a
-        // cast failing later with no line to point at. The `read_csv` under it takes the columns.
-        if written.copy {
+        // cast failing later with no line to point at.
+        if let Some(reader) = copy_reader {
+            binder.copy_reader = Some(reader);
             binder.copy_into = Some(targets.iter().map(|&at| fields[at].clone()).collect());
         }
         binder.unknowns_kept = binder.insert_inputs.is_none();
         let bound = binder.bind_query(ast, written.source)?;
+        binder.copy_reader = None;
         binder.copy_into = None;
         bound
     };
@@ -3437,7 +3448,7 @@ fn insert(
 
     // A value for a `GENERATED ALWAYS` identity column is refused unless the statement said
     // `OVERRIDING`, and `DEFAULT` is not a value. `COPY` puts the value in, as in PostgreSQL.
-    if !written.copy && written.overriding == ast::Overriding::None {
+    if written.copy_format.is_none() && written.overriding == ast::Overriding::None {
         for (from, &at) in targets.iter().enumerate() {
             if target.identity(at) == Some(brew_catalog::Identity::Always)
                 && !all_default(ast, written.source, from)

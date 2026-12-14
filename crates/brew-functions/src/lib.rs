@@ -1,11 +1,6 @@
 //! Unified scalar, nested, aggregate, window, regex, and metadata function library.
 //!
 //! Rank 3 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
-//!
-//! [`file_scan`] provides shared file storage and work distribution. The concrete
-//! readers and file discovery come from `brew-formats` through
-//! [`brew_storage::format::FormatInspector`].
-
 #![forbid(unsafe_code)]
 
 pub mod aggregate;
@@ -14,9 +9,7 @@ pub mod entrycatalog;
 pub mod evaluation;
 pub mod functioncatalog;
 pub use brew_common::implicit;
-pub mod file_bind;
-pub mod file_metadata;
-pub mod file_scan;
+mod file_metadata;
 pub mod kernels;
 pub mod nested;
 pub mod pragmacatalog;

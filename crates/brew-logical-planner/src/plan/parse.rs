@@ -29,6 +29,88 @@ use brew_expr::{
 };
 
 impl Plan {
+    /// Restore the file scans of a printed plan using one database's registry snapshot.
+    /// Arguments in the dump have already been expanded and must not be globbed again.
+    ///
+    /// # Errors
+    /// Rejects malformed plans, missing implementations and incompatible projected fields.
+    pub fn parse_with_table_functions(
+        text: &str,
+        functions: &brew_functions::table_function::TableFunctionView,
+        zone: brew_common::SessionTimeZone,
+    ) -> Result<Self> {
+        let mut plan = Self::parse(text)?;
+        let mut fetches = Vec::new();
+        for at in 0..plan.node_count() {
+            let node = plan.node(at as NodeRef);
+            if let Some(fetch) = node.downcast_ref::<logical::Fetch>() {
+                fetches.push((fetch.index, fetch.input));
+            }
+            let Some(call) = node.function_scan().copied() else { continue };
+            let Some(builtin) = call.builtin.filter(|b| b.scans_files() || b.file_metadata())
+            else {
+                continue;
+            };
+            let name = builtin.name();
+            let reader = functions
+                .get(name)
+                .ok_or_else(|| Error::binder(format!("missing reader {name}")))?;
+            let constant = |expr| {
+                let value = plan
+                    .expr_as::<ConstantExpr>(expr)
+                    .ok_or_else(|| Error::parser("file plan requires constant arguments"))?;
+                Ok::<_, Error>(plan.value(value.value).clone())
+            };
+            let args = plan
+                .expr_list(call.args)
+                .iter()
+                .copied()
+                .map(constant)
+                .collect::<Result<Vec<_>>>()?;
+            let settings = plan
+                .name_list(call.options)
+                .iter()
+                .zip(plan.expr_list(call.settings))
+                .map(|(&name, &expr)| Ok((plan.string(name), constant(expr)?)))
+                .collect::<Result<Vec<_>>>()?;
+            let fields = plan.field_list(call.columns);
+            let storage = reader.restore_read(&args, fields, &settings, zone)?;
+            let columns = if fields == storage.schema() {
+                (0..fields.len()).collect()
+            } else {
+                fields
+                    .iter()
+                    .map(|f| {
+                        storage
+                            .schema()
+                            .iter()
+                            .position(|s| s.name == f.name && s.ty == f.ty)
+                            .ok_or_else(|| {
+                                Error::binder(format!("missing column {} in {name}", f.name))
+                            })
+                    })
+                    .collect::<Result<_>>()?
+            };
+            plan.bind_scan(call.index, functions.id(name), storage);
+            if let Some(scan) = plan.bound_scan_mut(call.index) {
+                scan.request.columns = columns;
+                scan.request.count_only = scan.request.columns.is_empty();
+            }
+        }
+        for (index, mut at) in fetches {
+            loop {
+                let node = plan.node(at);
+                if let Some(source) = node.function_scan() {
+                    plan.copy_scan_binding(source.index, index);
+                    break;
+                }
+                at = node.input(0).ok_or_else(|| Error::parser("missing file scan below Fetch"))?;
+            }
+        }
+        plan.table_function_catalog = Some(functions.clone());
+        Ok(plan)
+    }
+
     /// Reads a plan back from its textual form.
     ///
     /// Printing the result produces the text that was read, which is a test in

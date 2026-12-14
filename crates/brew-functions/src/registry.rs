@@ -28,12 +28,24 @@ impl FunctionSet {
     /// # Errors
     /// Returns a registration error if the builtins conflict.
     pub fn builtins(formats: fn(&TableFunctionRegistry) -> Result<()>) -> Result<Self> {
-        let mut expressions = FunctionRegistry::default();
-        register_all_functions(&mut expressions)?;
         let mut tables = TableFunctionRegistry::new();
         register_builtin_table_functions(&tables)?;
         formats(&tables)?;
         declare_tables(&mut tables)?;
+        Self::with_tables(tables)
+    }
+
+    /// Create an isolated instance with the caller's table implementations and identities.
+    ///
+    /// # Errors
+    /// Returns a registration error if built-in expression functions conflict.
+    pub fn with_table_snapshot(snapshot: TableFunctionView) -> Result<Self> {
+        Self::with_tables(TableFunctionRegistry::from_snapshot(snapshot))
+    }
+
+    fn with_tables(tables: TableFunctionRegistry) -> Result<Self> {
+        let mut expressions = FunctionRegistry::default();
+        register_all_functions(&mut expressions)?;
         Ok(Self { expressions, tables })
     }
 

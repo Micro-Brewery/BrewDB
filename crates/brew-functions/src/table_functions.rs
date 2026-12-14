@@ -1,7 +1,7 @@
 //! Built-in pure in-memory [`TableFunction`] implementations backed by [`TableScanner`].
 //!
-//! The file readers registered by `brew-formats` use [`crate::file_scan`] and share the
-//! same [`crate::table_function::TableFunctionRegistry`].
+//! File readers and in-memory functions share the same
+//! [`crate::table_function::TableFunctionRegistry`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -38,10 +38,7 @@ impl TableStatistics for ExactRowStatistics {
     }
 }
 
-pub(crate) fn projection_indices(
-    schema: &[Field],
-    request: &ScanRequest,
-) -> Result<(Vec<usize>, Vec<Field>)> {
+fn projection_indices(schema: &[Field], request: &ScanRequest) -> Result<(Vec<usize>, Vec<Field>)> {
     if request.count_only {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -629,14 +626,21 @@ fn rows_to_chunks(schema: &[Field], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
     metadata_chunks("metadata", schema, rows, &(0..schema.len()).collect::<Vec<_>>())
 }
 
-pub(crate) fn metadata_scan(
+/// Build metadata rows after validating the projection. The callback sees
+/// which fields are needed and can skip expensive unrequested payloads.
+/// Rows keep their full width, including placeholders for skipped fields.
+///
+/// # Errors
+/// Reports invalid projections, materialization errors or malformed rows.
+pub fn metadata_scan(
     name: &'static str,
     schema: &[Field],
-    rows: &[Vec<Value>],
     request: &ScanRequest,
+    materialize: impl FnOnce(&[Field]) -> Result<Vec<Vec<Value>>>,
 ) -> Result<Arc<dyn TableScanner>> {
     let (projection, output) = projection_indices(schema, request)?;
-    let chunks = metadata_chunks(name, schema, rows, &projection)?;
+    let rows = materialize(&output)?;
+    let chunks = metadata_chunks(name, schema, &rows, &projection)?;
     Ok(metadata_scanner(
         name,
         (0..output.len()).collect(),

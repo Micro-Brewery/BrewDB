@@ -35,9 +35,7 @@ use brew_functions::{
 };
 use brew_storage::format::{is_file, is_pattern};
 
-use crate::bind::host::{
-    default_format_inspector, parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case,
-};
+use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case};
 use crate::plan::{
     AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
@@ -489,9 +487,12 @@ pub(crate) struct Binder<'a> {
     /// The PostgreSQL type of each column an `INSERT` writes, in a PostgreSQL session, so that a
     /// string literal in the `VALUES` right under it is read by the input function of that type.
     pub(crate) insert_inputs: Option<Vec<u32>>,
-    /// The columns a `COPY t FROM` loads, in the order the file holds them, handed to the
-    /// `read_csv` the statement was rewritten into so that the file is read as the table's types
-    /// under the table's names rather than as whatever the sniffer guessed.
+    /// COPY FROM resolves its default reader independently of SQL function names.
+    pub(crate) copy_reader: Option<(
+        brew_expr::function::FunctionId,
+        Arc<dyn brew_functions::table_function::TableFunction>,
+    )>,
+    /// Destination columns in source order, for readers that can use type hints.
     pub(crate) copy_into: Option<Vec<Field>>,
     /// Whether a `DEFAULT` binds as a null that the statement replaces afterwards, which is what an
     /// `UPDATE` does with `SET c = DEFAULT`.
@@ -698,6 +699,7 @@ impl<'a> Binder<'a> {
             counted: None,
             insert_defaults: None,
             insert_inputs: None,
+            copy_reader: None,
             copy_into: None,
             default_as_null: false,
             unknowns_kept: false,

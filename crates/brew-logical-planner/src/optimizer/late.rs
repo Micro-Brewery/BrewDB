@@ -183,8 +183,10 @@ fn fetch(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let fetched = {
         let matched_relation = plan.node(scan);
 
-        if let Some(logical::TableFunction { args, .. }) = matched_relation.function_scan().copied()
+        if let Some(logical::TableFunction { args, index: source_index, .. }) =
+            matched_relation.function_scan().copied()
         {
+            plan.copy_scan_binding(source_index, fetched_index);
             plan.add_node_at(
                 logical::Fetch {
                     input: above,
@@ -924,11 +926,10 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     if let Some(bound) = plan.bound_scan_mut(index) {
         // The ordinal is appended to the original storage schema, even if earlier pruning
         // has already narrowed the logical output.
-        let file =
-            bound.storage.as_any().downcast_ref::<brew_functions::file_scan::FileTableStorage>()?;
+        let widened = bound.storage.file_access()?.with_row_number()?;
         bound.request.columns.push(bound.storage.schema().len());
         bound.request.count_only = false;
-        bound.storage = std::sync::Arc::new(file.with_row_number());
+        bound.storage = widened;
     }
     let widened = plan.add_fields(&fields);
 

@@ -122,7 +122,7 @@ pub fn prepared(ast: &Ast, written: &str) -> String {
 /// One `INSERT` written back out, or `None` for one this does not write the pin's way yet.
 fn insert(ast: &Ast, index: InsertRef) -> Option<String> {
     let held = ast.insert(index);
-    if held.copy {
+    if held.copy_format.is_some() {
         return None;
     }
     let mut out = "INSERT ".to_string();

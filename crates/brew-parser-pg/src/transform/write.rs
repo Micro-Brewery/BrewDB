@@ -252,7 +252,7 @@ impl Transform<'_> {
             source,
             returning,
             conflict,
-            copy: false,
+            copy_format: None,
             overriding,
             truncate: None,
             filter: NONE,
