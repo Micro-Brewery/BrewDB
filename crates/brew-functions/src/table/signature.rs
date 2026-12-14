@@ -366,6 +366,30 @@ declare_table_functions! {
 }
 
 impl TableFunction {
+    #[must_use]
+    pub const fn series_spec(self) -> super::SeriesSpec {
+        super::SeriesSpec { name: self.name(), inclusive: self.inclusive() }
+    }
+
+    #[must_use]
+    pub const fn execution(self) -> super::TableExecution {
+        use super::{SystemInput, TableExecution as Exec};
+        match self {
+            Self::Range | Self::GenerateSeries => Exec::Series(self.series_spec()),
+            Self::Unnest => Exec::ExpandList,
+            Self::JsonEach | Self::JsonTree => {
+                Exec::JsonWalk { recursive: matches!(self, Self::JsonTree) }
+            }
+            Self::PragmaStorageInfo => Exec::System(SystemInput::TableName),
+            Self::BrewDeviceCard => Exec::System(SystemInput::Constants),
+            Self::BrewStrategies => Exec::System(SystemInput::Strategies),
+            _ if self.scans_files() || self.file_metadata() => {
+                Exec::Storage { row_fetch: matches!(self, Self::ReadParquet) }
+            }
+            _ => Exec::System(SystemInput::None),
+        }
+    }
+
     /// Reads rows from a resolved list of files through the format inspector.
     #[must_use]
     pub const fn scans_files(self) -> bool {
@@ -1710,7 +1734,7 @@ fn nothing_at_all(function: TableFunction, arguments: &[LogicalType]) -> Error {
 ///
 /// When the step is zero, with DuckDB's own wording.
 pub fn series(function: TableFunction, start: i64, stop: i64, step: i64) -> Result<Vec<i64>> {
-    let count = series_length(function, start, stop, step)?;
+    let count = series_length(function.series_spec(), start, stop, step)?;
     let mut out = Vec::with_capacity(count);
     let mut at = start;
     for _ in 0..count {
@@ -1735,7 +1759,12 @@ pub fn series(function: TableFunction, start: i64, stop: i64, step: i64) -> Resu
 /// # Errors
 ///
 /// When the step is zero, with DuckDB's own wording, and with PostgreSQL's in a PostgreSQL session.
-pub fn series_length(function: TableFunction, start: i64, stop: i64, step: i64) -> Result<usize> {
+pub fn series_length(
+    function: super::SeriesSpec,
+    start: i64,
+    stop: i64,
+    step: i64,
+) -> Result<usize> {
     if step == 0 {
         return Err(Error::binder("interval cannot be 0!")
             .state(SqlState::INVALID_PARAMETER_VALUE)
@@ -1750,11 +1779,11 @@ pub fn series_length(function: TableFunction, start: i64, stop: i64, step: i64) 
 /// In `i128` because `range(-9223372036854775808, 9223372036854775807)` is a legal call whose
 /// length does not fit in an `i64`, and a length that overflows into a negative is a `Vec` capacity
 /// that panics rather than a query that fails.
-fn length(function: TableFunction, start: i64, stop: i64, step: i64) -> usize {
+fn length(function: super::SeriesSpec, start: i64, stop: i64, step: i64) -> usize {
     let start = i128::from(start);
     let stop = i128::from(stop);
     let step = i128::from(step);
-    let span = if function.inclusive() {
+    let span = if function.inclusive {
         if step > 0 { stop - start + 1 } else { stop - start - 1 }
     } else {
         stop - start
@@ -1975,7 +2004,7 @@ mod tests {
     fn a_span_that_does_not_fit_in_an_i64_does_not_overflow_the_length() {
         // Not run, only counted. The point is that the count is worked out in i128, so this comes
         // out as a huge number rather than as a negative one that becomes a capacity panic.
-        assert_eq!(length(TableFunction::Range, i64::MIN, i64::MAX, 1), usize::MAX);
+        assert_eq!(length(TableFunction::Range.series_spec(), i64::MIN, i64::MAX, 1), usize::MAX);
     }
 
     #[test]

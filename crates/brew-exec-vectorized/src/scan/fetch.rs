@@ -194,7 +194,7 @@ impl Fetch {
         columns: Slice,
         row: ExprRef,
     ) -> Result<Self> {
-        let mut paths = file_arguments(plan, args, brew_functions::TableFunction::ReadParquet)?;
+        let mut paths = file_arguments(plan, args, "read_parquet")?;
         if paths.len() != 1 {
             return Err(Error::internal(format!(
                 "a fetch over {} files, where a row ordinal names no row at all",

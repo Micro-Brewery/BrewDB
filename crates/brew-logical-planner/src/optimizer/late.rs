@@ -898,7 +898,7 @@ fn number(plan: &mut Plan, scan: NodeRef) -> Option<ColumnBinding> {
     // A column after the ordinality would take its place as the last.
     let logical::TableFunction {
         index,
-        builtin: Some(brew_functions::TableFunction::ReadParquet),
+        execution: Some(brew_functions::table::TableExecution::Storage { row_fetch: true }),
         function: _,
         args,
         options,

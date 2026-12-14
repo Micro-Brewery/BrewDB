@@ -298,7 +298,7 @@ mod tests {
             Box::new(logical::TableScan::Function(logical::TableFunction {
                 index: 0,
                 function: 0,
-                builtin: None,
+                execution: None,
                 args: Slice::EMPTY,
                 options: Slice::EMPTY,
                 settings: Slice::EMPTY,
@@ -309,7 +309,7 @@ mod tests {
                 input: 0,
                 index: 0,
                 function: 0,
-                builtin: None,
+                execution: None,
                 args: Slice::EMPTY,
                 options: Slice::EMPTY,
                 settings: Slice::EMPTY,

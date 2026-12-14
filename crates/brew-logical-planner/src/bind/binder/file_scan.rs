@@ -365,7 +365,7 @@ impl<'a> Binder<'a> {
         let Some(logical::TableFunction {
             index,
             function,
-            builtin,
+            execution,
             args,
             options,
             settings,
@@ -375,16 +375,7 @@ impl<'a> Binder<'a> {
         else {
             return node;
         };
-        let series = matches!(
-            builtin,
-            Some(
-                TableFunction::Range
-                    | TableFunction::GenerateSeries
-                    | TableFunction::Unnest
-                    | TableFunction::JsonEach
-                    | TableFunction::JsonTree
-            )
-        );
+        let series = execution.is_some_and(brew_functions::table::TableExecution::supports_lateral);
         if !series {
             return node;
         }
@@ -396,7 +387,7 @@ impl<'a> Binder<'a> {
             input,
             index,
             function,
-            builtin,
+            execution,
             args,
             options,
             settings,
@@ -720,7 +711,7 @@ impl<'a> Binder<'a> {
         let node = self.plan.add_node(logical::TableScan::Function(logical::TableFunction {
             index,
             function: function_name,
-            builtin: None,
+            execution: None,
             args,
             options,
             settings,
@@ -921,7 +912,7 @@ impl<'a> Binder<'a> {
         if function == TableFunction::DuckdbFunctions {
             self.plan.table_function_catalog = Some(self.table_functions.clone());
         }
-        let builtin = function;
+        let execution = function.execution();
         let function = self.plan.intern(function.name());
         let args = self.plan.add_expr_list(args);
         let named: Vec<u32> =
@@ -934,7 +925,7 @@ impl<'a> Binder<'a> {
         let node = self.add_node(logical::TableScan::Function(logical::TableFunction {
             index,
             function,
-            builtin: Some(builtin),
+            execution: Some(execution),
             args,
             options,
             settings,

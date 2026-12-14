@@ -18,13 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// # Errors
 /// Reports invalid bounds and steps before producing any rows for the call.
 pub fn series_steps(
-    function: Builtin,
+    function: super::SeriesSpec,
     mut args: impl ExactSizeIterator<Item = Value>,
     time_zone: SessionTimeZone,
 ) -> Result<Option<Stepping>> {
-    if !matches!(function, Builtin::Range | Builtin::GenerateSeries) {
-        return Err(Error::internal("expected a series function"));
-    }
     let (start, stop, step) = match (args.next(), args.next(), args.next(), args.next()) {
         (Some(stop), None, None, None) => (Value::BigInt(0), stop, Value::BigInt(1)),
         (Some(start), Some(stop), None, None) => (start, stop, Value::BigInt(1)),
@@ -55,7 +52,7 @@ pub fn series_steps(
 ///
 /// An infinite bound, a zero interval, one with mixed signs, and a series past 2^32 moments.
 fn moments(
-    function: Builtin,
+    function: super::SeriesSpec,
     start: &Value,
     stop: &Value,
     step: &Value,
@@ -90,15 +87,15 @@ fn moments(
     }
     let interval = (*months, *days, *micros);
     if zoned {
-        return zoned_steps(function.inclusive(), start, stop, interval, time_zone).map(Some);
+        return zoned_steps(function.inclusive, start, stop, interval, time_zone).map(Some);
     }
-    moment_steps(function.inclusive(), start, stop, interval).map(Some)
+    moment_steps(function.inclusive, start, stop, interval).map(Some)
 }
 
 /// Bound state for independent executions of a table series.
 #[derive(Debug)]
 pub struct SeriesBindData {
-    function: Builtin,
+    function: super::SeriesSpec,
     schema: Vec<Field>,
     steps: Arc<Stepping>,
     stats: ExactRowStatistics,
@@ -110,7 +107,7 @@ impl SeriesBindData {
     /// # Errors
     /// Propagates errors from [`series_steps`].
     pub fn evaluated(
-        function: Builtin,
+        function: super::SeriesSpec,
         ty: LogicalType,
         args: impl ExactSizeIterator<Item = Value>,
         time_zone: SessionTimeZone,
@@ -122,7 +119,7 @@ impl SeriesBindData {
         });
         Ok(Self {
             function,
-            schema: vec![Field::new(function.name(), ty)],
+            schema: vec![Field::new(function.name, ty)],
             stats: ExactRowStatistics { rows: steps.len() as u64 },
             steps: Arc::new(steps),
         })
@@ -162,7 +159,7 @@ impl SeriesBindData {
             .count()
             .min(request.limit.and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX));
         Ok(SeriesTableScanner {
-            name: self.function.name(),
+            name: self.function.name,
             shared: Arc::new(SeriesScanShared {
                 steps: Arc::clone(&self.steps),
                 ty: self.schema[0].ty.clone(),
@@ -312,7 +309,7 @@ pub(super) fn bind_series(
         .map(|(arg, ty)| cast_value_in_time_zone(arg, ty, false, Some(time_zone)))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(SeriesBindData::evaluated(
-        function,
+        function.series_spec(),
         resolved.arguments[0].clone(),
         values.into_iter(),
         time_zone,
@@ -326,7 +323,7 @@ pub(super) fn create_series_scan(
 ) -> Result<Arc<dyn TableScanner>> {
     let bound = bind_data
         .downcast_ref::<SeriesBindData>()
-        .filter(|bound| bound.function == function)
+        .filter(|bound| bound.function == function.series_spec())
         .ok_or_else(|| Error::internal("series received mismatched bind data"))?;
     Ok(Arc::new(bound.scanner(request)?))
 }

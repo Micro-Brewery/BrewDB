@@ -47,11 +47,10 @@ impl Plan {
                 fetches.push((fetch.index, fetch.input));
             }
             let Some(call) = node.function_scan().copied() else { continue };
-            let Some(builtin) = call.builtin.filter(|b| b.scans_files() || b.file_metadata())
-            else {
+            let Some(brew_functions::table::TableExecution::Storage { .. }) = call.execution else {
                 continue;
             };
-            let name = builtin.name();
+            let name = plan.string(call.function);
             let reader = functions
                 .get(name)
                 .ok_or_else(|| Error::binder(format!("missing reader {name}")))?;
@@ -317,7 +316,7 @@ impl Reader<'_> {
                 Ok(Built::leaf(Box::new(logical::TableScan::Function(logical::TableFunction {
                     index,
                     function,
-                    builtin: brew_functions::TableFunction::lookup(plan.string(function)),
+                    execution: brew_functions::table::TableExecution::lookup(plan.string(function)),
                     args,
                     options,
                     settings,
@@ -327,7 +326,8 @@ impl Reader<'_> {
             }
             "LateralFunction" => {
                 let function = read_name(plan, c)?;
-                let builtin = brew_functions::TableFunction::lookup(plan.string(function));
+                let execution =
+                    brew_functions::table::TableExecution::lookup(plan.string(function));
                 c.expect_word("args")?;
                 c.expect("=")?;
                 let args = read_expr_list(plan, c)?;
@@ -340,7 +340,7 @@ impl Reader<'_> {
                         input,
                         index,
                         function,
-                        builtin,
+                        execution,
                         args,
                         options,
                         settings,

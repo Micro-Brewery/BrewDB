@@ -9,7 +9,6 @@
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, NodeRef};
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_functions::TableFunction;
 
 use crate::bind::binder::Binder;
 use crate::bind::scope::{Scope, Visible};
@@ -45,28 +44,20 @@ impl Binder<'_> {
         let relation = self.plan().node(node);
         let fields = relation
             .function_scan()
-            .map(|call| (call.index, call.function, call.builtin, call.columns))
+            .map(|call| (call.index, call.function, call.execution, call.columns))
             .or_else(|| {
                 relation
                     .downcast_ref::<logical::LateralFunction>()
-                    .map(|call| (call.index, call.function, call.builtin, call.columns))
+                    .map(|call| (call.index, call.function, call.execution, call.columns))
             });
-        let Some((index, function, builtin, columns)) = fields else {
+        let Some((index, function, execution, columns)) = fields else {
             return Err(Error::not_implemented(
                 "WITH ORDINALITY for a call that is not a table function",
             ));
         };
         let name = self.plan().string(function).to_owned();
-        let numbered = matches!(
-            builtin,
-            Some(
-                TableFunction::Range
-                    | TableFunction::GenerateSeries
-                    | TableFunction::Unnest
-                    | TableFunction::JsonEach
-                    | TableFunction::JsonTree
-            )
-        );
+        let numbered =
+            execution.is_some_and(brew_functions::table::TableExecution::supports_lateral);
         if !numbered {
             return Err(unnumbered(&name));
         }

@@ -62,8 +62,8 @@ use brew_common::bounds::{Bound, Op};
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
-use brew_functions::TableFunction;
 use brew_functions::aggregate::Accumulator;
+use brew_functions::table::{SystemInput, TableExecution};
 use brew_logical_planner::{
     AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
     ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
@@ -2620,19 +2620,25 @@ fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
 }
 
 /// Evaluates `brew_device_card(path[, iterations])` arguments and wraps the rows in [`Metadata`].
-fn device_card_table(plan: &Plan, args: Slice, index: u32, columns: Slice) -> Result<Metadata> {
+fn constant_table(
+    name: &str,
+    plan: &Plan,
+    args: Slice,
+    index: u32,
+    columns: Slice,
+) -> Result<Metadata> {
     let values: Vec<&Value> = plan
         .expr_list(args)
         .iter()
         .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
             Some(constant) => Ok(plan.value(constant.value)),
-            None => Err(Error::not_implemented(
-                "brew_device_card() given an argument that is not a constant",
-            )),
+            None => Err(Error::not_implemented(format!(
+                "{name}() given an argument that is not a constant"
+            ))),
         })
         .collect::<Result<_>>()?;
     let (fields, rows) = brew_system_tables::device_card_from_values(&values)?;
-    Metadata::new(TableFunction::BrewDeviceCard.name(), &fields, &rows, plan, index, columns)
+    Metadata::new(name, &fields, &rows, plan, index, columns)
 }
 
 impl<'a> Building<'a, '_> {
@@ -2747,55 +2753,24 @@ impl<'a> Building<'a, '_> {
     /// Materialize session-dependent metadata once per execution.
     fn metadata_cursor(&self, op: &brew_physical_planner::TableFunction) -> Result<Metadata> {
         let plan = self.plan;
-        let brew_physical_planner::TableFunction { index, args, columns, builtin, .. } = *op;
-        match builtin {
-            TableFunction::PragmaStorageInfo => {
-                let written = pragma_name(plan, args)?;
-                self.system_table(
-                    TableFunction::PragmaStorageInfo.name(),
-                    Some(&written),
-                    plan,
-                    index,
-                    columns,
-                )
-            }
-            TableFunction::BrewDeviceCard => device_card_table(plan, args, index, columns),
-            function @ (TableFunction::BrewStrategies
-            | TableFunction::BrewLinks
-            | TableFunction::BrewWriteMetrics
-            | TableFunction::BrewCodecMetrics
-            | TableFunction::BrewStatementMetrics
-            | TableFunction::DuckdbKeywords
-            | TableFunction::DuckdbTypes
-            | TableFunction::DuckdbFunctions
-            | TableFunction::DuckdbSettings
-            | TableFunction::DuckdbDatabases
-            | TableFunction::DuckdbSchemas
-            | TableFunction::DuckdbTables
-            | TableFunction::DuckdbViews
-            | TableFunction::DuckdbTriggers
-            | TableFunction::DuckdbSequences
-            | TableFunction::DuckdbIndexes
-            | TableFunction::DuckdbDependencies
-            | TableFunction::DuckdbConstraints
-            | TableFunction::DuckdbColumns
-            | TableFunction::DuckdbExtensions
-            | TableFunction::DuckdbOptimizers
-            | TableFunction::DuckdbDialects
-            | TableFunction::DuckdbGrammarExtensions
-            | TableFunction::DuckdbVariables
-            | TableFunction::DuckdbPreparedStatements
-            | TableFunction::PragmaVersion
-            | TableFunction::PragmaPlatform
-            | TableFunction::PragmaUserAgent
-            | TableFunction::PragmaDatabaseSize
-            | TableFunction::PragmaShowTables
-            | TableFunction::PragmaShowDatabases
-            | TableFunction::PragmaShowTablesExpanded) => {
-                self.system_table(function.name(), None, plan, index, columns)
-            }
-            _ => Err(Error::internal("non-metadata function planned as a metadata scan")),
+        let brew_physical_planner::TableFunction { index, args, columns, execution, .. } = *op;
+        let TableExecution::System(input) = execution else {
+            return Err(Error::internal("non-metadata function planned as a metadata scan"));
+        };
+        let name = &op.function_name;
+        if input == SystemInput::Constants {
+            return constant_table(name, plan, args, index, columns);
         }
+        let argument =
+            (input == SystemInput::TableName).then(|| pragma_name(plan, args)).transpose()?;
+        self.system_table(
+            name,
+            argument.as_deref(),
+            input == SystemInput::Strategies,
+            plan,
+            index,
+            columns,
+        )
     }
 
     /// Everything a link join needs out of the catalog, or the reason it cannot be built.
@@ -2937,15 +2912,12 @@ impl<'a> Building<'a, '_> {
         &self,
         name: &str,
         arg: Option<&str>,
+        strategies: bool,
         plan: &Plan,
         index: u32,
         columns: Slice,
     ) -> Result<Metadata> {
-        let strategy_rows = if name == TableFunction::BrewStrategies.name() {
-            registries().rows()
-        } else {
-            Vec::new()
-        };
+        let strategy_rows = if strategies { registries().rows() } else { Vec::new() };
         let mut context = SystemTableContext::new(self.session, self.memory)
             .with_strategies(&strategy_rows)
             .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);

@@ -452,7 +452,7 @@ mod tests {
         let node = plan.add_node(logical::TableScan::Function(logical::TableFunction {
             index: 0,
             function: name,
-            builtin: brew_functions::TableFunction::lookup(plan.string(name)),
+            execution: brew_functions::table::TableExecution::lookup(plan.string(name)),
             args: empty,
             options: empty,
             settings: empty,
@@ -510,7 +510,7 @@ mod tests {
             input,
             index: 1,
             function: name,
-            builtin: brew_functions::TableFunction::lookup(plan.string(name)),
+            execution: brew_functions::table::TableExecution::lookup(plan.string(name)),
             args: empty,
             options: empty,
             settings: empty,

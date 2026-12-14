@@ -1,6 +1,8 @@
 //! Table function contracts, SQL declarations, registration and scan implementations.
 mod catalog;
 mod definition;
+mod execution;
+pub use execution::{SeriesSpec, SystemInput, TableExecution};
 mod file_metadata;
 mod generate_series;
 mod metadata;

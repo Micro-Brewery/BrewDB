@@ -201,10 +201,11 @@ pub fn scanned(plan: &Plan, node: crate::plan::NodeRef) -> Option<u32> {
     {
         let matched_relation = plan.node(node);
 
-        if let Some(logical::TableFunction { index, builtin, .. }) =
+        if let Some(logical::TableFunction { index, execution, .. }) =
             matched_relation.function_scan().copied()
         {
-            (builtin == Some(brew_functions::TableFunction::ReadParquet)).then_some(index)
+            (execution == Some(brew_functions::table::TableExecution::Storage { row_fetch: true }))
+                .then_some(index)
         } else if let Some(logical::CatalogScan { index, .. }) =
             matched_relation.catalog_scan().copied()
         {
