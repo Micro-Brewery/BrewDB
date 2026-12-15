@@ -130,7 +130,6 @@ dependencies = [
  "brew-logical-planner",
  "brew-physical-planner",
  "brew-pipeline",
- "brew-storage",
  "brew-vector",
  "cranelift-codegen",
  "cranelift-frontend",
@@ -144,7 +143,6 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
- "brew-expr",
  "brew-formats",
  "brew-functions",
  "brew-logical-planner",
@@ -275,7 +273,6 @@ name = "brew-pipeline"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-storage",
  "brew-vector",
 ]
 

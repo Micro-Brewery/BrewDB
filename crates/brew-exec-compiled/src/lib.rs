@@ -5,13 +5,12 @@
 //! - [`ir`]: flat SSA pipeline IR (QIR), parser, printer, and verifier.
 //! - [`interp`]: QIR interpreter tier.
 //! - [`direct`]: single-pass x86-64 machine-code emitter.
-//! - [`clif`]: optional Cranelift optimizing JIT tier (`qc-clif` feature).
+//! - `clif`: optional Cranelift optimizing JIT tier (`qc-clif` feature).
 //! - [`rt`]: compiled runtime ABI, strings, hash tables, and executable code arena.
 //! - [`plan`]: compiled physical plan and refusal reporting.
 //! - [`pipe`]: pipeline splitting at breakers.
 //! - [`codegen`]: QIR pipeline function generation.
 //! - [`driver`]: tiered pipeline driver, runtime host seam, and result assembly.
-//! - [`lowerer`]: `PhysicalPlan` to `MetaPipeline` lowering facade.
 
 #![deny(unsafe_code)]
 
@@ -22,7 +21,6 @@ pub mod direct;
 pub mod driver;
 pub mod interp;
 pub mod ir;
-pub mod lowerer;
 pub mod pipe;
 pub mod plan;
 pub mod rt;
@@ -31,4 +29,3 @@ pub use driver::{
     Ablate, Answer, ColumnStats, Compiled, Options, Refusal, Report, ScanDriver, ScanHandoff,
     Switch, Switches, Tier, TopCutoff, Under, compile_physical, moved_up,
 };
-pub use lowerer::{CompileRefusal, CompileTier, CompiledLowerer};

@@ -1,6 +1,6 @@
 use crate::{
-    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, FilterMode, Join, Limit,
-    MaterializedCte, Project, SetOp, Sort, TopN, Values, plan_physical,
+    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, Join, Limit, MaterializedCte,
+    Project, SetOp, Sort, TopN, Values, plan_physical,
 };
 use brew_common::{ErrorCode, LogicalType, Result};
 use brew_expr::{
@@ -14,20 +14,35 @@ fn planned_scan_filter_project_has_fixed_slots() {
     let plan = Plan::parse("Project #1 [#0.1::INTEGER AS second, #0.0::INTEGER AS first]\n  Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let before = plan.to_string();
     let physical = plan_physical(&plan, plan.root()).expect("plan");
-    assert_eq!(physical.operators().len(), 3);
-    assert_eq!(
-        physical.operators()[1].node.downcast_ref::<Filter>().expect("filter").mode,
-        FilterMode::Scan
-    );
-    let project = physical.operators()[2].node.downcast_ref::<Project>().expect("project");
+    assert_eq!(physical.operators().len(), 2);
+    let input = &physical.operators()[0];
+    let scan = input.node.downcast_ref::<crate::TableScan>().expect("scan");
+    let pushed = scan.predicate.as_ref().expect("predicate");
+    assert_eq!(input.logical_output(), pushed.logical);
+    assert_ne!(input.logical, pushed.logical);
+    assert!(pushed.bounds.whole);
+    let project = physical.operators()[1].node.downcast_ref::<Project>().expect("project");
     let (exprs, inputs) = (&project.exprs, &project.bindings);
     let view = inputs.expressions(&plan);
     assert_eq!(view.expr_as::<InputExpr>(exprs[0]), Some(&InputExpr::new(1)));
     assert_eq!(view.expr_as::<InputExpr>(exprs[1]), Some(&InputExpr::new(0)));
     assert_eq!(plan.to_string(), before);
     plan.validate().expect("logical arena unchanged");
-    assert!(physical.explain().contains("Filter (in Scan)"));
-    assert!(physical.explain().contains("physical=2, logical=2"));
+    assert!(physical.explain().contains("predicate logical=1"));
+    assert!(physical.explain().contains("physical=1, logical=2"));
+}
+
+#[test]
+fn a_residual_filter_above_a_fused_scan_keeps_both_expressions() {
+    let plan = Plan::parse("Filter (#0.0::INTEGER < 5::INTEGER)::BOOLEAN\n  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    TableScan memory.main.t AS t #0 [a::INTEGER]").unwrap();
+    let physical = plan_physical(&plan, plan.root()).unwrap();
+    assert_eq!(physical.operators().len(), 2);
+    let scan = &physical.operators()[0];
+    let filter = physical.root().node.downcast_ref::<Filter>().unwrap();
+    assert_eq!(filter.input, 0);
+    assert_eq!(scan.logical_output(), plan.node(plan.root()).inputs().next().unwrap());
+    assert_ne!(scan.node.expressions(), &[filter.predicate]);
+    assert_eq!(physical.root().logical_output(), plan.root());
 }
 
 #[test]
@@ -35,7 +50,6 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
     let plan = Plan::parse("Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n  Project #1 [#0.1::INTEGER AS b, #0.0::INTEGER AS a]\n    TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]").expect("logical plan");
     let physical = plan_physical(&plan, plan.root()).expect("plan");
     let filter = physical.operators()[2].node.downcast_ref::<Filter>().expect("filter");
-    assert_eq!(filter.mode, FilterMode::Stream);
     let predicate = filter.predicate;
     let view = filter.bindings.expressions(&plan);
     let Some(&CompareExpr { left, .. }) = view.expr_as::<CompareExpr>(predicate) else {
@@ -340,8 +354,8 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
     let physical = plan_physical(&plan, plan.root()).expect("physical");
     let scan = physical.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
-    assert!(!scan.pruning.is_empty());
-    assert!(scan.predicate.as_ref().expect("predicate").whole);
+    assert!(!scan.predicate.as_ref().unwrap().bounds.tests.is_empty());
+    assert!(scan.predicate.as_ref().expect("predicate").bounds.whole);
     let rewritten = physical
         .rewrite(&plan, &mut |node, context| {
             if node.downcast_ref::<crate::TableScan>().is_some() {
@@ -353,14 +367,13 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
         .expect("predicate rewrite");
     let scan = rewritten.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
     let predicate = scan.predicate.as_ref().expect("predicate");
-    assert!(scan.pruning.is_empty());
-    assert!(scan.needles.is_empty());
-    assert!(predicate.tests.is_empty());
-    assert!(!predicate.whole);
-    assert!(predicate.conjuncts.is_empty());
+    assert!(predicate.bounds.tests.is_empty());
+    assert!(predicate.bounds.needles.is_empty());
+    assert!(!predicate.bounds.whole);
+    assert!(predicate.bounds.conjuncts.is_empty());
     assert_eq!(predicate.predicate, replacement);
-    let filter = rewritten.operators()[1].node.downcast_ref::<Filter>().expect("filter");
-    assert_eq!(filter.predicate, replacement);
+    assert_eq!(rewritten.operators().len(), 1);
+    assert_eq!(rewritten.root().logical_output(), plan.root());
     // A numeric replacement cannot be accepted as a Boolean filter, even through a node rewrite.
     let numeric = plan.add_constant(brew_common::Value::Integer(7));
     assert!(
@@ -374,4 +387,119 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
             })
             .is_err()
     );
+}
+
+#[test]
+fn literal_sources_use_rewritten_expressions_and_independent_cursors() -> Result<()> {
+    use brew_common::{Session, Value, seam::Settings};
+    use brew_pipeline::Progress;
+    use brew_vector::Chunk;
+
+    for (text, expected) in [
+        ("Dummy", vec![vec![]]),
+        (
+            "Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]",
+            vec![vec![Value::Integer(2)], vec![Value::Integer(1)]],
+        ),
+        ("Values #0 [] rows=[[], []]", vec![vec![], vec![]]),
+    ] {
+        let plan = Plan::parse(text)?;
+        let physical = plan_physical(&plan, plan.root())?.rewrite(&plan, &mut |op, ctx| {
+            let mut roots = op.expressions().to_vec();
+            roots.reverse();
+            op.with_new_expressions(&roots, ctx)
+        })?;
+        let op = &physical.root().node;
+        assert_eq!(op.execution_capabilities()?, crate::ExecutionCapabilities::SOURCE);
+        assert!(!op.reads_storage());
+        let ctx = crate::PrepareContext {
+            plan: &plan,
+            logical: plan.root(),
+            inputs: &[],
+            seams: &Settings::new(),
+            session: &Session::new(),
+            marking: false,
+        };
+        for _ in 0..2 {
+            let state = op.clone().create_state(&ctx)?.source.expect("source");
+            let mut morsel = state.morsel().expect("literal batch");
+            let mut chunk = Chunk::empty(&[]);
+            assert_eq!(state.read(&mut morsel, &mut chunk)?, Progress::Done);
+            assert_eq!(
+                (0..chunk.len()).map(|row| chunk.row(row).collect::<Vec<_>>()).collect::<Vec<_>>(),
+                expected
+            );
+            assert!(state.morsel().is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn logical_file_and_table_fetch_share_a_unary_physical_node() {
+    use crate::{ExecutionCapabilities, Fetch, FetchTarget, PhysicalOperator, PhysicalRole};
+    for (fetch, file, keep) in [
+        ("Fetch args=['items.parquet'::VARCHAR] row=#0.0::BIGINT", true, false),
+        ("TableFetch memory.main.t row=#0.0::BIGINT", false, false),
+        ("TableFetch memory.main.t row=#0.0::BIGINT keep_input", false, true),
+    ] {
+        let plan = Plan::parse(&format!(
+            "{fetch} #1 [s::VARCHAR]\n  TableScan memory.main.ids AS ids #0 [id::BIGINT]"
+        ))
+        .unwrap();
+        let physical = plan_physical(&plan, plan.root()).unwrap();
+        physical.admit_execution(false).unwrap();
+        let node = physical.root().node.downcast_ref::<Fetch>().expect("one Fetch node");
+        assert_eq!(node.name(), "Fetch");
+        assert_eq!(node.inputs(), &[0]);
+        assert_eq!(node.role(), PhysicalRole::Streaming);
+        assert_eq!(node.execution_capabilities().unwrap(), ExecutionCapabilities::STREAM);
+        assert_eq!(node.keep_input, keep);
+        assert_eq!(matches!(node.target, FetchTarget::File), file);
+        assert_eq!(node.schema().width(), if keep { 2 } else { 1 });
+        assert_eq!(node.expressions().len(), if file { 2 } else { 1 });
+        assert_eq!(physical.operators()[0].node.role(), PhysicalRole::Source);
+        assert!(!physical.explain().contains("TableFetch"));
+    }
+}
+
+#[test]
+fn fetch_reads_distinct_ordinals_once_and_restores_join_multiplicity() {
+    use brew_common::Value;
+    use brew_vector::{Chunk, Vector};
+    let ids = Vector::from_values(
+        LogicalType::BigInt,
+        &[Value::BigInt(7), Value::BigInt(2), Value::BigInt(7)],
+    )
+    .unwrap();
+    let input = Chunk::new(vec![ids.clone()]).unwrap();
+    for keep in [true, false] {
+        let out = crate::Fetch::gather(&input, &ids, keep, |rows| {
+            assert_eq!(rows, &[2, 7]);
+            Chunk::new(vec![Vector::from_values(
+                LogicalType::Integer,
+                &[Value::Integer(20), Value::Integer(70)],
+            )?])
+        })
+        .unwrap();
+        let col = usize::from(keep);
+        assert_eq!(out.width(), col + 1);
+        for (at, n) in [70, 20, 70].into_iter().enumerate() {
+            assert_eq!(out.value_at(at, col), Value::Integer(n));
+            if keep {
+                assert_eq!(out.value_at(at, 0), input.value_at(at, 0));
+            }
+        }
+    }
+    for value in [Value::BigInt(-1), Value::Null] {
+        let bad = Vector::from_values(LogicalType::BigInt, &[value]).unwrap();
+        let batch = Chunk::new(vec![bad.clone()]).unwrap();
+        assert!(
+            crate::Fetch::gather(&batch, &bad, false, |_| panic!(
+                "invalid ordinal reached storage"
+            ))
+            .is_err()
+        );
+    }
+    assert!(crate::Fetch::gather(&input, &ids, false, |_| Ok(Chunk::empty(&[]))).is_err());
 }

@@ -38,7 +38,7 @@ use brew_vector::Chunk;
 use crate::Lease;
 use crate::Morsel;
 use crate::Progress;
-use crate::{GlobalOperatorState, GlobalSourceState, OperatorState, Sink, Stream};
+use crate::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, OperatorState, Sink, Stream};
 
 /// One operator with a clock and a set of counters around it.
 #[derive(Debug)]
@@ -245,12 +245,16 @@ impl<K: Sink> Sink for Watched<K> {
         self.inner.stops_early()
     }
 
+    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+        self.inner.wait_ready(blocked, cancel)
+    }
+
     fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress> {
         let taken = rows(chunk);
         let measure = Measure::start(&self.counters);
         let progress = self.inner.sink(chunk, local);
         measure.stop(&self.counters);
-        if progress.is_ok() {
+        if matches!(progress, Ok(Progress::More | Progress::Done)) {
             self.counters.took(taken);
         }
         progress
@@ -263,7 +267,7 @@ impl<K: Sink> Sink for Watched<K> {
         let measure = Measure::start(&self.counters);
         let progress = self.inner.sink_taking(chunk, local);
         measure.stop(&self.counters);
-        if progress.is_ok() {
+        if matches!(progress, Ok(Progress::More | Progress::Done)) {
             self.counters.took(taken);
         }
         progress
@@ -419,5 +423,68 @@ impl GlobalOperatorState for WatchedStream<'_> {
             self.counters.made(rows(chunk));
         }
         progress
+    }
+}
+
+/// Instrument a dynamically prepared sink using the same counters as its reader.
+#[must_use]
+pub fn watch_sink<'a>(
+    sink: Arc<dyn GlobalSinkState + 'a>,
+    counters: Arc<Counters>,
+) -> Arc<dyn GlobalSinkState + 'a> {
+    Arc::new(Watched::new(SinkRef(sink), counters))
+}
+
+#[derive(Debug)]
+struct SinkRef<'a>(Arc<dyn GlobalSinkState + 'a>);
+
+impl Sink for SinkRef<'_> {
+    type Local = OperatorState;
+
+    fn local(&self) -> OperatorState {
+        self.0.local_state()
+    }
+    fn parallel(&self) -> bool {
+        self.0.parallel()
+    }
+    fn prepare(&self, threads: &Lease<'_>) -> Result<()> {
+        self.0.prepare_once(threads)
+    }
+    fn at(&self, morsel: &Morsel, local: &mut OperatorState) -> Result<()> {
+        self.0.at_state(morsel, local)
+    }
+    fn keeps_morsels(&self) -> bool {
+        self.0.keeps_order()
+    }
+    fn stops_early(&self) -> bool {
+        self.0.may_stop()
+    }
+    fn wants_full(&self) -> bool {
+        self.0.wants_full_chunks()
+    }
+    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+        self.0.wait_ready_state(blocked, cancel)
+    }
+
+    fn sink(&self, chunk: &Chunk, local: &mut OperatorState) -> Result<Progress> {
+        self.0.sink_state(chunk, local)
+    }
+    fn sink_taking(&self, chunk: &mut Chunk, local: &mut OperatorState) -> Result<Progress> {
+        self.0.sink_taking_state(chunk, local)
+    }
+    fn combine(&self, local: OperatorState) -> Result<()> {
+        self.0.combine_state(local)
+    }
+    fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
+        self.0.finalize_state(threads)
+    }
+    fn finalize_degree(&self, ceiling: usize) -> usize {
+        self.0.finalize_width(ceiling)
+    }
+    fn gather(&self) -> usize {
+        self.0.gather_rows()
+    }
+    fn weight(&self) -> usize {
+        self.0.row_weight()
     }
 }

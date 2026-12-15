@@ -208,7 +208,9 @@ pub fn run_parallel(
 
     // After every instance and before the finish. What an operator owes at the end is a fact about
     // all of them put together, which is why no instance could have said it on its way out.
+    cancel.check()?;
     drain(pipeline, cancel, alone)?;
+    cancel.check()?;
 
     let measured = Span::start();
     let finalized = pipeline.sink().finalize_state(lease);

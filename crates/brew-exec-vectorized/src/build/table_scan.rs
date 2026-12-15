@@ -22,27 +22,15 @@ pub(super) fn try_prepare<'a>(
     }
     #[cfg(test)]
     pipeline_builder::record_cursor_open();
-    let pushed = scan.predicate.as_ref().map(|p| Pushdown {
-        node: p.logical,
-        predicate: p.predicate,
-        inputs: Some(p.inputs.clone()),
-        tests: p.tests.clone(),
-        whole: p.whole,
-        conjuncts: p.conjuncts.clone(),
-        marks: building.marking == Some(p.logical),
-    });
-    let pushed = pushed.or_else(|| building.pushing.take());
+    let pushed = scan.predicate.clone();
     let filters = Filters {
-        pruning: if scan.predicate.is_some() {
-            scan.pruning.clone()
-        } else {
-            std::mem::take(&mut building.pruning)
-        },
-        needles: if scan.predicate.is_some() {
-            scan.needles.clone()
-        } else {
-            std::mem::take(&mut building.needles)
-        },
+        pruning: pushed
+            .as_ref()
+            .map_or_else(|| std::mem::take(&mut building.pruning), |p| p.bounds.tests.clone()),
+        needles: pushed
+            .as_ref()
+            .map_or_else(|| std::mem::take(&mut building.needles), |p| p.bounds.needles.clone()),
+        marks: pushed.as_ref().is_some_and(|p| building.marking == Some(p.logical)),
         pushed,
         sideways: building.sideways.take(),
         also: std::mem::take(&mut building.above),

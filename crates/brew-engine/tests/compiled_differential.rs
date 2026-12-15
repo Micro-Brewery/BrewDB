@@ -10,6 +10,9 @@ use brew_logical_planner::Plan;
 use brew_pipeline::Pool;
 use brew_vector::Chunk;
 
+#[path = "compiled_differential/output.rs"]
+mod output;
+
 /// `t` has repeats, nulls, a long string and more rows than one chunk holds, so a pipeline sees
 /// more than one morsel.
 fn catalog() -> DatabaseState {

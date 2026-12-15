@@ -1,0 +1,300 @@
+//! Column assembly used by both joins and grouped aggregation.
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use brew_common::{LogicalType, Result, Spread, Value, serially};
+use brew_pipeline::Lease;
+use brew_vector::{Assembly, Chunk, Form, Validity, Vector};
+
+use crate::operators::common::parallel::{in_parallel, in_parallel_void};
+
+/// A list of chunks laid end to end, one vector per column.
+///
+/// Both of this operator's two runs over the gathered side want it: the pairs the join answers with
+/// are gathered out of it, and the table that finds the pairs is built over the key columns in the
+/// same shape. A partition of that build reads rows from anywhere in the side, so the keys have to
+/// be one run rather than a list of chunks before it can start.
+///
+/// A short side is laid a column a thread. One column's layout reads one column of each chunk and
+/// writes one vector, and two of them share nothing, so the lease the calling pipeline already holds
+/// gets a column each. A long one is laid on more threads than it has columns, because the `orders`
+/// side of TPC-H q9 is two columns and a million and a half rows. Every piece that has to be decoded
+/// is decoded first on every thread, and then each column in turn has its pieces copied into their
+/// places in one page on every thread, which is what [`brew_vector::concat_on`] does with `spread`.
+/// See docs/specs/perf/73-a-join-side-laid-out-on-every-thread.md.
+///
+/// # Errors
+///
+/// Whatever the assembly says when a column is of a type it has no layout for.
+pub(crate) fn laid_out(
+    types: &[LogicalType],
+    chunks: &[Chunk],
+    constants: bool,
+    threads: &Lease<'_>,
+) -> Result<Vec<Vector>> {
+    laid_out_wanted(types, chunks, constants, &[], threads)
+}
+
+pub(crate) fn laid_out_wanted(
+    types: &[LogicalType],
+    chunks: &[Chunk],
+    constants: bool,
+    wanted: &[bool],
+    threads: &Lease<'_>,
+) -> Result<Vec<Vector>> {
+    let rows: usize = chunks.iter().map(Chunk::len).sum();
+    let keep = |index: usize| wanted.get(index).copied().unwrap_or(true);
+    let held: Vec<Option<Vector>> = (0..types.len())
+        .map(|index| {
+            if !keep(index) {
+                Ok(Some(Vector::constant(types[index].clone(), Value::Null, rows)))
+            } else if constants {
+                constant(&types[index], chunks, index)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect::<Result<_>>()?;
+    let decoded = decoded(types, chunks, &held, rows, threads)?;
+    let one = |index: usize, spread: &Spread<'_>| -> Result<Vector> {
+        if let Some(constant) = &held[index] {
+            return Ok(constant.clone());
+        }
+        if let Some(coded) = coded(chunks, index)? {
+            return Ok(coded);
+        }
+        if let Some(laid) = end_to_end(&types[index], chunks, index, &decoded[index], spread)? {
+            return Ok(laid);
+        }
+        let mut assembly = Assembly::new(types[index].clone(), rows)?;
+        let mut at: Vec<u32> = Vec::new();
+        let mut base: u32 = 0;
+        for chunk in chunks {
+            let len = u32::try_from(chunk.len()).unwrap_or(u32::MAX);
+            at.clear();
+            at.extend(base..base + len);
+            assembly.place(&at, chunk.column(index)?)?;
+            base += len;
+        }
+        assembly.finish()
+    };
+    if rows < SPREAD_ROWS {
+        return in_parallel(threads, types.len(), threads.degree(), "gathered column", |index| {
+            one(index, &serially)
+        });
+    }
+    // A long side lays a column at a time with each column's copy on every thread, because a side
+    // of two columns laid a column a thread used two threads of eight for the longest step.
+    let spread = |count: usize, task: &(dyn Fn(usize) + Sync)| -> Result<()> {
+        in_parallel_void(threads, count, threads.degree(), |at| {
+            task(at);
+            Ok(())
+        })
+    };
+    (0..types.len()).map(|index| one(index, &spread)).collect()
+}
+
+/// How long a side has to be before its columns are laid one after another on every thread rather
+/// than side by side on a thread each.
+const SPREAD_ROWS: usize = 1 << 16;
+
+/// Every piece a column needs decoded before it lays end to end, decoded on every thread at once,
+/// as `[column][chunk]` with `None` where the piece lays as it is.
+///
+/// The decode is most of the work of a layout, and done inside a column's own task it ran on as
+/// many threads as the side has columns. The `orders` side of TPC-H q9 is two packed columns, so
+/// a million and a half rows were unpacked on two threads of eight and the layout was 32 of the
+/// 35 ms the side took to build. A piece is a task here, so the decode takes every thread the
+/// lease has whatever the number of columns, and the copy end to end that follows is a plain move.
+fn decoded(
+    types: &[LogicalType],
+    chunks: &[Chunk],
+    held: &[Option<Vector>],
+    rows: usize,
+    threads: &Lease<'_>,
+) -> Result<Vec<Vec<Option<Vector>>>> {
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    for (index, ty) in types.iter().enumerate() {
+        if nested(ty) || held[index].is_some() {
+            continue;
+        }
+        // Columns that `concat_on` -> `tiled_packed` can unpack directly into the final destination
+        // page skip the intermediate per-chunk flat decode allocation and copy.
+        let direct_packed = rows >= SPREAD_ROWS
+            && matches!(
+                ty.physical(),
+                brew_common::PhysicalType::Int8
+                    | brew_common::PhysicalType::Int16
+                    | brew_common::PhysicalType::Int32
+                    | brew_common::PhysicalType::Int64
+            )
+            && chunks.iter().filter(|c| !c.is_empty()).all(|c| {
+                c.column(index).is_ok_and(|col| matches!(col.form(), Form::Flat | Form::BitPacked))
+            });
+        for (at, chunk) in chunks.iter().enumerate() {
+            let column = chunk.column(index)?;
+            let laid = matches!(column.form(), Form::Flat | Form::StringView)
+                || (direct_packed && column.form() == Form::BitPacked);
+            // A stable dictionary is left for `coded`, which keeps it as codes when every piece
+            // shares its values.
+            if !chunk.is_empty() && !laid && column.stable_dictionary_parts().is_none() {
+                pieces.push((index, at));
+            }
+        }
+    }
+    let mut out: Vec<Vec<Option<Vector>>> =
+        types.iter().map(|_| chunks.iter().map(|_| None).collect()).collect();
+    if pieces.is_empty() {
+        return Ok(out);
+    }
+    let flat = in_parallel(threads, pieces.len(), threads.degree(), "decoded piece", |task| {
+        let (index, at) = pieces[task];
+        // flatten: a build side is probed by row, so a piece that is packed or a constant is
+        // decoded once here rather than once per probe.
+        chunks[at].column(index)?.flatten()
+    })?;
+    for ((index, at), vector) in pieces.into_iter().zip(flat) {
+        out[index][at] = Some(vector);
+    }
+    Ok(out)
+}
+
+/// Whether a type is one an assembly lays rather than a copy end to end.
+fn nested(ty: &LogicalType) -> bool {
+    matches!(
+        ty.storage(),
+        LogicalType::List(_)
+            | LogicalType::Struct(_)
+            | LogicalType::Map(_, _)
+            | LogicalType::Union(_)
+    )
+}
+
+/// One column of the chunks laid end to end in a single copy, or `None` to leave it to an assembly.
+///
+/// An assembly is a scatter. It is built to put rows wherever a caller says, so it flattens each
+/// piece, copies it into its own run, and then walks every row to record where the row went and
+/// whether it is null, only for the finish to find that every row went where it already was. On
+/// TPC-H q9 that was three passes over the 800,000 rows of `partsupp` and the 319,404 joined rows
+/// the last join builds on, and it was a quarter of the time the query spent building its tables.
+/// Laying the chunks end to end is one copy, and none at all when they are windows of one page.
+///
+/// A piece that is not flat is flattened on its own first, which is the copy it would have had in
+/// the assembly anyway. A nested type, and a piece whose flattened run is shorter than the piece
+/// (an untyped null), go to the assembly, which is written for both.
+fn end_to_end<'a>(
+    ty: &LogicalType,
+    chunks: &'a [Chunk],
+    index: usize,
+    decoded: &'a [Option<Vector>],
+    spread: &Spread<'_>,
+) -> Result<Option<Vector>> {
+    if nested(ty) {
+        return Ok(None);
+    }
+    let mut pieces: Vec<Cow<'a, Vector>> = Vec::with_capacity(chunks.len());
+    for (chunk, decoded) in chunks.iter().zip(decoded).filter(|(chunk, _)| !chunk.is_empty()) {
+        let column = chunk.column(index)?;
+        let piece = match (decoded, column.form()) {
+            (Some(decoded), _) => Cow::Borrowed(decoded),
+            (None, Form::Flat | Form::StringView | Form::BitPacked) => Cow::Borrowed(column),
+            // flatten: a build side is probed by row, so a piece that is a dictionary, a constant or
+            // packed is decoded once here rather than once per probe, the copy the assembly made.
+            _ => Cow::Owned(column.flatten()?),
+        };
+        if piece.form() == Form::Flat && short(&piece) {
+            return Ok(None);
+        }
+        pieces.push(piece);
+    }
+    // Views over one shared arena lay without a copy, packed integer columns unpack straight into
+    // the destination page, and anything else that lays is flat.
+    if let Some(laid) = brew_vector::concat_on(ty, &pieces, spread)? {
+        return Ok(Some(laid));
+    }
+    for piece in &mut pieces {
+        if matches!(piece.form(), Form::StringView | Form::BitPacked) {
+            // flatten: fallback when views/packed pieces could not lay directly.
+            *piece = Cow::Owned(piece.flatten()?);
+            if short(piece) {
+                return Ok(None);
+            }
+        }
+    }
+    brew_vector::concat_on(ty, &pieces, spread)
+}
+
+/// One column of the chunks as codes into the one dictionary every piece of it shares, or `None`
+/// when the pieces do not all share one.
+///
+/// A column a Cask table keeps under a table wide dictionary is scanned as codes into it, and
+/// every chunk of the scan points at the same values. Flattening those here turned the codes back
+/// into strings, and everything above the join paid for the strings: on TPC-H q16 the grouping on
+/// `p_brand` and `p_type` hashed and compared their bytes for 118,000 rows, where two codes would
+/// have done. Laid end to end the codes are four bytes a row, a probe gathers them the way it
+/// gathers any dictionary and keeps them stable, and the grouping and the sort above take codes
+/// they already know how to read.
+fn coded(chunks: &[Chunk], index: usize) -> Result<Option<Vector>> {
+    let mut shared: Option<&Arc<Vector>> = None;
+    let mut rows = 0;
+    let mut nulls = false;
+    for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+        let column = chunk.column(index)?;
+        let Some((codes, values)) = column.stable_dictionary_parts() else { return Ok(None) };
+        if codes.len() != column.len() || shared.is_some_and(|held| !Arc::ptr_eq(held, values)) {
+            return Ok(None);
+        }
+        shared = Some(values);
+        rows += codes.len();
+        nulls |= column.validity().has_nulls(column.len());
+    }
+    let Some(values) = shared else { return Ok(None) };
+    let mut codes = Vec::with_capacity(rows);
+    let mut valid = Vec::with_capacity(if nulls { rows } else { 0 });
+    for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+        let column = chunk.column(index)?;
+        let Some((run, _)) = column.stable_dictionary_parts() else { return Ok(None) };
+        codes.extend_from_slice(run);
+        if nulls {
+            let validity = column.validity();
+            valid.extend((0..run.len()).map(|row| validity.is_valid(row)));
+        }
+    }
+    let vector = Vector::stable_dictionary(codes, Arc::clone(values))?;
+    Ok(Some(if nulls {
+        vector.with_validity(Validity::from_iter(rows, |row| valid[row]))
+    } else {
+        vector
+    }))
+}
+
+/// Column `index` as the one value it is in every piece, when it is.
+///
+/// A side joined to a single row carries that row's columns as constants, and laying them out
+/// copied the value once a row through the general copy of a value. On TPC-H q21 the side of
+/// late lines joined to `nation` carried `n_nationkey` and `n_name` that way, and writing
+/// `'SAUDI ARABIA'` 156,739 times was a fifth of the join to `orders` over them. A probe gathers
+/// a constant as a constant, so it stays one all the way up.
+fn constant(ty: &LogicalType, chunks: &[Chunk], index: usize) -> Result<Option<Vector>> {
+    if nested(ty) {
+        return Ok(None);
+    }
+    let mut value: Option<&Value> = None;
+    let mut rows = 0;
+    for chunk in chunks.iter().filter(|chunk| !chunk.is_empty()) {
+        let column = chunk.column(index)?;
+        let Some(here) = column.constant_value() else { return Ok(None) };
+        let nulls = column.validity().has_nulls(column.len());
+        if (nulls && !here.is_null()) || value.is_some_and(|held| held != here) {
+            return Ok(None);
+        }
+        value = Some(here);
+        rows += chunk.len();
+    }
+    Ok(value.map(|value| Vector::constant(ty.clone(), value.clone(), rows)))
+}
+
+/// Whether a flat piece holds fewer values than it has rows, which is what an untyped null is.
+fn short(piece: &Vector) -> bool {
+    piece.data().is_none_or(|data| data.len() != piece.len())
+}

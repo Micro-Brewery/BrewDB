@@ -19,7 +19,7 @@ use super::plan_cte::{plan_cte_scan, plan_materialized_cte, plan_recursive_cte};
 use super::plan_distinct::plan_distinct;
 use super::plan_dummy::plan_dummy;
 use super::plan_explain::plan_explain;
-use super::plan_fetch::{plan_fetch, plan_table_fetch};
+use super::plan_fetch::{Input as FetchInput, plan_fetch};
 use super::plan_filter::plan_filter;
 use super::plan_join::{plan_cross_product, plan_dependent_join, plan_join, plan_link_join};
 use super::plan_limit::{plan_limit, plan_limit_percent, plan_limit_ties};
@@ -119,6 +119,14 @@ impl PhysicalPlanner {
                 .checked_sub(arity)
                 .ok_or_else(|| Error::internal("physical planner child stack underflow"))?;
             let inputs: Vec<usize> = child_stack.drain(split..).collect();
+            if matches!(dispatch, Dispatch::BuiltinVisitor)
+                && let [input] = inputs.as_slice()
+                && plan.node(logical_ref).downcast_ref::<logical::Filter>().is_some()
+                && super::plan_filter::fuse_filter(plan, logical_ref, &mut operators[*input])?
+            {
+                child_stack.push(*input);
+                continue;
+            }
             let node =
                 match dispatch {
                     Dispatch::ExtensionRule(rule_index) => self.extension_rules[rule_index]
@@ -294,7 +302,6 @@ fn plan_builtin_with_visitor(
     }
     struct PhysicalPlanVisitor<'a> {
         plan: &'a Plan,
-        reference: NodeRef,
         inputs: &'a [usize],
         operators: &'a mut [Operator],
         out: Option<Result<Arc<dyn PhysicalOperator>>>,
@@ -305,8 +312,7 @@ fn plan_builtin_with_visitor(
             self.out = Some(plan_table_scan(self.plan, op));
         }
         fn visit_filter(&mut self, op: &logical::Filter) {
-            self.out =
-                Some(plan_filter(self.plan, self.reference, op, self.inputs, self.operators));
+            self.out = Some(plan_filter(self.plan, op, self.inputs, self.operators));
         }
         fn visit_project(&mut self, op: &logical::Project) {
             self.out = Some(plan_project(self.plan, op, self.inputs, self.operators));
@@ -378,10 +384,12 @@ fn plan_builtin_with_visitor(
             self.out = Some(plan_recursive_cte(self.plan, op, self.inputs));
         }
         fn visit_fetch(&mut self, op: &logical::Fetch) {
-            self.out = Some(plan_fetch(self.plan, op, self.inputs, self.operators));
+            self.out =
+                Some(plan_fetch(self.plan, FetchInput::File(op), self.inputs, self.operators));
         }
         fn visit_table_fetch(&mut self, op: &logical::TableFetch) {
-            self.out = Some(plan_table_fetch(self.plan, op, self.inputs, self.operators));
+            self.out =
+                Some(plan_fetch(self.plan, FetchInput::Catalog(op), self.inputs, self.operators));
         }
         fn visit_extension(&mut self, op: &dyn LogicalOperator) {
             self.out = Some(Err(Error::not_implemented(format!(
@@ -391,7 +399,7 @@ fn plan_builtin_with_visitor(
         }
     }
 
-    let mut visitor = PhysicalPlanVisitor { plan, reference, inputs, operators, out: None };
+    let mut visitor = PhysicalPlanVisitor { plan, inputs, operators, out: None };
     plan.node(reference).accept(&mut visitor);
     visitor.out.expect("LogicalOperatorVisitor sets out")
 }

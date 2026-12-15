@@ -25,7 +25,6 @@ brew-physical-planner.workspace = true
 
 [dev-dependencies]
 brew-logical-planner.workspace = true
-brew-storage.workspace = true
 iced-x86.workspace = true
 
 [features]

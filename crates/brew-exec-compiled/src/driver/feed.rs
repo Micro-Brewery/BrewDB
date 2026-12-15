@@ -38,7 +38,7 @@ use crate::rt::like::Like;
 use crate::rt::table::{Agreed, Distinct, GroupTable, Job, LANE_BITS, SetPart};
 use crate::rt::{Ablate, RUNTIME_ERROR, Rt, text};
 use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
-use brew_physical_planner::{NodeRef, ScanHandoff, TopCutoff};
+use brew_physical_planner::{Operator, ScanHandoff, TopCutoff};
 use brew_pipeline::{Lease, Morsel as Cut, Progress, Sink};
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
@@ -52,6 +52,7 @@ type Made = Vec<Vec<(u32, u32)>>;
 
 /// One pipeline being run.
 pub(crate) struct Feed<'a> {
+    target: Option<&'a super::output::Output<'a>>,
     module: &'a Module,
     tiers: &'a Tiers,
     func: usize,
@@ -247,6 +248,7 @@ impl<'a> Feed<'a> {
             _ => (false, Vec::new(), Vec::new()),
         };
         Ok(Feed {
+            target: None,
             module,
             tiers,
             func,
@@ -341,6 +343,18 @@ impl<'a> Feed<'a> {
             from: Vec::new(),
             headers: Headers::default(),
         }
+    }
+
+    /// The final consumer observes one ordered stream. Parallel result workers
+    /// would retain their entire output until the scan ends to restore morsel order.
+    pub(super) fn forward_to(mut self, target: Option<&'a super::output::Output<'a>>) -> Self {
+        if target.is_some() {
+            self.parallel = false;
+            self.ordered = false;
+            self.split = false;
+        }
+        self.target = target;
+        self
     }
 
     /// Says that the pipeline's input has `rows` rows, when that is known.
@@ -718,17 +732,17 @@ impl<'a> Feed<'a> {
         Ok(())
     }
 
-    /// Runs the body over every chunk of a scan by asking the host to drive `scan_node` into this
+    /// Runs the body over every chunk of a scan by asking the host to drive `scan` into this
     /// feed. The host applies zone-map filter pruning, top-N cutoffs, and join-key handoffs.
     pub(crate) fn scan<'p>(
         &'p self,
-        scan_node: NodeRef,
+        scan: &Operator,
         under: Under<'p>,
         handoffs: &[ScanHandoff<'_>],
     ) -> Result<()> {
         let sink = Arc::new(Scan(self));
         under.host.run_scan(
-            scan_node,
+            scan,
             under.execution,
             under.seams,
             sink,
@@ -744,7 +758,16 @@ impl<'a> Feed<'a> {
             return Ok(Progress::Done);
         }
         let Inner { rt, state, out, done, headers, .. } = &mut *inner;
-        self.run(chunk, rt, state, out, done, headers)
+        let progress = self.run(chunk, rt, state, out, done, headers)?;
+        if let Some(target) = self.target {
+            for batch in out.drain(..) {
+                if target.push(batch)? == Progress::Done {
+                    *done = true;
+                    return Ok(Progress::Done);
+                }
+            }
+        }
+        Ok(progress)
     }
 
     /// Runs the body over one chunk against `rt` and `state`.
@@ -1093,7 +1116,7 @@ impl<'a> Feed<'a> {
             let chunk = Chunk::with_rows(vectors, n)?;
             match (&self.cutoff, self.top) {
                 (Some(cut), Some((keys, count))) if count > 0 && n as u64 >= count => {
-                    let mut kept = finish::sort(vec![chunk], keys, Some(count), 0)?;
+                    let mut kept = finish::sort(vec![chunk], keys, Some(count), 0, None)?;
                     let first = keys.first().and_then(|k| match k.expr.kind {
                         crate::plan::Kind::Column(c) => Some(c),
                         _ => None,
@@ -1143,11 +1166,14 @@ impl<'a> Feed<'a> {
                         }
                         let table = inner.rt.table(g.table).ok_or_else(|| gone(g.table))?;
                         let sets = finish::sets(inner.rt, g)?;
-                        let span = span(self.top, g, counting);
+                        let mut span = span(self.top, g, counting);
+                        if self.target.is_some() {
+                            span = span.min(VECTOR_SIZE);
+                        }
                         let mut cuts = Vec::new();
                         for from in (0..table.len()).step_by(span) {
                             let to = (from + span).min(table.len());
-                            cuts.append(&mut piece(
+                            let mut batches = piece(
                                 table,
                                 &sets,
                                 g,
@@ -1155,7 +1181,16 @@ impl<'a> Feed<'a> {
                                 (self.top, counting),
                                 from,
                                 to,
-                            )?);
+                            )?;
+                            if let Some(target) = self.target {
+                                for batch in batches {
+                                    if target.push(batch)? == Progress::Done {
+                                        return Ok(Vec::new());
+                                    }
+                                }
+                            } else {
+                                cuts.append(&mut batches);
+                            }
                         }
                         out = cuts;
                     }
@@ -1320,7 +1355,7 @@ fn piece(
 fn cut(chunk: Chunk, top: Option<(&[Key], u64)>) -> Result<Vec<Chunk>> {
     match top {
         Some((keys, count)) if (count as usize) < chunk.len() => {
-            finish::sort(vec![chunk], keys, Some(count), 0)
+            finish::sort(vec![chunk], keys, Some(count), 0, None)
         }
         _ => Ok(vec![chunk]),
     }

@@ -6,12 +6,9 @@
 //! layer below does not know yet, and the caller runs the vectorized engine instead. [`Compiled::run`]
 //! then runs the stages in order and returns the answer as chunks.
 //!
-//! A pipeline over a base table reads it through the vectorized engine. The plan is cloned with the
-//! `TableScan` node as its root, built by `brew_exec_vectorized` into a query whose root is a sink of ours, and
-//! every chunk the scan produces is handed to the compiled body as one morsel. When a filter sits
-//! right above the `TableScan`, the scan is built from it with `brew_exec_vectorized::build_pruned_into`, which
-//! uses the filter only to skip the parts the zone maps rule out, so the body sees fewer chunks,
-//! runs the filter itself, and none of the zone maps live in this crate. An aggregate
+//! The host receives the exact physical scan selected for each pipeline. It applies the
+//! predicate's block pruning hints. The generated body evaluates the full expression once
+//! per surviving row. An aggregate
 //! over a scan runs on as many workers as the scan has threads, each with its own state and its
 //! own [`Rt`] made by [`Rt::worker`], and the workers' groups are merged into the query's when
 //! they finish. When only a limit with no order reads the groups, the workers agree on the first
@@ -32,7 +29,11 @@
 mod feed;
 mod finish;
 mod merge;
+mod output;
 mod tier;
+
+#[cfg(test)]
+mod tests;
 
 use std::time::Instant;
 
@@ -57,6 +58,7 @@ pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff}
 /// A query the compiled engine has agreed to run.
 #[derive(Debug)]
 pub struct Compiled {
+    physical: PhysicalPlan,
     graph: Graph,
     query: Query,
     tiers: Tiers,
@@ -111,7 +113,7 @@ pub fn compile_physical(
     let generated = started.elapsed().saturating_sub(planned);
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
-    Ok(Compiled { graph, query, tiers, rt })
+    Ok(Compiled { physical: physical.clone(), graph, query, tiers, rt })
 }
 
 /// For each stage, what the statistics say about each column it scans, in the form
@@ -212,7 +214,7 @@ fn check(graph: &Graph) -> std::result::Result<(), Refusal> {
             }
             Stage::Fetch { row, .. } => {
                 if !matches!(row.kind, Kind::Column(_)) {
-                    return Err(Refusal::new("TableFetch", "a row ordinal that is not a column"));
+                    return Err(Refusal::new("Fetch", "a row ordinal that is not a column"));
                 }
             }
         }
@@ -280,7 +282,38 @@ impl Compiled {
     ///
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
-    pub fn run(mut self, under: Under<'_>) -> Result<Answer> {
+    pub fn run(self, under: Under<'_>) -> Result<Answer> {
+        self.drive(under, None)
+    }
+
+    /// Deliver the final stage in order to a single sink instance. The same codegen,
+    /// scan and breaker stages are used as for [`Self::run`]. Only intermediate results
+    /// are retained. Returns the tier switches and compilation report.
+    ///
+    /// # Errors
+    /// Propagates query and sink errors. An error after delivery is terminal.
+    pub fn run_into(
+        self,
+        under: Under<'_>,
+        sink: &dyn brew_pipeline::GlobalSinkState,
+    ) -> Result<(Switches, Report)> {
+        let (stage, limit) = match self.graph.stages.last() {
+            Some(Stage::Limit { input, count, offset, .. }) => {
+                (*input, output::Limit::new(*count, *offset))
+            }
+            _ => (self.graph.stages.len().saturating_sub(1), output::Limit::new(None, 0)),
+        };
+        let target = output::Output::prepare(sink, under.execution.cancel, limit)?;
+        let result = self.drive(under, Some((stage, &target)))?;
+        target.finish()?;
+        Ok((result.switches, result.report))
+    }
+
+    fn drive(
+        mut self,
+        under: Under<'_>,
+        output: Option<(usize, &output::Output<'_>)>,
+    ) -> Result<Answer> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
         let mut unordered = vec![false; self.graph.stages.len()];
@@ -313,6 +346,12 @@ impl Compiled {
             }
         }
         for (at, stage) in self.graph.stages.iter().enumerate() {
+            let target = match output {
+                Some((index, _)) if at > index => break,
+                Some((index, target)) if index == at => Some(target),
+                _ => None,
+            };
+            under.execution.cancel.check()?;
             let chunks = match stage {
                 Stage::Pipeline(p) => {
                     let body = self.query.bodies[at]
@@ -321,11 +360,14 @@ impl Compiled {
                     // An aggregate with no groups the table's statistics answer, as they do for the
                     // vectorized engine, reads no rows.
                     if !self.tiers.rows()
-                        && let Source::Scan { node, .. } = &p.source
-                        && let Some(values) = under.host.summarized_for_scan(*node)?
+                        && let Source::Scan { physical, .. } = &p.source
+                        && let Some(values) =
+                            under.host.summarized_for_scan(&self.physical.operators()[*physical])?
                         && let Some(chunk) = summary(values, stage.columns())
                     {
-                        outputs.push(Some(vec![chunk]));
+                        let mut chunks = Vec::new();
+                        output::emit(target, &mut chunks, chunk)?;
+                        outputs.push(Some(chunks));
                         continue;
                     }
                     // An earlier stage's rows are taken before the pipeline starts, because how
@@ -364,7 +406,7 @@ impl Compiled {
                         under.execution.cancel,
                         unordered[at],
                     )?;
-                    let feed = feed.sized(rows);
+                    let feed = feed.sized(rows).forward_to(target);
                     let feed = match &topped[at] {
                         Some((keys, count)) => feed.topped(keys, *count),
                         None => feed,
@@ -380,7 +422,7 @@ impl Compiled {
                         _ => feed,
                     };
                     match &p.source {
-                        Source::Scan { node, .. } => {
+                        Source::Scan { node, physical, .. } => {
                             let handoffs: Vec<ScanHandoff<'_>> = handed
                                 .iter()
                                 .enumerate()
@@ -392,10 +434,14 @@ impl Compiled {
                                     secondary: at > 0,
                                 })
                                 .collect();
-                            feed.scan(*node, under, &handoffs)?;
+                            feed.scan(&self.physical.operators()[*physical], under, &handoffs)?;
                         }
                         Source::Values { rows, columns } => {
-                            feed.push(&finish::values(rows, columns)?)?;
+                            for part in rows.chunks(brew_vector::VECTOR_SIZE) {
+                                if feed.push(&finish::values(part, columns)?)? == Progress::Done {
+                                    break;
+                                }
+                            }
                         }
                         Source::Stage { .. } => {
                             for chunk in input.unwrap_or_default() {
@@ -408,13 +454,13 @@ impl Compiled {
                     feed.finish()?
                 }
                 Stage::Sort { input, keys, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, None, 0)?
+                    finish::sort(take(&mut outputs, *input)?, keys, None, 0, target)?
                 }
                 Stage::TopN { input, keys, count, offset, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, Some(*count), *offset)?
+                    finish::sort(take(&mut outputs, *input)?, keys, Some(*count), *offset, target)?
                 }
                 Stage::Limit { input, count, offset, .. } => {
-                    finish::limit(take(&mut outputs, *input)?, *count, *offset)?
+                    finish::limit(take(&mut outputs, *input)?, *count, *offset, target)?
                 }
                 Stage::Marked { build, semi, columns, .. } => {
                     let Some(Out::Build(b)) = self.query.bodies[*build].as_ref().map(|b| &b.sink)
@@ -425,7 +471,7 @@ impl Compiled {
                         .rt
                         .join(b.table)
                         .ok_or_else(|| brew_common::Error::internal("a join table is gone"))?;
-                    finish::kept(&table.kept(*semi), &b.layout, columns)?
+                    finish::kept(&table.kept(*semi), &b.layout, columns, target)?
                 }
                 Stage::Fetch { input, table_ref, row, columns, .. } => {
                     let Kind::Column(ordinal) = row.kind else {
@@ -437,6 +483,7 @@ impl Compiled {
                         columns,
                         ordinal,
                         under.host,
+                        target,
                     )?
                 }
             };

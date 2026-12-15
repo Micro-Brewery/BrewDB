@@ -6,7 +6,7 @@ use std::any::Any;
 use std::sync::Arc;
 
 use brew_common::seam::Settings;
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{LogicalType, Result, Value};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TableReference, TopCutoff};
@@ -31,7 +31,7 @@ impl TopCutoff for VectorizedTopCutoff {
 }
 
 /// Lifetime-narrowing adapter allowing a `&'a dyn TableResolver<'a>` to satisfy
-/// `TableResolver<'b>` for any shorter local scope `'b` (such as a cloned scan plan inside
+/// `TableResolver<'b>` for any shorter local scope `'b` (such as a query-local sink inside
 /// [`ScanDriver::run_scan`]).
 #[derive(Debug, Clone, Copy)]
 struct ScopedResolver<'a>(&'a dyn TableResolver<'a>);
@@ -106,7 +106,19 @@ impl ScanDriver for VectorizedScanDriver<'_> {
         crate::walks_siblings(self.plan, self.resolver)
     }
 
-    fn summarized_for_scan(&self, scan_node: NodeRef) -> Result<Option<Vec<Value>>> {
+    fn summarized_for_scan(
+        &self,
+        scan: &brew_physical_planner::Operator,
+    ) -> Result<Option<Vec<Value>>> {
+        let scan_node = scan.logical;
+        if let Some(predicate) = scan
+            .node
+            .downcast_ref::<brew_physical_planner::TableScan>()
+            .and_then(|s| s.predicate.as_ref())
+            && !predicate.is_original(self.plan)
+        {
+            return Ok(None);
+        }
         let Some(aggregate) = summed(self.plan, scan_node) else {
             return Ok(None);
         };
@@ -131,7 +143,7 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     }
 
     fn top_cutoff_for_scan(&self, scan_node: NodeRef) -> Option<Box<dyn TopCutoff>> {
-        let top = topping(self.plan, filtered(self.plan, scan_node).unwrap_or(scan_node))?;
+        let top = topping(self.plan, scan_node)?;
         TopCut::of(self.plan, top)
             .map(|cut| Box::new(VectorizedTopCutoff(cut)) as Box<dyn TopCutoff>)
     }
@@ -175,51 +187,29 @@ impl ScanDriver for VectorizedScanDriver<'_> {
     ) -> Result<Chunk> {
         let storage =
             self.resolver.resolve_table(&table_ref.catalog, &table_ref.schema, &table_ref.table)?;
-        let positions = columns
-            .iter()
-            .map(|(col_name, _)| {
-                storage.column_index(col_name).ok_or_else(|| {
-                    Error::internal(format!(
-                        "{}.{}.{} has no column {col_name}",
-                        table_ref.catalog, table_ref.schema, table_ref.table
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let types: Vec<LogicalType> = columns.iter().map(|(_, ty)| ty.clone()).collect();
-        if let Some(rs) = storage.row_storage() {
-            return rs.rows().rows_at(&types, &positions, row_ids);
-        }
-        let lookup = storage.row_lookup().ok_or_else(|| {
-            Error::not_implemented(format!(
-                "late materialization row fetch is not supported for {} storage",
-                storage.backend_name()
-            ))
-        })?;
-        let mut out = Chunk::empty(&types);
-        lookup.fetch(row_ids, &positions, &mut out)?;
-        Ok(out)
+        brew_physical_planner::operators::CatalogRows::bind(
+            storage,
+            columns.iter().map(|(name, ty)| (*name, ty)),
+        )?
+        .read(row_ids)
     }
 
     fn run_scan<'p>(
         &self,
-        scan_node: NodeRef,
+        scan: &brew_physical_planner::Operator,
         execution: Execution<'p>,
         seams: &'p Settings,
         sink: Arc<dyn GlobalSinkState + 'p>,
         cutoff: Option<&dyn TopCutoff>,
         handoffs: &[ScanHandoff<'_>],
     ) -> Result<()> {
-        let mut scan = self.plan.clone();
-        let filter = filtered(self.plan, scan_node);
-        scan.set_root(filter.unwrap_or(scan_node));
         let top_cut =
             cutoff.and_then(|cut| cut.as_any().downcast_ref::<VectorizedTopCutoff>()).map(|w| &w.0);
         let resolver = ScopedResolver(self.resolver);
         let mut built_handoffs = Vec::with_capacity(handoffs.len());
         for spec in handoffs {
             let handoff = Handoff::for_scan(
-                &scan,
+                self.plan,
                 &resolver,
                 execution.session,
                 spec.scan_node,
@@ -229,26 +219,18 @@ impl ScanDriver for VectorizedScanDriver<'_> {
             handoff.fill(spec.ty, spec.keys)?;
             built_handoffs.push(handoff);
         }
-        let query = crate::build_handed_into(
-            &scan,
+        let query = crate::build::build_compiled_scan(
+            self.plan,
             &resolver,
-            execution.cancel,
-            execution.budget.memory,
+            execution,
             seams,
-            execution.session,
             sink,
-            filter.is_some(),
+            scan,
             top_cut,
             &built_handoffs,
         )?;
         query.run(execution.cancel, execution.budget.pool)
     }
-}
-
-/// The filter right above the `TableScan` at `node`, if there is one, which the scan is built from so
-/// that the vectorized engine skips the parts its zone maps rule out.
-fn filtered(plan: &Plan, node: NodeRef) -> Option<NodeRef> {
-    parent(plan, plan.root(), node).filter(|&p| plan.node(p).is::<logical::Filter>())
 }
 
 /// The top N right above the scan or filter at `node`, with nothing but filters and projections
@@ -359,9 +341,10 @@ mod tests {
         let scan_node = plan.node(plan.root()).inputs().next().expect("scan child");
         let driver = scan_driver(&plan, &resolver);
 
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
         assert!(!driver.walks_siblings());
         assert_eq!(driver.scan_rows(scan_node), Some(3));
-        assert!(driver.summarized_for_scan(scan_node).expect("summary").is_none());
+        assert!(driver.summarized_for_scan(physical.root()).expect("summary").is_none());
         assert!(driver.top_cutoff_for_scan(scan_node).is_none());
 
         let table_ref = TableReference {
@@ -397,7 +380,9 @@ mod tests {
             budget: Budget { memory: &memory, pool: &pool },
             session: &session,
         };
-        driver.run_scan(scan_node, execution, &seams, Arc::new(sink), None, &[]).expect("run scan");
+        driver
+            .run_scan(physical.root(), execution, &seams, Arc::new(sink), None, &[])
+            .expect("run scan");
         let chunks = reader.drain().expect("drain");
         let rows: Vec<i32> = chunks
             .iter()

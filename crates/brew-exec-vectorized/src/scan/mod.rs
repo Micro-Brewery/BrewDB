@@ -1,11 +1,4 @@
-//! Vectorized scans, buffering, streaming operators, unnest, set operations, and window functions.
+//! Storage cursors and system table scans for the vectorized driver.
 
-pub(crate) mod buffer;
-pub(crate) mod fetch;
-pub(crate) mod jsonwalk;
-pub(crate) mod setop;
 pub(crate) mod source;
-pub(crate) mod stream;
 pub(crate) mod system;
-pub(crate) mod unnest;
-pub(crate) mod window;

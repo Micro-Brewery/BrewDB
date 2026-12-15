@@ -30,11 +30,9 @@ impl PhysicalOperator for Project {
     }
     fn create_state<'a>(
         self: Arc<Self>,
-        context: &crate::PrepareContext<'_>,
+        context: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'a>> {
-        let input = context
-            .input
-            .ok_or_else(|| Error::internal("physical project has no execution input"))?;
+        let input = context.input(0)?;
         let expressions = self.bindings.expressions(context.plan);
         let prepared = Prepared::new(&expressions, &self.exprs, input)?;
         Ok(crate::OperatorStates::stream(self.prepare_state(context, prepared)))
@@ -135,7 +133,7 @@ impl Project {
     #[must_use]
     pub fn prepare_state(
         self: Arc<Self>,
-        context: &crate::PrepareContext<'_>,
+        context: &crate::PrepareContext<'_, '_>,
         exprs: Prepared,
     ) -> Arc<ProjectState> {
         let state = ProjectState {

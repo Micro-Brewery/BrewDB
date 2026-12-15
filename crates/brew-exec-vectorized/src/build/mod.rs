@@ -42,7 +42,7 @@
 
 use brew_logical_planner as logical;
 mod context;
-mod explain;
+use brew_physical_planner::operators::explain;
 mod pipeline_builder;
 mod table_scan;
 #[cfg(test)]
@@ -65,9 +65,9 @@ use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Sessi
 use brew_functions::aggregate::Accumulator;
 use brew_functions::table::{SystemInput, TableExecution};
 use brew_logical_planner::{
-    AggregateExpr, BuildSide, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp,
-    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef,
-    PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
+    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
+    ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, PipelineRef, Plan, ROOT,
+    Shape, Slice, seams_of,
 };
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
@@ -76,35 +76,25 @@ use brew_storage::engine::TableStorage;
 use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
-use crate::aggregate::consistent::{Answer, Collect, Reduction};
-use crate::aggregate::cutoff::{self, Cutoff};
-use crate::aggregate::group::{Aggregate, Distinct};
-use crate::join::gather::{Gather, Keep};
-use crate::join::hash_join::{Broadcast, CrossProduct, Gathered, Join, Marking, Padding, Probe};
-use crate::join::lateral::LateralSeries;
-use crate::join::linkjoin::{LinkJoin, Resolve, Tested};
-use crate::join::recursive::{Fixpoint, Fold};
 use crate::join::siblings::{Children, Siblings, Walk};
-use crate::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use crate::query::Query;
-use crate::register::registries;
-use crate::scan::buffer::Buffered;
-use crate::scan::fetch::{Fetch, TableFetch};
-use crate::scan::jsonwalk::LateralJson;
-use crate::scan::setop::SetOp;
 use crate::scan::source::{
-    ColumnarScanCursor, Dummy, FileScanCursor, Filters, Frequencies, ProjectionDistinct, Pushdown,
-    ScannerCursor, Series, Summary, Values,
+    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, ScannerCursor,
+    Series, Summary,
 };
-use crate::scan::stream::{Edge, Limit};
 use crate::scan::system::Metadata;
-use crate::scan::unnest::LateralUnnest;
-use crate::scan::window::{Window, Written};
 use crate::schema::Schema;
-use crate::sort::key::{Digest, Key, RowMap};
-use crate::sort::ordering::Sort;
-use crate::sort::percent::{LimitPercent, Portion};
-use crate::sort::topn::TopN;
+use brew_physical_planner::operators::AggregateBound;
+use brew_physical_planner::operators::Buffered;
+use brew_physical_planner::operators::common::key::{Digest, Key, RowMap};
+use brew_physical_planner::operators::join::sideways::{self, Exact, Keyed, Sideways, Stored};
+use brew_physical_planner::operators::top_n::cutoff::{self, Cutoff};
+use brew_physical_planner::operators::{
+    common::BinaryStates,
+    join::JoinFilters,
+    link_join::{Linked, Resolve, Tested},
+};
+use brew_physical_planner::registries;
 use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
@@ -186,7 +176,7 @@ pub fn build_measured<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report, cutoff: None, explain: None },
         None,
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -209,7 +199,7 @@ pub fn build_with_context<'a>(plan: &'a Plan, ctx: BuildContext<'a, '_>) -> Resu
             explain: ctx.explain,
         },
         None,
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -252,7 +242,7 @@ pub fn build_measured_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
-        None,
+        false,
         Vec::new(),
     )
 }
@@ -287,7 +277,7 @@ pub fn build_pruned_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
-        Some(plan.root()),
+        true,
         Vec::new(),
     )
 }
@@ -320,7 +310,7 @@ pub fn build_cut_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
-        pruned.then(|| plan.root()),
+        pruned,
         Vec::new(),
     )
 }
@@ -359,7 +349,7 @@ pub fn build_handed_into<'a>(
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
-        pruned.then(|| plan.root()),
+        pruned,
         handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
     )
 }
@@ -458,7 +448,7 @@ pub fn summarized(
 }
 
 /// The cutoff of a top N that runs outside the vectorized engine, over the rows of a scan the first
-/// engine builds with [`build_cut_into`]. See `crate::aggregate::cutoff` for why a scan may skip the parts
+/// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::top_n::cutoff` for why a scan may skip the parts
 /// it rules out.
 #[derive(Debug)]
 pub struct TopCut(Arc<Cutoff>);
@@ -496,26 +486,57 @@ struct BuildUnder<'b> {
     explain: Option<ExplainMetadata<'b>>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct AggregateBound {
-    max_groups: Option<usize>,
-    /// How many groups a count descending TopN above can observe, and which call it ranks them by.
-    top_counts: Option<(usize, usize)>,
-    having_count: Option<(usize, i64)>,
-    /// A call and the least raw answer a group needs to pass a `HAVING` above, see
-    /// [`total_having_aggregate`].
-    having_total: Option<(usize, i128)>,
-}
-
 fn build_measured_with_sink<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
-    pruning_only: Option<NodeRef>,
+    pruning_only: bool,
     handoffs: Vec<Arc<Sideways<'a>>>,
 ) -> Result<Query<'a>> {
-    build_from(plan, catalog, under, sink, pruning_only, handoffs, plan.root(), Vec::new())
+    let mode = if pruning_only { RootMode::PruneFilter } else { RootMode::Execute };
+    build_from(plan, catalog, under, sink, mode, handoffs, plan.root(), Vec::new())
+}
+
+enum RootMode<'p> {
+    Execute,
+    PruneFilter,
+    CompiledScan(&'p brew_physical_planner::Operator),
+}
+
+/// The caller runs the row predicate in generated code. Use its planned scan occurrence
+/// directly so a physical rewrite cannot revive old logical storage filters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_compiled_scan<'a>(
+    plan: &'a Plan,
+    catalog: &dyn TableResolver<'a>,
+    execution: brew_pipeline::Execution<'_>,
+    seams: &Settings,
+    sink: Arc<dyn GlobalSinkState + 'a>,
+    scan: &brew_physical_planner::Operator,
+    cut: Option<&TopCut>,
+    handoffs: &[Handoff<'a>],
+) -> Result<Query<'a>> {
+    let report = Report::new();
+    let under = BuildUnder {
+        cancel: execution.cancel,
+        memory: execution.budget.memory,
+        seams,
+        session: execution.session,
+        report: &report,
+        cutoff: cut.map(|cut| Arc::clone(&cut.0)),
+        explain: None,
+    };
+    build_from(
+        plan,
+        catalog,
+        under,
+        Some(sink),
+        RootMode::CompiledScan(scan),
+        handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
+        scan.logical,
+        Vec::new(),
+    )
 }
 
 /// One round of a recursive definition: the part of `plan` under `root`, built as a query of its
@@ -540,14 +561,7 @@ pub(crate) fn build_round<'a>(
     };
     let held = held.into_iter().map(|(cte, chunks)| Held { cte, chunks, filling: None }).collect();
     let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
-    build_from(plan, catalog, under, Some(sink), None, Vec::new(), top, held)
-}
-
-/// Whether anything under `at` reads the materialisation numbered `cte`.
-fn reads_cte(plan: &Plan, at: NodeRef, cte: u32) -> bool {
-    let node = plan.node(at);
-    node.downcast_ref::<logical::CteScan>().is_some_and(|scan| scan.cte == cte)
-        || node.inputs().any(|child| reads_cte(plan, child, cte))
+    build_from(plan, catalog, under, Some(sink), RootMode::Execute, Vec::new(), top, held)
 }
 
 /// What a recursive definition needs to build its rounds with, taken from the build of the query
@@ -558,13 +572,6 @@ pub(crate) struct Round<'a> {
     pub(crate) catalog: Arc<dyn TableResolver<'a> + 'a>,
     /// The side that runs once per round.
     pub(crate) recursive: NodeRef,
-    /// The number its reads of the round before go by.
-    pub(crate) cte: u32,
-    /// The number its `recurring.` reads go by, when it has any.
-    pub(crate) recurring: Option<u32>,
-    /// Whether the side reads neither the round before nor `recurring.`, so that it makes the
-    /// same rows every time and one round is all it runs.
-    pub(crate) once: bool,
     pub(crate) cancel: Cancel,
     pub(crate) memory: Memory,
     pub(crate) seams: Settings,
@@ -574,13 +581,27 @@ pub(crate) struct Round<'a> {
     pub(crate) outer: Vec<(u32, Buffered)>,
 }
 
+impl<'q> brew_physical_planner::operators::IterationDriver<'q> for Round<'q> {
+    fn run(
+        &self,
+        mut bindings: Vec<(u32, Buffered)>,
+        sink: Arc<dyn GlobalSinkState + 'q>,
+        lease: &brew_pipeline::Lease<'_>,
+    ) -> Result<()> {
+        let report = Report::new();
+        let mut held = self.outer.clone();
+        held.append(&mut bindings);
+        build_round(self, &report, held, sink)?.run_on(&self.cancel, lease)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_from<'a>(
     plan: &'a Plan,
     catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
-    pruning_only: Option<NodeRef>,
+    mode: RootMode<'_>,
     handoffs: Vec<Arc<Sideways<'a>>>,
     top: NodeRef,
     held: Vec<Held>,
@@ -611,17 +632,22 @@ fn build_from<'a>(
         drivers: Vec::new(),
         pruning: Vec::new(),
         needles: Vec::new(),
-        pushing: None,
         sideways: handoffs.next(),
         above: handoffs.collect(),
         armed: Vec::new(),
         cutoff,
         top_counts: Vec::new(),
         marking: None,
-        pruning_only,
         held,
     };
-    let segment = building.prepare_root(top)?;
+    let segment = match building.prepare_root(top, sink.is_none(), mode)? {
+        pipeline_builder::PreparedRoot::Open(segment) => segment,
+        pipeline_builder::PreparedRoot::Terminal(schema) => {
+            return Ok(
+                Query::new(building.done, building.drivers, None, schema)?.reading(building.reads)
+            );
+        }
+    };
     let schema = segment.schema.clone();
     // A query whose rows come out of a sort or a top n is already in the order somebody asked for,
     // and holding chunks back to restore the source order would only add latency to an order nobody
@@ -839,33 +865,6 @@ fn total_having_aggregate(
         _ => return None,
     };
     Some((input, call, minimum))
-}
-
-fn mark_binding(plan: &Plan, right: NodeRef, kind: JoinKind) -> Option<usize> {
-    if kind != JoinKind::Mark {
-        return None;
-    }
-    let logical::Project { exprs, names, .. } =
-        (plan.node(right)).downcast_ref::<logical::Project>().copied()?;
-    let positions: Vec<usize> = plan
-        .expr_list(exprs)
-        .iter()
-        .enumerate()
-        .filter_map(|(position, &expr)| {
-            let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(expr)?;
-            (*plan.value(value) == Value::Boolean(true)).then_some(position)
-        })
-        .collect();
-    let position = match positions.as_slice() {
-        [position] => *position,
-        _ => plan
-            .name_list(names)
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(position, &name)| (plan.string(name) == "mark").then_some(position))?,
-    };
-    Some(position)
 }
 
 struct CaskPairFrequencies {
@@ -1576,31 +1575,6 @@ impl<'a> Anchored<'a> {
         }
         Ok(())
     }
-}
-
-/// One end of a limit, ready to run.
-///
-/// A number the binder worked out comes over as it is. One it could not is an expression over the
-/// limit's own input, because the binder put the value in a column of every row that reaches here,
-/// and it is compiled now so that the first chunk has nothing to do but evaluate it.
-fn edge(plan: &Plan, bound: brew_logical_planner::Bound, input: &Schema) -> Result<Edge> {
-    Ok(match bound {
-        brew_logical_planner::Bound::All => Edge::All,
-        brew_logical_planner::Bound::Rows(rows) => Edge::Rows(rows),
-        brew_logical_planner::Bound::Read(expr) => {
-            Edge::Read(Box::new(Prepared::one(plan, expr, input)?))
-        }
-    })
-}
-
-/// The share of a limit written as a percentage, ready to run, and the same rule as [`edge`].
-fn portion(plan: &Plan, share: brew_logical_planner::Share, input: &Schema) -> Result<Portion> {
-    Ok(match share {
-        brew_logical_planner::Share::Percent(percent) => Portion::Percent(percent),
-        brew_logical_planner::Share::Read(expr) => {
-            Portion::Read(Box::new(Prepared::one(plan, expr, input)?))
-        }
-    })
 }
 
 /// The stored table one node reads straight through, with no filter and nothing else in the way.
@@ -2499,16 +2473,6 @@ struct Building<'a, 'b> {
     /// The text the `LIKE` conjuncts of that same filter need every row to hold, travelling the same
     /// one step down and cleared everywhere `pruning` is.
     needles: Vec<(usize, Vec<u8>)>,
-    /// The whole filter, offered to the scan directly below it to apply rather than only to prune
-    /// with.
-    ///
-    /// Travels the same one step down as `pruning` and answers a different question. Pruning is
-    /// always worth handing over, because a test the scan cannot use costs nothing. This is only
-    /// handed over when the scan can apply all of it, since a scan applying some of a filter and no
-    /// filter running above it is rows that should have gone and did not, so the filter arm offers it
-    /// and then reads whether it was taken. Taken is the scan arm leaving `None` here, and that is
-    /// the arm's way of saying the operator above it is not needed.
-    pushing: Option<Pushdown>,
     /// The runtime filter of the join whose driving side is being walked into, for the scan at the
     /// bottom of it.
     ///
@@ -2534,7 +2498,7 @@ struct Building<'a, 'b> {
     ///
     /// The same walk `sideways` survives, minus the table function: a file scan prunes by row group
     /// of somebody else's file rather than by part of ours, so there is nothing down there for a
-    /// cutoff to be measured against yet. See [`crate::aggregate::cutoff`].
+    /// cutoff to be measured against yet. See [`brew_physical_planner::operators::top_n::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
     /// Aggregates whose parent TopN orders by COUNT descending, its count plus offset, and which
     /// call of the aggregate that count is.
@@ -2543,24 +2507,8 @@ struct Building<'a, 'b> {
     /// the scan or the filter operator to mark the rows it keeps rather than cut them. See
     /// [`marks_through`].
     marking: Option<NodeRef>,
-    /// The filter that only prunes the scan under it, for [`build_pruned_into`].
-    pruning_only: Option<NodeRef>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
-}
-
-/// What a link join reads out of the catalog, gathered before either input is built.
-struct Linked {
-    by: Resolve,
-    parent: Arc<Parent>,
-    /// The stored position and the type of each parent column the join projects, in output order.
-    projected: Vec<(usize, LogicalType)>,
-    /// Those same columns as the schema the bindings above this join resolve against.
-    parent_schema: Schema,
-    /// The equalities the join is on, each as the child's column and the parent's.
-    keys: Vec<(ColumnBinding, ColumnBinding)>,
-    /// The filters the parent's scan was under, when there were any.
-    tested: Option<Tested>,
 }
 
 /// A materialised `WITH` that has been built, for the reads of it under the body being walked.
@@ -2877,7 +2825,7 @@ impl<'a> Building<'a, '_> {
             let scanned = plan.field_list(parent_columns).to_vec();
             let mut read = vec![false; scanned.len()];
             for &test in &tests {
-                crate::join::hash_join::columns(plan, test, &mut |binding| {
+                brew_physical_planner::operators::join::columns(plan, test, &mut |binding| {
                     if binding.table == parent_index
                         && let Some(slot) = read.get_mut(binding.column as usize)
                     {

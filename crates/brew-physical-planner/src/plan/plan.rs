@@ -37,6 +37,48 @@ impl PhysicalPlan {
     pub fn root(&self) -> &Operator {
         self.operators.last().expect("validated physical plan is non-empty")
     }
+    /// Check the whole graph before opening sources or evaluating expressions.
+    /// Returns whether the root consumes its input, and any extra boundaries declared
+    /// by executable extensions on logical streaming nodes.
+    ///
+    /// # Errors
+    /// Reject unresolved joins, illegal role combinations and implicit fan-out.
+    pub fn admit_execution(&self, allow_terminal: bool) -> Result<(bool, Vec<crate::NodeRef>)> {
+        let root_idx = self.operators().len() - 1;
+        let mut terminal = false;
+        let mut extra_breakers = Vec::new();
+        let mut consumers = vec![0_usize; self.operators().len()];
+        for (at, operator) in self.operators().iter().enumerate() {
+            let node = operator.node.as_ref();
+            if node.downcast_ref::<crate::DependentJoin>().is_some() {
+                return Err(Error::internal(
+                    "a dependent join reached execution before subquery unnesting",
+                ));
+            }
+            if let Some(order) = node.input_order() {
+                order.ordered(node.inputs())?;
+            } else {
+                let kind = node.execution_capabilities()?;
+                kind.validate_inputs(node.inputs().len(), at == root_idx && allow_terminal)?;
+                terminal |= kind == crate::ExecutionCapabilities::SINK;
+                if kind == crate::ExecutionCapabilities::BREAKER
+                    && node.role() != crate::PhysicalRole::Breaker
+                {
+                    extra_breakers.push(operator.logical);
+                }
+            }
+            for &input in operator.node.inputs() {
+                consumers[input] += 1;
+                if consumers[input] > 1 {
+                    return Err(Error::not_implemented(
+                        "shared physical inputs require a materialization operator",
+                    ));
+                }
+            }
+        }
+        Ok((terminal, extra_breakers))
+    }
+
     /// Validate generic topology and dispatch semantic checks to every node implementation.
     ///
     /// # Errors
@@ -113,7 +155,7 @@ impl PhysicalPlan {
                         out,
                         "{} ({detail}) [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root_op.logical,
+                        root_op.logical_output(),
                         operator.logical,
                         operator.output().width()
                     );
@@ -123,7 +165,7 @@ impl PhysicalPlan {
                         out,
                         "{} [logical_root={}, physical={id}, logical={}, columns={}]",
                         operator.node.name(),
-                        root_op.logical,
+                        root_op.logical_output(),
                         operator.logical,
                         operator.output().width()
                     );

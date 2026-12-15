@@ -225,6 +225,8 @@ pub enum Rel {
     /// A base table, read by the node of the original plan so the driver can ask the storage layer
     /// for its chunks.
     Scan {
+        /// Physical occurrence retained for the scan driver, including rewritten predicates.
+        physical: usize,
         /// The `TableScan` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.
@@ -301,7 +303,7 @@ pub enum Rel {
     Fetch {
         /// The input, which carries the ordinals.
         input: Box<Rel>,
-        /// The `TableFetch` node in the plan.
+        /// The `Fetch` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier for the fetched table.
         table_ref: TableReference,
@@ -505,10 +507,21 @@ impl Lower<'_> {
             let columns = Self::schema_columns(scan.output.fields())?;
             let bindings = numbered(scan.index, columns.len());
             let table = format!("{}.{}.{}", table_ref.catalog, table_ref.schema, table_ref.table);
-            Ok((
-                Rel::Scan { node: logical_ref, table_ref: table_ref.clone(), table, columns },
-                bindings,
-            ))
+            let input = Rel::Scan {
+                physical: at,
+                node: logical_ref,
+                table_ref: table_ref.clone(),
+                table,
+                columns,
+            };
+            let rel = if let Some(filter) = &scan.predicate {
+                let view = filter.inputs.expressions(expressions);
+                let predicate = self.expr_in(&view, filter.predicate, &bindings)?;
+                Rel::Filter { input: Box::new(input), predicate }
+            } else {
+                input
+            };
+            Ok((rel, bindings))
         } else if node.downcast_ref::<physical::Dummy>().is_some() {
             Ok((Rel::Values { rows: vec![Vec::new()], columns: Vec::new() }, Vec::new()))
         } else if let Some(values) = node.downcast_ref::<physical::Values>() {
@@ -613,10 +626,13 @@ impl Lower<'_> {
             };
             let (input, bindings) = self.node(limit.input)?;
             Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
-        } else if let Some(fetch) = node.downcast_ref::<physical::TableFetch>() {
+        } else if let Some(fetch) = node.downcast_ref::<physical::Fetch>() {
+            let physical::FetchTarget::Catalog(table_ref) = &fetch.target else {
+                return Err(Refusal::new("Fetch", "file row fetch is not compiled"));
+            };
             if fetch.keep_input {
                 return Err(Refusal::new(
-                    "TableFetch",
+                    "Fetch",
                     "table fetch preserving input columns is not compiled",
                 ));
             }
@@ -624,11 +640,7 @@ impl Lower<'_> {
             let (input, bindings) = self.node(fetch.input)?;
             let row = self.expr(fetch.row, &bindings)?;
             let bindings = numbered(fetch.index, columns.len());
-            let table_ref = TableReference {
-                catalog: expressions.string(fetch.catalog).to_owned(),
-                schema: expressions.string(fetch.schema).to_owned(),
-                table: expressions.string(fetch.table).to_owned(),
-            };
+            let table_ref = table_ref.clone();
             Ok((
                 Rel::Fetch { input: Box::new(input), node: logical_ref, table_ref, row, columns },
                 bindings,

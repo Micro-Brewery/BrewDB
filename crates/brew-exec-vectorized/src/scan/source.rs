@@ -1,4 +1,4 @@
-//! The operators that produce rows without an input: the scan, the dummy and the literal rows.
+//! Vectorized table and function scan cursors.
 //!
 //! These are the bottom of every pipeline and they are all [`GlobalSourceState`] implementations, which is a
 //! different shape from the operators above them. A source is shared rather than owned: one object
@@ -41,14 +41,14 @@ use brew_storage::table_scanner::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
-use crate::aggregate::cutoff::{Cutoff, Through};
-use crate::aggregate::table::{Across, hash};
-use crate::join::sideways::{Domain, Keys, Sideways};
-use crate::register::compaction;
 use crate::schema::Schema;
+use brew_physical_planner::evaluate_all_in_time_zone;
+use brew_physical_planner::operators::common::hash::{Across, hash};
+use brew_physical_planner::operators::join::sideways::{Domain, Keys, Sideways};
+use brew_physical_planner::operators::top_n::cutoff::{Cutoff, Through};
 use brew_physical_planner::{Prepared, Scratch};
-use brew_physical_planner::{evaluate_all, evaluate_all_in_time_zone};
 use brew_physical_planner::{later_passes, marking_pays};
+use brew_pipeline::compaction_registry as compaction;
 
 /// One morsel per position, handed to whoever asks first.
 ///
@@ -416,7 +416,7 @@ fn poisoned<T>(_: T) -> Error {
 /// not known until that join's other side has finished. See [`crate::join::sideways`].
 ///
 /// `cutoff` is a third, and it is the only one that keeps changing while the scan runs: how good a
-/// row has to be to still be wanted by the top N above. See [`crate::aggregate::cutoff`].
+/// row has to be to still be wanted by the top N above. See [`brew_physical_planner::operators::top_n::cutoff`].
 #[derive(Debug)]
 pub(crate) struct ColumnarScanCursor<'a> {
     rows: &'a dyn RowAccess,
@@ -689,7 +689,7 @@ fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>
     }
     let mut above = vec![false; schema.types().len()];
     let mut read = |expr: ExprRef| {
-        crate::join::hash_join::columns(plan, expr, &mut |binding| {
+        brew_physical_planner::operators::join::columns(plan, expr, &mut |binding| {
             if let Some(place) = schema.position_of(binding) {
                 above[place] = true;
             }
@@ -764,38 +764,7 @@ fn onto(columns: &[Option<usize>], tests: Vec<(usize, Op, Bound)>) -> Vec<Probe>
         .collect()
 }
 
-/// A filter a builder is handing to a scan to apply, rather than one it means to run above it.
-///
-/// This is what DuckDB calls the table filters of a scan, and the reason to want it is the middle of
-/// the three answers a zone map can give. Pruning uses one end of it: the chunk holds nothing the
-/// filter wants, so it is never read. The other end is the chunk that holds nothing the filter would
-/// throw away, and only an operator that has both the zone and the predicate in front of it can act
-/// on that. A filter above the scan has the predicate and not the zone, so it compares every row of
-/// every chunk whatever the statistics already proved.
-///
-/// It is offered rather than pushed, because only a filter sitting directly on a stored table can
-/// go. See [`brew_logical_planner::optimizer::bounds::into_scan`]. Whether the predicate reads as tests is a separate
-/// question and decides only whether the middle answer above is available: a predicate with an `OR`
-/// in it still moves down, it just gets compared on every chunk the pruning left alive, which is
-/// what it would have done above the scan anyway.
-#[derive(Debug)]
-pub(crate) struct Pushdown {
-    /// The filter node this came from, which is still in the plan and is what the compaction gain
-    /// function counts the passes above.
-    pub(crate) node: NodeRef,
-    pub(crate) predicate: ExprRef,
-    /// Slot bindings chosen by common planning; None only on named legacy adapters.
-    pub(crate) inputs: Option<brew_physical_planner::InputBindings>,
-    /// The conjuncts, read as tests, in the numbering of what the scan produces.
-    pub(crate) tests: Vec<(usize, Op, Bound)>,
-    /// Whether those tests are the whole predicate, which is what makes the zone shortcut sound.
-    pub(crate) whole: bool,
-    /// The tests of each operand of a top level `AND`, see [`brew_logical_planner::optimizer::bounds::Moved::conjuncts`].
-    pub(crate) conjuncts: Vec<Option<Vec<(usize, Op, Bound)>>>,
-    /// Whether the scan feeds an aggregate that reads a marked chunk, so that a chunk the filter
-    /// keeps nearly all of is marked rather than cut. See [`Chunk::marked`].
-    pub(crate) marks: bool,
-}
+use brew_physical_planner::ScanPredicate;
 
 /// Everything the builder hands a scan that narrows what it reads.
 ///
@@ -815,7 +784,9 @@ pub(crate) struct Filters<'a> {
     /// for a table that can say which parts hold none of it.
     pub(crate) needles: Vec<(usize, Vec<u8>)>,
     /// The whole predicate, for the scan to apply, or `None` when a filter above it is applying it.
-    pub(crate) pushed: Option<Pushdown>,
+    pub(crate) pushed: Option<ScanPredicate>,
+    /// Allow the current pipeline to keep a selection mask.
+    pub(crate) marks: bool,
     /// What a join built and handed back down after the plan was already running.
     pub(crate) sideways: Option<Arc<Sideways<'a>>>,
     /// The same from joins further up, which reached this scan through the joins in between.
@@ -933,7 +904,7 @@ struct Pushed {
     stored: Option<Stored>,
     compaction: &'static dyn Compaction,
     passes: u32,
-    /// Whether a chunk this keeps most of is marked rather than cut. See [`Pushdown::marks`].
+    /// Whether a chunk this keeps most of is marked rather than cut. See [`Filters::marks`].
     marks: bool,
     /// The same conjuncts as probes, or `None` when they are not the whole predicate or one of them
     /// could not be moved onto the table's numbering.
@@ -1098,7 +1069,7 @@ fn valued(
     schema: &Schema,
     predicate: ExprRef,
     session: &Session,
-    bindings: Option<&brew_physical_planner::InputBindings>,
+    bindings: &brew_physical_planner::InputBindings,
 ) -> Vec<Valued> {
     let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
         Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
@@ -1111,21 +1082,20 @@ fn valued(
     for conjunct in conjuncts {
         let mut inputs = Vec::new();
         let mut unknown = false;
-        crate::join::hash_join::columns(plan, conjunct, &mut |binding| match schema
-            .position_of(binding)
-        {
-            Some(at) if !inputs.contains(&at) => inputs.push(at),
-            Some(_) => {}
-            None => unknown = true,
-        });
+        brew_physical_planner::operators::join::columns(
+            plan,
+            conjunct,
+            &mut |binding| match schema.position_of(binding) {
+                Some(at) if !inputs.contains(&at) => inputs.push(at),
+                Some(_) => {}
+                None => unknown = true,
+            },
+        );
         let [input] = inputs[..] else { continue };
         if unknown || types[input] != LogicalType::Varchar {
             continue;
         }
-        let prepared = match bindings {
-            Some(bindings) => Prepared::one(&bindings.expressions(plan), conjunct, schema),
-            None => Prepared::one(plan, conjunct, schema),
-        };
+        let prepared = Prepared::one(&bindings.expressions(plan), conjunct, schema);
         let Ok(test) = prepared else { continue };
         let test = test.in_session(session);
         match out.iter_mut().find(|one| one.input == input) {
@@ -1376,17 +1346,19 @@ impl Pushed {
         plan: &Plan,
         schema: &Schema,
         columns: &[Option<usize>],
-        pushdown: Pushdown,
+        pushdown: ScanPredicate,
+        marks: bool,
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
         let types = schema.types();
         let context = Context::new(SeamId::ChunkCompaction, seams).with_types(&types);
         let compaction = compaction().choose(&context)?.strategy();
-        let whole = pushdown.whole;
-        let wanted = pushdown.tests.len();
-        let probes = onto(columns, pushdown.tests);
+        let whole = pushdown.bounds.whole;
+        let wanted = pushdown.bounds.tests.len();
+        let probes = onto(columns, pushdown.bounds.tests);
         let settles: Vec<Option<Vec<Probe>>> = pushdown
+            .bounds
             .conjuncts
             .into_iter()
             .map(|tests| {
@@ -1395,10 +1367,7 @@ impl Pushed {
                 Some(onto(columns, tests)).filter(|probes| probes.len() == wanted)
             })
             .collect();
-        let prepare = |expr| match &pushdown.inputs {
-            Some(inputs) => Prepared::one(&inputs.expressions(plan), expr, schema),
-            None => Prepared::one(plan, expr, schema),
-        };
+        let prepare = |expr| Prepared::one(&pushdown.inputs.expressions(plan), expr, schema);
         let predicate = prepare(pushdown.predicate)?.in_session(session);
         let settles = (predicate.conjuncts() == Some(settles.len())
             && settles.iter().any(Option::is_some))
@@ -1418,16 +1387,16 @@ impl Pushed {
             None
         };
         let stored = stored_like(plan, schema, pushdown.predicate);
-        let valued = valued(plan, schema, pushdown.predicate, session, pushdown.inputs.as_ref());
+        let valued = valued(plan, schema, pushdown.predicate, session, &pushdown.inputs);
         Ok(Self {
             predicate,
             late,
             valued,
             stored,
             compaction,
-            passes: later_passes(plan, pushdown.node),
-            marks: pushdown.marks,
-            probes: (whole && probes.len() == wanted).then_some(probes),
+            passes: later_passes(plan, pushdown.logical),
+            marks,
+            probes: (whole && wanted != 0 && probes.len() == wanted).then_some(probes),
             settles,
             spare: (0..SLOTS).map(|_| Mutex::new(None)).collect(),
         })
@@ -1542,7 +1511,7 @@ impl<'a> ColumnarScanCursor<'a> {
             .row_access()
             .ok_or_else(|| Error::not_implemented("columnar scan requires row access"))?;
         let ProjectedScan { index, schema, columns } = projection;
-        let Filters { pruning, needles, pushed: pushdown, sideways, also, cutoff } = filters;
+        let Filters { pruning, needles, pushed: pushdown, marks, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
         let needles = needles
             .into_iter()
@@ -1558,11 +1527,15 @@ impl<'a> ColumnarScanCursor<'a> {
         let stripes = rows.stripe_parts();
         let mut read = vec![false; columns.len()];
         if let Some(pushdown) = &pushdown {
-            crate::join::hash_join::columns(plan, pushdown.predicate, &mut |binding| {
-                if let Some(at) = schema.position_of(binding) {
-                    read[at] = true;
-                }
-            });
+            brew_physical_planner::operators::join::columns(
+                plan,
+                pushdown.predicate,
+                &mut |binding| {
+                    if let Some(at) = schema.position_of(binding) {
+                        read[at] = true;
+                    }
+                },
+            );
         }
         let types = schema.types();
         let deferrable: Vec<usize> =
@@ -1571,7 +1544,7 @@ impl<'a> ColumnarScanCursor<'a> {
             deferrable.iter().copied().filter(|&at| types[at] == LogicalType::Varchar).collect();
         let unread = pushdown
             .as_ref()
-            .and_then(|pushdown| read_above(plan, pushdown.node, &schema))
+            .and_then(|pushdown| read_above(plan, pushdown.logical, &schema))
             .map(|above| {
                 (0..columns.len())
                     .filter(|&at| columns[at].is_some() && read[at] && !above[at])
@@ -1579,7 +1552,7 @@ impl<'a> ColumnarScanCursor<'a> {
             })
             .unwrap_or_default();
         let pushed = pushdown
-            .map(|pushdown| Pushed::new(plan, &schema, &columns, pushdown, seams, session))
+            .map(|pushdown| Pushed::new(plan, &schema, &columns, pushdown, marks, seams, session))
             .transpose()?;
         Ok(Self {
             rows,
@@ -2857,7 +2830,9 @@ impl<'a> ColumnarScanCursor<'a> {
             let Ok(column) = chunk.column(at) else { continue };
             // Before it is timed, a lookup is taken at three nanoseconds a row, and a row whose
             // eight keys repeat the one before them at a sixth of that.
-            let guess = 3.0 * crate::join::sideways::repeated(column).mul_add(-0.85, 1.0);
+            let guess = 3.0
+                * brew_physical_planner::operators::join::sideways::repeated(column)
+                    .mul_add(-0.85, 1.0);
             tests.push((paying.rank(guess), paying, at, domain));
         }
         // The bitmap that costs least for each row it throws away goes first, so the dearer ones
@@ -2973,7 +2948,7 @@ impl<'a> ColumnarScanCursor<'a> {
     ///
     /// Empty for a scan with no top N above it, and empty until some instance of that top N has held
     /// a full set of candidates. It is one test at most, because only the first sort key says
-    /// anything about a whole part. See [`crate::aggregate::cutoff`].
+    /// anything about a whole part. See [`brew_physical_planner::operators::top_n::cutoff`].
     fn cutoff(&self) -> Vec<Probe> {
         let Some(cutoff) = self.cutoff.as_ref() else { return Vec::new() };
         let Some(test) = cutoff.probe(self.index) else { return Vec::new() };
@@ -2981,7 +2956,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// The cutoff of a top N above that orders by an expression over one of this scan's columns,
-    /// with the table column it reads. See [`crate::aggregate::cutoff::Through`].
+    /// with the table column it reads. See [`brew_physical_planner::operators::top_n::cutoff::Through`].
     fn cut_through(&self) -> Option<(usize, Op, Bound, &Through)> {
         let (column, op, worst, through) = self.cutoff.as_ref()?.through(self.index)?;
         Some(((*self.columns.get(column)?)?, op, worst, through))
@@ -3033,7 +3008,7 @@ impl<'a> ColumnarScanCursor<'a> {
     }
 
     /// Whether a join above holds no key inside part `at`, so the part is never read. See [`Keys`]
-    /// and [`Domain::misses`](crate::join::sideways::Domain::misses).
+    /// and [`Domain::misses`](brew_physical_planner::operators::join::sideways::Domain::misses).
     fn keyed_away(&self, at: usize) -> bool {
         let rows = self.rows;
         if self.keyed().any(|(column, keys)| rows.ruled_by(at, column, &|range| keys.misses(range)))
@@ -3563,7 +3538,7 @@ impl ScanCursor for ColumnarScanCursor<'_> {
         // Asked again for every part this hands back, rather than settled once the way `testing` is,
         // because the top N above fills it while this runs and it only ever tightens. Once per part
         // rather than once per call, since a call that walks a long run of ruled out parts is a call
-        // during which the other workers are still reading and improving it. See [`crate::aggregate::cutoff`].
+        // during which the other workers are still reading and improving it. See [`brew_physical_planner::operators::top_n::cutoff`].
         let cutoff = self.cutoff();
         let through = self.cut_through();
         let at = loop {
@@ -3683,7 +3658,7 @@ impl<'a> ScannerCursor<'a> {
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
-        let Filters { pruning, pushed: pushdown, sideways, also, .. } = filters;
+        let Filters { pruning, pushed: pushdown, marks, sideways, also, .. } = filters;
         let has_row_number = columns.iter().any(Option::is_none);
         let mut request = negotiated.cloned().unwrap_or_default();
         if plan.catalog_request(index).is_some() || negotiated.is_none() {
@@ -3723,7 +3698,7 @@ impl<'a> ScannerCursor<'a> {
         let source = table.create_scanner(&txn, &request)?;
 
         let pushed = pushdown
-            .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, seams, session))
+            .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, marks, seams, session))
             .transpose()?;
 
         // A projected scanner emits columns in request order. A full scan keeps
@@ -4034,113 +4009,6 @@ fn instances_for(rows: usize, weight: usize) -> usize {
     small.max(large).max(1)
 }
 
-/// One row and no columns.
-///
-/// What `SELECT 1` sits on. It produces a chunk of width zero and length one exactly once, which is
-/// the case `Chunk`'s stored row count exists for.
-#[derive(Debug)]
-pub(crate) struct Dummy {
-    schema: Schema,
-    one: Handout,
-}
-
-impl Dummy {
-    pub(crate) fn new() -> Self {
-        Self { schema: Schema::empty(), one: Handout::new(1) }
-    }
-
-    /// What this produces, which is no columns at all.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-}
-
-impl GlobalSourceState for Dummy {
-    fn morsel(&self) -> Option<Morsel> {
-        self.one.take()
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.one.total())
-    }
-
-    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        *out = Chunk::with_rows(Vec::new(), 1)?;
-        morsel.advance(1);
-        Ok(Progress::Done)
-    }
-}
-
-/// Literal rows.
-///
-/// The expressions are evaluated once when the operator is built, over a one row chunk with no
-/// columns, because a `VALUES` row in a bound plan is constants and folded arithmetic and cannot
-/// refer to anything. Evaluating them lazily would buy nothing and would make an error in a literal
-/// arrive on the first `next` rather than where the query says it is.
-#[derive(Debug)]
-pub(crate) struct Values {
-    schema: Schema,
-    chunks: Vec<Chunk>,
-    handout: Handout,
-}
-
-impl Values {
-    /// The rows of a [`brew_logical_planner::Values`](brew_logical_planner::Values), already evaluated.
-    ///
-    /// # Errors
-    ///
-    /// If a row is not as wide as the column list, or anything the expressions report.
-    /// The rows evaluated with the semantics of the query session.
-    pub(crate) fn new(
-        plan: &Plan,
-        index: u32,
-        columns: Slice,
-        rows: Slice,
-        session: &Session,
-    ) -> Result<Self> {
-        let time_zone = session.session_time_zone();
-        let fields = plan.field_list(columns).to_vec();
-        let schema = Schema::numbered(fields, index);
-        let types = schema.types();
-        let source = Schema::empty();
-        let one = Chunk::with_rows(Vec::new(), 1)?;
-        let mut down: Vec<Vec<Value>> = vec![Vec::new(); types.len()];
-        for row in plan.row_list(rows) {
-            let exprs: Vec<ExprRef> = plan.expr_list(*row).to_vec();
-            if exprs.len() != types.len() {
-                return Err(Error::internal(format!(
-                    "a VALUES row of {} expressions in a {} column list",
-                    exprs.len(),
-                    types.len()
-                )));
-            }
-            let evaluated = evaluate_all_in_time_zone(plan, &exprs, &source, &one, time_zone)?;
-            for (position, vector) in evaluated.iter().enumerate() {
-                down[position].push(vector.value_at(0));
-            }
-        }
-        let total = down.first().map_or(0, Vec::len);
-        let mut chunks = Vec::new();
-        let mut start = 0;
-        while start < total {
-            let end = (start + VECTOR_SIZE).min(total);
-            let mut built = Vec::with_capacity(types.len());
-            for (position, ty) in types.iter().enumerate() {
-                built.push(Vector::from_values(ty.clone(), &down[position][start..end])?);
-            }
-            chunks.push(Chunk::with_rows(built, end - start)?);
-            start = end;
-        }
-        let handout = Handout::new(chunks.len());
-        Ok(Self { schema, chunks, handout })
-    }
-
-    /// What these rows are.
-    pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
-    }
-}
-
 /// A session evaluates the arguments once and schedules runs of positions. The shared
 /// scanner produces the same typed vectors as a direct registration call.
 #[derive(Debug)]
@@ -4363,50 +4231,6 @@ impl ScanCursor for FileScanCursor<'_> {
     }
 }
 
-/// The file names a file reading table function was called with.
-///
-/// The binder already refused anything that is not a constant string and already expanded whatever
-/// patterns there were, so a failure here is a plan that was built wrong rather than a statement
-/// somebody wrote wrong, and it says so.
-pub(crate) fn file_arguments(plan: &Plan, args: Slice, function: &str) -> Result<Vec<String>> {
-    let exprs: Vec<ExprRef> = plan.expr_list(args).to_vec();
-    let source = Schema::empty();
-    let one = Chunk::with_rows(Vec::new(), 1)?;
-    let evaluated = evaluate_all(plan, &exprs, &source, &one)?;
-    let mut paths = Vec::with_capacity(evaluated.len());
-    for vector in &evaluated {
-        match vector.value_at(0) {
-            Value::Varchar(path) => paths.push(path),
-            other => {
-                return Err(Error::internal(format!(
-                    "{}() bound with {other:?} rather than constant file names",
-                    function
-                )));
-            }
-        }
-    }
-    Ok(paths)
-}
-
-impl GlobalSourceState for Values {
-    fn morsel(&self) -> Option<Morsel> {
-        self.handout.take()
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.handout.total())
-    }
-
-    fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
-        *out = match self.chunks.get(position(morsel)) {
-            Some(chunk) => chunk.clone(),
-            None => Chunk::empty(&self.schema.types()),
-        };
-        morsel.advance(1);
-        Ok(Progress::Done)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use brew_logical_planner as logical;
@@ -4426,10 +4250,10 @@ mod tests {
 
     use super::{
         Across, Bound, ColumnarScanCursor, Cutoff, FileScanCursor, Filters, Handout, Live,
-        OnceLock, Op, Order, Paying, Probe, Pushdown, RUN, Schema, Series, Session, Settings,
+        OnceLock, Op, Order, Paying, Probe, RUN, ScanPredicate, Schema, Series, Session, Settings,
         Sideways, VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
-    use crate::join::sideways::Found;
+    use brew_physical_planner::operators::join::sideways::Found;
 
     /// A series without going through a plan, which is what `Series::new` is for.
     fn series(start: i64, step: i64, rows: u64) -> Series {
@@ -4831,13 +4655,13 @@ mod tests {
             "{}/../brew-formats/testdata/parquet/mixed.parquet",
             env!("CARGO_MANIFEST_DIR")
         );
+        let paths = vec![path.clone()];
         let path = path.replace('\\', "\\\\").replace('\'', "''");
         let text = format!(
             "TableFunction read_parquet args=['{path}'::VARCHAR] #0 [a::INTEGER, b::BIGINT]"
         );
         let plan = Plan::parse(&text).expect("the plan text round trips");
         let call = plan.node(plan.root()).function_scan().unwrap();
-        let paths = super::file_arguments(&plan, call.args, "read_parquet").unwrap();
         let storage = brew_storage_file::scan::FileTableStorage::bind(
             &brew_formats::file::PARQUET,
             "read_parquet",
@@ -5027,18 +4851,14 @@ mod tests {
         else {
             panic!("under a get");
         };
-        let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
-            .expect("a filter over a stored table");
         let pruning = brew_logical_planner::optimizer::bounds::of(&plan, input, predicate);
-        let pushdown = Pushdown {
-            inputs: None,
-            node: plan.root(),
-            predicate,
-            tests: moved.tests,
-            whole: moved.whole,
-            conjuncts: moved.conjuncts,
-            marks: false,
-        };
+        let pushdown = ScanPredicate::bind(
+            &plan,
+            plan.root(),
+            &Schema::numbered(plan.field_list(columns).to_vec(), index),
+        )
+        .unwrap()
+        .unwrap();
         let filters = Filters { pruning, pushed: Some(pushdown), ..Filters::default() };
         let scan = ColumnarScanCursor::new(
             &plan,
@@ -5072,7 +4892,7 @@ mod tests {
                 "Filter {predicate}\n  TableScan memory.main.t AS t #0 [name::VARCHAR, kind::VARCHAR]"
             ))
             .expect("the plan text round trips");
-            let Some(logical::Filter { input, predicate }) =
+            let Some(logical::Filter { input, .. }) =
                 (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
             else {
                 panic!("the plan is a filter");
@@ -5082,17 +4902,13 @@ mod tests {
             else {
                 panic!("under a get")
             };
-            let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
-                .expect("a filter over a stored table");
-            let pushdown = Pushdown {
-                inputs: None,
-                node: plan.root(),
-                predicate,
-                tests: moved.tests,
-                whole: moved.whole,
-                conjuncts: moved.conjuncts,
-                marks: false,
-            };
+            let pushdown = ScanPredicate::bind(
+                &plan,
+                plan.root(),
+                &Schema::numbered(plan.field_list(columns).to_vec(), index),
+            )
+            .unwrap()
+            .unwrap();
             let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
             let scan = ColumnarScanCursor::new(
                 &plan,
@@ -5159,7 +4975,7 @@ mod tests {
             "Filter (\"~~\"(#0.0::VARCHAR, '%google%'::VARCHAR)::BOOLEAN AND (#0.1::VARCHAR <> ''::VARCHAR)::BOOLEAN)::BOOLEAN\n  TableScan memory.main.t AS t #0 [URL::VARCHAR, SearchPhrase::VARCHAR]",
         )
         .expect("the plan text round trips");
-        let Some(logical::Filter { input, predicate }) =
+        let Some(logical::Filter { input, .. }) =
             (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
         else {
             panic!("the plan is a filter");
@@ -5169,17 +4985,13 @@ mod tests {
         else {
             panic!("under a get")
         };
-        let moved = brew_logical_planner::optimizer::bounds::into_scan(&plan, plan.root())
-            .expect("a filter over a stored table");
-        let pushdown = Pushdown {
-            inputs: None,
-            node: plan.root(),
-            predicate,
-            tests: moved.tests,
-            whole: moved.whole,
-            conjuncts: moved.conjuncts,
-            marks: false,
-        };
+        let pushdown = ScanPredicate::bind(
+            &plan,
+            plan.root(),
+            &Schema::numbered(plan.field_list(columns).to_vec(), index),
+        )
+        .unwrap()
+        .unwrap();
         let filters = Filters { pushed: Some(pushdown), ..Filters::default() };
         let scan = ColumnarScanCursor::new(
             &plan,

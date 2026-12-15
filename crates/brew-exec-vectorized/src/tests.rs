@@ -473,6 +473,17 @@ fn a_distinct_on_keeps_the_whole_first_row_of_each_key() {
 }
 
 #[test]
+fn a_cross_product_reads_the_build_side_only_after_sort_and_gather() {
+    let rows = run(concat!(
+        "CrossProduct\n",
+        "  Values #0 [a::INTEGER] rows=[[1::INTEGER]]\n",
+        "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #1 [b::INTEGER] rows=[[9::INTEGER], [7::INTEGER]]",
+    ));
+    assert_eq!(rows, [vec![integer(1), integer(7)], vec![integer(1), integer(9)]]);
+}
+
+#[test]
 fn a_cross_product_produces_every_pair() {
     let rows = run(
         "CrossProduct\n  Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]\n  Values #1 [b::INTEGER] rows=[[10::INTEGER], [20::INTEGER], [30::INTEGER]]",
@@ -1372,7 +1383,8 @@ mod custom_table_storage {
         let explained =
             crate::physical_explain(&plan, &TestCatalog(&store)).expect("physical explain");
         assert!(
-            explained.contains("Filter") && explained.contains("Scan"),
+            explained.contains("Scan (predicate logical=1)")
+                && explained.contains("physical=0, logical=0"),
             "unexpected physical explain:\n{explained}"
         );
         let report = Report::new();
@@ -1398,6 +1410,8 @@ mod custom_table_storage {
         report.fill(&mut doc);
         let scan_op = doc.operators.iter().find(|op| op.kind == "Scan").expect("scan metrics");
         assert_eq!(scan_op.rows_out, 2, "scan counters must record filtered output rows");
+        assert_eq!(scan_op.parent, None, "the folded root has no separate metrics row");
+        assert!(!doc.operators.iter().any(|op| op.kind == "Filter"));
     }
 
     #[test]

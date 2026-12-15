@@ -155,6 +155,19 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Everything one instance accumulates before it is merged.
     type Local: Send + 'static;
 
+    /// Wait until a blocked delivery can be retried. A blocked sink must leave
+    /// both the chunk and its local state unconsumed. Implementations must observe
+    /// cancellation and must not depend on another task on the same lease.
+    ///
+    /// # Errors
+    /// Fails if no wake-up mechanism is available or the query is cancelled.
+    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+        cancel.check()?;
+        Err(brew_common::Error::not_implemented(format!(
+            "sink blocked without a waiter: {blocked}"
+        )))
+    }
+
     /// Fresh local state for one instance.
     fn local(&self) -> Self::Local;
 

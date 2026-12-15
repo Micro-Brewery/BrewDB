@@ -37,7 +37,7 @@ impl<T: PhysicalOperator> AsPhysicalOperator for T {
     }
 }
 
-/// Compile-time exhaustive visitor over all 27 built-in [`PhysicalOperator`] types plus open
+/// Compile-time exhaustive visitor over all 26 built-in [`PhysicalOperator`] types plus open
 /// extensions.
 ///
 /// Built-in physical operators dispatch statically to their typed `visit_*` method via
@@ -74,7 +74,6 @@ pub trait PhysicalOperatorVisitor {
     fn visit_cte_scan(&mut self, op: &crate::CteScan);
     fn visit_recursive_cte(&mut self, op: &crate::RecursiveCte);
     fn visit_fetch(&mut self, op: &crate::Fetch);
-    fn visit_table_fetch(&mut self, op: &crate::TableFetch);
     fn visit_extension(&mut self, op: &dyn PhysicalOperator);
 }
 
@@ -116,17 +115,51 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     /// Returns preparation errors, or rejects an unsupported execution role.
     fn create_state<'a>(
         self: Arc<Self>,
-        _context: &PrepareContext<'_>,
+        _context: &PrepareContext<'_, '_>,
     ) -> Result<OperatorStates<'a>> {
         Err(Error::not_implemented(format!("physical operator {} is not executable", self.name())))
+    }
+    /// Prepare execution state that can retain references to query-owned resources.
+    ///
+    /// # Errors
+    /// Propagates storage, resource and state binding errors.
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        context: &PrepareContext<'_, 'q>,
+        _resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<OperatorStates<'q>> {
+        self.create_state(context)
+    }
+    /// Ordering of multi-input phases. Unary operators use their capabilities directly.
+    fn input_order(&self) -> Option<crate::InputOrder> {
+        None
+    }
+    /// Bind a pair of inputs that do not require runtime filter feedback.
+    ///
+    /// # Errors
+    /// Rejects unsupported operators and invalid input layouts.
+    fn prepare_pair<'q>(
+        &self,
+        _context: &PrepareContext<'_, 'q>,
+        _memory: &brew_common::Memory,
+    ) -> Result<crate::operators::common::BinaryStates<'q>> {
+        Err(Error::not_implemented(format!("{} has no paired execution", self.name())))
     }
     /// Logical predicate evaluated inside this operator, if any, for fused metrics.
     fn fused_predicate(&self) -> Option<NodeRef> {
         None
     }
+    /// Whether this source reads a stored relation or file. External sources default to reads.
+    fn reads_storage(&self) -> bool {
+        true
+    }
     /// Optional source label used by diagnostics.
     fn source_name(&self) -> Option<&str> {
         None
+    }
+    /// Label for a selected execution kernel in the operator report.
+    fn execution_name(&self) -> &str {
+        self.name()
     }
     /// Diagnostic name of this operator.
     fn name(&self) -> &str;
@@ -181,6 +214,12 @@ pub struct Operator {
 }
 
 impl Operator {
+    /// Logical root of the output subtree, including a filter evaluated by a scan.
+    #[must_use]
+    pub fn logical_output(&self) -> NodeRef {
+        self.node.fused_predicate().unwrap_or(self.logical)
+    }
+
     /// The output layout provided by this node.
     #[must_use]
     pub fn output(&self) -> &Schema {

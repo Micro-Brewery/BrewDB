@@ -38,9 +38,9 @@ use brew_storage::RowAccess;
 use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
-use crate::register::compaction;
 use crate::schema::Schema;
 use brew_physical_planner::{Prepared, Scratch};
+use brew_pipeline::compaction_registry as compaction;
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
 const DENSE: u64 = 64;
