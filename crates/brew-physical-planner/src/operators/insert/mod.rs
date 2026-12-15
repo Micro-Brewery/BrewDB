@@ -8,7 +8,7 @@ use crate::{
     ExecutionCapabilities, ExecutionResources, OperatorContext, OperatorStates, PhysicalOperator,
     PhysicalRole, PrepareContext, Properties, Schema,
 };
-use brew_common::{Error, Memory, Result};
+use brew_common::{Error, Result};
 use brew_expr::ExprRef;
 use brew_logical_planner::InsertTarget;
 pub use state::{InsertBatch, InsertGlobalState, InsertLocalState};
@@ -24,14 +24,6 @@ pub struct Insert {
     pub target: InsertTarget,
     /// The statement's final answer, distinct from the input relation.
     pub output: Schema,
-}
-
-impl Insert {
-    /// The coordinator retains this handle to take the sealed batches after execution.
-    #[must_use]
-    pub fn prepare(&self, memory: &Memory) -> Arc<InsertGlobalState> {
-        Arc::new(InsertGlobalState::new(self.target.clone(), memory))
-    }
 }
 
 impl PhysicalOperator for Insert {

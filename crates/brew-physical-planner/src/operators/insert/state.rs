@@ -73,6 +73,12 @@ impl InsertGlobalState {
             phase: Mutex::new(Phase::Created),
         }
     }
+    /// One ordered consumer for the ordinary row storage path.
+    #[must_use]
+    pub fn buffered(target: InsertTarget, memory: &Memory) -> Arc<Self> {
+        Arc::new(Self::new(target, memory))
+    }
+
     /// Bind a TableWriter destination. Defer delivery when constraints or a
     /// transition table require access to the whole set of rows before publication.
     #[must_use]

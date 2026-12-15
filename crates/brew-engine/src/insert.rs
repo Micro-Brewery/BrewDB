@@ -17,7 +17,7 @@ use brew_common::{
     seam::Settings,
 };
 use brew_logical_planner::{
-    Plan,
+    InsertTarget, Plan,
     bind::{Checks, Parameters, bind_checks, bind_insert_batches},
 };
 use brew_physical_planner::operators::insert::{
@@ -119,8 +119,7 @@ impl Shared {
             let seams = self.instance.settings.seams();
             let parameters = Parameters::default().with_functions(self.function_view());
             let mut checks = bind_checks(&state.catalog, &parameters, &session, name)?;
-            let plan =
-                bind_insert_batches(&state.catalog, &parameters, &session, &target.target, chunks)?;
+            let generated = state.catalog.table(name)?.has_generated();
             let place = (&scope, &seams, &session);
             let mut env = InsertOperation {
                 shared: self,
@@ -132,7 +131,26 @@ impl Shared {
                 sql: "",
                 place,
             };
-            env.execute(&plan, None, false, false)?;
+            if generated {
+                // A generated expression needs an actual input relation for its projections.
+                let plan = bind_insert_batches(
+                    &env.state.catalog,
+                    &parameters,
+                    &session,
+                    &target.target,
+                    chunks,
+                )?;
+                env.execute(&plan, None, false, false)?;
+            } else {
+                let (global, pending) = env.prepare(&target.target, false, false)?;
+                let mut delivery =
+                    brew_pipeline::OrderedDelivery::prepare(global.as_ref(), &scope)?;
+                for chunk in chunks {
+                    delivery.push(chunk)?;
+                }
+                delivery.finish()?;
+                env.complete(&global, pending, None, false)?;
+            }
             Ok(())
         })();
         if let Some(writing) = writing {
@@ -152,7 +170,7 @@ pub(crate) struct ExecutedInsert {
 impl InsertOperation<'_> {
     fn native(
         &mut self,
-        target: &brew_logical_planner::InsertTarget,
+        target: &InsertTarget,
     ) -> Result<Option<(PendingLoad, Arc<InsertGlobalState>)>> {
         let shared = self.shared;
         let Some(path) = shared.instance.path.as_ref() else { return Ok(None) };
@@ -192,6 +210,92 @@ impl InsertOperation<'_> {
         .map(Some)
     }
 
+    fn prepare(
+        &mut self,
+        target: &InsertTarget,
+        conflict: bool,
+        capture: bool,
+    ) -> Result<(Arc<InsertGlobalState>, Option<PendingLoad>)> {
+        let shared = self.shared;
+        let table = self.state.catalog.table(self.name)?;
+        if &target.name != self.name
+            || table.oid() != target.oid
+            || table.columns() != target.fields.as_ref()
+        {
+            return Err(Error::invalid_input("insert target changed"));
+        }
+        let memory = &shared.instance.memory;
+        let mut pending = None;
+        let global = if self.state.row_storage(self.name).is_err() {
+            if shared.transacting() || conflict {
+                return Err(Error::not_implemented(
+                    "table writer cannot roll back a published INSERT in a transaction",
+                ));
+            }
+            let txn = TxnContext::read_write(
+                TxnId(shared.instance.transactions.fetch_add(1, Ordering::Relaxed) + 1),
+                brew_catalog::revision_now(),
+            );
+            let storage = self.state.table_storage_arc(self.name)?;
+            let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
+            InsertGlobalState::external(target.clone(), memory, storage, txn, defer)
+        } else if !capture
+            && !conflict
+            && let Some((load, global)) = self.native(target)?
+        {
+            pending = Some(load);
+            global
+        } else {
+            InsertGlobalState::buffered(target.clone(), memory)
+        };
+        Ok((global, pending))
+    }
+
+    fn complete(
+        &mut self,
+        global: &InsertGlobalState,
+        pending: Option<PendingLoad>,
+        conflict: Option<brew_logical_planner::bind::Conflict>,
+        capture: bool,
+    ) -> Result<InsertOutcome> {
+        let shared = self.shared;
+        let cancel = self.place.0;
+        cancel.check()?;
+        let outcome = if let Some(load) = pending {
+            let path = shared
+                .instance
+                .path
+                .as_ref()
+                .ok_or_else(|| Error::internal("missing load path"))?;
+            load.publish(global)?;
+            shared.unlogged();
+            let reader =
+                crate::persisted_store().open_catalog(path, None)?.table(&self.name.table)?;
+            let count = reader.row_count();
+            self.state.row_storage_mut(self.name)?.commit_snapshot(reader)?;
+            InsertOutcome { count, written: Vec::new() }
+        } else {
+            let batch = global.take()?;
+            if let Some(conflict) = conflict {
+                let (count, written) = shared.upsert(
+                    self.sql,
+                    self.state,
+                    self.place,
+                    self.name,
+                    (conflict, self.checks.as_deref_mut()),
+                    batch,
+                )?;
+                let oid = self.state.catalog.table(self.name)?.oid();
+                cancel.reads().note_table(oid);
+                shared.wrote(oid, |written, _| written.opaque());
+                InsertOutcome { count, written }
+            } else {
+                InsertInput::Batches(batch).write(self, capture)?
+            }
+        };
+        Ok(outcome)
+    }
+
     pub(crate) fn execute(
         &mut self,
         plan: &Plan,
@@ -210,37 +314,8 @@ impl InsertOperation<'_> {
             .node
             .downcast_ref::<brew_physical_planner::Insert>()
             .ok_or_else(|| Error::internal("missing physical Insert"))?;
-        let table = self.state.catalog.table(self.name)?;
-        if &insert.target.name != self.name
-            || table.oid() != insert.target.oid
-            || table.columns() != insert.target.fields.as_ref()
-        {
-            return Err(Error::invalid_input("insert target changed"));
-        }
         let memory = &shared.instance.memory;
-        let mut pending = None;
-        let global = if self.state.row_storage(self.name).is_err() {
-            if shared.transacting() || conflict.is_some() {
-                return Err(Error::not_implemented(
-                    "table writer cannot roll back a published INSERT in a transaction",
-                ));
-            }
-            let txn = TxnContext::read_write(
-                TxnId(shared.instance.transactions.fetch_add(1, Ordering::Relaxed) + 1),
-                brew_catalog::revision_now(),
-            );
-            let storage = self.state.table_storage_arc(self.name)?;
-            let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
-            InsertGlobalState::external(insert.target.clone(), memory, storage, txn, defer)
-        } else if !capture
-            && conflict.is_none()
-            && let Some((load, global)) = self.native(&insert.target)?
-        {
-            pending = Some(load);
-            global
-        } else {
-            insert.prepare(memory)
-        };
+        let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
         cancel.note(plan, &state.catalog);
         let execution = cancel.execution(shared.budget(), session);
@@ -290,39 +365,7 @@ impl InsertOperation<'_> {
             report.fill(&mut metrics);
             "vectorized"
         };
-        cancel.check()?;
-        let outcome = if let Some(load) = pending {
-            let path = shared
-                .instance
-                .path
-                .as_ref()
-                .ok_or_else(|| Error::internal("missing load path"))?;
-            load.publish(&global)?;
-            shared.unlogged();
-            let reader =
-                crate::persisted_store().open_catalog(path, None)?.table(&self.name.table)?;
-            let count = reader.row_count();
-            self.state.row_storage_mut(self.name)?.commit_snapshot(reader)?;
-            InsertOutcome { count, written: Vec::new() }
-        } else {
-            let batch = global.take()?;
-            if let Some(conflict) = conflict {
-                let (count, written) = shared.upsert(
-                    self.sql,
-                    self.state,
-                    self.place,
-                    self.name,
-                    (conflict, self.checks.as_deref_mut()),
-                    batch,
-                )?;
-                let oid = self.state.catalog.table(self.name)?.oid();
-                cancel.reads().note_table(oid);
-                shared.wrote(oid, |written, _| written.opaque());
-                InsertOutcome { count, written }
-            } else {
-                InsertInput::Batches(batch).write(self, capture)?
-            }
-        };
+        let outcome = self.complete(&global, pending, conflict, capture)?;
         metrics.timing.total_ns = nanos(started.elapsed());
         metrics.timing.execute_ns =
             metrics.timing.total_ns.saturating_sub(metrics.timing.physical_ns);

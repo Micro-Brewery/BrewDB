@@ -51,8 +51,8 @@ use crate::driver::tier::{self, Tiers};
 type Made = Vec<Vec<(u32, u32)>>;
 
 /// One pipeline being run.
-pub(crate) struct Feed<'a> {
-    target: Option<&'a super::output::Output<'a>>,
+pub(crate) struct Feed<'a, 'sink> {
+    target: Option<&'a super::output::Output<'sink>>,
     module: &'a Module,
     tiers: &'a Tiers,
     func: usize,
@@ -173,13 +173,13 @@ type Answered = (Arc<Vector>, Vec<u8>);
 #[derive(Clone, Copy)]
 struct Line([u8; 64]);
 
-impl fmt::Debug for Feed<'_> {
+impl fmt::Debug for Feed<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Feed").field("func", &self.body.func).finish_non_exhaustive()
     }
 }
 
-impl<'a> Feed<'a> {
+impl<'a, 'sink> Feed<'a, 'sink> {
     /// A feed for pipeline `p`, whose generated body is `body`, with its init step run.
     pub(crate) fn new(
         module: &'a Module,
@@ -189,7 +189,7 @@ impl<'a> Feed<'a> {
         rt: &'a mut Rt,
         cancel: &Cancel,
         unordered: bool,
-    ) -> Result<Feed<'a>> {
+    ) -> Result<Feed<'a, 'sink>> {
         let func = tiers
             .func(&body.func)
             .ok_or_else(|| Error::internal(format!("no function {} in the module", body.func)))?;
@@ -347,7 +347,7 @@ impl<'a> Feed<'a> {
 
     /// The final consumer observes one ordered stream. Parallel result workers
     /// would retain their entire output until the scan ends to restore morsel order.
-    pub(super) fn forward_to(mut self, target: Option<&'a super::output::Output<'a>>) -> Self {
+    pub(super) fn forward_to(mut self, target: Option<&'a super::output::Output<'sink>>) -> Self {
         if target.is_some() {
             self.parallel = false;
             self.ordered = false;
@@ -1828,15 +1828,15 @@ enum Indexes {
 }
 
 /// The root of a scan the vectorized engine runs for us.
-struct Scan<'f, 'a>(&'f Feed<'a>);
+struct Scan<'f, 'a, 'sink>(&'f Feed<'a, 'sink>);
 
-impl fmt::Debug for Scan<'_, '_> {
+impl fmt::Debug for Scan<'_, '_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Scan").field(self.0).finish()
     }
 }
 
-impl Sink for Scan<'_, '_> {
+impl Sink for Scan<'_, '_, '_> {
     type Local = Option<Worker>;
 
     fn local(&self) -> Self::Local {
