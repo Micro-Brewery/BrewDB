@@ -1296,17 +1296,6 @@ impl DirectWriteOutcome {
 /// WAL and transaction write-set effects emitted after a direct storage mutation succeeds.
 #[derive(Debug)]
 pub enum DirectWriteEffect {
-    /// One or more rows were appended to `table_name` (emitted when journaling or transacting).
-    AppendedRows {
-        /// Catalog table OID.
-        table_oid: i64,
-        /// Resolved table name.
-        table_name: QualifiedName,
-        /// Table column schema at the time of append.
-        fields: Vec<Field>,
-        /// Appended rows in table column order.
-        rows: Vec<Vec<Value>>,
-    },
     /// An existing row at `row_number` was updated in place (direct `UPDATE` or `UPSERT` conflict
     /// update/replace).
     UpdatedRow {
@@ -1336,6 +1325,12 @@ pub enum DirectWriteEffect {
 
 /// Runtime hooks provided by the coordinating database engine (`brew-engine`) for [`run_write`].
 pub trait DirectWriteEnv {
+    /// Deliver typed rows to the shared physical Insert once direct binding succeeds.
+    ///
+    /// # Errors
+    /// Propagates the original constraint or storage error without replay.
+    fn insert(&mut self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()>;
+
     /// Borrows the current transactional [`Catalog`].
     fn catalog(&self) -> &Catalog;
 
@@ -1485,12 +1480,10 @@ fn run_insert<E: DirectWriteEnv>(
     direct: &Direct,
     given: Given<'_>,
 ) -> Option<Result<DirectWriteOutcome>> {
-    let transacting = env.transacting();
     let (name, targets) = match direct.found.take(env.catalog().generation()) {
         Some(found) => found,
         None => direct_targets_env(env, direct)?,
     };
-    let journals = env.journals(&name);
     let as_given_row = {
         let table = env.catalog().table(&name).ok()?;
         as_given(direct, given, &targets.at, table)
@@ -1520,33 +1513,8 @@ fn run_insert<E: DirectWriteEnv>(
             built.iter().map(Vec::as_slice).collect()
         }
     };
-    // The rows for the log, and for a transaction to note for its commit.
-    let staged =
-        (journals || transacting).then(|| rows.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
     let result: Result<DirectWriteOutcome> = filled.and_then(|()| {
-        if transacting {
-            env.refuse_row_keys_since(&name, &rows)?;
-        }
-        let (oid, fields) = env.with_table_appending(&name, |meta, storage| {
-            // Several rows go in together, so a key the last one repeats leaves out the first.
-            match rows.as_slice() {
-                [row] => storage.append_row(row)?,
-                many => {
-                    storage.append_rows(&many.iter().map(|row| row.to_vec()).collect::<Vec<_>>())?
-                }
-            }
-            let fields = (journals || transacting).then(|| meta.columns().to_vec());
-            Ok((meta.oid(), fields))
-        })?;
-        if let (Some(fields), Some(staged_rows)) = (fields, staged) {
-            env.on_write_effect(DirectWriteEffect::AppendedRows {
-                table_oid: oid,
-                table_name: name.clone(),
-                fields,
-                rows: staged_rows,
-            });
-        }
-        match &targets.returning {
+        let outcome: Result<DirectWriteOutcome> = match &targets.returning {
             Some(target) => {
                 let chunks = returning_chunks(&target.columns, &target.types, &rows)?;
                 Ok(DirectWriteOutcome::Returning(DirectReturning {
@@ -1558,7 +1526,10 @@ fn run_insert<E: DirectWriteEnv>(
                 }))
             }
             None => Ok(DirectWriteOutcome::Changed { rows: rows.len(), mutated: true }),
-        }
+        };
+        let outcome = outcome?;
+        env.insert(&name, &rows)?;
+        Ok(outcome)
     });
     if result.is_ok() {
         direct.found.keep(env.catalog().generation(), name, targets);
@@ -1595,28 +1566,13 @@ fn run_upsert<E: DirectWriteEnv>(
     });
     let Some((spot, held)) = spotted else {
         // Nobody holds the key, so the row goes in.
-        let journals = env.journals(&name);
         if transacting {
             env.refuse_row_keys_since(&name, &[row.as_slice()]).ok()?;
         }
-        let appended = env.with_table_appending(&name, |meta, storage| {
-            storage.append_row(&row)?;
-            let fields = (journals || transacting).then(|| meta.columns().to_vec());
-            Ok((meta.oid(), fields))
-        });
-        let (oid, fields) = match appended {
-            Ok(done) => done,
-            Err(err) => return Some(Err(err)),
-        };
-        if let Some(fields) = fields {
-            env.on_write_effect(DirectWriteEffect::AppendedRows {
-                table_oid: oid,
-                table_name: name,
-                fields,
-                rows: vec![row],
-            });
-        }
-        return Some(Ok(DirectWriteOutcome::Changed { rows: 1, mutated: true }));
+        return Some(
+            env.insert(&name, &[&row])
+                .map(|()| DirectWriteOutcome::Changed { rows: 1, mutated: true }),
+        );
     };
     if matches!(upsert.action, Action::Nothing) {
         return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
@@ -2530,6 +2486,12 @@ mod tests {
     }
 
     impl DirectWriteEnv for MockEnv {
+        fn insert(&mut self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
+            self.with_table_appending(name, |_, storage| {
+                storage.append_rows(&rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>())
+            })
+        }
+
         fn catalog(&self) -> &Catalog {
             &self.catalog
         }
@@ -3144,8 +3106,9 @@ mod tests {
         assert_eq!(ret.names.as_ref(), &["id", "qty"]);
         assert_eq!(ret.chunks[0].column(0).unwrap().value_at(0), Value::BigInt(1));
         assert_eq!(ret.chunks[0].column(1).unwrap().value_at(0), Value::Integer(7));
-        assert!(
-            matches!(env.effects.last(), Some(DirectWriteEffect::AppendedRows { rows, .. }) if rows[0][2] == Value::Timestamp(env.txn_start_utc + 3_600_000_000))
+        assert_eq!(
+            env.tables.values().next().unwrap().rows[0][2],
+            Value::Timestamp(env.txn_start_utc + 3_600_000_000)
         );
         // Found cache is updated to post-append catalog generation.
         let gen_after = env.catalog.generation();

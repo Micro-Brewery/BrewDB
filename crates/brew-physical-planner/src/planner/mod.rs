@@ -9,6 +9,7 @@ pub(crate) mod plan_dummy;
 pub(crate) mod plan_explain;
 pub(crate) mod plan_fetch;
 pub(crate) mod plan_filter;
+pub(crate) mod plan_insert;
 pub(crate) mod plan_join;
 pub(crate) mod plan_limit;
 pub(crate) mod plan_project;

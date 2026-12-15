@@ -215,6 +215,53 @@ fn pushed(
     Ok(settled(finished))
 }
 
+/// An ordered producer that owns its input chunks can drive a single sink
+/// directly. Each successful push consumes one morsel. Dropping an unfinished
+/// delivery discards its local state without combining or finalizing it.
+#[derive(Debug)]
+pub struct OrderedDelivery<'a> {
+    sink: &'a dyn crate::GlobalSinkState,
+    cancel: &'a Cancel,
+    local: OperatorState,
+    next: u64,
+}
+
+impl<'a> OrderedDelivery<'a> {
+    /// Prepare the global sink and its only worker.
+    ///
+    /// # Errors
+    /// Cancellation or sink initialization failure.
+    pub fn prepare(sink: &'a dyn crate::GlobalSinkState, cancel: &'a Cancel) -> Result<Self> {
+        cancel.check()?;
+        sink.prepare_once(&Lease::alone())?;
+        Ok(Self { sink, cancel, local: sink.local_state(), next: 0 })
+    }
+
+    /// Deliver one batch and wait through backpressure without replaying the producer.
+    ///
+    /// # Errors
+    /// Cancellation or a failure in the consumer.
+    pub fn push(&mut self, mut chunk: Chunk) -> Result<Progress> {
+        self.cancel.check()?;
+        self.sink.at_state(&Morsel::new(self.next, 0, chunk.len() as u64), &mut self.local)?;
+        self.next += 1;
+        let progress = deliver(self.sink, self.cancel, &mut chunk, &mut self.local, true)?;
+        self.cancel.check()?;
+        Ok(progress)
+    }
+
+    /// Finish the worker and seal the global result once.
+    ///
+    /// # Errors
+    /// Cancellation, combine or finalization failure.
+    pub fn finish(self) -> Result<()> {
+        self.cancel.check()?;
+        self.sink.combine_state(self.local)?;
+        self.cancel.check()?;
+        self.sink.finalize_state(&Lease::alone())
+    }
+}
+
 /// Deliver a batch, retrying only the unaccepted sink call after a wake-up.
 /// Set `taking` if upstream no longer needs the contents of this chunk.
 ///

@@ -2,19 +2,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, QualifiedName, TableMeta};
 use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
-use brew_pipeline::{Lease, Morsel, Progress, Sink};
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
     Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
-    PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
+    PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
 };
-use brew_storage::{KeyLog, KeySpec, RowAccess, RowStorage};
-use brew_vector::{Chunk, Data, Form, Selection, Vector};
+use brew_storage::{RowAccess, RowStorage};
+use brew_vector::{Chunk, Data, Selection, Vector};
 
 use crate::database::*;
 use crate::persistence::{dropped, held_rows};
@@ -671,24 +669,6 @@ pub(crate) fn appendable(
     Ok(carried == persisted && others == persisted.len())
 }
 
-/// One pipeline instance's place in the source, and the run of chunks it is holding.
-///
-/// The run is what makes the sink safe to instance. A stripe has to be a contiguous run of the
-/// source in order, and the writer cannot work out which of several interleaved callers a chunk
-/// belongs to, so each instance groups its own and hands over whole stripes.
-///
-/// It is also where one instance's share of the load profile's convert stage is counted. Convert is
-/// everything upstream of the writer, the scan and the operators between it and here, and nothing
-/// times that directly. So the instance times itself from the first thing it is handed to
-/// [`Sink::combine`], takes off the time it spent inside the writer, which the writer charges to
-/// its own stages, and charges what is left once, at the end. Rows and bytes are plain integers
-/// here and go to the profile in the same one call.
-#[derive(Debug)]
-pub(crate) struct CaskPlace {
-    lane: Box<dyn PersistedStreamLane>,
-    logs: Vec<KeyLog>,
-}
-
 fn key_constraints(keys: &[Key]) -> Result<Constraints> {
     let mut stored = Constraints::default();
     for key in keys {
@@ -703,148 +683,52 @@ fn key_constraints(keys: &[Key]) -> Result<Constraints> {
     Ok(stored)
 }
 
-/// The root of a file-backed initial insert, validating catalog constraints and streaming rows
-/// through [`PersistedStreamWriter`].
-#[derive(Debug)]
-pub(crate) struct CaskSink {
-    stream: Arc<dyn PersistedStreamWriter>,
-    name: QualifiedName,
-    fields: Vec<Field>,
-    keys: Vec<KeySpec>,
-    logged: Mutex<Vec<KeyLog>>,
-    pub(crate) repeated: AtomicBool,
+/// A stream remains private until the engine has released the read side of the query.
+pub(crate) struct PendingLoad {
+    writer: Arc<dyn PersistedStreamWriter>,
+    published: bool,
 }
-
-impl CaskSink {
-    fn open_spec(
-        target: &Path,
-        name: QualifiedName,
-        fields: Vec<Field>,
+impl PendingLoad {
+    pub(crate) fn open(
+        path: &Path,
+        target: &brew_logical_planner::InsertTarget,
         clustering: Option<Clustering>,
-        limit: Option<u64>,
-        keys: Vec<Key>,
+        keys: &[Key],
+        memory: &brew_common::Memory,
         create_new_file: bool,
-    ) -> Result<Self> {
-        let constraints = key_constraints(&keys)?;
+    ) -> Result<(Self, Arc<brew_physical_planner::InsertGlobalState>)> {
         let spec = StreamWriteSpec {
-            target: target.to_path_buf(),
-            table_name: name.table.clone(),
-            fields: fields.clone(),
+            target: path.to_path_buf(),
+            table_name: target.name.table.clone(),
+            fields: target.fields.to_vec(),
             clustering,
-            constraints,
-            memory_limit: limit,
+            constraints: key_constraints(keys)?,
+            memory_limit: memory.limit(),
             create_new_file,
         };
-        let stream = crate::persisted_store().open_stream_writer(spec)?;
-        Ok(Self {
-            stream,
-            name,
-            fields,
-            keys: key_specs(&keys),
-            logged: Mutex::default(),
-            repeated: AtomicBool::new(false),
-        })
+        let writer = crate::persisted_store().open_stream_writer(spec)?;
+        let global = brew_physical_planner::InsertGlobalState::streaming(
+            target.clone(),
+            memory,
+            writer.clone(),
+            key_specs(keys),
+        );
+        Ok((Self { writer, published: false }, global))
     }
-
-    pub(crate) fn create(
-        target: &Path,
-        name: QualifiedName,
-        fields: Vec<Field>,
-        clustering: Option<Clustering>,
-        limit: Option<u64>,
-        keys: Vec<Key>,
-    ) -> Result<Self> {
-        Self::open_spec(target, name, fields, clustering, limit, keys, true)
-    }
-
-    pub(crate) fn open(
-        target: &Path,
-        name: QualifiedName,
-        fields: Vec<Field>,
-        clustering: Option<Clustering>,
-        limit: Option<u64>,
-        keys: Vec<Key>,
-    ) -> Result<Self> {
-        Self::open_spec(target, name, fields, clustering, limit, keys, false)
-    }
-
-    fn keep(&self, chunk: Chunk, place: &mut CaskPlace) -> Result<Progress> {
-        for (at, field) in self.fields.iter().enumerate().filter(|(_, field)| field.not_null) {
-            let vector = chunk.column(at)?;
-            let null = match vector.form() {
-                Form::Dictionary | Form::Rle => (0..vector.len()).any(|row| vector.is_null_at(row)),
-                _ => vector.validity().has_nulls(vector.len()),
-            };
-            if null {
-                let row = (0..vector.len()).find(|&row| vector.is_null_at(row)).unwrap_or(0);
-                let row = brew_storage::row_of(&chunk, row)?;
-                return Err(brew_catalog::null_in(&self.name, &field.name, &row));
-            }
-        }
-        if !self.keys.is_empty() {
-            place.logs.resize_with(self.keys.len(), KeyLog::default);
-            for (log, key) in place.logs.iter_mut().zip(&self.keys) {
-                log.record(&chunk, key)?;
-            }
-        }
-        place.lane.push(chunk)?;
-        Ok(Progress::More)
+    pub(crate) fn publish(
+        mut self,
+        global: &brew_physical_planner::InsertGlobalState,
+    ) -> Result<()> {
+        global.take_stream(&self.writer)?;
+        self.writer.commit()?;
+        self.published = true;
+        Ok(())
     }
 }
-
-impl Sink for CaskSink {
-    type Local = CaskPlace;
-
-    fn parallel(&self) -> bool {
-        true
-    }
-
-    fn local(&self) -> Self::Local {
-        CaskPlace { lane: self.stream.new_lane(), logs: Vec::new() }
-    }
-
-    fn gather(&self) -> usize {
-        self.stream.gather_rows()
-    }
-
-    fn at(&self, morsel: &Morsel, place: &mut Self::Local) -> Result<()> {
-        place.lane.start_morsel(morsel.index())
-    }
-
-    fn keeps_morsels(&self) -> bool {
-        true
-    }
-
-    fn sink(&self, chunk: &Chunk, place: &mut Self::Local) -> Result<Progress> {
-        self.keep(chunk.clone(), place)
-    }
-
-    fn sink_taking(&self, chunk: &mut Chunk, place: &mut Self::Local) -> Result<Progress> {
-        self.keep(std::mem::replace(chunk, Chunk::empty(&[])), place)
-    }
-
-    fn combine(&self, mut local: Self::Local) -> Result<()> {
-        if !local.logs.is_empty() {
-            let mut logged =
-                self.logged.lock().map_err(|_| Error::internal("a key log panicked"))?;
-            logged.resize_with(self.keys.len(), KeyLog::default);
-            for (log, theirs) in logged.iter_mut().zip(std::mem::take(&mut local.logs)) {
-                log.merge(theirs);
-            }
+impl Drop for PendingLoad {
+    fn drop(&mut self) {
+        if !self.published {
+            self.writer.abort();
         }
-        local.lane.finish()
-    }
-
-    fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        let mut logged = std::mem::take(
-            &mut *self.logged.lock().map_err(|_| Error::internal("a key log panicked"))?,
-        );
-        if logged.iter_mut().any(KeyLog::repeats) {
-            self.repeated.store(true, Ordering::Relaxed);
-            self.stream.abort();
-            return Err(Error::constraint("a streamed load repeated a key"));
-        }
-        drop(logged);
-        self.stream.commit()
     }
 }

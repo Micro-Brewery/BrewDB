@@ -157,6 +157,8 @@ impl InputOrder {
 /// Query-owned storage may outlive the short borrow used for preparation.
 #[derive(Debug)]
 pub struct ExecutionResources<'s, 'q> {
+    /// Per-statement handle for a terminal Insert.
+    pub insert: Option<&'s Arc<crate::InsertGlobalState>>,
     /// Tables resolved against the execution's snapshot.
     pub tables: &'s dyn brew_storage::TableResolver<'q>,
     /// Reservations for this execution.

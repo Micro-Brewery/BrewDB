@@ -1,6 +1,8 @@
 # Common logical operator contract
 
-`brew-plan::LogicalOperator` represents one bound logical relation. The 26 built-in relation types live in individual modules under `brew-plan/src` and are re-exported from the crate root and implement the same contract. `Plan::node` and `node_mut` return trait references; constructing a built-in relation supplies its concrete type. The former closed `Node` enum is removed. `brew-expr` still owns bound expressions and their arena.
+[`LogicalOperator`](../../crates/brew-logical-planner/src/operators/logical_operator.rs) represents one bound logical relation. Each built-in type lives in [its own module](../../crates/brew-logical-planner/src/operators/mod.rs). `Plan::node` and `node_mut` return trait references. `brew-expr` owns bound expressions and their arena.
+
+[Insert](35-insert.md) consumes one input and preserves all its target fields while the optimizer rewrites the child. ChunkScan supplies immutable, already evaluated batches to bound projections. Its physical implementation uses a TableScan cursor.
 
 The contract covers input arity and positions, the producer binding index, output bindings and logical types, expression roots and their evaluation scope, semantic validation, input/expression replacement, equality and EXPLAIN arguments. Concrete type identity is used for semantic rules. The printable keyword is a diagnostic name.
 
@@ -18,6 +20,6 @@ Common optimization and diagnostics accept extension relations. Unknown relation
 
 Each concrete operator implements its print method in its source file; the method writes its own arguments. The common printer asks the trait for arguments and displayed inputs, while shared helpers format expressions, schemas and identifiers. Consistent supplies its reducer leaves through visit_explain_inputs without teaching the printer its concrete type. The former print/operators.rs collection is removed. Built-in dumps retain their round-trip format; new textual syntax needs corresponding parser support. PostgreSQL-format EXPLAIN represents an extension as Custom Scan and records its operator name. Execution still requires a matching physical-planning and backend implementation; a logical trait implementation alone supplies no execution algorithm.
 
-Tests exercise a relation outside the built-in type list through full optimization, constant folding, opaque filter/layout boundaries, idempotence and both EXPLAIN forms. Other tests cover arbitrary input arity, clone isolation, source ranges, validation failures, full join bindings and bounded slot reuse. The existing row-id gate discovers the 26 concrete LogicalOperator types re-exported at the crate root and requires an analysis and test for each.
+Tests exercise a relation outside the built-in type list through full optimization, constant folding, opaque filter/layout boundaries, idempotence and both EXPLAIN forms. Other tests cover arbitrary input arity, clone isolation, source ranges, validation failures, full join bindings and bounded slot reuse. The existing row-id gate discovers the concrete LogicalOperator types re-exported at the crate root and requires an analysis and test for each.
 
 The final runtime candidate passes the complete correctness gate. Both execution-request paths have paired ClickBench and TPC-H measurements, with all query medians, IQRs and remaining positive differences recorded in [the validation report](perf/202-logical-operator-module-ownership.md). [Plan representation](planner/02-what-a-plan-is.md) describes the surrounding layers.

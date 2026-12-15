@@ -1,8 +1,8 @@
 //! Loading a schema that was committed empty, one table at a time, when the tables have keys.
 //!
 //! A loading script creates every table in one statement and fills them in the next ones, often in
-//! a process per table. A table with a primary key cannot stream into the file, because the sink
-//! does not check keys, so its rows go through memory and reach the file at the checkpoint. The
+//! a process per table. Autocommit can stream a keyed table directly. Tables
+//! filled together in an explicit transaction reach the file at the checkpoint. The
 //! checkpoint used to see a table the file held empty and the catalog held full as a disagreement
 //! about which tables exist, and wrote the whole database again to settle it. Loading the JOB
 //! schema that way took more than twenty times as long as loading it in one go.

@@ -39,6 +39,6 @@ pub use pool::{Lease, Pool};
 pub use progress::{Blocked, BlockedReason, BufferId, IoToken, MemoryToken, PipelineId, Progress};
 pub use resources::{Budget, Execution};
 pub use root::{RootPlace, RootReader, RootSink, root, root_in_order};
-pub use serial::{deliver, run_serial};
+pub use serial::{OrderedDelivery, deliver, run_serial};
 pub use state::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, OperatorState};
 pub use watch::{Resumed, Watched, watch_sink, watch_source, watch_stream};

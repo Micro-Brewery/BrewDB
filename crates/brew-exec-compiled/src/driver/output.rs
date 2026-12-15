@@ -3,21 +3,19 @@
 use std::sync::Mutex;
 
 use brew_common::{Cancel, Error, Result};
-use brew_pipeline::{GlobalSinkState, Lease, Morsel, OperatorState, Progress, deliver};
+use brew_pipeline::{GlobalSinkState, OrderedDelivery, Progress};
 use brew_vector::{Chunk, Selection};
 
 #[derive(Debug)]
 pub(super) struct Output<'a> {
-    sink: &'a dyn GlobalSinkState,
     cancel: &'a Cancel,
-    state: Mutex<State>,
+    state: Mutex<State<'a>>,
 }
 
 #[derive(Debug)]
-struct State {
-    local: OperatorState,
+struct State<'a> {
+    delivery: OrderedDelivery<'a>,
     limit: Limit,
-    next: u64,
 }
 
 impl<'a> Output<'a> {
@@ -26,21 +24,15 @@ impl<'a> Output<'a> {
         cancel: &'a Cancel,
         limit: Limit,
     ) -> Result<Self> {
-        cancel.check()?;
-        sink.prepare_once(&Lease::alone())?;
-        let state = State { local: sink.local_state(), limit, next: 0 };
-        Ok(Self { sink, cancel, state: Mutex::new(state) })
+        let state = State { delivery: OrderedDelivery::prepare(sink, cancel)?, limit };
+        Ok(Self { cancel, state: Mutex::new(state) })
     }
 
     pub(super) fn push(&self, chunk: Chunk) -> Result<Progress> {
         self.cancel.check()?;
         let mut state = self.state.lock().map_err(|_| Error::internal("output state poisoned"))?;
-        if let Some(mut batch) = state.limit.take(chunk)? {
-            let at = state.next;
-            state.next += 1;
-            self.sink.at_state(&Morsel::new(at, 0, batch.len() as u64), &mut state.local)?;
-            let progress = deliver(self.sink, self.cancel, &mut batch, &mut state.local, true)?;
-            self.cancel.check()?;
+        if let Some(batch) = state.limit.take(chunk)? {
+            let progress = state.delivery.push(batch)?;
             if progress == Progress::Done {
                 return Ok(Progress::Done);
             }
@@ -52,9 +44,7 @@ impl<'a> Output<'a> {
         self.cancel.check()?;
         let state =
             self.state.into_inner().map_err(|_| Error::internal("output state poisoned"))?;
-        self.sink.combine_state(state.local)?;
-        self.cancel.check()?;
-        self.sink.finalize_state(&Lease::alone())
+        state.delivery.finish()
     }
 }
 

@@ -602,6 +602,55 @@ impl Seen {
         columns: &[Field],
         fresh: bool,
     ) -> Result<()> {
+        self.absorb_chunk(chunk, table, key, columns, fresh).map(|_| ())
+    }
+
+    /// Add a batch to a private, append-only set for a streaming load. Charge
+    /// retained bitmap and hash capacities and the encoded key bytes. Checking
+    /// one batch requires no scan of keys retained from earlier batches.
+    ///
+    /// # Errors
+    /// A duplicate key or a memory limit failure aborts the load. The caller
+    /// must discard this private set on error.
+    pub fn absorb_stream(
+        &mut self,
+        chunk: &Chunk,
+        table: (&str, &str),
+        key: &KeySpec,
+        columns: &[Field],
+        held: &mut brew_common::Reservation,
+    ) -> Result<()> {
+        let before = self.index_bytes();
+        let payload = self.absorb_chunk(chunk, table, key, columns, false)?;
+        let after = self.index_bytes() + payload;
+        if after > before {
+            held.grow((after - before) as u64)?;
+        } else {
+            held.shrink((before - after) as u64);
+        }
+        Ok(())
+    }
+
+    fn index_bytes(&self) -> usize {
+        self.runs
+            .iter()
+            .map(|run| {
+                run.ints.bits.capacity() * size_of::<u64>()
+                    + run.ints.rest.capacity() * (size_of::<i64>() + 1)
+                    + run.bytes.capacity() * (size_of::<Box<[u8]>>() + 1)
+            })
+            .sum()
+    }
+
+    fn absorb_chunk(
+        &mut self,
+        chunk: &Chunk,
+        table: (&str, &str),
+        key: &KeySpec,
+        columns: &[Field],
+        fresh: bool,
+    ) -> Result<usize> {
+        let mut payload = 0;
         self.open();
         let mut scratch = Vec::new();
         let mut block = Vec::new();
@@ -611,6 +660,9 @@ impl Seen {
             let mut repeated = None;
             for row in 0..chunk.len() {
                 let encoded = encode(chunk, key, row, &mut scratch)?;
+                if matches!(encoded, Encoded::Bytes) {
+                    payload += scratch.len();
+                }
                 if !self.insert(encoded, &scratch) {
                     repeated = Some(row);
                     break;
@@ -634,7 +686,7 @@ impl Seen {
             return Err(self::repeated(message, table, chunk, key, columns, row)?);
         }
         self.fold();
-        Ok(())
+        Ok(payload)
     }
 
     /// Checks rows about to be appended against the ones held and against each other, and returns
@@ -919,6 +971,31 @@ mod tests {
                 true
             }
             Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn a_streaming_key_set_charges_every_batch_and_releases_on_failure() {
+        let key = KeySpec { columns: vec![0], primary: true };
+        for (ty, chunks) in
+            [(LogicalType::BigInt, ints(0, 100_000)), (LogicalType::Varchar, texts(0, 100_000))]
+        {
+            let fields = [Field::new("k", ty)];
+            let memory = brew_common::Memory::unlimited();
+            {
+                let mut held = memory.reservation();
+                let mut seen = Seen::default();
+                seen.absorb_stream(&chunks[0], ("main", "t"), &key, &fields, &mut held).unwrap();
+                let first = memory.used();
+                assert!(first > 0);
+                memory.set_limit(Some(first));
+                let result = chunks[1..].iter().try_for_each(|chunk| {
+                    seen.absorb_stream(chunk, ("main", "t"), &key, &fields, &mut held)
+                });
+                assert!(result.is_err());
+                assert_eq!(memory.used(), first);
+            }
+            assert_eq!(memory.used(), 0);
         }
     }
 

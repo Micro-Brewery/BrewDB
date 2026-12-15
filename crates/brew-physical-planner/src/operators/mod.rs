@@ -14,6 +14,8 @@ pub mod explain;
 pub(crate) mod fetch;
 pub(crate) mod filter;
 pub(crate) mod grouping_sets;
+pub mod insert;
+pub use insert::{Insert, InsertGlobalState};
 pub mod join;
 pub(crate) mod lateral_function;
 pub(crate) mod limit;

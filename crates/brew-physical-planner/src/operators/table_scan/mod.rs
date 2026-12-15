@@ -1,6 +1,7 @@
 //! Unified physical table scan covering both catalog tables and abstract [`TableScanner`]s.
 
 mod arguments;
+pub(crate) mod chunks;
 pub use arguments::TableFunction;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

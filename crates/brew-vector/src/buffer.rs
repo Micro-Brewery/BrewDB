@@ -364,6 +364,23 @@ impl<T: Clone> Buffer<T> {
     }
 }
 
+/// Grow an owned column allocation geometrically, charging its capacity before
+/// changing it. An unsuccessful reservation leaves the allocation untouched.
+#[inline]
+pub(crate) fn reserve_charged<T>(
+    values: &mut Vec<T>,
+    additional: usize,
+    held: &mut brew_common::Reservation,
+) -> brew_common::Result<()> {
+    let required = values.len() + additional;
+    if required > values.capacity() {
+        let capacity = required.max(values.capacity() * 2).max(16);
+        held.grow(((capacity - values.capacity()) * size_of::<T>()) as u64)?;
+        values.reserve_exact(capacity - values.len());
+    }
+    Ok(())
+}
+
 /// Equality is the values and not where they live.
 ///
 /// Derived equality would call an owned run different from a page holding the same values, which

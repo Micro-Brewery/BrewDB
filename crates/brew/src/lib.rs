@@ -107,12 +107,11 @@
 
 #![forbid(unsafe_code)]
 
-mod appender;
 mod database;
 #[cfg(test)]
 mod tests;
 
-pub use appender::Appender;
+pub use brew_engine::Appender;
 pub use brew_engine::syntax::{
     RowOrder, accepts, line_and_column, parses, row_order, split, statement_kind, statement_kinds,
     where_it_happened,

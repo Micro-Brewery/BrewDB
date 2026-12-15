@@ -346,6 +346,7 @@ impl Ast {
         let columns = self.placed_part_slice(columns);
         let values = self.expr_slice(sets.iter().map(|set| set.value));
         let index = self.push_insert(Insert {
+            explain: None,
             name,
             columns,
             source,

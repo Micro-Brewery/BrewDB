@@ -936,6 +936,14 @@ impl<'a> Transform<'a> {
             // A call is a query with the `SELECT *` left off, so it has the plan the query has and
             // there is no reason for the two spellings to differ about what `EXPLAIN` prints.
             "CallStatement" => self.call_query(inner)?,
+            "InsertStatement" if !codegen && !statistics => {
+                let statement = self.insert_statement(inner)?;
+                let Statement::Insert(at) = statement else {
+                    return self.unsupported(inner);
+                };
+                self.ast.inserts[at as usize].explain = Some(analyze);
+                return Ok(statement);
+            }
             _ => return self.unsupported(inner),
         };
         // The generated code is printed instead of the plan, so there is nothing for `ANALYZE` or
@@ -3153,6 +3161,7 @@ impl<'a> Transform<'a> {
         let index = self.ast.inserts.len() as u32;
         let overriding = self.overriding(node);
         self.ast.inserts.push(Insert {
+            explain: None,
             name,
             columns,
             source,
@@ -3295,6 +3304,7 @@ impl<'a> Transform<'a> {
         let source = self.star_over(source);
         let index = self.ast.inserts.len() as u32;
         self.ast.inserts.push(Insert {
+            explain: None,
             name,
             columns,
             source,
@@ -8680,7 +8690,7 @@ mod tests {
             ("EXPLAIN (NONSENSE) SELECT 1", "Unimplemented explain type: nonsense"),
             ("EXPLAIN (CODEGEN, ANALYZE) SELECT 1", "cannot be combined"),
             ("EXPLAIN (ANALYZE false) SELECT 1", "ExplainOption"),
-            ("EXPLAIN INSERT INTO t VALUES (1)", "InsertStatement"),
+            ("EXPLAIN (CODEGEN) INSERT INTO t VALUES (1)", "InsertStatement"),
             ("EXPLAIN CREATE TABLE u (a INTEGER)", "CreateStatement"),
         ] {
             let error = parse_ast(query).expect_err(query).to_string();

@@ -39,10 +39,10 @@ pub use expr::{
 };
 pub use operators::{
     Aggregate, Consistent, CrossProduct, CteScan, DependentJoin, Distinct, Dummy, Explain, Fetch,
-    FetchTarget, Filter, FilterState, Filtering, GroupingSets, Join, LateralFunction, Limit,
-    LimitPercent, LimitTies, LinkJoin, MaterializedCte, Project, ProjectState, Projecting,
-    RecursiveCte, ScanPredicate, ScanState, SetOp, Sort, TableFunction, TableScan, TableScanSource,
-    TopN, Values, Window,
+    FetchTarget, Filter, FilterState, Filtering, GroupingSets, Insert, InsertGlobalState, Join,
+    LateralFunction, Limit, LimitPercent, LimitTies, LinkJoin, MaterializedCte, Project,
+    ProjectState, Projecting, RecursiveCte, ScanPredicate, ScanState, SetOp, Sort, TableFunction,
+    TableScan, TableScanSource, TopN, Values, Window,
 };
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExecutionResources, ExpressionBinder, InputOrder, Operator,

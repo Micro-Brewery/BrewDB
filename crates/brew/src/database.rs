@@ -2,7 +2,6 @@
 use crate::{Config, Connection, Prepared, QueryResult};
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, Memory, Result, Value};
-use brew_vector::Chunk;
 /// A handle on a database and its original connection.
 #[derive(Debug, Clone)]
 pub struct Database {
@@ -328,8 +327,7 @@ impl Database {
     ///
     /// If the name does not resolve to a table.
     pub fn appender(&self, name: &str) -> Result<crate::Appender> {
-        let (name, fields, defaults) = self.engine.appender_target(name)?.into_parts();
-        Ok(crate::Appender::new(self.clone(), name, fields, defaults))
+        self.engine.appender(name)
     }
 
     /// How many rows a table holds.
@@ -418,9 +416,5 @@ impl Database {
     /// column.
     pub fn value(&self, sql: &str) -> Result<Value> {
         self.engine.value(sql)
-    }
-
-    pub(crate) fn append_chunks(&self, name: &QualifiedName, chunks: Vec<Chunk>) -> Result<()> {
-        self.engine.append_chunks(name, chunks)
     }
 }

@@ -5,6 +5,7 @@
 //! validation, shape, textual round-trip) lives in [`crate::plan`].
 
 mod aggregate;
+mod chunk_scan;
 mod consistent;
 mod cross_product;
 mod cte_scan;
@@ -15,6 +16,7 @@ mod explain;
 mod fetch;
 mod filter;
 mod grouping_sets;
+mod insert;
 mod join;
 mod lateral_function;
 mod limit;
@@ -39,6 +41,7 @@ pub use logical_operator::{
 };
 
 pub use aggregate::Aggregate;
+pub use chunk_scan::ChunkScan;
 pub use consistent::Consistent;
 pub use cross_product::CrossProduct;
 pub use cte_scan::CteScan;
@@ -49,6 +52,8 @@ pub use explain::Explain;
 pub use fetch::Fetch;
 pub use filter::Filter;
 pub use grouping_sets::GroupingSets;
+pub use insert::Insert;
+pub use insert::InsertTarget;
 pub use join::Join;
 pub use lateral_function::LateralFunction;
 pub use limit::Limit;

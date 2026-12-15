@@ -72,6 +72,8 @@ pub trait LogicalOperatorVisitor {
     fn visit_project(&mut self, op: &super::Project);
     fn visit_dummy(&mut self, op: &super::Dummy);
     fn visit_explain(&mut self, op: &super::Explain);
+    fn visit_insert(&mut self, op: &super::Insert);
+    fn visit_chunk_scan(&mut self, op: &super::ChunkScan);
     fn visit_values(&mut self, op: &super::Values);
     fn visit_limit(&mut self, op: &super::Limit);
     fn visit_limit_percent(&mut self, op: &super::LimitPercent);

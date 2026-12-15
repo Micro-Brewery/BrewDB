@@ -389,6 +389,12 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Keys]) -> Keys {
             self.out = self.below(op.body);
         }
         fn visit_table_scan(&mut self, _: &logical::TableScan) {}
+        fn visit_insert(&mut self, op: &logical::Insert) {
+            self.visit_extension(op);
+        }
+        fn visit_chunk_scan(&mut self, op: &logical::ChunkScan) {
+            self.visit_extension(op);
+        }
         fn visit_values(&mut self, _: &logical::Values) {}
         fn visit_consistent(&mut self, _: &logical::Consistent) {}
         fn visit_dependent_join(&mut self, _: &logical::DependentJoin) {}

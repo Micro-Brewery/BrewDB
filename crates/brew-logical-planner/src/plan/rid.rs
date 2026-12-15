@@ -177,6 +177,12 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         fn visit_explain(&mut self, _: &logical::Explain) {
             self.out = Carried::none();
         }
+        fn visit_insert(&mut self, _: &logical::Insert) {
+            self.out = Carried::none();
+        }
+        fn visit_chunk_scan(&mut self, _: &logical::ChunkScan) {
+            self.out = Carried::none();
+        }
         fn visit_values(&mut self, _: &logical::Values) {
             self.out = Carried::none();
         }
@@ -427,6 +433,32 @@ mod tests {
         let node = plan.add_node(logical::Distinct { input, on });
         plan.set_root(node);
         assert!(root(&plan).is_empty(), "which row of a duplicate group survived is not defined");
+    }
+
+    #[test]
+    fn batches_and_insert_results_have_no_base_table_row_identity() {
+        let mut plan = Plan::new();
+        let fields: std::sync::Arc<[Field]> =
+            vec![Field::new("a", LogicalType::Integer), Field::new("b", LogicalType::Integer)]
+                .into();
+        let batch = plan.add_node(logical::ChunkScan {
+            index: 0,
+            fields: fields.clone(),
+            chunks: Vec::new().into(),
+        });
+        plan.set_root(batch);
+        assert!(root(&plan).is_empty());
+        let input = scan(&mut plan, 1);
+        plan.set_root(input);
+        assert!(!root(&plan).is_empty());
+        let target = logical::InsertTarget {
+            name: brew_catalog::QualifiedName::new("memory", "main", "dst"),
+            oid: 1,
+            fields: fields.clone(),
+        };
+        let write = plan.add_node(logical::Insert { input, index: 2, target, output: fields });
+        plan.set_root(write);
+        assert!(root(&plan).is_empty());
     }
 
     #[test]

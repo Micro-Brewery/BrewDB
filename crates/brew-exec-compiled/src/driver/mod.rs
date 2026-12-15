@@ -94,6 +94,62 @@ pub fn compile_physical(
     cancel: &Cancel,
     options: Options,
 ) -> std::result::Result<Compiled, Refusal> {
+    compile_at(physical, expressions, host, cancel, options, None)
+}
+
+/// Compiled producer of a terminal Insert. It can only be executed into its destination.
+#[derive(Debug)]
+pub struct CompiledInsert {
+    input: Compiled,
+    insert: brew_physical_planner::Insert,
+}
+
+impl CompiledInsert {
+    /// Deliver produced batches once, preserving their physical scan indices.
+    ///
+    /// # Errors
+    /// Reject a different destination and propagate failures without retrying.
+    pub fn run_into(
+        self,
+        under: Under<'_>,
+        state: &brew_physical_planner::InsertGlobalState,
+    ) -> Result<(Switches, Report)> {
+        if &self.insert.target != state.target() {
+            return Err(brew_common::Error::internal("wrong compiled Insert destination"));
+        }
+        self.input.run_into(under, state)
+    }
+}
+
+/// Compile only the input of an admitted physical Insert. All scans still refer to
+/// the original physical plan, including any fused predicates and late fetches.
+///
+/// # Errors
+/// Returns a refusal before any input is evaluated.
+pub fn compile_insert(
+    physical: &PhysicalPlan,
+    expressions: &dyn ExprAccess,
+    host: Option<&dyn ScanDriver>,
+    cancel: &Cancel,
+    options: Options,
+) -> std::result::Result<CompiledInsert, Refusal> {
+    let insert = physical
+        .root()
+        .node
+        .downcast_ref::<brew_physical_planner::Insert>()
+        .ok_or_else(|| Refusal::new("Insert", "expected a terminal Insert"))?;
+    let input = compile_at(physical, expressions, host, cancel, options, Some(insert.input))?;
+    Ok(CompiledInsert { input, insert: insert.clone() })
+}
+
+fn compile_at(
+    physical: &PhysicalPlan,
+    expressions: &dyn ExprAccess,
+    host: Option<&dyn ScanDriver>,
+    cancel: &Cancel,
+    options: Options,
+    input: Option<usize>,
+) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
     if options.walks && host.is_some_and(ScanDriver::walks_siblings) {
         return Err(Refusal::new(
@@ -102,7 +158,10 @@ pub fn compile_physical(
              which compiled code does not do yet",
         ));
     }
-    let rel = crate::plan::lower_physical(physical, expressions)?;
+    let rel = match input {
+        Some(at) => crate::plan::lower_at(physical, expressions, at)?,
+        None => crate::plan::lower_physical(physical, expressions)?,
+    };
     let graph = crate::pipe::split(&rel);
     check(&graph)?;
     let known = host.map(|host| known(&graph, host, options)).unwrap_or_default();

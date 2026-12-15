@@ -545,7 +545,8 @@ define_arena_statement! {
         visit: visit_insert,
         kind: StatementKind::Insert,
         props_fn: |s| StatementProperties {
-            returns_rows: s.has_returning(),
+            returns_rows: s.has_returning() || s.ast.insert(s.insert).explain.is_some(),
+            modifies_data: s.ast.insert(s.insert).explain != Some(false),
             ..StatementProperties::dml()
         },
         span: |s| full_source_span(&s.ast),

@@ -321,6 +321,12 @@ impl Shared {
         let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
         noted.parse_ns = parse_ns;
         let parameters = plain_parameters_for(&session, &stmts)?;
+        if let [stmt] = stmts.as_slice()
+            && let Some(insert) = stmt.downcast_ref::<brew_parser::statement::InsertStatement>()
+            && insert.ast.insert(insert.insert).explain.is_some()
+        {
+            return self.execute_statements(&stmts, sql, &parameters, cancel, parse_ns);
+        }
         self.read_mirrored(&stmts, sql, &parameters, cancel, parse_ns, true, noted)
     }
 }

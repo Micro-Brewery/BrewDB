@@ -9113,3 +9113,64 @@ fn an_array_of_rows_takes_a_row_with_the_concatenation_operator() {
     }
     server.stop().unwrap();
 }
+
+#[test]
+fn copy_keeps_an_entire_statement_atomic_across_batches_and_frames() {
+    let dirs = Dirs::new("copy-batches");
+    let server = start(dirs.config()).unwrap();
+    let mut client = Client::unix(&server);
+    connect(&mut client, PROTOCOL_3_2);
+    let setup = client.query("create table writes(i integer check(i>0))");
+    assert_eq!(tags(&setup), "CZ", "{setup:?}");
+    let begin = |client: &mut Client| {
+        client.send(&Frontend::Query(b"copy writes from stdin"));
+        let message = client.next().unwrap();
+        assert_eq!(message.tag, b'G', "{message:?}");
+        for _ in 0..8 {
+            client.send(&Frontend::CopyData(&b"1\n".repeat(8192)));
+        }
+    };
+    let count = |client: &mut Client| {
+        let answers = client.query("select count(*) from writes");
+        assert_eq!(tags(&answers), "TDCZ", "{answers:?}");
+        data_row(&answers[1])[0].clone().unwrap()
+    };
+    begin(&mut client);
+    client.send(&Frontend::CopyData(b"-1\n"));
+    client.send(&Frontend::CopyDone);
+    let error = client.until_ready();
+    assert_eq!(tags(&error), "EZ", "{error:?}");
+    assert_eq!(error[0].field(b'C').as_deref(), Some("23000"));
+    assert_eq!(count(&mut client), b"0");
+
+    begin(&mut client);
+    client.send(&Frontend::CopyFail(b"stopped"));
+    assert_eq!(tags(&client.until_ready()), "EZ");
+    assert_eq!(count(&mut client), b"0");
+
+    let mut other = Client::unix(&server);
+    connect(&mut other, PROTOCOL_3_2);
+    begin(&mut other);
+    drop(other);
+    assert_eq!(count(&mut client), b"0");
+
+    client.send(&Frontend::Query(b"copy writes from stdin (format binary)"));
+    assert_eq!(client.next().unwrap().tag, b'G');
+    let mut bytes = b"PGCOPY\n\xff\r\n\0".to_vec();
+    bytes.extend([0; 8]);
+    for n in [7_i32, 9] {
+        bytes.extend(1_i16.to_be_bytes());
+        bytes.extend(4_i32.to_be_bytes());
+        bytes.extend(n.to_be_bytes());
+    }
+    bytes.extend((-1_i16).to_be_bytes());
+    for part in bytes.chunks(3) {
+        client.send(&Frontend::CopyData(part));
+    }
+    client.send(&Frontend::CopyDone);
+    let response = client.until_ready();
+    assert_eq!(tags(&response), "CZ", "{response:?}");
+    assert_eq!(text(&response[0]), "COPY 2");
+    assert_eq!(count(&mut client), b"2");
+    server.stop().unwrap();
+}
