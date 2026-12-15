@@ -17,6 +17,7 @@ Plan construction checks reachability, input order and node-specific layouts. Be
 | Physical nodes | Execution |
 | --- | --- |
 | TableScan, Dummy, Values | Sources. The storage adapter provides a fresh scan cursor. Literal batches preserve zero-column cardinality. |
+| [Insert](35-insert.md) | A unary terminal. The engine binds a fresh write state. The producing backend feeds it once and the transaction owner publishes the result. |
 | Filter, Project | Streams. Filter evaluates conditions that remain above its input. |
 | Limit, LimitTies, Fetch, LateralFunction | Streams with early stop, ordinal fetch or repeated output as appropriate. |
 | Sort, TopN, LimitPercent, Distinct, Aggregate, GroupingSets, Window | A sink finalizes before a dependent source reads its output. TopN can feed a cutoff to a scan. Aggregate can use a bound supplied by its parent. |
