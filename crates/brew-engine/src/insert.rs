@@ -28,13 +28,19 @@ use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 use std::sync::{Arc, PoisonError, atomic::Ordering};
 use std::time::Instant;
 
-pub(crate) fn cast(value: Value, field: &Field) -> Result<Value> {
-    if value.is_null() || value.is_of(&field.ty) {
-        Ok(value)
-    } else {
-        brew_functions::common::cast::cast_value(&value, &field.ty, false)
-    }
+#[inline]
+pub(crate) fn matches_column(value: &Value, field: &Field) -> bool {
+    value.is_null() || value.is_of(&field.ty)
 }
+
+pub(crate) fn cast(value: Value, field: &Field) -> Result<Value> {
+    if matches_column(&value, field) { Ok(value) } else { convert(&value, field) }
+}
+
+pub(crate) fn convert(value: &Value, field: &Field) -> Result<Value> {
+    brew_functions::common::cast::cast_value(value, &field.ty, false)
+}
+
 pub(crate) enum Input<'a> {
     Chunks(Vec<Chunk>),
     Rows(&'a [Vec<Value>]),

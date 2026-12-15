@@ -96,6 +96,65 @@ fn end_row_is_the_only_row_boundary() {
     assert_eq!(db.value("SELECT count(*) FROM t").unwrap(), Value::BigInt(2));
 }
 #[test]
+fn flushing_a_partial_row_keeps_nulls_long_strings_and_lists() {
+    let db = Database::new();
+    db.execute("create table t(s varchar, xs int[], n int, id int)").unwrap();
+    let mut app = db.appender("t").unwrap();
+    for i in 0..65 {
+        let n = if i == 64 { Value::Null } else { Value::Integer(i) };
+        app.append_row([
+            Value::Varchar(format!("prefix value {i}")),
+            Value::Null,
+            n,
+            Value::Integer(i),
+        ])
+        .unwrap();
+    }
+    let text = Value::Varchar("a long value in the next batch".into());
+    let list = Value::List {
+        element: brew_common::LogicalType::Integer,
+        values: vec![Value::Integer(7), Value::Null],
+    };
+    app.append(text.clone()).unwrap();
+    app.append(list.clone()).unwrap();
+    app.append(Value::Null).unwrap();
+    assert!(app.append(Value::Varchar("bad".into())).is_err());
+    app.flush().unwrap();
+    assert_eq!(db.value("select count(n) from t").unwrap(), Value::BigInt(64));
+    app.append(Value::Integer(65)).unwrap();
+    app.end_row().unwrap();
+    app.close().unwrap();
+    assert_eq!(db.value("select count(*) from t").unwrap(), Value::BigInt(66));
+    assert_eq!(db.value("select s from t where id=65").unwrap(), text);
+    assert_eq!(db.value("select xs from t where id=65").unwrap(), list);
+    assert_eq!(db.value("select n from t where id=65").unwrap(), Value::Null);
+}
+
+#[test]
+fn refused_seal_can_be_retried_without_losing_or_replaying_rows() {
+    let db = Database::new();
+    db.execute("create table t(i int, s varchar)").unwrap();
+    let mut app = db.appender("t").unwrap();
+    let row = |i| [Value::Integer(i), Value::Varchar(format!("a long string {i}"))];
+    app.append_row(row(1)).unwrap();
+    db.execute("set memory_limit='1B'").unwrap();
+    assert!(app.flush().is_err());
+    db.execute("set memory_limit='1GB'").unwrap();
+    app.append_row(row(2)).unwrap();
+    app.append(Value::Integer(3)).unwrap();
+    db.execute("set memory_limit='1B'").unwrap();
+    assert!(app.flush().is_err());
+    db.execute("set memory_limit='1GB'").unwrap();
+    app.flush().unwrap();
+    assert_eq!(db.value("select count(*) from t").unwrap(), Value::BigInt(2));
+    app.append(Value::Varchar("a long string 3".into())).unwrap();
+    app.end_row().unwrap();
+    app.close().unwrap();
+    assert_eq!(db.value("select sum(i) from t").unwrap(), Value::HugeInt(6));
+    assert_eq!(db.value("select s from t where i=1").unwrap(), row(1)[1]);
+}
+
+#[test]
 fn refused_string_allocation_keeps_the_cursor_and_the_earlier_rows() {
     let db = Database::new();
     db.execute("create table t(i int, v varchar)").unwrap();

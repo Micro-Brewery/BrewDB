@@ -17,7 +17,7 @@ The global and local state names follow [DuckDB PhysicalInsert](https://github.c
 | Planned INSERT, including INSERT SELECT | The vectorized builder prepares the terminal operator on the input pipeline. The compiled driver [compiles the child](../../crates/brew-exec-compiled/src/driver/mod.rs) and delivers its output to the same execution state. |
 | Prepared rows with direct bindings | The direct executor checks eligibility and evaluates defaults. A borrowed row can enter [the physical write phase](../../crates/brew-physical-planner/src/operators/insert/write.rs) directly. It cannot outlive the call. |
 | Database::append | An in-memory row table with matching values and no expression, foreign key or clustering work can borrow the caller's rows. Other inputs go through conversion and ordered batches. |
-| Rust and C Appender | The [engine handle](../../crates/brew-engine/src/appender.rs) buffers values on its creating connection. The C handle owns that same kind of appender. |
+| Rust and C Appender | The [engine handle](../../crates/brew-engine/src/appender.rs) builds a typed column per field on its creating connection. The C handle uses the same Appender. |
 | Connection::load and [PostgreSQL COPY](../../crates/brew-protocol-pg/src/session/copy.rs) | Validate column positions, lengths and types before delivery. The protocol owns the transaction spanning COPY messages. |
 
 Compiled admission may decline the input before execution. A running producer's error ends the write. The engine cannot replay the input through another backend. EXPLAIN shows the operator without opening a writer. EXPLAIN ANALYZE executes once. The Insert counter distinguishes received candidates from affected rows.
@@ -36,7 +36,11 @@ The budget accounts for buffered chunks, Appender column capacity, owned variabl
 
 ## Row boundaries
 
-An append casts one value before advancing the column cursor. A failed cast or reservation leaves the cursor in place. Only end_row completes a row. Each column contains the same completed prefix and may contain one further value. A flush seals the completed prefix and retains that extra value, even if every column has one. Automatic delivery starts at 262,144 queued rows.
+Each field has one [Builder](../../crates/brew-vector/src/vector.rs). The Appender borrows a matching value or NULL and converts other values to the logical target type. A flat column writes directly to its native buffer. A short string lives inside its view, a long string in the column arena. Nested columns follow Builder's existing deferred layout. The reservation grows with column capacity, null masks, arenas and nested values.
+
+A complete flat column shares its pages with the sealed chunk. Sealing first prepares all vectors and any unfinished row. After the batch reservation succeeds, the chunk takes ownership of the pages and fresh builders take over the next row. A failed seal leaves the original columns available for a retry. Completed chunks go through the connection's ordered delivery to physical Insert.
+
+The column cursor advances after a successful push. A failed cast or reservation leaves the cursor in place. Only end_row completes a row. Each column contains the same completed prefix and may contain one further value. A flush seals the completed prefix and retains that extra value, even if every column has one. Automatic delivery starts at 262,144 queued rows.
 
 An explicit close consumes the handle and reports an unfinished row or a write error. Drop makes a best effort to flush a handle at a row boundary. The handle detaches submitted chunks before calling the engine, so Drop cannot retry a rejected batch. Use explicit close when the caller needs the final status.
 

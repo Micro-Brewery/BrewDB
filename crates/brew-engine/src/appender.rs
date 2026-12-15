@@ -1,7 +1,7 @@
 //! Row-oriented input for the physical Insert operator.
 use crate::{Connection, Database, LoadTarget};
 use brew_common::{Error, Field, Result, Value};
-use brew_vector::{Chunk, VECTOR_SIZE, Vector};
+use brew_vector::{Builder, Chunk, VECTOR_SIZE};
 
 const WAITING: usize = 262_144;
 
@@ -14,13 +14,11 @@ pub struct Appender {
     // Every column has a completed prefix of exactly `finished` values.
     // Only columns below `next` have a further value in the unfinished row.
     next: usize,
-    current_heap: u64,
-    columns: Vec<Vec<Value>>,
+    columns: Vec<Builder>,
     finished: usize,
     chunks: Vec<Chunk>,
     waiting: usize,
     held: brew_common::Reservation,
-    completed_heap: u64,
     sealed_bytes: u64,
     closed: bool,
 }
@@ -41,22 +39,24 @@ impl Connection {
     /// The target must resolve to a table.
     pub fn appender(&self, name: &str) -> Result<Appender> {
         let target = self.load_target(&name.split('.').collect::<Vec<_>>())?;
-        let width = target.columns().len();
+        let columns = builders(target.columns());
         Ok(Appender {
             connection: self.clone(),
             target,
             next: 0,
-            current_heap: 0,
-            columns: vec![Vec::new(); width],
+            columns,
             finished: 0,
             chunks: Vec::new(),
             waiting: 0,
             held: self.input_memory(),
-            completed_heap: 0,
             sealed_bytes: 0,
             closed: false,
         })
     }
+}
+
+fn builders(fields: &[Field]) -> Vec<Builder> {
+    fields.iter().map(|field| Builder::new(field.ty.clone(), 0)).collect()
 }
 
 impl Appender {
@@ -76,26 +76,25 @@ impl Appender {
     ///
     /// # Errors
     /// The row is full or the value fails to cast.
+    #[inline]
     pub fn append(&mut self, value: Value) -> Result<()> {
-        let value = crate::insert::cast(value, self.next()?)?;
+        self.append_ref(&value)
+    }
+
+    #[inline]
+    fn append_ref(&mut self, value: &Value) -> Result<()> {
         if self.finished >= VECTOR_SIZE {
             self.seal()?;
         }
-        let column = &mut self.columns[self.next];
-        // Charge fixed-width storage only at allocation boundaries. String and
-        // nested data are separately owned and count from the moment of append.
-        if column.len() == column.capacity() {
-            let additional = column.len().clamp(16, VECTOR_SIZE);
-            let bytes = (additional * size_of::<Value>()) as u64;
-            self.held.grow(bytes)?;
-            column.reserve_exact(additional);
-        }
-        let heap = (value.footprint() - size_of::<Value>()) as u64;
-        if heap != 0 {
-            self.held.grow(heap)?;
-            self.current_heap += heap;
-        }
-        column.push(value);
+        let field = self.next()?;
+        let converted;
+        let value = if crate::insert::matches_column(value, field) {
+            value
+        } else {
+            converted = crate::insert::convert(value, field)?;
+            &converted
+        };
+        self.columns[self.next].push_reserved(value, &mut self.held)?;
         self.next += 1;
         Ok(())
     }
@@ -124,7 +123,6 @@ impl Appender {
                 "Call to EndRow before all columns have been appended to!",
             ));
         }
-        self.completed_heap += std::mem::take(&mut self.current_heap);
         self.next = 0;
         self.finished += 1;
         if self.finished >= VECTOR_SIZE {
@@ -174,27 +172,40 @@ impl Appender {
         if self.finished == 0 {
             return Ok(());
         }
-        let vectors = self
-            .columns
-            .iter()
-            .zip(self.columns())
-            .map(|(vs, f)| Vector::from_values(f.ty.clone(), &vs[..self.finished]))
-            .collect::<Result<Vec<_>>>()?;
+        let mut bytes = size_of::<Chunk>() as u64;
+        let mut vectors = Vec::with_capacity(self.columns.len());
+        for column in &mut self.columns {
+            let (vector, retained) = column.prefix(self.finished)?;
+            bytes += retained as u64;
+            vectors.push(vector);
+        }
         let chunk = Chunk::with_rows(vectors, self.finished)?.into_pages();
-        let bytes = chunk.footprint() as u64;
-        self.held.grow(bytes)?;
-        self.held.shrink(self.completed_heap);
-        self.completed_heap = 0;
+        let mut fresh = builders(self.columns());
+        let buffered = self.held.bytes() - self.sealed_bytes;
+        // The complete columns transfer their pages to the chunk. Only a flush
+        // in the middle of a row needs to carry a value into the next builder.
+        let before = self.held.bytes();
+        for (old, new) in self.columns.iter().zip(&mut fresh).take(self.next) {
+            if let Err(error) = old
+                .value_at(self.finished)
+                .and_then(|value| new.push_reserved(&value, &mut self.held))
+            {
+                self.held.shrink(self.held.bytes() - before);
+                return Err(error);
+            }
+        }
+        if bytes > buffered {
+            if let Err(error) = self.held.grow(bytes - buffered) {
+                self.held.shrink(self.held.bytes() - before);
+                return Err(error);
+            }
+        } else {
+            self.held.shrink(buffered - bytes);
+        }
+        self.columns = fresh;
         self.sealed_bytes += bytes;
         self.chunks.push(chunk);
         self.waiting += self.finished;
-        for (index, column) in self.columns.iter_mut().enumerate() {
-            if index < self.next {
-                column.drain(..self.finished);
-            } else {
-                column.clear();
-            }
-        }
         self.finished = 0;
         Ok(())
     }

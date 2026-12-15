@@ -774,6 +774,18 @@ impl StringColumn {
         self.arena.len()
     }
 
+    pub(crate) fn reserve_value(
+        &mut self,
+        bytes: usize,
+        held: &mut brew_common::Reservation,
+    ) -> Result<()> {
+        crate::buffer::reserve_charged(self.views.to_mut(), 1, held)?;
+        if bytes > INLINE_LIMIT {
+            crate::buffer::reserve_charged(self.arena.to_mut(), bytes, held)?;
+        }
+        Ok(())
+    }
+
     /// Room for `bytes` of payload, taken in one allocation rather than as the strings arrive.
     ///
     /// A builder that knows the total byte count, which a scan reading a page and a gather copying a

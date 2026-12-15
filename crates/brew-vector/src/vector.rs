@@ -44,7 +44,7 @@ use std::cmp::Ordering;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 
-use brew_common::{Cause, Error, Field, LogicalType, Result, Value, slow};
+use brew_common::{Cause, Error, Field, LogicalType, Reservation, Result, Value, slow};
 
 use crate::buffer::Buffer;
 use crate::fsst::SymbolTable;
@@ -6675,10 +6675,48 @@ impl Builder {
     ///
     /// If the value is not one the type can hold, and the column is left as it was.
     pub fn push(&mut self, value: &Value) -> Result<()> {
+        self.push_inner(value, None)
+    }
+
+    /// Like [`Self::push`], charging new allocations to the caller. Start with
+    /// zero room and keep the reservation until this builder is dropped. Even a
+    /// refused value can leave reusable capacity, which remains charged.
+    ///
+    /// # Errors
+    /// A failed reservation or conversion leaves the row count unchanged.
+    pub fn push_reserved(&mut self, value: &Value, held: &mut Reservation) -> Result<()> {
+        self.push_inner(value, Some(held))
+    }
+
+    #[inline]
+    fn push_inner(&mut self, value: &Value, mut held: Option<&mut Reservation>) -> Result<()> {
+        use crate::buffer::reserve_charged;
         let null = value.is_null();
+        if null
+            && self.nulls.len() <= self.len / 64
+            && let Some(budget) = held.as_deref_mut()
+        {
+            let more = self.len / 64 + 1 - self.nulls.len();
+            reserve_charged(&mut self.nulls, more, budget)?;
+        }
         match &mut self.held {
-            Held::Flat(data) => push_value(data, stored(&self.ty, value)?.as_ref())?,
-            Held::Values(values) => values.push(value.clone()),
+            Held::Flat(data) => {
+                if matches!(self.ty, LogicalType::Enum(_)) {
+                    push_value_inner(data, stored(&self.ty, value)?.as_ref(), held)?;
+                } else {
+                    push_value_inner(data, value, held)?;
+                }
+            }
+            Held::Values(values) => {
+                if let Some(budget) = held {
+                    reserve_charged(values, 1, budget)?;
+                    let payload = value.footprint() - size_of::<Value>();
+                    if payload > 0 {
+                        budget.grow(payload as u64)?;
+                    }
+                }
+                values.push(value.clone());
+            }
         }
         if null {
             let (word, bit) = (self.len / 64, self.len % 64);
@@ -6732,7 +6770,7 @@ impl Builder {
     /// If held values will not build, which a value [`Self::push`] took always does.
     pub fn vector(&self) -> Result<Vector> {
         match &self.held {
-            Held::Flat(data) => Ok(self.laid(data.clone())),
+            Held::Flat(data) => Ok(self.laid(data.clone(), self.len)),
             Held::Values(values) => Vector::from_values(self.ty.clone(), values),
         }
     }
@@ -6748,18 +6786,25 @@ impl Builder {
     pub fn gather(&self, rows: &[u32]) -> Result<Vector> {
         let mut values = Vec::with_capacity(rows.len());
         for &row in rows {
-            let row = row as usize;
-            if row >= self.len {
-                return Err(Error::internal(format!("row {row} of a column of {}", self.len)));
-            }
-            let null = self.nulls.get(row / 64).is_some_and(|bits| bits & (1 << (row % 64)) != 0);
-            values.push(match &self.held {
-                _ if null => Value::Null,
-                Held::Flat(data) => value_from(&self.ty, data, row),
-                Held::Values(held) => held[row].clone(),
-            });
+            values.push(self.value_at(row as usize)?);
         }
         Vector::from_values(self.ty.clone(), &values)
+    }
+
+    /// Read one value of the column under construction.
+    ///
+    /// # Errors
+    /// The requested row is past the end.
+    pub fn value_at(&self, row: usize) -> Result<Value> {
+        if row >= self.len {
+            return Err(Error::internal(format!("row {row} of a column of {}", self.len)));
+        }
+        let null = self.nulls.get(row / 64).is_some_and(|bits| bits & (1 << (row % 64)) != 0);
+        Ok(match &self.held {
+            _ if null => Value::Null,
+            Held::Flat(data) => value_from(&self.ty, data, row),
+            Held::Values(held) => held[row].clone(),
+        })
     }
 
     /// The column so far, and a fresh empty one in its place.
@@ -6770,7 +6815,7 @@ impl Builder {
     pub fn finish(&mut self) -> Result<Vector> {
         let held = std::mem::replace(&mut self.held, Self::empty(&self.ty, self.room));
         let vector = match held {
-            Held::Flat(data) => self.laid(data),
+            Held::Flat(data) => self.laid(data, self.len),
             Held::Values(values) => Vector::from_values(self.ty.clone(), &values)?,
         };
         self.nulls.clear();
@@ -6779,16 +6824,45 @@ impl Builder {
         Ok(vector)
     }
 
-    fn laid(&self, data: Data) -> Vector {
+    /// Prepare a prefix without consuming the column until all columns and the
+    /// batch reservation succeed. Full flat columns share their buffers with the
+    /// result. The byte count is the vector's footprint once this builder drops.
+    ///
+    /// # Errors
+    /// A prefix longer than the column or a nested value that fails to build.
+    pub fn prefix(&mut self, len: usize) -> Result<(Vector, usize)> {
+        if len > self.len {
+            return Err(Error::internal("prefix past the end of a column"));
+        }
+        let vector = match &mut self.held {
+            Held::Flat(data) if len == self.len => {
+                *data = std::mem::replace(data, Data::Empty).into_pages();
+                let bytes = data.footprint();
+                let page = data.clone();
+                let vector = self.laid(page, len);
+                let total = size_of::<Vector>() + vector.validity.footprint() + bytes;
+                return Ok((vector, total));
+            }
+            Held::Flat(data) => {
+                let part = run_of(data, 0, len);
+                self.laid(part, len)
+            }
+            Held::Values(values) => Vector::from_values(self.ty.clone(), &values[..len])?,
+        };
+        let bytes = vector.footprint();
+        Ok((vector, bytes))
+    }
+
+    fn laid(&self, data: Data, len: usize) -> Vector {
         let validity = if self.null_count == 0 {
             Validity::AllValid
         } else {
             let nulls = &self.nulls;
-            Validity::from_iter(self.len, |row| {
+            Validity::from_iter(len, |row| {
                 nulls.get(row / 64).is_none_or(|bits| bits & (1 << (row % 64)) == 0)
             })
         };
-        Vector { ty: self.ty.clone(), len: self.len, validity, body: Body::flat(data) }
+        Vector { ty: self.ty.clone(), len, validity, body: Body::flat(data) }
     }
 }
 
@@ -6892,11 +6966,25 @@ pub fn enum_code_type(ty: &LogicalType) -> LogicalType {
 /// The zero matters. A null still occupies a position, the validity mask is what says it is null,
 /// and a run of data with a hole in it would put every value after the hole in the wrong place.
 fn push_value(data: &mut Data, value: &Value) -> Result<()> {
+    push_value_inner(data, value, None)
+}
+
+#[inline]
+fn push_value_inner(data: &mut Data, value: &Value, held: Option<&mut Reservation>) -> Result<()> {
+    macro_rules! put {
+        ($vec:expr, $value:expr) => {{
+            let values = $vec.to_mut();
+            if let Some(budget) = held {
+                crate::buffer::reserve_charged(values, 1, budget)?;
+            }
+            values.push($value);
+        }};
+    }
     macro_rules! push {
         ($vec:expr, $variant:path, $zero:expr) => {
             match value {
-                Value::Null => $vec.push($zero),
-                $variant(x) => $vec.push(*x),
+                Value::Null => put!($vec, $zero),
+                $variant(x) => put!($vec, *x),
                 other => {
                     return Err(Error::internal(format!(
                         "{other:?} does not belong in this vector"
@@ -6913,7 +7001,7 @@ fn push_value(data: &mut Data, value: &Value) -> Result<()> {
     macro_rules! decimal {
         ($vec:expr, $ty:ty, $unscaled:expr) => {
             match <$ty>::try_from(*$unscaled) {
-                Ok(x) => $vec.push(x),
+                Ok(x) => put!($vec, x),
                 Err(_) => {
                     return Err(Error::internal(format!(
                         "an unscaled decimal of {} does not fit the run its precision chose",
@@ -6928,19 +7016,19 @@ fn push_value(data: &mut Data, value: &Value) -> Result<()> {
         Data::Bool(v) => push!(v, Value::Boolean, false),
         Data::Int8(v) => push!(v, Value::TinyInt, 0),
         Data::Int16(v) => match value {
-            Value::Null => v.push(0),
-            Value::SmallInt(x) => v.push(*x),
+            Value::Null => put!(v, 0),
+            Value::SmallInt(x) => put!(v, *x),
             Value::Decimal { unscaled, .. } => decimal!(v, i16, unscaled),
             other => return Err(Error::internal(format!("{other:?} is not a 16 bit value"))),
         },
         Data::Int32(v) => match value {
-            Value::Null => v.push(0),
-            Value::Integer(x) | Value::Date(x) => v.push(*x),
+            Value::Null => put!(v, 0),
+            Value::Integer(x) | Value::Date(x) => put!(v, *x),
             Value::Decimal { unscaled, .. } => decimal!(v, i32, unscaled),
             other => return Err(Error::internal(format!("{other:?} is not a 32 bit value"))),
         },
         Data::Int64(v) => match value {
-            Value::Null => v.push(0),
+            Value::Null => put!(v, 0),
             Value::BigInt(x)
             | Value::Time(x)
             | Value::TimeTz(x)
@@ -6950,14 +7038,14 @@ fn push_value(data: &mut Data, value: &Value) -> Result<()> {
             | Value::TimestampMs(x)
             | Value::TimestampNs(x)
             | Value::TimeNs(x)
-            | Value::TimestampTzNs(x) => v.push(*x),
+            | Value::TimestampTzNs(x) => put!(v, *x),
             Value::Decimal { unscaled, .. } => decimal!(v, i64, unscaled),
             other => return Err(Error::internal(format!("{other:?} is not a 64 bit value"))),
         },
         Data::Int128(v) => match value {
-            Value::Null => v.push(0),
-            Value::HugeInt(x) | Value::Uuid(x) => v.push(*x),
-            Value::Decimal { unscaled, .. } => v.push(*unscaled),
+            Value::Null => put!(v, 0),
+            Value::HugeInt(x) | Value::Uuid(x) => put!(v, *x),
+            Value::Decimal { unscaled, .. } => put!(v, *unscaled),
             other => return Err(Error::internal(format!("{other:?} is not a 128 bit value"))),
         },
         Data::UInt8(v) => push!(v, Value::UTinyInt, 0),
@@ -6968,15 +7056,21 @@ fn push_value(data: &mut Data, value: &Value) -> Result<()> {
         Data::Float32(v) => push!(v, Value::Float, 0.0),
         Data::Float64(v) => push!(v, Value::Double, 0.0),
         Data::Interval(v) => match value {
-            Value::Null => v.push((0, 0, 0)),
-            Value::Interval { months, days, micros } => v.push((*months, *days, *micros)),
+            Value::Null => put!(v, (0, 0, 0)),
+            Value::Interval { months, days, micros } => put!(v, (*months, *days, *micros)),
             other => return Err(Error::internal(format!("{other:?} is not an interval"))),
         },
         Data::Varlen(column) => match value {
             Value::Null => {
+                if let Some(budget) = held {
+                    column.reserve_value(0, budget)?;
+                }
                 column.push("");
             }
             Value::Varchar(text) => {
+                if let Some(budget) = held {
+                    column.reserve_value(text.len(), budget)?;
+                }
                 column.push(text);
             }
             // A blob goes in as the bytes it is. The column stores a length and some bytes either
@@ -6987,6 +7081,9 @@ fn push_value(data: &mut Data, value: &Value) -> Result<()> {
             | Value::BigNum(bytes)
             | Value::Numeric(bytes)
             | Value::Variant(bytes) => {
+                if let Some(budget) = held {
+                    column.reserve_value(bytes.len(), budget)?;
+                }
                 column.push_bytes(bytes);
             }
             other => return Err(Error::internal(format!("{other:?} is not a string"))),

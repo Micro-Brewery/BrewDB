@@ -727,10 +727,15 @@ mod tests {
             );
             assert_eq!(duckdb_append_int32(app, 17), DuckDBSuccess);
             assert_eq!(duckdb_appender_end_row(app), DuckDBSuccess);
+            assert_eq!(duckdb_append_int64(app, i64::MAX), DuckDBError);
+            assert!(!duckdb_appender_error(app).is_null());
+            assert_eq!(duckdb_append_int64(app, 23), DuckDBSuccess);
+            assert_eq!(duckdb_appender_flush(app), DuckDBSuccess);
+            assert_eq!(duckdb_appender_end_row(app), DuckDBSuccess);
             assert_eq!(duckdb_appender_close(app), DuckDBSuccess);
             assert_eq!(duckdb_appender_destroy(&mut app), DuckDBSuccess);
             assert!(app.is_null());
-            for expected in [1, 0] {
+            for expected in [40, 0] {
                 if expected == 0 {
                     assert_eq!(
                         duckdb_query(con, c"ROLLBACK".as_ptr(), ptr::null_mut()),
@@ -739,7 +744,11 @@ mod tests {
                 }
                 let mut result = std::mem::MaybeUninit::<duckdb_result>::uninit();
                 assert_eq!(
-                    duckdb_query(con, c"SELECT count(*) FROM t".as_ptr(), result.as_mut_ptr()),
+                    duckdb_query(
+                        con,
+                        c"SELECT coalesce(sum(i), 0)::BIGINT FROM t".as_ptr(),
+                        result.as_mut_ptr()
+                    ),
                     DuckDBSuccess
                 );
                 assert_eq!(duckdb_value_int64(result.as_mut_ptr(), 0, 0), expected);
