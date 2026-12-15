@@ -201,8 +201,7 @@ impl Database {
     pub fn append(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
         let connection = crate::Connection::new(self.shared.clone());
         let target = connection.load_target(&name.split('.').collect::<Vec<_>>())?;
-        let chunks = crate::insert::row_batches(target.columns(), rows)?;
-        connection.write_batches(&target, chunks)
+        connection.write_input(&target, crate::insert::Input::Rows(rows))
     }
 }
 

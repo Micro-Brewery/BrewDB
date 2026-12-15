@@ -1323,7 +1323,8 @@ impl Shared {
                             projected: None,
                             checks: checks.as_mut(),
                             sql,
-                            place,
+                            query: cancel,
+                            expressions: Some((&seams, &session)),
                         };
                         let mut done =
                             env.execute(&insert.source, insert.conflict.take(), wanted, analyze)?;
@@ -1725,7 +1726,8 @@ impl Shared {
                 projected: None,
                 checks,
                 sql,
-                place: (cancel, seams, session),
+                query: cancel,
+                expressions: Some((seams, session)),
             };
             batch.select(rows)?;
             let outcome = brew_physical_planner::operators::insert::InsertInput::Selected(batch)

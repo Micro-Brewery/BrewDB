@@ -151,8 +151,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn insert(&mut self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
-        let seams = self.shared.instance.settings.seams();
-        let session = self.query.session(self.shared.session());
+        self.query.check()?;
         let mut env = crate::insert::InsertOperation {
             shared: self.shared,
             state: self.state,
@@ -161,7 +160,8 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
             projected: None,
             checks: None,
             sql: "",
-            place: (self.query, &seams, &session),
+            query: self.query,
+            expressions: None,
         };
         brew_physical_planner::operators::insert::InsertInput::Rows(rows)
             .write(&mut env, false)

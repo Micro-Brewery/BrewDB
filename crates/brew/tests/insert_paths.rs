@@ -96,6 +96,24 @@ fn end_row_is_the_only_row_boundary() {
     assert_eq!(db.value("SELECT count(*) FROM t").unwrap(), Value::BigInt(2));
 }
 #[test]
+fn refused_string_allocation_keeps_the_cursor_and_the_earlier_rows() {
+    let db = Database::new();
+    db.execute("create table t(i int, v varchar)").unwrap();
+    let mut app = db.appender("t").unwrap();
+    app.append_row([Value::Integer(1), Value::Varchar("a".into())]).unwrap();
+    app.append(Value::Integer(2)).unwrap();
+    db.execute("set memory_limit='1MB'").unwrap();
+    assert!(app.append(Value::Varchar("x".repeat(2_000_000))).is_err());
+    app.flush().unwrap();
+    app.append(Value::Varchar("b".into())).unwrap();
+    app.end_row().unwrap();
+    app.close().unwrap();
+    db.execute("set memory_limit='1GB'").unwrap();
+    assert_eq!(db.value("select v from t where i=2").unwrap(), Value::Varchar("b".into()));
+    assert_eq!(db.value("select count(*) from t").unwrap(), Value::BigInt(2));
+}
+
+#[test]
 fn explain_insert_only_runs_under_analyze() {
     let db = Database::new();
     db.execute("CREATE TABLE dst(i INTEGER)").unwrap();

@@ -21,7 +21,7 @@ use brew_logical_planner::{
     bind::{Checks, Parameters, bind_checks, bind_insert_batches},
 };
 use brew_physical_planner::operators::insert::{
-    InsertEffect, InsertEnvironment, InsertGlobalState, InsertInput, InsertOutcome,
+    InsertEffect, InsertEnvironment, InsertGlobalState, InsertInput, InsertOutcome, TableAppend,
 };
 use brew_storage::engine::{TxnContext, TxnId, WriteContext};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
@@ -29,13 +29,18 @@ use std::sync::{Arc, PoisonError, atomic::Ordering};
 use std::time::Instant;
 
 pub(crate) fn cast(value: Value, field: &Field) -> Result<Value> {
-    if value.is_null() || value.logical_type() == field.ty {
+    if value.is_null() || value.is_of(&field.ty) {
         Ok(value)
     } else {
         brew_functions::common::cast::cast_value(&value, &field.ty, false)
     }
 }
-pub(crate) fn row_batches(fields: &[Field], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
+pub(crate) enum Input<'a> {
+    Chunks(Vec<Chunk>),
+    Rows(&'a [Vec<Value>]),
+}
+
+fn row_batches(fields: &[Field], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
     let mut chunks = Vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE));
     for (block, part) in rows.chunks(VECTOR_SIZE).enumerate() {
         let mut columns = vec![Vec::with_capacity(part.len()); fields.len()];
@@ -98,7 +103,12 @@ impl Shared {
         Ok(())
     }
 
-    pub(crate) fn insert_batches(&self, target: &LoadTarget, chunks: Vec<Chunk>) -> Result<()> {
+    pub(crate) fn insert_batches(
+        &self,
+        target: &LoadTarget,
+        input: Input<'_>,
+        scope: &Query<'_>,
+    ) -> Result<()> {
         self.check_insert_access(target)?;
         let writing = (!self.transacting()).then(|| self.writing());
         let result = (|| {
@@ -111,16 +121,18 @@ impl Shared {
                     held.name()
                 )));
             }
-            if chunks.iter().all(Chunk::is_empty) {
-                return Ok(());
+            match &input {
+                Input::Rows([]) => return Ok(()),
+                Input::Chunks(chunks) if chunks.iter().all(Chunk::is_empty) => return Ok(()),
+                _ => {}
             }
-            let scope = self.token("");
+            scope.check()?;
             let session = scope.session(self.session());
             let seams = self.instance.settings.seams();
             let parameters = Parameters::default().with_functions(self.function_view());
             let mut checks = bind_checks(&state.catalog, &parameters, &session, name)?;
             let generated = state.catalog.table(name)?.has_generated();
-            let place = (&scope, &seams, &session);
+
             let mut env = InsertOperation {
                 shared: self,
                 state: &mut state,
@@ -129,7 +141,33 @@ impl Shared {
                 projected: None,
                 checks: checks.as_mut(),
                 sql: "",
-                place,
+                query: scope,
+                expressions: Some((&seams, &session)),
+            };
+            let chunks = match input {
+                Input::Chunks(chunks) => chunks,
+                Input::Rows(rows) => {
+                    let table = env.state.catalog.table(name)?;
+                    // Borrowed values cannot escape the call. Any conversion, bound
+                    // expression or non-row store needs the ordered batch consumer.
+                    if !generated
+                        && self.instance.path.is_none()
+                        && env.checks.is_none()
+                        && table.foreign().is_empty()
+                        && table.clustering().is_none()
+                        && env.state.row_storage(name).is_ok()
+                        && rows.iter().all(|row| {
+                            row.len() == target.columns().len()
+                                && row
+                                    .iter()
+                                    .zip(target.columns())
+                                    .all(|(v, f)| v.is_null() || v.is_of(&f.ty))
+                        })
+                    {
+                        return InsertInput::Typed(rows).write(&mut env, false).map(|_| ());
+                    }
+                    row_batches(target.columns(), rows)?
+                }
             };
             if generated {
                 // A generated expression needs an actual input relation for its projections.
@@ -143,8 +181,7 @@ impl Shared {
                 env.execute(&plan, None, false, false)?;
             } else {
                 let (global, pending) = env.prepare(&target.target, false, false)?;
-                let mut delivery =
-                    brew_pipeline::OrderedDelivery::prepare(global.as_ref(), &scope)?;
+                let mut delivery = brew_pipeline::OrderedDelivery::prepare(global.as_ref(), scope)?;
                 for chunk in chunks {
                     delivery.push(chunk)?;
                 }
@@ -259,7 +296,7 @@ impl InsertOperation<'_> {
         capture: bool,
     ) -> Result<InsertOutcome> {
         let shared = self.shared;
-        let cancel = self.place.0;
+        let cancel = self.query;
         cancel.check()?;
         let outcome = if let Some(load) = pending {
             let path = shared
@@ -280,7 +317,7 @@ impl InsertOperation<'_> {
                 let (count, written) = shared.upsert(
                     self.sql,
                     self.state,
-                    self.place,
+                    self.place()?,
                     self.name,
                     (conflict, self.checks.as_deref_mut()),
                     batch,
@@ -305,7 +342,7 @@ impl InsertOperation<'_> {
     ) -> Result<ExecutedInsert> {
         let started = Instant::now();
         let shared = self.shared;
-        let (cancel, seams, session) = self.place;
+        let (cancel, seams, session) = self.place()?;
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
         physical.admit_execution(true)?;
         let explained = analyze.then(|| physical.explain());
@@ -392,7 +429,6 @@ impl InsertOperation<'_> {
     }
 }
 
-type Place<'a> = (&'a Query<'a>, &'a Settings, &'a Session);
 pub(crate) struct InsertOperation<'a> {
     pub shared: &'a Shared,
     pub state: &'a mut DatabaseState,
@@ -401,12 +437,22 @@ pub(crate) struct InsertOperation<'a> {
     pub projected: Option<crate::result::QueryResult>,
     pub checks: Option<&'a mut Checks>,
     pub sql: &'a str,
-    pub place: Place<'a>,
+    pub query: &'a Query<'a>,
+    /// Only a statement with bound expressions needs a session snapshot.
+    pub expressions: Option<(&'a Settings, &'a Session)>,
+}
+impl<'a> InsertOperation<'a> {
+    fn place(&self) -> Result<(&'a Query<'a>, &'a Settings, &'a Session)> {
+        let (seams, session) =
+            self.expressions.ok_or_else(|| Error::internal("Insert needs bound expressions"))?;
+        Ok((self.query, seams, session))
+    }
 }
 impl InsertEnvironment for InsertOperation<'_> {
     fn check(&mut self, rows: &[Chunk]) -> Result<()> {
+        let place = self.place()?;
         if let Some(checks) = self.checks.as_mut() {
-            self.shared.check(self.sql, self.state, self.place, self.name, checks, rows)?;
+            self.shared.check(self.sql, self.state, place, self.name, checks, rows)?;
         }
         Ok(())
     }
@@ -421,7 +467,7 @@ impl InsertEnvironment for InsertOperation<'_> {
             self.projected = Some(self.shared.project_returning(
                 self.sql,
                 self.state,
-                self.place,
+                self.place()?,
                 self.name,
                 rows.to_vec(),
                 plan,
@@ -430,57 +476,63 @@ impl InsertEnvironment for InsertOperation<'_> {
         Ok(())
     }
     fn write_context(&self, rows: u64) -> WriteContext<'_> {
-        WriteContext {
-            rows,
-            max_threads: self.shared.instance.pool.threads(),
-            cancel: self.place.0,
-        }
+        WriteContext { rows, max_threads: self.shared.instance.pool.threads(), cancel: self.query }
     }
     fn written(&mut self) -> Result<()> {
         self.state.catalog.table_appending(self.name)?;
         Ok(())
     }
-    fn stage_rows(&mut self, rows: &[&[Value]]) -> Result<()> {
-        let name = self.name;
+    fn stage(&mut self, input: TableAppend<'_>, effect: InsertEffect) -> Result<()> {
         let shared = self.shared;
-        let tx = shared.transacting();
-        if tx {
-            shared.refuse_row_keys_since(self.state, name, rows)?;
+        let name = self.name;
+        let tx = effect == InsertEffect::Append && shared.transacting();
+        let log = effect == InsertEffect::Append && shared.journals(name);
+        let mut staged = None;
+        let mut noted = None;
+        let mut values = None;
+        match &input {
+            TableAppend::Chunks(chunks) => {
+                if log {
+                    let fields = self.state.catalog.table(name)?.columns();
+                    staged = shared
+                        .journal()
+                        .as_ref()
+                        .map(|journal| journal.encode(&name.schema, &name.table, fields, chunks));
+                }
+                if tx {
+                    noted = Some(chunks.clone());
+                }
+            }
+            TableAppend::Rows(rows) => {
+                if tx {
+                    let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    shared.refuse_row_keys_since(self.state, name, &refs)?;
+                }
+                if tx || log {
+                    values = Some(std::borrow::Cow::Borrowed(*rows));
+                }
+            }
+            TableAppend::Single(row) => {
+                if tx {
+                    shared.refuse_row_keys_since(self.state, name, &[*row])?;
+                }
+                if tx || log {
+                    values = Some(std::borrow::Cow::Owned(vec![row.to_vec()]));
+                }
+            }
         }
-        let log = shared.journals(name);
-        let mut owned = (log || tx || rows.len() != 1)
-            .then(|| rows.iter().map(|row| row.to_vec()).collect::<Vec<_>>());
         let (meta, storage) = self.state.table_appending(name)?;
-        match rows {
-            [row] => storage.append_row(row)?,
-            _ => storage.append_rows(owned.as_deref().unwrap_or_default())?,
-        }
-        if let Some(rows) = owned.take() {
+        input.apply(storage, shared.instance.pool.threads())?;
+        if let Some(rows) = values {
             if log {
                 shared.stage_rows(name, meta.columns(), &rows);
             }
             if tx {
-                shared
-                    .wrote(meta.oid(), |written, _| written.appended_values(meta.columns(), rows));
+                shared.wrote(meta.oid(), |written, _| {
+                    written.appended_values(meta.columns(), rows.into_owned())
+                });
             }
         }
-        Ok(())
-    }
-    fn stage(&mut self, chunks: Vec<Chunk>, effect: InsertEffect) -> Result<()> {
-        let name = self.name;
-        let shared = self.shared;
-        let fields = self.state.catalog.table(name)?.columns();
-        let staged = shared
-            .journal()
-            .as_ref()
-            .filter(|_| {
-                effect == InsertEffect::Append && name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-            })
-            .map(|j| j.encode(&name.schema, &name.table, fields, &chunks));
-        let noted =
-            (effect == InsertEffect::Append && shared.transacting()).then(|| chunks.clone());
-        let (meta, storage) = self.state.table_appending(name)?;
-        storage.append_all(chunks, shared.instance.pool.threads())?;
         if let Some(noted) = noted {
             shared.wrote(meta.oid(), |written, _| written.appended(noted));
         }

@@ -1,5 +1,5 @@
 //! File-backed inserts write private lanes. Only the statement owner can publish them.
-use brew_common::{Error, Result};
+use brew_common::{Error, Memory, Reservation, Result};
 use brew_logical_planner::InsertTarget;
 use brew_storage::{KeySpec, key_set::Seen, persisted::PersistedStreamWriter};
 use brew_vector::{Chunk, Form};
@@ -9,12 +9,17 @@ use std::sync::{Arc, Mutex};
 pub(super) struct Native {
     pub stream: Arc<dyn PersistedStreamWriter>,
     keys: Vec<KeySpec>,
-    seen: Mutex<Vec<Seen>>,
+    seen: Mutex<(Vec<Seen>, Reservation)>,
 }
 
 impl Native {
-    pub(super) fn new(stream: Arc<dyn PersistedStreamWriter>, keys: Vec<KeySpec>) -> Self {
-        let seen = Mutex::new(keys.iter().map(|_| Seen::default()).collect());
+    pub(super) fn new(
+        stream: Arc<dyn PersistedStreamWriter>,
+        keys: Vec<KeySpec>,
+        memory: &Memory,
+    ) -> Self {
+        let seen =
+            Mutex::new((keys.iter().map(|_| Seen::default()).collect(), memory.reservation()));
         Self { stream, keys, seen }
     }
     pub(super) fn check(&self, target: &InsertTarget, chunk: &Chunk) -> Result<()> {
@@ -34,13 +39,14 @@ impl Native {
         // so reporting it never requires evaluating an input expression a second time.
         if !self.keys.is_empty() {
             let mut seen = self.seen.lock().map_err(|_| Error::internal("poisoned insert keys"))?;
-            for (keys, spec) in seen.iter_mut().zip(&self.keys) {
-                keys.absorb(
+            let (sets, held) = &mut *seen;
+            for (keys, spec) in sets.iter_mut().zip(&self.keys) {
+                keys.absorb_stream(
                     chunk,
                     (&target.name.schema, &target.name.table),
                     spec,
                     &target.fields,
-                    false,
+                    held,
                 )?;
             }
         }

@@ -101,7 +101,7 @@ impl InsertGlobalState {
         keys: Vec<brew_storage::KeySpec>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            native: Some(super::native::Native::new(stream, keys)),
+            native: Some(super::native::Native::new(stream, keys, memory)),
             ..Self::new(target, memory)
         })
     }

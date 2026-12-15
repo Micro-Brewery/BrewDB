@@ -343,7 +343,15 @@ impl Connection {
         target: &LoadTarget,
         chunks: Vec<brew_vector::Chunk>,
     ) -> Result<()> {
-        self.shared.insert_batches(target, chunks).map_err(|error| {
+        self.write_input(target, crate::insert::Input::Chunks(chunks))
+    }
+
+    pub(crate) fn write_input(
+        &self,
+        target: &LoadTarget,
+        input: crate::insert::Input<'_>,
+    ) -> Result<()> {
+        self.shared.insert_batches(target, input, &self.token("")).map_err(|error| {
             let error = self.shared.process_error(error);
             if self.shared.aborts(&error) {
                 self.shared.abort_block();

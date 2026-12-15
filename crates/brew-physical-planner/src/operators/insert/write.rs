@@ -19,10 +19,38 @@ pub trait InsertEnvironment {
     fn written(&mut self) -> Result<()>;
     /// Compare keys to commits since the snapshot.
     fn conflicts(&self, rows: &[Chunk]) -> Result<()>;
-    /// Apply a directly bound row batch, including conflict checks and transaction effects.
-    fn stage_rows(&mut self, rows: &[&[Value]]) -> Result<()>;
-    /// Stage the row storage mutation, journal and transaction write set together.
-    fn stage(&mut self, rows: Vec<Chunk>, effect: InsertEffect) -> Result<()>;
+    /// Stage the physical mutation, journal and transaction write set together.
+    fn stage(&mut self, input: TableAppend<'_>, effect: InsertEffect) -> Result<()>;
+}
+
+/// One atomic row-store mutation. Only owned column batches can outlive
+/// the call. A prepared single row can be consumed without materialization.
+#[derive(Debug)]
+pub enum TableAppend<'a> {
+    /// The sealed output of the sink.
+    Chunks(Vec<Chunk>),
+    /// An embedding client already has a slice of correctly typed rows.
+    Rows(&'a [Vec<Value>]),
+    /// A prepared statement's directly bound row.
+    Single(&'a [Value]),
+}
+
+impl TableAppend<'_> {
+    /// Apply all rows in a single storage call after the transaction has admitted them.
+    ///
+    /// # Errors
+    /// Propagates constraint violations and storage failures.
+    pub fn apply(
+        self,
+        storage: &mut dyn brew_storage::RowStorageMut,
+        workers: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Chunks(chunks) => storage.append_all(chunks, workers),
+            Self::Rows(rows) => storage.append_rows(rows),
+            Self::Single(row) => storage.append_row(row),
+        }
+    }
 }
 
 /// Result of the physical write, before statement-level returning and commit.
@@ -51,11 +79,26 @@ pub enum InsertInput<'a> {
     Batches(InsertBatch),
     /// Rows retained after applying the conflict action.
     Selected(InsertBatch),
+    /// Aligned, borrowed rows passing the same admission checks as direct binding.
+    Typed(&'a [Vec<Value>]),
     /// Direct binding admits only row storage without CHECK, FK or generated columns.
     Rows(&'a [&'a [Value]]),
 }
 
 impl InsertInput<'_> {
+    fn borrowed(
+        env: &mut impl InsertEnvironment,
+        capture: bool,
+        rows: TableAppend<'_>,
+        count: usize,
+    ) -> Result<InsertOutcome> {
+        if capture {
+            return Err(Error::internal("borrowed Insert rows require direct projection"));
+        }
+        env.stage(rows, InsertEffect::Append)?;
+        Ok(InsertOutcome { count, written: Vec::new() })
+    }
+
     /// Apply a sealed batch after all source borrows have ended.
     ///
     /// # Errors
@@ -63,12 +106,15 @@ impl InsertInput<'_> {
     /// owns cleanup of a failed publication.
     pub fn write(self, env: &mut impl InsertEnvironment, capture: bool) -> Result<InsertOutcome> {
         let (batch, effect) = match self {
+            Self::Rows([row]) => {
+                return Self::borrowed(env, capture, TableAppend::Single(row), 1);
+            }
             Self::Rows(rows) => {
-                if capture {
-                    return Err(Error::internal("borrowed Insert rows require direct projection"));
-                }
-                env.stage_rows(rows)?;
-                return Ok(InsertOutcome { count: rows.len(), written: Vec::new() });
+                let owned = rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>();
+                return Self::borrowed(env, capture, TableAppend::Rows(&owned), rows.len());
+            }
+            Self::Typed(rows) => {
+                return Self::borrowed(env, capture, TableAppend::Rows(rows), rows.len());
             }
             Self::Batches(batch) => (batch, InsertEffect::Append),
             Self::Selected(batch) => (batch, InsertEffect::Upsert),
@@ -97,7 +143,7 @@ impl InsertInput<'_> {
                 env.conflicts(&chunks)?;
             }
             env.project(&chunks)?;
-            env.stage(chunks, effect)?;
+            env.stage(TableAppend::Chunks(chunks), effect)?;
         }
         Ok(InsertOutcome { count, written })
     }

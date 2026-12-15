@@ -13,7 +13,7 @@ use brew_expr::ExprRef;
 use brew_logical_planner::InsertTarget;
 pub use state::{InsertBatch, InsertGlobalState, InsertLocalState};
 use std::sync::Arc;
-pub use write::{InsertEffect, InsertEnvironment, InsertInput, InsertOutcome};
+pub use write::{InsertEffect, InsertEnvironment, InsertInput, InsertOutcome, TableAppend};
 
 /// The last operator of a writing statement.
 #[derive(Debug, Clone)]
