@@ -1,9 +1,9 @@
 //! Persisted database recovery, checkpointing, WAL replay, and ATTACH coordination.
 
 pub(crate) use crate::checkpoint::{
-    CaskSink, appendable, appended, attached_files, check_block_size, holds_a_file, index, marks,
-    numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split, stored,
-    write_parts,
+    PendingLoad, appendable, appended, attached_files, check_block_size, holds_a_file, index,
+    marks, numbered_rows, option_flag, outweighs_dropped, rebind, same_views, seal, sketch, split,
+    stored, write_parts,
 };
 
 /// Persisted catalog recovery into the instance's state and page cache.

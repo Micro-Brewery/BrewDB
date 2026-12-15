@@ -19,6 +19,8 @@ use brew_vector::Chunk;
 
 #[derive(Debug)]
 struct ExternalTable {
+    events: Arc<RwLock<Vec<&'static str>>>,
+    fail: Option<&'static str>,
     requests: RwLock<Vec<ScanRequest>>,
     schema: Vec<Field>,
     chunks: Arc<RwLock<Vec<Chunk>>>,
@@ -28,6 +30,8 @@ struct ExternalTable {
 impl ExternalTable {
     fn new(schema: Vec<Field>) -> Self {
         Self {
+            events: Arc::default(),
+            fail: None,
             requests: RwLock::default(),
             schema,
             chunks: Arc::new(RwLock::new(Vec::new())),
@@ -115,6 +119,8 @@ impl TableScanner for ExternalScan {
 
 #[derive(Debug)]
 struct ExternalWriter {
+    events: Arc<RwLock<Vec<&'static str>>>,
+    fail: Option<&'static str>,
     chunks: Arc<RwLock<Vec<Chunk>>>,
     revision: Arc<AtomicU64>,
     staged: Vec<Chunk>,
@@ -122,6 +128,10 @@ struct ExternalWriter {
 
 impl TableWriter for ExternalWriter {
     fn append(&mut self, chunk: &Chunk) -> Result<u64> {
+        self.events.write().unwrap().push("append");
+        if self.fail == Some("append") || (self.fail == Some("second") && !self.staged.is_empty()) {
+            return Err(Error::internal("injected append failure"));
+        }
         let rows = chunk.len() as u64;
         self.staged.push(chunk.clone());
         Ok(rows)
@@ -136,6 +146,10 @@ impl TableWriter for ExternalWriter {
     }
 
     fn finish(self: Box<Self>) -> Result<()> {
+        self.events.write().unwrap().push("finish");
+        if self.fail == Some("finish") {
+            return Err(Error::internal("injected finish failure"));
+        }
         let mut guard =
             self.chunks.write().map_err(|_| Error::internal("external chunks lock poisoned"))?;
         guard.extend(self.staged);
@@ -144,6 +158,7 @@ impl TableWriter for ExternalWriter {
     }
 
     fn abort(self: Box<Self>) -> Result<()> {
+        self.events.write().unwrap().push("abort");
         Ok(())
     }
 }
@@ -206,7 +221,13 @@ impl TableStorage for ExternalTable {
     }
 
     fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+        self.events.write().unwrap().push("create");
+        if self.fail == Some("create") {
+            return Err(Error::internal("injected create failure"));
+        }
         Ok(Box::new(ExternalWriter {
+            events: self.events.clone(),
+            fail: self.fail,
             chunks: Arc::clone(&self.chunks),
             revision: Arc::clone(&self.revision),
             staged: Vec::new(),
@@ -279,4 +300,90 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
     let backend =
         db.with_table_storage(&name, |s| s.backend_name()).expect("resolves custom TableStorage");
     assert_eq!(backend, "external_custom");
+}
+
+fn destination(fail: Option<&'static str>) -> (Database, Arc<ExternalTable>) {
+    let db = Database::new();
+    let mut table = ExternalTable::new(vec![Field::new("id", LogicalType::Integer)]);
+    table.fail = fail;
+    let table = Arc::new(table);
+    db.register_table_storage(QualifiedName::new("memory", "main", "dst"), table.clone()).unwrap();
+    (db, table)
+}
+
+#[test]
+fn a_writer_is_aborted_once_on_source_or_append_failure_and_never_after_finish() {
+    for backend in ["vectorized", "compiled"] {
+        for fail in [Some("create"), Some("second"), Some("finish"), None] {
+            let (db, table) = destination(fail);
+            db.execute("CREATE TABLE src AS SELECT i::INTEGER AS i FROM range(20000) t(i)")
+                .unwrap();
+            db.execute(&format!("SET engine = '{backend}'")).unwrap();
+            let sql = if fail.is_some() {
+                "INSERT INTO dst SELECT i FROM src"
+            } else {
+                "INSERT INTO dst SELECT i + 2147464000 FROM src"
+            };
+            let error = db.execute(sql).unwrap_err();
+            let calls = table.events.read().unwrap();
+            assert_eq!(calls.first(), Some(&"create"), "{backend} {error}");
+            assert_eq!(calls.iter().filter(|&&c| c == "create").count(), 1);
+            match fail {
+                Some("create") => assert_eq!(*calls, ["create"]),
+                Some("finish") => assert_eq!(calls.last(), Some(&"finish")),
+                _ => {
+                    assert!(calls.contains(&"append"), "{backend} {calls:?}");
+                    assert_eq!(calls.last(), Some(&"abort"));
+                    assert_eq!(calls.iter().filter(|&&c| c == "abort").count(), 1);
+                    assert!(!calls.contains(&"finish"));
+                }
+            }
+            assert!(table.chunks.read().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn all_append_interfaces_propagate_the_same_writer_failure() {
+    let (db, table) = destination(Some("append"));
+    let con = db.connect();
+    let target = con.load_target(&["dst"]).unwrap();
+    let mut app = con.appender("dst").unwrap();
+    app.append_row([Value::Integer(1)]).unwrap();
+    let stmt = con.prepare("INSERT INTO dst VALUES (?)").unwrap();
+    for result in [
+        db.execute("INSERT INTO dst VALUES (1)").map(|_| ()),
+        db.append("dst", &[vec![Value::Integer(1)]]),
+        app.flush(),
+        con.load(&target, &[0], vec![vec![Value::Integer(1)]], 1),
+        stmt.execute(&[Value::Integer(1)]).map(|_| ()),
+    ] {
+        assert!(result.unwrap_err().to_string().contains("injected append failure"));
+    }
+    drop(app);
+    assert_eq!(*table.events.read().unwrap(), ["create", "append", "abort"].repeat(5));
+}
+
+#[test]
+fn immediately_publishing_writer_refuses_transactions_before_reading_the_source() {
+    let (db, table) = destination(None);
+    let con = db.connect();
+    con.execute("CREATE SEQUENCE s").unwrap();
+    con.execute("BEGIN").unwrap();
+    assert!(con.execute("INSERT INTO dst SELECT nextval('s')").is_err());
+    con.execute("ROLLBACK").unwrap();
+    assert!(table.events.read().unwrap().is_empty());
+    assert_eq!(con.value("SELECT nextval('s')").unwrap(), Value::BigInt(1));
+}
+
+#[test]
+fn returning_errors_abort_external_writes_before_publication() {
+    let (db, table) = destination(None);
+    let err = db.execute("INSERT INTO dst VALUES (1),(300) RETURNING id::TINYINT").unwrap_err();
+    assert!(err.to_string().contains("300"), "{err}");
+    assert!(table.chunks.read().unwrap().is_empty());
+    assert_eq!(*table.events.read().unwrap(), ["create", "append", "abort"]);
+    let result = db.execute("INSERT INTO dst VALUES (17) RETURNING id").unwrap();
+    assert_eq!(result.value_at(0, 0), Value::Integer(17));
+    assert_eq!(table.events.read().unwrap().last(), Some(&"finish"));
 }

@@ -428,8 +428,26 @@ pub fn optimize_timed(plan: &mut Plan, context: &Context) -> Result<u64> {
     if let Some((explain_node, _)) = explain {
         plan.set_root(explain_node.input);
     }
+    // Optimize the complete write input. The count/RETURNING schema must never
+    // drive pruning of the columns stored in the destination.
+    let insert = plan
+        .node(plan.root())
+        .downcast_ref::<logical::Insert>()
+        .cloned()
+        .map(|op| (op, plan.node_span(plan.root())));
+    if let Some((op, _)) = &insert {
+        plan.set_root(op.input);
+    }
     unnest::lower(plan)?;
     let rewritten = run(plan, context, &PASSES)?;
+    if let Some((mut op, span)) = insert {
+        op.input = plan.root();
+        let root = plan.add_node_at(op, span);
+        plan.set_root(root);
+        if cfg!(debug_assertions) {
+            plan.validate()?;
+        }
+    }
     if let Some((mut explain_node, span)) = explain {
         explain_node.input = plan.root();
         let root = plan.add_node_at(explain_node, span);

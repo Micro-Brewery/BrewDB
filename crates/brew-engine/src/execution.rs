@@ -798,8 +798,11 @@ pub(crate) fn explain_codegen(
         Ok(compiled) => compiled.explain(),
         Err(refusal) => format!("refused: {refusal}"),
     };
-    let key_vec =
-        Vector::from_values(LogicalType::Varchar, &[Value::Varchar("codegen".to_owned())])?;
+    explanation("codegen", text, session)
+}
+
+pub(crate) fn explanation(key: &str, text: String, session: &Session) -> Result<QueryResult> {
+    let key_vec = Vector::from_values(LogicalType::Varchar, &[Value::Varchar(key.to_owned())])?;
     let val_vec = Vector::from_values(LogicalType::Varchar, &[Value::Varchar(text)])?;
     let chunk = Chunk::new(vec![key_vec, val_vec])?;
     Ok(QueryResult::new(

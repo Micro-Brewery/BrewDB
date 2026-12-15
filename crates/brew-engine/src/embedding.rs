@@ -2,9 +2,8 @@
 
 use std::sync::PoisonError;
 
-use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{Cancel, Error, Field, LogicalType, Result, Value};
-use brew_vector::Chunk;
+use brew_catalog::Catalog;
+use brew_common::{Cancel, Field, Result, Value};
 
 use crate::connection::single;
 use crate::prepared::Prepared;
@@ -200,77 +199,10 @@ impl Database {
     /// If the name does not resolve, if a row is not as wide as the table, or if a value cannot be
     /// converted to its column's type.
     pub fn append(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
-        let writing = self.shared.writing();
-        let appended = self.append_held(name, rows);
-        let settled = self.shared.settle(writing);
-        appended.and(settled)
-    }
-}
-
-impl Database {
-    /// [`Database::append`] with the writer lock held, up to the commit.
-    pub(crate) fn append_held(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
-        let parts: Vec<&str> = name.split('.').collect();
-        let mut state = self.shared.write();
-        let resolved = state.catalog.resolve(&parts)?;
-        let (meta, cask) = state.table_mut(&resolved)?;
-        let types: Vec<LogicalType> = meta.columns().iter().map(|field| field.ty.clone()).collect();
-        // Rows whose values already have their columns' types go in as they are, which is the
-        // common case, and only a batch with something to convert is copied.
-        let fits = |value: &Value, ty: &LogicalType| value.is_null() || &value.logical_type() == ty;
-        if rows
-            .iter()
-            .all(|row| row.len() == types.len() && row.iter().zip(&types).all(|(v, t)| fits(v, t)))
-        {
-            cask.append_rows(rows)?;
-            self.shared.stage_rows(&resolved, meta.columns(), rows);
-            return Ok(());
-        }
-        let mut converted = Vec::with_capacity(rows.len());
-        for (index, row) in rows.iter().enumerate() {
-            if row.len() != types.len() {
-                return Err(Error::invalid_input(format!(
-                    "row {index} has {} values and the table has {} columns",
-                    row.len(),
-                    types.len()
-                )));
-            }
-            let row = row
-                .iter()
-                .zip(&types)
-                .map(|(value, ty)| brew_functions::common::cast::cast_value(value, ty, false))
-                .collect::<Result<Vec<Value>>>()?;
-            converted.push(row);
-        }
-        cask.append_rows(&converted)?;
-        self.shared.stage_rows(&resolved, meta.columns(), &converted);
-        Ok(())
-    }
-}
-
-impl Database {
-    /// Resolves metadata for the facade appender on this connection.
-    #[doc(hidden)]
-    pub fn appender_target(&self, name: &str) -> Result<crate::connection::LoadTarget> {
-        let parts: Vec<&str> = name.split('.').collect();
-        let state = self.shared.read();
-        let resolved = state.catalog.resolve(&parts)?;
-        let table = state.catalog.table(&resolved)?;
-        let fields = table.columns().to_vec();
-        let defaults = (0..fields.len()).map(|at| table.default(at).map(str::to_owned)).collect();
-        drop(state);
-        Ok(crate::connection::LoadTarget::new(resolved, fields, defaults))
-    }
-}
-
-impl Database {
-    /// Writes chunks a facade appender built, the way an `INSERT` of the same rows
-    /// would: `CHECK`, `NOT NULL`, keys and foreign keys, then the log, then the commit.
-    pub fn append_chunks(&self, name: &QualifiedName, chunks: Vec<Chunk>) -> Result<()> {
-        let writing = self.shared.writing();
-        let appended = self.shared.append_chunks(name, chunks);
-        let settled = self.shared.settle(writing);
-        appended.and(settled)
+        let connection = crate::Connection::new(self.shared.clone());
+        let target = connection.load_target(&name.split('.').collect::<Vec<_>>())?;
+        let chunks = crate::insert::row_batches(target.columns(), rows)?;
+        connection.write_batches(&target, chunks)
     }
 }
 

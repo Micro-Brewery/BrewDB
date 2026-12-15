@@ -1,18 +1,6 @@
-//! From an `Ast` to a `Bound`, which is a statement rather than a query.
-//!
-//! A `SELECT` binds to a [`Plan`] and nothing else, and that is why [`bind`](crate::bind::bind) can hand
-//! one back. `CREATE TABLE`, `DROP TABLE` and `INSERT` are not plans and are deliberately not being
-//! made into plans. A `Node::CreateTable` would be a node with no columns, no rows, no cost and no
-//! reason to be pushed past anything, which is to say a node the optimizer has to be told to leave
-//! alone and the executor has to special case at the root. `docs/specs/09-optimizer.md` section 9.1 says
-//! every node in a plan produces rows, and a DDL statement does not, so it goes beside the plan and
-//! not inside it.
-//!
-//! What each variant carries is the statement with every name and type already resolved, so the
-//! thing that runs it does catalog calls and nothing else. An `INSERT` in particular arrives with
-//! a plan whose output is exactly the target's columns in the target's order and the target's
-//! types, with the casts and the nulls for unmentioned columns already in it, so appending is a
-//! loop over chunks.
+//! Bind statements to their catalog identities and typed inputs. An append owns
+//! a plan rooted at Insert. CHECK, ON CONFLICT and RETURNING retain independent
+//! expression arenas. DDL remains at the statement boundary.
 
 use std::sync::OnceLock;
 
@@ -373,8 +361,8 @@ pub struct DropTable {
 pub struct Insert {
     /// The table to append to.
     pub name: QualifiedName,
-    /// The rows to append. The output is the table's columns, in the table's order, with the
-    /// table's types, so nothing between here and the append has a decision left to make.
+    /// A terminal Insert over projected table columns for an append. UPDATE and
+    /// DELETE still carry a query producing the replacement rows and flags.
     pub source: Plan,
     /// Which of the three writes the source is for.
     pub write: Write,
@@ -525,7 +513,7 @@ fn returning(
     session: &Session,
     query: Option<ast::QueryRef>,
     rowid: bool,
-) -> Result<Option<Box<Plan>>> {
+) -> Result<Option<(Box<Plan>, Vec<Field>)>> {
     let Some(query) = query else { return Ok(None) };
     if let ast::QueryBody::Select(select) = ast.query(query).body {
         let items = ast.target_list(ast.select(select).targets);
@@ -541,7 +529,7 @@ fn returning(
     }
     let mut plan = finish(binder, root)?;
     plan.set_origins(scope.origins());
-    Ok(Some(Box::new(plan)))
+    Ok(Some((Box::new(plan), scope.fields())))
 }
 
 /// Binds one parsed statement against a catalog.
@@ -3514,9 +3502,14 @@ fn insert(
     let index = binder.fresh_index();
     let root = binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
     let root = generate(&mut binder, (root, index), &fields, target, 0)?;
-    let source = finish(binder, root)?;
+    let mut source = finish(binder, root)?;
     excluded_returning(ast, written.returning)?;
-    let returning = returning(ast, catalog, parameters, session, written.returning, false)?;
+    let (returning, output) =
+        returning(ast, catalog, parameters, session, written.returning, false)?.unzip();
+    source.insert_into(
+        logical::InsertTarget { name: name.clone(), oid: target.oid(), fields: fields.into() },
+        output.as_deref(),
+    );
     let conflict = match written.conflict {
         Some(conflict) => {
             Some(bind_conflict(ast, catalog, parameters, session, &name, &targets, conflict)?)
@@ -3533,6 +3526,76 @@ fn insert(
         checks,
         patched: None,
     }))
+}
+
+/// Bind one table default in the same context as INSERT. Each row in the
+/// cardinality-only input causes a separate evaluation of volatile expressions.
+///
+/// # Errors
+/// Returns a binding error for an invalid default or an incompatible declared type.
+pub fn bind_default_values(
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+    field: &Field,
+    default: &str,
+    rows: usize,
+) -> Result<Plan> {
+    let context =
+        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
+    let mut binder = Binder::with_context(catalog, &context, session);
+    let expr = binder.bind_default(Some(default), &field.ty)?;
+    let chunks = (0..rows)
+        .step_by(brew_vector::VECTOR_SIZE)
+        .map(|at| {
+            brew_vector::Chunk::with_rows(Vec::new(), (rows - at).min(brew_vector::VECTOR_SIZE))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let index = binder.fresh_index();
+    let input = binder.plan_mut().add_node(logical::ChunkScan {
+        index,
+        fields: Vec::new().into(),
+        chunks: chunks.into(),
+    });
+    let index = binder.fresh_index();
+    let exprs = binder.plan_mut().add_expr_list(&[expr]);
+    let name = binder.plan_mut().intern(&field.name);
+    let names = binder.plan_mut().add_name_list(&[name]);
+    let root = binder.plan_mut().add_node(logical::Project { input, index, exprs, names });
+    finish(binder, root)
+}
+
+/// Bind an already typed batch from COPY, a prepared statement or an Appender.
+/// Reuse the generated-column dependency order and the SQL target checks.
+///
+/// # Errors
+/// Reject stale table identities, wrong layouts and invalid generated expressions.
+pub fn bind_insert_batches(
+    catalog: &Catalog,
+    parameters: &Parameters,
+    session: &Session,
+    target: &logical::InsertTarget,
+    chunks: Vec<brew_vector::Chunk>,
+) -> Result<Plan> {
+    let table = catalog.table(&target.name)?;
+    if target.oid != table.oid() || table.columns() != target.fields.as_ref() {
+        return Err(Error::invalid_input("insert target changed"));
+    }
+    let context =
+        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
+    let mut binder = Binder::with_context(catalog, &context, session);
+    let index = binder.fresh_index();
+    let input = binder.plan_mut().add_node(logical::ChunkScan {
+        index,
+        fields: target.fields.clone(),
+        chunks: chunks.into(),
+    });
+    let root = generate(&mut binder, (input, index), &target.fields, table, 0)?;
+    let mut plan = binder.into_plan();
+    plan.set_root(root);
+    plan.insert_into(target.clone(), None);
+    plan.validate()?;
+    Ok(plan)
 }
 
 /// Works out the generated columns of rows that have every other column, which is how a generated
@@ -3552,15 +3615,13 @@ fn generate(
         return Ok(root);
     }
     let width = fields.len() + extra;
-    let types: Vec<LogicalType> = {
-        let Some(logical::Project { exprs, .. }) =
-            (binder.plan().node(root)).downcast_ref::<logical::Project>().copied()
-        else {
-            return Err(Error::internal("a write of generated columns that is not a projection"));
-        };
-        let list = binder.plan().expr_list(exprs);
-        list.iter().map(|&expr| binder.plan().expr_type(expr).clone()).collect()
-    };
+    let types: Vec<LogicalType> = binder
+        .plan()
+        .node(root)
+        .output_columns(binder.plan())
+        .into_iter()
+        .map(|(_, ty)| ty)
+        .collect();
     if types.len() != width {
         return Err(Error::internal("a write of generated columns of the wrong width"));
     }
@@ -4073,7 +4134,8 @@ fn change(
     };
     let hit = column(&mut binder, width);
     let hit = binder.checked_cast_to(hit, &LogicalType::Boolean, false)?;
-    let returning = returning(ast, catalog, parameters, session, written.returning, delete)?;
+    let returning = returning(ast, catalog, parameters, session, written.returning, delete)?
+        .map(|(plan, _)| plan);
     // A delete that marks its rows gone needs only which rows those are, so the source reads the
     // columns of the condition and not the rest. See [`Catalog::takes_rows`].
     // A trigger reads every column of the rows it changed, so a statement that fires one keeps them.

@@ -1085,6 +1085,9 @@ impl Plan {
                 )));
             }
         }
+        if node.inputs().any(|child| self.node(child).downcast_ref::<crate::Insert>().is_some()) {
+            return Err(Error::internal("Insert must be the statement root"));
+        }
         node.validate(self, reference)?;
 
         // An aggregate is legal only as a direct element of an Aggregate node's aggregate list,

@@ -150,6 +150,24 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         )
     }
 
+    fn insert(&mut self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
+        let seams = self.shared.instance.settings.seams();
+        let session = self.query.session(self.shared.session());
+        let mut env = crate::insert::InsertOperation {
+            shared: self.shared,
+            state: self.state,
+            name,
+            returning: None,
+            projected: None,
+            checks: None,
+            sql: "",
+            place: (self.query, &seams, &session),
+        };
+        brew_physical_planner::operators::insert::InsertInput::Rows(rows)
+            .write(&mut env, false)
+            .map(|_| ())
+    }
+
     fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
         self.shared.refuse_row_keys_since(self.state, name, rows)
     }
@@ -200,16 +218,6 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
 
     fn on_write_effect(&mut self, effect: DirectWriteEffect) {
         match effect {
-            DirectWriteEffect::AppendedRows { table_oid, table_name, fields, rows } => {
-                if self.shared.journals(&table_name) {
-                    self.shared.stage_rows(&table_name, &fields, &rows);
-                }
-                if self.transacting {
-                    self.shared.wrote(table_oid, |written, _| {
-                        written.appended_values(&fields, rows);
-                    });
-                }
-            }
             DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } => {
                 if let Some((oid, marks)) = self.pending_claim.take() {
                     self.shared.claimed(oid, marks);

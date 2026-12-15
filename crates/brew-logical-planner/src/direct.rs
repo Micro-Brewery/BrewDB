@@ -402,6 +402,9 @@ impl Direct {
         let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
         let ast = &insert_stmt.ast;
         let insert = ast.insert(insert_stmt.insert);
+        if insert.explain.is_some() {
+            return None;
+        }
         if insert.conflict.is_some() {
             return None;
         }
@@ -482,6 +485,9 @@ impl Upsert {
         let insert_stmt = stmt.downcast_ref::<InsertStatement>()?;
         let ast = &insert_stmt.ast;
         let insert = ast.insert(insert_stmt.insert);
+        if insert.explain.is_some() {
+            return None;
+        }
         let conflict = insert.conflict?;
         if insert.returning.is_some() {
             return None;

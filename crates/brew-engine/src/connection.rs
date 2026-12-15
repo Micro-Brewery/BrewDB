@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use brew_catalog::QualifiedName;
 use brew_common::session::Postgres;
 use brew_common::{Cancel, Error, Field, Result, Value};
 
@@ -22,50 +21,49 @@ pub enum Transaction {
     Aborted,
 }
 
-/// The table that a load of rows writes into, from [`Connection::load_target`]: what
-/// `COPY FROM STDIN` of a PostgreSQL server needs to read its data before it has any rows.
+/// The resolved destination of a COPY or appender. Data-only changes do not invalidate it.
 #[derive(Debug, Clone)]
 pub struct LoadTarget {
-    pub(crate) name: QualifiedName,
-    fields: Vec<Field>,
+    pub(crate) target: brew_logical_planner::InsertTarget,
     defaults: Vec<Option<String>>,
+    generated: Vec<Option<String>>,
+    instance: std::sync::Weak<crate::database::DatabaseInstance>,
 }
-
 impl LoadTarget {
-    pub(crate) fn new(
-        name: QualifiedName,
-        fields: Vec<Field>,
-        defaults: Vec<Option<String>>,
-    ) -> Self {
-        Self { name, fields, defaults }
-    }
-
-    /// Transfers resolved metadata into the facade appender without copying the columns again.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn into_parts(self) -> (QualifiedName, Vec<Field>, Vec<Option<String>>) {
-        (self.name, self.fields, self.defaults)
-    }
-
-    /// The columns of the table, in their order.
+    /// Columns in table order.
     #[must_use]
     pub fn columns(&self) -> &[Field] {
-        &self.fields
+        &self.target.fields
     }
-
-    /// The name of the table, without its schema.
+    /// Unqualified table name.
     #[must_use]
     pub fn table(&self) -> &str {
-        &self.name.table
+        &self.target.name.table
     }
-
-    /// The schema of the table.
+    /// Schema name.
     #[must_use]
     pub fn schema(&self) -> &str {
-        &self.name.schema
+        &self.target.name.schema
+    }
+    pub(crate) fn verify(
+        &self,
+        shared: &Shared,
+        state: &crate::state::DatabaseState,
+    ) -> Result<()> {
+        let table = state.catalog.table(&self.target.name)?;
+        if !self.instance.ptr_eq(&Arc::downgrade(&shared.instance))
+            || table.oid() != self.target.oid
+            || table.columns() != self.columns()
+            || (0..self.columns().len()).any(|at| {
+                table.default(at) != self.defaults[at].as_deref()
+                    || table.generated(at) != self.generated[at].as_deref()
+            })
+        {
+            return Err(Error::invalid_input("the target of the load was replaced or altered"));
+        }
+        Ok(())
     }
 }
-
 /// A connection to a database.
 ///
 /// Many of these share one [`crate::Database`], which is the model DuckDB has and the reason this
@@ -231,9 +229,20 @@ impl Connection {
     ///
     /// If the name does not resolve to a table.
     pub fn load_target(&self, parts: &[&str]) -> Result<LoadTarget> {
-        let (name, fields, defaults) =
-            self.shared.load_target(parts).map_err(|error| self.shared.process_error(error))?;
-        Ok(LoadTarget { name, fields, defaults })
+        let state = self.shared.read();
+        let name = state.catalog.resolve(parts).map_err(|e| self.shared.process_error(e))?;
+        let table = state.catalog.table(&name).map_err(|e| self.shared.process_error(e))?;
+        let width = table.columns().len();
+        Ok(LoadTarget {
+            target: brew_logical_planner::InsertTarget {
+                name,
+                oid: table.oid(),
+                fields: Arc::from(table.columns()),
+            },
+            defaults: (0..width).map(|at| table.default(at).map(str::to_owned)).collect(),
+            generated: (0..width).map(|at| table.generated(at).map(str::to_owned)).collect(),
+            instance: Arc::downgrade(&self.shared.instance),
+        })
     }
 
     /// Writes rows into the table of `target`, inside the open transaction when there is one.
@@ -254,35 +263,87 @@ impl Connection {
         columns: Vec<Vec<Value>>,
         rows: usize,
     ) -> Result<()> {
-        let mut full: Vec<Option<Vec<Value>>> = vec![None; target.fields.len()];
+        let mut full: Vec<Option<Vec<Value>>> = vec![None; target.columns().len()];
+        if given.len() != columns.len() || columns.iter().any(|column| column.len() != rows) {
+            return Err(Error::invalid_input("load column count or length mismatch"));
+        }
         for (&at, values) in given.iter().zip(columns) {
-            let ty = &target.fields[at].ty;
-            let values = if values.iter().all(|v| v.is_null() || &v.logical_type() == ty) {
-                values
-            } else {
-                values
-                    .iter()
-                    .map(|value| brew_functions::common::cast::cast_value(value, ty, false))
-                    .collect::<Result<Vec<_>>>()?
+            let Some(slot) = full.get_mut(at) else {
+                return Err(Error::invalid_input("invalid load column index"));
             };
-            full[at] = Some(values);
+            if slot.is_some() {
+                return Err(Error::invalid_input("duplicate load column"));
+            }
+            let field = &target.columns()[at];
+            *slot = Some(
+                values.into_iter().map(|v| crate::insert::cast(v, field)).collect::<Result<_>>()?,
+            );
         }
-        let mut filled = Vec::with_capacity(full.len());
-        for (at, values) in full.into_iter().enumerate() {
-            let field = &target.fields[at];
-            let values = match (values, &target.defaults[at]) {
-                (Some(values), _) => values,
-                (None, None) => vec![Value::Null; rows],
-                (None, Some(default)) => {
-                    let sql =
-                        format!("SELECT CAST(({default}) AS {}) FROM range({rows})", field.ty);
-                    let result = self.query(&sql)?;
-                    (0..result.len()).map(|row| result.value_at(row, 0)).collect()
-                }
-            };
-            filled.push(values);
+        target.verify(&self.shared, &self.shared.read())?;
+        let filled = full
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                Some(v) => Ok(v),
+                None => self.default_values(target, i, rows),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let chunks = crate::insert::column_batches(target.columns(), &filled, rows)?;
+        self.write_batches(target, chunks)
+    }
+
+    pub(crate) fn input_memory(&self) -> brew_common::Reservation {
+        self.shared.instance.memory.reservation()
+    }
+
+    pub(crate) fn default_values(
+        &self,
+        target: &LoadTarget,
+        at: usize,
+        rows: usize,
+    ) -> Result<Vec<Value>> {
+        let Some(default) = &target.defaults[at] else {
+            return Ok(vec![Value::Null; rows]);
+        };
+        use crate::execution::{Rows, Under, run};
+        use brew_logical_planner::bind::{Parameters, bind_default_values};
+        self.shared.check_insert_access(target)?;
+        let cancel = self.token("");
+        let session = cancel.session(self.shared.session());
+        let seams = self.shared.instance.settings.seams();
+        let state = self.shared.read();
+        target.verify(&self.shared, &state)?;
+        let parameters = Parameters::default().with_functions(self.shared.function_view());
+        let plan = bind_default_values(
+            &state.catalog,
+            &parameters,
+            &session,
+            &target.columns()[at],
+            default,
+            rows,
+        )?;
+        let context = self.shared.optimizer(&state)?;
+        let under =
+            Under::new(self.shared.budget(), context.facts(), &seams, &session, Rows::ForACaller);
+        let result = run("", &plan, &state, &cancel.internal(), under);
+        let moved = state.catalog.sequences().any(|seq| seq.counter().moved());
+        drop(state);
+        if moved && !self.shared.transacting() {
+            self.shared.settle(self.shared.writing())?;
         }
-        self.shared.load(&target.name, &target.fields, &filled, rows).map_err(|error| {
+        let result = result?;
+        if result.len() != rows {
+            return Err(Error::internal("default expression returned the wrong row count"));
+        }
+        Ok((0..rows).map(|row| result.value_at(row, 0)).collect())
+    }
+
+    pub(crate) fn write_batches(
+        &self,
+        target: &LoadTarget,
+        chunks: Vec<brew_vector::Chunk>,
+    ) -> Result<()> {
+        self.shared.insert_batches(target, chunks).map_err(|error| {
             let error = self.shared.process_error(error);
             if self.shared.aborts(&error) {
                 self.shared.abort_block();

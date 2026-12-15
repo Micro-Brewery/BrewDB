@@ -15,6 +15,8 @@ use std::sync::Arc;
 pub enum PhysicalRole {
     /// Leaf scan or table/values generator that starts a pipeline.
     Source,
+    /// A single input consumed at the statement root.
+    Terminal,
     /// Streaming unary operator (`Filter`, `Project`, `Limit`, `LimitTies`).
     Streaming,
     /// Unary pipeline breaker (`Sort`, `TopN`, `Distinct`, `LimitPercent`, `Aggregate`, `Window`).
@@ -51,6 +53,7 @@ pub trait PhysicalOperatorVisitor {
     fn visit_dummy(&mut self, op: &crate::Dummy);
     fn visit_explain(&mut self, op: &crate::Explain);
     fn visit_values(&mut self, op: &crate::Values);
+    fn visit_insert(&mut self, op: &crate::Insert);
     fn visit_limit(&mut self, op: &crate::Limit);
     fn visit_limit_percent(&mut self, op: &crate::LimitPercent);
     fn visit_limit_ties(&mut self, op: &crate::LimitTies);

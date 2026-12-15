@@ -36,6 +36,10 @@ impl<'a> Building<'a, '_> {
         mode: RootMode<'_>,
     ) -> Result<PreparedRoot<'a>> {
         match mode {
+            RootMode::Insert(physical, state) => {
+                self.insert = Some(state);
+                self.prepare_plan(physical, allow_terminal)
+            }
             RootMode::Execute => self.prepare_physical(reference, allow_terminal),
             RootMode::CompiledScan(operator) => {
                 let mut scan = operator
@@ -206,6 +210,7 @@ impl<'a> Building<'a, '_> {
                     let building_child = brew_common::metrics::Span::start();
                     let (child_reads, child_done, child_drivers, source) = {
                         let mut child = Building {
+                            insert: None,
                             plan: self.builder.plan,
                             catalog: self.builder.catalog,
                             cancel: self.builder.cancel,
@@ -388,6 +393,9 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
 
+            fn visit_insert(&mut self, _: &brew_physical_planner::Insert) {
+                self.out = Some(Err(Error::internal("Insert cannot be an input relation")));
+            }
             fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {
                 self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
             }
@@ -732,6 +740,7 @@ impl<'a> Building<'a, '_> {
         counters: Option<&'s Arc<Counters>>,
     ) -> brew_physical_planner::ExecutionResources<'s, 'a> {
         brew_physical_planner::ExecutionResources {
+            insert: self.insert.as_ref(),
             tables: self.catalog,
             memory: self.memory,
             cancel: self.cancel,
@@ -1490,6 +1499,7 @@ mod tests {
             let session = Session::new();
             let report = Report::new();
             let mut building = Building {
+                insert: None,
                 plan,
                 catalog,
                 cancel: &cancel,

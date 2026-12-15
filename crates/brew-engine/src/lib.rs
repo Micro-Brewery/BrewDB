@@ -3,6 +3,7 @@
 //! Database owns one resource set; session owns each connection's mutable state.
 #![forbid(unsafe_code)]
 
+mod appender;
 mod checkpoint;
 mod command;
 mod config;
@@ -10,6 +11,8 @@ mod connection;
 mod database;
 mod dialects;
 mod embedding;
+mod insert;
+pub use appender::Appender;
 mod execution;
 mod export;
 mod foreign;

@@ -189,6 +189,12 @@ fn is_builtin_operator(op: &dyn LogicalOperator) -> bool {
         fn visit_explain(&mut self, _: &logical::Explain) {
             self.0 = true;
         }
+        fn visit_insert(&mut self, _: &logical::Insert) {
+            self.0 = true;
+        }
+        fn visit_chunk_scan(&mut self, _: &logical::ChunkScan) {
+            self.0 = true;
+        }
         fn visit_values(&mut self, _: &logical::Values) {
             self.0 = true;
         }
@@ -322,6 +328,16 @@ fn plan_builtin_with_visitor(
         }
         fn visit_explain(&mut self, op: &logical::Explain) {
             self.out = Some(plan_explain(op, self.inputs, self.operators));
+        }
+        fn visit_insert(&mut self, op: &logical::Insert) {
+            self.out = Some(super::plan_insert::plan_insert(op, self.inputs));
+        }
+        fn visit_chunk_scan(&mut self, op: &logical::ChunkScan) {
+            let source = crate::operators::table_scan::chunks::Batches(op.clone());
+            self.out = Some(
+                crate::TableScan::from_scanner(Arc::new(source), op.index)
+                    .map(|scan| Arc::new(scan) as Arc<dyn PhysicalOperator>),
+            );
         }
         fn visit_values(&mut self, op: &logical::Values) {
             self.out = Some(plan_values(self.plan, op));

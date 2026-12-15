@@ -759,6 +759,8 @@ pub enum AlterAction {
 /// `INSERT INTO name (columns) query`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Insert {
+    /// Whether an enclosing EXPLAIN requests execution (ANALYZE).
+    pub explain: Option<bool>,
     /// The table name, as a run of parts, outermost first.
     pub name: Slice,
     /// The column list, as a run of parts, empty when the statement did not write one.

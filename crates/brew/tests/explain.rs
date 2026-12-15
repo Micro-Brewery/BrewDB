@@ -216,12 +216,12 @@ fn explain_analyze_says_what_the_query_spent_planning() {
 }
 
 #[test]
-fn explaining_something_that_is_not_a_query_is_refused() {
+fn explain_accepts_insert_and_refuses_unsupported_statements_by_name() {
     // Each refusal names the statement it refused, rather than being the generic error a wrong
     // turn somewhere else in this path would also produce.
     let database = with_rows(10);
-    let insert = database.query("EXPLAIN INSERT INTO t VALUES (1, 'x')").expect_err("refused");
-    assert!(insert.to_string().contains("InsertStatement"), "{insert}");
+    let insert = database.query("EXPLAIN INSERT INTO t SELECT * FROM t").expect("a planned insert");
+    assert!(matches!(insert.value_at(0,1),Value::Varchar(text) if text.contains("Insert")));
     let create = database.query("EXPLAIN CREATE TABLE u (a INTEGER)").expect_err("refused");
     assert!(create.to_string().contains("CreateStatement"), "{create}");
     let options = database.query("EXPLAIN (FORMAT JSON) SELECT a FROM t").expect_err("refused");

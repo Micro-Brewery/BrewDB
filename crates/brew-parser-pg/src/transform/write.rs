@@ -247,6 +247,7 @@ impl Transform<'_> {
             _ => Overriding::None,
         };
         let index = self.ast.push_insert(Insert {
+            explain: None,
             name,
             columns,
             source,

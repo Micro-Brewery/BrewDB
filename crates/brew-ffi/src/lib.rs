@@ -49,7 +49,6 @@ pub struct DatabaseHandle(Database);
 /// What a `duckdb_connection` points at.
 #[derive(Debug)]
 pub struct ConnectionHandle {
-    db: Database,
     connection: Connection,
 }
 
@@ -168,7 +167,7 @@ pub unsafe extern "C" fn duckdb_connect(
     }
     // SAFETY: a live handle from `duckdb_open`, per the caller.
     let db = unsafe { &(*db).0 };
-    let handle = ConnectionHandle { db: db.clone(), connection: db.connect() };
+    let handle = ConnectionHandle { connection: db.connect() };
     // SAFETY: `out` is not null and the caller promises it is writable.
     unsafe { *out = Box::into_raw(Box::new(handle)) };
     DuckDBSuccess
@@ -426,7 +425,7 @@ pub unsafe extern "C" fn duckdb_appender_create(
         return DuckDBError;
     }
     // SAFETY: a live handle from `duckdb_connect`, per the caller.
-    let db = unsafe { &(*connection).db };
+    let db = unsafe { &(*connection).connection };
     // SAFETY: the caller's promise about `schema` and `table`.
     let (schema, table) = unsafe { (text(schema), text(table)) };
     let created = match table {
@@ -704,4 +703,57 @@ pub unsafe extern "C" fn duckdb_append_blob(
     };
     // SAFETY: the caller's promise about `appender`.
     unsafe { step(appender, |inner| inner.append(Value::Blob(bytes))) }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appender_shares_the_c_connections_transaction_and_error_lifetime() {
+        let mut db = ptr::null_mut();
+        let mut con = ptr::null_mut();
+        let mut app = ptr::null_mut();
+        // SAFETY: all handles start null, remain live until their matching destroy,
+        // and every string and output pointer outlives its call.
+        unsafe {
+            assert_eq!(duckdb_open(ptr::null(), &mut db), DuckDBSuccess);
+            assert_eq!(duckdb_connect(db, &mut con), DuckDBSuccess);
+            for sql in [c"CREATE TABLE t(i INTEGER)", c"BEGIN"] {
+                assert_eq!(duckdb_query(con, sql.as_ptr(), ptr::null_mut()), DuckDBSuccess);
+            }
+            assert_eq!(
+                duckdb_appender_create(con, ptr::null(), c"t".as_ptr(), &mut app),
+                DuckDBSuccess
+            );
+            assert_eq!(duckdb_append_int32(app, 17), DuckDBSuccess);
+            assert_eq!(duckdb_appender_end_row(app), DuckDBSuccess);
+            assert_eq!(duckdb_appender_close(app), DuckDBSuccess);
+            assert_eq!(duckdb_appender_destroy(&mut app), DuckDBSuccess);
+            assert!(app.is_null());
+            for expected in [1, 0] {
+                if expected == 0 {
+                    assert_eq!(
+                        duckdb_query(con, c"ROLLBACK".as_ptr(), ptr::null_mut()),
+                        DuckDBSuccess
+                    );
+                }
+                let mut result = std::mem::MaybeUninit::<duckdb_result>::uninit();
+                assert_eq!(
+                    duckdb_query(con, c"SELECT count(*) FROM t".as_ptr(), result.as_mut_ptr()),
+                    DuckDBSuccess
+                );
+                assert_eq!(duckdb_value_int64(result.as_mut_ptr(), 0, 0), expected);
+                duckdb_destroy_result(result.as_mut_ptr());
+            }
+            assert_eq!(
+                duckdb_appender_create(con, ptr::null(), c"missing".as_ptr(), &mut app),
+                DuckDBError
+            );
+            assert!(!duckdb_appender_error(app).is_null());
+            duckdb_appender_destroy(&mut app);
+            assert!(app.is_null());
+            duckdb_disconnect(&mut con);
+            duckdb_close(&mut db);
+        }
+    }
 }

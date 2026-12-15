@@ -177,6 +177,12 @@ fn compute(plan: &Plan, at: NodeRef, known: &[Carried]) -> Carried {
         fn visit_explain(&mut self, _: &logical::Explain) {
             self.out = Carried::none();
         }
+        fn visit_insert(&mut self, op: &logical::Insert) {
+            self.visit_extension(op);
+        }
+        fn visit_chunk_scan(&mut self, op: &logical::ChunkScan) {
+            self.visit_extension(op);
+        }
         fn visit_values(&mut self, _: &logical::Values) {
             self.out = Carried::none();
         }

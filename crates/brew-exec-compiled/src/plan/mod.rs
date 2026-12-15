@@ -464,6 +464,14 @@ pub fn lower_physical(physical: &PhysicalPlan, expressions: &dyn ExprAccess) -> 
         .len()
         .checked_sub(1)
         .ok_or_else(|| Refusal::new("PhysicalPlan", "physical plan has no root operator"))?;
+    lower_at(physical, expressions, root)
+}
+
+pub(crate) fn lower_at(
+    physical: &PhysicalPlan,
+    expressions: &dyn ExprAccess,
+    root: usize,
+) -> Result<Rel> {
     let mut l = Lower { expressions, physical };
     let (rel, _) = l.node(root)?;
     Ok(rel)

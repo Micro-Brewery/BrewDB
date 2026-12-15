@@ -498,7 +498,48 @@ fn build_measured_with_sink<'a>(
     build_from(plan, catalog, under, sink, mode, handoffs, plan.root(), Vec::new())
 }
 
+/// Build a validated terminal Insert using the coordinator's execution handle.
+///
+/// # Errors
+/// Reject mismatched targets or an input graph that cannot execute.
+pub fn build_insert<'a>(
+    plan: &'a Plan,
+    physical: &brew_physical_planner::PhysicalPlan,
+    state: Arc<brew_physical_planner::InsertGlobalState>,
+    ctx: BuildContext<'a, '_>,
+) -> Result<Query<'a>> {
+    if physical.root().logical != plan.root()
+        || !physical
+            .root()
+            .node
+            .downcast_ref::<brew_physical_planner::Insert>()
+            .is_some_and(|insert| &insert.target == state.target())
+    {
+        return Err(Error::internal("invalid terminal Insert"));
+    }
+    let under = BuildUnder {
+        cancel: ctx.execution.cancel,
+        memory: ctx.execution.budget.memory,
+        seams: ctx.seams,
+        session: ctx.execution.session,
+        report: ctx.report,
+        cutoff: None,
+        explain: ctx.explain,
+    };
+    build_from(
+        plan,
+        ctx.resolver,
+        under,
+        None,
+        RootMode::Insert(physical, state),
+        Vec::new(),
+        plan.root(),
+        Vec::new(),
+    )
+}
+
 enum RootMode<'p> {
+    Insert(&'p brew_physical_planner::PhysicalPlan, Arc<brew_physical_planner::InsertGlobalState>),
     Execute,
     PruneFilter,
     CompiledScan(&'p brew_physical_planner::Operator),
@@ -616,6 +657,7 @@ fn build_from<'a>(
     }
     let mut handoffs = handoffs.into_iter();
     let mut building = Building {
+        insert: None,
         plan,
         catalog,
         cancel,
@@ -2442,6 +2484,7 @@ impl<'a> Segment<'a> {
 
 /// What the walk down the plan carries with it.
 struct Building<'a, 'b> {
+    insert: Option<Arc<brew_physical_planner::InsertGlobalState>>,
     plan: &'a Plan,
     catalog: &'b dyn TableResolver<'a>,
     cancel: &'b Cancel,
