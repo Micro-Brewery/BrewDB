@@ -3,7 +3,7 @@
 //! `brew-pipeline` is intentionally decoupled from SQL, catalogs, logical plans, physical plans,
 //! concrete vectorized operators, and JIT compilation. Both `brew-exec-vectorized` and
 //! `brew-exec-compiled` share these runtime primitives, worker leases, root sinks, compaction
-//! machinery, and [`MetaPipeline`] contracts.
+//! machinery, and execution state contracts.
 
 #![deny(unsafe_code)]
 
@@ -11,7 +11,6 @@ mod compact;
 mod dynamic;
 mod executor;
 mod hold;
-pub mod meta;
 mod morsel;
 pub mod operator;
 mod pages;
@@ -31,11 +30,6 @@ mod tests;
 
 pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
 pub use executor::Executor;
-pub use meta::{
-    ExecutableOperator, ExecutableSink, ExecutableSource, ExecutionContext, LocalOperatorState,
-    LocalSinkState, LocalSourceState, MetaPipeline, OperatorStatus, PipelineBuilder,
-    PipelineExecutor, PipelineKey, SinkStatus, TableScannerAdapter,
-};
 pub use morsel::Morsel;
 pub use operator::{Sink, Stream};
 pub use pages::keep_pages;

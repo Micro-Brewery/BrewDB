@@ -106,18 +106,6 @@ impl TableScan {
         }
     }
 
-    /// Returns the underlying [`TableScanner`] if this scan reads an abstract data source.
-    #[must_use]
-    pub fn scanner(&self) -> Option<&Arc<dyn TableScanner>> {
-        match &self.source {
-            TableScanSource::Scanner(source) => Some(source),
-            TableScanSource::Catalog { .. }
-            | TableScanSource::Series(_)
-            | TableScanSource::Metadata(_)
-            | TableScanSource::Bound { .. } => None,
-        }
-    }
-
     /// Initialize source state from this scan's resolved read cursor.
     #[must_use]
     pub fn prepare_source_state<'a>(

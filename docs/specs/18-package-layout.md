@@ -32,7 +32,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-functions` (rank 3) groups builtins under `scalar/`, `nested/`, `aggregate/`, `window/` and `table/`. The `common/` module owns shared computation, declarations, overload selection, factories and immutable `FunctionView` snapshots. The `regex/` module implements regular expression matching. The `table/` module owns relation contracts, system table metadata, series and lateral implementations, the typed `TableFunctionView` and the read-only `TableFunctionStorage` adapter.
 
-`brew-pipeline` (rank 3), pure morsel-driven pipeline execution runtime, `MetaPipeline`, `PipelineExecutor`, worker `Pool`, `Lease`, `Progress`, instrumentation, and operator state contracts, decoupled from concrete relational operators.
+`brew-pipeline` (rank 3) drives morsels through `Pipeline` and schedules dependencies with `Executor`. It owns worker pools, leases, progress, instrumentation and execution state contracts. Storage adapters live in the scan implementations.
 
 `brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `RowAccess`, `ColumnarSnapshot`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
 
@@ -58,9 +58,9 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 **Execution backends (Rank 13 equal siblings).**
 
-`brew-exec-vectorized` (rank 13), morsel-driven vectorized pipeline construction and operator execution organized by domain (`scan/`, `aggregate/`, `join/`, `sort/`, `system/`, `build/`, `lowerer.rs`).
+`brew-exec-vectorized` (rank 13) binds physical operators to query resources in `build/`, prepares scan cursors in `scan/` and connects the resulting pipelines to the executor. The [physical operator contract](32-physical-operator-contract.md) describes how operators provide execution state.
 
-`brew-exec-compiled` (rank 13), equal sibling compiled execution backend with zero dependency on `brew-exec-vectorized`, consolidating QIR (`ir/`), interpreter (`interp/`), single-pass x86-64 emitter (`direct/`), optional Cranelift JIT (`clif/`, gated by `qc-clif`), runtime ABI and code arena (`rt/`), compiled physical planning (`plan/`), pipeline splitting (`pipe/`), QIR codegen (`codegen/`), tiered driver with `CompiledHost` seam (`driver/`), and `lowerer.rs`.
+`brew-exec-compiled` (rank 13) translates a validated physical plan through `compile_physical` into a relational tree (`plan/`), splits it into pipelines (`pipe/`) and emits QIR (`codegen/`, `ir/`). The driver selects the interpreter, direct x86-64 emitter or optional Cranelift JIT and uses the shared `ScanDriver` interface for storage access.
 
 **Engine, embedding, clients, and network protocols (Ranks 16 to 20).**
 

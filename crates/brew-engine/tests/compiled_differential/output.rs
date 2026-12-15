@@ -330,3 +330,22 @@ fn compiled_scan_uses_the_rewritten_predicate_for_pruning_and_evaluation() {
         assert_eq!(answer.chunks.iter().map(Chunk::len).sum::<usize>(), expected);
     }
 }
+
+#[test]
+fn compiled_admission_refuses_external_scans_before_execution() {
+    use brew_physical_planner::{Operator, PhysicalPlan, TableScan};
+    use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+    use brew_storage::memory_engine::MemoryTableStorage;
+
+    let plan = Plan::parse(CLEAN).expect("logical scan");
+    let table = MemoryTableStorage::new(vec![Field::new("x", LogicalType::Integer)]);
+    let source =
+        table.create_scanner(&TxnContext::read_only(TxnId(1), 1), &Default::default()).unwrap();
+    let scan = TableScan::from_scanner(source, 0).unwrap();
+    let physical =
+        PhysicalPlan::new(vec![Operator { logical: plan.root(), node: Arc::new(scan) }], &plan)
+            .unwrap();
+    let refusal = compile_physical(&physical, &plan, None, &Cancel::new(), Options::default())
+        .expect_err("an external scanner requires vectorized execution");
+    assert_eq!(refusal.what, "Scan");
+}

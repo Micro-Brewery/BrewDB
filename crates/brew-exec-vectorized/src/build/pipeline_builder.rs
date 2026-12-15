@@ -1583,6 +1583,76 @@ mod tests {
     }
 
     #[test]
+    fn external_scan_runs_in_the_same_pipeline_with_fresh_cursors() {
+        use brew_storage::table_scanner::{
+            LocalScanCursor, MorselPlan, ScanHints, ScanStatus, TableScanner,
+        };
+        use brew_vector::{Chunk, Vector};
+
+        #[derive(Debug)]
+        struct StaticSource {
+            schema: Vec<Field>,
+            chunks: Vec<Chunk>,
+        }
+
+        #[derive(Debug)]
+        struct StaticCursor {
+            chunks: Vec<Chunk>,
+            pos: usize,
+        }
+
+        impl LocalScanCursor for StaticCursor {
+            fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
+                if self.pos >= self.chunks.len() {
+                    return Ok(ScanStatus::Finished);
+                }
+                *out = self.chunks[self.pos].clone();
+                self.pos += 1;
+                Ok(ScanStatus::HaveMore)
+            }
+        }
+
+        impl TableScanner for StaticSource {
+            fn name(&self) -> &'static str {
+                "static"
+            }
+
+            fn schema(&self) -> &[Field] {
+                &self.schema
+            }
+
+            fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
+                Ok(MorselPlan {
+                    morsel_count: Some(self.chunks.len()),
+                    estimated_rows: None,
+                    max_threads: hints.max_threads.min(1),
+                })
+            }
+
+            fn init_local(&self) -> Result<Box<dyn LocalScanCursor>> {
+                Ok(Box::new(StaticCursor { chunks: self.chunks.clone(), pos: 0 }))
+            }
+        }
+
+        let plan = Plan::parse("TableScan memory.main.t AS t #0 [id::BIGINT]").unwrap();
+        let rows = vec![Value::BigInt(10), Value::BigInt(20), Value::BigInt(30)];
+        let source = Arc::new(StaticSource {
+            schema: vec![Field::new("id", LogicalType::BigInt)],
+            chunks: vec![
+                Chunk::new(vec![Vector::from_values(LogicalType::BigInt, &rows).unwrap()]).unwrap(),
+            ],
+        });
+        let scan = brew_physical_planner::TableScan::from_scanner(source, 0).unwrap();
+        let physical =
+            PhysicalPlan::new(vec![Operator { logical: plan.root(), node: Arc::new(scan) }], &plan)
+                .unwrap();
+        assert!(physical.explain().contains("Scan (static)"));
+        let store = TestStore::new();
+        let results = run_reused_plan(&plan, &TestCatalog(&store), &physical, true).unwrap();
+        assert_eq!(results, vec![rows; 2]);
+    }
+
+    #[test]
     fn rewritten_scan_keeps_its_original_plan_reusable() {
         let mut plan = Plan::parse("Filter (#0.0::INTEGER < 0::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [x::INTEGER]").unwrap();
         let replacement = plan.add_constant(Value::Boolean(true));

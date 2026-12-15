@@ -87,7 +87,6 @@ name = "brew-exec-vectorized"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-expr",
  "brew-functions",
  "brew-logical-planner",
  "brew-physical-planner",
@@ -201,7 +200,6 @@ name = "brew-pipeline"
 version = "0.10.16"
 dependencies = [
  "brew-common",
- "brew-storage",
  "brew-vector",
 ]
 

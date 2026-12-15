@@ -17,7 +17,6 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-vector.workspace = true
-brew-storage.workspace = true
 
 [lints]
 workspace = true

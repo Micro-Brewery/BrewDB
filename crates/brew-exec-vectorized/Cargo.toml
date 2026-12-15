@@ -1,6 +1,6 @@
 [package]
 name = "brew-exec-vectorized"
-description = "Vectorized execution backend: operators, morsels, hash tables, sorting, spilling, and MetaPipeline lowering."
+description = "Vectorized execution backend for binding physical operators to query resources and building executable pipelines."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +14,6 @@ readme.workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-expr.workspace = true
 brew-functions.workspace = true
 brew-logical-planner.workspace = true
 brew-physical-planner.workspace = true
