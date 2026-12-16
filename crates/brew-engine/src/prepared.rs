@@ -117,8 +117,8 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         &self.state.catalog
     }
 
-    fn names(&self) -> brew_catalog::NameResolver<'_> {
-        brew_catalog::NameResolver::new(&self.state.catalog, self.path)
+    fn search_path(&self) -> &brew_catalog::SearchPath {
+        self.path
     }
 
     fn table_storage(&self, name: &QualifiedName) -> Result<&dyn TableStorage> {
@@ -329,13 +329,15 @@ impl Shared {
         let resolver: &DatabaseState = &state;
         let mut unanswered = false;
         let mut note = None;
+        let snapshot = self.config_snapshot();
         let result = kept(sql, 0, query, |_| {
             match direct_exec::run_read(
-                &self.config_snapshot().names(&state.catalog),
+                &state.catalog,
+                snapshot.search(),
                 &resolver,
                 shape,
                 given,
-                || self.config_snapshot().session.semantics().default_descending(),
+                || snapshot.session.semantics().default_descending(),
             ) {
                 Some(Ok(outcome)) => {
                     note = Some(outcome.note);
@@ -482,7 +484,7 @@ impl Shared {
         let snapshot = self.entry_snapshot();
         let state = self.read();
         let resolver: &DatabaseState = &state;
-        direct_exec::direct_plan(&snapshot.names(&state.catalog), &resolver, shape)
+        direct_exec::direct_plan(&state.catalog, snapshot.search(), &resolver, shape)
     }
 
     /// The types `duckdb_prepared_statements()` gives a prepared statement's answer, or `None`

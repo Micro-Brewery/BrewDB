@@ -173,7 +173,7 @@ impl Binder<'_> {
     /// finds it. The built-in collations are in `pg_catalog`, and a name of three parts names the
     /// database first.
     fn find_collation(&self, parts: &[&str]) -> Result<Option<&'static brew_pgtypes::Collation>> {
-        let database = self.catalog().default_catalog();
+        let database = self.search_path().default_catalog();
         let (schema, name) = match parts {
             [name] => (None, *name),
             [schema, name] => (Some(*schema), *name),

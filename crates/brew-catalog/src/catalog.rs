@@ -288,7 +288,7 @@ impl Schema {
     }
 }
 
-/// Metadata for the attached databases. A [`NameResolver`] adds a statement’s namespace.
+/// Metadata for attached databases. SQL name lookups borrow the statement’s search path.
 ///
 /// # Errors it produces
 ///
@@ -451,92 +451,6 @@ impl Catalog {
         let oid = self.next;
         self.next += 1;
         oid
-    }
-
-    /// Resolve names outside a connection using the base namespace.
-    #[must_use]
-    pub fn resolver(&self) -> NameResolver<'_> {
-        NameResolver::new(self, &crate::search::EMPTY_PATH)
-    }
-
-    /// The database and the schema a written schema name means, for `CREATE SCHEMA` and `DROP
-    /// SCHEMA`.
-    ///
-    /// One part is a schema in the default database and two are a database and a schema in it. The
-    /// pin blames the first part that is not an attached database when that reading fails, which
-    /// for three parts is the middle one once the first is a database.
-    ///
-    /// # Errors
-    ///
-    /// If a part that has to be a database is not one.
-    pub fn schema_name(&self, parts: &[&str]) -> Result<(String, String)> {
-        self.resolver().schema_name(parts)
-    }
-
-    /// Turns the parts of a written name into the full name of a sequence that exists, reading it
-    /// the way a table name is read and the temporary schema first.
-    ///
-    /// # Errors
-    ///
-    /// If the name has more than three parts or no sequence has it.
-    pub fn resolve_sequence(&self, parts: &[&str]) -> Result<QualifiedName> {
-        self.resolver().resolve_sequence(parts)
-    }
-
-    /// The made type a written name stands for, read the way a table name is read and the
-    /// temporary schema first, and `None` when there is none.
-    #[must_use]
-    pub fn resolve_type(&self, parts: &[&str]) -> Option<&UserType> {
-        self.resolver().resolve_type(parts)
-    }
-
-    /// The macro a written name calls, read the way a table name is read with the temporary schema
-    /// first. `table` says which kind, and `None` takes either, the scalar one first.
-    #[must_use]
-    pub fn resolve_macro(&self, parts: &[&str], table: Option<bool>) -> Option<&Macro> {
-        self.resolver().resolve_macro(parts, table)
-    }
-
-    /// Turns the parts of a written name into the full name of a table or a view that exists.
-    ///
-    /// One part is a table in the default schema. Three parts are a catalog, a schema and a table.
-    /// Two parts are the interesting case: they are a schema and a table if the first part names a
-    /// schema in the default catalog, and a catalog and a table otherwise, which is the order
-    /// DuckDB tries them in and matters for `information_schema.tables` and for `memory.hits`
-    /// meaning what they each look like they mean.
-    ///
-    /// The name that comes back is the one the object was created with rather than the one that was
-    /// written, so a plan built from it prints the spelling a person would recognise.
-    ///
-    /// # Errors
-    ///
-    /// If the name has no parts or more than three, or if it does not resolve to either.
-    pub fn resolve(&self, parts: &[&str]) -> Result<QualifiedName> {
-        self.resolver().resolve(parts)
-    }
-
-    /// The same as [`Catalog::resolve`], except that a name which is not there is reported as a
-    /// missing `wanted` rather than as a missing table.
-    ///
-    /// A statement that says which of the two it meant gets to say it in the complaint, so `DROP
-    /// VIEW gone` is a missing view and `DROP TABLE gone` is a missing table over the same absent
-    /// name. A statement that does not say, such as a read, is resolving a table as far as the
-    /// message is concerned, which is why plain `resolve` passes [`Entry::Table`].
-    ///
-    /// # Errors
-    ///
-    /// If the name has no parts or more than three, or if it does not resolve to either.
-    pub fn resolve_as(&self, parts: &[&str], wanted: Entry) -> Result<QualifiedName> {
-        self.resolver().resolve_as(parts, wanted)
-    }
-
-    /// The full name a `CREATE` of this written name would make, without requiring it to exist.
-    ///
-    /// # Errors
-    ///
-    /// If the name has no parts or more than three, or if the schema it names is missing.
-    pub fn resolve_for_create(&self, parts: &[&str]) -> Result<QualifiedName> {
-        self.resolver().resolve_for_create(parts)
     }
 
     /// The base database for unqualified names.
@@ -1187,17 +1101,6 @@ impl Catalog {
             .flat_map(|schema| schema.macros.iter())
     }
 
-    /// Whether a scalar macro of that name, in any schema, has an aggregate in its body. A query
-    /// that calls one groups, which has to be known before the call is expanded.
-    #[must_use]
-    pub fn aggregating_macro(&self, name: &str) -> bool {
-        self.macros().any(|held| {
-            !held.table
-                && same_name(&held.name.table, name)
-                && held.overloads.iter().any(|overload| overload.aggregating)
-        })
-    }
-
     /// Refuses to drop a table or a view a trigger on another table reads, in the pin's sentence,
     /// or with `cascade` drops those triggers first.
     ///
@@ -1526,24 +1429,23 @@ impl Catalog {
         Ok(Some(oid))
     }
 
-    /// Removes an index by its written name and returns the owning table's oid, or `Ok(None)` when
+    /// Removes an index by its qualified name and returns the owning table's oid, or `Ok(None)` when
     /// `quiet` let a missing index be.
     ///
     /// # Errors
     ///
     /// If no index has the name, unless `quiet` says that is fine.
-    pub fn drop_index_returning(&mut self, parts: &[&str], quiet: bool) -> Result<Option<i64>> {
-        let found = self
-            .resolver()
-            .candidates(parts)?
-            .iter()
-            .find_map(|candidate| self.index_in(candidate));
+    pub fn drop_index_returning(
+        &mut self,
+        name: &QualifiedName,
+        quiet: bool,
+    ) -> Result<Option<i64>> {
+        let found = self.index_in(name);
         let Some((holder, at)) = found else {
             if quiet {
                 return Ok(None);
             }
-            let name = parts.last().copied().unwrap_or_default();
-            return Err(Error::catalog(format!("Index with name {name} does not exist!")));
+            return Err(Error::catalog(format!("Index with name {} does not exist!", name.table)));
         };
         self.changed();
         let meta = self.table_mut(&holder)?;
@@ -1552,14 +1454,14 @@ impl Catalog {
         Ok(Some(oid))
     }
 
-    /// Removes an index by its written name. Gives false when `quiet` let a name that is not there
+    /// Removes an index by its qualified name. Gives false when `quiet` let a name that is not there
     /// be, and the statement removed nothing.
     ///
     /// # Errors
     ///
     /// If no index has the name, unless `quiet` says that is fine.
-    pub fn drop_index(&mut self, parts: &[&str], quiet: bool) -> Result<bool> {
-        Ok(self.drop_index_returning(parts, quiet)?.is_some())
+    pub fn drop_index(&mut self, name: &QualifiedName, quiet: bool) -> Result<bool> {
+        Ok(self.drop_index_returning(name, quiet)?.is_some())
     }
 
     /// Whether a table, a view, a sequence or an index in the schema of `table` has the name. These
@@ -1990,102 +1892,29 @@ pub struct NameStamp {
     pub path: u64,
 }
 
-/// A borrowed namespace. Neither the catalog nor the path is changed during resolution.
-#[derive(Clone, Copy, Debug)]
-pub struct NameResolver<'a> {
-    catalog: &'a Catalog,
-    path: &'a SearchPath,
-}
-
-impl std::ops::Deref for NameResolver<'_> {
-    type Target = Catalog;
-
-    fn deref(&self) -> &Catalog {
-        self.catalog
-    }
-}
-
-impl<'a> NameResolver<'a> {
-    #[must_use]
-    pub fn new(catalog: &'a Catalog, path: &'a SearchPath) -> Self {
-        Self { catalog, path }
-    }
-
-    /// Resolve against the session snapshot bound at statement entry.
-    #[must_use]
-    pub fn for_session(catalog: &'a Catalog, session: &'a brew_common::Session) -> Self {
-        Self::new(catalog, SearchPath::of(session))
-    }
-
+impl Catalog {
     /// Find the index before applying a schema change.
-    pub fn resolve_index(&self, parts: &[&str]) -> Result<Option<QualifiedName>> {
-        Ok(self.candidates(parts)?.into_iter().find(|candidate| self.index_in(candidate).is_some()))
+    pub fn resolve_index(
+        &self,
+        path: &SearchPath,
+        parts: &[&str],
+    ) -> Result<Option<QualifiedName>> {
+        Ok(self
+            .candidates(path, parts)?
+            .into_iter()
+            .find(|candidate| self.index_in(candidate).is_some()))
     }
 
     /// Cache identity includes both metadata and the validated search path.
     #[must_use]
-    pub fn naming(&self) -> NameStamp {
-        NameStamp { metadata: self.catalog.shape(), path: self.path.revision }
+    pub fn naming(&self, path: &SearchPath) -> NameStamp {
+        NameStamp { metadata: self.shape(), path: path.revision }
     }
 
     /// Direct inserts also depend on the generation of the target table.
     #[must_use]
-    pub fn insert_stamp(&self) -> NameStamp {
-        NameStamp { metadata: self.catalog.generation(), path: self.path.revision }
-    }
-
-    /// The catalog an unqualified name resolves in, which is the first entry of the search path's
-    /// when one is set.
-    #[must_use]
-    pub fn default_catalog(&self) -> &str {
-        match self.path.entries.first() {
-            Some(entry) if !entry.catalog.is_empty() => &entry.catalog,
-            _ => DEFAULT_CATALOG,
-        }
-    }
-
-    /// The schema an unqualified name resolves in, which is the first entry of the search path's
-    /// when one is set.
-    #[must_use]
-    pub fn default_schema(&self) -> &str {
-        self.path.entries.first().map_or(DEFAULT_SCHEMA, |entry| &entry.schema)
-    }
-
-    /// The search path the way `current_setting('search_path')` writes it, empty when none is set.
-    #[must_use]
-    pub fn search_path(&self) -> String {
-        SearchPath::text(&self.path.entries)
-    }
-
-    /// The schemas on the search path, which `current_schemas` lists. Only the ones that were set
-    /// unless `implicit` is, and then `temp.main` before them and the default database's `main`,
-    /// `system.main` and `system.pg_catalog` after them.
-    #[must_use]
-    pub fn search_schemas(&self, implicit: bool) -> Vec<String> {
-        let set = self.path.entries.iter().map(|entry| entry.schema.clone());
-        if !implicit {
-            return set.collect();
-        }
-        let mut schemas = vec!["main".to_string()];
-        schemas.extend(set);
-        schemas.extend(["main", "main", "pg_catalog"].map(String::from));
-        schemas
-    }
-
-    /// The whole search path as pairs of a database and a schema, in the order the pin walks it:
-    /// `temp.main`, the entries that were set, then `main` with no database, `system.main` and
-    /// `system.pg_catalog`. An entry written without a database has an empty one, and so does the
-    /// implicit `main`, which is how the pin holds them and what `in_search_path` compares.
-    #[must_use]
-    pub fn search_pairs(&self) -> Vec<(String, String)> {
-        let mut pairs = vec![("temp".to_string(), "main".to_string())];
-        pairs.extend(
-            self.path.entries.iter().map(|entry| (entry.catalog.clone(), entry.schema.clone())),
-        );
-        pairs.push((String::new(), "main".to_string()));
-        pairs.push(("system".to_string(), "main".to_string()));
-        pairs.push(("system".to_string(), "pg_catalog".to_string()));
-        pairs
+    pub fn insert_stamp(&self, path: &SearchPath) -> NameStamp {
+        NameStamp { metadata: self.generation(), path: path.revision }
     }
 
     /// Takes a `SET schema`, when `one` is set, or a `SET search_path`, with the pin's checks: each
@@ -2096,19 +1925,23 @@ impl<'a> NameResolver<'a> {
     ///
     /// For text the path cannot be read out of, for an entry that names nothing, and for a
     /// `SET schema` into `temp` or `system`.
-    pub fn validate_path(&self, text: &str, one: bool) -> Result<Vec<SearchEntry>> {
+    pub fn validate_path(
+        &self,
+        path: &SearchPath,
+        text: &str,
+        one: bool,
+    ) -> Result<Vec<SearchEntry>> {
         let set = if one { "SET schema" } else { "SET search_path" };
         let mut entries = if one {
             vec![crate::search::parse_one(text)?]
         } else {
             crate::search::parse_list(text)?
         };
-        let first =
-            self.path.entries.first().map(|entry| entry.catalog.clone()).unwrap_or_default();
+        let first = path.entries.first().map(|entry| entry.catalog.clone()).unwrap_or_default();
         for entry in &mut entries {
             let catalog =
-                if entry.catalog.is_empty() { self.default_catalog() } else { &entry.catalog };
-            if let Ok(schema) = self.catalog.schema(catalog, &entry.schema) {
+                if entry.catalog.is_empty() { path.default_catalog() } else { &entry.catalog };
+            if let Ok(schema) = self.schema(catalog, &entry.schema) {
                 entry.schema = schema.name.clone();
                 if entry.catalog.is_empty() {
                     entry.catalog.clone_from(&first);
@@ -2126,9 +1959,7 @@ impl<'a> NameResolver<'a> {
             // A schema only `system` has, which is `pg_catalog` or `information_schema`, is taken
             // as written, case and all, and points nowhere new: a bare name is still found in
             // `system` after the path, and one created there is refused, as on the pin.
-            if entry.catalog.is_empty()
-                && self.catalog.schema(SYSTEM_CATALOG, &entry.schema).is_ok()
-            {
+            if entry.catalog.is_empty() && self.schema(SYSTEM_CATALOG, &entry.schema).is_ok() {
                 continue;
             }
             return Err(Error::catalog(format!(
@@ -2149,16 +1980,6 @@ impl<'a> NameResolver<'a> {
         Ok(entries)
     }
 
-    /// Where a search path entry points, with the default database filled in.
-    fn searched(&self, entry: &SearchEntry) -> (String, String) {
-        let catalog = if entry.catalog.is_empty() {
-            DEFAULT_CATALOG.to_string()
-        } else {
-            entry.catalog.clone()
-        };
-        (catalog, entry.schema.clone())
-    }
-
     /// The database and the schema a written schema name means, for `CREATE SCHEMA` and `DROP
     /// SCHEMA`.
     ///
@@ -2169,10 +1990,10 @@ impl<'a> NameResolver<'a> {
     /// # Errors
     ///
     /// If a part that has to be a database is not one.
-    pub fn schema_name(&self, parts: &[&str]) -> Result<(String, String)> {
+    pub fn schema_name(&self, path: &SearchPath, parts: &[&str]) -> Result<(String, String)> {
         let not_one = |part: &str| Error::catalog(format!("\"{part}\" is not a catalog or schema"));
         match parts {
-            [schema] => Ok((self.default_catalog().to_string(), (*schema).to_string())),
+            [schema] => Ok((path.default_catalog().to_string(), (*schema).to_string())),
             [catalog, schema] => match self.database(catalog) {
                 Ok(database) => Ok((database.name.clone(), (*schema).to_string())),
                 Err(_) => Err(not_one(catalog)),
@@ -2189,7 +2010,7 @@ impl<'a> NameResolver<'a> {
     /// # Errors
     ///
     /// If the name has more than three parts or no sequence has it.
-    pub fn resolve_sequence(&self, parts: &[&str]) -> Result<QualifiedName> {
+    pub fn resolve_sequence(&self, path: &SearchPath, parts: &[&str]) -> Result<QualifiedName> {
         if parts.len() > 3 {
             return Err(Error::catalog(format!(
                 "Sequence with name \"{}\" does not exist because schema \"{}\" does not exist.",
@@ -2197,8 +2018,8 @@ impl<'a> NameResolver<'a> {
                 parts[..parts.len() - 1].join(".")
             )));
         }
-        for candidate in self.candidates(parts)? {
-            if let Ok(schema) = self.catalog.schema(&candidate.catalog, &candidate.schema)
+        for candidate in self.candidates(path, parts)? {
+            if let Ok(schema) = self.schema(&candidate.catalog, &candidate.schema)
                 && let Some(held) = schema
                     .sequences
                     .iter()
@@ -2216,12 +2037,12 @@ impl<'a> NameResolver<'a> {
     /// The made type a written name stands for, read the way a table name is read and the
     /// temporary schema first, and `None` when there is none.
     #[must_use]
-    pub fn resolve_type(&self, parts: &[&str]) -> Option<&'a UserType> {
+    pub fn resolve_type(&self, path: &SearchPath, parts: &[&str]) -> Option<&UserType> {
         if parts.is_empty() || parts.len() > 3 {
             return None;
         }
-        for candidate in self.candidates(parts).ok()? {
-            if let Ok(schema) = self.catalog.schema(&candidate.catalog, &candidate.schema) {
+        for candidate in self.candidates(path, parts).ok()? {
+            if let Ok(schema) = self.schema(&candidate.catalog, &candidate.schema) {
                 let found =
                     schema.types.iter().find(|held| same_name(&held.name.table, &candidate.table));
                 if found.is_some() {
@@ -2235,9 +2056,21 @@ impl<'a> NameResolver<'a> {
     /// The macro a written name calls, read the way a table name is read with the temporary schema
     /// first. `table` says which kind, and `None` takes either, the scalar one first.
     #[must_use]
-    pub fn resolve_macro(&self, parts: &[&str], table: Option<bool>) -> Option<&'a Macro> {
-        let candidates = self.candidates(parts).ok()?;
-        candidates.iter().find_map(|candidate| self.catalog.find_macro(candidate, table))
+    pub fn resolve_macro(
+        &self,
+        path: &SearchPath,
+        parts: &[&str],
+        table: Option<bool>,
+    ) -> Option<&Macro> {
+        let candidates = self.candidates(path, parts).ok()?;
+        candidates.iter().find_map(|candidate| self.find_macro(candidate, table))
+    }
+
+    /// Whether the visible scalar macro groups its input before expansion.
+    #[must_use]
+    pub fn aggregating_macro(&self, path: &SearchPath, parts: &[&str]) -> bool {
+        self.resolve_macro(path, parts, Some(false))
+            .is_some_and(|held| held.overloads.iter().any(|overload| overload.aggregating))
     }
 
     /// Turns the parts of a written name into the full name of a table or a view that exists.
@@ -2254,8 +2087,8 @@ impl<'a> NameResolver<'a> {
     /// # Errors
     ///
     /// If the name has no parts or more than three, or if it does not resolve to either.
-    pub fn resolve(&self, parts: &[&str]) -> Result<QualifiedName> {
-        self.resolve_as(parts, Entry::Table)
+    pub fn resolve(&self, path: &SearchPath, parts: &[&str]) -> Result<QualifiedName> {
+        self.resolve_as(path, parts, Entry::Table)
     }
 
     /// The same as [`Catalog::resolve`], except that a name which is not there is reported as a
@@ -2269,11 +2102,16 @@ impl<'a> NameResolver<'a> {
     /// # Errors
     ///
     /// If the name has no parts or more than three, or if it does not resolve to either.
-    pub fn resolve_as(&self, parts: &[&str], wanted: Entry) -> Result<QualifiedName> {
-        let candidates = self.candidates(parts)?;
+    pub fn resolve_as(
+        &self,
+        path: &SearchPath,
+        parts: &[&str],
+        wanted: Entry,
+    ) -> Result<QualifiedName> {
+        let candidates = self.candidates(path, parts)?;
         let mut first_error = None;
         for candidate in &candidates {
-            let held = match self.catalog.schema(&candidate.catalog, &candidate.schema) {
+            let held = match self.schema(&candidate.catalog, &candidate.schema) {
                 Ok(schema) => schema.kind(&candidate.table),
                 // The first reading is the preferred one, so its complaint is the one that names
                 // the piece the writer most likely meant and got wrong. A read of a table in a
@@ -2310,11 +2148,11 @@ impl<'a> NameResolver<'a> {
     /// # Errors
     ///
     /// If the name has no parts or more than three, or if the schema it names is missing.
-    pub fn resolve_for_create(&self, parts: &[&str]) -> Result<QualifiedName> {
-        let candidates = self.written(parts)?;
+    pub fn resolve_for_create(&self, path: &SearchPath, parts: &[&str]) -> Result<QualifiedName> {
+        let candidates = self.written(path, parts)?;
         let mut first_error = None;
         for candidate in &candidates {
-            match self.catalog.schema(&candidate.catalog, &candidate.schema) {
+            match self.schema(&candidate.catalog, &candidate.schema) {
                 Ok(_) if same_name(&candidate.catalog, TEMP_CATALOG) => {
                     // A create that names `temp` out loud is a create of a temporary table written
                     // the long way, and upstream refuses it from the parser rather than making one.
@@ -2348,8 +2186,8 @@ impl<'a> NameResolver<'a> {
     /// `SELECT` that follows reads the temporary one. The catalog a bare `CREATE` writes into is
     /// still the default one, so the two directions genuinely differ and the pin differs the same
     /// way.
-    fn candidates(&self, parts: &[&str]) -> Result<Vec<QualifiedName>> {
-        let mut readings = self.written(parts)?;
+    fn candidates(&self, path: &SearchPath, parts: &[&str]) -> Result<Vec<QualifiedName>> {
+        let mut readings = self.written(path, parts)?;
         // Only a name that did not say which database it meant can land in `temp`, so a one part
         // name gets the temporary schema in front and a two part name gets it as another schema to
         // try. A three part name said the database out loud and is left alone.
@@ -2368,19 +2206,15 @@ impl<'a> NameResolver<'a> {
     /// scope, so the list a create resolves against is the one that existed before `temp` held
     /// anything. `CREATE TEMPORARY` does not come through here at all; it has
     /// [`Catalog::resolve_for_create_temporary`].
-    fn written(&self, parts: &[&str]) -> Result<Vec<QualifiedName>> {
+    fn written(&self, path: &SearchPath, parts: &[&str]) -> Result<Vec<QualifiedName>> {
         match parts {
             [table] => {
                 // The pin's order: the path, then the default database's `main`, then the two
                 // schemas of `system`.
-                let mut readings: Vec<QualifiedName> = self
-                    .path
+                let mut readings: Vec<QualifiedName> = path
                     .entries
                     .iter()
-                    .map(|entry| {
-                        let (catalog, schema) = self.searched(entry);
-                        QualifiedName::new(catalog, schema, *table)
-                    })
+                    .map(|entry| QualifiedName::new(entry.database(), &entry.schema, *table))
                     .collect();
                 readings.push(QualifiedName::new(DEFAULT_CATALOG, DEFAULT_SCHEMA, *table));
                 readings.push(QualifiedName::new(SYSTEM_CATALOG, DEFAULT_SCHEMA, *table));
@@ -2390,14 +2224,13 @@ impl<'a> NameResolver<'a> {
             [first, table] => {
                 // A database named on its own is read in the schema the path has for it, and in
                 // its `main` when the path has none.
-                let schema = self
-                    .path
+                let schema = path
                     .entries
                     .iter()
-                    .find(|entry| same_name(&self.searched(entry).0, first))
+                    .find(|entry| same_name(entry.database(), first))
                     .map_or(DEFAULT_SCHEMA, |entry| entry.schema.as_str());
-                let mut readings = vec![QualifiedName::new(self.default_catalog(), *first, *table)];
-                if !same_name(self.default_catalog(), DEFAULT_CATALOG) {
+                let mut readings = vec![QualifiedName::new(path.default_catalog(), *first, *table)];
+                if !same_name(path.default_catalog(), DEFAULT_CATALOG) {
                     readings.push(QualifiedName::new(DEFAULT_CATALOG, *first, *table));
                 }
                 readings.push(QualifiedName::new(*first, schema, *table));
@@ -2518,10 +2351,28 @@ mod tests {
     }
 
     #[test]
+    fn two_paths_share_metadata_and_choose_different_create_targets() {
+        let mut catalog = Catalog::new();
+        catalog.create_schema("memory", "reports").expect("reports schema");
+        let path = SearchPath {
+            entries: catalog
+                .validate_path(&SearchPath::EMPTY, "reports", true)
+                .expect("valid path"),
+            revision: 1,
+        };
+        let before = catalog.naming(&SearchPath::EMPTY);
+        let target = |path| catalog.resolve_for_create(path, &["hits"]).expect("target").schema;
+        assert_eq!(target(&path), "reports");
+        assert_eq!(target(&SearchPath::EMPTY), "main");
+        assert_eq!(catalog.naming(&path).metadata, before.metadata);
+        assert_ne!(catalog.naming(&path).path, before.path);
+        assert_eq!(catalog.naming(&SearchPath::EMPTY), before);
+    }
+
+    #[test]
     fn a_fresh_catalog_has_the_in_memory_database_in_it() {
         let catalog = Catalog::new();
-        assert_eq!(catalog.resolver().default_catalog(), "memory");
-        assert_eq!(catalog.resolver().default_schema(), "main");
+        assert_eq!(catalog.base_catalog(), "memory");
         // Three databases and five schemas, which is the pin's count from a session that has
         // attached nothing, and no tables, because everything the engine ships with is a view.
         assert_eq!(catalog.databases().len(), 3);
@@ -2554,10 +2405,14 @@ mod tests {
     #[test]
     fn a_name_the_engine_owns_is_found_without_being_written_out() {
         let catalog = Catalog::new();
-        let found = catalog.resolve(&["duckdb_views"]).expect("a wrapper in system.main");
+        let found = catalog
+            .resolve(&SearchPath::EMPTY, &["duckdb_views"])
+            .expect("a wrapper in system.main");
         assert_eq!(found.catalog, "system");
         assert_eq!(found.schema, "main");
-        let found = catalog.resolve(&["information_schema", "tables"]).expect("a standard view");
+        let found = catalog
+            .resolve(&SearchPath::EMPTY, &["information_schema", "tables"])
+            .expect("a standard view");
         assert_eq!(found.catalog, "system");
         assert_eq!(found.schema, "information_schema");
     }
@@ -2569,10 +2424,14 @@ mod tests {
         for parts in
             [vec!["information_schema", "x"], vec!["pg_catalog", "x"], vec!["system", "main", "x"]]
         {
-            let error = catalog.resolve_for_create(&parts).expect_err("the system catalog");
+            let error = catalog
+                .resolve_for_create(&SearchPath::EMPTY, &parts)
+                .expect_err("the system catalog");
             assert_eq!(error.message(), "Cannot create entry in system catalog", "{parts:?}");
         }
-        let error = catalog.resolve_for_create(&["temp", "main", "x"]).expect_err("the temp one");
+        let error = catalog
+            .resolve_for_create(&SearchPath::EMPTY, &["temp", "main", "x"])
+            .expect_err("the temp one");
         assert!(error.message().contains("Only TEMPORARY table names"), "{error}");
         let error = catalog.create_schema("system", "s").expect_err("a schema in system");
         assert_eq!(error.message(), "Cannot create schema in system catalog");
@@ -2582,7 +2441,9 @@ mod tests {
     #[test]
     fn a_view_the_engine_owns_cannot_be_dropped() {
         let mut catalog = Catalog::new();
-        let name = catalog.resolve(&["duckdb_views"]).expect("a wrapper in system.main");
+        let name = catalog
+            .resolve(&SearchPath::EMPTY, &["duckdb_views"])
+            .expect("a wrapper in system.main");
         let error = catalog.drop_view(&name).expect_err("an internal entry");
         assert_eq!(error.message(), "Cannot drop internal catalog entry \"duckdb_views\"!");
     }
@@ -2613,14 +2474,18 @@ mod tests {
     #[test]
     fn an_unqualified_name_resolves_in_the_default_schema() {
         let catalog = with_hits();
-        let name = catalog.resolve(&["HITS"]).expect("the table exists whatever the case");
+        let name = catalog
+            .resolve(&SearchPath::EMPTY, &["HITS"])
+            .expect("the table exists whatever the case");
         assert_eq!(name.to_string(), "memory.main.hits");
     }
 
     #[test]
     fn a_three_part_name_resolves_to_itself() {
         let catalog = with_hits();
-        let name = catalog.resolve(&["memory", "main", "hits"]).expect("the full name");
+        let name = catalog
+            .resolve(&SearchPath::EMPTY, &["memory", "main", "hits"])
+            .expect("the full name");
         assert_eq!(name.to_string(), "memory.main.hits");
     }
 
@@ -2638,25 +2503,31 @@ mod tests {
             )
             .expect("a table in it");
 
-        let by_schema = catalog.resolve(&["reporting", "hits"]).expect("the reporting one");
+        let by_schema =
+            catalog.resolve(&SearchPath::EMPTY, &["reporting", "hits"]).expect("the reporting one");
         assert_eq!(by_schema.to_string(), "memory.reporting.hits");
 
-        let by_catalog = catalog.resolve(&["memory", "hits"]).expect("the default schema one");
+        let by_catalog = catalog
+            .resolve(&SearchPath::EMPTY, &["memory", "hits"])
+            .expect("the default schema one");
         assert_eq!(by_catalog.to_string(), "memory.main.hits");
     }
 
     #[test]
     fn a_table_that_is_not_there_says_so_the_way_duckdb_does() {
         let catalog = with_hits();
-        let error = catalog.resolve(&["nope"]).expect_err("there is no table called nope");
+        let error = catalog
+            .resolve(&SearchPath::EMPTY, &["nope"])
+            .expect_err("there is no table called nope");
         assert_eq!(error.to_string(), "Catalog Error: Table with name nope does not exist!");
     }
 
     #[test]
     fn a_schema_that_is_not_there_says_which_schema() {
         let catalog = with_hits();
-        let error =
-            catalog.resolve(&["memory", "nope", "hits"]).expect_err("there is no schema nope");
+        let error = catalog
+            .resolve(&SearchPath::EMPTY, &["memory", "nope", "hits"])
+            .expect_err("there is no schema nope");
         assert_eq!(
             error.to_string(),
             "Catalog Error: Table with name \"nope.hits\" does not exist because schema \"nope\" does not exist."
@@ -2678,19 +2549,24 @@ mod tests {
     #[test]
     fn a_dropped_table_is_gone() {
         let mut catalog = with_hits();
-        let name = catalog.resolve(&["hits"]).expect("it is there");
+        let name = catalog.resolve(&SearchPath::EMPTY, &["hits"]).expect("it is there");
         catalog.drop_table(&name).expect("dropping it works");
-        assert!(catalog.resolve(&["hits"]).is_err(), "it is not there any more");
+        assert!(
+            catalog.resolve(&SearchPath::EMPTY, &["hits"]).is_err(),
+            "it is not there any more"
+        );
         assert!(catalog.drop_table(&name).is_err(), "dropping it twice does not");
     }
 
     #[test]
     fn a_name_for_a_create_does_not_have_to_exist_yet() {
         let catalog = Catalog::new();
-        let name = catalog.resolve_for_create(&["new_table"]).expect("the default schema is there");
+        let name = catalog
+            .resolve_for_create(&SearchPath::EMPTY, &["new_table"])
+            .expect("the default schema is there");
         assert_eq!(name.to_string(), "memory.main.new_table");
         assert!(
-            catalog.resolve_for_create(&["nope", "new_table"]).is_err(),
+            catalog.resolve_for_create(&SearchPath::EMPTY, &["nope", "new_table"]).is_err(),
             "a schema that is not there is still an error"
         );
     }
@@ -2698,7 +2574,8 @@ mod tests {
     #[test]
     fn a_name_of_four_parts_is_not_a_table_name() {
         let catalog = Catalog::new();
-        let error = catalog.resolve(&["a", "b", "c", "d"]).expect_err("four parts");
+        let error =
+            catalog.resolve(&SearchPath::EMPTY, &["a", "b", "c", "d"]).expect_err("four parts");
         assert!(error.message().contains("4 parts"), "{error}");
     }
 
@@ -2719,7 +2596,8 @@ mod tests {
     #[test]
     fn a_view_resolves_the_way_a_table_does() {
         let catalog = with_view();
-        let name = catalog.resolve(&["RECENT"]).expect("the view, whatever the case");
+        let name =
+            catalog.resolve(&SearchPath::EMPTY, &["RECENT"]).expect("the view, whatever the case");
         assert_eq!(name.to_string(), "memory.main.recent");
         assert_eq!(catalog.entry(&name).expect("it is there"), Entry::View);
         assert_eq!(catalog.view(&name).expect("the body").sql(), "SELECT * FROM hits");
@@ -2751,20 +2629,20 @@ mod tests {
     #[test]
     fn dropping_one_as_the_other_names_both_types() {
         let mut catalog = with_view();
-        let view = catalog.resolve(&["recent"]).expect("the view");
+        let view = catalog.resolve(&SearchPath::EMPTY, &["recent"]).expect("the view");
         let error = catalog.drop_table(&view).expect_err("it is a view");
         assert_eq!(
             error.to_string(),
             "Catalog Error: Existing object \"recent\" is of type View, trying to drop type Table"
         );
-        let table = catalog.resolve(&["hits"]).expect("the table");
+        let table = catalog.resolve(&SearchPath::EMPTY, &["hits"]).expect("the table");
         let error = catalog.drop_view(&table).expect_err("it is a table");
         assert_eq!(
             error.to_string(),
             "Catalog Error: Existing object \"hits\" is of type Table, trying to drop type View"
         );
         catalog.drop_view(&view).expect("dropping it as what it is");
-        assert!(catalog.resolve(&["recent"]).is_err(), "it is gone");
+        assert!(catalog.resolve(&SearchPath::EMPTY, &["recent"]).is_err(), "it is gone");
     }
 
     #[test]
@@ -2778,7 +2656,8 @@ mod tests {
             )
             .expect("a table of the same name in it");
         assert_eq!(catalog.tables().count(), 2);
-        let name = catalog.resolve(&["other", "main", "hits"]).expect("the other one");
+        let name =
+            catalog.resolve(&SearchPath::EMPTY, &["other", "main", "hits"]).expect("the other one");
         assert_eq!(name.catalog, "other");
         assert!(catalog.attach("OTHER").is_err(), "attaching it twice does not work");
     }
@@ -2828,7 +2707,10 @@ mod tests {
                 vec![Field::new("n", LogicalType::Integer)],
             )
             .expect("a stored table");
-        assert_eq!(catalog.resolve(&["t"]).expect("the stored one").catalog, "memory");
+        assert_eq!(
+            catalog.resolve(&SearchPath::EMPTY, &["t"]).expect("the stored one").catalog,
+            "memory"
+        );
 
         catalog
             .create_table(
@@ -2836,19 +2718,28 @@ mod tests {
                 vec![Field::new("n", LogicalType::Integer)],
             )
             .expect("a temporary table");
-        assert_eq!(catalog.resolve(&["t"]).expect("the temporary one").catalog, "temp");
         assert_eq!(
-            catalog.resolve(&["main", "t"]).expect("still the temporary one").catalog,
+            catalog.resolve(&SearchPath::EMPTY, &["t"]).expect("the temporary one").catalog,
             "temp"
         );
         assert_eq!(
-            catalog.resolve(&["memory", "main", "t"]).expect("the stored one").catalog,
+            catalog
+                .resolve(&SearchPath::EMPTY, &["main", "t"])
+                .expect("still the temporary one")
+                .catalog,
+            "temp"
+        );
+        assert_eq!(
+            catalog
+                .resolve(&SearchPath::EMPTY, &["memory", "main", "t"])
+                .expect("the stored one")
+                .catalog,
             "memory"
         );
 
         // The create still writes into `memory`, which is the direction that does not follow the
         // read, and both tables exist at once.
-        let name = catalog.resolve_for_create(&["t"]).expect("a create name");
+        let name = catalog.resolve_for_create(&SearchPath::EMPTY, &["t"]).expect("a create name");
         assert_eq!(name.catalog, "memory");
         assert_eq!(catalog.tables().count(), 2);
         assert_eq!(catalog.stored_tables().count(), 1);
@@ -2866,7 +2757,10 @@ mod tests {
         catalog.drop_table(&name).expect("a person wrote it and a person drops it");
         assert_eq!(catalog.tables().count(), 0);
 
-        let system = catalog.resolve(&["duckdb_tables"]).expect("a system table").clone();
+        let system = catalog
+            .resolve(&SearchPath::EMPTY, &["duckdb_tables"])
+            .expect("a system table")
+            .clone();
         assert!(catalog.drop_table(&system).is_err(), "the engine's own stays");
     }
 
@@ -2888,7 +2782,7 @@ mod tests {
             )
             .expect("a table");
         seen.push(catalog.generation());
-        let name = catalog.resolve(&["hits"]).expect("the table");
+        let name = catalog.resolve(&SearchPath::EMPTY, &["hits"]).expect("the table");
         let _ = catalog.table_mut(&name).expect("it is there");
         seen.push(catalog.generation());
         catalog
@@ -2901,7 +2795,9 @@ mod tests {
             ))
             .expect("a view");
         seen.push(catalog.generation());
-        catalog.drop_view(&catalog.resolve(&["recent"]).expect("the view").clone()).expect("gone");
+        catalog
+            .drop_view(&catalog.resolve(&SearchPath::EMPTY, &["recent"]).expect("the view").clone())
+            .expect("gone");
         seen.push(catalog.generation());
         catalog.drop_table(&name).expect("gone too");
         seen.push(catalog.generation());
@@ -2918,7 +2814,7 @@ mod tests {
         // catalog plan from the same counts.
         let before = catalog.generation();
         assert_eq!(catalog.tables().count(), 0);
-        assert_eq!(catalog.resolver().default_schema(), "main");
+        assert!(catalog.resolve(&SearchPath::EMPTY, &["missing"]).is_err());
         assert_eq!(catalog.generation(), before);
     }
 }

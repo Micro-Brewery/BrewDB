@@ -608,7 +608,7 @@ impl SchemaEntry for SchemaHandle {
             EntryKind::Sequence => guard.drop_sequence(&qname, false),
             EntryKind::Macro => guard.drop_macro(&qname, None),
             EntryKind::Index => {
-                guard.drop_index(&[&self.database_name, &self.schema_name, name], if_exists)?;
+                guard.drop_index(&qname, if_exists)?;
                 Ok(())
             }
             EntryKind::Type | EntryKind::Function => {

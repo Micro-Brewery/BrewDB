@@ -126,11 +126,8 @@ pub(crate) fn options<'a>(
             && let Some(connection) = connection
         {
             let state = connection.read();
-            let names = brew_catalog::NameResolver::new(
-                &state.catalog,
-                inherited.get(brew_catalog::search::SEARCH_PATH)?,
-            );
-            crate::settings::write_search(names, &mut layer, one, Some(&value))?;
+            let path = inherited.get(brew_catalog::search::SEARCH_PATH)?;
+            crate::settings::write_search(&state.catalog, path, &mut layer, one, Some(&value))?;
         } else {
             write_value(&inherited, &mut layer, key, Some(&value))?;
         }
@@ -267,7 +264,7 @@ mod tests {
         let stamp = || {
             let snapshot = db.shared.entry_snapshot();
             let state = db.shared.read();
-            snapshot.names(&state.catalog).naming()
+            state.catalog.naming(snapshot.search())
         };
         let before = stamp();
         db.execute("set threads = 2").unwrap();

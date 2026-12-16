@@ -46,7 +46,8 @@ impl Binder<'_> {
         let called = parts.last()?;
         // The JSON set functions of PostgreSQL have the names of table functions of DuckDB.
         let duckdb = self.table_functions.contains(called) && JsonSet::of(called).is_none();
-        if duckdb || self.catalog().resolve_macro(&parts, Some(true)).is_some() {
+        if duckdb || self.catalog().resolve_macro(self.search_path(), &parts, Some(true)).is_some()
+        {
             return None;
         }
         Some(call)

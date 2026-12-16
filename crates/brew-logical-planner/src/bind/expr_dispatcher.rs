@@ -358,7 +358,7 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             if binder.catalog().macros().next().is_some()
                 && binder
                     .catalog()
-                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), None)
+                    .resolve_macro(binder.search_path(), &ast.name(name).collect::<Vec<_>>(), None)
                     .is_some()
             {
                 let modified =
@@ -423,7 +423,11 @@ impl ParsedExprVisitor for ExprBindVisitor<'_, '_, '_> {
             if binder.catalog().macros().next().is_some()
                 && binder
                     .catalog()
-                    .resolve_macro(&ast.name(name).collect::<Vec<_>>(), Some(false))
+                    .resolve_macro(
+                        binder.search_path(),
+                        &ast.name(name).collect::<Vec<_>>(),
+                        Some(false),
+                    )
                     .is_some()
             {
                 let written = ast.name(name).last().unwrap_or_default().to_string();

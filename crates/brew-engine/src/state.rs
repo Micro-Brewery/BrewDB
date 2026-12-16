@@ -534,8 +534,7 @@ impl DatabaseState {
         name: &str,
         path: &brew_catalog::SearchPath,
     ) -> Result<CatalogDatabase> {
-        let active =
-            brew_catalog::NameResolver::new(&self.catalog, path).default_catalog().to_owned();
+        let active = path.default_catalog().to_owned();
         let gone = self.catalog.detach_from(name, &active)?;
         for schema in gone.schemas() {
             for table in schema.tables() {
@@ -675,8 +674,8 @@ impl DatabaseState {
     ///
     /// # Errors
     /// Returns a catalog error if no index matches and `!quiet`.
-    pub(crate) fn drop_index(&mut self, parts: &[&str], quiet: bool) -> Result<bool> {
-        let Some(oid) = self.catalog.drop_index_returning(parts, quiet)? else {
+    pub(crate) fn drop_index(&mut self, name: &QualifiedName, quiet: bool) -> Result<bool> {
+        let Some(oid) = self.catalog.drop_index_returning(name, quiet)? else {
             return Ok(false);
         };
         let meta = self.catalog.table_by_oid(oid).expect("table exists after drop_index_returning");

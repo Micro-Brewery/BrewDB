@@ -64,7 +64,8 @@ fn loaded(tag: &str, declare: Option<Clustering>) -> (Database, std::path::PathB
     database.execute(&format!("CREATE TABLE lineitem {SHAPE}")).expect("creates");
     if let Some(clustering) = declare {
         database.with_catalog_mut(|catalog| {
-            let table = catalog.resolve(&["lineitem"]).expect("resolves");
+            let table =
+                catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["lineitem"]).expect("resolves");
             catalog
                 .table_mut(&table)
                 .expect("the table is there")
@@ -370,7 +371,8 @@ fn a_clustering_declared_through_the_setting_reaches_the_file_and_survives_a_reo
     // what a table is declared to be and what it happens to be.
     assert!(
         reopened.with_catalog_mut(|catalog| {
-            let table = catalog.resolve(&["lineitem"]).expect("resolves");
+            let table =
+                catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["lineitem"]).expect("resolves");
             catalog.table(&table).expect("the table is there").clustering().is_some()
         }),
         "the declaration is on the table before the reset"
@@ -379,7 +381,8 @@ fn a_clustering_declared_through_the_setting_reaches_the_file_and_survives_a_reo
     assert_eq!(reopened.setting("cluster_by").expect("a setting"), "");
     assert!(
         reopened.with_catalog_mut(|catalog| {
-            let table = catalog.resolve(&["lineitem"]).expect("resolves");
+            let table =
+                catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["lineitem"]).expect("resolves");
             catalog.table(&table).expect("the table is there").clustering().is_none()
         }),
         "and off it afterwards"

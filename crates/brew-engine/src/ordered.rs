@@ -92,11 +92,9 @@ impl Orders {
         // A parent dropped since the declaration orders nothing, and neither does a chain of
         // parents that comes back round on itself, which the setting cannot stop since each step
         // of it is a separate entry.
-        let Ok(parent_name) =
-            state.catalog.resolve(&[name.catalog.as_str(), name.schema.as_str(), parent.table()])
-        else {
-            return Ok(None);
-        };
+        let qualified = QualifiedName::new(&name.catalog, &name.schema, parent.table());
+        let Ok(meta) = state.catalog.table(&qualified) else { return Ok(None) };
+        let parent_name = meta.name().clone();
         if depth > 8 {
             return Ok(None);
         }

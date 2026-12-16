@@ -260,11 +260,13 @@ impl Database {
     ) -> Result<brew_expr::function::FunctionId> {
         let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
-        let names = snapshot.names(&state.catalog);
-        if std::iter::once(&descriptor.name)
-            .chain(&descriptor.aliases)
-            .any(|name| brew_logical_planner::bind::registration_name_conflict(name, &names))
-        {
+        if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
+            brew_logical_planner::bind::registration_name_conflict(
+                name,
+                &state.catalog,
+                snapshot.search(),
+            )
+        }) {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
             ));
@@ -292,10 +294,11 @@ impl Database {
         // Keep the extension alive until both guards drop. On a name conflict its
         // destructor may call back into the database to inspect other functions.
         let registration = brew_functions::table::TableRegistration::new(Arc::clone(&function))?;
+        let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
-                || state.catalog.resolve_macro(&[name], Some(true)).is_some()
+                || state.catalog.resolve_macro(snapshot.search(), &[name], Some(true)).is_some()
             {
                 return Err(brew_common::Error::binder(format!(
                     "table function registration conflict for {name}"

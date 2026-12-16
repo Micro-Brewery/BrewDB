@@ -8,7 +8,6 @@
 //! is. Both take a bare name as the string it spells, which is what lets a macro hand
 //! `query_table` its parameter.
 
-use crate::bind::host::parse_sql_with_case;
 use crate::plan::NodeRef;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::ast::{self, LiteralKind};
@@ -79,7 +78,7 @@ impl Binder<'_> {
         } else {
             query_text(&values, &spelled)?
         };
-        let parsed = parse_sql_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = self.request.parse(&text)?;
         let query = match parsed.statements[..] {
             [ast::Statement::Query(query)] => query,
             _ => return Err(Error::parser("Expected a single SELECT statement")),

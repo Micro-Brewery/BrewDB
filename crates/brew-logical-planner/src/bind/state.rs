@@ -128,7 +128,9 @@ impl Binder<'_> {
                         "{TO_STATE}: the signature cannot contain NULL values"
                     )));
                 }
-                Value::Varchar(text) => crate::bind::statement::read_type(self.catalog(), text)?,
+                Value::Varchar(text) => {
+                    crate::bind::statement::read_type(self.catalog(), self.search_path(), text)?
+                }
                 _ => {
                     return Err(Error::binder(format!(
                         "{TO_STATE}: the signature must be a list of types"

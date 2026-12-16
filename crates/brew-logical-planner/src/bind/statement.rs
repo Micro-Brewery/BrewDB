@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case};
+use crate::bind::host::parse_sql as parse_ast;
 use crate::plan as logical;
 use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 use brew_catalog::{Catalog, Entry, QualifiedName, duplicate_check, same_name};
@@ -28,7 +28,7 @@ use brew_parser::{NONE, deparse};
 
 use crate::bind::binder::{Binder, missing_relation};
 use crate::bind::copy::CopyTo;
-use crate::bind::parameters::{BindingContext, Parameters, Placeholders};
+use crate::bind::parameters::{Parameters, Placeholders};
 
 /// One statement, bound.
 ///
@@ -452,11 +452,12 @@ enum RowClause {
 /// a window function is found first, because PostgreSQL transforms the arguments before the call.
 fn per_row(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
+    req: &BindRequest<'_>,
     exprs: &[ast::ExprRef],
     clause: RowClause,
 ) -> Result<()> {
-    let user = |name: &str| catalog.aggregating_macro(name);
+    let user =
+        |name| crate::bind::macros::aggregating_call(req.catalog, req.search_path(), ast, name);
     for &expr in exprs {
         let aggregate = crate::bind::expr::first_aggregate(ast, expr, &user);
         let window = crate::bind::expr::first_window(ast, expr);
@@ -508,19 +509,18 @@ fn per_row(
 /// `INSERT` or an `UPDATE` returns, and refuses the name as a column the table does not have.
 fn returning(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &BindRequest<'_>,
     query: Option<ast::QueryRef>,
     rowid: bool,
 ) -> Result<Option<(Box<Plan>, Vec<Field>)>> {
+    let parameters = req.parameters;
     let Some(query) = query else { return Ok(None) };
     if let ast::QueryBody::Select(select) = ast.query(query).body {
         let items = ast.target_list(ast.select(select).targets);
         let exprs: Vec<ast::ExprRef> = items.iter().map(|item| item.expr).collect();
-        per_row(ast, catalog, &exprs, RowClause::Returning)?;
+        per_row(ast, req, &exprs, RowClause::Returning)?;
     }
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     binder.unnumbered = !rowid;
     let (root, scope) = binder.bind_query(ast, query)?;
     if let Some(placeholders) = parameters.placeholders() {
@@ -590,10 +590,10 @@ pub fn bind_statement_functions(
     functions: brew_functions::common::FunctionView,
     outlined: bool,
 ) -> Result<Bound> {
-    let context = BindingContext::new(parameters, functions);
-    bind_one_context(ast, catalog, &context, session, outlined)
+    let mut req = BindRequest::new(catalog, parameters, session, functions, outlined);
+    bind_one_context(ast, &mut req)
 }
-pub(crate) fn bind_one(
+fn bind_one(
     ast: &Ast,
     catalog: &Catalog,
     parameters: &Parameters,
@@ -614,36 +614,105 @@ pub(crate) fn bind_one(
 #[derive(Debug, Clone, Copy)]
 pub struct BindDispatchContext;
 
-/// Borrowed per-statement binding inputs passed into each `ScopedStatementHandler`.
-#[derive(Debug)]
+/// Inputs selected once for one statement. The host supplies services, while each
+/// binder created from the request owns its scopes and the plan under construction.
+#[derive(Debug, Clone)]
 pub struct BindRequest<'a> {
     /// Catalog snapshot against which names are resolved.
-    pub catalog: &'a brew_catalog::NameResolver<'a>,
-    /// Parameter values, placeholder tracker, and function snapshot.
-    pub(crate) parameters: &'a BindingContext<'a>,
+    pub catalog: &'a Catalog,
     /// Active session semantics and settings.
     pub session: &'a Session,
     /// Whether Parquet scans may bind from file outlines before mirrors are built.
     pub outlined: bool,
+    pub(super) parameters: &'a Parameters,
+    pub(super) functions: Option<brew_functions::common::FunctionView>,
+    pub(super) replacement_scans: Vec<std::sync::Arc<dyn brew_functions::table::ReplacementScan>>,
+    pub(super) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
+    pub(super) host: Option<&'a dyn crate::bind::BindContext>,
 }
 
 impl<'a> BindRequest<'a> {
+    pub(crate) fn new(
+        catalog: &'a Catalog,
+        parameters: &'a Parameters,
+        session: &'a Session,
+        functions: impl Into<Option<brew_functions::common::FunctionView>>,
+        outlined: bool,
+    ) -> Self {
+        Self {
+            catalog,
+            parameters,
+            session,
+            functions: functions.into(),
+            outlined,
+            replacement_scans: Vec::new(),
+            expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
+            host: None,
+        }
+    }
+
+    pub(crate) fn from_host(
+        host: &'a dyn crate::bind::BindContext,
+        parameters: &'a Parameters,
+    ) -> Self {
+        Self {
+            catalog: host.catalog(),
+            parameters,
+            session: host.session(),
+            functions: Some(host.functions()),
+            outlined: host.outlined(),
+            replacement_scans: host.replacement_scans(),
+            expr_dispatcher: host.expr_dispatcher(),
+            host: Some(host),
+        }
+    }
+
+    pub(super) fn with_parameters<'b>(&'b self, parameters: &'b Parameters) -> BindRequest<'b> {
+        BindRequest { parameters, ..self.clone() }
+    }
+
+    /// Validate a stored body without recording its parameters in the outer plan.
+    pub(super) fn bind_nested(&self, ast: &Ast, parameters: &Parameters) -> Result<Bound> {
+        let mut nested = self.with_parameters(parameters);
+        nested.outlined = false;
+        bind_one_context(ast, &mut nested)
+    }
+
+    pub(super) fn dialect(&self) -> &dyn brew_parser::dialect::SqlDialect {
+        match self.host {
+            Some(host) => host.dialect(),
+            None => super::host::default_dialect(),
+        }
+    }
+
+    pub(super) fn parse(&self, sql: &str) -> Result<Ast> {
+        let case = self.session.semantics().identifier_case();
+        Ok(self.dialect().parse_with_case(sql, brew_parser::dialect::ParseMode::Strict, case)?.ast)
+    }
+
+    /// Search path of the statement's session snapshot.
+    #[must_use]
+    pub fn search_path(&self) -> &'a brew_catalog::SearchPath {
+        brew_catalog::SearchPath::of(self.session)
+    }
+
     /// Returns the statement's bound parameter values.
     #[must_use]
     pub fn parameters(&self) -> &'a Parameters {
-        self.parameters.parameters
+        self.parameters
     }
 
     /// Returns the immutable function snapshot attached to this binding request.
     #[must_use]
-    pub fn functions(&self) -> &'a brew_functions::common::FunctionView {
-        &self.parameters.functions
+    pub fn functions(&self) -> &brew_functions::common::FunctionView {
+        static EMPTY: OnceLock<brew_functions::common::FunctionView> = OnceLock::new();
+        self.functions.as_ref().unwrap_or_else(|| EMPTY.get_or_init(Default::default))
     }
 
     /// Returns the immutable table-function snapshot attached to this binding request.
     #[must_use]
-    pub fn table_functions(&self) -> &'a brew_functions::table::TableFunctionView {
-        self.parameters.functions.tables()
+    pub fn table_functions(&self) -> &brew_functions::table::TableFunctionView {
+        self.functions().tables()
     }
 }
 
@@ -689,11 +758,10 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let req = &mut *self.req;
             let ast = &stmt.ast;
             let query = stmt.query;
-            if let Some(call) = call(ast, req.catalog, req.parameters, req.session, query)? {
+            if let Some(call) = call(ast, req, query)? {
                 return Ok(Bound::Call(call));
             }
-            let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
-            binder.outlined = req.outlined;
+            let mut binder = Binder::from_request(req);
             let (root, scope) = binder.bind_query(ast, query)?;
             if let Some(placeholders) = req.parameters.placeholders() {
                 placeholders.answer(scope.fields());
@@ -715,27 +783,16 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
     }
 
     fn visit_create_table(&mut self, stmt: &CreateTableStatement) {
-        self.result = Some(create_table(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.create_table,
-        ));
+        self.result = Some(create_table(&stmt.ast, self.req, stmt.create_table));
     }
 
     fn visit_create_view(&mut self, stmt: &CreateViewStatement) {
-        self.result = Some(create_view(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.create_view,
-        ));
+        self.result = Some(create_view(&stmt.ast, self.req, stmt.create_view));
     }
 
     fn visit_drop(&mut self, stmt: &DropStatement) {
-        self.result = Some(drop_table(&stmt.ast, self.req.catalog, stmt.drop_table));
+        self.result =
+            Some(drop_table(&stmt.ast, self.req.catalog, self.req.search_path(), stmt.drop_table));
     }
 
     fn visit_schema(&mut self, stmt: &SchemaStatement) {
@@ -746,7 +803,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 return Err(Error::binder("Temporary schemas are not supported"));
             }
             let parts: Vec<&str> = ast.name(written.name).collect();
-            let (catalog, name) = self.req.catalog.schema_name(&parts)?;
+            let (catalog, name) = self.req.catalog.schema_name(self.req.search_path(), &parts)?;
             Ok(Bound::Schema(SchemaChange {
                 catalog,
                 name,
@@ -768,7 +825,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let mut owner = None;
             let mut missing = None;
             let name = if written.drop || alter {
-                match req.catalog.resolve_sequence(&parts) {
+                match req.catalog.resolve_sequence(req.search_path(), &parts) {
                     Ok(name) => Some(name),
                     Err(_) if written.quiet => {
                         missing = written.drop.then(|| parts.join("."));
@@ -779,7 +836,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             } else if written.temporary {
                 Some(req.catalog.resolve_for_create_temporary(&parts)?)
             } else {
-                Some(req.catalog.resolve_for_create(&parts)?)
+                Some(req.catalog.resolve_for_create(req.search_path(), &parts)?)
             };
             if alter && name.is_some() {
                 let mut parts: Vec<&str> = ast.name(written.owner).collect();
@@ -823,7 +880,10 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let parts: Vec<&str> = ast.name(written.name).collect();
             let mut labels = None;
             let (name, ty, uses) = if written.drop {
-                let name = req.catalog.resolve_type(&parts).map(|made| made.name().clone());
+                let name = req
+                    .catalog
+                    .resolve_type(req.search_path(), &parts)
+                    .map(|made| made.name().clone());
                 if name.is_none() && !written.quiet {
                     return Err(Error::catalog(format!(
                         "Type with name {} does not exist!",
@@ -835,10 +895,10 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 let name = if written.temporary {
                     req.catalog.resolve_for_create_temporary(&parts)?
                 } else {
-                    req.catalog.resolve_for_create(&parts)?
+                    req.catalog.resolve_for_create(req.search_path(), &parts)?
                 };
                 if written.query != NONE {
-                    let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
+                    let mut binder = Binder::from_request(req);
                     let (root, scope) = binder.bind_query(ast, written.query)?;
                     if scope.columns.len() != 1 {
                         return Err(Error::binder("The query must return a single column"));
@@ -846,7 +906,8 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                     labels = Some(finish(binder, root)?);
                     (Some(name), None, Vec::new())
                 } else {
-                    let (ty, uses) = written_type(req.catalog, ast.string(written.ty))?;
+                    let (ty, uses) =
+                        written_type(req.catalog, req.search_path(), ast.string(written.ty))?;
                     (Some(name), Some(ty), uses)
                 }
             };
@@ -863,95 +924,39 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
     }
 
     fn visit_trigger(&mut self, stmt: &TriggerStatement) {
-        self.result = Some(trigger(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.trigger,
-        ));
+        self.result = Some(trigger(&stmt.ast, self.req, stmt.trigger));
     }
 
     fn visit_macro(&mut self, stmt: &MacroStatement) {
-        self.result = Some(crate::bind::macros::statement(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.macro_def,
-        ));
+        self.result = Some(crate::bind::macros::statement(&stmt.ast, self.req, stmt.macro_def));
     }
 
     fn visit_alter(&mut self, stmt: &AlterStatement) {
-        self.result = Some(alter(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.alter,
-        ));
+        self.result = Some(alter(&stmt.ast, self.req, stmt.alter));
     }
 
     fn visit_index(&mut self, stmt: &IndexStatement) {
-        self.result = Some(create_index(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.index,
-        ));
+        self.result = Some(create_index(&stmt.ast, self.req, stmt.index));
     }
 
     fn visit_insert(&mut self, stmt: &InsertStatement) {
-        self.result = Some(insert(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.insert,
-        ));
+        self.result = Some(insert(&stmt.ast, self.req, stmt.insert));
     }
 
     fn visit_update(&mut self, stmt: &UpdateStatement) {
-        self.result = Some(change(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.update,
-            false,
-        ));
+        self.result = Some(change(&stmt.ast, self.req, stmt.update, false));
     }
 
     fn visit_delete(&mut self, stmt: &DeleteStatement) {
-        self.result = Some(change(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.delete,
-            true,
-        ));
+        self.result = Some(change(&stmt.ast, self.req, stmt.delete, true));
     }
 
     fn visit_set(&mut self, stmt: &SetStatement) {
-        self.result = Some(setting(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.setting,
-        ));
+        self.result = Some(setting(&stmt.ast, self.req, stmt.setting));
     }
 
     fn visit_reset(&mut self, stmt: &ResetStatement) {
-        self.result = Some(setting(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.setting,
-        ));
+        self.result = Some(setting(&stmt.ast, self.req, stmt.setting));
     }
 
     fn visit_checkpoint(&mut self, stmt: &CheckpointStatement) {
@@ -959,13 +964,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
     }
 
     fn visit_attach(&mut self, stmt: &AttachStatement) {
-        self.result = Some(attach(
-            &stmt.ast,
-            self.req.catalog,
-            self.req.parameters,
-            self.req.session,
-            stmt.attach,
-        ));
+        self.result = Some(attach(&stmt.ast, self.req, stmt.attach));
     }
 
     fn visit_detach(&mut self, stmt: &DetachStatement) {
@@ -984,20 +983,18 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let postgres = req.session.semantics().explain_output() == ExplainOutput::Postgres;
             let described;
             let described_context;
-            let parameters = if postgres
+            let inner_req = if postgres
                 && req.parameters.placeholders().is_none()
                 && crate::bind::explain::generic(ast, stmt.options)
             {
                 let names = ast.parameters().into_iter().map(|name| (name.to_owned(), None));
                 described = Parameters::describing(Placeholders::new(names.collect()));
-                described_context =
-                    BindingContext::new(&described, req.parameters.functions.clone())
-                        .with_expr_dispatcher(req.parameters.expr_dispatcher);
+                described_context = req.with_parameters(&described);
                 &described_context
             } else {
-                req.parameters
+                req
             };
-            let mut binder = Binder::with_context(req.catalog, parameters, req.session);
+            let mut binder = Binder::from_request(inner_req);
             let (inner_root, _) = binder.bind_query(ast, stmt.query)?;
             let postgres = match req.session.semantics().explain_output() {
                 ExplainOutput::Pin => None,
@@ -1015,7 +1012,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 codegen: stmt.codegen,
                 postgres,
             };
-            if let Some(placeholders) = parameters.placeholders() {
+            if let Some(placeholders) = inner_req.parameters.placeholders() {
                 placeholders.answer(explain.output_fields());
                 placeholders.answer_origins(explain.output_origins());
             }
@@ -1031,7 +1028,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let req = &*self.req;
             let ast = &stmt.ast;
             let copy = &ast.copies[stmt.copy_to as usize];
-            let mut binder = Binder::with_context(req.catalog, req.parameters, req.session);
+            let mut binder = Binder::from_request(req);
             let (root, scope) = binder.bind_query(ast, copy.query)?;
             let plan = finish(binder, root)?;
             let schema: Vec<_> = scope
@@ -1170,36 +1167,18 @@ pub fn bind_sql_statement_with_dispatcher(
     outlined: bool,
     dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
 ) -> Result<Bound> {
-    let context = BindingContext::new(parameters, functions);
-    let mut req = BindRequest {
-        catalog: &brew_catalog::NameResolver::for_session(catalog, session),
-        parameters: &context,
-        session,
-        outlined,
-    };
+    let mut req = BindRequest::new(catalog, parameters, session, functions, outlined);
     bind_statement_with_visitor(stmt, &mut req, Some(dispatcher))
 }
 
-fn bind_one_context(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    outlined: bool,
-) -> Result<Bound> {
+fn bind_one_context(ast: &Ast, req: &mut BindRequest<'_>) -> Result<Bound> {
     match ast.statements.len() {
         0 => return Err(Error::binder("no statement to bind")),
         1 => {}
         _ => return Err(Error::not_implemented("a script of more than one statement")),
     }
     let stmts = from_ast(ast.clone());
-    let mut req = BindRequest {
-        catalog: &brew_catalog::NameResolver::for_session(catalog, session),
-        parameters,
-        session,
-        outlined,
-    };
-    bind_statement_with_visitor(stmts[0].as_ref(), &mut req, None)
+    bind_statement_with_visitor(stmts[0].as_ref(), req, None)
 }
 
 /// Parses and binds one statement, which is the whole front end in one call.
@@ -1216,17 +1195,19 @@ pub fn bind_statement_sql(sql: &str, catalog: &Catalog) -> Result<Bound> {
 /// A written type, with any name `CREATE TYPE` made read through `catalog`, and the made types it
 /// was read through, which a type made from this one depends on.
 pub(crate) fn written_type(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     text: &str,
 ) -> Result<(LogicalType, Vec<QualifiedName>)> {
-    typed_in(catalog, text, None)
+    typed_in(catalog, path, text, None)
 }
 
 /// [`written_type`] for something made in `home`, where a bare name is looked for in `home`'s
 /// own schema before anywhere else, as the pin does for the columns of a table in another
 /// database.
 fn typed_in(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     text: &str,
     home: Option<&QualifiedName>,
 ) -> Result<(LogicalType, Vec<QualifiedName>)> {
@@ -1235,11 +1216,11 @@ fn typed_in(
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let at_home = match (home, parts.as_slice()) {
             (Some(home), [name]) => {
-                catalog.resolve_type(&[home.catalog.as_str(), home.schema.as_str(), name])
+                catalog.resolve_type(path, &[home.catalog.as_str(), home.schema.as_str(), name])
             }
             _ => None,
         };
-        let made = at_home.or_else(|| catalog.resolve_type(&parts))?;
+        let made = at_home.or_else(|| catalog.resolve_type(path, &parts))?;
         uses.push(made.name().clone());
         Some(made.ty().clone())
     })?;
@@ -1248,16 +1229,17 @@ fn typed_in(
 
 /// [`written_type`] for a caller that only wants the type.
 pub(crate) fn read_type(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     text: &str,
 ) -> Result<LogicalType> {
-    written_type(catalog, text).map(|(ty, _)| ty)
+    written_type(catalog, path, text).map(|(ty, _)| ty)
 }
 
 /// [`read_type`] in a session. A PostgreSQL session reads `oid` and `"char"` as PostgreSQL does,
 /// and not as DuckDB does.
 pub(crate) fn session_type(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
     session: &Session,
     text: &str,
 ) -> Result<LogicalType> {
@@ -1266,7 +1248,7 @@ pub(crate) fn session_type(
 
 /// [`session_type`] for a column of table `home`, see [`typed_in`].
 fn column_type(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
     session: &Session,
     text: &str,
     home: Option<&QualifiedName>,
@@ -1281,10 +1263,11 @@ fn column_type(
         // there, so `integer` is `pg_catalog.int4`. The name in `pg_type` is also a name of the
         // type here, so the type is the one of that name.
         if let Some(name) = text.strip_prefix("pg_catalog.") {
-            return typed_in(catalog, name, home).map(|(ty, _)| ty);
+            return typed_in(catalog, brew_catalog::SearchPath::of(session), name, home)
+                .map(|(ty, _)| ty);
         }
     }
-    typed_in(catalog, text, home).map(|(ty, _)| ty)
+    typed_in(catalog, brew_catalog::SearchPath::of(session), text, home).map(|(ty, _)| ty)
 }
 
 fn finish(binder: Binder<'_>, root: crate::plan::NodeRef) -> Result<Plan> {
@@ -1302,19 +1285,15 @@ fn pg_declared(text: &str, ty: &LogicalType) -> Option<DeclaredType> {
     (declared.oid != plain.oid || declared.typmod != plain.typmod).then_some(declared)
 }
 
-fn create_table(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::CreateTableRef,
-) -> Result<Bound> {
+fn create_table(ast: &Ast, req: &BindRequest<'_>, index: ast::CreateTableRef) -> Result<Bound> {
+    let catalog = req.catalog;
+    let session = req.session;
     let written = ast.create_table(index);
     let parts: Vec<&str> = ast.name(written.name).collect();
     let name = if written.temporary {
         catalog.resolve_for_create_temporary(&parts)?
     } else {
-        catalog.resolve_for_create(&parts)?
+        catalog.resolve_for_create(req.search_path(), &parts)?
     };
     let defs = ast.column_defs(written.columns);
     let mut types = Vec::with_capacity(defs.len());
@@ -1382,7 +1361,7 @@ fn create_table(
         }
         (columns, None)
     } else {
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::from_request(req);
         let (root, scope) = binder.bind_query(ast, written.query)?;
         if defs.len() > scope.len() {
             // DuckDB's sentence, typo and all. A column list shorter than the query is fine and
@@ -1407,7 +1386,7 @@ fn create_table(
     };
     duplicate_check(&columns, session.semantics().identifier_compare())?;
     let generated = if defs.iter().any(|def| def.generated != NONE) {
-        generated_columns(ast, defs, &mut columns, (catalog, parameters, session))?
+        generated_columns(ast, defs, &mut columns, req)?
     } else {
         Vec::new()
     };
@@ -1439,7 +1418,7 @@ fn create_table(
                         Some((last, [])) => {
                             QualifiedName { table: (*last).to_string(), ..name.clone() }
                         }
-                        Some(_) => catalog.resolve_for_create(&named)?,
+                        Some(_) => catalog.resolve_for_create(req.search_path(), &named)?,
                         None => serial_sequence(catalog, &name, &column.name, &made),
                     };
                     identities.resize(at + 1, None);
@@ -1468,7 +1447,7 @@ fn create_table(
         defaults.push(if def.default == NONE {
             None
         } else {
-            let (text, used) = default_text(ast, def.default, catalog, parameters, session)?;
+            let (text, used) = default_text(ast, def.default, req)?;
             for name in used {
                 if !sequences.contains(&name) {
                     sequences.push(name);
@@ -1480,9 +1459,9 @@ fn create_table(
     let compare = session.semantics().identifier_compare();
     let mut checks = Vec::new();
     for &expr in ast.expr_list(written.checks) {
-        let text = check_text(ast, expr, &columns, catalog, parameters, session)?;
+        let text = check_text(ast, expr, &columns, req)?;
         if !generated.is_empty() {
-            for used in columns_in(&text)? {
+            for used in columns_in(req, &text)? {
                 let place = columns.iter().position(|field| compare.same(&field.name, &used));
                 if place.is_some_and(is_generated) {
                     return Err(Error::binder(
@@ -1540,7 +1519,12 @@ fn create_table(
             }
         }
         let key = (names.as_slice(), parts.as_slice(), wanted.as_slice());
-        foreign.push(foreign_key((catalog, compare), &name, (&columns, &keys), key)?);
+        foreign.push(foreign_key(
+            (catalog, req.search_path(), compare),
+            &name,
+            (&columns, &keys),
+            key,
+        )?);
     }
     Ok(Bound::CreateTable(CreateTable {
         name,
@@ -1639,7 +1623,7 @@ fn identity_options(
 /// The name PostgreSQL gives the sequence of a `serial` column: `<table>_<column>_seq`, cut to the
 /// 63 bytes of a name, with a number after it when the name is taken.
 fn serial_sequence(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
     table: &QualifiedName,
     column: &str,
     made: &[(QualifiedName, brew_common::sequence::Options)],
@@ -1698,7 +1682,7 @@ fn constraint(held: ast::Constraint) -> brew_catalog::Constraint {
 /// The referenced table is the one being made when the name is its own, and then its columns and
 /// keys are the ones this statement declares.
 fn foreign_key(
-    (catalog, compare): (&brew_catalog::NameResolver<'_>, IdentifierCompare),
+    (catalog, path, compare): (&Catalog, &brew_catalog::SearchPath, IdentifierCompare),
     made: &QualifiedName,
     (columns, keys): (&[Field], &[brew_catalog::Key]),
     (names, parts, wanted): (&[&str], &[&str], &[&str]),
@@ -1716,11 +1700,11 @@ fn foreign_key(
         places.push(place);
     }
     let own = parts.last().is_some_and(|last| same_name(last, &made.table))
-        && catalog.resolve(parts).map_or(true, |resolved| resolved == *made);
+        && catalog.resolve(path, parts).map_or(true, |resolved| resolved == *made);
     let (table, fields, held): (QualifiedName, Vec<Field>, Vec<brew_catalog::Key>) = if own {
         (made.clone(), columns.to_vec(), keys.to_vec())
     } else {
-        let resolved = catalog.resolve(parts)?;
+        let resolved = catalog.resolve(path, parts)?;
         if catalog.view(&resolved).is_ok() {
             return Err(Error::binder("cannot reference a VIEW with a FOREIGN KEY"));
         }
@@ -1799,14 +1783,12 @@ fn check_text(
     ast: &Ast,
     expr: ast::ExprRef,
     columns: &[Field],
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &BindRequest<'_>,
 ) -> Result<String> {
     if crate::bind::expr::has_aggregate(ast, expr) {
         return Err(Error::binder("aggregate functions are not allowed in check constraints"));
     }
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let index = binder.fresh_index();
     let mut scope = crate::bind::scope::Scope::empty();
     for (at, field) in columns.iter().enumerate() {
@@ -1850,12 +1832,9 @@ fn generated_columns(
     ast: &Ast,
     defs: &[ast::ColumnDef],
     columns: &mut [Field],
-    (catalog, parameters, session): (
-        &brew_catalog::NameResolver<'_>,
-        &BindingContext<'_>,
-        &Session,
-    ),
+    req: &BindRequest<'_>,
 ) -> Result<Vec<Option<String>>> {
+    let session = req.session;
     let compare = session.semantics().identifier_compare();
     let mut texts = vec![None; defs.len()];
     let mut uses = vec![Vec::new(); defs.len()];
@@ -1864,7 +1843,7 @@ fn generated_columns(
             continue;
         }
         let text = deparse::expression(ast, def.generated);
-        let (parsed, _) = check_ast(&text)?;
+        let (parsed, _) = check_ast(req, &text)?;
         for expr in parsed.expr_refs() {
             let node = parsed.expression(expr);
             if node.is::<ast::SubqueryExpr>()
@@ -1892,7 +1871,7 @@ fn generated_columns(
                 ));
             }
         }
-        for used in columns_in(&text)? {
+        for used in columns_in(req, &text)? {
             let Some(place) = columns.iter().position(|field| compare.same(&field.name, &used))
             else {
                 return Err(Error::binder(format!(
@@ -1945,11 +1924,11 @@ fn generated_columns(
     }
     for at in order {
         let text = texts[at].as_deref().unwrap_or_default();
-        let (parsed, expr) = check_ast(text)?;
+        let (parsed, expr) = check_ast(req, text)?;
         if crate::bind::expr::has_aggregate(&parsed, expr) {
             return Err(Error::binder("Aggregate functions are not supported here"));
         }
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::from_request(req);
         let index = binder.fresh_index();
         let mut scope = crate::bind::scope::Scope::empty();
         for (place, field) in columns.iter().enumerate() {
@@ -1996,36 +1975,32 @@ pub fn bind_checks(
     session: &Session,
     name: &QualifiedName,
 ) -> Result<Option<Checks>> {
-    let context =
-        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    bind_checks_context(
-        &brew_catalog::NameResolver::for_session(catalog, session),
-        &context,
+    let req = BindRequest::new(
+        catalog,
+        parameters,
         session,
-        name,
-    )
+        parameters.functions().cloned().unwrap_or_default(),
+        false,
+    );
+    bind_checks_context(&req, name)
 }
 
-fn bind_checks_context(
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    name: &QualifiedName,
-) -> Result<Option<Checks>> {
+fn bind_checks_context(req: &BindRequest<'_>, name: &QualifiedName) -> Result<Option<Checks>> {
+    let catalog = req.catalog;
     let table = catalog.table(name)?;
     if table.checks().is_empty() {
         return Ok(None);
     }
     let failed: Vec<String> =
         table.checks().iter().map(|text| format!("NOT CAST(({text}) AS BOOLEAN)")).collect();
-    let ast = parse_ast(&format!("SELECT {}", failed.join(", ")))?;
+    let ast = req.parse(&format!("SELECT {}", failed.join(", ")))?;
     let ast::Statement::Query(query) = ast.statements[0] else {
         return Err(Error::internal("a check that is not an expression"));
     };
     let ast::QueryBody::Select(select) = ast.query(query).body else {
         return Err(Error::internal("a check that is not an expression"));
     };
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let (root, scope) =
         binder.bind_catalog_table(&ast, name, name.table.clone(), ast::Slice::default())?;
     let mut exprs = Vec::with_capacity(failed.len());
@@ -2057,14 +2032,12 @@ fn bind_checks_context(
 fn default_text(
     ast: &Ast,
     expr: ast::ExprRef,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &BindRequest<'_>,
 ) -> Result<(String, Vec<QualifiedName>)> {
     if crate::bind::expr::has_aggregate(ast, expr) {
         return Err(Error::binder("DEFAULT value cannot contain aggregates!"));
     }
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let before = binder.plan_mut().node_count();
     match binder.bind_expr(ast, expr, &crate::bind::scope::Scope::empty()) {
         Err(error) if error.message().starts_with("Referenced ") => {
@@ -2085,18 +2058,14 @@ fn default_text(
 /// `ALTER TABLE` and `ALTER VIEW`, refused the way the pin refuses each change before the catalog
 /// sees it: a missing column is the binder's sentence, and so is changing the type of a column a
 /// constraint is over.
-fn alter(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::AlterRef,
-) -> Result<Bound> {
+fn alter(ast: &Ast, req: &BindRequest<'_>, index: ast::AlterRef) -> Result<Bound> {
+    let catalog = req.catalog;
+    let session = req.session;
     let written = ast.alter(index);
     let nothing = |name| Ok(Bound::Alter(Alter { name, alteration: None, rewrite: None }));
     let parts: Vec<&str> = ast.name(written.name).collect();
     let wanted = if written.view { Entry::View } else { Entry::Table };
-    let name = match catalog.resolve_as(&parts, wanted) {
+    let name = match catalog.resolve_as(req.search_path(), &parts, wanted) {
         Ok(name) => name,
         Err(_) if written.quiet => return nothing(None),
         Err(error) => return Err(error),
@@ -2169,12 +2138,14 @@ fn alter(
                      constraint"
                 )));
             }
-            let checks =
-                checks.iter().map(|text| rename_in(text, old, to)).collect::<Result<Vec<_>>>()?;
+            let checks = checks
+                .iter()
+                .map(|text| rename_in(req, text, old, to))
+                .collect::<Result<Vec<_>>>()?;
             // The pin writes a generated column over the renamed one with the new name, too.
             let generated = (0..fields.len())
                 .filter(|_| table.has_generated())
-                .map(|at| table.generated(at).map(|text| rename_in(text, old, to)).transpose())
+                .map(|at| table.generated(at).map(|text| rename_in(req, text, old, to)).transpose())
                 .collect::<Result<Vec<_>>>()?;
             taken(to)?;
             let to = to.to_string();
@@ -2194,29 +2165,24 @@ fn alter(
             let (default, sequences) = if column.default == NONE {
                 (None, Vec::new())
             } else {
-                let (text, used) = default_text(ast, column.default, catalog, parameters, session)?;
+                let (text, used) = default_text(ast, column.default, req)?;
                 (Some(text), used)
             };
-            rewrite = Some(table_rewrite(
-                ast,
-                (catalog, parameters, session),
-                &name,
-                |binder, _, out| {
-                    let value = if column.default == NONE {
-                        let null = binder.add_constant(Value::Null);
-                        binder.cast_to(null, &ty)
-                    } else {
-                        let value = binder.bind_expr(
-                            ast,
-                            column.default,
-                            &crate::bind::scope::Scope::empty(),
-                        )?;
-                        binder.checked_cast_to(value, &ty, false)?
-                    };
-                    out.push((value, field.name.clone()));
-                    Ok(())
-                },
-            )?);
+            rewrite = Some(table_rewrite(ast, req, &name, |binder, _, out| {
+                let value = if column.default == NONE {
+                    let null = binder.add_constant(Value::Null);
+                    binder.cast_to(null, &ty)
+                } else {
+                    let value = binder.bind_expr(
+                        ast,
+                        column.default,
+                        &crate::bind::scope::Scope::empty(),
+                    )?;
+                    binder.checked_cast_to(value, &ty, false)?
+                };
+                out.push((value, field.name.clone()));
+                Ok(())
+            })?);
             brew_catalog::Alteration::AddColumn { field, default, sequences, declared }
         }
         ast::AlterAction::DropColumn { column, quiet, cascade } => {
@@ -2233,7 +2199,7 @@ fn alter(
                         continue;
                     }
                     if let Some(text) = table.generated(other)
-                        && columns_in(text)?
+                        && columns_in(req, text)?
                             .iter()
                             .any(|used| compare.same(used, &fields[read].name))
                     {
@@ -2249,7 +2215,7 @@ fn alter(
             }
             let mut kept = Vec::with_capacity(checks.len());
             for text in checks {
-                let used = columns_in(text)?;
+                let used = columns_in(req, text)?;
                 if !used.iter().any(|used| same_name(used, dropped)) {
                     kept.push(text.clone());
                 } else if used.iter().any(|used| !same_name(used, dropped)) {
@@ -2262,13 +2228,12 @@ fn alter(
             let mut gone = also.clone();
             gone.push(at);
             gone.sort_unstable();
-            rewrite =
-                Some(table_rewrite(ast, (catalog, parameters, session), &name, |_, _, out| {
-                    for &at in gone.iter().rev() {
-                        out.remove(at);
-                    }
-                    Ok(())
-                })?);
+            rewrite = Some(table_rewrite(ast, req, &name, |_, _, out| {
+                for &at in gone.iter().rev() {
+                    out.remove(at);
+                }
+                Ok(())
+            })?);
             brew_catalog::Alteration::DropColumn { column: at, checks: kept, also }
         }
         ast::AlterAction::Default { column, default } => {
@@ -2282,7 +2247,7 @@ fn alter(
             let (default, sequences) = if default == NONE {
                 (None, Vec::new())
             } else {
-                let (text, used) = default_text(ast, default, catalog, parameters, session)?;
+                let (text, used) = default_text(ast, default, req)?;
                 (Some(text), used)
             };
             brew_catalog::Alteration::Default { column: at, default, sequences }
@@ -2324,7 +2289,7 @@ fn alter(
             }
             for (other, field) in fields.iter().enumerate() {
                 if let Some(text) = table.generated(other)
-                    && columns_in(text)?.iter().any(|used| same_name(used, changed))
+                    && columns_in(req, text)?.iter().any(|used| same_name(used, changed))
                 {
                     return Err(Error::binder(format!(
                         "This column is referenced by the generated column \"{}\", so its type \
@@ -2340,7 +2305,7 @@ fn alter(
                 ));
             }
             for text in checks {
-                if columns_in(text)?.iter().any(|used| same_name(used, changed)) {
+                if columns_in(req, text)?.iter().any(|used| same_name(used, changed)) {
                     return Err(Error::binder(
                         "Cannot change the type of a column that has a CHECK constraint specified",
                     ));
@@ -2356,23 +2321,15 @@ fn alter(
             } else {
                 Some(session_type(catalog, session, ast.string(ty))?)
             };
-            rewrite = Some(table_rewrite(
-                ast,
-                (catalog, parameters, session),
-                &name,
-                |binder, scope, out| {
-                    let value = if using == NONE {
-                        out[at].0
-                    } else {
-                        binder.bind_expr(ast, using, scope)?
-                    };
-                    let ty = target
-                        .get_or_insert_with(|| binder.plan_mut().expr_type(value).clone())
-                        .clone();
-                    out[at].0 = binder.checked_cast_to(value, &ty, false)?;
-                    Ok(())
-                },
-            )?);
+            rewrite = Some(table_rewrite(ast, req, &name, |binder, scope, out| {
+                let value =
+                    if using == NONE { out[at].0 } else { binder.bind_expr(ast, using, scope)? };
+                let ty = target
+                    .get_or_insert_with(|| binder.plan_mut().expr_type(value).clone())
+                    .clone();
+                out[at].0 = binder.checked_cast_to(value, &ty, false)?;
+                Ok(())
+            })?);
             let written = (ty != NONE).then(|| ast.string(ty));
             let ty = target.ok_or_else(|| Error::internal("an ALTER TYPE that settled no type"))?;
             let declared = written.and_then(|text| pg_declared(text, &ty));
@@ -2389,45 +2346,33 @@ fn alter(
 /// Each element is bound over the table to find its type and the columns it reads. A bare column
 /// is written back by its name and anything else inside parentheses, so `ON t(b, (a+1))` keeps
 /// `b` and `((a + 1))`, which is what the pin's `sql` and `expressions` show.
-fn create_index(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    at: ast::IndexRef,
-) -> Result<Bound> {
-    create_typed_index(ast, catalog, parameters, session, at).map(|(bound, _)| bound)
+fn create_index(ast: &Ast, req: &BindRequest<'_>, at: ast::IndexRef) -> Result<Bound> {
+    create_typed_index(ast, req, at).map(|(bound, _)| bound)
 }
 
 /// The types of an index's key, one for each element, bound again from the statement it was made
 /// with. That is how `index_key` learns the key of an index over expressions, whose types the
 /// catalog does not keep.
-pub(crate) fn index_key_types(
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    sql: &str,
-) -> Result<Vec<LogicalType>> {
-    let ast = parse_ast(sql)?;
+pub(crate) fn index_key_types(req: &BindRequest<'_>, sql: &str) -> Result<Vec<LogicalType>> {
+    let ast = req.parse(sql)?;
     let Some(&ast::Statement::Index(at)) = ast.statements.first() else {
         return Err(Error::internal(format!("an index made by something other than one: {sql}")));
     };
-    create_typed_index(&ast, catalog, parameters, session, at).map(|(_, types)| types)
+    create_typed_index(&ast, req, at).map(|(_, types)| types)
 }
 
 /// [`create_index`] and the type of each element of the index.
 fn create_typed_index(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &BindRequest<'_>,
     at: ast::IndexRef,
 ) -> Result<(Bound, Vec<LogicalType>)> {
+    let catalog = req.catalog;
     let written = ast.index(at);
     let parts: Vec<String> = ast.name(written.name).map(str::to_string).collect();
     if written.drop {
         let written_name: Vec<_> = parts.iter().map(String::as_str).collect();
-        let drop = match catalog.resolve_index(&written_name)? {
+        let drop = match catalog.resolve_index(req.search_path(), &written_name)? {
             Some(name) => IndexChange::Drop(name),
             None => {
                 let name = parts.last().cloned().unwrap_or_default();
@@ -2440,7 +2385,7 @@ fn create_typed_index(
         return Ok((Bound::Index(drop), Vec::new()));
     }
     let written_table: Vec<&str> = ast.name(written.table).collect();
-    let name = catalog.resolve_as(&written_table, Entry::Table)?;
+    let name = catalog.resolve_as(req.search_path(), &written_table, Entry::Table)?;
     if catalog.entry(&name)? == Entry::View {
         return Err(Error::binder("can only create an index on a base table"));
     }
@@ -2448,7 +2393,7 @@ fn create_typed_index(
         return Err(Error::binder(format!("Unknown index type: {}", ast.string(written.using))));
     }
     let fields = catalog.table(&name)?.columns();
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let (_, scope) =
         binder.bind_catalog_table(ast, &name, name.table.clone(), ast::Slice::default())?;
     let mut columns = Vec::new();
@@ -2574,7 +2519,7 @@ fn create_typed_index(
 /// Whether a column is in one of its table's foreign keys, or is a column another table's foreign
 /// key points at.
 fn in_foreign_key(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
     name: &QualifiedName,
     table: &brew_catalog::TableMeta,
     at: usize,
@@ -2589,11 +2534,7 @@ fn in_foreign_key(
 /// the column expressions and their names in order and can add, drop or replace any of them.
 fn table_rewrite(
     ast: &Ast,
-    (catalog, parameters, session): (
-        &brew_catalog::NameResolver<'_>,
-        &BindingContext<'_>,
-        &Session,
-    ),
+    req: &BindRequest<'_>,
     name: &QualifiedName,
     change: impl FnOnce(
         &mut Binder<'_>,
@@ -2601,7 +2542,7 @@ fn table_rewrite(
         &mut Vec<(ExprRef, String)>,
     ) -> Result<()>,
 ) -> Result<Plan> {
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let (root, scope) =
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut out = Vec::with_capacity(scope.columns.len() + 1);
@@ -2621,8 +2562,8 @@ fn table_rewrite(
 }
 
 /// A kept `CHECK`, parsed back into an expression.
-fn check_ast(text: &str) -> Result<(Ast, ast::ExprRef)> {
-    let ast = parse_ast(&format!("SELECT {text}"))?;
+fn check_ast(req: &BindRequest<'_>, text: &str) -> Result<(Ast, ast::ExprRef)> {
+    let ast = req.parse(&format!("SELECT {text}"))?;
     let found = match ast.statements.first() {
         Some(&ast::Statement::Query(query)) => match ast.query(query).body {
             ast::QueryBody::Select(select) => {
@@ -2637,8 +2578,8 @@ fn check_ast(text: &str) -> Result<(Ast, ast::ExprRef)> {
 }
 
 /// The columns a kept `CHECK` reads, by the last part of each name.
-fn columns_in(text: &str) -> Result<Vec<String>> {
-    let (ast, _) = check_ast(text)?;
+fn columns_in(req: &BindRequest<'_>, text: &str) -> Result<Vec<String>> {
+    let (ast, _) = check_ast(req, text)?;
     let mut out = Vec::new();
     for expr in ast.expr_refs() {
         if let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(expr)
@@ -2652,8 +2593,8 @@ fn columns_in(text: &str) -> Result<Vec<String>> {
 
 /// A kept `CHECK` with every column named `old` renamed to `to`, which is what the pin does to one
 /// over a column that `RENAME COLUMN` renames.
-fn rename_in(text: &str, old: &str, to: &str) -> Result<String> {
-    let (mut ast, expr) = check_ast(text)?;
+fn rename_in(req: &BindRequest<'_>, text: &str, old: &str, to: &str) -> Result<String> {
+    let (mut ast, expr) = check_ast(req, text)?;
     let mut renamed = false;
     for at in ast.expr_refs() {
         let Some(&ast::ColumnExpr { name }) = ast.expr_as::<ast::ColumnExpr>(at) else {
@@ -2709,26 +2650,22 @@ fn deduplicate(columns: &mut [Field]) {
 /// there is refused now rather than at the first select, and so that the column list can be checked
 /// against what the body actually produces. What the catalog keeps is the text, because a view
 /// follows the tables underneath it and a plan is a photograph of the day it was built.
-fn create_view(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::CreateViewRef,
-) -> Result<Bound> {
+fn create_view(ast: &Ast, req: &BindRequest<'_>, index: ast::CreateViewRef) -> Result<Bound> {
+    let catalog = req.catalog;
+    let session = req.session;
     let written = ast.create_view(index);
     let parts: Vec<&str> = ast.name(written.name).collect();
     let name = if written.temporary {
         catalog.resolve_for_create_temporary(&parts)?
     } else {
-        catalog.resolve_for_create(&parts)?
+        catalog.resolve_for_create(req.search_path(), &parts)?
     };
     let aliases: Vec<String> = ast.name(written.columns).map(str::to_string).collect();
 
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     // The plan is thrown away and the columns are all that is kept, so a file is read for its
     // columns and nothing else.
-    binder.outlined = true;
+    binder.request.outlined = true;
     let (_, mut scope) = binder.bind_query(ast, written.query)?;
     if aliases.len() > scope.len() {
         return Err(Error::binder("More VIEW aliases than columns in query result"));
@@ -2757,23 +2694,18 @@ fn create_view(
 /// Binds `CREATE TRIGGER`, which makes every check the pin makes before it keeps one, in the order
 /// it makes them, and binds the body against the table's columns so a body that would fail when it
 /// fires fails now instead.
-fn trigger(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::TriggerRef,
-) -> Result<Bound> {
+fn trigger(ast: &Ast, req: &BindRequest<'_>, index: ast::TriggerRef) -> Result<Bound> {
+    let catalog = req.catalog;
     use brew_catalog::Event;
     let written = ast.trigger(index);
     let parts: Vec<&str> = ast.name(written.table).collect();
     let name = ast.string(written.name).to_string();
     let (quiet, or_replace) = (written.quiet, written.or_replace);
     if written.drop {
-        let table = catalog.resolve(&parts)?;
+        let table = catalog.resolve(req.search_path(), &parts)?;
         return Ok(Bound::Trigger(TriggerChange { table, name, trigger: None, quiet, or_replace }));
     }
-    let table = catalog.resolve_as(&parts, Entry::Table)?;
+    let table = catalog.resolve_as(req.search_path(), &parts, Entry::Table)?;
     if catalog.entry(&table).is_ok_and(|found| found == Entry::View) {
         return Err(Error::binder("CREATE TRIGGER requires a base table, not a view or subquery"));
     }
@@ -2848,7 +2780,7 @@ fn trigger(
         ));
     }
     let fired = ast.string(written.fired).to_string();
-    let body = parse_sql_with_case(&fired, session.semantics().identifier_case())?;
+    let body = req.parse(&fired)?;
     let (writes, does) = match body.statements.as_slice() {
         [ast::Statement::Insert(at)] => (body.inserts[*at as usize].name, Event::Insert),
         [ast::Statement::Update(at)] => (body.inserts[*at as usize].name, Event::Update),
@@ -2872,7 +2804,7 @@ fn trigger(
         rows: Vec::new(),
         origins: Vec::new(),
     };
-    let mut given = parameters.uncaught();
+    let mut given = req.parameters.uncaught();
     if written.row {
         let names = rows.names.iter().map(|name| brew_parser::trigger_column(name)).collect();
         given.relate(brew_parser::TRIGGER_ROWS, crate::bind::Written { names, ..rows.clone() });
@@ -2880,7 +2812,7 @@ fn trigger(
     for alias in new_table.iter().chain(&old_table) {
         given.relate(alias.clone(), rows.clone());
     }
-    bind_one(&body, catalog, &given, session, false)?;
+    req.bind_nested(&body, &given)?;
     if written.row && !written.reads_row {
         return Err(Error::binder(format!(
             "FOR EACH ROW trigger \"{name}\" on table \"{}\" must reference at least one NEW or OLD \
@@ -2889,7 +2821,7 @@ fn trigger(
         )));
     }
     let target: Vec<&str> = body.name(writes).collect();
-    let writes = catalog.resolve(&target)?;
+    let writes = catalog.resolve(req.search_path(), &target)?;
     // What it reads is every table and view the body names, which the catalog keeps from being
     // dropped or renamed under it. A name that is not in the catalog is one of the names above.
     let mut reads = vec![writes.clone()];
@@ -2897,8 +2829,8 @@ fn trigger(
         let ast::Source::Table { name: read, .. } = *source else { continue };
         let read: Vec<&str> = body.name(read).collect();
         if let Ok(read) = catalog
-            .resolve_as(&read, Entry::Table)
-            .or_else(|_| catalog.resolve_as(&read, Entry::View))
+            .resolve_as(req.search_path(), &read, Entry::Table)
+            .or_else(|_| catalog.resolve_as(req.search_path(), &read, Entry::View))
             && !reads.contains(&read)
         {
             reads.push(read);
@@ -2941,10 +2873,7 @@ fn trigger(
 /// Refuses a trigger that would set off itself, through any run of the triggers already there,
 /// and a row trigger that writes rows a row trigger would then fire on, which the pin does not
 /// support yet either, in its words for each.
-fn refuse_chains(
-    catalog: &brew_catalog::NameResolver<'_>,
-    made: &brew_catalog::Trigger,
-) -> Result<()> {
+fn refuse_chains(catalog: &Catalog, made: &brew_catalog::Trigger) -> Result<()> {
     let others = |held: &&brew_catalog::Trigger| {
         !(same_name(&held.name, &made.name) && held.table == made.table)
     };
@@ -2994,7 +2923,8 @@ pub fn cascading(trigger: &brew_catalog::Trigger) -> Error {
 
 fn drop_table(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     index: ast::DropTableRef,
 ) -> Result<Bound> {
     let written = ast.drop_table(index);
@@ -3005,7 +2935,7 @@ fn drop_table(
         let parts: Vec<&str> = ast.name(name).collect();
         // The statement said which of the two it meant, so a name that is not there is a missing
         // one of those and not a missing table.
-        match catalog.resolve_as(&parts, kind) {
+        match catalog.resolve_as(path, &parts, kind) {
             Ok(resolved) => names.push(resolved),
             Err(_) if written.if_exists => {
                 missing.push(parts.last().copied().unwrap_or_default().to_owned());
@@ -3032,13 +2962,7 @@ fn drop_table(
 /// # Errors
 ///
 /// For an argument that does not fold to a constant.
-fn call(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    query: ast::QueryRef,
-) -> Result<Option<Call>> {
+fn call(ast: &Ast, req: &BindRequest<'_>, query: ast::QueryRef) -> Result<Option<Call>> {
     let written = ast.query(query);
     let ast::QueryBody::Select(select) = written.body else { return Ok(None) };
     let select = ast.select(select);
@@ -3067,7 +2991,7 @@ fn call(
     };
     let mut out = Call { name: function.to_string(), positional: Vec::new(), named: Vec::new() };
     for argument in ast.target_list(args) {
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::from_request(req);
         let bound = binder.bind_setting_value(ast, argument.expr)?;
         let value = if let Some(&ConstantExpr { value }) =
             binder.plan().expr_as::<ConstantExpr>(bound)
@@ -3094,27 +3018,21 @@ fn call(
 /// The name is not checked here. The binder knows what tables exist and has no idea what settings
 /// exist, since a setting is a knob on the engine rather than an entry in a catalog, and a version
 /// of this that held the list would be the binder holding a copy of something it cannot enforce.
-fn setting(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::SettingRef,
-) -> Result<Bound> {
+fn setting(ast: &Ast, req: &BindRequest<'_>, index: ast::SettingRef) -> Result<Bound> {
     let written = ast.setting(index);
     let name = ast.string(written.name).to_string();
     if written.scope == ast::Scope::Variable {
         if written.value == NONE {
             return Ok(Bound::Variable { name, value: None });
         }
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::from_request(req);
         let root = binder.bind_variable_value(ast, written.value)?;
         return Ok(Bound::Variable { name, value: Some(finish(binder, root)?) });
     }
     let value = if written.value == NONE {
         None
     } else {
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::from_request(req);
         let bound = binder.bind_setting_value(ast, written.value)?;
         if !binder.scalar_subqueries.is_empty() {
             return Err(Error::binder("SET value cannot contain subqueries"));
@@ -3135,15 +3053,9 @@ fn setting(
 }
 
 /// Binds an `ATTACH`, folding the path and every option value to a constant.
-fn attach(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::AttachRef,
-) -> Result<Bound> {
+fn attach(ast: &Ast, req: &BindRequest<'_>, index: ast::AttachRef) -> Result<Bound> {
     let written = ast.attach(index);
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let mut constant = |expr: ast::ExprRef, what: &str| -> Result<Value> {
         let bound = binder.bind_setting_value(ast, expr)?;
         let Some(&ConstantExpr { value }) = binder.plan().expr_as::<ConstantExpr>(bound) else {
@@ -3313,11 +3225,12 @@ fn bucketed(
 /// an error at the name, except for `TRUNCATE`, whose error PostgreSQL gives with no position.
 fn written_target(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     written: &ast::Insert,
     parts: &[&str],
 ) -> Result<QualifiedName> {
-    catalog.resolve(parts).map_err(|missing| {
+    catalog.resolve(path, parts).map_err(|missing| {
         let missing = missing_relation(missing, parts);
         match written.truncate {
             Some(_) => missing.unplaced(),
@@ -3326,25 +3239,21 @@ fn written_target(
     })
 }
 
-fn insert(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::InsertRef,
-) -> Result<Bound> {
+fn insert(ast: &Ast, req: &BindRequest<'_>, index: ast::InsertRef) -> Result<Bound> {
+    let catalog = req.catalog;
+    let session = req.session;
     let written = ast.insert(index);
     // An unknown format is a source error, even when the target is also missing.
     let copy_reader = if let Some(key) = written.copy_format {
         let format = ast.string(key);
-        Some(parameters.functions.tables().resolve_format(format).ok_or_else(|| {
+        Some(req.table_functions().resolve_format(format).ok_or_else(|| {
             Error::not_implemented(format!("COPY FROM with FORMAT {format} is not supported yet"))
         })?)
     } else {
         None
     };
     let parts: Vec<&str> = ast.name(written.name).collect();
-    let name = written_target(ast, catalog, &written, &parts)?;
+    let name = written_target(ast, catalog, req.search_path(), &written, &parts)?;
     if catalog.entry(&name)? == Entry::View {
         // The binary's sentence, article and all. A view has no rows of its own to append to, and
         // an updatable view is a rule about rewriting the insert that neither database has.
@@ -3398,7 +3307,7 @@ fn insert(
     let defaults: Vec<(LogicalType, Option<String>)> = (0..fields.len())
         .map(|at| (fields[at].ty.clone(), target.default(at).map(str::to_owned)))
         .collect();
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let (root, scope) = if written.source == NONE {
         // `DEFAULT VALUES` is one row with nothing in it, and the projection below fills every
         // column with its default.
@@ -3542,19 +3451,16 @@ fn insert(
     let root = generate(&mut binder, (root, index), &fields, target, 0)?;
     let mut source = finish(binder, root)?;
     excluded_returning(ast, written.returning)?;
-    let (returning, output) =
-        returning(ast, catalog, parameters, session, written.returning, false)?.unzip();
+    let (returning, output) = returning(ast, req, written.returning, false)?.unzip();
     source.insert_into(
         logical::InsertTarget { name: name.clone(), oid: target.oid(), fields: fields.into() },
         output.as_deref(),
     );
     let conflict = match written.conflict {
-        Some(conflict) => {
-            Some(bind_conflict(ast, catalog, parameters, session, &name, &targets, conflict)?)
-        }
+        Some(conflict) => Some(bind_conflict(ast, req, &name, &targets, conflict)?),
         None => None,
     };
-    let checks = bind_checks_context(catalog, parameters, session, &name)?;
+    let checks = bind_checks_context(req, &name)?;
     Ok(Bound::Insert(Insert {
         name,
         source,
@@ -3579,10 +3485,14 @@ pub fn bind_default_values(
     default: &str,
     rows: usize,
 ) -> Result<Plan> {
-    let context =
-        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    let names = brew_catalog::NameResolver::for_session(catalog, session);
-    let mut binder = Binder::with_context(&names, &context, session);
+    let req = BindRequest::new(
+        catalog,
+        parameters,
+        session,
+        parameters.functions().cloned().unwrap_or_default(),
+        false,
+    );
+    let mut binder = Binder::from_request(&req);
     let expr = binder.bind_default(Some(default), &field.ty)?;
     let chunks = (0..rows)
         .step_by(brew_vector::VECTOR_SIZE)
@@ -3620,10 +3530,14 @@ pub fn bind_insert_batches(
     if target.oid != table.oid() || table.columns() != target.fields.as_ref() {
         return Err(Error::invalid_input("insert target changed"));
     }
-    let context =
-        BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    let names = brew_catalog::NameResolver::for_session(catalog, session);
-    let mut binder = Binder::with_context(&names, &context, session);
+    let req = BindRequest::new(
+        catalog,
+        parameters,
+        session,
+        parameters.functions().cloned().unwrap_or_default(),
+        false,
+    );
+    let mut binder = Binder::from_request(&req);
     let index = binder.fresh_index();
     let input = binder.plan_mut().add_node(logical::ChunkScan {
         index,
@@ -3665,9 +3579,9 @@ fn generate(
     if types.len() != width {
         return Err(Error::internal("a write of generated columns of the wrong width"));
     }
-    for at in generated_order(table)? {
+    for at in generated_order(&binder.request, table)? {
         let text = table.generated(at).unwrap_or_default();
-        let (parsed, expr) = check_ast(text)?;
+        let (parsed, expr) = check_ast(&binder.request, text)?;
         let mut scope = crate::bind::scope::Scope::empty();
         for (place, field) in fields.iter().enumerate() {
             scope.push(crate::bind::scope::Visible {
@@ -3725,13 +3639,13 @@ fn generate(
 
 /// The generated columns of a table in an order where each comes after every generated column it
 /// reads. The table refused a circle when it was made, so one is an internal error here.
-fn generated_order(table: &brew_catalog::TableMeta) -> Result<Vec<usize>> {
+fn generated_order(req: &BindRequest<'_>, table: &brew_catalog::TableMeta) -> Result<Vec<usize>> {
     let fields = table.columns();
     let mut waiting = Vec::new();
     for at in 0..fields.len() {
         if let Some(text) = table.generated(at) {
             let mut reads = Vec::new();
-            for used in columns_in(text)? {
+            for used in columns_in(req, text)? {
                 if let Some(place) = fields.iter().position(|field| same_name(&field.name, &used))
                     && place != at
                     && table.generated(place).is_some()
@@ -3756,18 +3670,11 @@ fn generated_order(table: &brew_catalog::TableMeta) -> Result<Vec<usize>> {
 
 /// The rows of a table with its generated columns worked out again, for an `ON CONFLICT DO UPDATE`
 /// that changed the columns they read.
-fn regenerate(
-    ast: &Ast,
-    (catalog, parameters, session): (
-        &brew_catalog::NameResolver<'_>,
-        &BindingContext<'_>,
-        &Session,
-    ),
-    name: &QualifiedName,
-) -> Result<Plan> {
+fn regenerate(ast: &Ast, req: &BindRequest<'_>, name: &QualifiedName) -> Result<Plan> {
+    let catalog = req.catalog;
     let table = catalog.table(name)?;
     let fields = table.columns();
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    let mut binder = Binder::from_request(req);
     let (root, scope) =
         binder.bind_catalog_table(ast, name, name.table.clone(), ast::Slice::default())?;
     let mut exprs = Vec::with_capacity(fields.len());
@@ -3825,13 +3732,13 @@ fn all_default(ast: &Ast, source: ast::QueryRef, from: usize) -> bool {
 /// names no key or leaves which key open when that matters.
 fn bind_conflict(
     ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
+    req: &BindRequest<'_>,
     name: &QualifiedName,
     targets: &[usize],
     conflict: ast::Conflict,
 ) -> Result<Conflict> {
+    let catalog = req.catalog;
+    let session = req.session;
     let table = catalog.table(name)?;
     let fields = table.columns();
     // A unique index is a conflict target as a key is, which is how the pin counts them too.
@@ -3923,7 +3830,7 @@ fn bind_conflict(
                 columns.push(at);
             }
             let defaulted = conflict_defaults(ast, query, arbiter)?;
-            let mut binder = Binder::with_context(catalog, parameters, session);
+            let mut binder = Binder::from_request(req);
             binder.upsert = true;
             binder.default_as_null = defaulted.contains(&true);
             let (root, scope) = binder.bind_query(ast, query)?;
@@ -3953,7 +3860,7 @@ fn bind_conflict(
                 binder.plan_mut().add_node(logical::Project { input: root, index, exprs, names });
             let plan = Box::new(finish(binder, root)?);
             let generate = if table.has_generated() {
-                Some(Box::new(regenerate(ast, (catalog, parameters, session), name)?))
+                Some(Box::new(regenerate(ast, req, name)?))
             } else {
                 None
             };
@@ -4093,17 +4000,12 @@ fn repeated_update_column(column: &str) -> Error {
 /// searched `CASE` does with one, so the one expression covers both. After the table's columns
 /// comes the flag saying which rows matched, which are the rows an `UPDATE` changed and the rows a
 /// `DELETE` takes out.
-fn change(
-    ast: &Ast,
-    catalog: &brew_catalog::NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-    index: ast::InsertRef,
-    delete: bool,
-) -> Result<Bound> {
+fn change(ast: &Ast, req: &BindRequest<'_>, index: ast::InsertRef, delete: bool) -> Result<Bound> {
+    let catalog = req.catalog;
+    let session = req.session;
     let written = ast.insert(index);
     let parts: Vec<&str> = ast.name(written.name).collect();
-    let name = written_target(ast, catalog, &written, &parts)?;
+    let name = written_target(ast, catalog, req.search_path(), &written, &parts)?;
     if catalog.entry(&name)? == Entry::View {
         return Err(Error::binder(if delete {
             "Can only delete from base table"
@@ -4157,9 +4059,9 @@ fn change(
             .unplaced());
         }
     }
-    per_row(ast, catalog, &[written.filter], RowClause::Where)?;
-    per_row(ast, catalog, ast.expr_list(written.values), RowClause::Set)?;
-    let mut binder = Binder::with_context(catalog, parameters, session);
+    per_row(ast, req, &[written.filter], RowClause::Where)?;
+    per_row(ast, req, ast.expr_list(written.values), RowClause::Set)?;
+    let mut binder = Binder::from_request(req);
     binder.default_as_null = defaulted.contains(&true);
     binder.unknowns_kept = true;
     let (root, scope) = binder.bind_query(ast, written.source)?;
@@ -4178,21 +4080,20 @@ fn change(
     };
     let hit = column(&mut binder, width);
     let hit = binder.checked_cast_to(hit, &LogicalType::Boolean, false)?;
-    let returning = returning(ast, catalog, parameters, session, written.returning, delete)?
-        .map(|(plan, _)| plan);
+    let returning = returning(ast, req, written.returning, delete)?.map(|(plan, _)| plan);
     // A delete that marks its rows gone needs only which rows those are, so the source reads the
     // columns of the condition and not the rest. See [`Catalog::takes_rows`].
     // A trigger reads every column of the rows it changed, so a statement that fires one keeps them.
     // A generated column is worked out again from the whole new row, so an update of a table with
     // one reads every column.
-    let takes_rows = parameters
-        .bind_context
+    let takes_rows = req
+        .host
         .and_then(|ctx| ctx.table_storage(&name.catalog, &name.schema, &name.table))
         .and_then(brew_storage::engine::TableStorage::row_storage)
         .is_some_and(brew_storage::RowStorage::supports_masked_writes)
         && !catalog.referenced(&name);
     let narrow = returning.is_none()
-        && parameters.capture().is_none()
+        && req.parameters.capture().is_none()
         && takes_rows
         && (delete || !table.has_generated());
     // An update that writes its rows beside the file reads the new values and not the old ones,
@@ -4255,8 +4156,7 @@ fn change(
     let root = if delete { root } else { generate(&mut binder, (root, index), &fields, table, 1)? };
     let source = finish(binder, root)?;
     let write = if delete { Write::Delete } else { Write::Update };
-    let checks =
-        if delete { None } else { bind_checks_context(catalog, parameters, session, &name)? };
+    let checks = if delete { None } else { bind_checks_context(req, &name)? };
     Ok(Bound::Insert(Insert { name, source, write, returning, conflict: None, checks, patched }))
 }
 

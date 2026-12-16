@@ -165,6 +165,11 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
     assert_eq!(dyn_ctx.dialect().name(), "duckdb");
 
     let binder = StatementBinder::new(dyn_ctx);
+    binder.bind_sql("EXPLAIN SELECT id FROM host_custom_table()", &Parameters::new())?;
+    binder.bind_sql(
+        "CREATE MACRO from_host() AS TABLE SELECT id FROM host_custom_table()",
+        &Parameters::new(),
+    )?;
     let bound = binder.bind_statement(
         &CustomPingStmt { target: Some("main".into()) },
         &Parameters::positional(vec![Value::BigInt(1)]),

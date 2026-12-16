@@ -26,7 +26,7 @@ The existing Expr/Plan arena, expression references and parallel type arrays rem
 
 Plan clone and optimizer expression reconstruction retain the selected identity and Arc implementation. The binding environment's registry version is recorded before expression construction, including expressions subsequently folded to constants. Scalar binding checks both the declared and actual implementation family.
 
-BindingContext borrows the original Parameters and carries one immutable function view. Ordinary statements, nested binders, named EXECUTE and Prepared use this environment without copying parameter values merely to attach registration. Parameters::new remains a const, allocation-free constructor.
+`BindContext` supplies host services. A `BindRequest` borrows the catalog, session and parameters and captures the function view once for the statement. The binder owns mutable query scopes. Ordinary statements, nested binders, named EXECUTE and Prepared use this environment without copying parameter values merely to attach registration. Parameters::new remains a const, allocation-free constructor.
 
 New registrations advance the existing description/settings stamp. Simple and Kept caches also compare the plan's actual captured registry version, so an old overload bound during concurrent registration cannot be cached as a new selection. Already bound plans retain their original implementation; new binding uses a new view. The registry exposes no replacement or removal operation.
 

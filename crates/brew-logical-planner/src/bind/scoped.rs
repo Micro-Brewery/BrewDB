@@ -11,7 +11,7 @@ impl Binder<'_> {
         arguments: &[ExprRef],
         returns: &LogicalType,
     ) -> Result<crate::plan::StrRef> {
-        let functions = match &self.functions {
+        let functions = match &self.request.functions {
             Some(view) => view.clone(),
             None => brew_functions::aggregate::builtin_functions()?,
         };
@@ -41,7 +41,7 @@ impl Binder<'_> {
         arguments: &[ExprRef],
         returns: &LogicalType,
     ) -> Result<crate::plan::StrRef> {
-        let functions = match &self.functions {
+        let functions = match &self.request.functions {
             Some(view) => view.clone(),
             None => brew_functions::window::builtin_functions()?,
         };
@@ -64,7 +64,7 @@ impl Binder<'_> {
         returns: LogicalType,
         sequence: Option<Arc<brew_common::sequence::Counter>>,
     ) -> Result<ExprRef> {
-        let functions = match &self.functions {
+        let functions = match &self.request.functions {
             Some(functions) => functions.clone(),
             None => brew_functions::scalar::context_functions()?,
         };
@@ -73,7 +73,7 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let context = brew_functions::common::ScalarBindContext {
-            session: self.session,
+            session: self.request.session,
             sequence: sequence.as_ref(),
         };
         let selected = functions

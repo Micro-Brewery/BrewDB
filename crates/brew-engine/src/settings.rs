@@ -49,10 +49,6 @@ impl Snapshot {
         brew_catalog::SearchPath::of(&self.session)
     }
 
-    pub(crate) fn names<'a>(&'a self, catalog: &'a Catalog) -> brew_catalog::NameResolver<'a> {
-        brew_catalog::NameResolver::new(catalog, self.search())
-    }
-
     pub(crate) fn seams(&self) -> Seams {
         self.seams.clone()
     }
@@ -348,7 +344,7 @@ impl Settings {
             |l| (*l.layer).clone(),
         );
         if let Some(one) = search_setting(name) {
-            write_search(base.names(&state.catalog), &mut next, one, value)?;
+            write_search(&state.catalog, base.search(), &mut next, one, value)?;
         } else {
             write_value(&base.config, &mut next, name, value)?;
         }
@@ -445,13 +441,14 @@ fn connection_scope(
 
 /// Resolve the two settings together, borrowing the path that precedes this write.
 pub(crate) fn write_search(
-    names: brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     layer: &mut Layer,
     one: bool,
     value: Option<&Value>,
 ) -> Result<()> {
     if let Some(v) = value {
-        store_search(&names.validate_path(&text_of(v), one)?, layer)
+        store_search(&catalog.validate_path(path, &text_of(v), one)?, layer)
     } else {
         layer.reset("schema")?;
         layer.reset("search_path")
@@ -494,7 +491,7 @@ fn declare(
     let asked = parse_clustering(written)?;
     let mut wanted = Vec::with_capacity(asked.len());
     for declared in &asked {
-        wanted.push(resolved(&brew_catalog::NameResolver::new(&state.catalog, path), declared)?);
+        wanted.push(resolved(&state.catalog, path, declared)?);
     }
     let cleared = state
         .catalog
@@ -513,10 +510,11 @@ fn declare(
 
 /// One written declaration as the table it names and the clustering over that table's columns.
 fn resolved(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     declared: &Declared,
 ) -> Result<(QualifiedName, Clustering)> {
-    let name = catalog.resolve(&parts(declared.table()))?;
+    let name = catalog.resolve(path, &parts(declared.table()))?;
     let fields = catalog.table(&name)?.columns();
     let mut columns = Vec::with_capacity(declared.columns().len());
     for column in declared.columns() {
@@ -533,7 +531,7 @@ fn resolved(
     // that named none leaves the width to the leading column, which is the whole of the difference
     // between the two constructors.
     let clustering = match (declared.parent(), declared.width()) {
-        (Some(parent), _) => through(catalog, &name, columns, parent)?,
+        (Some(parent), _) => through(catalog, path, &name, columns, parent)?,
         (None, Some(width)) => Clustering::new(columns, width, fields)?,
         (None, None) => Clustering::over(columns, fields)?,
     };
@@ -546,12 +544,13 @@ fn resolved(
 /// The two sides have to have the same types, which is what lets the checkpoint match a child's
 /// value to a parent's by equality alone, the way a foreign key does.
 fn through(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
     child: &QualifiedName,
     columns: Vec<u32>,
     parent: &Parent,
 ) -> Result<Clustering> {
-    let name = catalog.resolve(&parts(parent.table()))?;
+    let name = catalog.resolve(path, &parts(parent.table()))?;
     if name == *child {
         return Err(Error::invalid_input(format!(
             "invalid brew clustering: \"{}\" cannot be ordered through itself",

@@ -38,13 +38,14 @@ use crate::text;
 /// If the name does not resolve to a table, if a page or checksum the reader has to open is
 /// invalid, or if the plan asks for a column this table does not have.
 pub(crate) fn storage_info<'a>(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &brew_catalog::Catalog,
+    path: &brew_catalog::SearchPath,
     resolver: &dyn TableResolver<'a>,
     written: &str,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let parts = identifier_parts(written);
     let spelled: Vec<&str> = parts.iter().map(String::as_str).collect();
-    let name = catalog.resolve(&spelled)?;
+    let name = catalog.resolve(path, &spelled)?;
     let table = catalog.table(&name)?;
     let storage = resolver.resolve_table(&name.catalog, &name.schema, &name.table)?;
     let Some(row_storage) = storage.row_storage() else {

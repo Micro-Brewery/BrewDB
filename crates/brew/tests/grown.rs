@@ -96,7 +96,9 @@ fn a_checkpoint_folds_a_grown_table_back_into_one_file() {
 
     let third = Database::open(&name).expect("the file opens a third time");
     assert_eq!(third.value("SELECT sum(a) FROM t").expect("reads").to_string(), "6");
-    let table = third.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let table = third.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves")
+    });
     third
         .with_table_storage(&table, |storage| {
             let rows = storage.row_storage().expect("row storage").rows();

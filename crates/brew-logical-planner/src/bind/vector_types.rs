@@ -19,7 +19,6 @@
 //! unsigned case even though the function asks for one. This gives the 3, 5 and 7 the function
 //! means to give, which historical DuckDB report #44 describes.
 
-use crate::bind::host::parse_sql_with_case;
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, NodeRef};
 use brew_common::{Error, Field, LogicalType, Result, Value};
@@ -55,7 +54,7 @@ impl Binder<'_> {
         self.clause = previous;
         let types = types?;
         let text = vector_types_text(&types)?;
-        let parsed = parse_sql_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = self.request.parse(&text)?;
         let [ast::Statement::Query(query)] = parsed.statements[..] else {
             return Err(Error::internal("the text of test_vector_types is not one query"));
         };

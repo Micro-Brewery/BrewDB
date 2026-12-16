@@ -9,7 +9,7 @@
 //! The PostgreSQL checks are the ones of `ExecVacuum` in `vacuum.c`, in its order, and of
 //! `validate_va_cols_list` in `analyze.c`.
 
-use brew_catalog::{Entry, NameResolver, QualifiedName};
+use brew_catalog::{Catalog, Entry, QualifiedName};
 use brew_common::{Error, Maintenance, Result, Session, SqlState};
 use brew_parser::Ast;
 use brew_parser::ast::{self, OptionArg, UtilityOption};
@@ -56,7 +56,7 @@ struct Options {
 pub(crate) fn vacuum(
     ast: &Ast,
     written: &ast::Vacuum,
-    catalog: &NameResolver<'_>,
+    catalog: &Catalog,
     session: &Session,
 ) -> Result<Vacuum> {
     let maintenance = session.semantics().maintenance();
@@ -69,7 +69,7 @@ pub(crate) fn vacuum(
     for target in &written.targets {
         let parts: Vec<&str> = ast.name(target.name).collect();
         let name = catalog
-            .resolve(&parts)
+            .resolve(brew_catalog::SearchPath::of(session), &parts)
             .map_err(|missing| missing_relation(missing, &parts).unplaced())?;
         tables.push(name);
     }
@@ -246,7 +246,7 @@ fn skipping(name: &QualifiedName, action: &str) -> String {
 fn check_columns(
     ast: &Ast,
     columns: ast::Slice,
-    catalog: &NameResolver<'_>,
+    catalog: &Catalog,
     name: &QualifiedName,
     session: &Session,
 ) -> Result<()> {

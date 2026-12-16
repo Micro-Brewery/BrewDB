@@ -364,10 +364,7 @@ impl Shared {
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
         // does for the statements that write.
         let kept = parameters.kept();
-        let at = (
-            brew_catalog::NameResolver::for_session(&state.catalog, &session).naming(),
-            self.revision(),
-        );
+        let at = (state.catalog.naming(brew_catalog::SearchPath::of(&session)), self.revision());
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {

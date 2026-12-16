@@ -15,12 +15,12 @@ use brew_common::{Error, Result, Session};
 use brew_functions::common::FunctionView;
 use brew_functions::table::ReplacementScan;
 use brew_parser::ast::{self, Ast};
-use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
+use brew_parser::dialect::{ParseMode, SqlDialect};
 use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
 
 use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
-use crate::bind::parameters::{BindingContext, Parameters};
+use crate::bind::parameters::Parameters;
 use crate::bind::statement::{
     BindDispatchContext, BindRequest, Bound, bind_statement_with_visitor,
     default_statement_dispatcher,
@@ -53,11 +53,6 @@ pub(crate) fn parse_sql(sql: &str) -> Result<Ast> {
 /// Parses SQL text with an explicit identifier case using the active default [`SqlDialect`].
 pub(crate) fn parse_sql_with_case(sql: &str, case: IdentifierCase) -> Result<Ast> {
     Ok(default_dialect().parse_with_case(sql, ParseMode::Strict, case)?.ast)
-}
-
-/// Tokenizes SQL text using the active default [`SqlDialect`].
-pub(crate) fn tokenize_sql(sql: &str) -> Result<Vec<LexToken>> {
-    default_dialect().tokenize(sql)
 }
 
 /// Read-only bind-time environment required by SQL name, type, and overload resolution.
@@ -288,19 +283,7 @@ impl<'a> StatementBinder<'a> {
         stmt: &dyn SqlStatement,
         parameters: &Parameters,
     ) -> Result<Bound> {
-        let context = BindingContext::new(parameters, self.context.functions())
-            .with_replacement_scans(self.context.replacement_scans())
-            .with_expr_dispatcher(self.context.expr_dispatcher())
-            .with_bind_context(Some(self.context));
-        let mut req = BindRequest {
-            catalog: &brew_catalog::NameResolver::for_session(
-                self.context.catalog(),
-                self.context.session(),
-            ),
-            parameters: &context,
-            session: self.context.session(),
-            outlined: self.context.outlined(),
-        };
+        let mut req = BindRequest::from_host(self.context, parameters);
         bind_statement_with_visitor(stmt, &mut req, Some(self.context.statement_dispatcher()))
     }
 
@@ -331,14 +314,8 @@ impl<'a> StatementBinder<'a> {
             [_] => return Err(Error::not_implemented("a statement that is not a query")),
             _ => return Err(Error::not_implemented("a script of more than one statement")),
         };
-        let context = BindingContext::new(parameters, self.context.functions())
-            .with_replacement_scans(self.context.replacement_scans())
-            .with_expr_dispatcher(self.context.expr_dispatcher())
-            .with_bind_context(Some(self.context));
-        let names =
-            brew_catalog::NameResolver::for_session(self.context.catalog(), self.context.session());
-        let mut binder = Binder::with_context(&names, &context, self.context.session());
-        binder.outlined = self.context.outlined();
+        let req = BindRequest::from_host(self.context, parameters);
+        let mut binder = Binder::from_request(&req);
         let (root, _) = binder.bind_query(ast, query)?;
         let mut plan = binder.into_plan();
         plan.set_root(root);

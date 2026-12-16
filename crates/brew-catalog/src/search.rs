@@ -6,6 +6,7 @@
 //! text is read the way the pin reads it, so a dot splits a database from a schema, a comma splits
 //! one entry from the next, and double quotes keep either as part of a name.
 
+use crate::{DEFAULT_CATALOG, DEFAULT_SCHEMA};
 use brew_common::config::{ConfigKey, RegistryBuilder, Scope, text_of};
 use brew_common::{Error, Result, Session};
 
@@ -21,6 +22,56 @@ pub struct SearchPath {
 pub static EMPTY_PATH: SearchPath = SearchPath::EMPTY;
 
 impl SearchPath {
+    /// The catalog an unqualified name resolves in, which is the first entry of the search path's
+    /// when one is set.
+    #[must_use]
+    pub fn default_catalog(&self) -> &str {
+        self.entries.first().map_or(DEFAULT_CATALOG, SearchEntry::database)
+    }
+
+    /// The schema an unqualified name resolves in, which is the first entry of the search path's
+    /// when one is set.
+    #[must_use]
+    pub fn default_schema(&self) -> &str {
+        self.entries.first().map_or(DEFAULT_SCHEMA, |entry| &entry.schema)
+    }
+
+    /// The search path the way `current_setting('search_path')` writes it, empty when none is set.
+    #[must_use]
+    pub fn setting(&self) -> String {
+        SearchPath::text(&self.entries)
+    }
+
+    /// The schemas on the search path, which `current_schemas` lists. Only the ones that were set
+    /// unless `implicit` is, and then `temp.main` before them and the default database's `main`,
+    /// `system.main` and `system.pg_catalog` after them.
+    #[must_use]
+    pub fn search_schemas(&self, implicit: bool) -> Vec<String> {
+        let set = self.entries.iter().map(|entry| entry.schema.clone());
+        if !implicit {
+            return set.collect();
+        }
+        let mut schemas = vec!["main".to_string()];
+        schemas.extend(set);
+        schemas.extend(["main", "main", "pg_catalog"].map(String::from));
+        schemas
+    }
+
+    /// The whole search path as pairs of a database and a schema, in the order the pin walks it:
+    /// `temp.main`, the entries that were set, then `main` with no database, `system.main` and
+    /// `system.pg_catalog`. An entry written without a database has an empty one, and so does the
+    /// implicit `main`, which is how the pin holds them and what `in_search_path` compares.
+    #[must_use]
+    pub fn search_pairs(&self) -> Vec<(String, String)> {
+        let mut pairs = vec![("temp".to_string(), "main".to_string())];
+        pairs
+            .extend(self.entries.iter().map(|entry| (entry.catalog.clone(), entry.schema.clone())));
+        pairs.push((String::new(), "main".to_string()));
+        pairs.push(("system".to_string(), "main".to_string()));
+        pairs.push(("system".to_string(), "pg_catalog".to_string()));
+        pairs
+    }
+
     pub const EMPTY: Self = Self { entries: Vec::new(), revision: 0 };
 
     #[must_use]
@@ -54,10 +105,7 @@ impl SearchPath {
             } else {
                 name.clone()
             };
-            return Some(vec![SearchEntry {
-                catalog: db,
-                schema: crate::DEFAULT_SCHEMA.to_owned(),
-            }]);
+            return Some(vec![SearchEntry { catalog: db, schema: DEFAULT_SCHEMA.to_owned() }]);
         }
         if self.entries.iter().all(attached) {
             return None;
@@ -96,6 +144,10 @@ pub struct SearchEntry {
 }
 
 impl SearchEntry {
+    pub(crate) fn database(&self) -> &str {
+        if self.catalog.is_empty() { DEFAULT_CATALOG } else { &self.catalog }
+    }
+
     /// The entry the way `current_setting('search_path')` writes it.
     #[must_use]
     pub fn text(&self) -> String {

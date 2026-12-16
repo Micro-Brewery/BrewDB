@@ -234,9 +234,9 @@ impl Connection {
     pub fn load_target(&self, parts: &[&str]) -> Result<LoadTarget> {
         let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
-        let name = snapshot
-            .names(&state.catalog)
-            .resolve(parts)
+        let name = state
+            .catalog
+            .resolve(snapshot.search(), parts)
             .map_err(|e| self.shared.process_error(e))?;
         let table = state.catalog.table(&name).map_err(|e| self.shared.process_error(e))?;
         let width = table.columns().len();

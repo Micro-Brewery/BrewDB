@@ -153,9 +153,9 @@ impl Database {
         self.shared.unlogged();
         let created = {
             let mut state = self.shared.write();
-            snapshot
-                .names(&state.catalog)
-                .resolve_for_create(&parts)
+            state
+                .catalog
+                .resolve_for_create(snapshot.search(), &parts)
                 .and_then(|name| state.create_table(name, columns))
         };
         let settled = self.shared.settle(writing);
@@ -176,7 +176,10 @@ impl Database {
         self.shared.unlogged();
         let dropped = {
             let mut state = self.shared.write();
-            snapshot.names(&state.catalog).resolve(&parts).and_then(|name| state.drop_table(&name))
+            state
+                .catalog
+                .resolve(snapshot.search(), &parts)
+                .and_then(|name| state.drop_table(&name))
         };
         let settled = self.shared.settle(writing);
         dropped.and(settled)
@@ -212,7 +215,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
-        let resolved = snapshot.names(&state.catalog).resolve(&parts)?;
+        let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let storage = state.table_storage(&resolved)?;
         let count = storage
             .statistics()
@@ -252,7 +255,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
-        let resolved = snapshot.names(&state.catalog).resolve(&parts)?;
+        let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let table = state.catalog.table(&resolved)?;
         let columns: Vec<String> = table
             .columns()

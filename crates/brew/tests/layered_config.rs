@@ -410,3 +410,19 @@ fn unqualified_ddl_uses_the_path_and_preserves_same_named_objects_elsewhere() {
     assert_eq!(db.table_len("main.t").unwrap(), 0);
     assert!(db.table_len("s.t").is_err());
 }
+
+#[test]
+fn aggregate_detection_uses_the_same_macro_as_expansion() {
+    let db = Database::new();
+    db.execute(
+        "create schema s; create table t(i int); insert into t values (1), (2);
+        create macro pick(x) as sum(x); create macro s.pick(x) as x + 1",
+    )
+    .unwrap();
+    let c = db.connect();
+    c.execute("set search_path = 's'").unwrap();
+    c.execute("update t set i = pick(i)").unwrap();
+    assert_eq!(db.value("select pick(i) from t").unwrap().to_string(), "5");
+    assert!(c.execute("update t set i = main.pick(i)").is_err());
+    db.execute("update t set i = s.pick(i)").unwrap();
+}

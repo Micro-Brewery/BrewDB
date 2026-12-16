@@ -34,7 +34,7 @@ use brew_functions::{Columns, FunctionKind, Resolved, kind_of, resolve};
 use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{is_file, is_pattern};
 
-use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case};
+use crate::bind::host::parse_sql_with_case as parse_ast_with_case;
 use crate::plan::{
     AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
@@ -90,8 +90,14 @@ pub fn bind_with(
         [_] => return Err(Error::not_implemented("a statement that is not a query")),
         _ => return Err(Error::not_implemented("a script of more than one statement")),
     };
-    let names = brew_catalog::NameResolver::for_session(catalog, session);
-    let mut binder = Binder::with(&names, parameters, session);
+    let req = crate::bind::statement::BindRequest::new(
+        catalog,
+        parameters,
+        session,
+        parameters.functions().cloned(),
+        false,
+    );
+    let mut binder = Binder::from_request(&req);
     let (root, _) = binder.bind_query(ast, query)?;
     let mut plan = binder.into_plan();
     plan.set_root(root);
@@ -439,18 +445,8 @@ type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 /// The state one binding run carries.
 #[derive(Debug)]
 pub(crate) struct Binder<'a> {
-    catalog: &'a brew_catalog::NameResolver<'a>,
-    /// What the parameters were given, empty for a statement that is not prepared.
-    pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: Option<brew_functions::common::FunctionView>,
+    pub(super) request: crate::bind::statement::BindRequest<'a>,
     pub(crate) table_functions: brew_functions::table::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
-    /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
-    pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
-    /// Optional bind context for read-only storage metadata/statistics lookup.
-    pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
-    /// What the settings are now, which is what `current_setting()` folds to.
-    pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
     pub(crate) semantics: Semantics,
     plan: Plan,
@@ -589,15 +585,6 @@ pub(crate) struct Binder<'a> {
     /// Whether a name that is no column is read as the string it spells, which is what the pin
     /// does in the arguments of most table functions. See [`brew_functions::table::TableExecution::supports_lateral`].
     pub(crate) identifiers_as_strings: bool,
-    /// Whether a Parquet file that could be read through a native mirror is bound from its outline
-    /// alone, which is the columns and the row count and none of the row groups.
-    ///
-    /// Set by a bind whose plan is thrown away: a `CREATE VIEW`, and the first bind of a query that
-    /// may be bound again once its mirrors are in. A plan bound this way knows no bounds and no
-    /// distinct counts for the file, so the caller must not run it, and every read it did this for
-    /// asked for a mirror, which is how the caller knows to bind again. See
-    /// [`brew_formats::parquet::Outline`].
-    pub(crate) outlined: bool,
     /// The views whose bodies are open on the stack, which is what catches a cycle.
     expanding: Vec<String>,
     /// The materialised `WITH` definitions whose bodies are being bound, innermost last.
@@ -646,49 +633,24 @@ struct HeldSide {
 }
 
 impl<'a> Binder<'a> {
-    pub(crate) fn with_context(
-        catalog: &'a brew_catalog::NameResolver<'a>,
-        context: &crate::bind::parameters::BindingContext<'a>,
-        session: &'a Session,
-    ) -> Self {
-        let mut binder = Self::with(catalog, context.parameters, session);
-        binder.functions = Some(context.functions.clone());
-        binder.table_functions = super::expansion::tables(Some(&context.functions));
-        binder.replacement_scans = context.replacement_scans.clone();
-        binder.expr_dispatcher = context.expr_dispatcher;
-        binder.bind_context = context.bind_context;
-        binder.plan.set_function_version(context.functions.version());
-        binder
-    }
-
-    pub(crate) fn with(
-        catalog: &'a brew_catalog::NameResolver<'a>,
-        parameters: &'a Parameters,
-        session: &'a Session,
-    ) -> Self {
+    pub(crate) fn from_request(req: &crate::bind::statement::BindRequest<'a>) -> Self {
         let mut plan = Plan::new();
-        if let Some(functions) = parameters.functions() {
+        if let Some(functions) = &req.functions {
             plan.set_function_version(functions.version());
         }
-        if parameters.kept().is_some() {
+        if req.parameters.kept().is_some() {
             plan.watch_parameters();
         }
         Self {
-            catalog,
-            parameters,
-            functions: parameters.functions().cloned(),
-            table_functions: super::expansion::tables(parameters.functions()),
-            replacement_scans: Vec::new(),
-            expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
-            bind_context: None,
-            session,
-            semantics: session.semantics(),
+            request: req.clone(),
+            table_functions: super::expansion::tables(req.functions.as_ref()),
+            semantics: req.session.semantics(),
             plan,
             next_index: 0,
             current_span: Span::new(0, 0),
             pinned_span: None,
             collated: crate::bind::collate::Collated::default(),
-            pin_collated: crate::bind::collation::PinCollated::for_session(session),
+            pin_collated: crate::bind::collation::PinCollated::for_session(req.session),
             inlined: None,
             aggregation: None,
             want_ascending: false,
@@ -735,7 +697,6 @@ impl<'a> Binder<'a> {
             exporting: false,
             clause: "SELECT clause",
             identifiers_as_strings: false,
-            outlined: false,
             expanding: Vec::new(),
             materialized: Vec::new(),
             recursing: Vec::new(),
@@ -749,8 +710,12 @@ impl<'a> Binder<'a> {
         }
     }
 
-    pub(crate) fn catalog(&self) -> &'a brew_catalog::NameResolver<'a> {
-        self.catalog
+    pub(crate) fn search_path(&self) -> &'a brew_catalog::SearchPath {
+        self.request.search_path()
+    }
+
+    pub(crate) fn catalog(&self) -> &'a Catalog {
+        self.request.catalog
     }
 
     /// When this statement started, in microseconds since the epoch.
@@ -760,14 +725,14 @@ impl<'a> Binder<'a> {
     /// in the `stability` column of `duckdb_functions()`, where every one of these is
     /// `CONSISTENT_WITHIN_QUERY`. A query that never asks never reads the clock.
     pub(crate) fn instant(&mut self) -> i64 {
-        let begun = self.session.begun().or(self.session.statement_start());
+        let begun = self.request.session.begun().or(self.request.session.statement_start());
         *self.started.get_or_insert_with(|| begun.unwrap_or_else(crate::bind::context::micros_now))
     }
 
     /// Notes, for a statement that is being described, that it calls a function whose answer is
     /// settled once per transaction. See [`crate::bind::Described::per_transaction`].
     pub(crate) fn read_per_transaction(&self) {
-        if let Some(placeholders) = self.parameters.placeholders() {
+        if let Some(placeholders) = self.request.parameters.placeholders() {
             placeholders.read_per_transaction();
         }
     }
@@ -1071,7 +1036,7 @@ impl<'a> Binder<'a> {
     /// handed in with the parameters. A plan wanted without running it, which is what `EXPLAIN`
     /// asks for, has no rows to read.
     fn bind_written(&mut self, index: u32, name: &str) -> Result<(NodeRef, Scope)> {
-        let Some(written) = self.parameters.written(index) else {
+        let Some(written) = self.request.parameters.written(index) else {
             return Err(Error::not_implemented(
                 "a data-modifying WITH definition in a statement that does not run it",
             ));
@@ -2517,7 +2482,7 @@ impl<'a> Binder<'a> {
                     target_node.downcast_ref::<ast::ParameterExpr>()
                 {
                     // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+                    self.request.parameters.declared_type(ast.string(name)).map(Origin::typed)
                 } else if let Some(&ast::CastExpr { ty, .. }) =
                     target_node.downcast_ref::<ast::CastExpr>()
                 {

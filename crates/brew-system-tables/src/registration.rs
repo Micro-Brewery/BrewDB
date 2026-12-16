@@ -344,10 +344,7 @@ static TABLES: &[SystemTable] = &[
         "duckdb_dependencies",
         dependency_fields,
         Rows::Catalog(|catalog, _, _, context| {
-            entries::dependencies(&brew_catalog::NameResolver::for_session(
-                catalog,
-                context.session,
-            ))
+            entries::dependencies(catalog, brew_catalog::SearchPath::of(context.session))
         }),
     ),
     SystemTable::new(
@@ -369,7 +366,7 @@ static TABLES: &[SystemTable] = &[
         "pragma_show_tables",
         show_table_fields,
         Rows::Catalog(|catalog, _, _, context| {
-            entries::showtables(&brew_catalog::NameResolver::for_session(catalog, context.session))
+            entries::showtables(catalog, brew_catalog::SearchPath::of(context.session))
         }),
     )
     .pragma(),
@@ -390,7 +387,8 @@ static TABLES: &[SystemTable] = &[
         storage_info_fields,
         Rows::Catalog(|catalog, resolver, arg, context| {
             storage_info::storage_info(
-                &brew_catalog::NameResolver::for_session(catalog, context.session),
+                catalog,
+                brew_catalog::SearchPath::of(context.session),
                 resolver,
                 arg.ok_or_else(|| {
                     Error::internal("pragma_storage_info() requires a table name argument")
