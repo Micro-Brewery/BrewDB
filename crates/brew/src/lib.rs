@@ -111,6 +111,11 @@ mod database;
 #[cfg(test)]
 mod tests;
 
+/// Typed keys, registry and provenance of effective settings.
+pub use brew_common::config;
+pub use brew_common::config::{
+    ConfigSnapshot, DatabaseConfig, GlobalConfig, QueryConfig, SessionConfig,
+};
 pub use brew_engine::Appender;
 pub use brew_engine::syntax::{
     RowOrder, accepts, line_and_column, parses, row_order, split, statement_kind, statement_kinds,
@@ -120,7 +125,7 @@ pub use brew_engine::{
     Config, Connection, Description, LoadTarget, Notice, Prepared, QueryResult, RowSink, Statement,
     Transaction, is_complete, parse_size, statements, streaming,
 };
-pub use database::Database;
+pub use database::{Database, Runtime};
 
 // The types the API deals in, so a program that embeds brew depends on this crate and nothing else.
 // `brewdb-testing` links this crate; querybrew runs the shell built on it. An embedding caller

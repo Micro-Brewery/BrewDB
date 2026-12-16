@@ -30,6 +30,7 @@ pub mod bit;
 pub mod bounds;
 pub mod cancel;
 pub mod clustering;
+pub mod config;
 pub mod error;
 pub mod float;
 pub mod generated;

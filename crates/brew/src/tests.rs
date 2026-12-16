@@ -3456,6 +3456,15 @@ fn preserve_identifier_case_keeps_legacy_boolean_aliases_and_metadata() {
     );
     let null = db.execute("SET preserve_identifier_case = NULL").expect_err("null mode");
     assert_eq!(null.message(), "preserve_identifier_case setting cannot be NULL");
+    // Failed writes leave the last successful session override in place.
+    assert_eq!(
+        rows(
+            &db,
+            "SELECT value, scope FROM duckdb_settings() WHERE name = 'preserve_identifier_case'"
+        ),
+        vec![vec![text("lowercase"), text("LOCAL")]]
+    );
+    db.execute("RESET preserve_identifier_case").expect("inherit the database value");
     assert_eq!(
         rows(
             &db,
@@ -7513,6 +7522,7 @@ fn the_policy_is_a_seam_like_the_rest_and_a_mistyped_one_names_the_seams() {
 
     let error = db.execute("SET \"seam.hash.tabel\" = 'unchained'").unwrap_err();
     assert_eq!(error.code().duckdb_name(), "Catalog Error");
+    assert!(error.message().contains("no seam called hash.tabel"), "{error}");
     assert!(error.message().contains("brew_strategies()"), "{error}");
 
     let error = db.execute("SET seam_policy = 'clever'").unwrap_err();

@@ -3958,15 +3958,16 @@ impl Binder<'_> {
         };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
-        // The search path is on the catalog rather than in the session, because the catalog is
-        // what reads it for every name.
-        if name.eq_ignore_ascii_case("schema") {
-            let schema = self.catalog().default_schema().to_string();
-            return Ok(Some(self.add_constant(Value::Varchar(schema))));
-        }
-        if name.eq_ignore_ascii_case("search_path") {
-            let path = self.catalog().search_path();
-            return Ok(Some(self.add_constant(Value::Varchar(path))));
+        // Standalone binders can have a catalog without an engine configuration.
+        if self.session.config().is_none() {
+            if name.eq_ignore_ascii_case("schema") {
+                let schema = self.catalog().default_schema().to_string();
+                return Ok(Some(self.add_constant(Value::Varchar(schema))));
+            }
+            if name.eq_ignore_ascii_case("search_path") {
+                let path = self.catalog().search_path();
+                return Ok(Some(self.add_constant(Value::Varchar(path))));
+            }
         }
         let Some(known) = brew_functions::setting_named(&name) else {
             let value = self
@@ -4124,6 +4125,9 @@ impl Binder<'_> {
         if let Some(pinned) = brew_common::seam::Settings::written_get(self.session.seams(), name)?
         {
             return Ok(Some(Value::Varchar(pinned)));
+        }
+        if let Some(value) = self.session.config().and_then(|c| c.sql_value(name)) {
+            return Ok(Some(value));
         }
         if looks_like_rule(name) {
             return Err(Error::catalog(format!(

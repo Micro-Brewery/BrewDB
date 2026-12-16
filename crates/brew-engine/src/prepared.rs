@@ -1,6 +1,5 @@
 //! A statement parsed once and run many times, with values for its parameters.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta};
@@ -21,7 +20,6 @@ use crate::connection::single;
 use crate::database::Shared;
 use crate::query::kept;
 use crate::result::QueryResult;
-use crate::settings::Settings;
 use crate::state::DatabaseState;
 
 /// What [`Prepared::describe`] found.
@@ -108,6 +106,7 @@ struct Described {
 struct EngineDirectWriteEnv<'a, 'q> {
     shared: &'a Shared,
     state: &'a mut DatabaseState,
+    path: &'a brew_catalog::SearchPath,
     query: &'a crate::query::Query<'q>,
     transacting: bool,
     pending_claim: Option<(i64, crate::txn::Marks)>,
@@ -116,6 +115,10 @@ struct EngineDirectWriteEnv<'a, 'q> {
 impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     fn catalog(&self) -> &Catalog {
         &self.state.catalog
+    }
+
+    fn names(&self) -> brew_catalog::NameResolver<'_> {
+        brew_catalog::NameResolver::new(&self.state.catalog, self.path)
     }
 
     fn table_storage(&self, name: &QualifiedName) -> Result<&dyn TableStorage> {
@@ -131,7 +134,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn workers(&self) -> usize {
-        self.shared.instance.pool.threads()
+        self.shared.budget().pool.threads()
     }
 
     fn fill_defaults(
@@ -146,7 +149,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
             fills,
             table,
             || self.query.transaction_start(),
-            |utc| self.shared.reading("TimeZone", |settings| settings.local_micros(utc)),
+            |utc| self.shared.config_snapshot().session.local_micros(utc),
         )
     }
 
@@ -191,7 +194,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         // Only added to, which another writer adding to the row does not meet, unless waiting
         // is off and every write of a row is to fail as the pin's does.
         let columns = updated_columns.map(|(cols, all_additive)| {
-            let delta = all_additive && !self.shared.instance.settings.lock_timeout().is_zero();
+            let delta = all_additive && !self.shared.config_snapshot().lock_timeout().is_zero();
             (cols, delta)
         });
         match self.shared.claim(table, storage, delete, (&[row_number], table_rows), columns) {
@@ -329,9 +332,13 @@ impl Shared {
         let mut unanswered = false;
         let mut note = None;
         let result = kept(sql, 0, query, |_| {
-            match direct_exec::run_read(&state.catalog, &resolver, shape, given, || {
-                self.reading("default_order", Settings::default_descending)
-            }) {
+            match direct_exec::run_read(
+                &self.config_snapshot().names(&state.catalog),
+                &resolver,
+                shape,
+                given,
+                || self.config_snapshot().session.semantics().default_descending(),
+            ) {
                 Some(Ok(outcome)) => {
                     note = Some(outcome.note);
                     Ok(self.direct_result(
@@ -377,7 +384,9 @@ impl Shared {
         let mut unanswered = false;
         let mut mutated = false;
         let result = kept(sql, 0, query, |_| {
+            let snapshot = self.config_snapshot();
             let mut env = EngineDirectWriteEnv {
+                path: snapshot.search(),
                 shared: self,
                 state: &mut state,
                 query,
@@ -472,9 +481,10 @@ impl Shared {
         if refused {
             return None;
         }
+        let snapshot = self.entry_snapshot();
         let state = self.read();
         let resolver: &DatabaseState = &state;
-        direct_exec::direct_plan(&state.catalog, &resolver, shape)
+        direct_exec::direct_plan(&snapshot.names(&state.catalog), &resolver, shape)
     }
 
     /// The types `duckdb_prepared_statements()` gives a prepared statement's answer, or `None`
@@ -504,7 +514,7 @@ impl Shared {
     /// session. Two equal stamps describe a statement the same way.
     pub(crate) fn stamp(&self) -> (u64, u64, Session) {
         let generation = self.read().catalog.generation();
-        (generation, self.instance.settings_revision.load(Ordering::Relaxed), self.session())
+        (generation, self.revision(), self.session())
     }
 }
 
@@ -661,19 +671,21 @@ impl Prepared {
     /// not use, or anything binding and running the statement reports.
     pub fn execute(&self, values: &[Value]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
-        let result = self.shared.in_transaction(&self.sql, || {
+        let shared = self.shared.statement();
+        let token = shared.scope(&self.sql, shared.restart(&self.cancel));
+        let result = shared.in_transaction(&self.sql, || {
             // The short ways, which have the values they want and nothing else, read them where
             // they are rather than copying them into parameters to look them up by name again.
             if self.numbered
                 && values.len() == self.names.len()
-                && let Some(done) = self.short(Given::Positional(values), &token)
+                && let Some(done) =
+                    shared.run_short(&self.short, Given::Positional(values), &self.sql, &token)
             {
                 return done;
             }
             let mut parameters = self.typed(Parameters::positional(values.to_vec()));
             parameters.keep_in(self.kept.clone());
-            self.run(&parameters, &token)
+            self.run(&shared, &parameters, &token)
         });
         result.map_err(|error| self.shared.process_error(error))
     }
@@ -689,14 +701,15 @@ impl Prepared {
     /// The same as [`Prepared::execute`].
     pub fn execute_named(&self, values: &[(&str, Value)]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        let token = self.shared.scope(&self.sql, self.shared.restart(&self.cancel));
+        let shared = self.shared.statement();
+        let token = shared.scope(&self.sql, shared.restart(&self.cancel));
         let mut parameters = Parameters::new();
         for (name, value) in values {
             parameters.set(*name, value.clone());
         }
         let mut parameters = self.typed(parameters);
         parameters.keep_in(self.kept.clone());
-        let result = self.shared.in_transaction(&self.sql, || self.run(&parameters, &token));
+        let result = shared.in_transaction(&self.sql, || self.run(&shared, &parameters, &token));
         result.map_err(|error| self.shared.process_error(error))
     }
 
@@ -710,25 +723,22 @@ impl Prepared {
         single(&self.execute(values)?)
     }
 
-    /// The statement run one of the ways that skip binding and planning, where one of them takes
-    /// it: an insert of a row or a few, a read by key, a write by key, a short range or an upsert.
-    fn short(
-        &self,
-        given: Given<'_>,
-        token: &crate::query::Query<'_>,
-    ) -> Option<Result<QueryResult>> {
-        self.shared.run_short(&self.short, given, &self.sql, token)
-    }
-
     /// Checks the values against the statement and runs it.
-    fn run(&self, parameters: &Parameters, token: &crate::query::Query<'_>) -> Result<QueryResult> {
+    fn run(
+        &self,
+        shared: &Shared,
+        parameters: &Parameters,
+        token: &crate::query::Query<'_>,
+    ) -> Result<QueryResult> {
         self.check(parameters)?;
-        if let Some(done) = self.short(Given::Named(parameters), token) {
+        if let Some(done) =
+            shared.run_short(&self.short, Given::Named(parameters), &self.sql, token)
+        {
             return done;
         }
         // Zero for the parse, because this statement was parsed once at `PREPARE` and the whole
         // point of it is that this execution did not parse anything.
-        self.shared.execute_statements(&self.statements, &self.sql, parameters, token, 0)
+        shared.execute_statements(&self.statements, &self.sql, parameters, token, 0)
     }
 
     /// Both halves of the mismatch, in DuckDB's words.

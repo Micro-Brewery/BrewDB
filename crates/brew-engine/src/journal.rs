@@ -42,7 +42,7 @@ use brew_storage::txn::log::{
 use brew_vector::{Chunk, Data, Selection, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// The most lanes a log is written with, `09-the-log.md` section 9.2.
-pub(crate) const MOST_LANES: usize = 16;
+pub(crate) use brew_storage::config::MOST_LANES;
 
 /// The payload layout records are written in. Layout 1 put every value of an Insert or Update
 /// with a tag of its own; layout 2 puts a column a run at a time where it can, and replay reads

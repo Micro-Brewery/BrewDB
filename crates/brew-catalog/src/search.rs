@@ -6,7 +6,85 @@
 //! text is read the way the pin reads it, so a dot splits a database from a schema, a comma splits
 //! one entry from the next, and double quotes keep either as part of a name.
 
-use brew_common::{Error, Result};
+use brew_common::config::{ConfigKey, RegistryBuilder, Scope, text_of};
+use brew_common::{Error, Result, Session};
+
+pub const SEARCH_PATH: ConfigKey<SearchPath> = ConfigKey::new("search_path");
+
+/// A parsed path is shared by every statement inheriting this configuration value.
+#[derive(Debug)]
+pub struct SearchPath {
+    pub(crate) entries: Vec<SearchEntry>,
+    pub(crate) revision: u64,
+}
+
+pub static EMPTY_PATH: SearchPath = SearchPath::EMPTY;
+
+impl SearchPath {
+    pub const EMPTY: Self = Self { entries: Vec::new(), revision: 0 };
+
+    #[must_use]
+    pub fn of(session: &Session) -> &Self {
+        session.config().and_then(|c| c.get(SEARCH_PATH).ok()).unwrap_or(&EMPTY_PATH)
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[SearchEntry] {
+        &self.entries
+    }
+
+    /// Return a replacement only when DDL invalidated this path. A dropped active
+    /// schema returns to main, while missing later schemas stay in the path.
+    #[must_use]
+    pub fn reconciled(&self, catalog: &crate::Catalog) -> Option<Vec<SearchEntry>> {
+        let attached = |entry: &SearchEntry| {
+            entry.catalog.is_empty() || catalog.attached(&entry.catalog).is_some()
+        };
+        let active = self.entries.iter().find(|entry| attached(entry));
+        let missing = active.is_some_and(|entry| {
+            let db = if entry.catalog.is_empty() { catalog.base_catalog() } else { &entry.catalog };
+            !(catalog.has_schema(db, &entry.schema)
+                || (entry.catalog.is_empty()
+                    && catalog.has_schema(crate::SYSTEM_CATALOG, &entry.schema)))
+        });
+        if missing {
+            let name = &active?.catalog;
+            let db = if crate::same_name(name, catalog.base_catalog()) {
+                String::new()
+            } else {
+                name.clone()
+            };
+            return Some(vec![SearchEntry {
+                catalog: db,
+                schema: crate::DEFAULT_SCHEMA.to_owned(),
+            }]);
+        }
+        if self.entries.iter().all(attached) {
+            return None;
+        }
+        Some(self.entries.iter().filter(|entry| attached(entry)).cloned().collect())
+    }
+
+    #[must_use]
+    pub fn text(entries: &[SearchEntry]) -> String {
+        entries.iter().map(SearchEntry::text).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// Catalog-dependent validation is done when attaching the session or query layer.
+pub fn register(registry: &mut RegistryBuilder) -> Result<()> {
+    registry.register(
+        SEARCH_PATH,
+        &[Scope::Session, Scope::Query],
+        &[],
+        SearchPath::EMPTY,
+        |value| {
+            let entries = parse_list(&text_of(value))?;
+            Ok(SearchPath { entries, revision: crate::next_revision() })
+        },
+        |path| SearchPath::text(&path.entries),
+    )
+}
 
 /// One entry of the search path: the database, empty when none was written, and the schema.
 #[derive(Debug, Clone, PartialEq, Eq)]

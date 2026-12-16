@@ -51,7 +51,7 @@ struct Held {
 #[derive(Debug)]
 struct Entry {
     /// The caller's numbers for the catalog's names and the settings the plan was bound under.
-    at: (u64, u64),
+    at: (brew_catalog::NameStamp, u64),
     /// The type of each value, in the order they were given.
     types: Vec<LogicalType>,
     plan: Plan,
@@ -65,7 +65,7 @@ impl Kept {
     #[must_use]
     pub fn take(
         &self,
-        at: (u64, u64),
+        at: (brew_catalog::NameStamp, u64),
         parameters: &Parameters,
         catalog: &Catalog,
         tables: Option<&dyn brew_storage::TableResolver<'_>>,
@@ -105,7 +105,12 @@ impl Kept {
 
     /// Keeps `plan`, just bound under `at` with `parameters`, when it can be run again with other
     /// values. Stops the plan watching its parameters either way.
-    pub fn keep(&self, at: (u64, u64), parameters: &Parameters, plan: &mut Plan) {
+    pub fn keep(
+        &self,
+        at: (brew_catalog::NameStamp, u64),
+        parameters: &Parameters,
+        plan: &mut Plan,
+    ) {
         let Some(watched) = plan.take_parameters() else { return };
         if !parameters.plain() || !rebindable(plan, &watched) {
             return;

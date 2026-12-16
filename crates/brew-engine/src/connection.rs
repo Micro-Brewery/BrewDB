@@ -87,6 +87,10 @@ impl Connection {
         Self { shared, cancel: Cancel::new() }
     }
 
+    pub(crate) fn statement(&self) -> Self {
+        Self { shared: self.shared.statement(), cancel: self.cancel.clone() }
+    }
+
     /// Stops the statement this connection is running.
     ///
     /// Returns straight away. The statement stops at its next chunk boundary and the thread running
@@ -107,11 +111,6 @@ impl Connection {
     #[must_use]
     pub fn cancel_flag(&self) -> Cancel {
         self.cancel.clone()
-    }
-
-    /// The token for one statement: this connection's flag, and the configured time limit.
-    fn token<'a>(&'a self, sql: &'a str) -> crate::query::Query<'a> {
-        self.shared.scope(sql, self.shared.restart(&self.cancel))
     }
 
     /// Where the connection is in a transaction block. A PostgreSQL server sends this in each
@@ -184,7 +183,9 @@ impl Connection {
     /// mostly cast failures and arithmetic that leaves the range of its type.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        self.shared.query(sql, &self.token(sql)).map_err(|error| self.shared.process_error(error))
+        let shared = self.shared.statement();
+        let token = shared.scope(sql, shared.restart(&self.cancel));
+        shared.query(sql, &token).map_err(|error| shared.process_error(error))
     }
 
     /// Runs one statement, which may change the database.
@@ -198,7 +199,9 @@ impl Connection {
     /// A parse error, a binder error, a catalog error, or anything the operators raise.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
-        self.shared.execute(sql, &self.token(sql)).map_err(|error| self.shared.process_error(error))
+        let shared = self.shared.statement();
+        let token = shared.scope(sql, shared.restart(&self.cancel));
+        shared.execute(sql, &token).map_err(|error| shared.process_error(error))
     }
 
     /// The plan for a query, in the textual form `docs/specs/07-execution.md` describes, without running
@@ -208,7 +211,7 @@ impl Connection {
     ///
     /// A parse error or a binder error.
     pub fn plan(&self, sql: &str) -> Result<String> {
-        self.shared.plan(sql).map_err(|error| self.shared.process_error(error))
+        self.shared.statement().plan(sql).map_err(|error| self.shared.process_error(error))
     }
 
     /// Parses a statement so it can be run more than once, with values for its parameters.
@@ -229,8 +232,12 @@ impl Connection {
     ///
     /// If the name does not resolve to a table.
     pub fn load_target(&self, parts: &[&str]) -> Result<LoadTarget> {
+        let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
-        let name = state.catalog.resolve(parts).map_err(|e| self.shared.process_error(e))?;
+        let name = snapshot
+            .names(&state.catalog)
+            .resolve(parts)
+            .map_err(|e| self.shared.process_error(e))?;
         let table = state.catalog.table(&name).map_err(|e| self.shared.process_error(e))?;
         let width = table.columns().len();
         Ok(LoadTarget {
@@ -279,21 +286,22 @@ impl Connection {
                 values.into_iter().map(|v| crate::insert::cast(v, field)).collect::<Result<_>>()?,
             );
         }
-        target.verify(&self.shared, &self.shared.read())?;
+        let connection = self.statement();
+        target.verify(&connection.shared, &connection.shared.read())?;
         let filled = full
             .into_iter()
             .enumerate()
             .map(|(i, v)| match v {
                 Some(v) => Ok(v),
-                None => self.default_values(target, i, rows),
+                None => connection.default_values(target, i, rows),
             })
             .collect::<Result<Vec<_>>>()?;
         let chunks = crate::insert::column_batches(target.columns(), &filled, rows)?;
-        self.write_batches(target, chunks)
+        connection.write_batches(target, chunks)
     }
 
     pub(crate) fn input_memory(&self) -> brew_common::Reservation {
-        self.shared.instance.memory.reservation()
+        self.shared.budget().memory.reservation()
     }
 
     pub(crate) fn default_values(
@@ -308,9 +316,9 @@ impl Connection {
         use crate::execution::{Rows, Under, run};
         use brew_logical_planner::bind::{Parameters, bind_default_values};
         self.shared.check_insert_access(target)?;
-        let cancel = self.token("");
+        let cancel = self.shared.scope("", self.shared.restart(&self.cancel));
         let session = cancel.session(self.shared.session());
-        let seams = self.shared.instance.settings.seams();
+        let seams = self.shared.config_snapshot().seams();
         let state = self.shared.read();
         target.verify(&self.shared, &state)?;
         let parameters = Parameters::default().with_functions(self.shared.function_view());
@@ -351,7 +359,9 @@ impl Connection {
         target: &LoadTarget,
         input: crate::insert::Input<'_>,
     ) -> Result<()> {
-        self.shared.insert_batches(target, input, &self.token("")).map_err(|error| {
+        let shared = self.shared.statement();
+        let token = shared.scope("", shared.restart(&self.cancel));
+        shared.insert_batches(target, input, &token).map_err(|error| {
             let error = self.shared.process_error(error);
             if self.shared.aborts(&error) {
                 self.shared.abort_block();
@@ -382,4 +392,23 @@ pub(crate) fn single(result: &QueryResult) -> Result<Value> {
         )));
     }
     Ok(result.value_at(0, 0))
+}
+
+impl Connection {
+    /// A stable view of the values visible to the next statement.
+    #[must_use]
+    pub fn config_snapshot(&self) -> crate::ConfigSnapshot {
+        self.shared.entry_snapshot().config.as_ref().clone()
+    }
+
+    /// Run a single query with overrides that expire when the query returns.
+    pub fn query_with(&self, sql: &str, options: crate::QueryConfig) -> Result<QueryResult> {
+        drop(brew_common::notice::take());
+        if crate::command::several(sql).is_some() {
+            return Err(Error::invalid_input("query_with requires one statement"));
+        }
+        let shared = self.shared.with_query_config(&options)?;
+        let token = shared.scope(sql, shared.restart(&self.cancel));
+        shared.query(sql, &token).map_err(|error| shared.process_error(error))
+    }
 }

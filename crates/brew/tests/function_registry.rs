@@ -249,8 +249,9 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
 #[test]
 fn syntax_and_existing_function_names_are_atomic_registration_conflicts() {
     let db = Database::new();
+    db.execute("create schema s; create macro s.local_macro(x) as x; use s").unwrap();
     let before = db.functions().version();
-    for name in ["try", "abs", "unnest", "current_user"] {
+    for name in ["try", "abs", "unnest", "current_user", "local_macro"] {
         let descriptor =
             FunctionDescriptor::scalar(name, vec![LogicalType::BigInt], LogicalType::BigInt);
         assert!(
@@ -266,14 +267,16 @@ fn syntax_and_existing_function_names_are_atomic_registration_conflicts() {
         vec![LogicalType::BigInt],
         LogicalType::BigInt,
     );
-    descriptor.aliases = vec!["TRY".into()];
-    assert!(
-        db.register_scalar(
-            descriptor,
-            Arc::new(Add { amount: 7, compiled: true, calls: Arc::default() })
-        )
-        .is_err()
-    );
+    for alias in ["TRY", "LOCAL_MACRO"] {
+        descriptor.aliases = vec![alias.into()];
+        assert!(
+            db.register_scalar(
+                descriptor.clone(),
+                Arc::new(Add { amount: 7, compiled: true, calls: Arc::default() })
+            )
+            .is_err()
+        );
+    }
     assert!(!db.functions().contains("available_name"));
     assert_eq!(db.functions().version(), before);
 }

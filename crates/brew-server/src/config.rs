@@ -15,6 +15,8 @@ use crate::conf;
 /// The settings that the server reads at start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
+    /// Shared engine defaults for all databases in this server, fixed at server startup.
+    pub global: brew::GlobalConfig,
     /// The data directory, `-D` or `PGDATA`.
     pub data: PathBuf,
     /// `listen_addresses`: host names or addresses with commas between them, `*` for all, or
@@ -79,6 +81,7 @@ impl Config {
     /// The defaults of PostgreSQL for the data directory `data`.
     pub fn new(data: impl Into<PathBuf>) -> Config {
         Config {
+            global: brew::GlobalConfig::default(),
             data: data.into(),
             listen_addresses: "localhost".to_owned(),
             port: 5432,

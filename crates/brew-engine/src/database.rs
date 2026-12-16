@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use brew_catalog::{CatalogHandle, CatalogManager, QualifiedName};
+use brew_common::memory::MemoryControl;
 use brew_common::{Memory, Result};
 use brew_pipeline::{Pool, keep_pages};
 use brew_storage::engine::{StorageEngine, TableStorage};
@@ -49,6 +50,7 @@ pub struct Database {
 /// The state one database is, however many handles are on it.
 #[derive(Debug, Clone)]
 pub(crate) struct Shared {
+    pub(crate) bound: Option<Arc<BoundConfig>>,
     pub(crate) instance: Arc<DatabaseInstance>,
     /// The connection this handle speaks for. A [`Database`] is a connection of its own, and each
     /// [`Database::connect`] makes another.
@@ -97,7 +99,7 @@ impl Shared {
     pub(crate) fn first(instance: DatabaseInstance) -> Self {
         let instance = Arc::new(instance);
         let conn = Arc::new(Conn::new(&instance, 0));
-        Self { instance, conn }
+        Self { instance, conn, bound: None }
     }
 }
 
@@ -106,7 +108,7 @@ impl Shared {
     pub(crate) fn another(&self) -> Self {
         let worker = self.instance.workers.fetch_add(1, Ordering::Relaxed);
         let conn = Arc::new(Conn::new(&self.instance, worker));
-        Self { instance: Arc::clone(&self.instance), conn }
+        Self { instance: Arc::clone(&self.instance), conn, bound: None }
     }
 }
 
@@ -148,7 +150,7 @@ pub(crate) struct DatabaseInstance {
     /// something else by then.
     pub(crate) writable: bool,
     pub(crate) settings: Settings,
-    pub(crate) memory: Memory,
+    pub(crate) memory: MemoryControl,
     pub(crate) pool: Pool,
     /// The pages every table of the file keeps between queries. One per database, and handed to
     /// the catalog each checkpoint opens, so a checkpoint does not start a second budget.
@@ -209,7 +211,7 @@ impl Drop for DatabaseInstance {
         let state = self.state.get_mut();
         if let Some(path) = self.path.as_ref().filter(|_| self.writable) {
             let journal = self.journal.get_mut().unwrap_or_else(PoisonError::into_inner);
-            let upkeep = Upkeep::of(&self.settings);
+            let upkeep = Upkeep::of(&self.settings.current());
             let _ = persist_main(path, state, &self.pages, journal, true, &upkeep);
         }
         // Every attached file gets the same write, which is what the pin does for one that was
@@ -256,12 +258,12 @@ impl Database {
         descriptor: brew_expr::function::FunctionDescriptor,
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
+        let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
-        if brew_logical_planner::bind::registration_name_conflict(&descriptor.name, &state.catalog)
-            || descriptor
-                .aliases
-                .iter()
-                .any(|a| brew_logical_planner::bind::registration_name_conflict(a, &state.catalog))
+        let names = snapshot.names(&state.catalog);
+        if std::iter::once(&descriptor.name)
+            .chain(&descriptor.aliases)
+            .any(|name| brew_logical_planner::bind::registration_name_conflict(name, &names))
         {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
@@ -397,11 +399,15 @@ impl Database {
         config: Config,
         functions: brew_functions::common::FunctionRegistry,
     ) -> Self {
+        Self::in_memory(Settings::new(config), functions)
+    }
+
+    fn in_memory(settings: Settings, functions: brew_functions::common::FunctionRegistry) -> Self {
         crate::ensure_runtime_registered();
-        let memory = Memory::new(config.memory_limit());
+        let config = settings.config();
+        let memory = MemoryControl::new(config.memory_limit(), settings.runtime.memory.as_ref());
         let pool = runtime(&config);
         let writable = !config.read_only();
-        let settings = Settings::new(config);
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {
@@ -503,9 +509,18 @@ impl Database {
         config: Config,
         functions: brew_functions::common::FunctionRegistry,
     ) -> Result<Self> {
+        Self::open_configured(path, Settings::new(config), functions)
+    }
+
+    pub(crate) fn open_configured(
+        path: &str,
+        settings: Settings,
+        functions: brew_functions::common::FunctionRegistry,
+    ) -> Result<Self> {
         crate::ensure_runtime_registered();
+        let config = settings.config();
         if path.is_empty() || path == MEMORY {
-            return Ok(Self::with_functions(config, functions));
+            return Ok(Self::in_memory(settings, functions));
         }
         let path = PathBuf::from(path);
         let mut state = DatabaseState::new();
@@ -513,10 +528,9 @@ impl Database {
             crate::persisted_store().new_page_cache(Some(page_budget(config.memory_limit())));
         let writable = !config.read_only();
         let anchor = restore_catalog(&mut state, &path, &pages)?;
-        let journal = recover_database(&mut state, &path, anchor.as_ref(), writable)?;
-        let memory = Memory::new(config.memory_limit());
+        let journal = recover_database(&mut state, &path, anchor.as_ref(), writable, &settings)?;
+        let memory = MemoryControl::new(config.memory_limit(), settings.runtime.memory.as_ref());
         let pool = runtime(&config);
-        let settings = Settings::new(config);
         let mut storage_engines: HashMap<String, Arc<dyn StorageEngine>> = HashMap::new();
         storage_engines.insert("memory".to_string(), Arc::new(InMemoryStorageEngine::new()));
         let instance = DatabaseInstance {
@@ -628,7 +642,7 @@ impl Database {
         let _writing = self.shared.writing();
         let mut state = self.shared.committed();
         let mut journal = self.shared.committed_journal();
-        let upkeep = Upkeep::of(&self.shared.instance.settings);
+        let upkeep = Upkeep::of(&self.shared.config_snapshot());
         persist_main(&path, &mut state, &self.shared.instance.pages, &mut journal, true, &upkeep)?;
         drop(journal);
         for (name, path) in attached_files(&state.catalog) {
@@ -1113,7 +1127,7 @@ mod tests {
         // File-backed database exposes pure catalog metadata via CatalogManager and Cask storage
         // with exact aggregates and scan via Database::with_table_storage.
         database.execute("CHECKPOINT").unwrap();
-        let default_name = database.shared.read().catalog.default_catalog().to_owned();
+        let default_name = database.shared.read().catalog.base_catalog().to_owned();
         let mgr_cask = database.catalog_snapshot_manager().expect("snapshot manager");
         let cat = mgr_cask.get(&default_name).expect("default catalog");
         let schema = cat.get_schema(snap, "main").unwrap().expect("main schema");

@@ -134,7 +134,7 @@ impl Shared {
             }
             scope.check()?;
             let session = scope.session(self.session());
-            let seams = self.instance.settings.seams();
+            let seams = self.config_snapshot().seams();
             let parameters = Parameters::default().with_functions(self.function_view());
             let mut checks = bind_checks(&state.catalog, &parameters, &session, name)?;
             let generated = state.catalog.table(name)?.has_generated();
@@ -247,7 +247,7 @@ impl InsertOperation<'_> {
             target,
             table.clustering().cloned(),
             &table.guards(),
-            &shared.instance.memory,
+            shared.budget().memory,
             alone,
         )
         .map(Some)
@@ -267,7 +267,7 @@ impl InsertOperation<'_> {
         {
             return Err(Error::invalid_input("insert target changed"));
         }
-        let memory = &shared.instance.memory;
+        let memory = shared.budget().memory;
         let mut pending = None;
         let global = if self.state.row_storage(self.name).is_err() {
             if shared.transacting() || conflict {
@@ -357,14 +357,14 @@ impl InsertOperation<'_> {
             .node
             .downcast_ref::<brew_physical_planner::Insert>()
             .ok_or_else(|| Error::internal("missing physical Insert"))?;
-        let memory = &shared.instance.memory;
+        let memory = shared.budget().memory;
         let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
         cancel.note(plan, &state.catalog);
         let execution = cancel.execution(shared.budget(), session);
         let mut metrics = cancel.document(self.sql);
         let host = brew_exec_vectorized::scan_driver(plan, &state);
-        let compiled = if shared.instance.settings.engine() == COMPILED_ENGINE {
+        let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(
                 &physical,
                 plan,
@@ -400,9 +400,9 @@ impl InsertOperation<'_> {
             let query = brew_exec_vectorized::build_insert(plan, &physical, global.clone(), ctx)?;
             metrics.timing.physical_ns = nanos(started.elapsed());
             if pending.is_some() {
-                query.run_loading(cancel, &shared.instance.pool)?;
+                query.run_loading(cancel, shared.budget().pool)?;
             } else {
-                query.run(cancel, &shared.instance.pool)?;
+                query.run(cancel, shared.budget().pool)?;
             }
             drop(query);
             report.fill(&mut metrics);
@@ -415,7 +415,7 @@ impl InsertOperation<'_> {
         metrics.resource.peak_bytes = memory.peak();
         metrics.settings.memory_limit = memory.limit();
         metrics.settings.threads =
-            u32::try_from(shared.instance.pool.threads()).unwrap_or(u32::MAX);
+            u32::try_from(shared.budget().pool.threads()).unwrap_or(u32::MAX);
         let root = if let Some(root) = metrics.operators.iter_mut().find(|op| op.kind == "Insert") {
             root
         } else {
@@ -482,7 +482,7 @@ impl InsertEnvironment for InsertOperation<'_> {
         Ok(())
     }
     fn write_context(&self, rows: u64) -> WriteContext<'_> {
-        WriteContext { rows, max_threads: self.shared.instance.pool.threads(), cancel: self.query }
+        WriteContext { rows, max_threads: self.shared.budget().pool.threads(), cancel: self.query }
     }
     fn written(&mut self) -> Result<()> {
         self.state.catalog.table_appending(self.name)?;
@@ -528,7 +528,7 @@ impl InsertEnvironment for InsertOperation<'_> {
             }
         }
         let (meta, storage) = self.state.table_appending(name)?;
-        input.apply(storage, shared.instance.pool.threads())?;
+        input.apply(storage, shared.budget().pool.threads())?;
         if let Some(rows) = values {
             if log {
                 shared.stage_rows(name, meta.columns(), &rows);

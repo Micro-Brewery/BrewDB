@@ -228,6 +228,7 @@ pub struct Shared {
     /// The open databases by OID. The lock goes after the lock of the sessions and after the lock
     /// of the databases.
     open: Mutex<HashMap<u32, Arc<Database>>>,
+    runtime: brew::Runtime,
     /// Lets one statement on the databases run at a time.
     ddl: Mutex<()>,
     sessions: Mutex<Sessions>,
@@ -598,7 +599,11 @@ impl Shared {
         }
         let path = databases::path(&self.config().data, oid);
         let text = path.to_str().ok_or("the path is not valid UTF-8")?;
-        let database = Arc::new(Database::open(text).map_err(|error| error.message().to_owned())?);
+        let database = Arc::new(
+            self.runtime
+                .open(text, brew::DatabaseConfig::default())
+                .map_err(|error| error.message().to_owned())?,
+        );
         open.insert(oid, database.clone());
         Ok(database)
     }
@@ -1067,6 +1072,7 @@ impl Server {
     /// that another server uses, an address or a socket that the server cannot bind, or no
     /// listener at all.
     pub fn start(base: Config, handler: Arc<dyn ProtocolHandler>) -> Result<Server, String> {
+        let runtime = brew::Runtime::new(base.global.clone()).map_err(|e| e.to_string())?;
         let mut state = conf::State::new(&base.data, &base.args);
         let mut lines = Vec::new();
         let started = state.start(&mut lines);
@@ -1123,6 +1129,7 @@ impl Server {
             db_role_settings,
             advisory: Arc::default(),
             open: Mutex::new(HashMap::new()),
+            runtime,
             ddl: Mutex::new(()),
             sessions: Mutex::new(Sessions {
                 next: 1001 + i32::from(poll::random::<2>()[0]) * 64,

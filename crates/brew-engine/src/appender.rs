@@ -38,17 +38,18 @@ impl Connection {
     /// # Errors
     /// The target must resolve to a table.
     pub fn appender(&self, name: &str) -> Result<Appender> {
-        let target = self.load_target(&name.split('.').collect::<Vec<_>>())?;
+        let connection = self.statement();
+        let target = connection.load_target(&name.split('.').collect::<Vec<_>>())?;
         let columns = builders(target.columns());
         Ok(Appender {
-            connection: self.clone(),
+            held: connection.input_memory(),
+            connection,
             target,
             next: 0,
             columns,
             finished: 0,
             chunks: Vec::new(),
             waiting: 0,
-            held: self.input_memory(),
             sealed_bytes: 0,
             closed: false,
         })

@@ -67,21 +67,18 @@ impl Shared {
 impl Shared {
     /// The tier and the switching the compiled engine is set to.
     pub(crate) fn qc_options(&self) -> brew_exec_compiled::Options {
-        brew_exec_compiled::Options {
-            tier: self.instance.settings.tier(),
-            switch: self.instance.settings.switch(),
-            morsel: self.instance.settings.morsel(),
-            ablate: self.instance.settings.ablate(),
-            walks: self.instance.settings.rules().enabled(Rule::GraphReduction),
-            ..brew_exec_compiled::Options::default()
-        }
+        self.config_snapshot().qc
     }
 }
 
 impl Shared {
     /// The memory and the threads this database will lend a query.
     pub(crate) fn budget(&self) -> Budget<'_> {
-        Budget { memory: &self.instance.memory, pool: &self.instance.pool }
+        let bound = self.bound.as_deref();
+        Budget {
+            memory: bound.and_then(|b| b.memory.as_ref()).unwrap_or(&self.instance.memory),
+            pool: bound.map_or(&self.instance.pool, |b| &b.pool),
+        }
     }
 }
 
@@ -126,7 +123,7 @@ impl Shared {
             return Ok(None);
         }
         let state = self.read();
-        let revision = self.instance.settings_revision.load(Ordering::Relaxed);
+        let revision = self.revision();
         let cached = self
             .instance
             .cask_aggregate_plan
@@ -180,7 +177,7 @@ impl Shared {
         }
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
-        if self.instance.settings.engine() == COMPILED_ENGINE {
+        if self.config_snapshot().engine == COMPILED_ENGINE {
             // A query the vectorized engine answers out of the statistics kept about its tables,
             // without reading a row, has nothing for compiled code to make faster.
             if aggregates_a_table(plan, plan.root()) {
@@ -236,7 +233,7 @@ impl Shared {
             Some(CachedCaskAggregate {
                 sql: sql.to_string(),
                 catalog_generation: state.catalog.generation(),
-                settings_revision: self.instance.settings_revision.load(Ordering::Relaxed),
+                settings_revision: self.revision(),
                 plan: Arc::new(plan.clone()),
             });
     }
@@ -253,6 +250,10 @@ impl Shared {
         sql: &str,
         cancel: &Query<'_>,
     ) -> Result<Option<QueryResult>> {
+        // Query overrides may affect the optimizer without changing the SQL session.
+        if self.has_query_override() {
+            return Ok(None);
+        }
         let plan = {
             let simple = self.conn.simple.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(held) = simple.iter().rev().find(|held| held.sql == sql) else {
@@ -263,7 +264,7 @@ impl Shared {
         let state = self.read();
         let session = cancel.session(self.session());
         if plan.catalog_generation != state.catalog.generation()
-            || plan.settings_revision != self.instance.settings_revision.load(Ordering::Relaxed)
+            || plan.settings_revision != self.revision()
             || plan.plan.function_version() != Some(self.function_view().version())
             || plan.session != session
         {
@@ -289,14 +290,17 @@ impl Shared {
         session: &Session,
     ) {
         // A hit does not parse, so a statement with notices of the parse is parsed each time.
-        if !simple_cacheable(stmt, plan, &state.catalog, session) || brew_common::notice::raised() {
+        if self.has_query_override()
+            || !simple_cacheable(stmt, plan, &state.catalog, session)
+            || brew_common::notice::raised()
+        {
             return;
         }
 
         let held = Arc::new(Simple {
             sql: sql.to_string(),
             catalog_generation: state.catalog.generation(),
-            settings_revision: self.instance.settings_revision.load(Ordering::Relaxed),
+            settings_revision: self.revision(),
             session: session.clone(),
             plan: Arc::new(plan.clone()),
         });
@@ -355,12 +359,15 @@ impl Shared {
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
         let session = cancel.session(self.session());
-        let outlined = mirror && self.instance.settings.config().parquet_mirror();
+        let outlined = mirror && self.config_snapshot().open.parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
         // does for the statements that write.
         let kept = parameters.kept();
-        let at = (state.catalog.naming(), self.instance.settings_revision.load(Ordering::Relaxed));
+        let at = (
+            brew_catalog::NameResolver::for_session(&state.catalog, &session).naming(),
+            self.revision(),
+        );
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
@@ -455,7 +462,7 @@ impl Shared {
         if is_explain(plan) || plan.wanted_mirrors().is_empty() {
             return Vec::new();
         }
-        let config = self.instance.settings.config();
+        let config = self.config_snapshot().open;
         if !config.parquet_mirror() {
             return Vec::new();
         }
@@ -475,11 +482,12 @@ impl Shared {
     /// Nothing here fails the statement. A file that cannot be mirrored is read as it always was,
     /// and it is remembered so that the next statement does not try again.
     pub(crate) fn mirror(&self, wanted: &[(String, bool)]) {
-        let config = self.instance.settings.config();
+        let config = self.config_snapshot().open;
         for (path, binary_as_string) in wanted {
             let added = crate::mirror::ensure(
                 path,
                 *binary_as_string,
+                &self.instance.settings.runtime,
                 config,
                 self.instance.pages.as_ref(),
                 self,
@@ -509,7 +517,7 @@ impl Shared {
     /// `EXPLAIN`, which is the half of the behaviour worth having before the other half arrives: a
     /// hint that is quietly ignored is a measurement of the wrong thing.
     pub(crate) fn seams(&self, sql: &str) -> Result<brew_common::seam::Settings> {
-        let mut seams = self.instance.settings.seams();
+        let mut seams = self.config_snapshot().seams.clone();
         for hint in crate::dialects::duckdb().hints(sql)? {
             seams.hint(hint)?;
         }
@@ -523,12 +531,12 @@ impl Shared {
         state: &DatabaseState,
     ) -> Result<brew_logical_planner::optimizer::pass::Context> {
         let mut context = brew_logical_planner::optimizer::pass::Context::without(
-            &self.instance.settings.disabled_optimizers(),
+            self.config_snapshot().config.text("disabled_optimizers")?,
         )?;
         context.measure(self.estimates(state));
         context.relate(self.relationships(state));
-        context.size(self.instance.settings.sizes());
-        context.govern(self.instance.settings.rules());
+        context.size(self.config_snapshot().sizes);
+        context.govern(self.config_snapshot().rules);
         context.unread_queries(self.session().semantics().unread_queries());
         context.skipped_rows(self.session().semantics().skipped_rows());
         Ok(context)
@@ -540,10 +548,10 @@ impl Shared {
         &self,
         state: &DatabaseState,
     ) -> Arc<Vec<brew_logical_planner::optimizer::link::Linked>> {
-        if !self.instance.settings.rules().enabled(Rule::GraphSections) {
+        if !self.config_snapshot().rules.enabled(Rule::GraphSections) {
             return Arc::default();
         }
-        let declared = self.instance.settings.links();
+        let declared = self.config_snapshot().session.links().to_string();
         // The common case by a long way, and the one worth not taking a lock for: no relationship
         // is declared, either by the setting or by a foreign key, and no file holds a link from an
         // earlier declaration, so there is nothing to look for and nothing to cache.
@@ -603,7 +611,7 @@ impl Shared {
         state: &DatabaseState,
     ) -> Arc<brew_logical_planner::optimizer::estimate::Facts> {
         let held = self.facts(state);
-        if self.instance.settings.rules().enabled(Rule::StatsAll) {
+        if self.config_snapshot().rules.enabled(Rule::StatsAll) {
             return held;
         }
         Arc::new(held.without_distincts())

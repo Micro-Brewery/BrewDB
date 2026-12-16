@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use brew_catalog::Catalog;
+use brew_catalog::NameResolver;
 use brew_common::{Error, Field, LogicalType, Result, Session};
 use brew_functions::table::{TableFunctionBindContext, WriteBindArgs, WriteOption, Written};
 use brew_parser::NONE;
@@ -63,7 +63,7 @@ pub(crate) fn bind_copy_to(
 fn copy_values(
     ast: &Ast,
     copy: &ast::CopyTo,
-    catalog: &Catalog,
+    catalog: &NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Vec<WriteOption> {

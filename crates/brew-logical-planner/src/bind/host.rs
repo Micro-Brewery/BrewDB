@@ -293,7 +293,10 @@ impl<'a> StatementBinder<'a> {
             .with_expr_dispatcher(self.context.expr_dispatcher())
             .with_bind_context(Some(self.context));
         let mut req = BindRequest {
-            catalog: self.context.catalog(),
+            catalog: &brew_catalog::NameResolver::for_session(
+                self.context.catalog(),
+                self.context.session(),
+            ),
             parameters: &context,
             session: self.context.session(),
             outlined: self.context.outlined(),
@@ -332,8 +335,9 @@ impl<'a> StatementBinder<'a> {
             .with_replacement_scans(self.context.replacement_scans())
             .with_expr_dispatcher(self.context.expr_dispatcher())
             .with_bind_context(Some(self.context));
-        let mut binder =
-            Binder::with_context(self.context.catalog(), &context, self.context.session());
+        let names =
+            brew_catalog::NameResolver::for_session(self.context.catalog(), self.context.session());
+        let mut binder = Binder::with_context(&names, &context, self.context.session());
         binder.outlined = self.context.outlined();
         let (root, _) = binder.bind_query(ast, query)?;
         let mut plan = binder.into_plan();

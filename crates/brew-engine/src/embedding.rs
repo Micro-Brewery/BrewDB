@@ -56,12 +56,7 @@ impl Database {
         if crate::settings::is_clustering(name) {
             return Ok(self.shared.read().catalog.clustering());
         }
-        match crate::settings::search_setting(name) {
-            Some(true) => return Ok(self.shared.read().catalog.default_schema().to_string()),
-            Some(false) => return Ok(self.shared.read().catalog.search_path()),
-            None => {}
-        }
-        self.shared.reading(name, |settings| settings.value(name))
+        self.shared.entry_snapshot().value(name)
     }
 }
 
@@ -73,7 +68,7 @@ impl Database {
     /// query's own pins laid on top, which is [`Database::seams_for`].
     #[must_use]
     pub fn seams(&self) -> brew_common::seam::Settings {
-        self.shared.instance.settings.seams()
+        self.shared.config_snapshot().seams()
     }
 }
 
@@ -152,13 +147,14 @@ impl Database {
     /// If the name has more than three parts, if the catalog or the schema does not exist, if the
     /// table already exists, or if two of the columns have the same name.
     pub fn create_table(&self, name: &str, columns: Vec<Field>) -> Result<()> {
+        let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
         self.shared.unlogged();
         let created = {
             let mut state = self.shared.write();
-            state
-                .catalog
+            snapshot
+                .names(&state.catalog)
                 .resolve_for_create(&parts)
                 .and_then(|name| state.create_table(name, columns))
         };
@@ -174,12 +170,13 @@ impl Database {
     ///
     /// If the name does not resolve or the table does not exist.
     pub fn drop_table(&self, name: &str) -> Result<()> {
+        let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
         self.shared.unlogged();
         let dropped = {
             let mut state = self.shared.write();
-            state.catalog.resolve(&parts).and_then(|name| state.drop_table(&name))
+            snapshot.names(&state.catalog).resolve(&parts).and_then(|name| state.drop_table(&name))
         };
         let settled = self.shared.settle(writing);
         dropped.and(settled)
@@ -199,7 +196,7 @@ impl Database {
     /// If the name does not resolve, if a row is not as wide as the table, or if a value cannot be
     /// converted to its column's type.
     pub fn append(&self, name: &str, rows: &[Vec<Value>]) -> Result<()> {
-        let connection = crate::Connection::new(self.shared.clone());
+        let connection = crate::Connection::new(self.shared.statement());
         let target = connection.load_target(&name.split('.').collect::<Vec<_>>())?;
         connection.write_input(&target, crate::insert::Input::Rows(rows))
     }
@@ -212,9 +209,10 @@ impl Database {
     ///
     /// If the name does not resolve or the table does not exist.
     pub fn table_len(&self, name: &str) -> Result<usize> {
+        let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
-        let resolved = state.catalog.resolve(&parts)?;
+        let resolved = snapshot.names(&state.catalog).resolve(&parts)?;
         let storage = state.table_storage(&resolved)?;
         let count = storage
             .statistics()
@@ -251,9 +249,10 @@ impl Database {
     ///
     /// If the name does not resolve or the table does not exist.
     pub fn table_sql(&self, name: &str) -> Result<String> {
+        let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
-        let resolved = state.catalog.resolve(&parts)?;
+        let resolved = snapshot.names(&state.catalog).resolve(&parts)?;
         let table = state.catalog.table(&resolved)?;
         let columns: Vec<String> = table
             .columns()
@@ -282,9 +281,8 @@ impl Database {
     /// A parse error, a binder error, or anything the operators raise while running, which is
     /// mostly cast failures and arithmetic that leaves the range of its type.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
-        self.shared
-            .query(sql, &self.shared.token(sql))
-            .map_err(|error| self.shared.process_error(error))
+        let shared = self.shared.statement();
+        shared.query(sql, &shared.token(sql)).map_err(|error| shared.process_error(error))
     }
 }
 
@@ -295,9 +293,8 @@ impl Database {
     ///
     /// A parse error, a binder error, a catalog error, or anything the operators raise.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
-        self.shared
-            .execute(sql, &self.shared.token(sql))
-            .map_err(|error| self.shared.process_error(error))
+        let shared = self.shared.statement();
+        shared.execute(sql, &shared.token(sql)).map_err(|error| shared.process_error(error))
     }
 }
 
@@ -314,7 +311,7 @@ impl Database {
     ///
     /// A parse error or a binder error.
     pub fn plan(&self, sql: &str) -> Result<String> {
-        self.shared.plan(sql).map_err(|error| self.shared.process_error(error))
+        self.shared.statement().plan(sql).map_err(|error| self.shared.process_error(error))
     }
 }
 
@@ -330,5 +327,31 @@ impl Database {
     /// column.
     pub fn value(&self, sql: &str) -> Result<Value> {
         single(&self.query(sql)?)
+    }
+}
+
+impl Database {
+    /// Create an independent connection with validated initial settings.
+    pub fn connect_with(&self, options: crate::SessionConfig) -> Result<crate::Connection> {
+        self.shared.with_session_config(&options)
+    }
+}
+
+impl Database {
+    /// A stable view of the values visible to the next statement.
+    #[must_use]
+    pub fn config_snapshot(&self) -> crate::ConfigSnapshot {
+        self.shared.entry_snapshot().config.as_ref().clone()
+    }
+
+    /// Run a single query with overrides that expire when the query returns.
+    pub fn query_with(&self, sql: &str, options: crate::QueryConfig) -> Result<QueryResult> {
+        drop(brew_common::notice::take());
+        if crate::command::several(sql).is_some() {
+            return Err(brew_common::Error::invalid_input("query_with requires one statement"));
+        }
+        let shared = self.shared.with_query_config(&options)?;
+        let token = shared.token(sql);
+        shared.query(sql, &token).map_err(|error| shared.process_error(error))
     }
 }

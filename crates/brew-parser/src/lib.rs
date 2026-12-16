@@ -41,3 +41,6 @@ pub const TRIGGER_ROWS: &str = "brew trigger rows";
 pub fn trigger_column(name: &str) -> String {
     format!("brew row {name}")
 }
+
+/// Configuration owned by this module.
+pub mod config;

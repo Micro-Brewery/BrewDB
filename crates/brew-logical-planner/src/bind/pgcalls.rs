@@ -11,7 +11,7 @@
 
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
-use brew_catalog::{Catalog, same_name};
+use brew_catalog::{NameResolver, same_name};
 use brew_common::{
     Error, FunctionRules, LogicalType, RegexRules, Result, SetFunctions, SqlState, Subscripts,
     Value,
@@ -293,7 +293,7 @@ fn folded_parts(text: &str) -> Vec<String> {
 /// case unless it is in quotes. The names are then found without regard to case, because a name
 /// written with no quotes is not folded when a table is created here yet, and a table made as
 /// `FooBar` is to be found as `foobar`.
-fn serial_sequence_of(catalog: &Catalog, table: &str, column: &str) -> Result<Value> {
+fn serial_sequence_of(catalog: &NameResolver<'_>, table: &str, column: &str) -> Result<Value> {
     let parts = folded_parts(table);
     let written = parts.join(".");
     let missing = || {

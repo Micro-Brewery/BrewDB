@@ -5564,6 +5564,25 @@ fn alter_database_set_and_alter_role_set_keep_values_for_later_sessions() {
 }
 
 #[test]
+fn server_databases_share_runtime_defaults() {
+    let dirs = Dirs::new("config-scope");
+    let mut config = dirs.config();
+    config.global = config.global.with_setting("threads", 2);
+    let server = start(config).unwrap();
+    let mut admin = Client::unix(&server);
+    connect(&mut admin, PROTOCOL_3_0);
+    assert_eq!(tags(&admin.query("create database another")), "CZ");
+
+    let mut other = Client::unix(&server);
+    other.startup(PROTOCOL_3_0, "another");
+    other.until_ready();
+    let sql = "select current_setting('threads')";
+    assert_eq!(scalar(&mut admin, sql), "2");
+    assert_eq!(scalar(&mut other, sql), "2");
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_databases_of_postgres() {
     let dirs = Dirs::new("databases");
     let server = start(dirs.config()).unwrap();

@@ -62,11 +62,16 @@ static SOLO: OnceLock<Pool> = OnceLock::new();
 #[derive(Debug)]
 pub struct Pool {
     threads: AtomicUsize,
+    yielding: bool,
+    workers: Arc<Workers>,
+}
+
+#[derive(Debug)]
+struct Workers {
     busy: AtomicUsize,
     shared: Arc<Shared>,
     hired: Mutex<Vec<JoinHandle<()>>>,
     live: AtomicUsize,
-    yielding: bool,
 }
 
 impl Pool {
@@ -81,11 +86,23 @@ impl Pool {
     pub fn new(threads: usize) -> Self {
         Self {
             threads: AtomicUsize::new(threads.max(1)),
-            busy: AtomicUsize::new(0),
-            shared: Arc::new(Shared::default()),
-            hired: Mutex::new(Vec::new()),
-            live: AtomicUsize::new(0),
+            workers: Arc::new(Workers {
+                busy: AtomicUsize::new(0),
+                shared: Arc::new(Shared::default()),
+                hired: Mutex::new(Vec::new()),
+                live: AtomicUsize::new(0),
+            }),
             yielding: false,
+        }
+    }
+
+    /// A statement-specific degree with the same worker queue and outstanding leases.
+    #[must_use]
+    pub fn for_statement(&self, threads: usize) -> Self {
+        Self {
+            threads: AtomicUsize::new(threads.max(1)),
+            yielding: self.yielding,
+            workers: Arc::clone(&self.workers),
         }
     }
 
@@ -174,14 +191,14 @@ impl Pool {
     }
 
     fn lend(&self, wanted: usize) -> Lease<'_> {
-        let mut busy = self.busy.load(Ordering::Relaxed);
+        let mut busy = self.workers.busy.load(Ordering::Relaxed);
         loop {
             let spare = self.threads().saturating_sub(1).saturating_sub(busy);
             let taken = wanted.min(spare);
             if taken == 0 {
                 return Lease { pool: self, extra: 0 };
             }
-            match self.busy.compare_exchange_weak(
+            match self.workers.busy.compare_exchange_weak(
                 busy,
                 busy + taken,
                 Ordering::Relaxed,
@@ -196,7 +213,7 @@ impl Pool {
     /// How many workers exist right now, which is a test's way of seeing that they are reused.
     #[must_use]
     pub fn workers(&self) -> usize {
-        self.live.load(Ordering::Relaxed)
+        self.workers.live.load(Ordering::Relaxed)
     }
 
     /// Queue `tasks` copies of one batch and make sure something will run all of them.
@@ -215,7 +232,8 @@ impl Pool {
     /// a worker is between jobs is a job that worker will find.
     fn enqueue(&self, batch: &Arc<Batch>, tasks: usize) {
         let (shortfall, idle) = {
-            let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue =
+                self.workers.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             for _ in 0..tasks {
                 queue.jobs.push_back(Arc::clone(batch));
             }
@@ -235,14 +253,14 @@ impl Pool {
         // so they are not woken at all. Below that the wakes are counted out one at a time, which
         // is what the queue is short of workers for anyway.
         if tasks >= idle {
-            self.shared.ready.notify_all();
+            self.workers.shared.ready.notify_all();
         } else {
             for _ in 0..tasks {
-                self.shared.ready.notify_one();
+                self.workers.shared.ready.notify_one();
             }
         }
         for _ in 0..shortfall {
-            if self.live.load(Ordering::Relaxed) >= self.threads().saturating_sub(1) {
+            if self.workers.live.load(Ordering::Relaxed) >= self.threads().saturating_sub(1) {
                 break;
             }
             if !self.hire() {
@@ -253,13 +271,13 @@ impl Pool {
 
     /// Start one worker, reporting whether the operating system gave us one.
     fn hire(&self) -> bool {
-        let shared = Arc::clone(&self.shared);
+        let shared = Arc::clone(&self.workers.shared);
         let started =
             std::thread::Builder::new().name("brew-worker".to_owned()).spawn(move || work(&shared));
         match started {
             Ok(handle) => {
-                self.hired.lock().unwrap_or_else(PoisonError::into_inner).push(handle);
-                self.live.fetch_add(1, Ordering::Relaxed);
+                self.workers.hired.lock().unwrap_or_else(PoisonError::into_inner).push(handle);
+                self.workers.live.fetch_add(1, Ordering::Relaxed);
                 true
             }
             Err(_) => false,
@@ -271,7 +289,7 @@ impl Pool {
     /// The caller owes each of them a run and a count down, which is what keeps the batch's count
     /// honest for the guard that waits on it.
     fn reclaim(&self, batch: &Arc<Batch>) -> usize {
-        let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut queue = self.workers.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
         let before = queue.jobs.len();
         queue.jobs.retain(|job| !Arc::ptr_eq(job, batch));
         before - queue.jobs.len()
@@ -283,7 +301,8 @@ impl Pool {
     /// on, and the queue is shortened either way, which is the only thing that matters here.
     fn inline(&self) {
         let job = {
-            let mut queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue =
+                self.workers.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             queue.jobs.pop_front()
         };
         if let Some(job) = job {
@@ -300,7 +319,7 @@ impl Default for Pool {
     }
 }
 
-impl Drop for Pool {
+impl Drop for Workers {
     /// Tells the workers to stop and waits for them.
     ///
     /// Waiting is not politeness. A worker holds an `Arc` to the shared queue and nothing else, so
@@ -523,7 +542,7 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        self.pool.busy.fetch_sub(self.extra, Ordering::Relaxed);
+        self.pool.workers.busy.fetch_sub(self.extra, Ordering::Relaxed);
     }
 }
 

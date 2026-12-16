@@ -39,3 +39,6 @@ pub use table::{
     Columns, ResolvedTable, builtin_table_function_view, json_walk_fields,
     register_builtin_table_functions, series, series_length,
 };
+
+/// Configuration owned by this module.
+pub mod config;

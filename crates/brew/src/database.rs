@@ -418,3 +418,46 @@ impl Database {
         self.engine.value(sql)
     }
 }
+
+/// A shared set of configuration definitions and global defaults for one or more databases.
+#[derive(Debug, Clone)]
+pub struct Runtime(brew_engine::Runtime);
+
+impl Runtime {
+    pub fn new(config: crate::GlobalConfig) -> Result<Self> {
+        Self::with_registry(config, |_| Ok(()))
+    }
+
+    pub fn with_registry(
+        config: crate::GlobalConfig,
+        register: impl FnOnce(&mut crate::config::RegistryBuilder) -> Result<()>,
+    ) -> Result<Self> {
+        crate::ensure_cask_store_registered();
+        brew_engine::Runtime::with_registry(config, register).map(Self)
+    }
+
+    #[must_use]
+    pub fn registry(&self) -> &crate::config::ConfigRegistry {
+        self.0.registry()
+    }
+
+    /// Open a file or use ":memory:" for a private in-memory database.
+    pub fn open(&self, path: &str, config: crate::DatabaseConfig) -> Result<Database> {
+        self.0.open(path, config).map(|engine| Database { engine })
+    }
+}
+
+impl Database {
+    pub fn connect_with(&self, config: crate::SessionConfig) -> Result<Connection> {
+        self.engine.connect_with(config)
+    }
+
+    #[must_use]
+    pub fn config_snapshot(&self) -> crate::ConfigSnapshot {
+        self.engine.config_snapshot()
+    }
+
+    pub fn query_with(&self, sql: &str, config: crate::QueryConfig) -> Result<QueryResult> {
+        self.engine.query_with(sql, config)
+    }
+}

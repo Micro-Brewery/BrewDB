@@ -25,6 +25,7 @@ pub use alter::Alteration;
 pub use catalog::{
     Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, Schema, Sequence, UserType,
 };
+pub use catalog::{NameResolver, NameStamp};
 pub use constraints::{ForeignKeySpec, IndexSpec, TableConstraints};
 pub use index::Index;
 pub use keys::{Constraint, ForeignKey, Identity, Key};
@@ -36,7 +37,7 @@ pub use manager::{
 };
 pub use mirror::{FileStamp, MIRROR_CATALOG};
 pub use name::{QualifiedName, same_name};
-pub use search::SearchEntry;
+pub use search::{SearchEntry, SearchPath};
 pub use system::{INFORMATION_SCHEMA, PG_CATALOG, SYSTEM_CATALOG, TEMP_CATALOG};
 pub use table::{TableMeta, duplicate_check, next_revision, null_in, pg_text, revision_now};
 pub use trigger::{Event, Trigger};

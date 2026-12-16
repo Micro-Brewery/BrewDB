@@ -42,10 +42,13 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone)]
 pub struct Memory {
     inner: Arc<Budget>,
+    /// A private request still uses the same counters and charges the runtime budget.
+    statement_limit: Option<u64>,
 }
 
 #[derive(Debug)]
 struct Budget {
+    parent: Option<Memory>,
     used: AtomicU64,
     /// The limit, with [`NO_LIMIT`] meaning there is none.
     ///
@@ -83,6 +86,39 @@ const NO_LIMIT: u64 = u64::MAX;
 /// gigabyte that was invisible before #227.
 pub const ALLOCATION: u64 = 16;
 
+/// The budget owner can change the limit. Borrowers only receive a Memory handle.
+#[derive(Debug)]
+pub struct MemoryControl(Memory);
+
+impl std::ops::Deref for MemoryControl {
+    type Target = Memory;
+    fn deref(&self) -> &Memory {
+        &self.0
+    }
+}
+
+impl MemoryControl {
+    #[must_use]
+    pub fn new(limit: Option<u64>, parent: Option<&Memory>) -> Self {
+        Self(parent.map_or_else(|| Memory::new(limit), |p| p.child(limit)))
+    }
+
+    /// Use a statement limit in place of the database default without changing other queries.
+    #[must_use]
+    pub fn for_statement(&self, limit: Option<u64>) -> Memory {
+        Memory { inner: Arc::clone(&self.inner), statement_limit: Some(limit.unwrap_or(NO_LIMIT)) }
+    }
+
+    /// Changes the limit for queries using the database default.
+    ///
+    /// A limit below what is already held is allowed and refuses the next reservation rather than
+    /// stopping anything, which is what DuckDB does and is the only behaviour that does not turn a
+    /// setting into a way of killing whatever happens to be running.
+    pub fn set_limit(&self, limit: Option<u64>) {
+        self.inner.limit.store(limit.unwrap_or(NO_LIMIT), Ordering::Relaxed);
+    }
+}
+
 impl Default for Memory {
     fn default() -> Self {
         Self::unlimited()
@@ -110,25 +146,24 @@ impl Memory {
     #[must_use]
     pub fn new(limit: Option<u64>) -> Self {
         let limit = AtomicU64::new(limit.unwrap_or(NO_LIMIT));
-        Self { inner: Arc::new(Budget { used: AtomicU64::new(0), limit, peak: AtomicU64::new(0) }) }
+        Self {
+            statement_limit: None,
+            inner: Arc::new(Budget {
+                parent: None,
+                used: AtomicU64::new(0),
+                limit,
+                peak: AtomicU64::new(0),
+            }),
+        }
     }
 
     /// The limit, if there is one.
     #[must_use]
     pub fn limit(&self) -> Option<u64> {
-        match self.inner.limit.load(Ordering::Relaxed) {
+        match self.statement_limit.unwrap_or_else(|| self.inner.limit.load(Ordering::Relaxed)) {
             NO_LIMIT => None,
             limit => Some(limit),
         }
-    }
-
-    /// Changes the limit, for every query holding this budget.
-    ///
-    /// A limit below what is already held is allowed and refuses the next reservation rather than
-    /// stopping anything, which is what DuckDB does and is the only behaviour that does not turn a
-    /// setting into a way of killing whatever happens to be running.
-    pub fn set_limit(&self, limit: Option<u64>) {
-        self.inner.limit.store(limit.unwrap_or(NO_LIMIT), Ordering::Relaxed);
     }
 
     /// How many bytes are held right now.
@@ -182,12 +217,38 @@ impl Memory {
         Ok(Reservation { memory: self.clone(), bytes })
     }
 
+    /// An independently bounded account whose reservations also charge this budget.
+    #[must_use]
+    pub fn child(&self, limit: Option<u64>) -> Self {
+        Self {
+            statement_limit: None,
+            inner: Arc::new(Budget {
+                parent: Some(self.clone()),
+                used: AtomicU64::new(0),
+                peak: AtomicU64::new(0),
+                limit: AtomicU64::new(limit.unwrap_or(NO_LIMIT)),
+            }),
+        }
+    }
+
+    fn take(&self, bytes: u64) -> Result<()> {
+        if let Some(parent) = self.inner.parent.as_ref() {
+            parent.take(bytes)?;
+            if let Err(error) = self.take_local(bytes) {
+                parent.give(bytes);
+                return Err(error);
+            }
+            return Ok(());
+        }
+        self.take_local(bytes)
+    }
+
     /// Adds to the total, or reports that it cannot.
     ///
     /// The loop is a compare and exchange rather than a fetch and add with a check afterwards,
     /// because a fetch and add that has to be undone is a window in which another thread sees a
     /// total that was never allowed and refuses a query that would have fit.
-    fn take(&self, bytes: u64) -> Result<()> {
+    fn take_local(&self, bytes: u64) -> Result<()> {
         let Some(limit) = self.limit() else {
             let was = self.inner.used.fetch_add(bytes, Ordering::Relaxed);
             self.inner.peak.fetch_max(was + bytes, Ordering::Relaxed);
@@ -222,6 +283,9 @@ impl Memory {
     /// Gives bytes back.
     fn give(&self, bytes: u64) {
         self.inner.used.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(parent) = &self.inner.parent {
+            parent.give(bytes);
+        }
     }
 }
 
@@ -383,6 +447,23 @@ const SIZE_CEILING: f64 = 18_446_744_073_709_551_616.0;
 #[cfg(test)]
 mod tests {
     use super::{Memory, human};
+
+    #[test]
+    fn statement_requests_share_accounting_and_respect_the_runtime_cap() {
+        let runtime = Memory::with_limit(100);
+        let database = super::MemoryControl::new(Some(20), Some(&runtime));
+        let larger = database.for_statement(Some(80));
+        let held = larger.reserve(50).unwrap();
+        assert_eq!(database.used(), 50);
+        assert_eq!(database.limit(), Some(20));
+        assert!(database.reserve(1).is_err());
+        assert_eq!(runtime.used(), 50);
+        assert!(database.for_statement(None).reserve(51).is_err());
+        drop(held);
+        assert_eq!(runtime.used(), 0);
+        assert!(database.for_statement(Some(5)).reserve(6).is_err());
+        assert!(database.reserve(20).is_ok());
+    }
 
     #[test]
     fn the_peak_remembers_what_used_forgets() {

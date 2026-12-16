@@ -36,6 +36,26 @@ pub(crate) fn settings(session: &Session) -> Result<(Vec<Field>, Vec<Vec<Value>>
             value,
         ]);
     }
+    if let Some(config) = session.config() {
+        for (name, names) in config.registry().extensions() {
+            use brew_common::config::Scope;
+            let local = matches!(config.source(name)?, Some(Scope::Session | Scope::Query));
+            let value = text(config.text(name)?);
+            let ty = config.sql_value(name).expect("registered extension").logical_type();
+            rows.push(vec![
+                text(name),
+                value.clone(),
+                text(""),
+                text(&ty.to_string()),
+                text(if local { LOCAL } else { "GLOBAL" }),
+                Value::List {
+                    element: LogicalType::Varchar,
+                    values: names.iter().cloned().map(Value::Varchar).collect(),
+                },
+                value,
+            ]);
+        }
+    }
     Ok((setting_fields(), rows))
 }
 

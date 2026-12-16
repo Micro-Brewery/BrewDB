@@ -121,9 +121,11 @@ impl Shared {
         // Each statement gets a clock of its own, so a `SET max_execution_time` early in a script
         // limits the statements after it, and a limit is on one statement and not on the script.
         for statement in before {
-            self.execute(statement, &self.scope(statement, self.restart(cancel)))?;
+            let shared = self.fresh_statement();
+            shared.execute(statement, &shared.scope(statement, shared.restart(cancel)))?;
         }
-        last(self, final_statement, &self.scope(final_statement, self.restart(cancel)))
+        let shared = self.fresh_statement();
+        last(&shared, final_statement, &shared.scope(final_statement, shared.restart(cancel)))
     }
 }
 
@@ -230,7 +232,8 @@ impl Shared {
         let mut notices = Vec::new();
         {
             let state = self.read();
-            let catalog = &state.catalog;
+            let snapshot = self.config_snapshot();
+            let catalog = snapshot.names(&state.catalog);
             for statement in stmts {
                 let Some(delete) = statement.downcast_ref::<DeleteStatement>() else { continue };
                 let parts: Vec<&str> =
@@ -349,7 +352,7 @@ impl Shared {
             // of every lock by now, so it waits for the holder without holding up anyone else and
             // runs again once the holder is done, all within one `lock_timeout`.
             let deadline = *deadline
-                .get_or_insert_with(|| Instant::now() + self.instance.settings.lock_timeout());
+                .get_or_insert_with(|| Instant::now() + self.config_snapshot().lock_timeout());
             if !self.instance.registry.wait_for(holder, deadline) {
                 return result;
             }
@@ -432,7 +435,8 @@ impl Shared {
         let written = &ast.inserts[at as usize];
         let parts: Vec<&str> = ast.name(written.name).collect();
         let state = self.read();
-        let catalog = &state.catalog;
+        let snapshot = self.config_snapshot();
+        let catalog = snapshot.names(&state.catalog);
         // A table that is not there is the statement's own error to make.
         let Ok(table) = catalog.resolve(&parts) else { return Ok(None) };
         let set: Vec<&str> = ast.name(written.columns).collect();
@@ -691,11 +695,15 @@ impl Shared {
         let mut state = self.write();
         let context = self.optimizer(&state)?;
         let session = cancel.session(self.session());
-        let outlined = mirror && self.instance.settings.config().parquet_mirror();
+        let outlined = mirror && self.config_snapshot().open.parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it.
         let kept = parameters.kept();
-        let at = (state.catalog.naming(), self.instance.settings_revision.load(Ordering::Relaxed));
+        let search_path = brew_catalog::SearchPath::of(&session);
+        let at = (
+            brew_catalog::NameResolver::new(&state.catalog, search_path).naming(),
+            self.revision(),
+        );
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
@@ -755,7 +763,7 @@ impl Shared {
         if writes && self.open().as_ref().is_some_and(|open| open.read_only) {
             return Err(Error::transaction(format!(
                 "Cannot write to database \"\"{}\"\" - transaction is launched in read-only mode",
-                state.catalog.default_catalog()
+                brew_catalog::NameResolver::new(&state.catalog, search_path).default_catalog()
             )));
         }
         // A plain append, an update and a delete have log records, staged once the rows are in,
@@ -764,7 +772,7 @@ impl Shared {
         // The replay runs the text in a DuckDB session, so a PostgreSQL statement checkpoints.
         let ddl = parameters.is_empty()
             && session.postgres().is_none()
-            && replayable(&bound, &state.catalog);
+            && replayable(&bound, search_path);
         let logged = ddl
             || matches!(&bound, Bound::Insert(insert)
             if insert.conflict.is_none()
@@ -831,9 +839,9 @@ impl Shared {
                         &mut state,
                         &self.instance.pages,
                         &mut self.committed_journal(),
-                        &Upkeep::of(&self.instance.settings),
+                        &Upkeep::of(&self.config_snapshot()),
                     )?;
-                    let links = self.instance.settings.links();
+                    let links = self.config_snapshot().links();
                     sketch(path, &mut state, &self.instance.pages, |state| {
                         index(path, state, &links, &self.instance.pages, None)?;
                         seal(path, state, &self.instance.pages)
@@ -856,7 +864,7 @@ impl Shared {
                     .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
                 crate::export::write(
                     copy.target.as_ref(),
-                    self.instance.pool.threads(),
+                    self.budget().pool.threads(),
                     cancel,
                     || {
                         let result = run(sql, &copy.plan, &state, &cancel.internal(), under);
@@ -880,7 +888,21 @@ impl Shared {
                 Ok(QueryResult::empty())
             }
             Bound::Setting(setting) if setting.pragma => {
-                self.instance.settings.toggle(&setting.name)?;
+                let warnings = self.config_snapshot().config.text("warnings_as_errors")? == "true";
+                if let Some((name, value)) =
+                    brew_functions::config::toggle(warnings, &setting.name)?
+                {
+                    let mut local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
+                    self.instance.settings.apply_from(
+                        &mut local,
+                        &self.instance.memory,
+                        &self.instance.pool,
+                        &mut state,
+                        name,
+                        ast::Scope::Unwritten,
+                        Some(&Value::Varchar(value.to_string())),
+                    )?;
+                }
                 self.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
                 Ok(QueryResult::empty())
             }
@@ -919,7 +941,8 @@ impl Shared {
                         Some((value, result.column_type(0)))
                     }
                 };
-                self.instance.settings.set_variable(&name, value);
+                let mut local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
+                self.instance.settings.set_variable(&mut local, &name, value);
                 self.instance.settings_revision.fetch_add(1, Ordering::Relaxed);
                 Ok(QueryResult::empty())
             }
@@ -960,9 +983,9 @@ impl Shared {
                         &self.instance.pages,
                         &mut self.committed_journal(),
                         false,
-                        &Upkeep::of(&self.instance.settings),
+                        &Upkeep::of(&self.config_snapshot()),
                     )?;
-                    let links = self.instance.settings.links();
+                    let links = self.config_snapshot().links();
                     sketch(path, &mut state, &self.instance.pages, |state| {
                         index(path, state, &links, &self.instance.pages, None)?;
                         seal(path, state, &self.instance.pages)
@@ -971,7 +994,7 @@ impl Shared {
                 Ok(QueryResult::empty())
             }
             Bound::Attach(attach) => {
-                attach_database(attach, &mut state, &self.instance.pages)?;
+                attach_database(attach, &mut state, &self.instance.pages, search_path)?;
                 Ok(QueryResult::empty())
             }
             Bound::Detach { name, if_exists } => {
@@ -980,19 +1003,24 @@ impl Shared {
                     if if_exists {
                         return Ok(QueryResult::empty());
                     }
-                    state.detach(&name)?;
+                    state.detach(&name, search_path)?;
+                    self.refresh_search(&state.catalog)?;
                     return Ok(QueryResult::empty());
                 };
                 let file = database.path().filter(|_| !database.read_only()).map(PathBuf::from);
                 let name = database.name().to_string();
                 // Written before it goes, and not when it is the default database, which the
                 // detach below refuses.
-                if let Some(path) =
-                    file.filter(|_| !name.eq_ignore_ascii_case(state.catalog.default_catalog()))
-                {
+                if let Some(path) = file.filter(|_| {
+                    !name.eq_ignore_ascii_case(
+                        brew_catalog::NameResolver::new(&state.catalog, search_path)
+                            .default_catalog(),
+                    )
+                }) {
                     persist(&path, &mut state, &self.instance.pages, &name)?;
                 }
-                state.detach(&name)?;
+                state.detach(&name, search_path)?;
+                self.refresh_search(&state.catalog)?;
                 Ok(QueryResult::empty())
             }
             Bound::CreateTable(mut create) => {
@@ -1035,7 +1063,7 @@ impl Shared {
                             &target,
                             None,
                             &[],
-                            &self.instance.memory,
+                            self.budget().memory,
                             alone,
                         )?;
                         drop(state);
@@ -1050,12 +1078,12 @@ impl Shared {
                             plan,
                             &resolver,
                             cancel,
-                            &self.instance.memory,
+                            self.budget().memory,
                             &seams,
                             &session,
                             sink.clone(),
                         )?;
-                        query.run_loading(cancel, &self.instance.pool)?;
+                        query.run_loading(cancel, self.budget().pool)?;
                         drop(query);
                         drop(reading);
                         load.publish(&sink)?;
@@ -1115,6 +1143,7 @@ impl Shared {
                 if change.drop {
                     if there || !change.quiet {
                         state.drop_schema(&change.catalog, &change.name, change.cascade)?;
+                        self.refresh_search(&state.catalog)?;
                         return Ok(QueryResult::empty());
                     }
                     let skipped = Notice::skipped("schema", &change.name);
@@ -1131,6 +1160,7 @@ impl Shared {
                 }
                 if there && change.or_replace {
                     state.drop_schema(&change.catalog, &change.name, false)?;
+                    self.refresh_search(&state.catalog)?;
                 }
                 state.catalog.create_schema(&change.catalog, &change.name)?;
                 Ok(QueryResult::empty())
@@ -1260,25 +1290,23 @@ impl Shared {
                     }
                     None => None,
                 };
-                state.alter(&name, alteration, rows, self.instance.pool.threads())?;
+                state.alter(&name, alteration, rows, self.budget().pool.threads())?;
                 Ok(QueryResult::empty())
             }
             Bound::Index(change) => {
                 let mut notices = Vec::new();
-                match (change.table, change.index) {
-                    (Some(table), Some(index)) => {
+                use brew_logical_planner::bind::IndexChange;
+                match change {
+                    IndexChange::Create { table, index, quiet } => {
                         let name = index.name.clone();
-                        if !state.create_index(&table, index, change.quiet)? {
+                        if !state.create_index(&table, index, quiet)? {
                             notices.push(Notice::exists("42P07", "relation", &name));
                         }
                     }
-                    _ => {
-                        let parts: Vec<&str> = change.name.iter().map(String::as_str).collect();
-                        if !state.drop_index(&parts, change.quiet)? {
-                            let name = parts.last().copied().unwrap_or_default();
-                            notices.push(Notice::skipped("index", name));
-                        }
+                    IndexChange::Drop(name) => {
+                        state.drop_index(&[&name.catalog, &name.schema, &name.table], false)?;
                     }
+                    IndexChange::Missing(name) => notices.push(Notice::skipped("index", &name)),
                 }
                 Ok(QueryResult::empty().noting(notices))
             }
@@ -1287,7 +1315,7 @@ impl Shared {
                 let analyze = stmt
                     .downcast_ref::<InsertStatement>()
                     .is_some_and(|s| s.ast.insert(s.insert).explain == Some(true));
-                let workers = self.instance.pool.threads();
+                let workers = self.budget().pool.threads();
                 let capture = parameters.capture().cloned();
                 let mut before = Vec::new();
                 let wanted = insert.returning.is_some() || capture.is_some();
@@ -1565,7 +1593,7 @@ impl Shared {
         let local = Arc::get_mut(&mut storage)
             .and_then(brew_storage::engine::TableStorage::row_storage_mut)
             .ok_or_else(|| Error::internal("missing temporary storage for DML"))?;
-        local.append_all(rows, self.instance.pool.threads())?;
+        local.append_all(rows, self.budget().pool.threads())?;
         preview.tables.insert(table.oid(), storage);
         Ok(preview)
     }
@@ -1624,7 +1652,7 @@ impl Shared {
         ),
         mut batch: brew_physical_planner::operators::insert::InsertBatch,
     ) -> Result<(usize, Vec<Chunk>)> {
-        let workers = self.instance.pool.threads();
+        let workers = self.budget().pool.threads();
         let (table, storage) = state.table_and_storage(name)?;
         let types = table.types();
         let fields = table.columns().to_vec();

@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use brew_catalog::FileStamp;
 use brew_common::{Error, Result};
 
+use crate::Runtime;
 use crate::config::Config;
-use crate::database::Database;
 
 /// Where mirrors go: `BREW_MIRROR_DIR`, else the cache directory the platform convention names.
 fn directory() -> Option<PathBuf> {
@@ -100,6 +100,7 @@ fn read_at(file: &File, offset: u64, into: &mut [u8], path: &str) -> Result<()> 
 pub(crate) fn ensure(
     path: &str,
     binary_as_string: bool,
+    runtime: &Runtime,
     config: Config,
     pages: &dyn brew_storage::persisted::PersistedPageCache,
     owner: &crate::database::Shared,
@@ -110,7 +111,7 @@ pub(crate) fn ensure(
     let mirror = directory.join(format!("{name:032x}.brew"));
     if !mirror.exists() {
         let tables = owner.function_view().tables().clone();
-        build(path, binary_as_string, config, &directory, &mirror, tables)?;
+        build(path, binary_as_string, runtime, config, &directory, &mirror, tables)?;
         // A file written while it was being loaded may have been read half before and half after,
         // and the mirror is named for the before. Nobody would ask for it by that name again, since
         // the stamp moved, so it is removed rather than left to be found.
@@ -135,6 +136,7 @@ const TABLE: &str = "mirror";
 fn build(
     path: &str,
     binary_as_string: bool,
+    runtime: &Runtime,
     config: Config,
     directory: &Path,
     mirror: &Path,
@@ -150,9 +152,9 @@ fn build(
             .to_str()
             .ok_or_else(|| Error::io("the mirror directory's name is not UTF-8".to_string()))?;
         // The private loader must resolve the same reader as the calling database.
-        let database = Database::open_with_functions(
+        let database = crate::Database::open_configured(
             spelled,
-            config.with_parquet_mirror(false).with_read_only(false),
+            runtime.internal_settings(config)?,
             brew_functions::common::FunctionRegistry::with_table_snapshot(tables)?,
         )?;
         let quoted = path.replace('\'', "''");

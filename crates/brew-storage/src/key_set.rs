@@ -981,7 +981,7 @@ mod tests {
             [(LogicalType::BigInt, ints(0, 100_000)), (LogicalType::Varchar, texts(0, 100_000))]
         {
             let fields = [Field::new("k", ty)];
-            let memory = brew_common::Memory::unlimited();
+            let memory = brew_common::memory::MemoryControl::new(None, None);
             {
                 let mut held = memory.reservation();
                 let mut seen = Seen::default();

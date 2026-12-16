@@ -28,3 +28,6 @@ pub use explain::{
 pub use optimizer::pass::Context as OptimizeContext;
 pub use plan::*;
 pub use planner::LogicalPlanner;
+
+/// Configuration owned by this module.
+pub mod config;

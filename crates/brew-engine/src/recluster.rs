@@ -70,6 +70,7 @@ pub(crate) fn reorder(
     database: &str,
     depth: f64,
     whole: &BTreeSet<String>,
+    workers: usize,
 ) -> Result<Before> {
     let due = state
         .catalog
@@ -80,7 +81,6 @@ pub(crate) fn reorder(
             Some((table.name().clone(), decayed(table, storage, depth, whole)?))
         })
         .collect::<Vec<_>>();
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let mut before = Vec::with_capacity(due.len());
     for (name, width) in due {
         let Ok((table, storage_ref)) = state.table_and_storage(&name) else { continue };

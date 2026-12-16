@@ -32,6 +32,7 @@ use crate::value::Value;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     values: Arc<BTreeMap<String, String>>,
+    config: Registered,
     random: Random,
     time_zone: SessionTimeZone,
     semantics: Semantics,
@@ -50,6 +51,21 @@ pub struct Session {
 
 #[derive(Debug, Clone, Default)]
 struct Random(Option<Arc<crate::random::Generator>>);
+
+/// A new settings publication invalidates plans even if only an extension key changed.
+#[derive(Debug, Clone, Default)]
+struct Registered(Option<Arc<crate::config::ConfigSnapshot>>);
+impl PartialEq for Registered {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+impl Eq for Registered {}
+
 impl PartialEq for Random {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -1396,6 +1412,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             values: Arc::new(BTreeMap::new()),
+            config: Registered::default(),
             random: Random::default(),
             time_zone: SessionTimeZone::default(),
             semantics: Semantics::default(),
@@ -1426,6 +1443,15 @@ impl Session {
     #[must_use]
     pub fn random(&self) -> Option<&Arc<crate::random::Generator>> {
         self.random.0.as_ref()
+    }
+
+    pub fn set_config(&mut self, config: Arc<crate::config::ConfigSnapshot>) {
+        self.config = Registered(Some(config));
+    }
+
+    #[must_use]
+    pub fn config(&self) -> Option<&crate::config::ConfigSnapshot> {
+        self.config.0.as_deref()
     }
 
     /// Records what one setting is now.

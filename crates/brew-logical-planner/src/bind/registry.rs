@@ -1,11 +1,11 @@
 //! Registration conflicts belong with the resolver that owns special SQL calls.
 
-use brew_catalog::Catalog;
+use brew_catalog::NameResolver;
 
 /// Whether a name is already owned by an intrinsic, builtin function or catalog macro.
 /// Registering such a name cannot silently produce an implementation that SQL never selects.
 #[must_use]
-pub fn registration_name_conflict(name: &str, catalog: &Catalog) -> bool {
+pub fn registration_name_conflict(name: &str, catalog: &NameResolver<'_>) -> bool {
     brew_functions::kind_of(name).is_some()
         || crate::bind::macros::is_macro(name)
         || crate::bind::context::reserved_call(name)

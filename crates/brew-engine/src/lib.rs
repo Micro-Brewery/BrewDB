@@ -27,6 +27,7 @@ mod query;
 mod query_scope;
 mod recluster;
 mod result;
+mod runtime;
 mod session;
 mod settings;
 mod state;
@@ -69,12 +70,16 @@ pub(crate) fn persisted_store()
     brew_storage::persisted::default_persisted_store()
         .expect("default PersistedDatabaseStore must be registered before engine use")
 }
+pub use brew_common::config::{
+    ConfigSnapshot, DatabaseConfig, GlobalConfig, QueryConfig, SessionConfig,
+};
 pub use brew_common::{Cancel, Error, Result};
 pub use config::{Config, parse_size};
 pub use connection::{Connection, LoadTarget, Transaction};
 pub use database::Database;
 pub use prepared::{Description, Prepared};
 pub use result::{Notice, QueryResult};
+pub use runtime::Runtime;
 pub use statements::{Statement, is_complete, statements};
 pub use stream::{RowSink, streaming};
 /// Every logical optimizer pass in execution order.

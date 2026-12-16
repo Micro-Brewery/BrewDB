@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_catalog::QualifiedName;
+use brew_catalog::{NameStamp, QualifiedName};
 use brew_common::{IdentifierCompare, LogicalType, Origin, Value};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{
@@ -45,28 +45,35 @@ pub struct Direct {
     pub found: Found,
 }
 
-/// The table a [`Direct`] insert found and where its items land, with the catalog generation it
-/// was found at.
+/// A direct insert target depends on the catalog generation and search path revision.
 ///
 /// Resolving the name and matching the column list cost more than putting the row in, and neither
 /// changes until the catalog does. The insert itself moves the generation on, so it is the
 /// generation after the insert that is kept.
 #[derive(Debug, Default)]
-pub struct Found(Mutex<Option<(u64, QualifiedName, Targets)>>);
+pub struct Found(Mutex<Option<CachedInsert>>);
+
+#[derive(Debug)]
+struct CachedInsert {
+    stamp: NameStamp,
+    name: QualifiedName,
+    targets: Targets,
+}
 
 impl Found {
-    /// The name and targets found at `generation`, taken out so the caller can hand them back.
-    pub fn take(&self, generation: u64) -> Option<(QualifiedName, Targets)> {
+    /// The name and targets found at `stamp`, taken out so the caller can hand them back.
+    pub fn take(&self, stamp: NameStamp) -> Option<(QualifiedName, Targets)> {
         let mut found = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         match found.take() {
-            Some((at, name, targets)) if at == generation => Some((name, targets)),
+            Some(entry) if entry.stamp == stamp => Some((entry.name, entry.targets)),
             _ => None,
         }
     }
 
-    /// Keeps `name` and `targets` as what the catalog holds at `generation`.
-    pub fn keep(&self, generation: u64, name: QualifiedName, targets: Targets) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((generation, name, targets));
+    /// Keeps `name` and `targets` as what the catalog holds at `stamp`.
+    pub fn keep(&self, stamp: NameStamp, name: QualifiedName, targets: Targets) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(CachedInsert { stamp, name, targets });
     }
 }
 
@@ -267,15 +274,15 @@ pub struct Target {
     pub sets: Vec<usize>,
 }
 
-/// The [`Target`] a [`Lookup`] resolved to, with the catalog's [`naming`] it was resolved at.
+/// The [`Target`] a [`Lookup`] resolved to, with the [`naming`] stamp for its namespace.
 ///
-/// [`naming`]: brew_catalog::Catalog::naming
+/// [`naming`]: brew_catalog::NameResolver::naming
 #[derive(Debug, Default)]
-pub struct Resolved(Mutex<Option<(u64, Arc<Target>)>>);
+pub struct Resolved(Mutex<Option<(NameStamp, Arc<Target>)>>);
 
 impl Resolved {
     /// The target resolved at `naming`, if that is what is held.
-    pub fn get(&self, naming: u64) -> Option<Arc<Target>> {
+    pub fn get(&self, naming: NameStamp) -> Option<Arc<Target>> {
         match &*self.0.lock().unwrap_or_else(PoisonError::into_inner) {
             Some((at, target)) if *at == naming => Some(Arc::clone(target)),
             _ => None,
@@ -283,7 +290,7 @@ impl Resolved {
     }
 
     /// Keeps `target` as what the names resolve to at `naming`.
-    pub fn keep(&self, naming: u64, target: Arc<Target>) {
+    pub fn keep(&self, naming: NameStamp, target: Arc<Target>) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some((naming, target));
     }
 }
@@ -1117,7 +1124,7 @@ impl Short {
 mod tests {
     use std::sync::Arc;
 
-    use brew_catalog::QualifiedName;
+    use brew_catalog::{NameStamp, QualifiedName};
     use brew_common::{IdentifierCompare, LogicalType, Value};
     use brew_parser::statement::{SqlStatement, from_ast};
     use brew_storage::Reach;
@@ -1383,13 +1390,22 @@ mod tests {
         assert!(multi.is_empty());
 
         // `Found` and `Resolved` caches drop entries on generation/naming mismatch and reset on clone.
+        let stamp = |metadata, path| NameStamp { metadata, path };
         let found = Found::default();
         let qname = QualifiedName::new("memory", "main", "t");
-        found.keep(7, qname.clone(), Targets { at: vec![0], fills: vec![], returning: None });
-        assert!(found.clone().take(7).is_none());
-        assert!(found.take(8).is_none());
-        found.keep(7, qname.clone(), Targets { at: vec![0], fills: vec![], returning: None });
-        assert!(found.take(7).is_some());
+        found.keep(
+            stamp(7, 1),
+            qname.clone(),
+            Targets { at: vec![0], fills: vec![], returning: None },
+        );
+        assert!(found.clone().take(stamp(7, 1)).is_none());
+        assert!(found.take(stamp(8, 1)).is_none());
+        found.keep(
+            stamp(7, 1),
+            qname.clone(),
+            Targets { at: vec![0], fills: vec![], returning: None },
+        );
+        assert!(found.take(stamp(7, 1)).is_some());
 
         let resolved = Resolved::default();
         let target = Arc::new(Target {
@@ -1402,9 +1418,9 @@ mod tests {
             zoned: false,
             sets: vec![],
         });
-        resolved.keep(3, Arc::clone(&target));
-        assert!(resolved.clone().get(3).is_none());
-        assert!(resolved.get(4).is_none());
-        assert!(resolved.get(3).is_some());
+        resolved.keep(stamp(3, 1), Arc::clone(&target));
+        assert!(resolved.clone().get(stamp(3, 1)).is_none());
+        assert!(resolved.get(stamp(3, 2)).is_none());
+        assert!(resolved.get(stamp(3, 1)).is_some());
     }
 }
