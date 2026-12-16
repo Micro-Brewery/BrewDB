@@ -128,7 +128,7 @@ impl<'a> Binder<'a> {
                 // takes none, and `pragma_database_list()` with parentheses is a missing function
                 // on the pin too.
                 if args.is_empty()
-                    && self.request.catalog.resolve(self.search_path(), &parts).is_ok()
+                    && self.context.bind.catalog.resolve(self.search_path(), &parts).is_ok()
                 {
                     return self.bind_table(ast, name, alias, columns, false);
                 }
@@ -285,12 +285,12 @@ impl<'a> Binder<'a> {
             }
             let args = TableFunctionArgs { positional, named: Default::default() };
             let catalog = ReaderCatalog {
-                catalog: self.request.catalog,
+                catalog: self.context.bind.catalog,
                 path: self.search_path(),
                 mirror: Default::default(),
             };
             let mut request =
-                ReadBindArgs::new(&args, TableFunctionBindContext::new(self.request.session));
+                ReadBindArgs::new(&args, TableFunctionBindContext::new(self.context.bind.session));
             request.target = self.copy_into.as_deref();
             request.options = &written_options;
             request.catalog = Some(&catalog);
@@ -411,11 +411,11 @@ impl<'a> Binder<'a> {
         let written = self.pragma_name(argument, function)?;
         let parts = identifier_parts(&written);
         let spelled: Vec<&str> = parts.iter().map(String::as_str).collect();
-        let name = self.request.catalog.resolve(self.search_path(), &spelled)?;
+        let name = self.context.bind.catalog.resolve(self.search_path(), &spelled)?;
         let described = self.described(ast, &name)?;
         // A view has neither defaults nor keys, and a generated column shows its expression.
-        let table = (self.request.catalog.entry(&name)? == Entry::Table)
-            .then(|| self.request.catalog.table(&name))
+        let table = (self.context.bind.catalog.entry(&name)? == Entry::Table)
+            .then(|| self.context.bind.catalog.table(&name))
             .transpose()?;
         let mut rows = Vec::with_capacity(described.len());
         for (at, field) in described.iter().enumerate() {
@@ -503,8 +503,8 @@ impl<'a> Binder<'a> {
     /// the pin's answer through `pragma_table_info()`, `pragma_show()` and `duckdb_columns()` alike.
     /// [`Scope::fields`] drops the flag on its own, so there is nothing to clear here.
     pub(super) fn described(&mut self, ast: &Ast, name: &QualifiedName) -> Result<Vec<Field>> {
-        if self.request.catalog.entry(name)? == Entry::Table {
-            return Ok(self.request.catalog.table(name)?.columns().to_vec());
+        if self.context.bind.catalog.entry(name)? == Entry::Table {
+            return Ok(self.context.bind.catalog.table(name)?.columns().to_vec());
         }
         let (_, scope) = self.bind_view(ast, name, NONE, ast::Slice::default())?;
         Ok(scope.fields())
@@ -570,7 +570,11 @@ impl<'a> Binder<'a> {
             self.plan.expr_type(expr),
             self.copy_into.is_some(),
             &mut |text| {
-                crate::bind::statement::read_type(self.request.catalog, self.search_path(), text)
+                crate::bind::statement::read_type(
+                    self.context.bind.catalog,
+                    self.search_path(),
+                    text,
+                )
             },
         )?;
         Ok((parameter.name, value))
@@ -669,7 +673,7 @@ impl<'a> Binder<'a> {
                     .collect::<Result<_>>()?,
             };
             let mut request =
-                ReadBindArgs::new(&args, TableFunctionBindContext::new(self.request.session));
+                ReadBindArgs::new(&args, TableFunctionBindContext::new(self.context.bind.session));
             request.target = self.copy_into.as_deref();
             function.bind_read(&request)?
         };
@@ -739,7 +743,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let [path] = parts else { return Err(missing) };
         let path = *path;
-        for hook in &self.request.replacement_scans {
+        for hook in &self.context.bind.replacement_scans {
             if let Some((func_name, pos_args)) = hook.resolve(path)
                 && let Some(selected) = self.table_functions.resolve(&func_name)
             {

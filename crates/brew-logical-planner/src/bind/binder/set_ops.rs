@@ -13,7 +13,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let text = ast.name_text(name);
         let parts: Vec<&str> = ast.name(name).collect();
-        let table_exists = self.request.catalog.resolve(self.search_path(), &parts).is_ok();
+        let table_exists = self.context.bind.catalog.resolve(self.search_path(), &parts).is_ok();
         let as_table = match self.semantics.show_behavior() {
             ShowBehavior::Auto => table_exists,
             ShowBehavior::Setting => false,
@@ -26,19 +26,24 @@ impl<'a> Binder<'a> {
         // which case [`Binder::beyond`] reads it, or it is nothing, in which case that says so in
         // upstream's words. `SHOW` prints and printing is text, so a rule's boolean comes back here
         // as the word it reads back as rather than as a boolean column.
-        let shown =
-            match self.request.session.iter().find(|(name, _)| name.eq_ignore_ascii_case(&text)) {
-                Some((_, value)) => value.to_string(),
-                None => match self.beyond(&text)? {
-                    Some(Value::Varchar(declared)) => declared,
-                    Some(other) => other.to_string(),
-                    None => {
-                        return Err(Error::catalog(format!(
-                            "Setting with name \"{text}\" does not exist"
-                        )));
-                    }
-                },
-            };
+        let shown = match self
+            .context
+            .bind
+            .session
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&text))
+        {
+            Some((_, value)) => value.to_string(),
+            None => match self.beyond(&text)? {
+                Some(Value::Varchar(declared)) => declared,
+                Some(other) => other.to_string(),
+                None => {
+                    return Err(Error::catalog(format!(
+                        "Setting with name \"{text}\" does not exist"
+                    )));
+                }
+            },
+        };
         let field = Field::new(text, LogicalType::Varchar);
         let expr = self.plan.add_constant(Value::Varchar(shown));
         let row = self.plan.add_expr_list(&[expr]);
@@ -157,7 +162,7 @@ impl<'a> Binder<'a> {
             let value = self.plan.add_value(Value::Null);
             return Ok(self.plan.add_expression(ConstantExpr::new(value), ty.clone()));
         };
-        let ast = self.request.parse(&format!("SELECT {text}"))?;
+        let ast = self.context.parse(&format!("SELECT {text}"))?;
         let found = match ast.statements.first() {
             Some(&ast::Statement::Query(query)) => match ast.query(query).body {
                 ast::QueryBody::Select(select) => {

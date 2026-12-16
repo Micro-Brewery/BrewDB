@@ -711,11 +711,8 @@ impl Shared {
             {
                 return Ok(Bound::Query(plan));
             }
-            if outlined {
-                self.bind_sql_statement_outlined(stmt, &state, parameters, &session)
-            } else {
-                self.bind_sql_statement(stmt, &state, parameters, &session)
-            }
+            let bind = self.bind_context(&state, &session).with_outlined(outlined);
+            brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {

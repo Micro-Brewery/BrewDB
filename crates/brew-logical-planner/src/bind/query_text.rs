@@ -78,7 +78,7 @@ impl Binder<'_> {
         } else {
             query_text(&values, &spelled)?
         };
-        let parsed = self.request.parse(&text)?;
+        let parsed = self.context.parse(&text)?;
         let query = match parsed.statements[..] {
             [ast::Statement::Query(query)] => query,
             _ => return Err(Error::parser("Expected a single SELECT statement")),

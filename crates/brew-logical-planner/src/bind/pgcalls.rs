@@ -903,7 +903,8 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let function = self
-            .request
+            .context
+            .bind
             .functions
             .as_ref()
             .map(|functions| {
@@ -911,7 +912,7 @@ impl Binder<'_> {
                     &spelling,
                     &signature,
                     brew_functions::common::ScalarBindContext {
-                        session: self.request.session,
+                        session: self.context.bind.session,
                         sequence: None,
                     },
                 )
@@ -1165,7 +1166,7 @@ impl Binder<'_> {
         oid: brew_pgtypes::Oid,
         ty: &LogicalType,
     ) -> Result<ExprRef> {
-        let session = self.request.session;
+        let session = self.context.bind.session;
         let read = session.postgres().and_then(|postgres| postgres.input.as_ref());
         let value = match read.and_then(|input| input.read(oid, text)) {
             Some(value) => self.add_constant(value?),
@@ -1264,22 +1265,28 @@ impl Binder<'_> {
             return Err(self.misplaced_set_function());
         }
         if arguments.is_empty() && named("pg_client_encoding") {
-            let setting =
-                self.request.session.postgres().and_then(|pg| pg.settings.get("client_encoding"));
+            let setting = self
+                .context
+                .bind
+                .session
+                .postgres()
+                .and_then(|pg| pg.settings.get("client_encoding"));
             let encoding =
                 setting.as_deref().and_then(brew_common::guc::encoding).unwrap_or("UTF8");
             let constant = self.add_constant(Value::Varchar(encoding.into()));
             return Ok(Some(constant));
         }
         if arguments.is_empty() && named("pg_backend_pid") {
-            let backend = self.request.session.postgres().map_or(0, |postgres| postgres.backend);
+            let backend =
+                self.context.bind.session.postgres().map_or(0, |postgres| postgres.backend);
             return Ok(Some(self.add_constant(Value::Integer(backend))));
         }
         // `now()` gives the start of the transaction, `statement_timestamp()` the start of this
         // statement and `clock_timestamp()` the clock at each row.
         if arguments.is_empty() && named("statement_timestamp") {
             let started = self
-                .request
+                .context
+                .bind
                 .session
                 .statement_start()
                 .unwrap_or_else(crate::bind::context::micros_now);
@@ -1644,7 +1651,7 @@ impl Binder<'_> {
         let type_name = self.bind_expr(ast, type_name, scope)?;
         let type_name = self.cast_to(type_name, &LogicalType::Varchar);
         let setting = |name: &str, default: &str| {
-            let value = self.request.session.postgres().and_then(|pg| pg.settings.get(name));
+            let value = self.context.bind.session.postgres().and_then(|pg| pg.settings.get(name));
             Value::Varchar(value.unwrap_or_else(|| default.to_owned()))
         };
         let date_style = setting("DateStyle", "ISO, MDY");

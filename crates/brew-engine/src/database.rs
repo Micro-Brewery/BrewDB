@@ -65,6 +65,17 @@ impl Shared {
     pub(crate) fn replacement_scans(&self) -> Vec<Arc<dyn brew_functions::table::ReplacementScan>> {
         self.instance.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+    pub(crate) fn bind_context<'a>(
+        &self,
+        state: &'a DatabaseState,
+        session: &'a brew_common::Session,
+    ) -> brew_logical_planner::BindContext<'a> {
+        brew_logical_planner::BindContext::new(&state.catalog, session)
+            .with_table_resolver(state)
+            .with_functions(self.function_view())
+            .with_replacement_scans(self.replacement_scans())
+    }
+
     pub(crate) fn bind_sql_statement(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
@@ -72,27 +83,8 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
-            .with_table_resolver(&state)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans());
-        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
-    }
-    pub(crate) fn bind_sql_statement_outlined(
-        &self,
-        stmt: &dyn brew_parser::statement::SqlStatement,
-        state: &DatabaseState,
-        parameters: &brew_logical_planner::bind::Parameters,
-        session: &brew_common::Session,
-    ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
-            .with_table_resolver(&state)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans())
-            .with_outlined(true);
-        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
+        let bind = self.bind_context(state, session);
+        brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
     }
 
     /// A handle on a new database, speaking for its first connection.

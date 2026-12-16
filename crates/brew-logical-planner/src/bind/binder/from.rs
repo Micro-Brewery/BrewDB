@@ -337,7 +337,7 @@ impl<'a> Binder<'a> {
         let alias = match ast.source(source) {
             ast::Source::Table { name, alias: NONE, .. } => {
                 let parts: Vec<&str> = ast.name(name).collect();
-                let table = match self.request.catalog.resolve(self.search_path(), &parts) {
+                let table = match self.context.bind.catalog.resolve(self.search_path(), &parts) {
                     Ok(resolved) => {
                         format!("{}.{}.{}", resolved.catalog, resolved.schema, resolved.table)
                     }
@@ -467,14 +467,14 @@ impl<'a> Binder<'a> {
         // Rows the statement was handed under a name, which a trigger's body reads the rows that
         // fired it through, and which hide a table of the same name the way a `WITH` does.
         if let [single] = parts[..]
-            && let Some(rows) = self.request.parameters.relation(single)
+            && let Some(rows) = self.context.parameters.relation(single)
         {
             let rows = rows.clone();
             let label =
                 if alias == NONE { single.to_string() } else { ast.string(alias).to_string() };
             return self.bind_rows(&rows, &label);
         }
-        let catalog = self.request.catalog;
+        let catalog = self.context.bind.catalog;
         // The catalog is asked first and the file is the fallback, which is the order DuckDB uses:
         // a table really called `mixed.parquet` wins over a file of that name sitting next to it.
         let resolved = match catalog.resolve(self.search_path(), &parts) {
@@ -511,7 +511,7 @@ impl<'a> Binder<'a> {
         label: String,
         columns: ast::Slice,
     ) -> Result<(NodeRef, Scope)> {
-        let catalog = self.request.catalog;
+        let catalog = self.context.bind.catalog;
         let table = catalog.table(resolved)?;
         let fields: &[Field] = table.columns();
         // The new rows of an `ON CONFLICT DO UPDATE`, which the write puts in a table of their own
@@ -568,9 +568,7 @@ impl<'a> Binder<'a> {
         let alias = self.plan.intern(&label);
         let columns = self.plan.add_fields(fields);
         if !excluded {
-            if let Some(storage) = self.request.host.and_then(|ctx| {
-                ctx.table_storage(&resolved.catalog, &resolved.schema, &resolved.table)
-            }) {
+            if let Some(storage) = self.context.bind.table_storage(resolved) {
                 self.plan.bind_catalog_scan(index, storage);
                 attach_facts(&mut self.plan, index, storage, self.want_ascending);
             }
@@ -676,7 +674,7 @@ impl<'a> Binder<'a> {
         alias: ast::StrRef,
         columns: ast::Slice,
     ) -> Result<(NodeRef, Scope)> {
-        let view = self.request.catalog.view(name)?;
+        let view = self.context.bind.catalog.view(name)?;
         let full = name.to_string();
         if self.expanding.contains(&full) {
             // Two quotes each side, which is what the binary prints. It quotes the name on the way
@@ -688,7 +686,7 @@ impl<'a> Binder<'a> {
             )));
         }
         self.keep_statement(ast);
-        let body = self.request.parse(view.sql())?;
+        let body = self.context.parse(view.sql())?;
         let query = match body.statements.as_slice() {
             [ast::Statement::Query(query)] => *query,
             // Only a query can have got past the binder at creation, so this is a view the catalog

@@ -108,7 +108,7 @@ impl Binder<'_> {
     }
 
     fn bind_expr_inner(&mut self, ast: &Ast, expr: ast::ExprRef, scope: &Scope) -> Result<ExprRef> {
-        let dispatcher = self.request.expr_dispatcher;
+        let dispatcher = self.context.bind.expr_dispatcher();
         let mut ctx = crate::bind::expr_dispatcher::ExprBindContext::new(self, ast, expr, scope);
         dispatcher.dispatch(ast.expression(expr), &mut ctx)
     }
@@ -138,7 +138,7 @@ impl Binder<'_> {
     /// The type a cast to the type written as `written` gives, and the PostgreSQL type of it in a
     /// PostgreSQL session.
     pub(crate) fn cast_target(&self, written: &str) -> Result<(LogicalType, Option<DeclaredType>)> {
-        let session = self.request.session;
+        let session = self.context.bind.session;
         let target = crate::bind::statement::session_type(self.catalog(), session, written)?;
         let declared = match session.semantics().type_names() {
             TypeNames::Postgres => brew_pgtypes::declared_type(written),
@@ -513,8 +513,8 @@ impl Binder<'_> {
         {
             return Ok(argument);
         }
-        if self.request.parameters.get(name).is_none()
-            && let Some(placeholders) = self.request.parameters.placeholders()
+        if self.context.parameters.get(name).is_none()
+            && let Some(placeholders) = self.context.parameters.placeholders()
             && let Some(declared) = placeholders.declared(name)
         {
             let null = self.add_constant(Value::Null);
@@ -529,7 +529,7 @@ impl Binder<'_> {
                 }
             });
         }
-        let Some(value) = self.request.parameters.get(name) else {
+        let Some(value) = self.context.parameters.get(name) else {
             // A numbered parameter in a query that has no values for it is an undefined parameter
             // in PostgreSQL.
             if self.semantics.error_texts() == ErrorTexts::Postgres {
@@ -549,13 +549,13 @@ impl Binder<'_> {
         // A null has no type, and in PostgreSQL it is a null of the type of its parameter.
         if null
             && self.semantics.unknown_types() == UnknownTypes::Postgres
-            && let Some(ty) = self.request.parameters.declared_type(name)
+            && let Some(ty) = self.context.parameters.declared_type(name)
             && let Some(ty) = brew_pgtypes::logical_type(ty.oid)
         {
             return Ok(self.cast_to(constant, &ty));
         }
         // A null handed to an `EXECUTE` as `NULL::INT` is a null of that type, as it is on the pin.
-        if null && let Some(ty) = self.request.parameters.null_type(name) {
+        if null && let Some(ty) = self.context.parameters.null_type(name) {
             let ty = ty.clone();
             return Ok(self.cast_to(constant, &ty));
         }
@@ -787,7 +787,7 @@ impl Binder<'_> {
         else {
             return None;
         };
-        let session = self.request.session;
+        let session = self.context.bind.session;
         let input = session.postgres()?.input.as_ref()?;
         let value = input.read(oid, ast.string(text))?;
         let span = ast.expr_span(expr);
@@ -852,7 +852,7 @@ impl Binder<'_> {
     /// and `jsonb` lets a value be nested.
     pub(crate) fn stack_depth(&self) -> i32 {
         let setting =
-            self.request.session.postgres().and_then(|pg| pg.settings.int("max_stack_depth"));
+            self.context.bind.session.postgres().and_then(|pg| pg.settings.int("max_stack_depth"));
         setting.unwrap_or(brew_pgtypes::StackDepth::default().0)
     }
 
@@ -1556,7 +1556,7 @@ impl Binder<'_> {
                 *side = self.cast_to(*side, &LogicalType::Varchar);
             }
             // A parameter compared with a `char(n)` column is a `bpchar`, as in PostgreSQL.
-            if let Some(placeholders) = self.request.parameters.placeholders() {
+            if let Some(placeholders) = self.context.parameters.placeholders() {
                 let bpchar = DeclaredType { oid: BPCHAR, typmod: -1 };
                 for (name, _) in self.placeholders_under(*side, &LogicalType::Varchar, 1) {
                     placeholders.resolve_written(&name, bpchar);
@@ -1841,7 +1841,7 @@ impl Binder<'_> {
             return self.bind_try(ast, only, scope);
         }
         let modified = distinct || filter != NONE || !sorted.is_empty();
-        if self.request.functions.as_ref().is_some_and(|f| f.contains_exact(&written))
+        if self.context.bind.functions.as_ref().is_some_and(|f| f.contains_exact(&written))
             && kind_of(&written).is_none()
         {
             if modified {
@@ -2133,7 +2133,7 @@ impl Binder<'_> {
         // the major version.
         if bound.is_empty()
             && brew_catalog::same_name(&written, "version")
-            && let Some(postgres) = self.request.session.postgres()
+            && let Some(postgres) = self.context.bind.session.postgres()
         {
             return Ok(self.add_constant(Value::Varchar(postgres.version.clone())));
         }
@@ -2152,7 +2152,7 @@ impl Binder<'_> {
         }
         if bound.is_empty() && brew_catalog::same_name(&written, "txid_current") {
             self.read_per_transaction();
-            return Ok(self.add_constant(Value::UBigInt(self.request.session.transaction())));
+            return Ok(self.add_constant(Value::UBigInt(self.context.bind.session.transaction())));
         }
         // `getvariable` is folded for the reason `current_setting` is: it is declared to return
         // ANY and the type is the variable's, which is only known once the name is read.
@@ -3195,10 +3195,11 @@ impl Binder<'_> {
         if resolved_name.starts_with("__brew_registered_") {
             return Err(Error::binder("reserved function execution identity"));
         }
-        if self.request.functions.as_ref().is_some_and(|f| f.contains(resolved_name)) {
+        if self.context.bind.functions.as_ref().is_some_and(|f| f.contains(resolved_name)) {
             let types: Vec<_> = args.iter().map(|&a| self.plan().expr_type(a).clone()).collect();
             if let Some(function) = self
-                .request
+                .context
+                .bind
                 .functions
                 .as_ref()
                 .map(|f| {
@@ -3258,7 +3259,12 @@ impl Binder<'_> {
                     let args = self.plan_mut().add_expr_list(&cast);
                     return Ok(self.add_expression(FunctionExpr { name, args }, returns));
                 }
-            } else if self.request.functions.as_ref().is_some_and(|f| f.contains(resolved_name))
+            } else if self
+                .context
+                .bind
+                .functions
+                .as_ref()
+                .is_some_and(|f| f.contains(resolved_name))
                 && kind_of(resolved_name).is_none()
             {
                 return Err(Error::binder(format!("no registered overload for {resolved_name}")));
@@ -3408,7 +3414,8 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let function = self
-            .request
+            .context
+            .bind
             .functions
             .as_ref()
             .map(|functions| {
@@ -3416,7 +3423,7 @@ impl Binder<'_> {
                     name,
                     &signature,
                     brew_functions::common::ScalarBindContext {
-                        session: self.request.session,
+                        session: self.context.bind.session,
                         sequence: None,
                     },
                 )
@@ -3777,7 +3784,7 @@ impl Binder<'_> {
         };
         let types = match types {
             Ok(types) => types.clone(),
-            Err(sql) => crate::bind::statement::index_key_types(&self.request, sql)?,
+            Err(sql) => crate::bind::statement::index_key_types(&self.context, sql)?,
         };
         if bound.len() - 2 != types.len() {
             return Err(Error::binder(format!(
@@ -3929,7 +3936,7 @@ impl Binder<'_> {
         };
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
-        let session = self.request.session;
+        let session = self.context.bind.session;
         let Some(postgres) = session.postgres() else { return Ok(None) };
         if let Some(value) = postgres.settings.get(&name) {
             return Ok(Some(self.add_constant(Value::Varchar(value))));
@@ -3955,7 +3962,7 @@ impl Binder<'_> {
         let Value::Varchar(name) = self.plan().value(held) else { return Ok(None) };
         let name = name.clone();
         // Standalone binders can have a catalog without an engine configuration.
-        if self.request.session.config().is_none() {
+        if self.context.bind.session.config().is_none() {
             if name.eq_ignore_ascii_case("schema") {
                 let schema = self.search_path().default_schema().to_string();
                 return Ok(Some(self.add_constant(Value::Varchar(schema))));
@@ -3972,7 +3979,8 @@ impl Binder<'_> {
             return Ok(Some(self.add_constant(value)));
         };
         let text = self
-            .request
+            .context
+            .bind
             .session
             .get(known.name)
             .ok_or_else(|| Error::catalog(brew_functions::unknown_setting(&name)))?;
@@ -4010,7 +4018,7 @@ impl Binder<'_> {
     fn variable(&mut self, argument: ExprRef) -> Option<ExprRef> {
         let &ConstantExpr { value: held } = self.plan().expr_as::<ConstantExpr>(argument)?;
         let (value, ty) = match self.plan().value(held) {
-            Value::Varchar(name) => match self.request.session.variable(name) {
+            Value::Varchar(name) => match self.context.bind.session.variable(name) {
                 Some(found) => (found.value.clone(), found.ty.clone()),
                 None => (Value::Null, LogicalType::Null),
             },
@@ -4112,19 +4120,19 @@ impl Binder<'_> {
             return Ok(Some(Value::Varchar(self.catalog().clustering())));
         }
         if Session::is_links_setting(name) {
-            return Ok(Some(Value::Varchar(self.request.session.links().to_string())));
+            return Ok(Some(Value::Varchar(self.context.bind.session.links().to_string())));
         }
-        if let Some(enabled) = self.request.session.rules().named(name) {
+        if let Some(enabled) = self.context.bind.session.rules().named(name) {
             return Ok(Some(Value::Boolean(enabled)));
         }
         // After the rules, so that a name a rule answers for keeps answering as a rule, and out of
         // the text the session carries rather than out of a `Settings` this rank could hold.
         if let Some(pinned) =
-            brew_common::seam::Settings::written_get(self.request.session.seams(), name)?
+            brew_common::seam::Settings::written_get(self.context.bind.session.seams(), name)?
         {
             return Ok(Some(Value::Varchar(pinned)));
         }
-        if let Some(value) = self.request.session.config().and_then(|c| c.sql_value(name)) {
+        if let Some(value) = self.context.bind.session.config().and_then(|c| c.sql_value(name)) {
             return Ok(Some(value));
         }
         if looks_like_rule(name) {
@@ -4640,7 +4648,7 @@ impl Binder<'_> {
     /// a new PostgreSQL session value, so a plan that read the old value is not used again.
     pub(crate) fn pg_output(&mut self, expr: ExprRef, oid: u32) -> ExprRef {
         let setting =
-            |name: &str| self.request.session.postgres().and_then(|pg| pg.settings.get(name));
+            |name: &str| self.context.bind.session.postgres().and_then(|pg| pg.settings.get(name));
         let digits =
             setting("extra_float_digits").and_then(|digits| digits.parse().ok()).unwrap_or(1);
         let escape = setting("bytea_output").as_deref() == Some("escape");
@@ -4655,7 +4663,7 @@ impl Binder<'_> {
     /// Gives the parameter `expr` stands for the type `ty`, when `expr` is the null of a parameter
     /// of no known type and the statement is being described.
     pub(crate) fn resolve_placeholder(&self, expr: ExprRef, ty: &LogicalType) {
-        let Some(placeholders) = self.request.parameters.placeholders() else { return };
+        let Some(placeholders) = self.context.parameters.placeholders() else { return };
         for (name, ty) in self.placeholders_under(expr, ty, 0) {
             placeholders.resolve(&name, &ty);
         }
@@ -4667,7 +4675,7 @@ impl Binder<'_> {
     /// reads, so one cast is looked through, and only one, because `$1::int` stored into a
     /// `varchar` column is an `int4` parameter.
     pub(crate) fn resolve_written(&self, expr: ExprRef, declared: DeclaredType) {
-        let Some(placeholders) = self.request.parameters.placeholders() else { return };
+        let Some(placeholders) = self.context.parameters.placeholders() else { return };
         let ty = self.plan().expr_type(expr).clone();
         for (name, _) in self.placeholders_under(expr, &ty, 1) {
             placeholders.resolve_written(&name, declared);

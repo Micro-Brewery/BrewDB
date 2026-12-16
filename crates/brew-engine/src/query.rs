@@ -375,11 +375,8 @@ impl Shared {
             {
                 return Ok(Bound::Query(plan));
             }
-            if outlined {
-                self.bind_sql_statement_outlined(stmt, &state, parameters, &session)
-            } else {
-                self.bind_sql_statement(stmt, &state, parameters, &session)
-            }
+            let bind = self.bind_context(&state, &session).with_outlined(outlined);
+            brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {
@@ -683,13 +680,8 @@ impl Shared {
             brew_parser::dialect::ParseMode::Strict,
             session.semantics().identifier_case(),
         )?;
-        let resolver: &DatabaseState = &state;
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
-            .with_table_resolver(&resolver)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans());
-        let mut plan = brew_logical_planner::bind::StatementBinder::new(&env)
+        let bind = self.bind_context(&state, &session);
+        let mut plan = brew_logical_planner::StatementBinder::new(&bind)
             .bind_query(&parsed.ast, &Parameters::new())?;
         brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
         Ok(plan)

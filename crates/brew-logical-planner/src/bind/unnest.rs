@@ -334,8 +334,11 @@ impl Binder<'_> {
             ast.expr_as::<ast::CastExpr>(written)
         {
             let written = ast.string(ty);
-            let ty =
-                crate::bind::statement::session_type(self.catalog(), self.request.session, written);
+            let ty = crate::bind::statement::session_type(
+                self.catalog(),
+                self.context.bind.session,
+                written,
+            );
             return ty.is_ok_and(|ty| small_integer(&ty));
         }
         let value = match self.plan().expr_as::<CastExpr>(bound) {

@@ -41,7 +41,7 @@ impl Binder<'_> {
         let Some(name) = advisory_name(written) else {
             return Ok(None);
         };
-        if self.request.session.postgres().is_none() {
+        if self.context.bind.session.postgres().is_none() {
             return Ok(None);
         }
         let mut bound = Vec::with_capacity(arguments.len());
@@ -114,7 +114,7 @@ impl Binder<'_> {
         if !brew_catalog::same_name(written, "pg_sleep") {
             return Ok(None);
         }
-        if self.request.session.postgres().is_none() {
+        if self.context.bind.session.postgres().is_none() {
             return Ok(None);
         }
         let [seconds] = arguments[..] else {

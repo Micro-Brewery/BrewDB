@@ -68,15 +68,15 @@ pub use expr_dispatcher::{
     ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
     new_expr_dispatcher,
 };
-pub use host::{BindContext, BindEnv, StatementBinder, default_dialect};
+pub use host::{BindContext, StatementBinder, default_dialect};
 pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};
 pub use registry::registration_name_conflict;
 pub use statement::{
-    Attach, BindDispatchContext, BindRequest, Bound, Call, Checks, Conflict, ConflictAction,
-    CreateTable, CreateView, DropTable, IndexChange, Insert, MacroChange, SchemaChange,
-    SequenceChange, TriggerChange, TypeChange, Write, bind_checks, bind_default_values,
+    Attach, BindDispatchContext, Bound, Call, Checks, Conflict, ConflictAction, CreateTable,
+    CreateView, DropTable, IndexChange, Insert, MacroChange, SchemaChange, SequenceChange,
+    StatementContext, TriggerChange, TypeChange, Write, bind_checks, bind_default_values,
     bind_insert_batches, bind_sql_statement, bind_sql_statement_functions,
     bind_sql_statement_with_dispatcher, bind_statement, bind_statement_functions,
     bind_statement_outlined, bind_statement_sql, bind_statement_with, cascading,

@@ -1,4 +1,4 @@
-//! Integration tests for [`BindContext`], [`BindEnv`], and [`StatementBinder`].
+//! Integration tests for [`BindContext`], [`StatementContext`], and [`StatementBinder`].
 
 use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
@@ -10,8 +10,8 @@ use brew_common::{Field, LogicalType, Result, Session, Span, Value};
 use brew_expr::{ExprAccess, ExprArena, ExprRef, Expression};
 use brew_functions::table::{TableFunction, TableFunctionArgs, TableFunctionBindData};
 use brew_logical_planner::bind::{
-    BindContext, BindDispatchContext, BindEnv, BindRequest, Bound, ExprBindContext, ExprBinderRule,
-    Parameters, StatementBinder, new_expr_dispatcher, new_statement_dispatcher,
+    BindContext, BindDispatchContext, Bound, ExprBindContext, ExprBinderRule, Parameters,
+    StatementBinder, StatementContext, new_expr_dispatcher, new_statement_dispatcher,
 };
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{
@@ -59,9 +59,9 @@ impl SqlStatement for CustomPingStmt {
 struct CustomPingHandler;
 
 impl ScopedStatementHandler<BindDispatchContext, Bound> for CustomPingHandler {
-    fn handle(&self, stmt: &dyn SqlStatement, req: &mut BindRequest<'_>) -> Result<Bound> {
+    fn handle(&self, stmt: &dyn SqlStatement, ctx: &mut StatementContext<'_>) -> Result<Bound> {
         let ping = stmt.downcast_ref::<CustomPingStmt>().expect("ping statement");
-        assert!(req.table_functions().contains("host_custom_table"));
+        assert!(ctx.table_functions().contains("host_custom_table"));
         Ok(Bound::Checkpoint(ping.target.clone()))
     }
 }
@@ -120,7 +120,24 @@ impl TableFunction for HostCustomTable {
 }
 
 #[test]
-fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
+fn statement_parameters_can_change_without_copying_the_environment() {
+    let catalog = Catalog::new();
+    let session = Session::new();
+    let bind = BindContext::new(&catalog, &session);
+    let outer_values = Parameters::positional(vec![Value::BigInt(1)]);
+    let outer = StatementContext::new(&bind, &outer_values);
+    {
+        let inner_values = Parameters::positional(vec![Value::BigInt(2)]);
+        let inner = StatementContext::new(&bind, &inner_values);
+        assert!(std::ptr::eq(outer.bind, inner.bind));
+        assert!(std::ptr::eq(outer.functions(), inner.functions()));
+        assert!(std::ptr::eq(inner.parameters(), &inner_values));
+    }
+    assert!(std::ptr::eq(outer.parameters(), &outer_values));
+}
+
+#[test]
+fn statement_binder_binds_sql_with_a_catalog_and_session() -> Result<()> {
     let mut catalog = Catalog::new();
     catalog.create_table(
         QualifiedName::new("memory", "main", "items"),
@@ -129,7 +146,7 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
     let session = Session::new();
     let functions = brew_functions::builtin_function_view()?;
     let dialect = brew_parser_duckdb::DuckDbDialect::new();
-    let env = BindEnv::new(&catalog, &session).with_functions(functions).with_dialect(&dialect);
+    let env = BindContext::new(&catalog, &session).with_functions(functions).with_dialect(&dialect);
     let binder = StatementBinder::new(&env);
 
     let bound =
@@ -143,7 +160,7 @@ fn statement_binder_binds_sql_via_default_binder_host() -> Result<()> {
 }
 
 #[test]
-fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result<()> {
+fn bind_context_supplies_custom_dispatcher_and_table_functions() -> Result<()> {
     let catalog = Catalog::new();
     let session = Session::new();
     let mut functions = brew_functions::common::FunctionRegistry::builtins(|_| Ok(()))?;
@@ -154,17 +171,16 @@ fn custom_binder_host_supplies_custom_dispatcher_and_table_functions() -> Result
     dispatcher.register::<CustomPingStmt>(Arc::new(CustomPingHandler));
 
     let dialect = brew_parser_duckdb::DuckDbDialect::new();
-    let env = BindEnv::new(&catalog, &session)
+    let env = BindContext::new(&catalog, &session)
         .with_functions(functions.view())
         .with_dialect(&dialect)
         .with_dispatcher(&dispatcher);
 
-    let dyn_ctx: &dyn BindContext = &env;
-    assert!(dyn_ctx.functions().tables().contains("host_custom_table"));
-    assert!(dyn_ctx.functions().tables().contains("range"));
-    assert_eq!(dyn_ctx.dialect().name(), "duckdb");
+    assert!(env.functions().tables().contains("host_custom_table"));
+    assert!(env.functions().tables().contains("range"));
+    assert_eq!(env.dialect().name(), "duckdb");
 
-    let binder = StatementBinder::new(dyn_ctx);
+    let binder = StatementBinder::new(&env);
     binder.bind_sql("EXPLAIN SELECT id FROM host_custom_table()", &Parameters::new())?;
     binder.bind_sql(
         "CREATE MACRO from_host() AS TABLE SELECT id FROM host_custom_table()",
@@ -286,7 +302,7 @@ fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expressi
     ast.targets[target_idx].expr = custom_ref;
 
     // Default dispatcher rejects unregistered custom parsed expressions cleanly.
-    let default_env = BindEnv::new(&catalog, &session).with_functions(functions.clone());
+    let default_env = BindContext::new(&catalog, &session).with_functions(functions.clone());
     let err = StatementBinder::new(&default_env)
         .bind_query(&ast, &Parameters::new())
         .expect_err("unregistered custom expression should fail");
@@ -298,7 +314,7 @@ fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expressi
     expr_dispatcher.register::<CustomBonusParsedExpr>(Arc::new(CustomBonusBinder));
     assert!(expr_dispatcher.supports::<CustomBonusParsedExpr>());
 
-    let env = BindEnv::new(&catalog, &session)
+    let env = BindContext::new(&catalog, &session)
         .with_functions(functions)
         .with_expr_dispatcher(&expr_dispatcher);
     let plan = StatementBinder::new(&env).bind_query(&ast, &Parameters::new())?;

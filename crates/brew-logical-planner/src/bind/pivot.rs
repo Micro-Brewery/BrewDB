@@ -83,7 +83,7 @@ impl Binder<'_> {
             text.push_str(&filter.join(" AND "));
         }
         self.keep_statement(ast);
-        let parsed = self.request.parse(&text)?;
+        let parsed = self.context.parse(&text)?;
         let Some(&ast::Statement::Query(query)) = parsed.statements.first() else {
             return Err(Error::internal("the query a pivot stands for"));
         };

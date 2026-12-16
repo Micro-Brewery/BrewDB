@@ -183,7 +183,7 @@ impl Binder<'_> {
             self.read_per_transaction();
         }
         let instant = self.instant();
-        let local = self.request.session.local_micros(instant);
+        let local = self.context.bind.session.local_micros(instant);
         let midnight = || local.rem_euclid(MICROS_PER_DAY);
         let value = match what {
             Context::Instant => Value::TimestampTz(instant),
@@ -201,7 +201,8 @@ impl Binder<'_> {
             Context::Schema => Value::Varchar(self.search_path().default_schema().to_string()),
             // A PostgreSQL session has a user, and the database alone has the user of DuckDB.
             Context::User | Context::SessionUser => {
-                let settings = self.request.session.postgres().map(|postgres| &postgres.settings);
+                let settings =
+                    self.context.bind.session.postgres().map(|postgres| &postgres.settings);
                 let role = settings
                     .and_then(|settings| settings.get("role"))
                     .filter(|role| what == Context::User && !role.is_empty() && role != "none");

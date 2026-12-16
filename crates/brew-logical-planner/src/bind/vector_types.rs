@@ -54,7 +54,7 @@ impl Binder<'_> {
         self.clause = previous;
         let types = types?;
         let text = vector_types_text(&types)?;
-        let parsed = self.request.parse(&text)?;
+        let parsed = self.context.parse(&text)?;
         let [ast::Statement::Query(query)] = parsed.statements[..] else {
             return Err(Error::internal("the text of test_vector_types is not one query"));
         };
