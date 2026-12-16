@@ -312,7 +312,7 @@ fn schema_change_invalidates_an_appender_before_flushing() {
 }
 
 #[test]
-fn a_duplicate_in_a_native_load_does_not_replay_the_source() {
+fn a_duplicate_in_an_initial_load_does_not_replay_the_source() {
     let path = std::env::temp_dir().join(format!("brew-insert-once-{}.brew", std::process::id()));
     let db = Database::open(path.to_str().unwrap()).unwrap();
     db.execute("CREATE TABLE dst(i INTEGER PRIMARY KEY, j BIGINT)").unwrap();
@@ -344,4 +344,28 @@ fn generated_columns_are_recomputed_on_all_batch_inputs() {
     app.append_row([Value::Integer(3), Value::Null, Value::Null]).unwrap();
     app.close().unwrap();
     assert_eq!(db.value("SELECT count(*) FROM g WHERE j=i+1 AND k=i+3").unwrap(), Value::BigInt(3));
+}
+
+#[test]
+fn a_failed_parallel_load_discards_all_partitions_before_retry() {
+    let path = std::env::temp_dir().join(format!("brew-checked-load-{}.brew", std::process::id()));
+    let db = Database::open(path.to_str().unwrap()).unwrap();
+    db.execute("SET threads=4").unwrap();
+    db.execute("SET engine='vectorized'").unwrap();
+    db.execute("CREATE TABLE dst(i INTEGER PRIMARY KEY, j BIGINT NOT NULL)").unwrap();
+    let duplicate =
+        db.execute("INSERT INTO dst SELECT i % 262144, i FROM range(262145) t(i)").unwrap_err();
+    assert!(duplicate.to_string().contains("duplicate key"), "{duplicate}");
+    assert_eq!(db.table_len("dst").unwrap(), 0);
+    let null = db
+        .execute("INSERT INTO dst SELECT i, NULLIF(i, 262144) FROM range(262145) t(i)")
+        .unwrap_err();
+    assert!(null.to_string().to_lowercase().contains("null"), "{null}");
+    assert_eq!(db.table_len("dst").unwrap(), 0);
+    db.execute("INSERT INTO dst VALUES (0, 7)").unwrap();
+    db.close().unwrap();
+    let db = Database::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(db.value("SELECT j FROM dst").unwrap(), Value::BigInt(7));
+    db.close().unwrap();
+    std::fs::remove_file(path).unwrap();
 }

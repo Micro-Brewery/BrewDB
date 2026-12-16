@@ -150,8 +150,8 @@ pub mod functions {
         WriteBindArgs, WriteOption, Written,
     };
     pub use brew_storage::engine::{
-        TableStorage, TableWriter, TxnContext, TxnId, WriteContext, WriteOutput, WriteResult,
-        WrittenFile,
+        LocalTableWriter, TableStorage, TableWriter, TxnContext, TxnId, WriteCapabilities,
+        WriteContext, WriteOutput, WriteResult, WriteWorkers, WrittenFile,
     };
     pub use brew_storage::format::{WrittenColumnStats, WrittenFileStats};
     pub use brew_storage::table_scanner::{
