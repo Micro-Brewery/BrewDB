@@ -1,13 +1,9 @@
 //! SQL transaction statements and session error policy.
-use crate::{
-    database::Shared,
-    query::{parse_statements, single_statement},
-    result::QueryResult,
-};
+use crate::{database::Shared, query::parse_statements, result::QueryResult};
 use brew_common::{Error, Result};
 use brew_logical_planner::bind::Parameters;
 use brew_parser::ast;
-use brew_parser::statement::{SqlStatement, StatementKind};
+use brew_parser::statement::{SqlStatement, StatementKind, single_statement};
 use brew_txn::Transaction;
 use std::sync::atomic::Ordering;
 

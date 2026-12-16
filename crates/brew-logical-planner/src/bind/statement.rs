@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use crate::bind::host::{BindContext, parse_sql as parse_ast};
+use crate::bind::host::BindContext;
 use crate::plan as logical;
 use crate::plan::{Arm, CaseExpr, ColumnExpr, ConstantExpr, ExprRef, FunctionExpr, Plan, SortKey};
 use brew_catalog::{Catalog, Entry, QualifiedName, duplicate_check, same_name};
@@ -22,7 +22,7 @@ use brew_parser::statement::{
     MacroStatement, PrepareStatement, ResetStatement, SchemaStatement, ScopedStatementDispatcher,
     SelectStatement, SequenceStatement, SetStatement, SqlStatement, StatementVisitor,
     TransactionStatement, TriggerStatement, TypeStatement, UpdateStatement, VacuumStatement,
-    from_ast,
+    from_ast, single_statement,
 };
 use brew_parser::{NONE, deparse};
 
@@ -85,6 +85,19 @@ pub enum Bound {
     Call(Call),
     /// `VACUUM` or `ANALYZE`, with its tables checked.
     Vacuum(crate::bind::Vacuum),
+}
+
+impl Bound {
+    /// Extracts the logical plan for a query.
+    ///
+    /// # Errors
+    /// Returns an error if the statement bound to a non-query operation.
+    pub fn into_query(self) -> Result<Plan> {
+        match self {
+            Self::Query(plan) => Ok(plan),
+            _ => Err(Error::not_implemented("a statement that is not a query")),
+        }
+    }
 }
 
 /// A call to a table function that changes settings, with its arguments folded to constants.
@@ -533,86 +546,6 @@ fn returning(
     Ok(Some((Box::new(plan), scope.fields())))
 }
 
-/// Binds one parsed statement against a catalog.
-///
-/// # Errors
-///
-/// If the script does not hold exactly one statement, if a name does not resolve, if a type does
-/// not work out, or if the statement uses something that is not bound yet.
-pub fn bind_statement(ast: &Ast, catalog: &Catalog) -> Result<Bound> {
-    bind_statement_with(ast, catalog, &Parameters::new(), &Session::new())
-}
-
-/// Binds one parsed statement against a catalog, with values for its parameters and its settings.
-///
-/// This is the prepared statement path. The statement is parsed once and bound once per set of
-/// values, so a parameter is a constant by the time the plan exists and everything after the binder
-/// sees an ordinary query. That is why there is no parameter in `crate::plan::Expression`.
-///
-/// # Errors
-///
-/// Everything [`bind_statement`] reports, plus an error for a parameter that was given no value.
-pub fn bind_statement_with(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-) -> Result<Bound> {
-    bind_one(ast, catalog, parameters, session, false)
-}
-
-/// Binds one statement the way [`bind_statement_with`] does, except that a query reads a Parquet
-/// file that could go through a native mirror from its columns and row count alone.
-///
-/// For the first bind of a query that will be bound again once its mirrors are in. A query that
-/// comes back with [`crate::plan::Plan::wanted_mirrors`] empty was bound in full and can run. One that
-/// comes back with any must be bound again with [`bind_statement_with`] before it runs, because the
-/// reads that asked for a mirror were bound without the bounds and the distinct counts the
-/// optimizer would have used.
-///
-/// # Errors
-///
-/// Everything [`bind_statement_with`] reports.
-pub fn bind_statement_outlined(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-) -> Result<Bound> {
-    bind_one(ast, catalog, parameters, session, true)
-}
-
-/// Bind with an owner-selected function snapshot, borrowing all parameter values.
-pub fn bind_statement_functions(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-    functions: brew_functions::common::FunctionView,
-    outlined: bool,
-) -> Result<Bound> {
-    let bind =
-        BindContext::with_snapshot(catalog, session, Some(functions)).with_outlined(outlined);
-    let mut ctx = StatementContext::new(&bind, parameters);
-    bind_one_context(ast, &mut ctx)
-}
-fn bind_one(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-    outlined: bool,
-) -> Result<Bound> {
-    bind_statement_functions(
-        ast,
-        catalog,
-        parameters,
-        session,
-        parameters.functions().cloned().unwrap_or_default(),
-        outlined,
-    )
-}
-
 /// Marker context for [`ScopedStatementDispatcher`] when binding [`SqlStatement`] values.
 #[derive(Debug, Clone, Copy)]
 pub struct BindDispatchContext;
@@ -646,7 +579,8 @@ impl<'a> StatementContext<'a> {
     pub(super) fn bind_nested(&self, ast: &Ast, parameters: &Parameters) -> Result<Bound> {
         let mut nested = self.with_parameters(parameters);
         nested.outlined = false;
-        bind_one_context(ast, &mut nested)
+        let statements = from_ast(ast.clone());
+        Binder::bind(&nested, single_statement(&statements)?)
     }
 
     pub(super) fn parse(&self, sql: &str) -> Result<Ast> {
@@ -687,42 +621,16 @@ impl DispatchContext for BindDispatchContext {
     type Input<'a> = StatementContext<'a>;
 }
 
-/// Exhaustive [`StatementVisitor`] binding all 26 built-in [`SqlStatement`] types via static
-/// double dispatch (zero `HashMap` lookup), routing unknown custom statements to optional
-/// extension handlers.
+/// Built-in statement handlers share the caller's immutable statement context.
 struct StatementBindVisitor<'a, 'b> {
-    ctx: &'a mut StatementContext<'b>,
-    extensions: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
+    ctx: &'a StatementContext<'b>,
     result: Option<Result<Bound>>,
-}
-
-impl<'a, 'b> StatementBindVisitor<'a, 'b> {
-    fn run(
-        stmt: &dyn SqlStatement,
-        ctx: &'a mut StatementContext<'b>,
-        extensions: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
-    ) -> Result<Bound> {
-        if let Some(ext) = extensions
-            && !ext.is_empty()
-            && ext.supports(stmt)
-        {
-            return ext.dispatch(stmt, ctx);
-        }
-        let mut visitor = Self { ctx, extensions, result: None };
-        stmt.accept(&mut visitor);
-        visitor.result.unwrap_or_else(|| {
-            Err(Error::not_implemented(format!(
-                "no statement handler registered for {:?}",
-                stmt.kind()
-            )))
-        })
-    }
 }
 
 impl StatementVisitor for StatementBindVisitor<'_, '_> {
     fn visit_select(&mut self, stmt: &SelectStatement) {
         self.result = Some((|| {
-            let ctx = &mut *self.ctx;
+            let ctx = self.ctx;
             let ast = &stmt.ast;
             let query = stmt.query;
             if let Some(call) = call(ast, ctx, query)? {
@@ -789,7 +697,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
 
     fn visit_sequence(&mut self, stmt: &SequenceStatement) {
         self.result = Some((|| {
-            let ctx = &*self.ctx;
+            let ctx = self.ctx;
             let ast = &stmt.ast;
             let written = ast.sequence(stmt.sequence);
             let parts: Vec<&str> = ast.name(written.name).collect();
@@ -846,7 +754,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
 
     fn visit_type(&mut self, stmt: &TypeStatement) {
         self.result = Some((|| {
-            let ctx = &*self.ctx;
+            let ctx = self.ctx;
             let ast = &stmt.ast;
             let written = ast.type_def(stmt.user_type);
             let parts: Vec<&str> = ast.name(written.name).collect();
@@ -951,7 +859,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
 
     fn visit_explain(&mut self, stmt: &ExplainStatement) {
         self.result = Some((|| {
-            let ctx = &*self.ctx;
+            let ctx = self.ctx;
             let ast = &stmt.ast;
             let postgres = ctx.bind.session.semantics().explain_output() == ExplainOutput::Postgres;
             let described;
@@ -998,7 +906,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
 
     fn visit_copy(&mut self, stmt: &CopyStatement) {
         self.result = Some((|| {
-            let ctx = &*self.ctx;
+            let ctx = self.ctx;
             let ast = &stmt.ast;
             let copy = &ast.copies[stmt.copy_to as usize];
             let mut binder = Binder::new(ctx);
@@ -1044,14 +952,12 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
     }
 
     fn visit_extension(&mut self, stmt: &dyn SqlStatement) {
-        self.result = Some(match self.extensions {
-            Some(ext) if !ext.is_empty() => ext.dispatch(stmt, self.ctx),
-            _ => Err(Error::not_implemented(format!(
-                "no statement handler registered for {:?}",
-                stmt.kind()
-            ))),
-        });
+        self.result = Some(Err(unsupported_statement(stmt)));
     }
+}
+
+fn unsupported_statement(stmt: &dyn SqlStatement) -> Error {
+    Error::not_implemented(format!("no statement handler registered for {:?}", stmt.kind()))
 }
 
 /// Builds a fresh statement extension registry.
@@ -1073,132 +979,23 @@ pub fn default_statement_dispatcher()
 }
 
 impl Binder<'_> {
-    /// Parse and bind one statement with the selected dialect and extensions.
+    /// Binds one parsed statement. Registered handlers take precedence over built-in visitors.
     ///
     /// # Errors
-    /// Returns a parse or binding error, including empty or multi-statement input.
-    pub fn bind_sql(ctx: &StatementContext<'_>, sql: &str) -> Result<Bound> {
-        let parsed =
-            ctx.bind.dialect().parse_statements(sql, brew_parser::dialect::ParseMode::Strict)?;
-        match parsed.statements.as_slice() {
-            [] => Err(Error::binder("no statement to bind")),
-            [only] => Self::bind_statement(ctx, only.as_ref()),
-            _ => Err(Error::not_implemented("a script of more than one statement")),
+    /// Returns a binding error or an error for an unsupported statement.
+    pub fn bind(ctx: &StatementContext<'_>, stmt: &dyn SqlStatement) -> Result<Bound> {
+        let extensions = ctx.bind.statement_dispatcher();
+        if !extensions.is_empty() && extensions.supports(stmt) {
+            // Give the handler local options without changing the caller's context.
+            let mut local = *ctx;
+            return extensions.dispatch(stmt, &mut local);
         }
-    }
-
-    /// Bind an open statement, consulting registered handlers before built-in visitors.
-    ///
-    /// # Errors
-    /// Returns a binding error or `NotImplemented` for an unregistered statement.
-    pub fn bind_statement(ctx: &StatementContext<'_>, stmt: &dyn SqlStatement) -> Result<Bound> {
-        // Scoped handlers can change their local options without affecting the caller.
-        let mut local = *ctx;
-        StatementBindVisitor::run(stmt, &mut local, Some(ctx.bind.statement_dispatcher()))
-    }
-
-    /// Bind a single query into a complete, validated logical plan.
-    ///
-    /// # Errors
-    /// Returns an error for non-query input or a failure during binding or validation.
-    pub fn bind_query(ctx: &StatementContext<'_>, ast: &Ast) -> Result<Plan> {
-        let query = match ast.statements.as_slice() {
-            [ast::Statement::Query(query)] => *query,
-            [] => return Err(Error::binder("no statement to bind")),
-            [_] => return Err(Error::not_implemented("a statement that is not a query")),
-            _ => return Err(Error::not_implemented("a script of more than one statement")),
-        };
-        let mut binder = Binder::for_query(ctx);
-        let (root, _) = binder.bind_query_node(ast, query)?;
-        finish(binder, root)
+        let mut visitor = StatementBindVisitor { ctx, result: None };
+        stmt.accept(&mut visitor);
+        visitor.result.unwrap_or_else(|| Err(unsupported_statement(stmt)))
     }
 }
 
-/// Binds an open [`SqlStatement`] through [`StatementVisitor`].
-///
-/// # Errors
-/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
-pub fn bind_sql_statement(
-    stmt: &dyn SqlStatement,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-) -> Result<Bound> {
-    bind_sql_statement_functions(
-        stmt,
-        catalog,
-        parameters,
-        session,
-        parameters.functions().cloned().unwrap_or_default(),
-        false,
-    )
-}
-
-/// Binds an open [`SqlStatement`] with an owner-selected function snapshot through
-/// [`StatementVisitor`].
-///
-/// # Errors
-/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
-pub fn bind_sql_statement_functions(
-    stmt: &dyn SqlStatement,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-    functions: brew_functions::common::FunctionView,
-    outlined: bool,
-) -> Result<Bound> {
-    bind_sql_statement_with_dispatcher(
-        stmt,
-        catalog,
-        parameters,
-        session,
-        functions,
-        outlined,
-        default_statement_dispatcher(),
-    )
-}
-
-/// Binds an open [`SqlStatement`] via [`StatementVisitor`] plus an explicit extension
-/// [`ScopedStatementDispatcher`].
-///
-/// # Errors
-/// Returns any binding error or `NotImplemented` if no handler is registered for `stmt`.
-pub fn bind_sql_statement_with_dispatcher(
-    stmt: &dyn SqlStatement,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-    functions: brew_functions::common::FunctionView,
-    outlined: bool,
-    dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
-) -> Result<Bound> {
-    let bind = BindContext::with_snapshot(catalog, session, Some(functions))
-        .with_outlined(outlined)
-        .with_dispatcher(dispatcher);
-    Binder::bind_statement(&StatementContext::new(&bind, parameters), stmt)
-}
-
-fn bind_one_context(ast: &Ast, ctx: &mut StatementContext<'_>) -> Result<Bound> {
-    match ast.statements.len() {
-        0 => return Err(Error::binder("no statement to bind")),
-        1 => {}
-        _ => return Err(Error::not_implemented("a script of more than one statement")),
-    }
-    let stmts = from_ast(ast.clone());
-    StatementBindVisitor::run(stmts[0].as_ref(), ctx, None)
-}
-
-/// Parses and binds one statement, which is the whole front end in one call.
-///
-/// # Errors
-///
-/// Anything the parser or the binder reports.
-pub fn bind_statement_sql(sql: &str, catalog: &Catalog) -> Result<Bound> {
-    let ast = parse_ast(sql)?;
-    bind_statement(&ast, catalog)
-}
-
-/// Roots a binder's plan and checks it.
 /// A written type, with any name `CREATE TYPE` made read through `catalog`, and the made types it
 /// was read through, which a type made from this one depends on.
 pub(crate) fn written_type(
@@ -4287,16 +4084,9 @@ mod dispatch_tests {
         let catalog = Catalog::bare();
         let params = Parameters::new();
         let session = Session::new();
-        let bound = bind_sql_statement_with_dispatcher(
-            &stmt,
-            &catalog,
-            &params,
-            &session,
-            Default::default(),
-            false,
-            &dispatcher,
-        )
-        .expect("custom statement binds via extensible dispatcher");
+        let bind = BindContext::new(&catalog, &session).with_dispatcher(&dispatcher);
+        let bound = Binder::bind(&StatementContext::new(&bind, &params), &stmt)
+            .expect("custom statement binds via extensible dispatcher");
         assert!(matches!(bound, Bound::Checkpoint(Some(ref name)) if name == "ext_db"));
     }
 }

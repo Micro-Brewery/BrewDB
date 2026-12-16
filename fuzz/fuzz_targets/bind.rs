@@ -24,15 +24,16 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use libfuzzer_sys::fuzz_target;
-use brew_bind::{Bound, bind_statement};
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::{Field, LogicalType};
-use brew_parser::ast::{
-    self, Ast, CaseArm, ColumnDef, Distinct, Expr, ExprRef, LiteralKind, Nulls, Order, OrderItem,
-    Query, QueryBody, QueryRef, Select, SelectRef, Slice, Source, SourceRef, StrRef, Target,
-};
+use brew_common::{Field, LogicalType, Session, Span};
+use brew_logical_planner::{BindContext, Binder, StatementContext, bind::Parameters};
 use brew_parser::NONE;
+use brew_parser::ast::{
+    self, Ast, CaseArm, ColumnDef, Distinct, ExprRef, LiteralKind, Nulls, Order, OrderItem, Query,
+    QueryBody, QueryRef, Select, SelectRef, Slice, Source, SourceRef, StrRef, Target,
+};
+use brew_parser::statement::{from_ast, single_statement};
+use libfuzzer_sys::fuzz_target;
 
 /// The catalog every input binds against.
 ///
@@ -65,16 +66,20 @@ fn catalog() -> Catalog {
 }
 
 fuzz_target!(|generated: Generated| {
-    let ast = generated.0;
-    let Ok(bound) = bind_statement(&ast, &catalog()) else {
+    let statements = from_ast(generated.0);
+    let Ok(stmt) = single_statement(&statements) else { return };
+    let catalog = catalog();
+    let session = Session::new();
+    let dialect = brew_parser_duckdb::DuckDbDialect::new();
+    let bind = BindContext::new(&catalog, &session).with_dialect(&dialect);
+    let parameters = Parameters::new();
+    let ctx = StatementContext::new(&bind, &parameters);
+    let Ok(bound) = Binder::bind(&ctx, stmt) else {
         // A statement that does not bind is the ordinary outcome and says nothing. The binder
         // refusing what it cannot do is the front end working, not failing.
         return;
     };
-    let mut plan = match bound {
-        Bound::Query(plan) | Bound::Explain { plan, .. } => plan,
-        _ => return,
-    };
+    let Ok(mut plan) = bound.into_query() else { return };
     // A plan the binder produced has to satisfy the same invariant a plan the optimizer produced
     // does. The optimizer checks itself at the end of the sequence, so without this line a binder
     // that emitted a malformed plan would be reported against whichever pass ran last.
@@ -83,7 +88,8 @@ fuzz_target!(|generated: Generated| {
     // the plan still validates, the query still returns the same number of columns, and a second
     // run of the sequence changes nothing. Anything this reports is a bug in a pass rather than in
     // the query, which is what its own doc comment says and why the error is not swallowed.
-    brew_optimizer::optimize(&mut plan).expect("the optimizer reported a bug in a pass");
+    brew_logical_planner::optimizer::optimize(&mut plan)
+        .expect("the optimizer reported a bug in a pass");
 });
 
 /// An AST the generator below built, which is always one the transformer could have produced.
@@ -116,8 +122,18 @@ const NAMES: [&str; 10] =
 
 /// Functions, aggregates and one name nothing resolves.
 const FUNCTIONS: [&str; 12] = [
-    "count", "sum", "min", "max", "avg", "upper", "length", "abs", "coalesce", "nullif",
-    "date_part", "nosuch",
+    "count",
+    "sum",
+    "min",
+    "max",
+    "avg",
+    "upper",
+    "length",
+    "abs",
+    "coalesce",
+    "nullif",
+    "date_part",
+    "nosuch",
 ];
 
 /// Types as they are written, which is how the AST keeps them, plus one that is not a type.
@@ -163,7 +179,13 @@ impl Builder<'_, '_> {
             3 => {
                 let query = self.query(depth)?;
                 let analyze = self.flag()?;
-                ast::Statement::Explain { query, analyze }
+                ast::Statement::Explain {
+                    query,
+                    analyze,
+                    statistics: false,
+                    codegen: false,
+                    options: Slice::default(),
+                }
             }
             4 => {
                 let name = self.name()?;
@@ -176,6 +198,13 @@ impl Builder<'_, '_> {
                     if_not_exists: self.flag()?,
                     or_replace: self.flag()?,
                     temporary: self.flag()?,
+                    primary: NONE,
+                    keys: Slice::default(),
+                    checks: Slice::default(),
+                    foreign: Slice::default(),
+                    foreign_tables: Slice::default(),
+                    foreign_referenced: Slice::default(),
+                    order: Slice::default(),
                 };
                 self.ast.create_tables.push(create);
                 ast::Statement::CreateTable(self.ast.create_tables.len() as u32 - 1)
@@ -184,14 +213,31 @@ impl Builder<'_, '_> {
                 let name = self.name()?;
                 let columns = self.parts()?;
                 let source = self.query(depth)?;
-                self.ast.inserts.push(ast::Insert { name, columns, source });
+                self.ast.inserts.push(ast::Insert {
+                    name,
+                    columns,
+                    source,
+                    explain: None,
+                    returning: None,
+                    conflict: None,
+                    copy_format: None,
+                    overriding: ast::Overriding::None,
+                    truncate: None,
+                    filter: NONE,
+                    values: Slice::default(),
+                });
                 ast::Statement::Insert(self.ast.inserts.len() as u32 - 1)
             }
             _ => {
                 let names = self.name_lists()?;
                 let if_exists = self.flag()?;
                 let view = self.flag()?;
-                self.ast.drop_tables.push(ast::DropTable { names, if_exists, view });
+                self.ast.drop_tables.push(ast::DropTable {
+                    names,
+                    if_exists,
+                    view,
+                    cascade: false,
+                });
                 ast::Statement::DropTable(self.ast.drop_tables.len() as u32 - 1)
             }
         })
@@ -204,6 +250,8 @@ impl Builder<'_, '_> {
         let limit = self.optional_expr(depth)?;
         let offset = self.optional_expr(depth)?;
         let query = Query {
+            ctes: Slice::default(),
+            with_ties: false,
             body,
             order_by,
             order_by_all: self.chance(8)?,
@@ -255,6 +303,8 @@ impl Builder<'_, '_> {
         let group_by = if self.chance(3)? { self.expr_list(depth)? } else { Slice::default() };
         let having = self.optional_expr(depth)?;
         let select = Select {
+            groupings: Slice::default(),
+            qualify: NONE,
             distinct,
             targets,
             from,
@@ -303,7 +353,7 @@ impl Builder<'_, '_> {
                     let args = self.targets(depth - 1)?;
                     let alias = self.optional_string()?;
                     let columns = self.parts()?;
-                    Source::Function { name, args, alias, columns }
+                    Source::Function { name, args, alias, columns, pragma: false }
                 }
                 6 => {
                     let rows = self.rows(depth - 1)?;
@@ -394,7 +444,15 @@ impl Builder<'_, '_> {
         for _ in 0..count {
             let name = self.string()?;
             let ty = if self.chance(8)? { NONE } else { self.ty()? };
-            items.push(ColumnDef { name, ty, not_null: self.chance(4)? });
+            items.push(ColumnDef {
+                name,
+                ty,
+                not_null: self.chance(4)?,
+                default: NONE,
+                identity: None,
+                generated: NONE,
+                collation: NONE,
+            });
         }
         Ok(extend(&mut self.ast.column_defs, items))
     }
@@ -402,15 +460,17 @@ impl Builder<'_, '_> {
     /// One expression.
     fn expr(&mut self, depth: u32) -> arbitrary::Result<ExprRef> {
         let expr = if depth == 0 || self.spent() { self.leaf()? } else { self.branch(depth)? };
-        self.ast.exprs.push(expr);
         self.budget = self.budget.saturating_sub(1);
-        Ok(self.ast.exprs.len() as u32 - 1)
+        Ok(expr)
     }
 
     /// An expression with nothing under it.
-    fn leaf(&mut self) -> arbitrary::Result<Expr> {
+    fn leaf(&mut self) -> arbitrary::Result<ExprRef> {
         Ok(match self.pick(6)? {
-            0 | 1 | 2 => Expr::Column { name: self.name()? },
+            0 | 1 | 2 => {
+                let node = ast::ColumnExpr { name: self.name()? };
+                self.ast.push_expr(node, Span::new(0, 0))
+            }
             3 | 4 => {
                 let kind = [
                     LiteralKind::Number,
@@ -432,34 +492,57 @@ impl Builder<'_, '_> {
                     LiteralKind::Blob => self.intern("\\x00\\x41"),
                     _ => NONE,
                 };
-                Expr::Literal { kind, text }
+                {
+                    let node = ast::LiteralExpr { kind, text };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
-            _ => Expr::Parameter { name: self.string()? },
+            _ => {
+                let node = ast::ParameterExpr { name: self.string()? };
+                self.ast.push_expr(node, Span::new(0, 0))
+            }
         })
     }
 
     /// An expression with something under it.
-    fn branch(&mut self, depth: u32) -> arbitrary::Result<Expr> {
+    fn branch(&mut self, depth: u32) -> arbitrary::Result<ExprRef> {
         Ok(match self.pick(12)? {
-            0 => Expr::Star { qualifier: self.parts()?, replacements: Slice::default() },
+            0 => {
+                let node =
+                    ast::StarExpr { qualifier: self.parts()?, replacements: Slice::default() };
+                self.ast.push_expr(node, Span::new(0, 0))
+            }
             1 | 2 => {
                 let operand = self.expr(depth - 1)?;
-                Expr::Unary { op: self.unary()?, operand }
+                {
+                    let node = ast::UnaryExpr { op: self.unary()?, operand };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             3 | 4 | 5 => {
                 let left = self.expr(depth - 1)?;
                 let right = self.expr(depth - 1)?;
-                Expr::Binary { op: self.binary()?, left, right }
+                {
+                    let node = ast::BinaryExpr { op: self.binary()?, left, right };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             6 => {
                 let name = self.function()?;
                 let args = self.expr_list(depth - 1)?;
-                Expr::Function { name, args, distinct: self.chance(4)? }
+                {
+                    let node =
+                        ast::FunctionExpr { name, args, distinct: self.chance(4)?, filter: NONE };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             7 => {
                 let operand = self.expr(depth - 1)?;
                 let ty = self.ty()?;
-                Expr::Cast { operand, ty, try_cast: self.flag()? }
+                {
+                    let node = ast::CastExpr { operand, ty, try_cast: self.flag()? };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             8 => {
                 let operand = if self.chance(2)? { self.expr(depth - 1)? } else { NONE };
@@ -472,23 +555,41 @@ impl Builder<'_, '_> {
                 }
                 let arms = extend(&mut self.ast.case_arms, arms);
                 let otherwise = self.optional_expr(depth - 1)?;
-                Expr::Case { operand, arms, otherwise }
+                {
+                    let node = ast::CaseExpr { operand, arms, otherwise };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             9 => {
                 let operand = self.expr(depth - 1)?;
                 let low = self.expr(depth - 1)?;
                 let high = self.expr(depth - 1)?;
-                Expr::Between { operand, low, high, negated: self.flag()? }
+                {
+                    let node = ast::BetweenExpr { operand, low, high, negated: self.flag()? };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             10 => {
                 let operand = self.expr(depth - 1)?;
                 let list = self.expr_list(depth - 1)?;
-                Expr::In { operand, list, negated: self.flag()? }
+                {
+                    let node = ast::InExpr { operand, list, negated: self.flag()? };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             }
             _ => match self.pick(3)? {
-                0 => Expr::List { items: self.expr_list(depth - 1)? },
-                1 => Expr::Row { items: self.expr_list(depth - 1)? },
-                _ => Expr::Subquery { query: self.query(depth - 1)? },
+                0 => {
+                    let node = ast::ListExpr { items: self.expr_list(depth - 1)? };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
+                1 => {
+                    let node = ast::RowExpr { items: self.expr_list(depth - 1)? };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
+                _ => {
+                    let node = ast::SubqueryExpr { query: self.query(depth - 1)?, array: false };
+                    self.ast.push_expr(node, Span::new(0, 0))
+                }
             },
         })
     }

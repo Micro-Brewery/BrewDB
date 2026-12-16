@@ -12,11 +12,12 @@ use brew_storage::TableResolver;
 use brew_storage::graph_model::{self, Edge, Relationship, Side, columns_of, key_of, parse_links};
 use brew_storage::persisted::ColumnarSnapshot;
 
-use crate::bind::{Parameters, bind_with};
+use crate::bind::{BindContext, Binder, Parameters, StatementContext};
 use crate::optimizer::link::{Linked, Span};
 use crate::optimizer::optimize_with;
 use crate::optimizer::pass::Context as OptimizerContext;
 use crate::plan::Plan;
+use brew_parser::statement::{SqlStatement, from_ast, single_statement};
 
 /// High-level logical planner coordinating parse → bind → optimize over a [`SqlDialect`].
 #[derive(Debug, Clone, Copy, Default)]
@@ -36,10 +37,16 @@ impl LogicalPlanner {
         session: &Session,
         functions: FunctionView,
     ) -> Result<Plan> {
-        let ast = dialect
-            .parse_with_case(sql, ParseMode::Strict, session.semantics().identifier_case())?
-            .ast;
-        Self::plan_ast(&ast, catalog, context, session, functions)
+        let statements = dialect
+            .parse_statements_with_case(
+                sql,
+                ParseMode::Strict,
+                session.semantics().identifier_case(),
+            )?
+            .statements;
+        let bind =
+            BindContext::new(catalog, session).with_dialect(dialect).with_functions(functions);
+        Self::plan_statement(single_statement(&statements)?, &bind, context)
     }
 
     /// Binds an already-parsed [`Ast`] against `catalog` and runs the logical optimizer.
@@ -53,8 +60,19 @@ impl LogicalPlanner {
         session: &Session,
         functions: FunctionView,
     ) -> Result<Plan> {
-        let parameters = Parameters::new().with_functions(functions);
-        let mut plan = bind_with(ast, catalog, &parameters, session)?;
+        let statements = from_ast(ast.clone());
+        let bind = BindContext::new(catalog, session).with_functions(functions);
+        Self::plan_statement(single_statement(&statements)?, &bind, context)
+    }
+
+    fn plan_statement(
+        stmt: &dyn SqlStatement,
+        bind: &BindContext<'_>,
+        context: &OptimizerContext,
+    ) -> Result<Plan> {
+        let parameters = Parameters::new();
+        let ctx = StatementContext::new(bind, &parameters);
+        let mut plan = Binder::bind(&ctx, stmt)?.into_query()?;
         optimize_with(&mut plan, context)?;
         Ok(plan)
     }

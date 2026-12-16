@@ -11,7 +11,7 @@ use brew_logical_planner::bind::{Bound, Parameters, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
-    UpdateStatement,
+    UpdateStatement, single_statement,
 };
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
@@ -30,8 +30,7 @@ use crate::persistence::{
     replayable, seal, sketch, split, stored, vacuum_main, written_database,
 };
 use crate::query::{
-    kept, optimized, parse_client_statements, parse_statements, plain_parameters_for,
-    single_statement, timed,
+    kept, optimized, parse_client_statements, parse_statements, plain_parameters_for, timed,
 };
 use crate::session::*;
 
@@ -685,7 +684,7 @@ impl Shared {
             }
             let bind = self.bind_context(&state, &session).with_outlined(outlined);
             let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
-            brew_logical_planner::Binder::bind_statement(&ctx, stmt)
+            brew_logical_planner::Binder::bind(&ctx, stmt)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {

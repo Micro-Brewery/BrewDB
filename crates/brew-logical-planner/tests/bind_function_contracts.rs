@@ -50,14 +50,18 @@ impl ScalarFunction for LiteralResult {
 fn sql_binding_passes_literal_facts_and_retains_the_inferred_return_field() {
     let mut registry = FunctionRegistry::default();
     registry.register_scalar_definition("literal_result", &[], Arc::new(LiteralResult)).unwrap();
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(registry.view());
+    let parameters = brew_logical_planner::bind::Parameters::new();
     let catalog = brew_catalog::Catalog::new();
     let ast =
         brew_parser_duckdb::parse_ast("SELECT literal_result('text'), literal_result('integer')")
             .unwrap();
-    let plan =
-        brew_logical_planner::bind::bind_with(&ast, &catalog, &parameters, &Session::default())
-            .unwrap();
+    let session = Session::default();
+    let bind =
+        brew_logical_planner::BindContext::new(&catalog, &session).with_functions(registry.view());
+    let ctx = brew_logical_planner::StatementContext::new(&bind, &parameters);
+    let statements = brew_parser::statement::from_ast(ast);
+    let stmt = brew_parser::statement::single_statement(&statements).unwrap();
+    let plan = brew_logical_planner::Binder::bind(&ctx, stmt).unwrap().into_query().unwrap();
     let mut found = Vec::new();
     for at in 0..plan.expr_count() {
         let at = at as u32;

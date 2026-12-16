@@ -15,7 +15,7 @@ use brew_logical_planner::bind::{Bound, Described, Parameters, Placeholders};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeallocateStatement, ExecuteStatement, PrepareStatement, SelectStatement, SqlStatement,
-    StatementKind,
+    StatementKind, single_statement,
 };
 use brew_storage::txn::log::CommitSync;
 
@@ -26,7 +26,7 @@ use crate::state::DatabaseState;
 use brew_txn::Coordinator;
 
 use crate::database::*;
-use crate::query::{parse_statements, single_statement, statement_parameters, supply_parameters};
+use crate::query::{parse_statements, statement_parameters, supply_parameters};
 
 /// What one connection holds apart from the others. See [`brew_txn`].
 #[derive(Debug)]

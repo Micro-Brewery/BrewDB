@@ -54,6 +54,14 @@ SELECT id, (SELECT max(id) FROM main.items) FROM chosen ORDER BY id;
 2	100
 
 statement ok
+CREATE MACRO above(cutoff) AS TABLE SELECT id FROM items WHERE id > cutoff;
+
+query I
+SELECT id FROM above(1) ORDER BY id;
+----
+2
+
+statement ok
 SET search_path = 'main';
 
 query I

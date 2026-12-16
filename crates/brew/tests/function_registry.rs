@@ -1,4 +1,6 @@
 //! Public embedding API integration, with a genuinely new function implemented only here.
+mod support;
+
 use brew::functions::{
     ErrorBehavior, FunctionDescriptor, NullBehavior, ScalarFunction, Vector, Volatility,
 };
@@ -212,19 +214,9 @@ fn a_registration_during_constant_folding_cannot_stamp_an_old_plan_as_current() 
 fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_dropped() {
     let db = Database::new();
     register(&db, "leased_add", LogicalType::BigInt, 9, true, false);
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(db.functions());
-    let ast = brew_parser_duckdb::parse_ast("SELECT leased_add(1::BIGINT)").unwrap();
-    let catalog = brew_catalog::Catalog::new();
-    let plan = brew_logical_planner::bind::bind_with(
-        &ast,
-        &catalog,
-        &parameters,
-        &brew_common::Session::new(),
-    )
-    .unwrap();
+    let plan = support::query_plan("SELECT leased_add(1::BIGINT)", db.functions()).unwrap();
     let mut cloned = plan.clone();
     drop(plan);
-    drop(parameters);
     drop(db);
     brew_logical_planner::optimizer::optimize(&mut cloned).unwrap();
     let root = cloned.root();
@@ -290,21 +282,13 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
             panic!("an unsupported execution family must not execute");
         }
     }
-    let ast = brew_parser_duckdb::parse_ast("SELECT not_a_scalar(1::BIGINT)").unwrap();
-    let catalog = brew_catalog::Catalog::new();
     let mut descriptor =
         FunctionDescriptor::scalar("not_a_scalar", vec![LogicalType::BigInt], LogicalType::BigInt);
     descriptor.kind = brew_expr::function::FunctionKind::Window;
     let mut functions = brew_functions::common::FunctionRegistry::default();
     functions.register_window(descriptor.clone(), Arc::new(Window)).unwrap();
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(functions.view());
-    let error = brew_logical_planner::bind::bind_with(
-        &ast,
-        &catalog,
-        &parameters,
-        &brew_common::Session::new(),
-    )
-    .unwrap_err();
+    let error =
+        support::query_plan("SELECT not_a_scalar(1::BIGINT)", functions.view()).unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
     assert!(error.message().contains("execution family"));
     // A higher-layer generic registry may hold arbitrary factory payloads. The binder still
@@ -314,14 +298,8 @@ fn unsupported_or_mismatched_execution_families_fail_during_binding() {
     generic
         .register(descriptor, brew_expr::function::FunctionImplementation::Window(Arc::new(Window)))
         .unwrap();
-    let parameters = brew_logical_planner::bind::Parameters::new().with_functions(generic.view());
-    let error = brew_logical_planner::bind::bind_with(
-        &ast,
-        &catalog,
-        &parameters,
-        &brew_common::Session::new(),
-    )
-    .unwrap_err();
+    let error =
+        support::query_plan("SELECT not_a_scalar(1::BIGINT)", generic.view().into()).unwrap_err();
     assert_eq!(error.code(), brew::ErrorCode::Binder);
 }
 

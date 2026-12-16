@@ -1,19 +1,11 @@
 //! Window definitions and aggregate OVER calls retain distinct leases through preparation.
+mod support;
+
 use brew::{Database, Value};
 
 #[test]
 fn a_partial_registry_keeps_builtin_windows_and_their_aggregate_neighbors() {
-    let parameters = brew_logical_planner::bind::Parameters::new()
-        .with_functions(brew::functions::FunctionView::default());
-    let ast = brew_parser_duckdb::parse_ast(
-        "SELECT rank_dense() OVER (ORDER BY i), lag(i) OVER (ORDER BY i), sum(i) OVER () FROM range(4) t(i)",
-    ).unwrap();
-    let plan = brew_logical_planner::bind::bind_with(
-        &ast,
-        &brew_catalog::Catalog::new(),
-        &parameters,
-        &brew_common::Session::new(),
-    )
+    let plan = support::query_plan("SELECT rank_dense() OVER (ORDER BY i), lag(i) OVER (ORDER BY i), sum(i) OVER () FROM range(4) t(i)", brew::functions::FunctionView::default())
     .unwrap();
     let mut windows = 0;
     let mut aggregates = 0;

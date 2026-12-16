@@ -1121,6 +1121,18 @@ impl SqlStatement for DeallocateStatement {
     }
 }
 
+/// Validates that `stmts` contains exactly one [`SqlStatement`].
+///
+/// # Errors
+/// Returns an error for an empty batch or a script containing multiple statements.
+pub fn single_statement(stmts: &[Box<dyn SqlStatement>]) -> Result<&dyn SqlStatement> {
+    match stmts {
+        [stmt] => Ok(stmt.as_ref()),
+        [] => Err(Error::binder("no statement to bind")),
+        _ => Err(Error::not_implemented("a script of more than one statement")),
+    }
+}
+
 /// Converts a parsed [`Ast`] into open [`SqlStatement`] trait objects without copying the internal
 /// expression and query pools.
 #[must_use]

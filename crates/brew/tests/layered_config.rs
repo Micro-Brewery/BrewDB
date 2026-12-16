@@ -232,6 +232,8 @@ fn search_path_has_one_connection_owner_for_sql_catalog_and_snapshots() {
     let old = a.config_snapshot();
     a.execute("set session schema='other'; create table t(i int); insert into t values (2)")
         .unwrap();
+    assert!(a.plan("select i from t").unwrap().contains("memory.other.t"));
+    assert!(b.plan("select i from t").unwrap().contains("memory.main.t"));
     let only =
         a.query_with("select i from t", QueryConfig::new().with_setting("schema", "main")).unwrap();
     assert_eq!(only.value_at(0, 0), Value::Integer(1));
@@ -425,4 +427,16 @@ fn aggregate_detection_uses_the_same_macro_as_expansion() {
     assert_eq!(db.value("select pick(i) from t").unwrap().to_string(), "5");
     assert!(c.execute("update t set i = main.pick(i)").is_err());
     db.execute("update t set i = s.pick(i)").unwrap();
+}
+
+#[test]
+fn plan_requires_one_query_and_rejects_session_commands() {
+    let db = Database::new();
+    assert!(db.plan("").is_err());
+    assert!(db.plan("select 1; select 2").is_err());
+    for sql in ["CREATE TABLE should_not_exist(i INT)", "CALL enable_logging()"] {
+        let error = db.plan(sql).unwrap_err();
+        assert!(error.message().contains("not a query"), "{sql}: {error}");
+    }
+    db.execute("CREATE TABLE should_not_exist(i INT)").unwrap();
 }

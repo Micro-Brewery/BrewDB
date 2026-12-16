@@ -14,9 +14,10 @@ use brew_logical_planner::bind::{
     StatementContext, new_expr_dispatcher, new_statement_dispatcher,
 };
 use brew_parser::ast::{self, Ast};
+use brew_parser::dialect::ParseMode;
 use brew_parser::statement::{
     ScopedStatementDispatcher, ScopedStatementHandler, SqlStatement, StatementKind,
-    StatementProperties,
+    StatementProperties, from_ast, single_statement,
 };
 use brew_parser::{ParsedExpression, ast::ExprRef as AstExprRef};
 use brew_storage::table_scanner::{
@@ -152,7 +153,10 @@ fn binder_binds_sql_with_a_catalog_and_session() -> Result<()> {
     let parameters = Parameters::new();
     let ctx = StatementContext::new(&env, &parameters);
 
-    let bound = Binder::bind_sql(&ctx, "SELECT id, price + 1 FROM items WHERE id > 0")?;
+    let batch = env
+        .dialect()
+        .parse_statements("SELECT id, price + 1 FROM items WHERE id > 0", ParseMode::Strict)?;
+    let bound = Binder::bind(&ctx, single_statement(&batch.statements)?)?;
     let Bound::Query(plan) = bound else {
         panic!("expected Bound::Query");
     };
@@ -162,7 +166,7 @@ fn binder_binds_sql_with_a_catalog_and_session() -> Result<()> {
 }
 
 #[test]
-fn binder_enforces_single_statement_and_query_boundaries() -> Result<()> {
+fn parser_selects_one_statement_and_bound_checks_for_a_query() -> Result<()> {
     let catalog = Catalog::new();
     let session = Session::new();
     let dialect = brew_parser_duckdb::DuckDbDialect::new();
@@ -170,12 +174,14 @@ fn binder_enforces_single_statement_and_query_boundaries() -> Result<()> {
     let params = Parameters::new();
     let ctx = StatementContext::new(&bind, &params);
     for sql in ["", "SELECT 1; SELECT 2"] {
-        assert!(Binder::bind_sql(&ctx, sql).is_err());
+        let batch = bind.dialect().parse_statements(sql, ParseMode::Strict)?;
+        assert!(single_statement(&batch.statements).is_err());
     }
-    let sql = "CREATE TABLE items (id INT)";
-    let ast = brew_parser_duckdb::parse_ast(sql)?;
-    assert!(Binder::bind_query(&ctx, &ast).is_err());
-    assert!(matches!(Binder::bind_sql(&ctx, sql)?, Bound::CreateTable(_)));
+    let batch =
+        bind.dialect().parse_statements("CREATE TABLE items (id INT)", ParseMode::Strict)?;
+    let bound = Binder::bind(&ctx, single_statement(&batch.statements)?)?;
+    assert!(matches!(bound, Bound::CreateTable(_)));
+    assert!(bound.into_query().is_err());
     Ok(())
 }
 
@@ -202,11 +208,16 @@ fn bind_context_supplies_custom_dispatcher_and_table_functions() -> Result<()> {
 
     let parameters = Parameters::new();
     let ctx = StatementContext::new(&env, &parameters);
-    Binder::bind_sql(&ctx, "EXPLAIN SELECT id FROM host_custom_table()")?;
-    Binder::bind_sql(&ctx, "CREATE MACRO from_host() AS TABLE SELECT id FROM host_custom_table()")?;
+    for sql in [
+        "EXPLAIN SELECT id FROM host_custom_table()",
+        "CREATE MACRO from_host() AS TABLE SELECT id FROM host_custom_table()",
+    ] {
+        let batch = env.dialect().parse_statements(sql, ParseMode::Strict)?;
+        Binder::bind(&ctx, single_statement(&batch.statements)?)?;
+    }
     let values = Parameters::positional(vec![Value::BigInt(1)]);
     let ctx = StatementContext::new(&env, &values);
-    let bound = Binder::bind_statement(&ctx, &CustomPingStmt { target: Some("main".into()) })?;
+    let bound = Binder::bind(&ctx, &CustomPingStmt { target: Some("main".into()) })?;
     assert!(!ctx.outlined);
     assert!(matches!(bound, Bound::Checkpoint(Some(ref db)) if db == "main"));
     Ok(())
@@ -322,7 +333,9 @@ fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expressi
     // Default dispatcher rejects unregistered custom parsed expressions cleanly.
     let default_env = BindContext::new(&catalog, &session).with_functions(functions.clone());
     let parameters = Parameters::new();
-    let err = Binder::bind_query(&StatementContext::new(&default_env, &parameters), &ast)
+    let statements = from_ast(ast);
+    let stmt = single_statement(&statements)?;
+    let err = Binder::bind(&StatementContext::new(&default_env, &parameters), stmt)
         .expect_err("unregistered custom expression should fail");
     assert!(err.to_string().contains("custom_bonus"), "{err}");
 
@@ -335,7 +348,7 @@ fn custom_parsed_expression_binds_via_expr_dispatcher_into_custom_bound_expressi
     let env = BindContext::new(&catalog, &session)
         .with_functions(functions)
         .with_expr_dispatcher(&expr_dispatcher);
-    let plan = Binder::bind_query(&StatementContext::new(&env, &parameters), &ast)?;
+    let plan = Binder::bind(&StatementContext::new(&env, &parameters), stmt)?.into_query()?;
     plan.validate()?;
 
     let root = plan.root();

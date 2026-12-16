@@ -1,10 +1,20 @@
 use brew_common::LogicalType;
 use brew_logical_planner::{GroupingSets, LogicalOperator, Plan, rids_of};
 
+fn query(sql: &str) -> brew_common::Result<Plan> {
+    use brew_logical_planner::{BindContext, Binder, StatementContext, bind::Parameters};
+    use brew_parser::statement::{from_ast, single_statement};
+    let stmts = from_ast(brew_parser_duckdb::parse_ast(sql)?);
+    let catalog = brew_catalog::Catalog::new();
+    let session = brew_common::Session::new();
+    let bind = BindContext::new(&catalog, &session);
+    let parameters = Parameters::new();
+    Binder::bind(&StatementContext::new(&bind, &parameters), single_statement(&stmts)?)?
+        .into_query()
+}
+
 fn bound(sql: &str) -> Plan {
-    let ast = brew_parser_duckdb::parse_ast(sql).unwrap();
-    brew_logical_planner::bind::bind(&ast, &brew_catalog::Catalog::new())
-        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+    query(sql).unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
 fn grouping(plan: &Plan) -> &GroupingSets {
@@ -117,19 +127,14 @@ fn grouping_rejects_ungrouped_arguments_and_forbidden_scopes() {
         "SELECT sum(grouping(a)) FROM (VALUES (1)) t(a) GROUP BY ROLLUP(a)",
         "SELECT a FROM (VALUES (1)) t(a) WHERE grouping(a) = 0 GROUP BY ROLLUP(a)",
     ] {
-        let ast = brew_parser_duckdb::parse_ast(sql).unwrap();
-        assert!(
-            brew_logical_planner::bind::bind(&ast, &brew_catalog::Catalog::new()).is_err(),
-            "{sql}"
-        );
+        assert!(query(sql).is_err(), "{sql}");
     }
 }
 
 #[test]
 fn cube_expansion_is_bounded_before_allocating_exponential_plans() {
     let sql = "SELECT count(*) FROM (VALUES (1)) t(a) GROUP BY CUBE(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)";
-    let ast = brew_parser_duckdb::parse_ast(sql).unwrap();
-    let error = brew_logical_planner::bind::bind(&ast, &brew_catalog::Catalog::new()).unwrap_err();
+    let error = query(sql).unwrap_err();
     assert!(error.to_string().contains("65535"), "{error}");
 }
 

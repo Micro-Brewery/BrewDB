@@ -8,11 +8,9 @@
 //! answer rather than on the question: the optimizer never resolves a name and the executor never
 //! decides a type.
 //!
-//! There are two entry points and the difference between them is what they can return. [`bind`]
-//! takes a statement that produces rows and gives back a [`crate::plan::Plan`], which is what an
-//! optimizer and an executor want. [`bind_statement`] takes any statement and gives back a
-//! [`Bound`], which is a plan for a query and a resolved catalog operation for `CREATE TABLE`,
-//! `DROP TABLE` and `INSERT`. DDL is not a plan node, for the reason `statement.rs` gives.
+//! [`Binder::bind`] accepts one parsed [`brew_parser::statement::SqlStatement`] and returns a
+//! [`Bound`]. Queries carry a logical [`crate::plan::Plan`], while catalog operations carry
+//! their resolved targets and inputs. Call [`Bound::into_query`] when a query is required.
 //!
 //! What it does not do yet is every statement outside the implemented set. Each gap is an error naming what was written rather than a silently wrong plan, which is the rule the whole front end follows.
 
@@ -60,7 +58,7 @@ mod value_source;
 mod vector_types;
 mod windoworder;
 
-pub use binder::{Binder, bind, bind_sql, bind_sql_with, bind_with, missing_relation};
+pub use binder::{Binder, missing_relation};
 pub use collation::check_collation;
 pub use context::{is_session_word, micros_now};
 pub use copy::CopyTo;
@@ -77,12 +75,9 @@ pub use statement::{
     Attach, BindDispatchContext, Bound, Call, Checks, Conflict, ConflictAction, CreateTable,
     CreateView, DropTable, IndexChange, Insert, MacroChange, SchemaChange, SequenceChange,
     StatementContext, TriggerChange, TypeChange, Write, bind_checks, bind_default_values,
-    bind_insert_batches, bind_sql_statement, bind_sql_statement_functions,
-    bind_sql_statement_with_dispatcher, bind_statement, bind_statement_functions,
-    bind_statement_outlined, bind_statement_sql, bind_statement_with, cascading,
-    default_statement_dispatcher, new_statement_dispatcher,
+    bind_insert_batches, cascading, default_statement_dispatcher, new_statement_dispatcher,
 };
 pub use vacuum::Vacuum;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

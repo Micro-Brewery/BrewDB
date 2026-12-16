@@ -1,18 +1,12 @@
 //! Registered nested definitions retain leases, batch semantics and backend compatibility.
+mod support;
+
 use brew::{Database, Value};
 use brew_logical_planner as logical;
 #[test]
 fn specialized_binder_calls_retain_implementations() {
     let database = Database::new();
-    let parameters =
-        brew_logical_planner::bind::Parameters::new().with_functions(database.functions());
-    let ast = brew_parser_duckdb::parse_ast("SELECT list_reverse([1,2]), map_keys(map([1],[2])), struct_pack(a:=1), union_value(a:=1), list_aggr([1,2],'sum')").unwrap();
-    let plan = brew_logical_planner::bind::bind_with(
-        &ast,
-        &brew_catalog::Catalog::new(),
-        &parameters,
-        &brew_common::Session::new(),
-    )
+    let plan = support::query_plan("SELECT list_reverse([1,2]), map_keys(map([1],[2])), struct_pack(a:=1), union_value(a:=1), list_aggr([1,2],'sum')", database.functions())
     .unwrap();
     let Some(logical::Project { exprs, .. }) =
         (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()

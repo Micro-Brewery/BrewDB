@@ -709,7 +709,8 @@ mod tests {
     #[test]
     fn the_rewrites_are_part_of_the_optimizer_time() {
         let sql = "SELECT x FROM (VALUES (1), (2)) t(x) WHERE x > 1 AND 1 = 1";
-        let mut plan = crate::bind::bind_sql(sql, &Catalog::new()).expect("the query binds");
+        let mut plan =
+            crate::bind::tests::query_plan(sql, &Catalog::new()).expect("the query binds");
         let started = Instant::now();
         let rewrite_ns = optimize_timed(&mut plan, &Context::new()).expect("it optimizes");
         let whole = u64::try_from(started.elapsed().as_nanos()).expect("a short run");
@@ -720,7 +721,8 @@ mod tests {
     fn every_optimizer_allocation_keeps_a_source_span() {
         let sql =
             "SELECT count(DISTINCT x) FROM (VALUES ('a'), ('b'), ('b')) t(x) WHERE true LIMIT 1";
-        let mut plan = crate::bind::bind_sql(sql, &Catalog::new()).expect("the query binds");
+        let mut plan =
+            crate::bind::tests::query_plan(sql, &Catalog::new()).expect("the query binds");
         let nodes = plan.node_count();
         let exprs = plan.expr_count();
 

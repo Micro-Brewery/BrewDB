@@ -26,15 +26,14 @@ use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, same_name
 use brew_common::{
     AggregateTypes, Collations, CommonTypes, ConditionTypes, DeclaredType, DistinctOrder,
     EmptyTargets, Error, ErrorTexts, Field, FrameOffsets, FunctionRules, JoinColumns, LogicalType,
-    Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
-    Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
+    Origin, RecursiveUnion, Result, Semantics, ShowBehavior, SortOperators, SortedTargets, Span,
+    SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
 use brew_functions::common::{percentage, row_count};
 use brew_functions::{Columns, FunctionKind, Resolved, kind_of, resolve};
 use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{is_file, is_pattern};
 
-use crate::bind::host::parse_sql_with_case as parse_ast_with_case;
 use crate::plan::{
     AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
@@ -48,7 +47,7 @@ use crate::bind::expr::{describe, postgres_oid, written_oid};
 use crate::bind::fold;
 use crate::bind::ordinality::unnumbered;
 use crate::bind::overcall;
-use crate::bind::parameters::{Parameters, Written};
+use crate::bind::parameters::Written;
 use crate::bind::pgcalls::ENGINE_SERIES;
 use crate::bind::scope::{Joined, Scope, Visible};
 
@@ -57,36 +56,6 @@ const NAME: DeclaredType = DeclaredType { oid: brew_pgtypes::oid::NAME, typmod: 
 const VOID: DeclaredType = DeclaredType { oid: brew_pgtypes::oid::VOID, typmod: -1 };
 /// The name a table's row number answers to.
 pub(crate) const ROWID: &str = "rowid";
-
-/// Binds a parsed statement against a catalog.
-///
-/// # Errors
-///
-/// If the script does not hold exactly one statement, if a name does not resolve, if a type does
-/// not work out, or if the query uses something M0 does not bind yet.
-pub fn bind(ast: &Ast, catalog: &Catalog) -> Result<Plan> {
-    bind_with(ast, catalog, &Parameters::new(), &Session::new())
-}
-
-/// Binds a parsed query against a catalog, with values for its parameters and its settings.
-///
-/// The session is what `current_setting()` reads, and a caller with no database behind it passes an
-/// empty one, which makes every setting name unrecognized rather than making up an answer.
-///
-/// # Errors
-///
-/// Everything [`bind`] reports, plus an error for a parameter that was given no value.
-pub fn bind_with(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-) -> Result<Plan> {
-    let bind =
-        crate::bind::BindContext::with_snapshot(catalog, session, parameters.functions().cloned());
-    let ctx = crate::bind::StatementContext::new(&bind, parameters);
-    Binder::bind_query(&ctx, ast)
-}
 
 /// Records on `plan` what the stored table bound at `index` knows about its rows, which is what the
 /// estimates are made from and what a plan kept to run again reads again off a catalog whose rows
@@ -126,25 +95,6 @@ pub(crate) fn attach_facts(
     for (column, bytes) in stats.widths() {
         plan.measure_width(index, &column, bytes);
     }
-}
-
-/// Parses and binds one query, which is the whole front end in one call.
-///
-/// # Errors
-///
-/// Anything the parser or the binder reports.
-pub fn bind_sql(query: &str, catalog: &Catalog) -> Result<Plan> {
-    bind_sql_with(query, catalog, &Session::new())
-}
-
-/// Parses and binds one query, with the settings a call to `current_setting()` reads.
-///
-/// # Errors
-///
-/// Anything the parser or the binder reports.
-pub fn bind_sql_with(query: &str, catalog: &Catalog, session: &Session) -> Result<Plan> {
-    let ast = parse_ast_with_case(query, session.semantics().identifier_case())?;
-    bind_with(&ast, catalog, &Parameters::new(), session)
 }
 
 /// What an aggregating select block has decided so far.
@@ -425,7 +375,7 @@ enum Side {
 /// The expressions of a select list, the name of each and the table column of each.
 type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 
-/// Binds SQL statements and queries against a [`crate::bind::StatementContext`].
+/// Binds a parsed SQL statement against a [`crate::bind::StatementContext`].
 /// Each query owns its plan and scopes. Recursive queries bind into that same plan.
 #[derive(Debug)]
 pub struct Binder<'a> {
