@@ -13,7 +13,6 @@ mod join;
 mod query;
 mod scan;
 pub mod scan_driver;
-mod schema;
 
 #[cfg(test)]
 mod tests;
@@ -27,4 +26,3 @@ pub use build::{
 };
 pub use query::Query;
 pub use scan_driver::{VectorizedScanDriver, scan_driver};
-pub use schema::Schema;

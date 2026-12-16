@@ -6,7 +6,8 @@ use brew_common::Result;
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{PhysicalOperator, Schema, TableReference, TableScan};
+use crate::{PhysicalOperator, TableReference, TableScan};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_table_scan(
     plan: &Plan,
@@ -25,7 +26,7 @@ pub(super) fn plan_table_scan(
         table: plan.string(table).to_owned(),
     };
     let fields = plan.field_list(columns).to_vec();
-    let output = Schema::numbered(fields, index);
+    let output = BoundSchema::numbered(fields, index);
     let mut scan = TableScan::catalog(output, table, index);
     if let crate::TableScanSource::Catalog { request, .. } = &mut scan.source {
         *request = plan.catalog_request(index).cloned().map(Box::new);

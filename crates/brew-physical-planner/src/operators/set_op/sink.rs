@@ -26,18 +26,18 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::common::gather::{self, Gathering, Rows};
 use crate::operators::common::key::{Key, RowMap, RowSet};
 use crate::operators::common::rows;
+use brew_expr::BoundSchema;
 
 /// A set operation over two inputs.
 #[derive(Debug)]
 pub(crate) struct SetOpSink {
     kind: SetOpKind,
     all: bool,
-    schema: Schema,
+    schema: BoundSchema,
     memory: Memory,
     /// The right side, filled by the pipeline this one depends on.
     right: Rows,
@@ -56,7 +56,7 @@ impl SetOpSink {
     /// `left` is the left input's schema, whose fields become the output's under `index`, and
     /// `right` is the handle on the rows the other pipeline gathered.
     pub(crate) fn new(
-        left: &Schema,
+        left: &BoundSchema,
         right: Rows,
         kind: SetOpKind,
         all: bool,
@@ -67,7 +67,7 @@ impl SetOpSink {
         let setop = Self {
             kind,
             all,
-            schema: Schema::numbered(left.fields().to_vec(), index),
+            schema: BoundSchema::numbered(left.fields().to_vec(), index),
             memory: memory.clone(),
             right,
             left: Mutex::new(Vec::new()),
@@ -79,7 +79,7 @@ impl SetOpSink {
     }
 
     /// What this operator produces, which is the left side's columns under its own table index.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 }

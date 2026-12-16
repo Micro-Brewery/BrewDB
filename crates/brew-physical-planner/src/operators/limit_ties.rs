@@ -1,9 +1,9 @@
 //! LIMIT with ties on the ordering keys.
 use super::limit::{edge, state::LimitStream};
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::ExpressionExecutor;
+use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_expr::{ExprRef, Slice};
 use brew_logical_planner::Bound;
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub struct LimitTies {
     /// Expressions owned by this operator (key expressions and any dynamic bounds).
     pub exprs: Vec<ExprRef>,
     /// Output layout inherited from child.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
 }
@@ -66,7 +66,7 @@ impl PhysicalOperator for LimitTies {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

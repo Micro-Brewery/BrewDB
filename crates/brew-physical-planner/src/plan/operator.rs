@@ -1,10 +1,8 @@
 //! Reusable physical operators and their per-execution preparation contract.
 
-use crate::{
-    ExecutionCapabilities, OperatorContext, OperatorStates, PrepareContext, Properties, Schema,
-};
+use crate::{ExecutionCapabilities, OperatorContext, OperatorStates, PrepareContext, Properties};
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::NodeRef;
 use std::any::Any;
 use std::fmt::Debug;
@@ -169,7 +167,7 @@ pub trait PhysicalOperator: Any + Debug + Send + Sync + AsPhysicalOperator {
     /// Child node indices, in semantic input order.
     fn inputs(&self) -> &[usize];
     /// Actual output layout, including logical identities used by downstream binding.
-    fn schema(&self) -> &Schema;
+    fn schema(&self) -> &BoundSchema;
     /// Properties supported by the node's current proofs.
     fn properties(&self) -> Properties;
     /// Expression roots evaluated by this node; fused marker nodes do not own the evaluation.
@@ -225,7 +223,7 @@ impl Operator {
 
     /// The output layout provided by this node.
     #[must_use]
-    pub fn output(&self) -> &Schema {
+    pub fn output(&self) -> &BoundSchema {
         self.node.schema()
     }
 }

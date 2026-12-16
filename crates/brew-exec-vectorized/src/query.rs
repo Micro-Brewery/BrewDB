@@ -31,7 +31,7 @@ use brew_pipeline::{Executor, Pipeline, RootReader};
 use brew_pipeline::{Lease, Pool};
 use brew_vector::Chunk;
 
-use crate::schema::Schema;
+use brew_expr::BoundSchema;
 
 /// A plan that has been built and is ready to run.
 ///
@@ -45,7 +45,7 @@ pub struct Query<'a> {
     /// Where the last pipeline puts its rows.
     reader: Option<RootReader>,
     /// What the query produces.
-    schema: Schema,
+    schema: BoundSchema,
     /// Whether a pipeline reads a stored table or a file, rather than only statistics kept about
     /// one, constants and the rows of other pipelines.
     reads: bool,
@@ -64,7 +64,7 @@ impl<'a> Query<'a> {
         pipelines: Vec<Pipeline<'a>>,
         drivers: Vec<Arc<Driver>>,
         reader: Option<RootReader>,
-        schema: Schema,
+        schema: BoundSchema,
     ) -> Result<Self> {
         Ok(Self { executor: Executor::new(pipelines, drivers)?, reader, schema, reads: true })
     }
@@ -84,7 +84,7 @@ impl<'a> Query<'a> {
 
     /// The columns this query produces.
     #[must_use]
-    pub fn schema(&self) -> &Schema {
+    pub fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 

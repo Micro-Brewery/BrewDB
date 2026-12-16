@@ -1,8 +1,8 @@
 //! Execution preparation for the same physical operators held by a plan.
 
-use crate::Schema;
 use brew_common::seam::Settings;
 use brew_common::{Error, Result, Session};
+use brew_expr::BoundSchema;
 use brew_logical_planner::{NodeRef, Plan};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState, Morsel, Progress};
 use brew_vector::Chunk;
@@ -181,7 +181,7 @@ pub struct PrepareContext<'a, 'q> {
     /// Logical identity for metrics and existing compaction policy.
     pub logical: NodeRef,
     /// Layouts in semantic input order, even when the right side executes first.
-    pub inputs: &'a [&'a Schema],
+    pub inputs: &'a [&'a BoundSchema],
     /// Session seam choices.
     pub seams: &'a Settings,
     /// Session expression semantics.
@@ -195,7 +195,7 @@ impl<'a> PrepareContext<'a, '_> {
     ///
     /// # Errors
     /// The operator requested an absent input.
-    pub fn input(&self, index: usize) -> Result<&'a Schema> {
+    pub fn input(&self, index: usize) -> Result<&'a BoundSchema> {
         self.inputs
             .get(index)
             .copied()

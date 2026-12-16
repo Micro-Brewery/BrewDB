@@ -1,7 +1,8 @@
 //! Prepare a snapshot-specific parent lookup.
 use super::stream::{LinkJoinStream, Resolve, Tested};
-use crate::{OperatorStates, PrepareContext, Schema};
+use crate::{OperatorStates, PrepareContext};
 use brew_common::{LogicalType, Result};
+use brew_expr::BoundSchema;
 use brew_logical_planner::ColumnBinding;
 use brew_storage::Parent;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ pub struct Linked {
     /// The stored position and the type of each parent column the join projects, in output order.
     pub projected: Vec<(usize, LogicalType)>,
     /// Those same columns as the schema the bindings above this join resolve against.
-    pub parent_schema: Schema,
+    pub parent_schema: BoundSchema,
     /// The equalities the join is on, each as the child's column and the parent's.
     pub keys: Vec<(ColumnBinding, ColumnBinding)>,
     /// The filters the parent's scan was under, when there were any.
@@ -30,7 +31,7 @@ impl crate::LinkJoin {
         ctx: &PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
         found: Linked,
-    ) -> Result<(OperatorStates<'q>, Schema)> {
+    ) -> Result<(OperatorStates<'q>, BoundSchema)> {
         let plan = ctx.plan;
         let child = ctx.input(0)?;
         let child_types = child.types();

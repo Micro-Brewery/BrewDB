@@ -1,21 +1,24 @@
-//! What an operator produces: names, types, and the bindings downstream expressions use.
+//! Output fields and their column bindings in a query plan.
 
-use crate::ColumnBinding;
+use super::ColumnBinding;
 use brew_common::{Error, Field, LogicalType, Result};
 
-/// One operator's output columns.
+/// One operator's output fields paired with their query-local identities.
 ///
-/// The fields and the bindings are parallel and always the same length, which [`Schema::new`]
+/// Bindings distinguish columns with the same name, including two references to the same
+/// table in a self-join. Their positions are the input slots for downstream expressions.
+///
+/// The fields and the bindings are parallel and always the same length, which [`BoundSchema::new`]
 /// checks. They are two vectors rather than a vector of pairs because a caller almost always wants
 /// one of them whole: the result set wants the names and the types, and the expression evaluator
 /// wants to search the bindings.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Schema {
+pub struct BoundSchema {
     fields: Vec<Field>,
     bindings: Vec<ColumnBinding>,
 }
 
-impl Schema {
+impl BoundSchema {
     /// A schema of `fields`, bound at `bindings`.
     ///
     /// # Errors

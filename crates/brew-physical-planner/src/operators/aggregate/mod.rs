@@ -12,9 +12,9 @@ pub(crate) mod sink;
 mod spill;
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Memory, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 use std::sync::Arc;
 
 /// Physical hash/clustered/dense grouped or ungrouped aggregate (`Aggregate`).
@@ -31,7 +31,7 @@ pub struct Aggregate {
     /// Combined grouping + aggregate expression roots.
     pub exprs: Vec<ExprRef>,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
     /// Whether the single grouping key arrives in contiguous runs (from `aggregate_cluster`).
@@ -69,7 +69,7 @@ impl PhysicalOperator for Aggregate {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

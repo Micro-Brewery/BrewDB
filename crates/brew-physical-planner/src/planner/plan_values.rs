@@ -6,7 +6,8 @@ use brew_common::Result;
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{Boundedness, PhysicalOperator, Properties, Schema, Values};
+use crate::{Boundedness, PhysicalOperator, Properties, Values};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_values(plan: &Plan, op: &logical::Values) -> Result<Arc<dyn PhysicalOperator>> {
     let logical::Values { index, columns, rows } = *op;
@@ -26,7 +27,7 @@ pub(super) fn plan_values(plan: &Plan, op: &logical::Values) -> Result<Arc<dyn P
         columns,
         rows,
         exprs,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }

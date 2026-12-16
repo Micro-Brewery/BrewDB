@@ -54,12 +54,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::common::order::{Arrival, Place, compare};
 use crate::operators::common::rows;
 use crate::operators::common::ties::{self, Leading};
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,7 +315,7 @@ impl WindowSink {
     /// why they are found here, once, rather than on some chunk in the middle of a scan.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         written: &crate::Window,
         memory: &Memory,
         measured: FrameOffsets,

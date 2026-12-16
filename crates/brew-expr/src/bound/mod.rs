@@ -5,6 +5,7 @@ mod arena;
 mod expression;
 mod expressions;
 mod reference;
+mod schema;
 mod types;
 mod visitor;
 
@@ -16,6 +17,7 @@ pub use expressions::{
     FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, WindowExpr,
 };
 pub use reference::{ExprRef, Slice, StrRef, ValueRef};
+pub use schema::BoundSchema;
 pub use types::{
     Arm, ColumnBinding, CompareOp, ConjunctionOp, GENERATED, SortKey, incorrect_generated,
 };

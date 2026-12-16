@@ -22,11 +22,11 @@ use crate::{
 };
 use brew_common::{Field, LogicalType, Value};
 
-use crate::Schema;
+use crate::BoundSchema;
 
 /// How this bound expression is written in an error message.
 #[must_use]
-pub fn written(plan: &impl crate::ExprAccess, expr: ExprRef, schema: &Schema) -> String {
+pub fn written(plan: &impl crate::ExprAccess, expr: ExprRef, schema: &BoundSchema) -> String {
     let mut out = String::new();
     // A `String` is not a writer that can fail, so the result of writing into one says nothing.
     // Dropped rather than unwrapped, because the caller is an error message and an error message is
@@ -39,13 +39,13 @@ fn form<W: Write>(
     plan: &impl crate::ExprAccess,
     out: &mut W,
     expr: ExprRef,
-    schema: &Schema,
+    schema: &BoundSchema,
 ) -> fmt::Result {
     struct Formatter<'a, P, W> {
         plan: &'a P,
         out: &'a mut W,
         expr: ExprRef,
-        schema: &'a Schema,
+        schema: &'a BoundSchema,
         result: fmt::Result,
     }
     impl<P: crate::ExprAccess, W: Write> BoundExprVisitor for Formatter<'_, P, W> {
@@ -172,10 +172,13 @@ fn form<W: Write>(
                     bindings.push(ColumnBinding::new(node.table, at as u32));
                 }
                 self.out.write_str(": ")?;
-                match Schema::new(fields, bindings) {
-                    Ok(inner) => {
-                        form(self.plan, self.out, node.body, &Schema::concat(self.schema, &inner))?
-                    }
+                match BoundSchema::new(fields, bindings) {
+                    Ok(inner) => form(
+                        self.plan,
+                        self.out,
+                        node.body,
+                        &BoundSchema::concat(self.schema, &inner),
+                    )?,
                     Err(_) => form(self.plan, self.out, node.body, self.schema)?,
                 }
                 self.out.write_char(')')
@@ -206,7 +209,7 @@ fn call<W: Write>(
     out: &mut W,
     name: &str,
     args: crate::Slice,
-    schema: &Schema,
+    schema: &BoundSchema,
 ) -> fmt::Result {
     let name = match name {
         "__brew_checked_slash" => "/",

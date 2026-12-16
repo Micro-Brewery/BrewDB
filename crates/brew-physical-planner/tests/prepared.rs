@@ -5,14 +5,12 @@ use brew_functions::common::is_true;
 use brew_logical_planner::{ExprRef, Plan};
 use brew_vector::{Chunk, Selection, Vector};
 
-use brew_expr::ExpressionExecutor;
-use brew_expr::Schema;
-use brew_expr::evaluate;
+use brew_expr::{BoundSchema, ExpressionExecutor, evaluate};
 
 /// Two columns with a null in each, because every disagreement between these two evaluators
 /// that is worth finding is a disagreement about which rows are null.
-fn input() -> (Schema, Chunk) {
-    let schema = Schema::numbered(
+fn input() -> (BoundSchema, Chunk) {
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
         0,
     );
@@ -80,9 +78,9 @@ fn agrees(exprs: &str) {
 }
 
 /// Three decimal columns of TPC-H's shape, in the form `form` puts them in.
-fn decimals(prices: &[i128], form: fn(Vector) -> Vector) -> (Schema, Chunk) {
+fn decimals(prices: &[i128], form: fn(Vector) -> Vector) -> (BoundSchema, Chunk) {
     let ty = LogicalType::Decimal { width: 15, scale: 2 };
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("p", ty.clone()), Field::new("d", ty.clone()), Field::new("t", ty.clone())],
         0,
     );
@@ -102,7 +100,7 @@ const CHARGE: &str = "\"*\"(\"*\"(CAST(#0.0::DECIMAL(15,2))::DECIMAL(18,2), \
     CAST(#0.2::DECIMAL(15,2))::DECIMAL(16,2))::DECIMAL(16,2))::DECIMAL(18,2))::DECIMAL(18,6) AS a";
 
 /// The fused answer, the unfused one and the tree walk's, over one chunk.
-fn three_ways(chunk: &Chunk, schema: &Schema) -> [brew_common::Result<Vec<Value>>; 3] {
+fn three_ways(chunk: &Chunk, schema: &BoundSchema) -> [brew_common::Result<Vec<Value>>; 3] {
     let text = format!(
         "Project #1 [{CHARGE}]\n  TableScan memory.main.t AS t #0 \
          [p::DECIMAL(15,2), d::DECIMAL(15,2), t::DECIMAL(15,2)]"
@@ -125,7 +123,7 @@ fn three_ways(chunk: &Chunk, schema: &Schema) -> [brew_common::Result<Vec<Value>
     [run(&fused), run(&unfused), evaluate(&plan, expr, schema, chunk).map(|v| values(&v))]
 }
 
-fn all_agree(chunk: &Chunk, schema: &Schema) {
+fn all_agree(chunk: &Chunk, schema: &BoundSchema) {
     let [fused, unfused, walked] = three_ways(chunk, schema);
     let fused = fused.expect("fits");
     assert_eq!(fused, unfused.expect("fits"));
@@ -137,7 +135,7 @@ fn all_agree(chunk: &Chunk, schema: &Schema) {
 /// being exact and on a count that takes the answer out of range.
 #[test]
 fn a_timestamp_plus_whole_seconds_agrees_with_the_interval_it_stands_for() {
-    let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
+    let schema = BoundSchema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
     let counts = [
         Value::BigInt(1_373_000_000),
         Value::BigInt(-5),
@@ -418,7 +416,7 @@ fn filters(predicate: &str) {
 /// way round, strict or not, beside another conjunct, and meeting nowhere.
 #[test]
 fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
         0,
     );
@@ -489,7 +487,7 @@ fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
 /// block is not whole.
 #[test]
 fn comparisons_of_several_columns_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![
             Field::new("x", LogicalType::Integer),
             Field::new("y", LogicalType::BigInt),
@@ -545,7 +543,7 @@ fn comparisons_of_several_columns_keep_the_rows_the_tree_walk_keeps() {
 /// chunk whose last block is not whole.
 #[test]
 fn comparisons_of_two_columns_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("z", LogicalType::Integer)],
         0,
     );

@@ -1,7 +1,7 @@
 //! Build commit-time read scopes while the statement's bound inputs are available.
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, Session};
-use brew_expr::{ExprRef, ExpressionExecutor, FunctionExpr, Schema};
+use brew_expr::{BoundSchema, ExprRef, ExpressionExecutor, FunctionExpr};
 use brew_logical_planner::{self as logical, NodeRef, Plan};
 use brew_txn::{ReadScope, ReadSetEntry, ReadStep};
 
@@ -98,7 +98,7 @@ fn prepare_scope(
     // A final projection only changes presentation. Intermediate projections establish
     // the column layout for the filters above them, including computed aliases.
     let last = path.iter().rposition(|step| matches!(step, Step::Filter(_)))?;
-    let mut schema = Schema::numbered(fields.to_vec(), index);
+    let mut schema = BoundSchema::numbered(fields.to_vec(), index);
     let mut steps = Vec::with_capacity(last + 1);
     let mut safe_end = 0;
     for step in &path[..=last] {
@@ -122,7 +122,7 @@ fn prepare_scope(
                     .iter()
                     .map(|&expr| Field::new(String::new(), plan.expr_type(expr).clone()))
                     .collect();
-                schema = Schema::numbered(fields, *index);
+                schema = BoundSchema::numbered(fields, *index);
             }
         }
     }

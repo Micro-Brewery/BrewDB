@@ -41,8 +41,7 @@ use brew_storage::table_scanner::{
 use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
-use brew_expr::evaluate_all_in_time_zone;
+use brew_expr::{BoundSchema, evaluate_all_in_time_zone};
 use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_physical_planner::operators::common::hash::{Across, hash};
 use brew_physical_planner::operators::join::sideways::{Domain, Keys, Sideways};
@@ -103,7 +102,7 @@ pub(crate) struct Frequencies {
 
 impl Frequencies {
     /// Builds exact aggregate rows supplied by a certified Cask derived-group synopsis.
-    pub(crate) fn records(schema: Schema, records: Vec<Vec<Value>>) -> Result<Self> {
+    pub(crate) fn records(schema: BoundSchema, records: Vec<Vec<Value>>) -> Result<Self> {
         let types = schema.types();
         let mut chunks = Vec::with_capacity(records.len().div_ceil(VECTOR_SIZE));
         for records in records.chunks(VECTOR_SIZE) {
@@ -128,7 +127,7 @@ impl Frequencies {
     }
 
     /// Builds already evaluated multi-column grouped counts.
-    pub(crate) fn grouped(schema: Schema, entries: Vec<(Vec<Value>, u64)>) -> Result<Self> {
+    pub(crate) fn grouped(schema: BoundSchema, entries: Vec<(Vec<Value>, u64)>) -> Result<Self> {
         let output_types = schema.types();
         let Some((&LogicalType::BigInt, group_types)) = output_types.split_last() else {
             return Err(Error::internal("a grouped frequency source count is not BIGINT"));
@@ -193,7 +192,7 @@ pub(crate) struct ProjectionDistinct<'a> {
     reader: &'a dyn ColumnarSnapshot,
     order: usize,
     covered: usize,
-    schema: Schema,
+    schema: BoundSchema,
     handout: Handout,
     partitions: AtomicUsize,
     scanner: Mutex<Option<Arc<dyn RunProjectionScanner>>>,
@@ -213,7 +212,7 @@ impl<'a> ProjectionDistinct<'a> {
         reader: &'a dyn ColumnarSnapshot,
         order: usize,
         covered: usize,
-        schema: Schema,
+        schema: BoundSchema,
     ) -> Self {
         Self {
             reader,
@@ -357,7 +356,7 @@ pub(crate) struct Summary {
 
 impl Summary {
     /// The one row, with a value per aggregate in the order the aggregates were written.
-    pub(crate) fn new(schema: &Schema, values: &[Value]) -> Result<Self> {
+    pub(crate) fn new(schema: &BoundSchema, values: &[Value]) -> Result<Self> {
         let types = schema.types();
         if types.len() != values.len() {
             return Err(Error::internal("a summary has a different number of values and columns"));
@@ -450,7 +449,7 @@ pub(crate) struct ColumnarScanCursor<'a> {
     /// The workers the scan was offered, kept for [`Valued::passing`], which runs before any of them
     /// has a row to read.
     threads: AtomicUsize,
-    schema: Schema,
+    schema: BoundSchema,
     chunks: Handout,
     /// The parts of each stripe, empty for in-memory rows.
     ///
@@ -674,7 +673,7 @@ impl Order {
 /// else ends the walk with nothing, and so does the top of the plan: a set operation or a
 /// `DISTINCT` compares whole rows, a dependent join lets the other side read this one, and the
 /// root hands every column it has to the caller, none of which shows up as an expression.
-fn read_above(plan: &Plan, filter: NodeRef, schema: &Schema) -> Option<Vec<bool>> {
+fn read_above(plan: &Plan, filter: NodeRef, schema: &BoundSchema) -> Option<Vec<bool>> {
     let mut parents: HashMap<NodeRef, Vec<NodeRef>> = HashMap::new();
     let mut seen = HashSet::new();
     let mut stack = vec![plan.root()];
@@ -1066,7 +1065,7 @@ impl Valued {
 /// The conjuncts of `predicate` that read exactly one text column of the scan, grouped by column.
 fn valued(
     plan: &Plan,
-    schema: &Schema,
+    schema: &BoundSchema,
     predicate: ExprRef,
     session: &Session,
     bindings: &brew_expr::InputBindings,
@@ -1158,7 +1157,7 @@ struct Stored {
 /// An `IN` list of strings is an `OR` of equalities by now and comes here the same way, answered
 /// by comparing codes. JOB asks that of `movie_info.info` in a third of its queries, and part of
 /// that column is compressed text rather than a dictionary.
-fn stored_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<Stored> {
+fn stored_like(plan: &Plan, schema: &BoundSchema, predicate: ExprRef) -> Option<Stored> {
     let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
         Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
             plan.expr_list(children).to_vec()
@@ -1216,7 +1215,7 @@ fn stored_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<Store
 }
 
 /// The column of an `IS NOT NULL`, which is written as `IS DISTINCT FROM NULL`.
-fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<usize> {
+fn present_column(plan: &Plan, schema: &BoundSchema, predicate: ExprRef) -> Option<usize> {
     let Some(&CompareExpr { op: CompareOp::DistinctFrom, left, right }) =
         plan.expr_as::<CompareExpr>(predicate)
     else {
@@ -1233,7 +1232,7 @@ fn present_column(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<us
 
 /// One equality of [`stored_like`] between a string column and a string, as the column and the
 /// string's bytes.
-fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Vec<u8>)> {
+fn one_equal(plan: &Plan, schema: &BoundSchema, predicate: ExprRef) -> Option<(usize, Vec<u8>)> {
     let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
         plan.expr_as::<CompareExpr>(predicate)
     else {
@@ -1259,7 +1258,11 @@ fn one_equal(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize,
 }
 
 /// One `LIKE` of [`stored_like`], as its column, its pieces and whether it is negated.
-fn one_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, Sequence, bool)> {
+fn one_like(
+    plan: &Plan,
+    schema: &BoundSchema,
+    predicate: ExprRef,
+) -> Option<(usize, Sequence, bool)> {
     let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(predicate)?;
     let negated = match plan.string(name) {
         "~~" => false,
@@ -1286,7 +1289,7 @@ fn one_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, 
 ///
 /// Only a necessary conjunct of an AND is allowed here. The full predicate still runs after the
 /// sparse read, so this choice cannot accept a row the ordinary scan would reject.
-fn late_like(plan: &Plan, schema: &Schema, predicate: ExprRef) -> Option<(usize, ExprRef)> {
+fn late_like(plan: &Plan, schema: &BoundSchema, predicate: ExprRef) -> Option<(usize, ExprRef)> {
     if schema.width() != 2 {
         return None;
     }
@@ -1344,7 +1347,7 @@ impl Pushed {
     /// above the scan would have raised, at the same moment, for the same reasons.
     fn new(
         plan: &Plan,
-        schema: &Schema,
+        schema: &BoundSchema,
         columns: &[Option<usize>],
         pushdown: ScanPredicate,
         marks: bool,
@@ -1445,7 +1448,7 @@ struct Spread {
 /// Stored projection selected once, then shared by both physical and legacy preparation.
 pub(crate) struct ProjectedScan {
     pub(crate) index: u32,
-    pub(crate) schema: Schema,
+    pub(crate) schema: BoundSchema,
     pub(crate) columns: Vec<Option<usize>>,
 }
 
@@ -1492,7 +1495,7 @@ impl<'a> ColumnarScanCursor<'a> {
         Self::with_projection(
             plan,
             table,
-            ProjectedScan { index, schema: Schema::numbered(fields, index), columns },
+            ProjectedScan { index, schema: BoundSchema::numbered(fields, index), columns },
             filters,
             seams,
             session,
@@ -3626,7 +3629,7 @@ struct PreparedTableScanner {
 #[derive(Debug)]
 pub(crate) struct ScannerCursor<'a> {
     source: Arc<dyn TableScanner>,
-    schema: Schema,
+    schema: BoundSchema,
     /// For each output column in `schema`: `Some(src_idx)` reads column `src_idx` from the chunk
     /// returned by `TableScanner`, and `None` synthesizes `FILE_ROW_NUMBER`.
     output_map: Vec<Option<usize>>,
@@ -3654,7 +3657,7 @@ impl<'a> ScannerCursor<'a> {
         negotiated: Option<&ScanRequest>,
         index: u32,
         columns: Vec<Option<usize>>,
-        schema: &Schema,
+        schema: &BoundSchema,
         filters: Filters<'a>,
         seams: &Settings,
         session: &Session,
@@ -4035,7 +4038,8 @@ impl Series {
         let time_zone = session.session_time_zone();
         let plan_errors = session.semantics().plan_errors();
         let one = Chunk::with_rows(Vec::new(), 1)?;
-        let evaluated = evaluate_all_in_time_zone(plan, args, &Schema::empty(), &one, time_zone)?;
+        let evaluated =
+            evaluate_all_in_time_zone(plan, args, &BoundSchema::empty(), &one, time_zone)?;
         let ty = evaluated
             .first()
             .ok_or_else(|| Error::internal("series without arguments"))?
@@ -4250,8 +4254,8 @@ mod tests {
     use brew_vector::{Chunk, Data, Vector};
 
     use super::{
-        Across, Bound, ColumnarScanCursor, Cutoff, FileScanCursor, Filters, Handout, Live,
-        OnceLock, Op, Order, Paying, Probe, RUN, ScanPredicate, Schema, Series, Session, Settings,
+        Across, Bound, BoundSchema, ColumnarScanCursor, Cutoff, FileScanCursor, Filters, Handout,
+        Live, OnceLock, Op, Order, Paying, Probe, RUN, ScanPredicate, Series, Session, Settings,
         Sideways, VECTOR_SIZE, WARMUP, best_first, hash, instances_for, runs_of, worth_sifting,
     };
     use brew_physical_planner::operators::join::sideways::Found;
@@ -4799,7 +4803,7 @@ mod tests {
             testing: OnceLock::new(),
             exact: OnceLock::new(),
             threads: AtomicUsize::new(1),
-            schema: Schema::numbered(fields, 0),
+            schema: BoundSchema::numbered(fields, 0),
             chunks: Handout::new(table.rows().chunk_count()),
             stripes: Vec::new(),
             pushed: None,
@@ -4856,7 +4860,7 @@ mod tests {
         let pushdown = ScanPredicate::bind(
             &plan,
             plan.root(),
-            &Schema::numbered(plan.field_list(columns).to_vec(), index),
+            &BoundSchema::numbered(plan.field_list(columns).to_vec(), index),
         )
         .unwrap()
         .unwrap();
@@ -4906,7 +4910,7 @@ mod tests {
             let pushdown = ScanPredicate::bind(
                 &plan,
                 plan.root(),
-                &Schema::numbered(plan.field_list(columns).to_vec(), index),
+                &BoundSchema::numbered(plan.field_list(columns).to_vec(), index),
             )
             .unwrap()
             .unwrap();
@@ -4989,7 +4993,7 @@ mod tests {
         let pushdown = ScanPredicate::bind(
             &plan,
             plan.root(),
-            &Schema::numbered(plan.field_list(columns).to_vec(), index),
+            &BoundSchema::numbered(plan.field_list(columns).to_vec(), index),
         )
         .unwrap()
         .unwrap();

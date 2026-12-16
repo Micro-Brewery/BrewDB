@@ -37,9 +37,9 @@ use brew_logical_planner::{ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan};
 use brew_pipeline::Lease;
 use brew_vector::{Data, Form, Vector};
 
-use crate::Schema;
 use crate::operators::common::parallel::in_parallel;
 use crate::operators::join::lookup::{Lookup, MISS};
+use brew_expr::BoundSchema;
 
 /// The one comparison a marking join's leftover condition makes, in terms of the two sides.
 #[derive(Debug, Clone, Copy)]
@@ -60,7 +60,7 @@ impl Spread {
     pub(crate) fn of(
         plan: &Plan,
         residual: &[ExprRef],
-        combined: &Schema,
+        combined: &BoundSchema,
         width: usize,
     ) -> Option<Self> {
         let [expr] = residual else { return None };

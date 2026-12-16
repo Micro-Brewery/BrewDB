@@ -82,8 +82,7 @@ use brew_logical_planner::{
 use brew_storage::zone::Range;
 use brew_vector::{Chunk, Vector};
 
-use crate::Schema;
-use brew_expr::ExpressionExecutor;
+use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_logical_planner::{BuildSide, JoinKind};
 
 /// The cutoff one top N shares with the scan under it.
@@ -218,7 +217,8 @@ impl Through {
     fn of(plan: &Plan, key: ExprRef, leaf: ExprRef) -> Option<Self> {
         let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(leaf)?;
         let column = plan.expr_type(leaf).clone();
-        let schema = Schema::new(vec![Field::new("key", column.clone())], vec![binding]).ok()?;
+        let schema =
+            BoundSchema::new(vec![Field::new("key", column.clone())], vec![binding]).ok()?;
         let key = ExpressionExecutor::one(plan, key, &schema).ok()?;
         Some(Self { key, column })
     }

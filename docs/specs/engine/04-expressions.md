@@ -2,7 +2,7 @@
 
 ## 4.1 Execution boundaries
 
-Binding produces typed expressions in the plan arena. `Schema` maps plan column bindings to chunk positions. The vectorized executor prepares expressions when it builds an operator, shares the prepared program across instances, and gives each instance its own scratch. [Schema](../../../crates/brew-expr/src/schema.rs), [prepared evaluation](../../../crates/brew-expr/src/executor/program.rs)
+Binding produces typed expressions in the plan arena. `BoundSchema` pairs each output field with its query-local `ColumnBinding`. A downstream expression resolves that binding to a chunk position, even when both sides of a join use the same column name. The vectorized executor prepares expressions when it builds an operator, shares the prepared program across instances, and gives each instance its own scratch. [BoundSchema](../../../crates/brew-expr/src/bound/schema.rs), [prepared evaluation](../../../crates/brew-expr/src/executor/program.rs)
 
 ## 4.2 Prepared programs
 

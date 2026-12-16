@@ -4,11 +4,11 @@ mod sink;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 use brew_logical_planner::WindowFrame;
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical partitioned/ordered/framed window operator (`Window`).
 #[derive(Debug, Clone)]
@@ -28,7 +28,7 @@ pub struct Window {
     /// All expressions owned by this window operator.
     pub exprs: Vec<ExprRef>,
     /// Output layout (input columns followed by window result columns).
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
 }
@@ -72,7 +72,7 @@ impl PhysicalOperator for Window {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

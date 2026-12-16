@@ -118,7 +118,6 @@ use brew_vector::{
     strings_placeable,
 };
 
-use crate::Schema;
 use crate::operators::common::key::Digest;
 use crate::operators::common::parallel::in_parallel;
 use crate::operators::common::rows;
@@ -126,7 +125,7 @@ use crate::operators::common::ties::{self, Leading};
 use crate::operators::sort::normal::{self, Normal};
 use crate::operators::sort::runs::Runs;
 use crate::operators::sort::source::{KEY, ORDER, Run, SortSource, Stretch, order_of, ordering};
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///
@@ -706,7 +705,7 @@ impl SortSink {
     /// and is found here rather than on the first chunk.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         keys: Vec<SortKey>,
         memory: &Memory,
     ) -> Result<(Self, SortSource)> {

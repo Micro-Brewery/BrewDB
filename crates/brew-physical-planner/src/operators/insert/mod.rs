@@ -3,10 +3,10 @@ mod sink;
 use crate::plan::validation::single_input;
 use crate::{
     ExecutionCapabilities, ExecutionResources, OperatorContext, OperatorStates, PhysicalOperator,
-    PhysicalRole, PrepareContext, Properties, Schema,
+    PhysicalRole, PrepareContext, Properties,
 };
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::InsertTarget;
 pub use sink::{InsertGlobalState, InsertLocalState};
 use std::sync::Arc;
@@ -19,7 +19,7 @@ pub struct Insert {
     /// Destination resolved by the binder.
     pub target: InsertTarget,
     /// The statement's final answer, distinct from the input relation.
-    pub output: Schema,
+    pub output: BoundSchema,
 }
 
 impl PhysicalOperator for Insert {
@@ -50,7 +50,7 @@ impl PhysicalOperator for Insert {
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
     }
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
     fn properties(&self) -> Properties {

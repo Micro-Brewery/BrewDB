@@ -9,7 +9,7 @@ use crate::{
 };
 use brew_common::{Error, LogicalType, Result, Span, Value};
 
-use crate::Schema;
+use crate::BoundSchema;
 
 /// Operator-scoped replacements of logical column leaves with physical input slots.
 ///
@@ -25,7 +25,11 @@ impl InputBindings {
     ///
     /// # Errors
     /// If a column is missing, has the wrong type, or an expression requires another scope.
-    pub fn resolve(source: &impl ExprAccess, roots: &[ExprRef], input: &Schema) -> Result<Self> {
+    pub fn resolve(
+        source: &impl ExprAccess,
+        roots: &[ExprRef],
+        input: &BoundSchema,
+    ) -> Result<Self> {
         let mut resolved = Self::default();
         let mut visited = BTreeSet::new();
         for &root in roots {
@@ -38,7 +42,7 @@ impl InputBindings {
         &mut self,
         source: &impl ExprAccess,
         at: ExprRef,
-        input: &Schema,
+        input: &BoundSchema,
         visited: &mut BTreeSet<ExprRef>,
     ) -> Result<()> {
         if !visited.insert(at) {
@@ -48,7 +52,7 @@ impl InputBindings {
             bindings: &'a mut InputBindings,
             source: &'a S,
             at: ExprRef,
-            input: &'a Schema,
+            input: &'a BoundSchema,
             result: Result<()>,
         }
         impl<S: ExprAccess> BoundExprVisitor for Binder<'_, S> {
@@ -111,7 +115,7 @@ impl InputBindings {
         &self,
         source: &impl ExprAccess,
         roots: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<()> {
         validate_inputs(source, roots, schema, self)
     }
@@ -192,7 +196,7 @@ impl<E: ExprAccess + ?Sized> ExprAccess for InputExpressions<'_, E> {
 fn validate_inputs(
     source: &impl ExprAccess,
     roots: &[ExprRef],
-    schema: &Schema,
+    schema: &BoundSchema,
     bindings: &InputBindings,
 ) -> Result<()> {
     let expected = InputBindings::resolve(source, roots, schema)?;

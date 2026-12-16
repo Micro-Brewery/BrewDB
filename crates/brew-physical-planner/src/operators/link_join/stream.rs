@@ -68,8 +68,7 @@ use brew_storage::Parent;
 use brew_storage::graph_model::{Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
-use crate::Schema;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_pipeline::compaction_registry as compaction;
 
 /// How a link join finds the parent row of a child row.
@@ -114,7 +113,7 @@ pub(crate) struct LinkJoinStream {
     rid: ExpressionExecutor,
     /// The filters over the parent, when the plan put any between its scan and the join.
     tested: Option<Tested>,
-    schema: Schema,
+    schema: BoundSchema,
     compaction: &'static dyn Compaction,
     /// What the parent's columns are charged, held for as long as they are readable.
     held: Mutex<Reservation>,
@@ -182,8 +181,8 @@ impl LinkJoinStream {
         parent: Arc<Parent>,
         projected: Vec<(usize, LogicalType)>,
         rid: ExprRef,
-        child: &Schema,
-        gathered: &Schema,
+        child: &BoundSchema,
+        gathered: &BoundSchema,
         seams: &Settings,
         memory: &Memory,
         cancel: Cancel,
@@ -205,7 +204,7 @@ impl LinkJoinStream {
             tested: None,
             // The child's columns and then the parent's, which is the order a join binds its
             // output in and the order the gathers are pushed on below.
-            schema: Schema::concat(child, gathered),
+            schema: BoundSchema::concat(child, gathered),
             compaction,
             held: Mutex::new(memory.reservation()),
             cancel,
@@ -234,7 +233,7 @@ impl LinkJoinStream {
     }
 
     /// What this operator produces.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -535,7 +534,7 @@ mod tests {
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoinStream, Resolve, Tested};
-    use crate::Schema;
+    use brew_expr::BoundSchema;
     use brew_expr::ExpressionExecutor;
 
     /// A parent of `rows` rows whose one column is its own row number, so that a gathered value
@@ -550,8 +549,8 @@ mod tests {
 
     /// The child's schema: one data column and the row id beside it, which is the shape section 5.1
     /// describes.
-    fn child_schema() -> Schema {
-        Schema::numbered(
+    fn child_schema() -> BoundSchema {
+        BoundSchema::numbered(
             vec![
                 Field::new("l_price", LogicalType::Integer),
                 Field::new("file_row_number", LogicalType::BigInt),
@@ -561,13 +560,13 @@ mod tests {
     }
 
     /// The parent's projected columns, which a semi or an anti join has none of.
-    fn gathered_schema(parent_columns: bool) -> Schema {
+    fn gathered_schema(parent_columns: bool) -> BoundSchema {
         let fields = if parent_columns {
             vec![Field::new("o_key", LogicalType::Integer)]
         } else {
             Vec::new()
         };
-        Schema::numbered(fields, 1)
+        BoundSchema::numbered(fields, 1)
     }
 
     /// A chunk of `parents.len()` child rows, numbered from zero, with a data column beside them.

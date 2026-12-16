@@ -11,7 +11,8 @@ pub(crate) mod order;
 pub(crate) mod parallel;
 pub(crate) mod rows;
 pub(crate) mod ties;
-use crate::{OperatorStates, Schema};
+use crate::OperatorStates;
+use brew_expr::BoundSchema;
 use brew_pipeline::GlobalSinkState;
 use std::sync::Arc;
 
@@ -25,5 +26,5 @@ pub struct BinaryStates<'q> {
     /// Drive the other input after the build completes.
     pub probe: OperatorStates<'q>,
     /// Output layout of the probe stage.
-    pub schema: Schema,
+    pub schema: BoundSchema,
 }

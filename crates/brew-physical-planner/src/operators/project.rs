@@ -1,9 +1,9 @@
 //! Streaming projection nodes with scoped executable bindings.
 
 use crate::plan::validation::single_input;
-use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
+use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use std::sync::Arc;
 
 /// A selected projection; expressions and logical output identities retain their original owners.
@@ -16,7 +16,7 @@ pub struct Project {
     /// Executable bindings for the child's layout.
     pub bindings: InputBindings,
     /// Output fields and logical identities.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Finite-input proof inherited from its child.
     pub provided: Properties,
 }
@@ -44,7 +44,7 @@ impl PhysicalOperator for Project {
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
     }
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
     fn properties(&self) -> Properties {
@@ -99,7 +99,7 @@ impl PhysicalOperator for Project {
         for (field, &expr) in fields.iter_mut().zip(roots) {
             field.ty = context.expressions.expr_type(expr).clone();
         }
-        project.output = Schema::new(fields, self.output.bindings().to_vec())?;
+        project.output = BoundSchema::new(fields, self.output.bindings().to_vec())?;
         project.bindings = context.expressions.bind(roots, context.input(self.input)?.output())?;
         project.validate(context)?;
         Ok(Arc::new(project))

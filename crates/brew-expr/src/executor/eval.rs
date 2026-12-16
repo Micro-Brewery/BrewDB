@@ -32,7 +32,7 @@ use brew_vector::{Chunk, Vector};
 
 use super::program::{attempt, narrow};
 use super::written::written;
-use crate::Schema;
+use crate::BoundSchema;
 
 /// Evaluates one expression over a chunk, producing one vector as long as the chunk.
 ///
@@ -45,7 +45,7 @@ use crate::Schema;
 pub fn evaluate(
     plan: &impl ExecutionInput,
     expr: ExprRef,
-    schema: &Schema,
+    schema: &BoundSchema,
     chunk: &Chunk,
 ) -> Result<Vector> {
     evaluate_in_time_zone(plan, expr, schema, chunk, SessionTimeZone::default())
@@ -55,14 +55,14 @@ pub fn evaluate(
 pub(crate) fn evaluate_in_time_zone(
     plan: &impl ExecutionInput,
     expr: ExprRef,
-    schema: &Schema,
+    schema: &BoundSchema,
     chunk: &Chunk,
     time_zone: SessionTimeZone,
 ) -> Result<Vector> {
     struct Evaluator<'a, P: ExecutionInput> {
         plan: &'a P,
         expr: ExprRef,
-        schema: &'a Schema,
+        schema: &'a BoundSchema,
         chunk: &'a Chunk,
         time_zone: SessionTimeZone,
         ty: LogicalType,
@@ -356,7 +356,7 @@ pub(crate) fn evaluate_in_time_zone(
 pub fn evaluate_all(
     plan: &impl ExecutionInput,
     exprs: &[ExprRef],
-    schema: &Schema,
+    schema: &BoundSchema,
     chunk: &Chunk,
 ) -> Result<Vec<Vector>> {
     evaluate_all_in_time_zone(plan, exprs, schema, chunk, SessionTimeZone::default())
@@ -370,7 +370,7 @@ pub fn evaluate_all(
 pub fn evaluate_all_in_time_zone(
     plan: &impl ExecutionInput,
     exprs: &[ExprRef],
-    schema: &Schema,
+    schema: &BoundSchema,
     chunk: &Chunk,
     time_zone: SessionTimeZone,
 ) -> Result<Vec<Vector>> {

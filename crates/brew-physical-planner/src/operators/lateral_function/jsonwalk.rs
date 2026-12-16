@@ -14,9 +14,8 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, VECTOR_SIZE};
 
-use crate::Schema;
 use crate::operators::common::rows;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);
@@ -33,7 +32,7 @@ pub(crate) struct LateralJson {
     /// nothing reads is dropped from the plan before this is built.
     picks: Vec<usize>,
     /// The input's columns followed by the ones picked.
-    schema: Schema,
+    schema: BoundSchema,
     types: Vec<LogicalType>,
     /// Whether a last column numbers the values of each document from 1, which is
     /// `WITH ORDINALITY`.
@@ -71,7 +70,7 @@ impl LateralJson {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         (name, tree): (&str, bool),
         exprs: &[ExprRef],
@@ -90,8 +89,8 @@ impl LateralJson {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let produced = Schema::numbered(fields, index);
-        let schema = Schema::concat(input, &produced);
+        let produced = BoundSchema::numbered(fields, index);
+        let schema = BoundSchema::concat(input, &produced);
         Ok(Self {
             tree,
             picks,
@@ -104,7 +103,7 @@ impl LateralJson {
     }
 
     /// What this produces, which is the input's columns and then the walk's.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 

@@ -2,7 +2,7 @@
 //! Collection functions receive the bound body as a callback.
 
 use super::LambdaKind as Kind;
-use crate::Schema;
+use crate::BoundSchema;
 use crate::function::LambdaFunction;
 use crate::{ColumnBinding, ExprRef, InputExpr, LambdaExpr, LambdaParamExpr, Slice};
 use brew_common::{Error, Field, LogicalType, Result};
@@ -23,7 +23,7 @@ pub(crate) fn lambda_call(
 }
 #[derive(Debug)]
 pub(crate) struct Lambda {
-    schema: Schema,
+    schema: BoundSchema,
     implementation: Box<dyn LambdaFunction>,
 }
 impl Lambda {
@@ -32,7 +32,7 @@ impl Lambda {
         name: &str,
         lambda: ExprRef,
         inputs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<Self> {
         let kind = Kind::of(name)
             .ok_or_else(|| Error::internal(format!("{name} does not take a lambda")))?;
@@ -79,7 +79,7 @@ impl Lambda {
                 captured[position] = true;
             }
         });
-        let schema = Schema::concat(schema, &Schema::new(fields, bindings)?);
+        let schema = BoundSchema::concat(schema, &BoundSchema::new(fields, bindings)?);
         let implementation = (plan.function_provider().lambda)(
             kind,
             schema.fields().iter().map(|field| field.ty.clone()).collect(),
@@ -89,7 +89,7 @@ impl Lambda {
         )?;
         Ok(Self { schema, implementation })
     }
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
     pub(crate) fn run(

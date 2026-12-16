@@ -121,12 +121,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::common::order::{Place, rank};
 use crate::operators::common::rows;
 use crate::operators::top_n::cutoff::Cutoff;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
 const SORTED_BOUND: usize = 64;
@@ -468,7 +467,7 @@ impl TopNSink {
     /// If a sort key does not resolve against the input's schema.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         keys: Vec<SortKey>,
         count: u64,
         offset: u64,

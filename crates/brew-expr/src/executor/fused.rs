@@ -28,7 +28,7 @@ use brew_common::{LogicalType, Value};
 use brew_vector::{Chunk, Data, Form, Packed, Vector};
 use std::borrow::Cow;
 
-use crate::Schema;
+use crate::BoundSchema;
 
 /// Rows run through the program at a time, so the buffers of a block stay in L1.
 const BLOCK: usize = 256;
@@ -117,7 +117,7 @@ impl Fused {
     pub(crate) fn compile(
         plan: &impl crate::ExprAccess,
         expr: ExprRef,
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Option<Self> {
         let mut built = Builder::default();
         built.node(plan, expr, schema)?;
@@ -432,14 +432,14 @@ impl Builder {
         &mut self,
         plan: &impl crate::ExprAccess,
         expr: ExprRef,
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Option<usize> {
         let (cap, scale) = narrow(plan.expr_type(expr))?;
         struct NodeBuilder<'a, P> {
             builder: &'a mut Builder,
             plan: &'a P,
             expr: ExprRef,
-            schema: &'a Schema,
+            schema: &'a BoundSchema,
             cap: i128,
             scale: u8,
             kind: Option<Kind>,

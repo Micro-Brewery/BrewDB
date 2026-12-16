@@ -1,8 +1,8 @@
 use brew_common::{Field, LogicalType};
-use brew_expr::{ColumnBinding, Schema};
+use brew_expr::{BoundSchema, ColumnBinding};
 
-fn two() -> Schema {
-    Schema::numbered(
+fn two() -> BoundSchema {
+    BoundSchema::numbered(
         vec![Field::new("a", LogicalType::Integer), Field::new("b", LogicalType::Varchar)],
         7,
     )
@@ -29,9 +29,9 @@ fn a_schema_reports_its_names_and_types_in_output_order() {
 /// a join would get wrong if the position were the whole of the answer.
 #[test]
 fn concatenating_keeps_both_sides_distinguishable() {
-    let left = Schema::numbered(vec![Field::new("id", LogicalType::Integer)], 0);
-    let right = Schema::numbered(vec![Field::new("id", LogicalType::Integer)], 1);
-    let joined = Schema::concat(&left, &right);
+    let left = BoundSchema::numbered(vec![Field::new("id", LogicalType::Integer)], 0);
+    let right = BoundSchema::numbered(vec![Field::new("id", LogicalType::Integer)], 1);
+    let joined = BoundSchema::concat(&left, &right);
     assert_eq!(joined.width(), 2);
     assert_eq!(joined.position_of(ColumnBinding::new(0, 0)), Some(0));
     assert_eq!(joined.position_of(ColumnBinding::new(1, 0)), Some(1));
@@ -39,7 +39,7 @@ fn concatenating_keeps_both_sides_distinguishable() {
 
 #[test]
 fn a_schema_whose_halves_disagree_is_caught() {
-    let error = Schema::new(vec![Field::new("a", LogicalType::Integer)], Vec::new())
+    let error = BoundSchema::new(vec![Field::new("a", LogicalType::Integer)], Vec::new())
         .expect_err("one field and no bindings");
     assert!(error.message().contains("1 fields and 0 bindings"), "{error}");
 }

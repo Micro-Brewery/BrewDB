@@ -7,7 +7,8 @@ use brew_logical_planner as logical;
 use brew_logical_planner::{LogicalOperator, Plan};
 
 use super::physical_planner::combine_properties;
-use crate::{Operator, PhysicalOperator, Schema, SetOp};
+use crate::{Operator, PhysicalOperator, SetOp};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_set_op(
     plan: &Plan,
@@ -33,7 +34,7 @@ pub(super) fn plan_set_op(
         kind,
         all,
         index,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided,
     }))
 }

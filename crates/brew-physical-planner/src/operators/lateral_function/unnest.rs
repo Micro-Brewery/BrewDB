@@ -23,8 +23,7 @@ use brew_vector::selection::Selection;
 use brew_vector::vector::NO_ROW;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
-use crate::Schema;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// One `unnest` of one or more lists per input row, with the input row beside every element.
 #[derive(Debug)]
@@ -34,7 +33,7 @@ pub(crate) struct LateralUnnest {
     /// The type of each element column, in the order of the arguments.
     elements: Vec<LogicalType>,
     /// The input's columns followed by one column per list.
-    schema: Schema,
+    schema: BoundSchema,
     /// Whether a last column numbers the rows of each input row from 1, which is
     /// `WITH ORDINALITY`.
     ordinality: bool,
@@ -79,7 +78,7 @@ impl LateralUnnest {
     /// against the input's schema. Both are failures of the plan.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         exprs: &[ExprRef],
         columns: Slice,
@@ -95,8 +94,8 @@ impl LateralUnnest {
             )));
         }
         let elements = fields[..exprs.len()].iter().map(|field| field.ty.clone()).collect();
-        let produced = Schema::numbered(fields, index);
-        let schema = Schema::concat(input, &produced);
+        let produced = BoundSchema::numbered(fields, index);
+        let schema = BoundSchema::concat(input, &produced);
         Ok(Self {
             args: ExpressionExecutor::new(plan, exprs, input)?,
             elements,
@@ -107,7 +106,7 @@ impl LateralUnnest {
     }
 
     /// What this produces, which is the input's columns and then one per list.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 

@@ -102,7 +102,6 @@ use brew_pipeline::{Lease, Progress};
 use brew_pipeline::{Sink, Stream};
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::Schema;
 use crate::evaluate_all_in_time_zone;
 use crate::operators::Buffered;
 use crate::operators::common::gather::widen;
@@ -114,6 +113,7 @@ use crate::operators::join::extents::{Extents, Spread};
 use crate::operators::join::lookup::{Lookup, MISS, NONE, Scratch};
 use crate::operators::join::side::{Build, PAD};
 use crate::operators::join::sideways::{Domain, Sideways};
+use brew_expr::BoundSchema;
 
 /// Why a join that found a key did not walk every pair, for the metrics document.
 const KEYED: &str = "a conjunct of the condition is an equality with one side's columns on each \
@@ -140,15 +140,15 @@ pub(crate) struct JoinSink<'a> {
     kind: JoinKind,
     conditions: Vec<ExprRef>,
     marker: Option<usize>,
-    left_schema: Schema,
-    right_schema: Schema,
-    combined: Schema,
-    schema: Schema,
+    left_schema: BoundSchema,
+    right_schema: BoundSchema,
+    combined: BoundSchema,
+    schema: BoundSchema,
     /// Whether this operator's left side is the plan's right one.
     ///
     /// Read once per output chunk, in [`Sink::finalize`], where it says to put the two halves of
     /// every row back the way the plan asked for them. Nothing else in the operator looks at it:
-    /// the conditions are resolved through [`Schema::position_of`], which searches by binding
+    /// the conditions are resolved through [`BoundSchema::position_of`], which searches by binding
     /// rather than counting columns, so a condition over either side finds its columns wherever
     /// they ended up.
     swapped: bool,
@@ -181,7 +181,7 @@ pub(crate) struct JoinSink<'a> {
 /// table goes.
 pub(crate) struct Gathered<'s> {
     /// What that side's rows look like.
-    pub(crate) schema: &'s Schema,
+    pub(crate) schema: &'s BoundSchema,
     /// The chunks, readable once the pipeline that filled them has finished.
     ///
     /// Chunks rather than rows. This side is going to be read by position, once to build the table
@@ -211,7 +211,7 @@ impl<'a> JoinSink<'a> {
     /// wrote them.
     pub(crate) fn new(
         plan: &'a Plan,
-        left: &Schema,
+        left: &BoundSchema,
         right: Gathered<'_>,
         kind: JoinKind,
         conditions: Slice,
@@ -219,13 +219,13 @@ impl<'a> JoinSink<'a> {
         memory: &Memory,
     ) -> (Self, Buffered) {
         let swapped = right.swapped;
-        let combined = Schema::concat(left, right.schema);
+        let combined = BoundSchema::concat(left, right.schema);
         let schema = match kind {
             JoinKind::Semi | JoinKind::Anti => left.clone(),
             // The plan's order rather than this operator's. What is downstream was built against
             // the plan and asks for its columns by binding, and a binding that resolves to the
             // wrong position is the one way this operator can be wrong without failing.
-            _ if swapped => Schema::concat(right.schema, left),
+            _ if swapped => BoundSchema::concat(right.schema, left),
             _ => combined.clone(),
         };
         let out = Buffered::new();
@@ -272,7 +272,7 @@ impl<'a> JoinSink<'a> {
     }
 
     /// What this operator produces, which is both sides' columns unless the kind throws one away.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -717,7 +717,7 @@ fn poisoned<T>(_: T) -> Error {
 pub(crate) struct Broadcast {
     types: Vec<LogicalType>,
     right_types: Vec<LogicalType>,
-    schema: Schema,
+    schema: BoundSchema,
     /// The gathered side, filled by the pipeline this one depends on.
     right: Buffered,
     /// The gathered row, or nulls for none, and `None` when there were too many to pick one.
@@ -726,8 +726,8 @@ pub(crate) struct Broadcast {
 
 impl Broadcast {
     /// `right` is the handle on the chunks the other pipeline kept.
-    pub(crate) fn new(left: &Schema, right_schema: &Schema, right: Buffered) -> Self {
-        let schema = Schema::concat(left, right_schema);
+    pub(crate) fn new(left: &BoundSchema, right_schema: &BoundSchema, right: Buffered) -> Self {
+        let schema = BoundSchema::concat(left, right_schema);
         Self {
             types: schema.types(),
             right_types: right_schema.types(),
@@ -738,7 +738,7 @@ impl Broadcast {
     }
 
     /// What this operator produces, which is both sides' columns.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -825,14 +825,14 @@ pub(crate) struct Probe<'a> {
     /// [`Gathered::marker`].
     marker: Option<usize>,
     /// What a driving row looks like, which is what the driving key expressions resolve against.
-    left_schema: Schema,
+    left_schema: BoundSchema,
     /// What a gathered row looks like, which is what the gathered key expressions resolve against.
-    right_schema: Schema,
+    right_schema: BoundSchema,
     /// Both sides' columns in this operator's order, which is what the residual resolves against.
     ///
     /// This operator's order and not the plan's even when swapped, for the reason [`JoinSink::swapped`]
     /// gives: a condition finds its columns by binding rather than by counting.
-    combined: Schema,
+    combined: BoundSchema,
     /// Which of those columns the residual reads, in the same order.
     ///
     /// A residual is evaluated over a chunk of pairs, and building that chunk means gathering both
@@ -847,7 +847,7 @@ pub(crate) struct Probe<'a> {
     /// How many columns of the answer are the driving side's, which is how far to rotate a swapped
     /// one.
     left_width: usize,
-    schema: Schema,
+    schema: BoundSchema,
     /// Whether this operator's left side is the plan's right one. See [`JoinSink::swapped`].
     swapped: bool,
     /// The same token the `cancel` module wraps every node in, held here as well.
@@ -1189,7 +1189,7 @@ impl<'a> Probe<'a> {
     /// takes them.
     pub(crate) fn new(
         plan: &'a Plan,
-        left: &Schema,
+        left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
         conditions: Slice,
@@ -1221,10 +1221,10 @@ impl<'a> Probe<'a> {
         let schema = match kind {
             JoinKind::Semi | JoinKind::Anti => left.clone(),
             // The plan's order rather than this operator's, for the reason [`JoinSink::new`] gives.
-            _ if swapped => Schema::concat(right_schema, left),
-            _ => Schema::concat(left, right_schema),
+            _ if swapped => BoundSchema::concat(right_schema, left),
+            _ => BoundSchema::concat(left, right_schema),
         };
-        let combined = Schema::concat(left, right_schema);
+        let combined = BoundSchema::concat(left, right_schema);
         let mut wanted = vec![false; combined.bindings().len()];
         for &expr in &equalities.residual {
             columns(plan, expr, &mut |binding| {
@@ -1517,7 +1517,7 @@ impl<'a> Probe<'a> {
     }
 
     /// What this operator produces, which is both sides' columns unless the kind throws one away.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -2110,7 +2110,7 @@ pub(crate) struct Marking<'a> {
     /// The table, the equalities, the residual and the gathered rows, all of them already written.
     probe: Probe<'a>,
     /// What this operator produces, which is the gathered side and nothing beside it.
-    schema: Schema,
+    schema: BoundSchema,
     /// One bit per gathered row, set where some driving row matched it.
     marked: Mutex<Vec<u64>>,
     /// The one comparison left over after the equalities, when it is one [`Extents`] answers.
@@ -2157,7 +2157,7 @@ impl<'a> Marking<'a> {
     /// [`JoinKind`] had to be invented for this.
     pub(crate) fn new(
         plan: &'a Plan,
-        left: &Schema,
+        left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
         conditions: Slice,
@@ -2214,7 +2214,7 @@ impl<'a> Marking<'a> {
     /// The gathered side is the plan's left input here, because that is what turning the join
     /// around means, and a semi or an anti join produces the plan's left input's columns. So there
     /// is no column order to put back and [`Probe::swapped`] has nothing to do in this operator.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -2511,7 +2511,7 @@ impl<'a> Padding<'a> {
     /// around and the only one this is for.
     pub(crate) fn new(
         plan: &'a Plan,
-        left: &Schema,
+        left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
         conditions: Slice,
@@ -2542,7 +2542,7 @@ impl<'a> Padding<'a> {
         self
     }
 
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         self.probe.schema()
     }
 
@@ -2714,7 +2714,7 @@ impl Equalities {
     fn driving<'a>(
         &'a self,
         plan: &'a Plan,
-        schema: &'a Schema,
+        schema: &'a BoundSchema,
         time_zone: SessionTimeZone,
     ) -> Keying<'a> {
         Keying { plan, exprs: &self.left, schema, nulls: &self.null_is_a_value, time_zone }
@@ -2724,7 +2724,7 @@ impl Equalities {
     fn gathered<'a>(
         &'a self,
         plan: &'a Plan,
-        schema: &'a Schema,
+        schema: &'a BoundSchema,
         time_zone: SessionTimeZone,
     ) -> Keying<'a> {
         Keying { plan, exprs: &self.right, schema, nulls: &self.null_is_a_value, time_zone }
@@ -2743,7 +2743,7 @@ struct Keying<'a> {
     /// The key expressions over a row of this side, one per equality.
     exprs: &'a [ExprRef],
     /// What a row of this side looks like, which is what those expressions resolve against.
-    schema: &'a Schema,
+    schema: &'a BoundSchema,
     /// Whether a null in each key column is a value to match on. See [`Equalities::null_is_a_value`].
     nulls: &'a [bool],
     /// The parsed zone the casts in those expressions read.
@@ -2762,7 +2762,7 @@ struct Residual<'a> {
     /// What is left of the condition, all of which has to hold. See [`Equalities::residual`].
     exprs: &'a [ExprRef],
     /// Both sides' columns in this operator's order, which is what those conjuncts resolve against.
-    combined: &'a Schema,
+    combined: &'a BoundSchema,
     /// Which of those columns the conjuncts actually read, in the same order.
     wanted: &'a [bool],
     /// What a driving row looks like, for repeating one across the candidates.
@@ -2940,7 +2940,12 @@ enum Side {
 /// all is a constant, and `1 = 1` beside a real equality is a filter the optimizer should have
 /// folded rather than a key that lines two sides up. A column in neither schema is a plan this
 /// operator cannot resolve, and guessing a side for it is how a join answers with the wrong rows.
-fn side_of(plan: &Plan, expr: ExprRef, driving: &Schema, gathered: &Schema) -> Option<Side> {
+fn side_of(
+    plan: &Plan,
+    expr: ExprRef,
+    driving: &BoundSchema,
+    gathered: &BoundSchema,
+) -> Option<Side> {
     let mut side = None;
     let mut mixed = false;
     columns(plan, expr, &mut |binding| {
@@ -3102,8 +3107,8 @@ pub fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)
 fn equalities(
     plan: &Plan,
     conditions: &[ExprRef],
-    left_schema: &Schema,
-    right_schema: &Schema,
+    left_schema: &BoundSchema,
+    right_schema: &BoundSchema,
 ) -> Option<Equalities> {
     let mut found = Equalities {
         left: Vec::new(),
@@ -3372,8 +3377,8 @@ mod tests {
     use brew_vector::{Data, Validity, Vector};
 
     use super::{
-        Buffered, Chunk, Gathered, JoinSink, Marking, Padding, Probe, Progress, Schema, Side, Sink,
-        Stream, VECTOR_SIZE, equalities, side_of,
+        BoundSchema, Buffered, Chunk, Gathered, JoinSink, Marking, Padding, Probe, Progress, Side,
+        Sink, Stream, VECTOR_SIZE, equalities, side_of,
     };
     use crate::operators::common::gather::Keep;
 
@@ -3389,12 +3394,12 @@ mod tests {
         Chunk::new(vec![column]).expect("one column is one length")
     }
 
-    fn schema(name: &str, table: u32) -> Schema {
-        Schema::numbered(vec![Field::new(name, LogicalType::Integer)], table)
+    fn schema(name: &str, table: u32) -> BoundSchema {
+        BoundSchema::numbered(vec![Field::new(name, LogicalType::Integer)], table)
     }
 
-    fn typed_schema(name: &str, table: u32, ty: LogicalType) -> Schema {
-        Schema::numbered(vec![Field::new(name, ty)], table)
+    fn typed_schema(name: &str, table: u32, ty: LogicalType) -> BoundSchema {
+        BoundSchema::numbered(vec![Field::new(name, ty)], table)
     }
 
     /// A reference to the only column of the side numbered `table`.
@@ -3416,8 +3421,8 @@ mod tests {
     }
 
     /// A side of two integer columns, `k` to join on and `g` for the condition beside it.
-    fn pair_schema(table: u32) -> Schema {
-        Schema::numbered(
+    fn pair_schema(table: u32) -> BoundSchema {
+        BoundSchema::numbered(
             vec![Field::new("k", LogicalType::Integer), Field::new("g", LogicalType::Integer)],
             table,
         )
@@ -3440,7 +3445,7 @@ mod tests {
     }
 
     /// A driving side of `INTEGER` and a gathered side of `BIGINT`, which is what makes a cast.
-    fn sides() -> (Schema, Schema) {
+    fn sides() -> (BoundSchema, BoundSchema) {
         (typed_schema("a", 0, LogicalType::Integer), typed_schema("b", 1, LogicalType::BigInt))
     }
 
@@ -3476,8 +3481,8 @@ mod tests {
 
     /// A gathered side shaped the way the unnesting writes one for a mark join: the key it is
     /// looked up by, and beside it the column the marker is put in.
-    fn marked_schema(table: u32) -> Schema {
-        Schema::numbered(
+    fn marked_schema(table: u32) -> BoundSchema {
+        BoundSchema::numbered(
             vec![Field::new("k", LogicalType::Integer), Field::new("mark", LogicalType::Boolean)],
             table,
         )
@@ -4009,7 +4014,7 @@ mod tests {
     #[test]
     fn a_column_the_residual_does_not_read_is_still_in_the_answer_with_its_own_values() {
         let wide = |table: u32| {
-            Schema::numbered(
+            BoundSchema::numbered(
                 vec![
                     Field::new("k", LogicalType::Integer),
                     Field::new("g", LogicalType::Integer),
@@ -4117,8 +4122,8 @@ mod tests {
     /// What one probe over `left` and `right` offers the scan under its driving side.
     fn offered(
         plan: &Plan,
-        left: &Schema,
-        right: &Schema,
+        left: &BoundSchema,
+        right: &BoundSchema,
         kind: JoinKind,
         conditions: Slice,
     ) -> Option<(ExprRef, ColumnBinding)> {

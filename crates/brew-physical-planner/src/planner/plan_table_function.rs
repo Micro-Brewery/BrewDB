@@ -6,7 +6,8 @@ use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{LateralFunction, Operator, PhysicalOperator, Schema, TableFunction, TableScan};
+use crate::{LateralFunction, Operator, PhysicalOperator, TableFunction, TableScan};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_table_function(
     plan: &Plan,
@@ -62,7 +63,7 @@ pub(super) fn plan_table_function(
         }
     };
     Ok(Arc::new(TableScan {
-        output: Schema::numbered(plan.field_list(op.columns).to_vec(), op.index),
+        output: BoundSchema::numbered(plan.field_list(op.columns).to_vec(), op.index),
         source,
         index: op.index,
         predicate: None,
@@ -89,8 +90,8 @@ pub(super) fn plan_lateral_function(
     let input = *inputs.first().ok_or_else(|| Error::internal("lateral_function missing input"))?;
     let mut exprs = plan.expr_list(args).to_vec();
     exprs.extend_from_slice(plan.expr_list(settings));
-    let added = Schema::numbered(plan.field_list(columns).to_vec(), index);
-    let output = Schema::concat(operators[input].output(), &added);
+    let added = BoundSchema::numbered(plan.field_list(columns).to_vec(), index);
+    let output = BoundSchema::concat(operators[input].output(), &added);
     Ok(Arc::new(LateralFunction {
         input,
         index,

@@ -38,8 +38,7 @@ use brew_storage::RowAccess;
 use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_pipeline::compaction_registry as compaction;
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
@@ -238,7 +237,7 @@ impl Siblings {
     pub(crate) fn new(
         plan: &Plan,
         walk: Walk,
-        arriving: &Schema,
+        arriving: &BoundSchema,
         seams: &Settings,
         cancel: Cancel,
     ) -> Result<Self> {
@@ -285,7 +284,7 @@ impl Siblings {
                     fields.push(field.clone());
                     bindings.push(ColumnBinding::new(walk.index, *column));
                 }
-                let pair = Schema::new(fields, bindings)?;
+                let pair = BoundSchema::new(fields, bindings)?;
                 let tests = walk
                     .tests
                     .iter()
@@ -320,7 +319,7 @@ impl Siblings {
     ///
     /// If either walk does not compare a column of the sibling with the row, or a condition does
     /// not read as an expression over the sibling.
-    pub(crate) fn also(mut self, plan: &Plan, walk: Walk, arriving: &Schema) -> Result<Self> {
+    pub(crate) fn also(mut self, plan: &Plan, walk: Walk, arriving: &BoundSchema) -> Result<Self> {
         let refused = || Error::internal("a sibling walk fused with one that compares nothing");
         if !matches!(self.tests, Tests::Compared { .. }) || walk.tests.is_empty() {
             return Err(refused());
@@ -827,7 +826,7 @@ fn sibling_tests(
         fields.push(field.clone());
         bindings.push(ColumnBinding::new(walk.index, *column));
     }
-    let sibling = Schema::new(fields, bindings)?;
+    let sibling = BoundSchema::new(fields, bindings)?;
     let own = walk
         .tests
         .iter()

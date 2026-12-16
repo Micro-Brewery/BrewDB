@@ -4,13 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Cancel, Error, LogicalType, Memory, Result, Session, Value};
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_logical_planner::Plan;
 use brew_pipeline::Lease;
 use brew_pipeline::{GlobalSourceState, Morsel, Progress, Sink};
 use brew_vector::{Chunk, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::aggregate::sink::{AggregateSink, Partitioned};
 
@@ -46,7 +45,7 @@ pub(crate) struct GroupingSetsSource {
 impl<'a> GroupingSetsSink<'a> {
     pub(crate) fn new(
         plan: &'a Plan,
-        input: &Schema,
+        input: &BoundSchema,
         operator: &crate::GroupingSets,
         memory: &Memory,
         session: &Session,

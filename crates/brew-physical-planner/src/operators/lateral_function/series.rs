@@ -25,8 +25,7 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
-use crate::Schema;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_functions::table::series_steps;
 
 /// One call of a series function per input row, with the input row beside every value it produced.
@@ -36,7 +35,7 @@ pub(crate) struct LateralSeries {
     /// The arguments, read against a row of the input.
     args: ExpressionExecutor,
     /// The input's columns followed by the one column a series produces.
-    schema: Schema,
+    schema: BoundSchema,
     /// The type of the column the series produces, BIGINT or a moment.
     produced: LogicalType,
     /// The zone a series of `TIMESTAMPTZ` steps its days and months in.
@@ -82,7 +81,7 @@ impl LateralSeries {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         function: SeriesSpec,
         exprs: &[ExprRef],
@@ -111,8 +110,8 @@ impl LateralSeries {
                 function.name, field.ty
             )));
         }
-        let produced = Schema::numbered(fields.clone(), index);
-        let schema = Schema::concat(input, &produced);
+        let produced = BoundSchema::numbered(fields.clone(), index);
+        let schema = BoundSchema::concat(input, &produced);
         Ok(Self {
             function,
             args: ExpressionExecutor::new(plan, exprs, input)?,
@@ -125,7 +124,7 @@ impl LateralSeries {
     }
 
     /// What this produces, which is the input's columns and then the function's.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 

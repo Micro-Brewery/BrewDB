@@ -1,9 +1,9 @@
 //! Streaming filters for predicates evaluated above an input.
 
 use crate::plan::validation::single_input;
-use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
+use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use std::sync::Arc;
 
 /// A filter with fixed placement, scoped executable inputs and an inherited layout.
@@ -16,7 +16,7 @@ pub struct Filter {
     /// Executable predicate bindings for this input.
     pub bindings: InputBindings,
     /// Actual input-preserving output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Provided properties inherited from the input.
     pub provided: Properties,
 }
@@ -45,7 +45,7 @@ impl PhysicalOperator for Filter {
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
     }
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
     fn properties(&self) -> Properties {

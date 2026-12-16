@@ -5,7 +5,7 @@ use crate::operators::common::{
     rows,
 };
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, Value};
-use brew_expr::{ExpressionExecutor, ExpressionState, Schema};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_logical_planner::Plan;
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_vector::Chunk;
@@ -89,7 +89,7 @@ impl DistinctSink {
     /// If an expression in `on` does not resolve against the input's schema.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         on: &[brew_expr::ExprRef],
         memory: &Memory,
     ) -> Result<(Self, Buffered)> {
@@ -257,7 +257,7 @@ mod tests {
 
     /// A plain `DISTINCT` over one integer column, which is the whole row case.
     fn distinct() -> (DistinctSink, Buffered) {
-        let schema = Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 0);
+        let schema = BoundSchema::numbered(vec![Field::new("a", LogicalType::Integer)], 0);
         DistinctSink::new(&Plan::new(), &schema, &[], &Memory::unlimited())
             .expect("there are no expressions to resolve")
     }

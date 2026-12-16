@@ -5,8 +5,9 @@ use super::{
 };
 use crate::operators::Buffered;
 use crate::operators::common::gather::Keep;
-use crate::{OperatorStates, PrepareContext, Schema};
+use crate::{OperatorStates, PrepareContext};
 use brew_common::{Error, Memory, Result, Value, metrics::Counters};
+use brew_expr::BoundSchema;
 use brew_logical_planner::{
     self as logical, BuildSide, ColumnBinding, ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
 };
@@ -63,7 +64,7 @@ impl crate::Join {
         built: JoinBuild<'q>,
         filters: JoinFilters<'_, 'q>,
         watch: impl Fn(&str) -> Arc<Counters>,
-    ) -> Result<(OperatorStates<'q>, Schema, Arc<Counters>)> {
+    ) -> Result<(OperatorStates<'q>, BoundSchema, Arc<Counters>)> {
         let plan = ctx.plan;
         let reference = ctx.logical;
         let memory = resources.memory;

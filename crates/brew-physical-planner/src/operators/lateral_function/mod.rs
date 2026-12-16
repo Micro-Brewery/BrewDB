@@ -8,10 +8,10 @@ use brew_functions::table::TableExecution;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice, StrRef};
+use brew_expr::{BoundSchema, ExprRef, Slice, StrRef};
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical lateral table-function operator (`LateralFunction`: `unnest`, `json_each`, `range(t.n)`).
 #[derive(Debug, Clone)]
@@ -39,7 +39,7 @@ pub struct LateralFunction {
     /// All argument and setting expression roots.
     pub exprs: Vec<ExprRef>,
     /// Output layout (input columns followed by function output columns).
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -65,7 +65,7 @@ impl PhysicalOperator for LateralFunction {
             .exprs
             .get(..self.args.len as usize)
             .ok_or_else(|| Error::internal("invalid lateral argument count"))?;
-        let (stream, schema): (Arc<dyn brew_pipeline::GlobalOperatorState>, Schema) =
+        let (stream, schema): (Arc<dyn brew_pipeline::GlobalOperatorState>, BoundSchema) =
             match self.execution {
                 TableExecution::ExpandList => {
                     let op = LateralUnnest::new(
@@ -152,7 +152,7 @@ impl PhysicalOperator for LateralFunction {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

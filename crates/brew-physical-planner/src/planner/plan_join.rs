@@ -7,13 +7,14 @@ use brew_logical_planner as logical;
 use brew_logical_planner::{JoinKind, Plan};
 
 use super::physical_planner::combine_properties;
-use crate::{CrossProduct, DependentJoin, Join, LinkJoin, Operator, PhysicalOperator, Schema};
+use crate::{CrossProduct, DependentJoin, Join, LinkJoin, Operator, PhysicalOperator};
+use brew_expr::BoundSchema;
 
-fn join_schema(kind: JoinKind, left: &Schema, right: &Schema) -> Schema {
+fn join_schema(kind: JoinKind, left: &BoundSchema, right: &BoundSchema) -> BoundSchema {
     if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
         left.clone()
     } else {
-        Schema::concat(left, right)
+        BoundSchema::concat(left, right)
     }
 }
 
@@ -49,7 +50,7 @@ pub(super) fn plan_cross_product(
     let [left, right] = *inputs else {
         return Err(Error::internal("cross_product missing two inputs"));
     };
-    let output = Schema::concat(operators[left].output(), operators[right].output());
+    let output = BoundSchema::concat(operators[left].output(), operators[right].output());
     let provided =
         combine_properties(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(CrossProduct { inputs: [left, right], output, provided }))

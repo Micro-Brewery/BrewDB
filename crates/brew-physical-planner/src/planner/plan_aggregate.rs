@@ -6,7 +6,8 @@ use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{Aggregate, Boundedness, Consistent, Operator, PhysicalOperator, Properties, Schema};
+use crate::{Aggregate, Boundedness, Consistent, Operator, PhysicalOperator, Properties};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_aggregate(
     plan: &Plan,
@@ -32,7 +33,7 @@ pub(super) fn plan_aggregate(
         groups,
         aggregates,
         exprs,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: operators[input].node.properties(),
         clustered: plan.clustered(index),
         grouped: plan.grouped(index),
@@ -49,7 +50,7 @@ pub(super) fn plan_consistent(
         index,
         columns,
         reducer,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }
@@ -79,7 +80,7 @@ pub(super) fn plan_grouping_sets(
         sets: Arc::clone(&op.sets),
         aggregates: op.aggregates,
         exprs,
-        output: Schema::numbered(fields, op.index),
+        output: BoundSchema::numbered(fields, op.index),
         provided: operators[input].node.properties(),
     }))
 }

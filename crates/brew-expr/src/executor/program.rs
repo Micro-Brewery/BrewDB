@@ -55,7 +55,7 @@ use super::fused::Fused;
 use super::lambda::{Lambda, lambda_call};
 use super::ordering::Ordering;
 use super::written::written;
-use crate::Schema;
+use crate::BoundSchema;
 
 /// The scheduler's half of the expression contract, imposed now rather than at layer eight.
 ///
@@ -362,7 +362,7 @@ impl ExpressionExecutor {
     pub fn new(
         plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<Self> {
         Self::build(plan, exprs, schema, false)
     }
@@ -371,7 +371,7 @@ impl ExpressionExecutor {
     pub fn shared(
         plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<Self> {
         Self::build(plan, exprs, schema, true)
     }
@@ -379,7 +379,7 @@ impl ExpressionExecutor {
     fn build(
         plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
         share: bool,
     ) -> Result<Self> {
         Self::built(plan, exprs, schema, share, true)
@@ -388,7 +388,7 @@ impl ExpressionExecutor {
     fn built(
         plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
         share: bool,
         fuse: bool,
     ) -> Result<Self> {
@@ -521,7 +521,11 @@ impl ExpressionExecutor {
     /// # Errors
     ///
     /// Whatever [`ExpressionExecutor::new`] reports.
-    pub fn one(plan: &impl crate::ExecutionInput, expr: ExprRef, schema: &Schema) -> Result<Self> {
+    pub fn one(
+        plan: &impl crate::ExecutionInput,
+        expr: ExprRef,
+        schema: &BoundSchema,
+    ) -> Result<Self> {
         Self::new(plan, &[expr], schema)
     }
 
@@ -1584,7 +1588,7 @@ impl ExpressionExecutor {
         &mut self,
         plan: &impl crate::ExecutionInput,
         expr: ExprRef,
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<usize> {
         if self.share
             && let Some(&step) = self.shared.get(&expr)
@@ -1626,7 +1630,7 @@ impl ExpressionExecutor {
             prepared: &'a mut ExpressionExecutor,
             plan: &'a P,
             expr: ExprRef,
-            schema: &'a Schema,
+            schema: &'a BoundSchema,
             ty: &'a LogicalType,
             result: Option<Result<Step>>,
         }
@@ -1865,7 +1869,7 @@ impl ExpressionExecutor {
         &mut self,
         plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<(usize, usize)> {
         let mut indices = Vec::with_capacity(exprs.len());
         for &expr in exprs {
@@ -1896,7 +1900,7 @@ impl ExpressionExecutor {
         plan: &impl crate::ExecutionInput,
         op: Connective,
         children: &[ExprRef],
-        schema: &Schema,
+        schema: &BoundSchema,
     ) -> Result<Option<Step>> {
         let wanted = match op {
             Connective::Or => CompareOp::Equal,
@@ -2340,7 +2344,7 @@ fn narrow_reading(chunk: &Chunk, rows: &[usize], reads: &[usize]) -> Result<Chun
 }
 
 /// The columns of `schema` that `expr` reads, in order and each once.
-fn reads(plan: &impl crate::ExecutionInput, expr: ExprRef, schema: &Schema) -> Vec<usize> {
+fn reads(plan: &impl crate::ExecutionInput, expr: ExprRef, schema: &BoundSchema) -> Vec<usize> {
     let mut reads = Vec::new();
     plan.read_columns(expr, &mut |_, binding| reads.extend(schema.position_of(binding)));
     // Inside a lambda's body the parameters are columns of the chunk too, and a cut that left
@@ -2426,7 +2430,7 @@ mod inspect {
         pub fn without_fusion(
             plan: &impl crate::ExecutionInput,
             roots: &[ExprRef],
-            schema: &Schema,
+            schema: &BoundSchema,
         ) -> Result<Self> {
             Self::built(plan, roots, schema, false, false)
         }

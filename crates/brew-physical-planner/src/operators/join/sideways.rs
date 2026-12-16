@@ -82,11 +82,11 @@ use brew_storage::{Blocked, Range};
 use brew_vector::members::Members;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
-use crate::Schema;
 use crate::evaluate_all_in_time_zone;
 use crate::operators::common::hash::{Across, hash};
 use crate::operators::common::parallel::{in_parallel, in_parallel_void};
 use crate::operators::join::lookup::has_nulls;
+use brew_expr::BoundSchema;
 
 /// The most a runtime filter may take, which is thirty two megabytes.
 ///
@@ -1534,14 +1534,19 @@ impl Exact {
 #[derive(Debug)]
 pub enum Keyed<'a> {
     /// The key expression over the build side's rows.
-    Evaluated { plan: &'a Plan, expr: ExprRef, schema: Schema, time_zone: SessionTimeZone },
+    Evaluated { plan: &'a Plan, expr: ExprRef, schema: BoundSchema, time_zone: SessionTimeZone },
     /// The keys themselves, the first column of each chunk.
     Made,
 }
 
 impl<'a> Keyed<'a> {
     /// The key expression `expr` over rows shaped like `schema`.
-    pub fn new(plan: &'a Plan, expr: ExprRef, schema: Schema, time_zone: SessionTimeZone) -> Self {
+    pub fn new(
+        plan: &'a Plan,
+        expr: ExprRef,
+        schema: BoundSchema,
+        time_zone: SessionTimeZone,
+    ) -> Self {
         Self::Evaluated { plan, expr, schema, time_zone }
     }
 
@@ -3066,8 +3071,8 @@ mod tests {
     use brew_storage::graph_model::{Adjacency, KeyMap, Link};
 
     use super::{
-        Across, Exact, Extremes, Found, Keyed, SMALL, Schema, Sideways, beneath, found_for, hash,
-        keyed_parents, members, parents_of_words, window,
+        Across, BoundSchema, Exact, Extremes, Found, Keyed, SMALL, Sideways, beneath, found_for,
+        hash, keyed_parents, members, parents_of_words, window,
     };
 
     fn found(
@@ -3148,10 +3153,10 @@ mod tests {
     }
 
     /// A key that is the only column of the side, which is what a `dim.k` in a join condition is.
-    fn key(plan: &mut Plan) -> (ExprRef, Schema) {
+    fn key(plan: &mut Plan) -> (ExprRef, BoundSchema) {
         let expr =
             plan.add_expression(ColumnExpr::new(ColumnBinding::new(1, 0)), LogicalType::Integer);
-        let schema = Schema::numbered(vec![Field::new("k", LogicalType::Integer)], 1);
+        let schema = BoundSchema::numbered(vec![Field::new("k", LogicalType::Integer)], 1);
         (expr, schema)
     }
 

@@ -6,7 +6,7 @@ A database that is fast and wrong is worthless, and every optimization in docume
 
 ## 16.1 Layers
 
-**Rust integration tests** exercise the public API of a crate. Put each suite in `crates/<crate>/tests/<subject>.rs` and import the library by its crate name. Cargo builds each suite as a separate crate. Keep automatic test discovery enabled and put shared fixtures under `tests/support/`. For example, [schema tests](../../crates/brew-expr/tests/schema.rs) use the same bindings as a consumer of `brew-expr`.
+**Rust integration tests** exercise the public API of a crate. Put each suite in `crates/<crate>/tests/<subject>.rs` and import the library by its crate name. Cargo builds each suite as a separate crate. Keep automatic test discovery enabled and put shared fixtures under `tests/support/`. For example, [BoundSchema tests](../../crates/brew-expr/tests/schema.rs) use the same bindings as a consumer of `brew-expr`.
 
 **Rust unit tests** cover private state, algorithms and invariants. Keep them in a `#[cfg(test)] mod tests { ... }` block in the owning module, as in [operand ordering](../../crates/brew-expr/src/executor/ordering.rs). A large private suite can be a regular child module declared with `#[cfg(test)] mod tests;`. Keep production visibility unchanged. Avoid `#[path]` imports of test suites and standalone `*_tests.rs` files in `src/`. When a suite mixes public behavior with private checks, split it at that boundary.
 

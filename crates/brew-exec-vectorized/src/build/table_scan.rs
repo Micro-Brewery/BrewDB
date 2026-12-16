@@ -132,7 +132,7 @@ pub(super) fn try_prepare<'a>(
                     let vectors = brew_expr::evaluate_all_in_time_zone(
                         building.plan,
                         &args.expressions,
-                        &Schema::empty(),
+                        &BoundSchema::empty(),
                         &Chunk::with_rows(Vec::new(), 1)?,
                         building.session.session_time_zone(),
                     )?;

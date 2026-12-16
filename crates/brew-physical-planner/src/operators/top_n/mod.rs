@@ -3,9 +3,9 @@ pub mod cutoff;
 mod sink;
 use super::common::order::sort_keys;
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 use std::sync::Arc;
 
 /// Bounded heap-based fused sort + limit (`ORDER BY ... LIMIT n OFFSET m`).
@@ -22,7 +22,7 @@ pub struct TopN {
     /// Sort key expressions.
     pub exprs: Vec<ExprRef>,
     /// Output layout inherited from child.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
 }
@@ -72,7 +72,7 @@ impl PhysicalOperator for TopN {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

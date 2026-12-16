@@ -10,7 +10,6 @@ pub(crate) mod source;
 pub(crate) mod tree;
 pub(crate) mod validation;
 
-pub use brew_expr::Schema;
 pub use execution::{
     ExecutionCapabilities, ExecutionResources, InputOrder, OperatorStates, PrepareContext,
     ScanCursor,

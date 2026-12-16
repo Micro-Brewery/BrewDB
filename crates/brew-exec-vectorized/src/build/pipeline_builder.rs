@@ -10,7 +10,7 @@ use brew_physical_planner::{
 /// A terminal operator already owns its consumer. Only an open segment needs a root.
 pub(super) enum PreparedRoot<'a> {
     Open(Segment<'a>),
-    Terminal(Schema),
+    Terminal(BoundSchema),
 }
 
 struct PreparedExecution<'a> {
@@ -570,7 +570,7 @@ impl<'a> Building<'a, '_> {
         below: Segment<'a>,
         pipeline: PipelineRef,
         state: OperatorStates<'a>,
-        schema: Schema,
+        schema: BoundSchema,
         counters: Arc<Counters>,
     ) -> Result<Segment<'a>> {
         let OperatorStates {
@@ -786,7 +786,7 @@ impl<'a> Building<'a, '_> {
         below: Segment<'a>,
         pipeline: PipelineRef,
         state: OperatorStates<'a>,
-        schema: Schema,
+        schema: BoundSchema,
         counters: Arc<Counters>,
     ) -> Result<Segment<'a>> {
         if let OperatorStates {
@@ -936,7 +936,7 @@ impl<'a> Building<'a, '_> {
             && let Some((reader, order, covered, group_type)) =
                 covering_grouped_distinct(self.plan, self.catalog, input, groups, aggregates)?
         {
-            let schema = Schema::numbered(
+            let schema = BoundSchema::numbered(
                 vec![
                     Field::new("group".to_string(), group_type),
                     Field::new("count".to_string(), LogicalType::BigInt),
@@ -1269,7 +1269,7 @@ mod tests {
     #[derive(Debug, Clone)]
     struct TakeFirst {
         input: usize,
-        output: Schema,
+        output: BoundSchema,
         provided: brew_physical_planner::Properties,
         capabilities: Option<ExecutionCapabilities>,
         finished: Arc<std::sync::atomic::AtomicUsize>,
@@ -1306,7 +1306,7 @@ mod tests {
         fn inputs(&self) -> &[usize] {
             std::slice::from_ref(&self.input)
         }
-        fn schema(&self) -> &Schema {
+        fn schema(&self) -> &BoundSchema {
             &self.output
         }
         fn properties(&self) -> brew_physical_planner::Properties {

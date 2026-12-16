@@ -83,8 +83,7 @@ use crate::scan::source::{
     Series, Summary,
 };
 use crate::scan::system::Metadata;
-use crate::schema::Schema;
-use brew_expr::{ExpressionExecutor, ExpressionState};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::common::key::{Digest, Key, RowMap};
@@ -1595,7 +1594,7 @@ impl<'a> Anchored<'a> {
             }
         }
         let Some(occurrences) = anchored else { return Ok(None) };
-        let schema = Schema::numbered(fields.to_vec(), index);
+        let schema = BoundSchema::numbered(fields.to_vec(), index);
         let Ok(prepared) = ExpressionExecutor::new(plan, keys, &schema) else { return Ok(None) };
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         Ok(Some(Self { rows, types, stored, prepared, occurrences }))
@@ -2351,7 +2350,7 @@ fn stored_summary(
 /// binder decided it returns, and none of that depends on the rows underneath. That is what lets a
 /// summary answer without building the operators below it, which is the whole point: an input that
 /// gets built also gets run.
-fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> {
+fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<BoundSchema> {
     let mut fields = Vec::with_capacity(plan.expr_list(aggregates).len());
     for &reference in plan.expr_list(aggregates) {
         let Some(&AggregateExpr { name, .. }) = plan.expr_as::<AggregateExpr>(reference) else {
@@ -2359,7 +2358,7 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<Schema> 
         };
         fields.push(Field::new(plan.string(name).to_string(), plan.expr_type(reference).clone()));
     }
-    Ok(Schema::numbered(fields, index))
+    Ok(BoundSchema::numbered(fields, index))
 }
 
 type GroupedDistinctIndex<'a> =
@@ -2446,7 +2445,7 @@ struct Segment<'a> {
     /// In the order they run, nearest the source first.
     streams: Vec<Arc<dyn GlobalOperatorState + 'a>>,
     /// What the segment produces as it stands, which changes as streams are added.
-    schema: Schema,
+    schema: BoundSchema,
     /// The pipelines this one cannot start before.
     after: Vec<PipelineRef>,
     /// Whether the source reads a stored table or a file.
@@ -2455,14 +2454,14 @@ struct Segment<'a> {
 
 impl<'a> Segment<'a> {
     /// A segment that is just its source.
-    fn new(source: Arc<dyn GlobalSourceState + 'a>, schema: Schema) -> Self {
+    fn new(source: Arc<dyn GlobalSourceState + 'a>, schema: BoundSchema) -> Self {
         Self { source, streams: Vec::new(), schema, after: Vec::new(), reads: false }
     }
 
     /// A segment reading what a pipeline breaker finalised into.
     fn reading(
         source: Arc<dyn GlobalSourceState + 'a>,
-        schema: Schema,
+        schema: BoundSchema,
         after: PipelineRef,
     ) -> Self {
         Self { source, streams: Vec::new(), schema, after: vec![after], reads: false }
@@ -2475,7 +2474,7 @@ impl<'a> Segment<'a> {
     }
 
     /// Puts a streaming operator on the end, which becomes what the segment produces.
-    fn then(mut self, stream: Arc<dyn GlobalOperatorState + 'a>, schema: Schema) -> Self {
+    fn then(mut self, stream: Arc<dyn GlobalOperatorState + 'a>, schema: BoundSchema) -> Self {
         self.streams.push(stream);
         self.schema = schema;
         self
@@ -2886,7 +2885,7 @@ impl<'a> Building<'a, '_> {
                 };
                 columns.push((at, field.ty.clone()));
             }
-            let schema = Schema::numbered(scanned, parent_index);
+            let schema = BoundSchema::numbered(scanned, parent_index);
             let tests = tests
                 .iter()
                 .map(|&test| ExpressionExecutor::one(plan, test, &schema))
@@ -2903,7 +2902,7 @@ impl<'a> Building<'a, '_> {
                 budget,
             )),
             projected,
-            parent_schema: Schema::numbered(fields, parent_index),
+            parent_schema: BoundSchema::numbered(fields, parent_index),
             keys: oriented,
             tested,
         })

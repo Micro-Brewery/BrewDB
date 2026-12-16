@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 mod predicate;
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::{ColumnBinding, ExprRef};
+use brew_expr::{BoundSchema, ColumnBinding, ExprRef};
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{
     LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
@@ -17,7 +17,7 @@ pub use predicate::ScanPredicate;
 
 use crate::{
     Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,
-    PhysicalRole, PrepareContext, Properties, ScanCursor, Schema, TableReference,
+    PhysicalRole, PrepareContext, Properties, ScanCursor, TableReference,
 };
 
 /// Named argument expressions follow positional ones in deterministic key order.
@@ -54,7 +54,7 @@ pub enum TableScanSource {
 #[derive(Debug, Clone)]
 pub struct TableScan {
     /// Actual fields and column identities in scan output order.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Backing source (catalog table or abstract [`TableScanner`]).
     pub source: TableScanSource,
     /// Bound relation index used by column bindings and the runtime-filter protocol.
@@ -66,7 +66,7 @@ pub struct TableScan {
 impl TableScan {
     /// Creates a physical scan over a catalog table reference.
     #[must_use]
-    pub fn catalog(output: Schema, table: TableReference, index: u32) -> Self {
+    pub fn catalog(output: BoundSchema, table: TableReference, index: u32) -> Self {
         Self {
             output,
             source: TableScanSource::Catalog { table, request: None },
@@ -86,7 +86,7 @@ impl TableScan {
         let bindings = (0..fields.len())
             .map(|col| ColumnBinding::new(table_index, u32::try_from(col).unwrap_or(u32::MAX)))
             .collect();
-        let output = Schema::new(fields, bindings)?;
+        let output = BoundSchema::new(fields, bindings)?;
         Ok(Self {
             output,
             source: TableScanSource::Scanner(source),
@@ -200,7 +200,7 @@ impl PhysicalOperator for TableScan {
         &[]
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 
