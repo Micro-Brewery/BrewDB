@@ -89,7 +89,7 @@ impl<'a> Binder<'a> {
         query: &ast::Query,
         inner: ast::QueryRef,
     ) -> Result<(NodeRef, Scope)> {
-        let (_, described) = self.bind_query(ast, inner)?;
+        let (_, described) = self.bind_query_node(ast, inner)?;
         let fields: Vec<Field> = ["column_name", "column_type", "null", "key", "default", "extra"]
             .iter()
             .map(|name| Field::new(*name, LogicalType::Varchar))
@@ -418,9 +418,9 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         // A parameter of no type in one side takes the type of the column of the other side.
         self.unknowns_kept = true;
-        let (left_node, mut left_scope) = self.bind_query(ast, left)?;
+        let (left_node, mut left_scope) = self.bind_query_node(ast, left)?;
         self.unknowns_kept = true;
-        let (right_node, mut right_scope) = self.bind_query(ast, right)?;
+        let (right_node, mut right_scope) = self.bind_query_node(ast, right)?;
         let mut common = Vec::new();
         if !operator.by_name
             && left_scope.len() == right_scope.len()

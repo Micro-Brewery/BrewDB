@@ -82,23 +82,10 @@ pub fn bind_with(
     parameters: &Parameters,
     session: &Session,
 ) -> Result<Plan> {
-    let query = match ast.statements.as_slice() {
-        [ast::Statement::Query(query)] => *query,
-        [] => return Err(Error::binder("no statement to bind")),
-        // One statement that is not a query is its own answer. Reporting it as a script of several
-        // reads as a count being wrong, and the count is right.
-        [_] => return Err(Error::not_implemented("a statement that is not a query")),
-        _ => return Err(Error::not_implemented("a script of more than one statement")),
-    };
     let bind =
         crate::bind::BindContext::with_snapshot(catalog, session, parameters.functions().cloned());
     let ctx = crate::bind::StatementContext::new(&bind, parameters);
-    let mut binder = Binder::new(&ctx);
-    let (root, _) = binder.bind_query(ast, query)?;
-    let mut plan = binder.into_plan();
-    plan.set_root(root);
-    plan.validate()?;
-    Ok(plan)
+    Binder::bind_query(&ctx, ast)
 }
 
 /// Records on `plan` what the stored table bound at `index` knows about its rows, which is what the
@@ -438,9 +425,10 @@ enum Side {
 /// The expressions of a select list, the name of each and the table column of each.
 type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 
-/// The state one binding run carries.
+/// Binds SQL statements and queries against a [`crate::bind::StatementContext`].
+/// Each query owns its plan and scopes. Recursive queries bind into that same plan.
 #[derive(Debug)]
-pub(crate) struct Binder<'a> {
+pub struct Binder<'a> {
     pub(super) context: crate::bind::statement::StatementContext<'a>,
     /// Only a disposable plan can omit Parquet statistics. EXPLAIN and nested
     /// expressions need the complete file metadata even during a mirror probe.
@@ -852,7 +840,7 @@ impl<'a> Binder<'a> {
 
     // ---------------------------------------------------------------- queries
 
-    pub(crate) fn bind_query(
+    pub(crate) fn bind_query_node(
         &mut self,
         ast: &Ast,
         query: ast::QueryRef,
@@ -946,7 +934,7 @@ impl<'a> Binder<'a> {
                 bound?;
                 continue;
             }
-            let (_, mut scope) = self.bind_query(ast, defined.query)?;
+            let (_, mut scope) = self.bind_query_node(ast, defined.query)?;
             let name = ast.string(defined.name);
             self.declare_columns(ast, defined.columns, name, Some(defined.span), &mut scope)?;
         }
@@ -1005,7 +993,7 @@ impl<'a> Binder<'a> {
         let (node, mut scope) = if held.dml.is_some() {
             self.bind_written(index, &name)?
         } else {
-            self.bind_query(ast, held.query)?
+            self.bind_query_node(ast, held.query)?
         };
         self.declare_columns(ast, held.columns, &name, ast.defined_at(index), &mut scope)?;
         let table = self.fresh_index();
@@ -1127,7 +1115,7 @@ impl<'a> Binder<'a> {
             Some(cycle) => Some(self.cycle_mark(ast, &cycle)?),
             None => None,
         };
-        let (anchor, mut scope) = self.bind_query(ast, left)?;
+        let (anchor, mut scope) = self.bind_query_node(ast, left)?;
         self.declare_columns(ast, held.columns, &name, ast.defined_at(index), &mut scope)?;
         let fields = scope.fields();
         let width = fields.len();
@@ -1181,7 +1169,7 @@ impl<'a> Binder<'a> {
             self.passing = Some(self.passing(ast, index, (left, right), width, added)?);
         }
         self.recursing.push(index);
-        let bound = self.bind_query(ast, right);
+        let bound = self.bind_query_node(ast, right);
         self.recursing.pop();
         let passed = self.passing.take().map_or(0, |passing| passing.len());
         let (recursive, other) = bound?;

@@ -665,7 +665,7 @@ impl Binder<'_> {
             return Err(Error::internal(format!("the body of {called}")));
         };
         let depth = deeper()?;
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         DEPTH.set(depth);
         let (node, mut scope) = bound?;
         let label = if alias == NONE { called } else { ast.string(alias).to_string() };

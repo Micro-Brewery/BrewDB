@@ -86,7 +86,7 @@ impl Binder<'_> {
         // What the text binds to is placed where the call was written, since the text is not what
         // the user wrote and a caret into it would point at the wrong words.
         let outer = self.pinned_span.replace(self.current_span);
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         self.pinned_span = outer;
         let (node, mut scope) = bound?;
         let label = if alias == NONE {

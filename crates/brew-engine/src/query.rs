@@ -376,7 +376,8 @@ impl Shared {
                 return Ok(Bound::Query(plan));
             }
             let bind = self.bind_context(&state, &session).with_outlined(outlined);
-            brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
+            let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+            brew_logical_planner::Binder::bind_statement(&ctx, stmt)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {
@@ -681,8 +682,9 @@ impl Shared {
             session.semantics().identifier_case(),
         )?;
         let bind = self.bind_context(&state, &session);
-        let mut plan = brew_logical_planner::StatementBinder::new(&bind)
-            .bind_query(&parsed.ast, &Parameters::new())?;
+        let parameters = Parameters::new();
+        let ctx = brew_logical_planner::StatementContext::new(&bind, &parameters);
+        let mut plan = brew_logical_planner::Binder::bind_query(&ctx, &parsed.ast)?;
         brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
         Ok(plan)
     }

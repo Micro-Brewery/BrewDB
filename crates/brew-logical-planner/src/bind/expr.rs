@@ -469,7 +469,7 @@ impl Binder<'_> {
 
         self.outer_scopes.push(outer_scope.clone());
         self.correlations.push(Vec::new());
-        let bound = self.bind_query(ast, query);
+        let bound = self.bind_query_node(ast, query);
         let read = self.correlations.pop().expect("correlation frame");
         self.outer_scopes.pop();
         let mut correlations = Vec::new();

@@ -1,25 +1,19 @@
-//! Reusable binding dependencies and the statement binder entry point.
+//! Catalog, session and extensions shared by SQL statements.
 
 use std::sync::Arc;
 
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::session::IdentifierCase;
-use brew_common::{Error, Result, Session};
+use brew_common::{Result, Session};
 use brew_functions::common::FunctionView;
 use brew_functions::table::ReplacementScan;
-use brew_parser::ast::{self, Ast};
+use brew_parser::ast::Ast;
 use brew_parser::dialect::{ParseMode, SqlDialect};
-use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
+use brew_parser::statement::ScopedStatementDispatcher;
 use brew_storage::engine::TableStorage;
 
-use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
-use crate::bind::parameters::Parameters;
-use crate::bind::statement::{
-    BindDispatchContext, Bound, StatementContext, bind_statement_with_visitor,
-    default_statement_dispatcher,
-};
-use crate::plan::Plan;
+use crate::bind::statement::{BindDispatchContext, Bound, default_statement_dispatcher};
 
 #[cfg(test)]
 fn ensure_test_defaults() {
@@ -133,7 +127,7 @@ impl<'a> BindContext<'a> {
         self
     }
 
-    /// Overrides the statement dispatcher used to bind open [`SqlStatement`] values.
+    /// Overrides the statement dispatcher used to bind open [`brew_parser::statement::SqlStatement`] values.
     #[must_use]
     pub fn with_dispatcher(
         mut self,
@@ -181,7 +175,9 @@ impl<'a> BindContext<'a> {
         self.dialect.unwrap_or_else(|| default_dialect())
     }
 
-    fn statement_dispatcher(&self) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
+    pub(super) fn statement_dispatcher(
+        &self,
+    ) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
         self.dispatcher.unwrap_or_else(|| default_statement_dispatcher())
     }
 
@@ -191,75 +187,5 @@ impl<'a> BindContext<'a> {
 
     pub(super) fn table_storage(&self, name: &QualifiedName) -> Option<&dyn TableStorage> {
         self.table_lookup?.lookup(name)
-    }
-}
-
-/// Unified binder facade operating strictly against a [`BindContext`].
-#[derive(Debug, Clone, Copy)]
-pub struct StatementBinder<'a> {
-    context: &'a BindContext<'a>,
-}
-
-impl<'a> StatementBinder<'a> {
-    /// Creates a statement binder over `context`.
-    #[must_use]
-    pub fn new(context: &'a BindContext<'a>) -> Self {
-        Self { context }
-    }
-
-    /// Returns the underlying bind environment.
-    #[must_use]
-    pub fn context(&self) -> &'a BindContext<'a> {
-        self.context
-    }
-
-    /// Binds one open [`SqlStatement`] through the context's statement dispatcher.
-    ///
-    /// # Errors
-    ///
-    /// Returns any binding error or `NotImplemented` if no statement handler is registered.
-    pub fn bind_statement(
-        &self,
-        stmt: &dyn SqlStatement,
-        parameters: &Parameters,
-    ) -> Result<Bound> {
-        let mut ctx = StatementContext::new(self.context, parameters);
-        bind_statement_with_visitor(stmt, &mut ctx, Some(self.context.statement_dispatcher()))
-    }
-
-    /// Parses one SQL statement using the context's [`SqlDialect`] and binds it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a parse error if SQL parsing fails, a binder error if the script is empty, or
-    /// `NotImplemented` if more than one statement is present.
-    pub fn bind_sql(&self, sql: &str, parameters: &Parameters) -> Result<Bound> {
-        let parsed = self.context.dialect().parse_statements(sql, ParseMode::Strict)?;
-        match parsed.statements.as_slice() {
-            [] => Err(Error::binder("no statement to bind")),
-            [only] => self.bind_statement(only.as_ref(), parameters),
-            _ => Err(Error::not_implemented("a script of more than one statement")),
-        }
-    }
-
-    /// Binds a single query [`Ast`] directly into a validated logical [`Plan`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a binder error if `ast` is not a single query or if binding/validation fails.
-    pub fn bind_query(&self, ast: &Ast, parameters: &Parameters) -> Result<Plan> {
-        let query = match ast.statements.as_slice() {
-            [ast::Statement::Query(query)] => *query,
-            [] => return Err(Error::binder("no statement to bind")),
-            [_] => return Err(Error::not_implemented("a statement that is not a query")),
-            _ => return Err(Error::not_implemented("a script of more than one statement")),
-        };
-        let ctx = StatementContext::new(self.context, parameters);
-        let mut binder = Binder::for_query(&ctx);
-        let (root, _) = binder.bind_query(ast, query)?;
-        let mut plan = binder.into_plan();
-        plan.set_root(root);
-        plan.validate()?;
-        Ok(plan)
     }
 }

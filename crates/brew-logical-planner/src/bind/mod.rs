@@ -60,7 +60,7 @@ mod value_source;
 mod vector_types;
 mod windoworder;
 
-pub use binder::{bind, bind_sql, bind_sql_with, bind_with, missing_relation};
+pub use binder::{Binder, bind, bind_sql, bind_sql_with, bind_with, missing_relation};
 pub use collation::check_collation;
 pub use context::{is_session_word, micros_now};
 pub use copy::CopyTo;
@@ -68,7 +68,7 @@ pub use expr_dispatcher::{
     ExprBindContext, ExprBinderDispatcher, ExprBinderRule, default_expr_dispatcher,
     new_expr_dispatcher,
 };
-pub use host::{BindContext, StatementBinder, default_dialect};
+pub use host::{BindContext, default_dialect};
 pub use kept::Kept;
 pub use macros::kept_macro;
 pub use parameters::{Capture, Caught, Described, Parameters, Placeholders, Written};

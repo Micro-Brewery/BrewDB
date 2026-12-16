@@ -88,7 +88,7 @@ impl Binder<'_> {
             return Err(Error::internal("the query a pivot stands for"));
         };
         self.pivot_sources.push((held, node, scope));
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         self.pivot_sources.pop();
         let (node, mut scope) = bound?;
         scope.relabel(&label);

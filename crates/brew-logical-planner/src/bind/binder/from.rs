@@ -177,7 +177,7 @@ impl<'a> Binder<'a> {
                 bound
             }
             ast::Source::Subquery { query, alias, columns } => {
-                let (node, mut scope) = self.bind_query(ast, query)?;
+                let (node, mut scope) = self.bind_query_node(ast, query)?;
                 let label = if alias == NONE {
                     "unnamed_subquery".to_string()
                 } else {
@@ -694,7 +694,7 @@ impl<'a> Binder<'a> {
             _ => return Err(Error::binder(format!("view \"{}\" is not a query", name.table))),
         };
         self.expanding.push(full);
-        let bound = self.bind_query(&body, query);
+        let bound = self.bind_query_node(&body, query);
         self.expanding.pop();
         let (node, mut scope) = bound?;
 

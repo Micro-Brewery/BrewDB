@@ -84,7 +84,8 @@ impl Shared {
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
         let bind = self.bind_context(state, session);
-        brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
+        let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+        brew_logical_planner::Binder::bind_statement(&ctx, stmt)
     }
 
     /// A handle on a new database, speaking for its first connection.

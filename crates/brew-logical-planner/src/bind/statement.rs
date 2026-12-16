@@ -523,7 +523,7 @@ fn returning(
     }
     let mut binder = Binder::new(ctx);
     binder.unnumbered = !rowid;
-    let (root, scope) = binder.bind_query(ast, query)?;
+    let (root, scope) = binder.bind_query_node(ast, query)?;
     if let Some(placeholders) = parameters.placeholders() {
         placeholders.answer(scope.fields());
         placeholders.answer_origins(scope.origins());
@@ -729,7 +729,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 return Ok(Bound::Call(call));
             }
             let mut binder = Binder::for_query(ctx);
-            let (root, scope) = binder.bind_query(ast, query)?;
+            let (root, scope) = binder.bind_query_node(ast, query)?;
             if let Some(placeholders) = ctx.parameters.placeholders() {
                 placeholders.answer(scope.fields());
                 placeholders.answer_origins(scope.origins());
@@ -872,7 +872,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 };
                 if written.query != NONE {
                     let mut binder = Binder::new(ctx);
-                    let (root, scope) = binder.bind_query(ast, written.query)?;
+                    let (root, scope) = binder.bind_query_node(ast, written.query)?;
                     if scope.columns.len() != 1 {
                         return Err(Error::binder("The query must return a single column"));
                     }
@@ -968,7 +968,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 ctx
             };
             let mut binder = Binder::new(inner_ctx);
-            let (inner_root, _) = binder.bind_query(ast, stmt.query)?;
+            let (inner_root, _) = binder.bind_query_node(ast, stmt.query)?;
             let postgres = match ctx.bind.session.semantics().explain_output() {
                 ExplainOutput::Pin => None,
                 ExplainOutput::Postgres => {
@@ -1002,7 +1002,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let ast = &stmt.ast;
             let copy = &ast.copies[stmt.copy_to as usize];
             let mut binder = Binder::new(ctx);
-            let (root, scope) = binder.bind_query(ast, copy.query)?;
+            let (root, scope) = binder.bind_query_node(ast, copy.query)?;
             let plan = finish(binder, root)?;
             let schema: Vec<_> = scope
                 .columns
@@ -1072,14 +1072,46 @@ pub fn default_statement_dispatcher()
     DISPATCHER.get_or_init(new_statement_dispatcher)
 }
 
-/// Binds an open [`SqlStatement`] via [`StatementVisitor`], consulting `extensions` for custom
-/// statements or overrides.
-pub(crate) fn bind_statement_with_visitor(
-    stmt: &dyn SqlStatement,
-    ctx: &mut StatementContext<'_>,
-    extensions: Option<&ScopedStatementDispatcher<BindDispatchContext, Bound>>,
-) -> Result<Bound> {
-    StatementBindVisitor::run(stmt, ctx, extensions)
+impl Binder<'_> {
+    /// Parse and bind one statement with the selected dialect and extensions.
+    ///
+    /// # Errors
+    /// Returns a parse or binding error, including empty or multi-statement input.
+    pub fn bind_sql(ctx: &StatementContext<'_>, sql: &str) -> Result<Bound> {
+        let parsed =
+            ctx.bind.dialect().parse_statements(sql, brew_parser::dialect::ParseMode::Strict)?;
+        match parsed.statements.as_slice() {
+            [] => Err(Error::binder("no statement to bind")),
+            [only] => Self::bind_statement(ctx, only.as_ref()),
+            _ => Err(Error::not_implemented("a script of more than one statement")),
+        }
+    }
+
+    /// Bind an open statement, consulting registered handlers before built-in visitors.
+    ///
+    /// # Errors
+    /// Returns a binding error or `NotImplemented` for an unregistered statement.
+    pub fn bind_statement(ctx: &StatementContext<'_>, stmt: &dyn SqlStatement) -> Result<Bound> {
+        // Scoped handlers can change their local options without affecting the caller.
+        let mut local = *ctx;
+        StatementBindVisitor::run(stmt, &mut local, Some(ctx.bind.statement_dispatcher()))
+    }
+
+    /// Bind a single query into a complete, validated logical plan.
+    ///
+    /// # Errors
+    /// Returns an error for non-query input or a failure during binding or validation.
+    pub fn bind_query(ctx: &StatementContext<'_>, ast: &Ast) -> Result<Plan> {
+        let query = match ast.statements.as_slice() {
+            [ast::Statement::Query(query)] => *query,
+            [] => return Err(Error::binder("no statement to bind")),
+            [_] => return Err(Error::not_implemented("a statement that is not a query")),
+            _ => return Err(Error::not_implemented("a script of more than one statement")),
+        };
+        let mut binder = Binder::for_query(ctx);
+        let (root, _) = binder.bind_query_node(ast, query)?;
+        finish(binder, root)
+    }
 }
 
 /// Binds an open [`SqlStatement`] through [`StatementVisitor`].
@@ -1140,10 +1172,10 @@ pub fn bind_sql_statement_with_dispatcher(
     outlined: bool,
     dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
 ) -> Result<Bound> {
-    let bind =
-        BindContext::with_snapshot(catalog, session, Some(functions)).with_outlined(outlined);
-    let mut ctx = StatementContext::new(&bind, parameters);
-    bind_statement_with_visitor(stmt, &mut ctx, Some(dispatcher))
+    let bind = BindContext::with_snapshot(catalog, session, Some(functions))
+        .with_outlined(outlined)
+        .with_dispatcher(dispatcher);
+    Binder::bind_statement(&StatementContext::new(&bind, parameters), stmt)
 }
 
 fn bind_one_context(ast: &Ast, ctx: &mut StatementContext<'_>) -> Result<Bound> {
@@ -1153,7 +1185,7 @@ fn bind_one_context(ast: &Ast, ctx: &mut StatementContext<'_>) -> Result<Bound> 
         _ => return Err(Error::not_implemented("a script of more than one statement")),
     }
     let stmts = from_ast(ast.clone());
-    bind_statement_with_visitor(stmts[0].as_ref(), ctx, None)
+    StatementBindVisitor::run(stmts[0].as_ref(), ctx, None)
 }
 
 /// Parses and binds one statement, which is the whole front end in one call.
@@ -1341,7 +1373,7 @@ fn create_table(
         (columns, None)
     } else {
         let mut binder = Binder::new(ctx);
-        let (root, scope) = binder.bind_query(ast, written.query)?;
+        let (root, scope) = binder.bind_query_node(ast, written.query)?;
         if defs.len() > scope.len() {
             // DuckDB's sentence, typo and all. A column list shorter than the query is fine and
             // renames a prefix, so only this direction is an error.
@@ -2644,7 +2676,7 @@ fn create_view(ast: &Ast, ctx: &StatementContext<'_>, index: ast::CreateViewRef)
     // The plan is thrown away and the columns are all that is kept, so a file is read for its
     // columns and nothing else.
     binder.outlined = true;
-    let (_, mut scope) = binder.bind_query(ast, written.query)?;
+    let (_, mut scope) = binder.bind_query_node(ast, written.query)?;
     if aliases.len() > scope.len() {
         return Err(Error::binder("More VIEW aliases than columns in query result"));
     }
@@ -3313,7 +3345,7 @@ fn insert(ast: &Ast, ctx: &StatementContext<'_>, index: ast::InsertRef) -> Resul
             binder.copy_into = Some(targets.iter().map(|&at| fields[at].clone()).collect());
         }
         binder.unknowns_kept = binder.insert_inputs.is_none();
-        let bound = binder.bind_query(ast, written.source)?;
+        let bound = binder.bind_query_node(ast, written.source)?;
         binder.copy_reader = None;
         binder.copy_into = None;
         bound
@@ -3812,7 +3844,7 @@ fn bind_conflict(
             let mut binder = Binder::new(ctx);
             binder.upsert = true;
             binder.default_as_null = defaulted.contains(&true);
-            let (root, scope) = binder.bind_query(ast, query)?;
+            let (root, scope) = binder.bind_query_node(ast, query)?;
             binder.default_as_null = false;
             // Each value is cast to its column's type here, so the write only has to place it,
             // and the condition is cast to a boolean, so the write only has to test it. A value
@@ -4048,7 +4080,7 @@ fn change(
     let mut binder = Binder::new(ctx);
     binder.default_as_null = defaulted.contains(&true);
     binder.unknowns_kept = true;
-    let (root, scope) = binder.bind_query(ast, written.source)?;
+    let (root, scope) = binder.bind_query_node(ast, written.source)?;
     binder.default_as_null = false;
     let width = fields.len();
     if scope.len() != width + 1 + targets.len() {

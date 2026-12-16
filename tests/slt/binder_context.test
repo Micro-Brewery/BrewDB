@@ -1,0 +1,50 @@
+# name: slt/binder_context.test
+# description: Prepared parameters and nested queries share the current namespace
+# group: [binder]
+
+statement ok
+CREATE SCHEMA reports;
+
+statement ok
+CREATE TABLE items (id INTEGER);
+
+statement ok
+INSERT INTO items VALUES (100);
+
+statement ok
+CREATE TABLE reports.items (id INTEGER);
+
+statement ok
+INSERT INTO reports.items VALUES (1), (2);
+
+statement ok
+SET search_path = 'reports';
+
+statement ok
+PREPARE picked AS SELECT id FROM items WHERE id > ? ORDER BY id;
+
+query I
+EXECUTE picked(1);
+----
+2
+
+query I
+EXECUTE picked(0);
+----
+1
+2
+
+query II
+WITH chosen AS (SELECT id FROM items)
+SELECT id, (SELECT max(id) FROM main.items) FROM chosen ORDER BY id;
+----
+1	100
+2	100
+
+statement ok
+SET search_path = 'main';
+
+query I
+SELECT id FROM items;
+----
+100

@@ -684,7 +684,8 @@ impl Shared {
                 return Ok(Bound::Query(plan));
             }
             let bind = self.bind_context(&state, &session).with_outlined(outlined);
-            brew_logical_planner::StatementBinder::new(&bind).bind_statement(stmt, parameters)
+            let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+            brew_logical_planner::Binder::bind_statement(&ctx, stmt)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {

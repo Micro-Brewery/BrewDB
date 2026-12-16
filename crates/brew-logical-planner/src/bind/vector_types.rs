@@ -59,7 +59,7 @@ impl Binder<'_> {
             return Err(Error::internal("the text of test_vector_types is not one query"));
         };
         let outer = self.pinned_span.replace(self.current_span);
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         self.pinned_span = outer;
         let (input, below) = bound?;
         // The text gives an empty list or a null map whatever type comes out of it, so every column
