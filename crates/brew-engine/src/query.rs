@@ -175,6 +175,12 @@ impl Shared {
         if is_explain(plan) {
             return run(sql, plan, state, cancel, under);
         }
+        cancel.record_reads(
+            plan,
+            &state.catalog,
+            under.session,
+            brew_physical_planner::planner::ReadPurpose::Query,
+        );
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
         if self.config_snapshot().engine == COMPILED_ENGINE {
@@ -199,7 +205,7 @@ impl Shared {
                 Err(refusal) => self.refused(sql, &refusal),
             }
         }
-        run(sql, plan, state, cancel, under)
+        crate::execution::run_recorded(sql, plan, state, cancel, under)
     }
 }
 

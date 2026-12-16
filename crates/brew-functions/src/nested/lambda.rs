@@ -1,30 +1,9 @@
 //! Collection semantics of transform/filter/reduce/invoke over a prepared batch body.
 use crate::common::{cast, is_true};
 use brew_common::{Error, LogicalType, Result, Value};
+pub use brew_expr::executor::LambdaKind as Kind;
 use brew_expr::function::LambdaFunction;
 use brew_vector::{Buffer, Chunk, Data, VECTOR_SIZE, Validity, Vector};
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    /// The answers are the new elements.
-    Transform,
-    /// The answers say which elements stay.
-    Filter,
-    /// The answer is the next step's accumulator, and the last one is the result.
-    Reduce,
-    /// The answers are the answer, a row each.
-    Invoke,
-}
-impl Kind {
-    pub fn of(name: &str) -> Option<Self> {
-        Some(match name {
-            "list_transform" => Self::Transform,
-            "list_filter" => Self::Filter,
-            "list_reduce" => Self::Reduce,
-            "invoke" => Self::Invoke,
-            _ => return None,
-        })
-    }
-}
 /// Immutable types/captures selected by the binder/backend; no plan, schema object or AST is held.
 #[derive(Debug)]
 pub struct Lambda {

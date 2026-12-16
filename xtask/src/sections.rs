@@ -20,7 +20,7 @@
 //! The data. TPC-H at any scale worth running is gigabytes and the repository holds none of it, for
 //! the same reason `crates/brew/testdata/clickbench.sql` has no `hits.parquet` beside it at the
 //! size that matters. So this is the command that produces the table, pointed at a directory
-//! somebody generated, and `crates/brew/src/tests.rs` holds the committed version of the same
+//! somebody generated, and `crates/brew/tests/sql.rs` holds the committed version of the same
 //! comparison over a parent small enough to live in a test.
 //!
 //! # What it reports and why the second column is the point
@@ -42,7 +42,7 @@
 //! a differential at a small scale factor useless, because the two runs are then the same run.
 //!
 //! So the second argument is `graph_cache_bytes`, which is what the end to end test in
-//! `crates/brew/src/tests.rs` already uses for the same reason: it asks about the other side of the
+//! `crates/brew/tests/sql.rs` already uses for the same reason: it asks about the other side of the
 //! crossover without generating a parent that really does not fit. Passing a small number turns
 //! every eligible join into a link join and makes a scale factor somebody can generate in a minute
 //! say something about correctness. It does not make the timings mean anything, and they are not

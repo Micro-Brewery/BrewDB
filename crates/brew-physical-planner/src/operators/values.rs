@@ -5,9 +5,9 @@ use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical `VALUES` leaf source producing evaluated expression rows.
 #[derive(Debug, Clone)]
@@ -21,7 +21,7 @@ pub struct Values {
     /// Flattened cell expression roots in row-major order.
     pub exprs: Vec<ExprRef>,
     /// Output layout with column bindings.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Finite-output proof.
     pub provided: Properties,
 }
@@ -33,7 +33,7 @@ impl Values {
         cancel: &brew_common::Cancel,
     ) -> Result<crate::OperatorStates<'q>> {
         let one = Chunk::with_rows(Vec::new(), 1)?;
-        let source = Schema::empty();
+        let source = BoundSchema::empty();
         let types = self.output.types();
         let zone = ctx.session.session_time_zone();
         let rows = self.rows.len as usize;
@@ -103,7 +103,7 @@ impl PhysicalOperator for Values {
         &[]
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

@@ -1,6 +1,7 @@
 //! Terminal write planning for both query and in-memory inputs.
-use crate::{Insert, PhysicalOperator, Schema};
+use crate::{Insert, PhysicalOperator};
 use brew_common::{Error, Result};
+use brew_expr::BoundSchema;
 use std::sync::Arc;
 
 pub(super) fn plan_insert(
@@ -13,6 +14,6 @@ pub(super) fn plan_insert(
     Ok(Arc::new(Insert {
         input: *input,
         target: op.target.clone(),
-        output: Schema::numbered(op.output.to_vec(), op.index),
+        output: BoundSchema::numbered(op.output.to_vec(), op.index),
     }))
 }

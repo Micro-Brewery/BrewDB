@@ -48,7 +48,7 @@ mod writes;
 pub use coordinator::{Access, Coordinator, Manager};
 pub use mutation::{Mutation, PendingAppend, TableAppend};
 pub use registry::Marks;
-pub use serial::{ReadPredicate, Reads};
+pub use serial::{ReadScope, ReadSet, ReadSetEntry, ReadStep};
 
 use brew_catalog::{Catalog, QualifiedName, TableMeta};
 use brew_common::Result;

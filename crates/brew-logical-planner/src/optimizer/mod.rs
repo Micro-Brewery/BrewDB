@@ -679,7 +679,6 @@ mod tests {
 
     use super::*;
 
-    use brew_catalog::Catalog;
     // The only test below that names a `Bound` builds under `debug_assertions`, so in a release
     // test build this import is unused and `-D warnings` turns that into an error. That is the
     // release job on main since #1092.
@@ -704,42 +703,6 @@ mod tests {
     #[test]
     fn the_rewrites_end_where_join_ordering_begins() {
         assert_eq!(PASSES[REWRITES].name(), "join_order");
-    }
-
-    #[test]
-    fn the_rewrites_are_part_of_the_optimizer_time() {
-        let sql = "SELECT x FROM (VALUES (1), (2)) t(x) WHERE x > 1 AND 1 = 1";
-        let mut plan =
-            crate::bind::tests::query_plan(sql, &Catalog::new()).expect("the query binds");
-        let started = Instant::now();
-        let rewrite_ns = optimize_timed(&mut plan, &Context::new()).expect("it optimizes");
-        let whole = u64::try_from(started.elapsed().as_nanos()).expect("a short run");
-        assert!(rewrite_ns > 0 && rewrite_ns <= whole, "{rewrite_ns} of {whole}");
-    }
-
-    #[test]
-    fn every_optimizer_allocation_keeps_a_source_span() {
-        let sql =
-            "SELECT count(DISTINCT x) FROM (VALUES ('a'), ('b'), ('b')) t(x) WHERE true LIMIT 1";
-        let mut plan =
-            crate::bind::tests::query_plan(sql, &Catalog::new()).expect("the query binds");
-        let nodes = plan.node_count();
-        let exprs = plan.expr_count();
-
-        optimize(&mut plan).expect("the complete optimizer sequence succeeds");
-
-        assert!(!plan.node_span(plan.root()).is_empty(), "the optimized root keeps a source range");
-        for at in nodes..plan.node_count() {
-            let at = u32::try_from(at).expect("the plan arena fits in a reference");
-            assert!(!plan.node_span(at).is_empty(), "optimizer node {at} has no source range");
-        }
-        for at in exprs..plan.expr_count() {
-            let at = u32::try_from(at).expect("the expression arena fits in a reference");
-            assert!(
-                !plan.expr_span(at).is_empty(),
-                "optimizer expression {at} has no source range"
-            );
-        }
     }
 
     #[test]

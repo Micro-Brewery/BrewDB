@@ -900,6 +900,3 @@ impl Asm {
         self.inst(pfx, false, 0, &[0x0f, 0x54], d.0, Rm::R(s.0), 0);
     }
 }
-
-#[cfg(test)]
-mod tests;

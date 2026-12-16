@@ -7,17 +7,12 @@ use brew_common::metrics::{Counters, thread_cpu_ns};
 use brew_common::{Cancel, Cause, ErrorCode, LogicalType, Value, slow};
 use brew_vector::{Chunk, Vector};
 
-use crate::GlobalSourceState;
-use crate::Morsel;
-use crate::Pool;
-use crate::parallel::run_parallel;
-use crate::pipeline::Pipeline;
-use crate::root::{root, root_in_order};
-use crate::serial::run_serial;
-use crate::watch::Watched;
-use crate::{Blocked, BlockedReason, BufferId, IoToken, PipelineId, Progress};
-use crate::{GlobalOperatorState, GlobalSinkState, OperatorState};
-use crate::{Sink, Stream};
+use brew_pipeline::{
+    Blocked, BlockedReason, BufferId, Executor, GlobalOperatorState, GlobalSinkState,
+    GlobalSourceState, IoToken, Lease, Morsel, OperatorState, Pipeline, PipelineId, Pool, Progress,
+    Sink, Stream, Watched, root, root_in_order, run_parallel, run_serial, watch_source,
+    watch_stream,
+};
 
 /// A source over a list of integers, handing out one morsel per group of `per_morsel` values and
 /// reading them out `per_chunk` at a time, so that the repeated read of one morsel is exercised
@@ -137,7 +132,7 @@ impl Stream for Prepares {
 
     fn local(&self) {}
 
-    fn prepare(&self, threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn prepare(&self, threads: &Lease<'_>) -> brew_common::Result<()> {
         self.0.prepared.fetch_add(1, Ordering::Relaxed);
         self.0.offered.store(threads.degree(), Ordering::Relaxed);
         Ok(())
@@ -246,7 +241,7 @@ impl Sink for Total {
         Ok(())
     }
 
-    fn finalize(&self, _threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, _threads: &Lease<'_>) -> brew_common::Result<()> {
         self.finalizes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -278,7 +273,7 @@ impl Sink for WideFinish {
         Ok(())
     }
 
-    fn finalize(&self, threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, threads: &Lease<'_>) -> brew_common::Result<()> {
         self.finished_on.store(threads.degree(), Ordering::Relaxed);
         Ok(())
     }
@@ -562,7 +557,7 @@ impl Sink for Sizes {
         Ok(())
     }
 
-    fn finalize(&self, _threads: &crate::Lease<'_>) -> brew_common::Result<()> {
+    fn finalize(&self, _threads: &Lease<'_>) -> brew_common::Result<()> {
         Ok(())
     }
 
@@ -682,7 +677,7 @@ fn an_ordered_root_puts_the_morsels_back_the_way_the_source_cut_them() {
     sink.sink_state(&numbers(&[10]), &mut first).unwrap();
     sink.sink_state(&numbers(&[20]), &mut first).unwrap();
     sink.combine_state(first).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![10, 20, 30, 40]);
 }
@@ -708,7 +703,7 @@ fn an_ordered_root_waits_for_a_morsel_that_was_taken_but_not_registered() {
     sink.combine_state(first).unwrap();
     sink.sink_state(&numbers(&[30]), &mut later).unwrap();
     sink.combine_state(later).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![10, 20, 30]);
 }
@@ -730,7 +725,7 @@ fn a_plain_root_hands_chunks_on_in_the_order_they_arrive() {
     sink.combine_state(second).unwrap();
     sink.sink_state(&numbers(&[10, 20]), &mut first).unwrap();
     sink.combine_state(first).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![30, 40, 10, 20]);
 }
@@ -806,7 +801,7 @@ fn the_earliest_morsel_is_never_told_to_wait_for_the_ones_behind_it() {
     // Morsel one is the earliest being read now, so the chunk it was told to wait with goes through.
     assert_eq!(sink.sink_state(&numbers(&[40]), &mut second).unwrap(), Progress::More);
     sink.combine_state(second).unwrap();
-    sink.finalize_state(&crate::Lease::alone()).unwrap();
+    sink.finalize_state(&Lease::alone()).unwrap();
 
     assert_eq!(rows(&reader.drain().unwrap()), vec![30, 40]);
 }
@@ -909,8 +904,8 @@ fn a_stream_asked_again_is_not_charged_for_the_chunk_it_is_resumed_with() {
         let (source, stream): (Arc<dyn GlobalSourceState>, Arc<dyn GlobalOperatorState>) = if erased
         {
             (
-                crate::watch_source(Arc::new(source), Arc::clone(&scan)),
-                crate::watch_stream(Arc::new(stream), Arc::clone(&repeats)),
+                watch_source(Arc::new(source), Arc::clone(&scan)),
+                watch_stream(Arc::new(stream), Arc::clone(&repeats)),
             )
         } else {
             (
@@ -1170,7 +1165,7 @@ fn a_pool_of_one_lends_one_however_many_are_asked_for() {
 
 #[test]
 fn a_lease_of_nobody_runs_the_caller_and_starts_nothing() {
-    let alone = crate::Lease::alone();
+    let alone = Lease::alone();
     assert_eq!(alone.degree(), 1, "a caller with no pool to ask is still a thread");
     let ran = AtomicUsize::new(0);
     let (mine, panicked) = alone.scatter(
@@ -1503,7 +1498,7 @@ fn the_executor_runs_dependencies_on_an_existing_lease() {
             .after(PipelineId(0)),
     ];
     let report = brew_common::metrics::Report::new();
-    let executor = crate::Executor::new(pipelines, vec![report.driving(0), report.driving(1)])
+    let executor = Executor::new(pipelines, vec![report.driving(0), report.driving(1)])
         .expect("the dependency precedes its consumer");
     let pool = Pool::new(2);
     let lease = pool.lease_all(2);
@@ -1521,7 +1516,7 @@ fn the_executor_rejects_a_dependency_that_cannot_have_finished() {
     let report = brew_common::metrics::Report::new();
     let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), Arc::new(Total::default()))
         .after(PipelineId(3));
-    let error = crate::Executor::new(vec![built], vec![report.driving(0)]).unwrap_err();
+    let error = Executor::new(vec![built], vec![report.driving(0)]).unwrap_err();
     assert!(error.message().contains("did not put before it"));
 }
 
@@ -1536,8 +1531,7 @@ fn a_failed_pipeline_prevents_the_executor_from_starting_its_successor() {
     let next =
         Pipeline::new(PipelineId(1), never_read.clone(), next_sink.clone()).after(PipelineId(0));
     let executor =
-        crate::Executor::new(vec![first, next], vec![report.driving(0), report.driving(1)])
-            .unwrap();
+        Executor::new(vec![first, next], vec![report.driving(0), report.driving(1)]).unwrap();
     let error = executor.run(&Cancel::new(), &Pool::new(2)).unwrap_err();
     assert_eq!(error.message(), "this operator always gives up");
     assert_eq!(never_read.reads.load(Ordering::Relaxed), 0);

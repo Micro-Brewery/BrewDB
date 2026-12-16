@@ -1,6 +1,6 @@
 //! Legacy LIMIT execution; migrated to its physical operator in R20E.
-use crate::{Prepared, Scratch};
 use brew_common::{Result, Session, Value};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_functions::common::row_count;
 use brew_pipeline::Progress;
 use brew_pipeline::Stream;
@@ -30,7 +30,7 @@ pub(crate) struct LimitStream {
     offset: Edge,
     /// The keys of the `ORDER BY` for `WITH TIES`, and `None` for any other limit. No keys at all
     /// is an `ORDER BY` of constants, where every row ties.
-    ties: Option<Prepared>,
+    ties: Option<ExpressionExecutor>,
     /// A negative end gives the error of PostgreSQL.
     postgres: bool,
 }
@@ -43,7 +43,7 @@ pub(crate) enum Edge {
     /// A number the binder worked out.
     Rows(u64),
     /// An expression over the input, holding the number in every row.
-    Read(Box<Prepared>),
+    Read(Box<ExpressionExecutor>),
 }
 
 /// How much of the limit one instance has used up, and what the limit turned out to be.
@@ -54,11 +54,11 @@ pub(crate) struct Taken {
     /// The count and the offset, once the first chunk has been looked at. `None` until then.
     settled: Option<(Option<u64>, u64)>,
     /// Working space for whichever ends are read off the rows. Empty for the ends that are not.
-    counting: Scratch,
-    skipping: Scratch,
+    counting: ExpressionState,
+    skipping: ExpressionState,
     /// Working space for the keys of `WITH TIES`, and the keys of the last row the count took once
     /// it has taken it.
-    tying: Scratch,
+    tying: ExpressionState,
     last: Option<Vec<Value>>,
 }
 
@@ -69,7 +69,7 @@ impl LimitStream {
 
     /// The same limit, which also keeps the rows that tie with the last one on `keys`.
     #[must_use]
-    pub(crate) fn with_ties(mut self, keys: Prepared) -> Self {
+    pub(crate) fn with_ties(mut self, keys: ExpressionExecutor) -> Self {
         self.ties = Some(keys);
         self
     }
@@ -100,10 +100,10 @@ impl Edge {
     }
 
     /// Working space sized for this end, which is nothing at all unless it is read off the rows.
-    pub(crate) fn scratch(&self) -> Scratch {
+    pub(crate) fn scratch(&self) -> ExpressionState {
         match self {
             Self::Read(prepared) => prepared.scratch(),
-            Self::All | Self::Rows(_) => Scratch::default(),
+            Self::All | Self::Rows(_) => ExpressionState::default(),
         }
     }
 
@@ -114,7 +114,7 @@ impl Edge {
     pub(crate) fn rows(
         &self,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         clause: &str,
         postgres: bool,
     ) -> Result<Option<u64>> {
@@ -139,7 +139,7 @@ impl Stream for LimitStream {
         Taken {
             counting: self.count.scratch(),
             skipping: self.offset.scratch(),
-            tying: self.ties.as_ref().map(Prepared::scratch).unwrap_or_default(),
+            tying: self.ties.as_ref().map(ExpressionExecutor::scratch).unwrap_or_default(),
             ..Taken::default()
         }
     }

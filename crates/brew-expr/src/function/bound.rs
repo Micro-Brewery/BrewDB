@@ -141,6 +141,16 @@ impl Registration<FunctionImplementation> {
         rows: usize,
         written: Written<'_>,
     ) -> Result<Vector> {
+        self.evaluate_in_time_zone(args, rows, written, Default::default())
+    }
+
+    pub(crate) fn evaluate_in_time_zone(
+        &self,
+        args: &[&Vector],
+        rows: usize,
+        written: Written<'_>,
+        time_zone: brew_common::SessionTimeZone,
+    ) -> Result<Vector> {
         if args.len() != self.descriptor.signature.arguments.len()
             || args
                 .iter()
@@ -171,7 +181,7 @@ impl Registration<FunctionImplementation> {
                 }
                 let vectors = args.iter().map(|a| a.gather(&live)).collect::<Result<Vec<_>>>()?;
                 let refs: Vec<_> = vectors.iter().collect();
-                let answer = self.evaluate_written(&refs, live.len(), written)?;
+                let answer = self.evaluate_in_time_zone(&refs, live.len(), written, time_zone)?;
                 let mut restore = vec![brew_vector::NO_ROW; rows];
                 for (at, row) in live.into_iter().enumerate() {
                     restore[row as usize] = u32::try_from(at)
@@ -184,6 +194,7 @@ impl Registration<FunctionImplementation> {
             arguments: args,
             rows,
             written,
+            time_zone,
             return_field: self.return_field(),
         })?;
         if answer.len() != rows || answer.logical_type() != &self.descriptor.signature.returns {

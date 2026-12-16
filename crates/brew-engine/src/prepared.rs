@@ -10,7 +10,7 @@ use brew_logical_planner::bind::{Kept, Parameters};
 use brew_logical_planner::direct::{Fill, Given, Shape, Short, numbered_one_to_n};
 use brew_parser::statement::{SqlStatement, StatementKind};
 use brew_physical_planner::direct_exec::{
-    self, DirectReadNote, DirectWriteEffect, DirectWriteEnv, DirectWriteOutcome,
+    self, DirectWriteEffect, DirectWriteEnv, DirectWriteOutcome,
 };
 use brew_storage::RowStorageMut;
 use brew_storage::engine::TableStorage;
@@ -221,8 +221,8 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         f(meta, storage)
     }
 
-    fn on_read_note(&mut self, note: DirectReadNote) {
-        self.shared.note_direct_read(&self.state.catalog, self.query, note);
+    fn on_read(&mut self, entry: brew_txn::ReadSetEntry) {
+        self.query.reads().record(entry);
     }
 
     fn on_write_effect(&mut self, effect: DirectWriteEffect) {
@@ -320,7 +320,6 @@ impl Shared {
         let state = self.read();
         let resolver: &DatabaseState = &state;
         let mut unanswered = false;
-        let mut note = None;
         let snapshot = self.config_snapshot();
         let result = kept(sql, 0, query, |_| {
             match direct_exec::run_read(
@@ -332,7 +331,7 @@ impl Shared {
                 || snapshot.session.semantics().default_descending(),
             ) {
                 Some(Ok(outcome)) => {
-                    note = Some(outcome.note);
+                    query.reads().record(outcome.read);
                     Ok(self.direct_result(
                         outcome.names,
                         outcome.types,
@@ -348,9 +347,6 @@ impl Shared {
                 }
             }
         });
-        if let Some(note) = note {
-            self.note_direct_read(&state.catalog, query, note);
-        }
         (!unanswered).then_some(result)
     }
 
@@ -435,25 +431,6 @@ impl Shared {
         // The session is built under a lock every statement shares, and only a zoned value
         // reads it.
         if zoned { result.in_session(self.session()) } else { result }
-    }
-
-    /// Records a [`DirectReadNote`] in `query`'s SSI read tracker.
-    fn note_direct_read(
-        &self,
-        catalog: &Catalog,
-        query: &crate::query::Query<'_>,
-        note: DirectReadNote,
-    ) {
-        match note {
-            DirectReadNote::Key { table_name, key, values, .. } => {
-                if let Ok(table) = catalog.table(&table_name) {
-                    query.reads().note_key(table, &key, &values);
-                }
-            }
-            DirectReadNote::WholeTable { table_oid, .. } => {
-                query.reads().note_table(table_oid);
-            }
-        }
     }
 
     /// Formats the direct-path `EXPLAIN` string for `shape`, or `None` if it falls back to the

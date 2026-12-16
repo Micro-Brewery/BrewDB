@@ -3,9 +3,9 @@ mod storage;
 mod stream;
 use crate::TableReference;
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use std::sync::Arc;
 pub use storage::CatalogRows;
 
@@ -28,7 +28,7 @@ pub struct Fetch {
     /// Where row ordinals are resolved.
     pub target: FetchTarget,
     /// Columns supplied by storage, with their own output bindings.
-    pub fetched: Schema,
+    pub fetched: BoundSchema,
     /// Keep the input columns before the fetched columns.
     pub keep_input: bool,
     /// Input expression holding the `BIGINT` row ordinal.
@@ -36,14 +36,18 @@ pub struct Fetch {
     /// Owned expressions (args + row).
     pub exprs: Vec<ExprRef>,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
 
 impl Fetch {
-    pub(crate) fn output_for(&self, input: &Schema) -> Schema {
-        if self.keep_input { Schema::concat(input, &self.fetched) } else { self.fetched.clone() }
+    pub(crate) fn output_for(&self, input: &BoundSchema) -> BoundSchema {
+        if self.keep_input {
+            BoundSchema::concat(input, &self.fetched)
+        } else {
+            self.fetched.clone()
+        }
     }
 }
 
@@ -77,7 +81,7 @@ impl PhysicalOperator for Fetch {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 
@@ -102,7 +106,7 @@ impl PhysicalOperator for Fetch {
         context.expressions.bind(&[row], child)?;
         match self.target {
             FetchTarget::File => {
-                context.expressions.bind(args, &Schema::empty())?;
+                context.expressions.bind(args, &BoundSchema::empty())?;
             }
             FetchTarget::Catalog(_) if !args.is_empty() => {
                 return Err(Error::internal("catalog Fetch has file arguments"));

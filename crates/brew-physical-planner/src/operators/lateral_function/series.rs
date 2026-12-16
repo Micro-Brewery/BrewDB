@@ -25,8 +25,7 @@ use brew_pipeline::Progress;
 use brew_pipeline::Stream;
 use brew_vector::{Chunk, Data, Selection, VECTOR_SIZE, Vector};
 
-use crate::Schema;
-use crate::{Prepared, Scratch};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_functions::table::series_steps;
 
 /// One call of a series function per input row, with the input row beside every value it produced.
@@ -34,9 +33,9 @@ use brew_functions::table::series_steps;
 pub(crate) struct LateralSeries {
     function: SeriesSpec,
     /// The arguments, read against a row of the input.
-    args: Prepared,
+    args: ExpressionExecutor,
     /// The input's columns followed by the one column a series produces.
-    schema: Schema,
+    schema: BoundSchema,
     /// The type of the column the series produces, BIGINT or a moment.
     produced: LogicalType,
     /// The zone a series of `TIMESTAMPTZ` steps its days and months in.
@@ -49,7 +48,7 @@ pub(crate) struct LateralSeries {
 /// Where one instance of the operator is in the input chunk it was given.
 #[derive(Debug)]
 pub(crate) struct Calling {
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The input chunk being walked, held while there is any of it left to answer.
     input: Option<Chunk>,
     /// The call each input row resolved to, or nothing where an argument was NULL.
@@ -82,7 +81,7 @@ impl LateralSeries {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         function: SeriesSpec,
         exprs: &[ExprRef],
@@ -111,11 +110,11 @@ impl LateralSeries {
                 function.name, field.ty
             )));
         }
-        let produced = Schema::numbered(fields.clone(), index);
-        let schema = Schema::concat(input, &produced);
+        let produced = BoundSchema::numbered(fields.clone(), index);
+        let schema = BoundSchema::concat(input, &produced);
         Ok(Self {
             function,
-            args: Prepared::new(plan, exprs, input)?,
+            args: ExpressionExecutor::new(plan, exprs, input)?,
             produced: made,
             schema,
             time_zone: SessionTimeZone::default(),
@@ -125,7 +124,7 @@ impl LateralSeries {
     }
 
     /// What this produces, which is the input's columns and then the function's.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 
@@ -134,7 +133,7 @@ impl LateralSeries {
     /// A NULL in any argument gives no rows, which is what the uncorrelated form answers and is not
     /// the same as an error. A step of zero is an error, and it is raised from here rather than
     /// skipped, because a query that wrote one is asking for a sequence that does not exist.
-    fn calls(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Vec<Option<Stepping>>> {
+    fn calls(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<Vec<Option<Stepping>>> {
         let mut evaluated = Vec::new();
         self.args.evaluate(chunk, scratch, &mut evaluated)?;
         (0..chunk.len())

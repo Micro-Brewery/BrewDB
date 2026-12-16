@@ -118,7 +118,6 @@ use brew_vector::{
     strings_placeable,
 };
 
-use crate::Schema;
 use crate::operators::common::key::Digest;
 use crate::operators::common::parallel::in_parallel;
 use crate::operators::common::rows;
@@ -126,7 +125,7 @@ use crate::operators::common::ties::{self, Leading};
 use crate::operators::sort::normal::{self, Normal};
 use crate::operators::sort::runs::Runs;
 use crate::operators::sort::source::{KEY, ORDER, Run, SortSource, Stretch, order_of, ordering};
-use crate::{Prepared, Scratch};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// One row on its way through a sort: the values of its keys, where it arrived, and where it is.
 ///
@@ -169,7 +168,7 @@ pub(crate) struct SortSink {
     /// them and has one with them. See [`Ranked`].
     ranked: Option<Vec<(usize, bool)>>,
     /// The key expressions, evaluated against the input's schema.
-    exprs: Prepared,
+    exprs: ExpressionExecutor,
     /// What order the rows that tie are left in, from the session.
     ties: TieOrder,
     /// How PostgreSQL holds the first key, when it compares as an integer. See [`crate::operators::common::ties`].
@@ -683,7 +682,7 @@ fn by_byte(from: &[Normalized], into: &mut [Normalized], byte: impl Fn(&Normaliz
 #[derive(Debug)]
 pub(crate) struct Gathered {
     held: Combined,
-    scratch: Scratch,
+    scratch: ExpressionState,
     charged: Reservation,
     /// The morsel this instance is reading and how many of its rows have arrived.
     place: Place,
@@ -706,7 +705,7 @@ impl SortSink {
     /// and is found here rather than on the first chunk.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         keys: Vec<SortKey>,
         memory: &Memory,
     ) -> Result<(Self, SortSource)> {
@@ -720,7 +719,7 @@ impl SortSink {
         let sort = Self {
             widths,
             ranked,
-            exprs: Prepared::new(plan, &exprs, input)?,
+            exprs: ExpressionExecutor::new(plan, &exprs, input)?,
             ties: TieOrder::Pin,
             leading,
             keys,

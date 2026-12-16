@@ -351,7 +351,7 @@ impl InsertOperation<'_> {
                         batch,
                     )?;
                     let oid = self.state.catalog.table(self.name)?.oid();
-                    cancel.reads().note_table(oid);
+                    cancel.reads().record(brew_txn::ReadSetEntry::table(oid));
                     shared.conn.txn.opaque(oid);
                     InsertOutcome { count, written }
                 } else {
@@ -383,7 +383,12 @@ impl InsertOperation<'_> {
         let memory = shared.budget().memory;
         let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
-        cancel.note(plan, &state.catalog);
+        cancel.record_reads(
+            plan,
+            &state.catalog,
+            session,
+            brew_physical_planner::planner::ReadPurpose::Query,
+        );
         let execution = cancel.execution(shared.budget(), session);
         let mut metrics = cancel.document(self.sql);
         let host = brew_exec_vectorized::scan_driver(plan, &state);

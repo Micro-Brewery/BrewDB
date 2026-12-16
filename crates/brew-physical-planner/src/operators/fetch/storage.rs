@@ -1,7 +1,7 @@
 //! Snapshot-bound readers for the two ordinal address spaces.
-use crate::{Schema, evaluate_all};
+use crate::evaluate_all;
 use brew_common::{Error, Field, LogicalType, Result, Value, metrics::Counters};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_functions::common::cast;
 use brew_logical_planner::Plan;
 use brew_storage::{
@@ -172,7 +172,7 @@ impl File {
 /// patterns there were, so a failure here is a plan that was built wrong rather than a statement
 /// somebody wrote wrong, and it says so.
 fn file_arguments(plan: &Plan, exprs: &[ExprRef], function: &str) -> Result<Vec<String>> {
-    let source = Schema::empty();
+    let source = BoundSchema::empty();
     let one = Chunk::with_rows(Vec::new(), 1)?;
     let evaluated = evaluate_all(plan, exprs, &source, &one)?;
     let mut paths = Vec::with_capacity(evaluated.len());

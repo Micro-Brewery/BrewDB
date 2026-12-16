@@ -8,8 +8,8 @@ use brew_logical_planner::Plan;
 
 use crate::{
     Boundedness, CteScan, MaterializedCte, Operator, PhysicalOperator, Properties, RecursiveCte,
-    Schema,
 };
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_materialized_cte(
     op: &logical::MaterializedCte,
@@ -41,7 +41,7 @@ pub(super) fn plan_cte_scan(
         cte,
         name,
         columns,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }
@@ -80,7 +80,7 @@ pub(super) fn plan_recursive_cte(
         aggregates,
         folds,
         wanted,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }

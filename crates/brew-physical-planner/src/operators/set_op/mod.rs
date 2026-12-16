@@ -4,10 +4,10 @@ mod sink;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::SetOpKind;
 
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical set operation (`UNION`, `EXCEPT`, `INTERSECT`, with optional `ALL`).
 #[derive(Debug, Clone)]
@@ -21,7 +21,7 @@ pub struct SetOp {
     /// Table index introduced by the set operation's output.
     pub index: u32,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -72,7 +72,7 @@ impl PhysicalOperator for SetOp {
         &self.inputs
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

@@ -1,5 +1,5 @@
 //! Builtin constant semantics shared by binding, optimization and validation.
-use crate::common::{Comparison, Connective, cast_value, combine, compare_values};
+use crate::common::{cast_value, combine, compare_values};
 use brew_common::{LogicalType, Result, Value};
 use brew_expr::function::evaluation::{self, ConstantSemantics};
 use brew_expr::{CompareOp, ConjunctionOp, ExprAccess, ExprRef};
@@ -36,14 +36,14 @@ impl ConstantSemantics for Builtins {
         }
     }
     fn compare(&self, op: CompareOp, left: &Value, right: &Value) -> Result<Value> {
-        compare_values(comparison(op), left, right)
+        compare_values(op, left, right)
     }
     fn combine(&self, op: ConjunctionOp, values: &[Value]) -> Result<Value> {
         let vectors = values
             .iter()
             .map(|v| Vector::constant(LogicalType::Boolean, v.clone(), 1))
             .collect::<Vec<_>>();
-        combine(connective(op), &vectors).map(|v| v.value_at(0))
+        combine(op, &vectors).map(|v| v.value_at(0))
     }
     fn folds(&self, name: &str, count: usize, planning: bool) -> bool {
         !volatile_function(name) && (!planning || planner_folds(name, count))
@@ -102,33 +102,6 @@ fn planner_folds(name: &str, count: usize) -> bool {
         .filter(|proc| proc.kind == b'f' && proc.takes(count))
         .peekable();
     called.peek().is_none() || called.any(folds)
-}
-
-/// The kernels' comparison for the plan's.
-///
-/// A translation rather than one shared enum, because the kernels are rank 3 and the plan is rank 9.
-/// There is a second copy in `brew-exec`, which does not depend on this crate. The match is
-/// exhaustive in both, so a ninth comparison stops both of them compiling rather than quietly
-/// folding to the wrong answer in one.
-pub fn comparison(op: CompareOp) -> Comparison {
-    match op {
-        CompareOp::Equal => Comparison::Equal,
-        CompareOp::NotEqual => Comparison::NotEqual,
-        CompareOp::Less => Comparison::Less,
-        CompareOp::LessOrEqual => Comparison::LessOrEqual,
-        CompareOp::Greater => Comparison::Greater,
-        CompareOp::GreaterOrEqual => Comparison::GreaterOrEqual,
-        CompareOp::DistinctFrom => Comparison::DistinctFrom,
-        CompareOp::NotDistinctFrom => Comparison::NotDistinctFrom,
-    }
-}
-
-/// The kernels' connective for the plan's.
-pub fn connective(op: ConjunctionOp) -> Connective {
-    match op {
-        ConjunctionOp::And => Connective::And,
-        ConjunctionOp::Or => Connective::Or,
-    }
 }
 
 /// Shared expression properties for binders, rewrites and write validation.

@@ -1,8 +1,8 @@
 //! One physical operator's validation and replacement scope.
 
-use crate::{InputBindings, Operator, Schema};
+use crate::{InputBindings, Operator};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::NodeRef;
 
 /// Object-safe expression binding over the original bound expression owner.
@@ -13,12 +13,17 @@ pub trait ExpressionBinder {
     ///
     /// # Errors
     /// If a reference has the wrong scope or type.
-    fn bind(&self, roots: &[ExprRef], input: &Schema) -> Result<InputBindings>;
+    fn bind(&self, roots: &[ExprRef], input: &BoundSchema) -> Result<InputBindings>;
     /// Check recorded input slots against their current layout.
     ///
     /// # Errors
     /// If expressions no longer resolve to the recorded slots.
-    fn validate(&self, roots: &[ExprRef], input: &Schema, bindings: &InputBindings) -> Result<()>;
+    fn validate(
+        &self,
+        roots: &[ExprRef],
+        input: &BoundSchema,
+        bindings: &InputBindings,
+    ) -> Result<()>;
 }
 
 /// A node's validation scope, limited to already constructed predecessors.

@@ -1,9 +1,9 @@
 //! Named materialization and its producer.
 use super::Buffered;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice, StrRef};
+use brew_expr::{BoundSchema, ExprRef, Slice, StrRef};
 
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ pub struct MaterializedCte {
     /// Materialized column definitions slice.
     pub columns: Slice,
     /// Output layout (inherited from `body`).
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -45,7 +45,7 @@ impl PhysicalOperator for MaterializedCte {
         &self.inputs
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 
-use crate::{Boundedness, OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{Boundedness, OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical single-row, zero-column source backing constant projections such as `SELECT 1`.
 #[derive(Debug, Clone)]
 pub struct Dummy {
     /// Empty output schema.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Finite row-count proof (always exactly one row).
     pub provided: Properties,
 }
@@ -26,7 +26,10 @@ impl Dummy {
     /// Creates a physical `Dummy` source.
     #[must_use]
     pub fn new() -> Self {
-        Self { output: Schema::empty(), provided: Properties { boundedness: Boundedness::Finite } }
+        Self {
+            output: BoundSchema::empty(),
+            provided: Properties { boundedness: Boundedness::Finite },
+        }
     }
 }
 
@@ -64,7 +67,7 @@ impl PhysicalOperator for Dummy {
         &[]
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

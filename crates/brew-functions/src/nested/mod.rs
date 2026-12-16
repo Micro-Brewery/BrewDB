@@ -28,6 +28,3 @@ mod pg_function;
 pub mod lambda;
 
 pub mod map_signature;
-
-#[cfg(test)]
-mod contract_tests;

@@ -1,9 +1,9 @@
 //! Full reduction over a join tree.
 mod reduction;
 use super::join::sideways::Sideways;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Memory, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 use brew_logical_planner::{NodeRef, Plan};
 use brew_pipeline::{GlobalSinkState, GlobalSourceState};
 use reduction::{ConsistentSink, ConsistentSource, Reduction};
@@ -19,7 +19,7 @@ pub struct Consistent {
     /// Index into `Plan::reducers`.
     pub reducer: u32,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Finite-output proof.
     pub provided: Properties,
 }
@@ -45,7 +45,7 @@ impl PhysicalOperator for Consistent {
         &[]
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

@@ -1,9 +1,9 @@
 //! Streaming filters for predicates evaluated above an input.
 
 use crate::plan::validation::single_input;
-use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties, Schema};
+use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use std::sync::Arc;
 
 /// A filter with fixed placement, scoped executable inputs and an inherited layout.
@@ -16,7 +16,7 @@ pub struct Filter {
     /// Executable predicate bindings for this input.
     pub bindings: InputBindings,
     /// Actual input-preserving output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Provided properties inherited from the input.
     pub provided: Properties,
 }
@@ -35,7 +35,7 @@ impl PhysicalOperator for Filter {
     ) -> Result<crate::OperatorStates<'a>> {
         let input = context.input(0)?;
         let expressions = self.bindings.expressions(context.plan);
-        let predicate = Prepared::one(&expressions, self.predicate, input)?;
+        let predicate = ExpressionExecutor::one(&expressions, self.predicate, input)?;
         Ok(crate::OperatorStates::stream(self.prepare_state(context, predicate)?))
     }
 
@@ -45,7 +45,7 @@ impl PhysicalOperator for Filter {
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
     }
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
     fn properties(&self) -> Properties {
@@ -99,8 +99,8 @@ impl PhysicalOperator for Filter {
 }
 
 use crate::planner::compaction_policy::{later_passes, marking_pays};
-use crate::{Prepared, Scratch};
 use brew_common::seam::{Context, SeamId};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_pipeline::{Compaction, Gauge, Progress, narrow};
 use brew_vector::Chunk;
 
@@ -108,7 +108,7 @@ use brew_vector::Chunk;
 #[derive(Debug)]
 pub struct FilterState {
     operator: Arc<Filter>,
-    predicate: Prepared,
+    predicate: ExpressionExecutor,
     compaction: &'static dyn Compaction,
     passes: u32,
     /// Whether the aggregate this feeds reads a marked chunk. See [`Chunk::marked`].
@@ -118,7 +118,7 @@ pub struct FilterState {
 /// Everything one instance of a filter mutates, which is the predicate's scratch and the seam's.
 #[derive(Debug)]
 pub struct Filtering {
-    scratch: Scratch,
+    scratch: ExpressionState,
     gauge: Gauge,
 }
 
@@ -132,7 +132,7 @@ impl Filter {
     pub fn prepare_state(
         self: Arc<Self>,
         context: &crate::PrepareContext<'_, '_>,
-        predicate: Prepared,
+        predicate: ExpressionExecutor,
     ) -> Result<Arc<FilterState>> {
         let types = self.output.types();
         let compaction_context =
@@ -175,7 +175,7 @@ impl Filter {
     /// A pass over the rows for every step of the predicate that does anything to one.
     ///
     /// A comparison against a literal is one, and a filter of five of them under an `AND` is six.
-    /// See [`Prepared::passes`].
+    /// See [`ExpressionExecutor::passes`].
     fn weight(&self, state: &FilterState) -> usize {
         state.predicate.passes()
     }

@@ -1,9 +1,9 @@
 //! Recursive CTE driver and state.
 mod state;
 
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice, StrRef};
+use brew_expr::{BoundSchema, ExprRef, Slice, StrRef};
 use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 pub use state::IterationDriver;
@@ -36,7 +36,7 @@ pub struct RecursiveCte {
     /// Optional row cap pushed down from an outer `LIMIT`.
     pub wanted: Option<u64>,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -62,7 +62,7 @@ impl PhysicalOperator for RecursiveCte {
         &self.inputs
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

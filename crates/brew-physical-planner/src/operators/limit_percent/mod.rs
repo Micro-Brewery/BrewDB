@@ -1,11 +1,11 @@
 //! Percentage limits.
 mod sink;
 use super::limit::edge;
-use crate::Prepared;
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::ExpressionExecutor;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::{Bound, Plan, Share};
 use sink::{LimitPercentSink, Portion};
 use std::sync::Arc;
@@ -22,7 +22,7 @@ pub struct LimitPercent {
     /// Dynamic bound/share expressions owned by this operator.
     pub exprs: Vec<ExprRef>,
     /// Output layout inherited from child.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
 }
@@ -63,7 +63,7 @@ impl PhysicalOperator for LimitPercent {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 
@@ -121,9 +121,9 @@ impl PhysicalOperator for LimitPercent {
 }
 
 /// The share of a limit written as a percentage, ready to run, and the same rule as [`edge`].
-fn portion(plan: &Plan, share: Share, input: &Schema) -> Result<Portion> {
+fn portion(plan: &Plan, share: Share, input: &BoundSchema) -> Result<Portion> {
     Ok(match share {
         Share::Percent(percent) => Portion::Percent(percent),
-        Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        Share::Read(expr) => Portion::Read(Box::new(ExpressionExecutor::one(plan, expr, input)?)),
     })
 }

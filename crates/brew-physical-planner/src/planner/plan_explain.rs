@@ -5,7 +5,8 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 
-use crate::{Boundedness, Explain, Operator, PhysicalOperator, Properties, Schema};
+use crate::{Boundedness, Explain, Operator, PhysicalOperator, Properties};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_explain(
     op: &logical::Explain,
@@ -28,7 +29,7 @@ pub(super) fn plan_explain(
         statistics,
         codegen,
         postgres,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
     }))
 }

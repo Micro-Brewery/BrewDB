@@ -43,7 +43,6 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::aggregate::blocks::{self, Blocks};
 use crate::operators::aggregate::group_count;
@@ -58,7 +57,7 @@ use crate::operators::aggregate::spill::{Reader, Spill};
 use crate::operators::common::hash::{Origin, Probe, Table, Walk, held_at, slot_at};
 use crate::operators::common::key::{BigIntSet, Key, RowSet, fill, mix, set, spread};
 use crate::operators::common::rows;
-use crate::{Prepared, Scratch};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// One aggregate call, taken apart once when the operator is built.
 #[derive(Debug, Clone)]
@@ -317,8 +316,8 @@ pub(crate) struct AggregateSink<'a> {
     /// the group, so doing it per group was a six way string match a million times over to reach a
     /// million equal answers. It is one clone from here instead.
     template: Option<Vec<Accumulator>>,
-    inputs: Prepared,
-    schema: Schema,
+    inputs: ExpressionExecutor,
+    schema: BoundSchema,
     /// Whether there are no group expressions, so every row goes to the one slot.
     alone: bool,
     /// How many groups an instance holds before it partitions, which is [`PARTITION_FROM`] or
@@ -1528,7 +1527,7 @@ impl<'a> AggregateSink<'a> {
     #[cfg(test)]
     pub(crate) fn new(
         plan: &'a Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         groups: brew_expr::Slice,
         aggregates: brew_expr::Slice,
@@ -1547,7 +1546,7 @@ impl<'a> AggregateSink<'a> {
     /// The same kernel with explicit roots, used by each member of a grouping set.
     pub(crate) fn new_expressions(
         plan: &'a Plan,
-        input: &Schema,
+        input: &BoundSchema,
         index: u32,
         groups: &[ExprRef],
         aggregates: &[ExprRef],
@@ -1600,7 +1599,7 @@ impl<'a> AggregateSink<'a> {
         for call in &calls {
             fields.push(Field::new(call.name.clone(), call.returns.clone()));
         }
-        let schema = Schema::numbered(fields, index);
+        let schema = BoundSchema::numbered(fields, index);
         let alone = groups.is_empty();
         let compact_numeric = !alone
             && calls.len() == 3
@@ -1666,7 +1665,7 @@ impl<'a> AggregateSink<'a> {
             }
             inputs.extend(call.filter);
         }
-        let inputs = Prepared::shared(plan, &inputs, &input_schema)?;
+        let inputs = ExpressionExecutor::shared(plan, &inputs, &input_schema)?;
         let by_vector: Vec<bool> =
             calls.iter().map(|call| alone && !call.distinct && call.filter.is_none()).collect();
         // Every group of one operator starts from the same accumulator per call, so the one a group
@@ -2034,7 +2033,7 @@ impl<'a> AggregateSink<'a> {
     ///
     /// The same shape a spill file is read back into, which is what lets one row loop serve a chunk
     /// that was pushed and a chunk that was written out and read again.
-    fn read(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Rows> {
+    fn read(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<Rows> {
         let mut evaluated = Vec::new();
         let Some(kept) = chunk.kept() else {
             self.inputs.evaluate(chunk, scratch, &mut evaluated)?;
@@ -5825,7 +5824,7 @@ pub(crate) struct Partitioned {
     /// limit and the fold opens no more. Before that it is this instance's own keys in there, every
     /// one of which is in the agreed set because it was put there on the way past.
     installed: bool,
-    expressions: Scratch,
+    expressions: ExpressionState,
     spreading: Spreading,
     /// One table per partition, belonging to this instance and to nobody else.
     ///
@@ -9172,7 +9171,7 @@ fn width_of(size: usize) -> u64 {
 /// dump or a mid-pipeline schema wants to know is which column it is. Anything else gets a
 /// positional name, since the projection above an aggregate is what names the query's output and
 /// these names never reach a result set.
-fn group_name(plan: &Plan, group: ExprRef, input: &Schema, at: usize) -> String {
+fn group_name(plan: &Plan, group: ExprRef, input: &BoundSchema, at: usize) -> String {
     if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(group)
         && let Some(position) = input.position_of(binding)
     {
@@ -9207,8 +9206,8 @@ mod tests {
         drop_unkept, encoded_count_partition, encoded_hash, first_kept, fixed_partition, interior,
         packed_run_totals, run_total, slot_runs_of, spread_runs, spread_slots,
     };
-    use crate::Schema;
     use crate::operators::Buffered;
+    use brew_expr::BoundSchema;
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))
@@ -9370,7 +9369,7 @@ mod tests {
     #[test]
     fn an_ungrouped_aggregate_answers_one_row_from_one_instance() {
         let plan = Plan::new();
-        let schema = Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 0);
+        let schema = BoundSchema::numbered(vec![Field::new("a", LogicalType::Integer)], 0);
         let (aggregate, out) =
             AggregateSink::new(&plan, &schema, 1, Slice::EMPTY, Slice::EMPTY, &Memory::unlimited())
                 .expect("no aggregates to take apart");
@@ -9391,7 +9390,7 @@ mod tests {
 
     /// The aggregate at the root of such a plan, wired to a buffer to answer into.
     fn aggregate(plan: &Plan) -> (AggregateSink<'_>, Buffered) {
-        let schema = Schema::numbered(vec![Field::new("x", LogicalType::Integer)], 0);
+        let schema = BoundSchema::numbered(vec![Field::new("x", LogicalType::Integer)], 0);
         let (groups, aggregates) = {
             let matched_relation = plan.node(plan.root());
             if let Some(logical::Aggregate { groups, aggregates, .. }) =
@@ -9473,7 +9472,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [x::BIGINT]",
         ))
         .expect("a distinct count plan");
-        let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
+        let schema = BoundSchema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
         let Some(logical::Aggregate { groups, aggregates, .. }) =
             (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
         else {
@@ -9503,7 +9502,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [x::BIGINT]",
         ))
         .expect("a distinct count plan");
-        let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
+        let schema = BoundSchema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
         let Some(logical::Aggregate { groups, aggregates, .. }) =
             (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
         else {
@@ -9962,7 +9961,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [g::INTEGER, x::INTEGER, s::VARCHAR]",
         ))
         .expect("two distinct counts by a group");
-        let schema = Schema::numbered(
+        let schema = BoundSchema::numbered(
             vec![
                 Field::new("g", LogicalType::Integer),
                 Field::new("x", LogicalType::Integer),
@@ -10490,7 +10489,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
         ))
         .expect("a two-key count plan");
-        let schema = Schema::numbered(
+        let schema = BoundSchema::numbered(
             vec![Field::new("x", LogicalType::BigInt), Field::new("y", LogicalType::Varchar)],
             0,
         );
@@ -10567,7 +10566,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [a::VARCHAR, b::VARCHAR]",
         ))
         .expect("a two-key count plan");
-        let schema = Schema::numbered(
+        let schema = BoundSchema::numbered(
             vec![Field::new("a", LogicalType::Varchar), Field::new("b", LogicalType::Varchar)],
             0,
         );
@@ -10678,7 +10677,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [x::BIGINT, y::VARCHAR]",
         ))
         .expect("a two-key count plan");
-        let schema = Schema::numbered(
+        let schema = BoundSchema::numbered(
             vec![Field::new("x", LogicalType::BigInt), Field::new("y", LogicalType::Varchar)],
             0,
         );
@@ -10739,7 +10738,7 @@ mod tests {
             "  TableScan memory.main.t AS t #0 [x::BIGINT, m::BIGINT, y::VARCHAR]",
         ))
         .expect("a three-key count plan");
-        let schema = Schema::numbered(
+        let schema = BoundSchema::numbered(
             vec![
                 Field::new("x", LogicalType::BigInt),
                 Field::new("m", LogicalType::BigInt),

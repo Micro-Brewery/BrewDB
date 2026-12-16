@@ -5,12 +5,12 @@ pub use state::*;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::NodeRef;
 use brew_logical_planner::explain::Options as PostgresOptions;
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Physical operator executing `EXPLAIN`, `EXPLAIN ANALYZE`, `EXPLAIN (STATISTICS)`,
 /// `EXPLAIN (CODEGEN)`, and PostgreSQL `EXPLAIN (...)`.
@@ -31,7 +31,7 @@ pub struct Explain {
     /// PostgreSQL `EXPLAIN` options when operating under PostgreSQL explain semantics.
     pub postgres: Option<PostgresOptions>,
     /// Output layout (`(explain_key, explain_value)` or `("QUERY PLAN")`).
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Physical properties (`Boundedness::Finite`).
     pub provided: Properties,
 }
@@ -72,7 +72,7 @@ impl PhysicalOperator for Explain {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

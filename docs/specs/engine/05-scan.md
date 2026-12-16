@@ -36,7 +36,7 @@ For eligible TopN plans, the optimizer retains sort keys, filter columns and a p
 
 ## 5.8 Encoded predicates and graph restrictions
 
-Native scans compare packed numeric codes and use dictionary or FSST paths for text tests. Gram summaries can reject candidates before an exact text test. Join runtime filters contribute ranges, key sets or row positions. Dense restrictions can stay as key bitmaps, while sparse eligible restrictions can be enumerated through adjacency. [Predicate kernels](../../../crates/brew-kernels/src/compare.rs), [native text tests](../../../crates/brew-native/src/lib.rs), [runtime filters](../../../crates/brew-exec/src/sideways.rs), [scan reduction](../../../crates/brew-exec/src/source.rs)
+Native scans compare packed numeric codes and use dictionary or FSST paths for text tests. Gram summaries can reject candidates before an exact text test. Join runtime filters contribute ranges, key sets or row positions. Dense restrictions can stay as key bitmaps, while sparse eligible restrictions can be enumerated through adjacency. [Predicate kernels](../../../crates/brew-expr/src/predicate/compare.rs), [native text tests](../../../crates/brew-native/src/lib.rs), [runtime filters](../../../crates/brew-exec/src/sideways.rs), [scan reduction](../../../crates/brew-exec/src/source.rs)
 
 ## 5.9 Morsels and validation
 

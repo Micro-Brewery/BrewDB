@@ -6,11 +6,13 @@ A database that is fast and wrong is worthless, and every optimization in docume
 
 ## 16.1 Layers
 
-**Unit tests** for every module, in the module, standard Rust practice, no comment needed.
+**Rust integration tests** exercise the public API of a crate. Put each suite in `crates/<crate>/tests/<subject>.rs` and import the library by its crate name. Cargo builds each suite as a separate crate. Keep automatic test discovery enabled and put shared fixtures under `tests/support/`. For example, [BoundSchema tests](../../crates/brew-expr/tests/schema.rs) use the same bindings as a consumer of `brew-expr`.
+
+**Rust unit tests** cover private state, algorithms and invariants. Keep them in a `#[cfg(test)] mod tests { ... }` block in the owning module, as in [operand ordering](../../crates/brew-expr/src/executor/ordering.rs). A large private suite can be a regular child module declared with `#[cfg(test)] mod tests;`. Keep production visibility unchanged. Avoid `#[path]` imports of test suites and standalone `*_tests.rs` files in `src/`. When a suite mixes public behavior with private checks, split it at that boundary.
 
 **Property tests** for anything with an algebraic law. Encode then decode is the identity, for every encoding on every input. Parse then print then parse is the identity, for the SQL AST, for the logical plan, for the expression IR, for the physical plan. Serialize then deserialize is the identity for every catalog object. These are cheap to write, they run in seconds, and they catch the class of bug that is hardest to find by reading.
 
-**Integration tests** as `sqllogictest` files, our own plus DuckDB's imported corpus.
+**SQL end-to-end tests** belong in [tests/slt](../../tests/slt/). Check rows or errors and verify the table contents after failed writes. Follow [the regression guide](../../tests/README.md) for counts and validation. Use Rust tests for API behavior, controlled interleaving, cancellation and crash injection. The compatibility harness also runs the imported DuckDB corpus.
 
 **Differential tests**, which are the heart of the strategy and get their own sections below.
 

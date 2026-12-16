@@ -6,7 +6,8 @@ use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{InputBindings, Operator, PhysicalOperator, Project, Schema};
+use crate::{InputBindings, Operator, PhysicalOperator, Project};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_project(
     plan: &Plan,
@@ -36,7 +37,7 @@ pub(super) fn plan_project(
         input,
         exprs,
         bindings,
-        output: Schema::numbered(fields, index),
+        output: BoundSchema::numbered(fields, index),
         provided: operators[input].node.properties(),
     }))
 }

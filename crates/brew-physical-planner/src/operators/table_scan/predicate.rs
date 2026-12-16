@@ -1,8 +1,8 @@
 //! Stored scan predicate and its logical origin.
 
-use crate::{InputBindings, Schema};
+use crate::InputBindings;
 use brew_common::Result;
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::{
     Filter, NodeRef, Plan,
     optimizer::bounds::{self, PredicateBounds},
@@ -31,7 +31,7 @@ impl ScanPredicate {
     }
 
     /// Bind a complete predicate only when its logical input supports row evaluation.
-    pub fn bind(plan: &Plan, logical: NodeRef, output: &Schema) -> Result<Option<Self>> {
+    pub fn bind(plan: &Plan, logical: NodeRef, output: &BoundSchema) -> Result<Option<Self>> {
         let Some(filter) = plan.node(logical).downcast_ref::<Filter>() else { return Ok(None) };
         let Some(bounds) = bounds::into_scan(plan, logical) else { return Ok(None) };
         let predicate = filter.predicate;

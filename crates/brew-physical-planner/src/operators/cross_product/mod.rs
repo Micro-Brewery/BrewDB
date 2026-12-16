@@ -1,10 +1,10 @@
 //! Stream each left row against the buffered right input.
 mod stream;
 use super::common::inputs::pair_inputs;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 use brew_common::{Error, Result};
-use brew_expr::ExprRef;
+use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::BuildSide;
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ pub struct CrossProduct {
     /// Pair of `[left, right]` physical input indices.
     pub inputs: [usize; 2],
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -56,7 +56,7 @@ impl PhysicalOperator for CrossProduct {
         &self.inputs
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 
@@ -71,7 +71,7 @@ impl PhysicalOperator for CrossProduct {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let left = context.input(self.inputs[0])?;
         let right = context.input(self.inputs[1])?;
-        if Schema::concat(left.output(), right.output()) != self.output {
+        if BoundSchema::concat(left.output(), right.output()) != self.output {
             return Err(Error::internal("physical CrossProduct schema disagrees with its inputs"));
         }
         Ok(())
@@ -87,7 +87,7 @@ impl PhysicalOperator for CrossProduct {
         let right = context.input(pair[1])?;
         let mut updated = self.clone();
         updated.inputs = pair;
-        updated.output = Schema::concat(left.output(), right.output());
+        updated.output = BoundSchema::concat(left.output(), right.output());
         Ok(Arc::new(updated))
     }
 

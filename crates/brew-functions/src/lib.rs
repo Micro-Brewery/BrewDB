@@ -42,3 +42,17 @@ pub use table::{
 
 /// Configuration owned by this module.
 pub mod config;
+
+pub static FUNCTION_PROVIDER: brew_expr::FunctionProvider = brew_expr::FunctionProvider {
+    cast: common::cast_in_time_zone,
+    lambda: |kind, types, captured, params, body| {
+        Ok(Box::new(nested::lambda::Lambda::new(kind, types, captured, params, body)?))
+    },
+    scalar: |name, literals| {
+        let prepared = scalar::prepare::Recipe::new(name, literals);
+        brew_expr::Intrinsic {
+            hoisted: prepared.hoists(),
+            implementation: std::sync::Arc::new(prepared),
+        }
+    },
+};

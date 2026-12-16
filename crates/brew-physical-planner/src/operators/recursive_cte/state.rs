@@ -39,11 +39,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::Chunk;
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::common::gather::{self, Gather, Gathering};
 use crate::operators::common::key::{Key, RowMap, RowSet, same};
 use crate::operators::common::rows;
+use brew_expr::BoundSchema;
 
 /// Runs the recursive term once using the current lease and fresh CTE readers.
 pub trait IterationDriver<'q>: std::fmt::Debug + Send + Sync {
@@ -73,7 +73,7 @@ pub(crate) struct Round<'q> {
 #[derive(Debug)]
 pub(crate) struct RecursiveCteSink<'a> {
     round: Round<'a>,
-    schema: Schema,
+    schema: BoundSchema,
     all: bool,
     /// The positions of the `USING KEY` columns, empty without one.
     key: Vec<usize>,
@@ -98,7 +98,7 @@ impl<'a> RecursiveCteSink<'a> {
     /// The sink for the anchor, and the source every row of every round comes out of.
     pub(crate) fn new(
         round: Round<'a>,
-        schema: Schema,
+        schema: BoundSchema,
         all: bool,
         key: Vec<usize>,
         folds: Vec<Fold>,

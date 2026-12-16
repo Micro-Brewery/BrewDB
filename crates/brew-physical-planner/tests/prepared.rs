@@ -5,61 +5,12 @@ use brew_functions::common::is_true;
 use brew_logical_planner::{ExprRef, Plan};
 use brew_vector::{Chunk, Selection, Vector};
 
-use super::{Ordering, Prepared, Scratch, narrow};
-use crate::Schema;
-use crate::expr::evaluate;
-
-impl Scratch {
-    /// The order a connective's operands are run in.
-    ///
-    /// For the tests that say the learning reached the walk. Nothing in the engine asks a scratch
-    /// this, because the walk is the only thing that reads an ordering and it reads its own.
-    fn order(&self, step: usize) -> Option<&[usize]> {
-        self.orders[step].as_ref().map(Ordering::order)
-    }
-}
-
-impl Prepared {
-    /// How many comparisons have their literal side already built.
-    ///
-    /// For the tests, for the same reason as [`Self::sets`]: an answer that moved would be a bug,
-    /// so the only thing a test can look at is whether the building happened.
-    fn literals_built(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| matches!(step, super::Step::Compare { held: Some(_), .. }))
-            .count()
-    }
-
-    /// How many of the steps are an `IN` list folded back up.
-    ///
-    /// For the tests, which cannot see the fold in an answer because an answer that changed would
-    /// be a bug.
-    fn sets(&self) -> usize {
-        self.steps.iter().filter(|step| matches!(step, super::Step::InSet { .. })).count()
-    }
-
-    /// How many of the steps are a tree of decimal arithmetic run as one loop.
-    fn fused(&self) -> usize {
-        self.steps.iter().filter(|step| matches!(step, super::Step::Fused { .. })).count()
-    }
-
-    /// How many of the function steps worked something out when this was built.
-    ///
-    /// For the tests, which cannot see the hoisting in an answer because an answer that changed
-    /// would be a bug.
-    fn hoisted(&self) -> usize {
-        self.steps
-            .iter()
-            .filter(|step| matches!(step, super::Step::Function { recipe, .. } if recipe.hoists()))
-            .count()
-    }
-}
+use brew_expr::{BoundSchema, ExpressionExecutor, evaluate};
 
 /// Two columns with a null in each, because every disagreement between these two evaluators
 /// that is worth finding is a disagreement about which rows are null.
-fn input() -> (Schema, Chunk) {
-    let schema = Schema::numbered(
+fn input() -> (BoundSchema, Chunk) {
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
         0,
     );
@@ -109,7 +60,7 @@ fn projection(exprs: &str) -> (Plan, Vec<ExprRef>) {
 fn agrees(exprs: &str) {
     let (schema, chunk) = input();
     let (plan, list) = projection(exprs);
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expressions resolve");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expressions resolve");
     let mut scratch = prepared.scratch();
     let mut fast = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut fast).expect("the prepared form runs");
@@ -127,9 +78,9 @@ fn agrees(exprs: &str) {
 }
 
 /// Three decimal columns of TPC-H's shape, in the form `form` puts them in.
-fn decimals(prices: &[i128], form: fn(Vector) -> Vector) -> (Schema, Chunk) {
+fn decimals(prices: &[i128], form: fn(Vector) -> Vector) -> (BoundSchema, Chunk) {
     let ty = LogicalType::Decimal { width: 15, scale: 2 };
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("p", ty.clone()), Field::new("d", ty.clone()), Field::new("t", ty.clone())],
         0,
     );
@@ -149,7 +100,7 @@ const CHARGE: &str = "\"*\"(\"*\"(CAST(#0.0::DECIMAL(15,2))::DECIMAL(18,2), \
     CAST(#0.2::DECIMAL(15,2))::DECIMAL(16,2))::DECIMAL(16,2))::DECIMAL(18,2))::DECIMAL(18,6) AS a";
 
 /// The fused answer, the unfused one and the tree walk's, over one chunk.
-fn three_ways(chunk: &Chunk, schema: &Schema) -> [brew_common::Result<Vec<Value>>; 3] {
+fn three_ways(chunk: &Chunk, schema: &BoundSchema) -> [brew_common::Result<Vec<Value>>; 3] {
     let text = format!(
         "Project #1 [{CHARGE}]\n  TableScan memory.main.t AS t #0 \
          [p::DECIMAL(15,2), d::DECIMAL(15,2), t::DECIMAL(15,2)]"
@@ -162,16 +113,17 @@ fn three_ways(chunk: &Chunk, schema: &Schema) -> [brew_common::Result<Vec<Value>
     };
     let expr = plan.expr_list(exprs)[0];
     let values = |vector: &Vector| (0..chunk.len()).map(|row| vector.value_at(row)).collect();
-    let fused = Prepared::one(&plan, expr, schema).expect("resolves");
+    let fused = ExpressionExecutor::one(&plan, expr, schema).expect("resolves");
     assert_eq!(fused.fused(), 1, "the whole tree is one step");
-    let unfused = Prepared::built(&plan, &[expr], schema, false, false).expect("resolves");
+    let unfused = ExpressionExecutor::without_fusion(&plan, &[expr], schema).expect("resolves");
     assert_eq!(unfused.fused(), 0);
-    let run =
-        |prepared: &Prepared| prepared.evaluate_one(chunk, &mut prepared.scratch()).map(&values);
+    let run = |prepared: &ExpressionExecutor| {
+        prepared.evaluate_one(chunk, &mut prepared.scratch()).map(&values)
+    };
     [run(&fused), run(&unfused), evaluate(&plan, expr, schema, chunk).map(|v| values(&v))]
 }
 
-fn all_agree(chunk: &Chunk, schema: &Schema) {
+fn all_agree(chunk: &Chunk, schema: &BoundSchema) {
     let [fused, unfused, walked] = three_ways(chunk, schema);
     let fused = fused.expect("fits");
     assert_eq!(fused, unfused.expect("fits"));
@@ -183,7 +135,7 @@ fn all_agree(chunk: &Chunk, schema: &Schema) {
 /// being exact and on a count that takes the answer out of range.
 #[test]
 fn a_timestamp_plus_whole_seconds_agrees_with_the_interval_it_stands_for() {
-    let schema = Schema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
+    let schema = BoundSchema::numbered(vec![Field::new("x", LogicalType::BigInt)], 0);
     let counts = [
         Value::BigInt(1_373_000_000),
         Value::BigInt(-5),
@@ -202,13 +154,8 @@ fn a_timestamp_plus_whole_seconds_agrees_with_the_interval_it_stands_for() {
         panic!("the root of that text is a projection");
     };
     let list = plan.expr_list(exprs).to_vec();
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expression resolves");
-    assert!(
-        prepared.steps.iter().any(
-            |step| matches!(step, super::Step::Function { recipe, .. } if recipe.name() == "__brew_stamp_seconds")
-        ),
-        "the shift is one call"
-    );
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expression resolves");
+    assert!(prepared.uses_stamp_seconds(), "the shift is one call");
     let mut scratch = prepared.scratch();
     let mut fast = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut fast).expect("the prepared form runs");
@@ -324,7 +271,7 @@ fn a_function_agrees() {
 fn both_evaluators_quote_the_same_expression_when_a_divisor_is_zero() {
     let (schema, chunk) = input();
     let (plan, list) = projection("\"//\"(#0.0::INTEGER, 0::INTEGER)::INTEGER AS a");
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expression resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expression resolves");
     let mut scratch = prepared.scratch();
     let mut out = Vec::new();
     let fast = prepared.evaluate(&chunk, &mut scratch, &mut out).expect_err("divides by zero");
@@ -436,10 +383,10 @@ fn a_chain_holds_one_intermediate_at_a_time() {
         expr = format!("\"+\"({expr}, 1::INTEGER)::INTEGER");
     }
     let (plan, list) = projection(&format!("{expr} AS a"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the chain resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the chain resolves");
     let mut scratch = prepared.scratch();
-    prepared.run(&chunk, &mut scratch).expect("the chain runs");
-    let live = scratch.slots.iter().filter(|slot| slot.is_some()).count();
+    prepared.evaluate_one(&chunk, &mut scratch).expect("the chain runs");
+    let live = scratch.live_slots();
     assert_eq!(live, 1, "a chain that has run should be holding its answer and nothing else");
 }
 
@@ -452,7 +399,7 @@ fn a_chain_holds_one_intermediate_at_a_time() {
 fn filters(predicate: &str) {
     let (schema, chunk) = input();
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
     let threaded = prepared.evaluate_filter(&chunk, &mut scratch).expect("the filter runs");
     let flags = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
@@ -469,7 +416,7 @@ fn filters(predicate: &str) {
 /// way round, strict or not, beside another conjunct, and meeting nowhere.
 #[test]
 fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("s", LogicalType::Varchar)],
         0,
     );
@@ -498,7 +445,8 @@ fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
         // One end settled by the scan leaves the other to run alone, with nothing to pair.
         let alone = |predicate: &str, settled: Option<[bool; 2]>| {
             let (plan, list) = projection(&format!("{predicate}::BOOLEAN AS p"));
-            let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+            let prepared =
+                ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
             let mut scratch = prepared.scratch();
             match settled {
                 Some(settled) => prepared.evaluate_settled(&chunk, &mut scratch, &settled),
@@ -516,7 +464,8 @@ fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
         );
         for predicate in predicates {
             let (plan, list) = projection(&format!("{predicate}::BOOLEAN AS p"));
-            let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+            let prepared =
+                ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
             let mut scratch = prepared.scratch();
             let flags = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
             let expected =
@@ -538,7 +487,7 @@ fn two_bounds_on_one_column_keep_the_rows_the_tree_walk_keeps() {
 /// block is not whole.
 #[test]
 fn comparisons_of_several_columns_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![
             Field::new("x", LogicalType::Integer),
             Field::new("y", LogicalType::BigInt),
@@ -573,7 +522,8 @@ fn comparisons_of_several_columns_keep_the_rows_the_tree_walk_keeps() {
         let chunk = Chunk::new(vec![x, y, words.clone()]).expect("three columns");
         for predicate in predicates {
             let (plan, list) = projection(&format!("{predicate}::BOOLEAN AS p"));
-            let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+            let prepared =
+                ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
             let mut scratch = prepared.scratch();
             let flags = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
             let expected =
@@ -593,7 +543,7 @@ fn comparisons_of_several_columns_keep_the_rows_the_tree_walk_keeps() {
 /// chunk whose last block is not whole.
 #[test]
 fn comparisons_of_two_columns_keep_the_rows_the_tree_walk_keeps() {
-    let schema = Schema::numbered(
+    let schema = BoundSchema::numbered(
         vec![Field::new("x", LogicalType::Integer), Field::new("z", LogicalType::Integer)],
         0,
     );
@@ -619,7 +569,8 @@ fn comparisons_of_two_columns_keep_the_rows_the_tree_walk_keeps() {
         let chunk = Chunk::new(vec![x, z]).expect("two columns");
         for predicate in predicates {
             let (plan, list) = projection(&format!("{predicate}::BOOLEAN AS p"));
-            let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+            let prepared =
+                ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
             let mut scratch = prepared.scratch();
             let flags = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
             let expected =
@@ -663,7 +614,7 @@ fn a_settled_conjunct_is_left_out_of_the_filter() {
     let both = "((#0.0::INTEGER > 1::INTEGER)::BOOLEAN AND (#0.0::INTEGER < 3::INTEGER)::BOOLEAN)\
                 ::BOOLEAN AS p";
     let (plan, list) = projection(both);
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     assert_eq!(prepared.conjuncts(), Some(2));
     let mut scratch = prepared.scratch();
     let wanted = |predicate: &str| {
@@ -796,7 +747,7 @@ fn registered_builtin_like_reads_only_survivors_and_untagged_calls_stay_opaque()
             ConjunctionExpr { op: ConjunctionOp::And, children },
             LogicalType::Boolean,
         );
-        let prepared = Prepared::one(&plan, root, &schema).unwrap();
+        let prepared = ExpressionExecutor::one(&plan, root, &schema).unwrap();
         let kept = prepared.evaluate_filter(&chunk, &mut prepared.scratch()).unwrap();
         assert_eq!(kept.indices(), &[0]);
         assert_eq!(rows.load(Ordering::Relaxed), expected_rows);
@@ -844,7 +795,7 @@ fn a_branch_behind_one_that_accepted_every_row_does_not_run() {
                      (\"//\"(#0.0::INTEGER, 0::INTEGER)::INTEGER > 0::INTEGER)::BOOLEAN)\
                      ::BOOLEAN";
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
     let kept =
         prepared.evaluate_filter(&chunk, &mut scratch).expect("the second branch never runs");
@@ -865,9 +816,9 @@ fn a_filter_learns_which_conjunct_to_run_first() {
     let predicate = "((#0.0::INTEGER > 0::INTEGER)::BOOLEAN AND (#0.0::INTEGER > 9::INTEGER)\
                      ::BOOLEAN)::BOOLEAN";
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
-    let root = prepared.roots[0];
+    let root = prepared.root_step();
     assert_eq!(scratch.order(root), None, "nothing has run yet");
     let kept = prepared.evaluate_filter(&chunk, &mut scratch).expect("the filter runs");
     assert!(kept.is_empty());
@@ -891,7 +842,7 @@ fn reordering_never_changes_which_rows_survive() {
                      (\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER < 4::INTEGER)::BOOLEAN AND \
                      (#0.1::VARCHAR = 'a'::VARCHAR)::BOOLEAN)::BOOLEAN";
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
     let flags = evaluate(&plan, list[0], &schema, &chunk).expect("the tree walk runs");
     let expected = Selection::from_predicate(chunk.len(), |row| is_true(&flags.value_at(row)));
@@ -913,7 +864,7 @@ fn a_nested_connective_stops_where_the_outer_one_would() {
                      ::BOOLEAN AND (\"//\"(#0.0::INTEGER, 0::INTEGER)::INTEGER > 0::INTEGER)\
                      ::BOOLEAN)::BOOLEAN)::BOOLEAN";
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
     let kept = prepared.evaluate_filter(&chunk, &mut scratch).expect("the division never happens");
     assert!(kept.is_empty());
@@ -984,9 +935,10 @@ fn a_filter_over_a_selected_chunk_keeps_the_same_rows() {
     let predicate = "((#0.0::INTEGER >= 1::INTEGER)::BOOLEAN AND \
                      (#0.1::VARCHAR = 'a'::VARCHAR)::BOOLEAN)::BOOLEAN";
     let (plan, list) = projection(&format!("{predicate} AS p"));
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the predicate resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the predicate resolves");
     let mut scratch = prepared.scratch();
-    let narrowed = narrow(&chunk, &[0, 3]).expect("two of the four rows");
+    let selected = Selection::from_predicate(chunk.len(), |row| row == 0 || row == 3);
+    let narrowed = chunk.select(&selected).expect("two of the four rows");
     let threaded = prepared.evaluate_filter(&narrowed, &mut scratch).expect("the filter runs");
     let flags = evaluate(&plan, list[0], &schema, &narrowed).expect("the tree walk runs");
     let expected = Selection::from_predicate(narrowed.len(), |row| is_true(&flags.value_at(row)));
@@ -999,7 +951,7 @@ fn a_filter_over_a_selected_chunk_keeps_the_same_rows() {
 fn a_scratch_used_twice_gives_the_same_answer_twice() {
     let (schema, chunk) = input();
     let (plan, list) = projection("\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS a");
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expressions resolve");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expressions resolve");
     let mut scratch = prepared.scratch();
     let mut once = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut once).expect("the first chunk runs");
@@ -1014,7 +966,7 @@ fn taking_the_chunk_answers_what_borrowing_it_does() {
     let (plan, list) = projection(
         "#0.0::INTEGER AS a, \"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS b, #0.0::INTEGER AS c",
     );
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expressions resolve");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expressions resolve");
     let mut scratch = prepared.scratch();
     let mut borrowed = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut borrowed).expect("the borrowed chunk runs");
@@ -1027,9 +979,9 @@ fn taking_the_chunk_answers_what_borrowing_it_does() {
 fn a_shared_computed_root_is_compiled_once() {
     let (schema, chunk) = input();
     let (plan, list) = projection("\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS a");
-    let prepared = Prepared::shared(&plan, &[list[0], list[0]], &schema)
+    let prepared = ExpressionExecutor::shared(&plan, &[list[0], list[0]], &schema)
         .expect("the shared expression resolves");
-    assert_eq!(prepared.steps.len(), 3);
+    assert_eq!(prepared.step_count(), 3);
     let mut scratch = prepared.scratch();
     let mut answers = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut answers).expect("both roots are returned");
@@ -1042,7 +994,7 @@ fn a_shared_computed_root_is_compiled_once() {
 fn a_shorter_chunk_after_a_longer_one_is_evaluated_at_its_own_length() {
     let (schema, chunk) = input();
     let (plan, list) = projection("7::INTEGER AS a");
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expressions resolve");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expressions resolve");
     let mut scratch = prepared.scratch();
     let mut full = Vec::new();
     prepared.evaluate(&chunk, &mut scratch, &mut full).expect("the full chunk runs");
@@ -1075,7 +1027,7 @@ fn an_aggregate_is_refused_when_it_is_prepared() {
         panic!("the root of that text is an aggregate");
     };
     let list = plan.expr_list(aggregates).to_vec();
-    let error = Prepared::new(&plan, &list, &schema).expect_err("sum is not a scalar");
+    let error = ExpressionExecutor::new(&plan, &list, &schema).expect_err("sum is not a scalar");
     assert!(error.message().contains("sum"), "{error}");
 }
 
@@ -1088,7 +1040,7 @@ fn prepares(expr: &str, lifted: usize) {
     let (schema, _) = input();
     let projected = format!("{expr} AS a");
     let (plan, list) = projection(&projected);
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expression resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expression resolves");
     assert_eq!(prepared.hoisted(), lifted, "`{expr}`");
     agrees(&projected);
 }
@@ -1127,7 +1079,7 @@ fn folds(expr: &str, sets: usize) {
     let (schema, _) = input();
     let projected = format!("{expr} AS a");
     let (plan, list) = projection(&projected);
-    let prepared = Prepared::new(&plan, &list, &schema).expect("the expression resolves");
+    let prepared = ExpressionExecutor::new(&plan, &list, &schema).expect("the expression resolves");
     assert_eq!(prepared.sets(), sets, "`{expr}`");
     agrees(&projected);
 }
@@ -1245,7 +1197,8 @@ fn a_comparison_against_a_literal_builds_it_once() {
         ("(1::INTEGER = 2::INTEGER)::BOOLEAN AS p", 0),
     ] {
         let (plan, list) = projection(expr);
-        let prepared = Prepared::new(&plan, &list, &schema).expect("the expression resolves");
+        let prepared =
+            ExpressionExecutor::new(&plan, &list, &schema).expect("the expression resolves");
         assert_eq!(prepared.literals_built(), built, "`{expr}`");
         agrees(expr);
     }
@@ -1260,7 +1213,8 @@ fn a_comparison_against_a_literal_builds_it_once() {
 fn a_pattern_that_does_not_compile_fails_on_the_chunk_and_not_before() {
     let (schema, chunk) = input();
     let (plan, list) = projection("\"regexp_matches\"(#0.1::VARCHAR, 'a('::VARCHAR)::BOOLEAN AS a");
-    let prepared = Prepared::new(&plan, &list, &schema).expect("preparing does not compile it");
+    let prepared =
+        ExpressionExecutor::new(&plan, &list, &schema).expect("preparing does not compile it");
     assert_eq!(prepared.hoisted(), 0);
     let mut scratch = prepared.scratch();
     let mut out = Vec::new();

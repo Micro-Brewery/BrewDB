@@ -1,12 +1,13 @@
 use brew_common::{Field, LogicalType};
-use brew_expr::{ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputExpr};
+use brew_expr::{
+    BoundSchema, ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputBindings, InputExpr,
+};
 use std::sync::Arc;
 
-use crate::{InputBindings, Operator, Schema};
-use crate::{PhysicalPlan, Project, TableReference, TableScan};
+use brew_physical_planner::{Operator, PhysicalPlan, Project, TableReference, TableScan};
 
-fn layout(bindings: &[ColumnBinding]) -> Schema {
-    Schema::new(
+fn layout(bindings: &[ColumnBinding]) -> BoundSchema {
+    BoundSchema::new(
         bindings
             .iter()
             .map(|b| Field::new(format!("c{}", b.column), LogicalType::Integer))
@@ -39,7 +40,7 @@ fn wrong_scope_and_wrong_type_are_rejected_before_preparation() {
     assert!(
         InputBindings::resolve(&arena, &[column], &layout(&[ColumnBinding::new(4, 0)])).is_err()
     );
-    let wrong_type = Schema::numbered(vec![Field::new("c", LogicalType::BigInt)], 3);
+    let wrong_type = BoundSchema::numbered(vec![Field::new("c", LogicalType::BigInt)], 3);
     assert!(InputBindings::resolve(&arena, &[column], &wrong_type).is_err());
     let input = arena.add_expression(InputExpr::new(0), LogicalType::Integer);
     assert!(InputBindings::resolve(&arena, &[input], &wrong_type).is_err());
@@ -67,7 +68,7 @@ fn a_layout_rewrite_must_update_its_executable_slots() {
             input: 0,
             exprs: vec![expr],
             bindings: inputs,
-            output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
+            output: BoundSchema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
             provided: scan.node.properties(),
         }),
     };
@@ -90,8 +91,8 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
         input: 0,
         exprs: vec![expr],
         bindings: InputBindings::resolve(&arena, &[expr], &scan.output).expect("bindings"),
-        output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
-        provided: crate::PhysicalOperator::properties(&scan),
+        output: BoundSchema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
+        provided: brew_physical_planner::PhysicalOperator::properties(&scan),
     };
     let plan = PhysicalPlan::new(
         vec![
@@ -136,7 +137,7 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
         TableReference { catalog: "memory".into(), schema: "main".into(), table: "t".into() },
         1,
     );
-    let provided = crate::PhysicalOperator::properties(&scan);
+    let provided = brew_physical_planner::PhysicalOperator::properties(&scan);
     let source = Operator { logical: 0, node: Arc::new(scan) };
     let project = Operator {
         logical: 1,

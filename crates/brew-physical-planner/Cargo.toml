@@ -1,7 +1,5 @@
 [package]
 name = "brew-physical-planner"
-# These unit modules retain access to private implementation details.
-autotests = false
 description = "Physical plans, operators, expression evaluation, and extensible physical planning shared by vectorized and compiled backends."
 version.workspace = true
 edition.workspace = true
@@ -15,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-txn.workspace = true
 brew-common.workspace = true
 brew-vector.workspace = true
 brew-expr.workspace = true
@@ -23,6 +22,9 @@ brew-pipeline.workspace = true
 brew-storage.workspace = true
 brew-catalog.workspace = true
 brew-logical-planner.workspace = true
+
+[dev-dependencies]
+brew-expr = { workspace = true, features = ["test-inspect"] }
 
 [lints]
 workspace = true

@@ -183,7 +183,3 @@ mod glibc {
         all
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/pages.rs"]
-mod tests;

@@ -38,8 +38,7 @@ use brew_storage::RowAccess;
 use brew_storage::graph_model::{Adjacency, Cursor, KeyMap, Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Selection, VECTOR_SIZE, Vector};
 
-use crate::schema::Schema;
-use brew_physical_planner::{Prepared, Scratch};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_pipeline::compaction_registry as compaction;
 
 /// A part is read whole when a batch wants at least one of every this many of its rows.
@@ -147,17 +146,17 @@ enum Tests {
     Pairs {
         /// The columns of an arriving chunk the tests read, in the order they sit in a pair.
         carried: Vec<usize>,
-        tests: Vec<Prepared>,
+        tests: Vec<ExpressionExecutor>,
     },
     /// The sibling's `column` against `other`, a value of the row, after the conditions on the
     /// sibling alone.
     Compared {
-        own: Vec<Prepared>,
+        own: Vec<ExpressionExecutor>,
         /// Which way round, with the sibling's column on the left.
         op: CompareOp,
         /// Where the column is among the columns read.
         column: usize,
-        other: Box<Prepared>,
+        other: Box<ExpressionExecutor>,
     },
     /// None, because the equality was the whole join and the child side was its table read whole.
     /// A row is then kept or dropped on whether its parent has a child at all, which the link or
@@ -174,11 +173,11 @@ enum Tests {
 #[derive(Debug)]
 struct Also {
     kind: JoinKind,
-    own: Vec<Prepared>,
+    own: Vec<ExpressionExecutor>,
     op: CompareOp,
     /// Where the column is among the columns this walk reads.
     column: usize,
-    other: Box<Prepared>,
+    other: Box<ExpressionExecutor>,
     /// Where each column this walk reads is among the columns read, in the order this walk reads
     /// them.
     picks: Vec<usize>,
@@ -186,7 +185,7 @@ struct Also {
 
 #[derive(Debug)]
 pub(crate) struct Walking {
-    scratch: Vec<Scratch>,
+    scratch: Vec<ExpressionState>,
     /// The keys of a chunk, when they read as one block of integers.
     keys: Vec<i64>,
     /// The siblings of one batch, each once, in the order they were found.
@@ -207,8 +206,8 @@ pub(crate) struct Walking {
     /// The row's side of the comparison, `None` for a null.
     sides: Vec<Option<i64>>,
     /// The scratch, the row's side and the rows marked of the second walk, see [`Also`].
-    also_scratch: Vec<Scratch>,
-    also_other: Scratch,
+    also_scratch: Vec<ExpressionState>,
+    also_other: ExpressionState,
     also_sides: Vec<Option<i64>>,
     also_hit: Vec<bool>,
     /// The sibling's side at each of `rids`, whatever it is where `pass` is false.
@@ -217,7 +216,7 @@ pub(crate) struct Walking {
     pass: Vec<bool>,
     /// Where each of `rids` went when they were read in order.
     moved: Vec<u32>,
-    other: Scratch,
+    other: ExpressionState,
     /// Whether `rids` rises, which is a child read in its parent's order.
     rising: bool,
     found: Vec<Rid>,
@@ -238,7 +237,7 @@ impl Siblings {
     pub(crate) fn new(
         plan: &Plan,
         walk: Walk,
-        arriving: &Schema,
+        arriving: &BoundSchema,
         seams: &Settings,
         cancel: Cancel,
     ) -> Result<Self> {
@@ -252,7 +251,7 @@ impl Siblings {
                     own,
                     op,
                     column,
-                    other: Box::new(Prepared::one(plan, other, arriving)?),
+                    other: Box::new(ExpressionExecutor::one(plan, other, arriving)?),
                 }
             }
             None => {
@@ -285,11 +284,11 @@ impl Siblings {
                     fields.push(field.clone());
                     bindings.push(ColumnBinding::new(walk.index, *column));
                 }
-                let pair = Schema::new(fields, bindings)?;
+                let pair = BoundSchema::new(fields, bindings)?;
                 let tests = walk
                     .tests
                     .iter()
-                    .map(|&test| Prepared::one(plan, test, &pair))
+                    .map(|&test| ExpressionExecutor::one(plan, test, &pair))
                     .collect::<Result<Vec<_>>>()?;
                 Tests::Pairs { carried, tests }
             }
@@ -320,7 +319,7 @@ impl Siblings {
     ///
     /// If either walk does not compare a column of the sibling with the row, or a condition does
     /// not read as an expression over the sibling.
-    pub(crate) fn also(mut self, plan: &Plan, walk: Walk, arriving: &Schema) -> Result<Self> {
+    pub(crate) fn also(mut self, plan: &Plan, walk: Walk, arriving: &BoundSchema) -> Result<Self> {
         let refused = || Error::internal("a sibling walk fused with one that compares nothing");
         if !matches!(self.tests, Tests::Compared { .. }) || walk.tests.is_empty() {
             return Err(refused());
@@ -342,7 +341,7 @@ impl Siblings {
             own,
             op,
             column,
-            other: Box::new(Prepared::one(plan, other, arriving)?),
+            other: Box::new(ExpressionExecutor::one(plan, other, arriving)?),
             picks,
         });
         Ok(self)
@@ -350,7 +349,8 @@ impl Siblings {
 
     #[must_use]
     pub(crate) fn in_session(mut self, session: &Session) -> Self {
-        let all = |tests: Vec<Prepared>| tests.into_iter().map(|test| test.in_session(session));
+        let all =
+            |tests: Vec<ExpressionExecutor>| tests.into_iter().map(|test| test.in_session(session));
         self.tests = match self.tests {
             Tests::Pairs { carried, tests } => {
                 Tests::Pairs { carried, tests: all(tests).collect() }
@@ -644,7 +644,7 @@ impl Siblings {
         &self,
         chunk: &Chunk,
         carried: &[usize],
-        tests: &[Prepared],
+        tests: &[ExpressionExecutor],
         local: &mut Walking,
     ) -> Result<()> {
         // A child in no order, or a parent that came back after another, is read in row order and
@@ -713,7 +713,7 @@ impl Siblings {
     /// the sibling alone.
     fn compare(
         &self,
-        own: &[Prepared],
+        own: &[ExpressionExecutor],
         op: CompareOp,
         column: usize,
         local: &mut Walking,
@@ -819,20 +819,20 @@ fn sibling_tests(
     walk: &Walk,
     at: usize,
     column: u32,
-) -> Result<(Vec<Prepared>, usize)> {
+) -> Result<(Vec<ExpressionExecutor>, usize)> {
     let mut fields = Vec::with_capacity(walk.read.len());
     let mut bindings = Vec::with_capacity(walk.read.len());
     for (column, _, field) in &walk.read {
         fields.push(field.clone());
         bindings.push(ColumnBinding::new(walk.index, *column));
     }
-    let sibling = Schema::new(fields, bindings)?;
+    let sibling = BoundSchema::new(fields, bindings)?;
     let own = walk
         .tests
         .iter()
         .enumerate()
         .filter(|&(test, _)| test != at)
-        .map(|(_, &test)| Prepared::one(plan, test, &sibling))
+        .map(|(_, &test)| ExpressionExecutor::one(plan, test, &sibling))
         .collect::<Result<Vec<_>>>()?;
     let column = walk
         .read
@@ -879,9 +879,9 @@ fn coalesce(rids: &[u32], runs: &mut Vec<(u64, u32)>) {
 /// nothing evaluates over what it would keep.
 fn values_of(
     chunk: Chunk,
-    own: &[Prepared],
+    own: &[ExpressionExecutor],
     column: usize,
-    scratch: &mut [Scratch],
+    scratch: &mut [ExpressionState],
     values: &mut Vec<i64>,
     pass: &mut Vec<bool>,
 ) -> Result<()> {
@@ -1023,8 +1023,12 @@ impl Stream for Siblings {
     fn local(&self) -> Walking {
         Walking {
             scratch: match &self.tests {
-                Tests::Pairs { tests, .. } => tests.iter().map(Prepared::scratch).collect(),
-                Tests::Compared { own, .. } => own.iter().map(Prepared::scratch).collect(),
+                Tests::Pairs { tests, .. } => {
+                    tests.iter().map(ExpressionExecutor::scratch).collect()
+                }
+                Tests::Compared { own, .. } => {
+                    own.iter().map(ExpressionExecutor::scratch).collect()
+                }
                 Tests::Bare => Vec::new(),
             },
             keys: Vec::new(),
@@ -1039,7 +1043,7 @@ impl Stream for Siblings {
             also_scratch: self
                 .also
                 .as_ref()
-                .map(|also| also.own.iter().map(Prepared::scratch).collect())
+                .map(|also| also.own.iter().map(ExpressionExecutor::scratch).collect())
                 .unwrap_or_default(),
             also_other: self.also.as_ref().map(|also| also.other.scratch()).unwrap_or_default(),
             also_sides: Vec::new(),
@@ -1048,7 +1052,7 @@ impl Stream for Siblings {
             pass: Vec::new(),
             moved: Vec::new(),
             other: match &self.tests {
-                Tests::Pairs { .. } | Tests::Bare => Scratch::default(),
+                Tests::Pairs { .. } | Tests::Bare => ExpressionState::default(),
                 Tests::Compared { other, .. } => other.scratch(),
             },
             rising: true,

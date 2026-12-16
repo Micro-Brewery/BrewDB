@@ -53,7 +53,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 use brew_common::{Field, LogicalType, Value};
-use brew_exec_vectorized::{Prepared, Schema, evaluate_all};
+use brew_expr::{BoundSchema, ExpressionExecutor, evaluate_all};
 use brew_functions::common::{Comparison, compare, fallback, selection};
 use brew_functions::scalar::dispatch::call;
 use brew_logical_planner::{Plan, Project};
@@ -838,7 +838,7 @@ fn expression_columns() -> Vec<Field> {
 /// both of them call the same kernel with the same validity once they get there. A null rate here
 /// would move both columns by the same amount and would say nothing about the difference between
 /// them, which is the only number the table is for.
-fn expression_input(rows: usize) -> (Schema, Chunk) {
+fn expression_input(rows: usize) -> (BoundSchema, Chunk) {
     let all = cases();
     let bigint = all.iter().find(|case| case.layout == "Int64").expect("the list has a bigint");
     let double = all.iter().find(|case| case.layout == "Float64").expect("the list has a double");
@@ -849,7 +849,7 @@ fn expression_input(rows: usize) -> (Schema, Chunk) {
     for column in 0..8 {
         columns.push(flat(double, rows, column as i64, 0));
     }
-    let schema = Schema::numbered(expression_columns(), 0);
+    let schema = BoundSchema::numbered(expression_columns(), 0);
     (schema, Chunk::new(columns).expect("sixteen columns of the same length"))
 }
 
@@ -943,8 +943,8 @@ fn expressions(cells: &mut Vec<Cell>) {
         let list = plan.expr_list(exprs).to_vec();
         for &rows in CHUNKS {
             let (schema, chunk) = expression_input(rows);
-            let prepared =
-                Prepared::new(&plan, &list, &schema).expect("every shape here is a resolvable one");
+            let prepared = ExpressionExecutor::new(&plan, &list, &schema)
+                .expect("every shape here is a resolvable one");
             let mut scratch = prepared.scratch();
 
             fallback::reset();
@@ -999,7 +999,7 @@ fn expressions(cells: &mut Vec<Cell>) {
 /// of four of them is one filter wearing four hats. Here the scramble is salted per column, so four
 /// conjuncts that each keep a fifth of the rows keep about a six hundredth of them together, which
 /// is what a real predicate does and is the only shape where threading has anything to show.
-fn filter_input(rows: usize) -> (Schema, Chunk) {
+fn filter_input(rows: usize) -> (BoundSchema, Chunk) {
     let mut columns = Vec::new();
     let mut fields = Vec::new();
     for column in 0..4 {
@@ -1011,7 +1011,7 @@ fn filter_input(rows: usize) -> (Schema, Chunk) {
         );
         fields.push(Field::new(format!("c{column}"), LogicalType::BigInt));
     }
-    let schema = Schema::numbered(fields, 0);
+    let schema = BoundSchema::numbered(fields, 0);
     (schema, Chunk::new(columns).expect("four columns of the same length"))
 }
 
@@ -1055,9 +1055,9 @@ fn filter_shapes() -> Vec<Shape> {
 /// The filter table: a predicate evaluated whole against the same predicate threaded.
 ///
 /// Both sides are the prepared form, so what is between them is the threading and nothing else. The
-/// whole side is what [`Prepared::evaluate_one`] and [`selection`] were doing before there was a
+/// whole side is what [`ExpressionExecutor::evaluate_one`] and [`selection`] were doing before there was a
 /// threaded path: every conjunct over every row, the flag vectors combined, and the selection built
-/// from the answer. The threaded side is [`Prepared::evaluate_filter`], which runs a conjunct at a
+/// from the answer. The threaded side is [`ExpressionExecutor::evaluate_filter`], which runs a conjunct at a
 /// time over the rows the ones before it left.
 ///
 /// The two are checked against each other before either is timed, for the reason [`expressions`]
@@ -1083,8 +1083,8 @@ fn filters(cells: &mut Vec<Cell>) {
         let list = plan.expr_list(exprs).to_vec();
         for &rows in CHUNKS {
             let (schema, chunk) = filter_input(rows);
-            let prepared =
-                Prepared::new(&plan, &list, &schema).expect("every shape here is a resolvable one");
+            let prepared = ExpressionExecutor::new(&plan, &list, &schema)
+                .expect("every shape here is a resolvable one");
             let mut scratch = prepared.scratch();
 
             fallback::reset();

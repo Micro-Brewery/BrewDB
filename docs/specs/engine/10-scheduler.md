@@ -48,7 +48,7 @@ The recursive anchor is a pipeline. Each iteration builds the recursive side ove
 
 `Cancel` is checked by the driver at batch boundaries and by long-running operator loops that can exceed a batch's ordinary work. Errors unwind local state, reservations and spill owners. The driver records worker CPU, the slowest instance, finish work and start imbalance so operator timing can be interpreted alongside pipeline latency. [Cancellation](../../../crates/brew-common/src/cancel.rs), [parallel timings](../../../crates/brew-pipeline/src/parallel.rs), [query totals](../../../crates/brew-exec/src/query.rs)
 
-Tests in `brew-pipeline` exercise serial and parallel execution, task errors, work distribution, ordering and local-state combination. Existing operator tests verify the particular parallel and low-memory paths they support. [Pipeline tests](../../../crates/brew-pipeline/src/tests.rs), [pool tests](../../../crates/brew-pipeline/src/pool.rs)
+Tests in `brew-pipeline` exercise serial and parallel execution, task errors, work distribution, ordering and local-state combination. Existing operator tests verify the particular parallel and low-memory paths they support. [Pipeline tests](../../../crates/brew-pipeline/tests/pipeline.rs), [pool tests](../../../crates/brew-pipeline/src/pool.rs)
 
 
 ## 10.10 Statement scope and output

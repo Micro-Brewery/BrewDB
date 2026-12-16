@@ -9,9 +9,9 @@ pub use probe::columns;
 pub use stages::{JoinBuild, JoinFilters};
 
 use super::common::inputs::{join_output, pair_inputs};
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 use brew_logical_planner::{BuildSide, JoinKind};
 use std::sync::Arc;
 
@@ -29,7 +29,7 @@ pub struct Join {
     /// Condition expressions owned by this join.
     pub exprs: Vec<ExprRef>,
     /// Output layout.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
 }
@@ -59,7 +59,7 @@ impl PhysicalOperator for Join {
         &self.inputs
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

@@ -6,7 +6,8 @@ use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::Plan;
 
-use crate::{Operator, PhysicalOperator, Schema, Window};
+use crate::{Operator, PhysicalOperator, Window};
+use brew_expr::BoundSchema;
 
 pub(super) fn plan_window(
     plan: &Plan,
@@ -26,7 +27,8 @@ pub(super) fn plan_window(
         .enumerate()
         .map(|(pos, &e)| Field::new(format!("w{pos}"), plan.expr_type(e).clone()))
         .collect();
-    let output = Schema::concat(operators[input].output(), &Schema::numbered(added_fields, index));
+    let output =
+        BoundSchema::concat(operators[input].output(), &BoundSchema::numbered(added_fields, index));
     Ok(Arc::new(Window {
         input,
         index,

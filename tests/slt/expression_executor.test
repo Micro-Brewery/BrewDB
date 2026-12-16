@@ -1,0 +1,78 @@
+# name: slt/expression_executor.test
+# description: Vectorized and compiled expression evaluation at scan and projection boundaries
+# group: [expressions]
+
+statement ok
+CREATE TABLE inputs (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO inputs VALUES (1,'12'),(2,'bad'),(3,NULL),(4,'12'),(5,'21');
+
+statement ok
+SET engine = 'vectorized';
+
+statement ok
+SET graph_sections = 'on';
+
+query II
+SELECT id, CASE WHEN v LIKE '1%' THEN CAST(v AS INTEGER) ELSE 0 END FROM inputs ORDER BY id;
+----
+1	12
+2	0
+3	0
+4	12
+5	0
+
+query I
+SELECT id FROM inputs WHERE try_cast(v AS INTEGER) > 10 AND v LIKE '1%' ORDER BY id;
+----
+1
+4
+
+statement ok
+SET graph_sections = 'off';
+
+query I
+SELECT id FROM inputs WHERE id IN (1,2,3,4) AND id >= 2 AND id < 4 AND v IS NOT NULL;
+----
+2
+
+query I
+SELECT count(*) FROM inputs WHERE regexp_matches(v, '^1[0-9]$');
+----
+2
+
+query I
+SELECT list_transform([id, id+1], lambda x: x + id)[1] FROM inputs ORDER BY id;
+----
+2
+4
+6
+8
+10
+
+statement ok
+SET engine = 'compiled';
+
+query I
+SELECT id FROM inputs WHERE try_cast(v AS INTEGER) > 10 AND v LIKE '1%' ORDER BY id;
+----
+1
+4
+
+statement ok
+SET graph_sections = 'on';
+
+query I
+SELECT sum(id * 2 + 1) FROM inputs WHERE id >= 2 AND id < 5;
+----
+21
+
+query II
+SELECT id, CASE WHEN v LIKE '1%' THEN CAST(v AS INTEGER) ELSE 0 END FROM inputs ORDER BY id;
+----
+1	12
+2	0
+3	0
+4	12
+5	0

@@ -31,6 +31,7 @@ pub struct ScalarFunctionArgs<'a> {
     pub rows: usize,
     pub return_field: ReturnField<'a>,
     pub written: Written<'a>,
+    pub time_zone: brew_common::SessionTimeZone,
 }
 
 impl std::fmt::Debug for ScalarFunctionArgs<'_> {
@@ -40,6 +41,7 @@ impl std::fmt::Debug for ScalarFunctionArgs<'_> {
             .field("rows", &self.rows)
             .field("return_field", &self.return_field)
             .field("written", &self.written.is_some())
+            .field("time_zone", &self.time_zone)
             .finish()
     }
 }

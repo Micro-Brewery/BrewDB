@@ -3,8 +3,9 @@ use super::{
     Fetch, FetchTarget,
     storage::{CatalogRows, File},
 };
-use crate::{ExecutionResources, PrepareContext, Prepared, Scratch};
+use crate::{ExecutionResources, PrepareContext};
 use brew_common::{Error, LogicalType, Result};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_pipeline::{Progress, Stream};
 use brew_storage::table_scanner::FileRows;
 use brew_vector::{Chunk, Data, Vector};
@@ -18,14 +19,14 @@ enum Reader<'q> {
 #[derive(Debug)]
 pub(super) struct FetchStream<'q> {
     reader: Reader<'q>,
-    row: Prepared,
+    row: ExpressionExecutor,
     keep_input: bool,
     types: Vec<LogicalType>,
 }
 
 #[derive(Debug)]
 pub(super) struct Fetching {
-    scratch: Scratch,
+    scratch: ExpressionState,
     file: Option<Box<dyn FileRows>>,
 }
 
@@ -35,7 +36,8 @@ impl<'q> FetchStream<'q> {
         ctx: &PrepareContext<'_, 'q>,
         resources: &ExecutionResources<'_, 'q>,
     ) -> Result<Self> {
-        let row = Prepared::one(ctx.plan, fetch.row, ctx.input(0)?)?.in_session(ctx.session);
+        let row =
+            ExpressionExecutor::one(ctx.plan, fetch.row, ctx.input(0)?)?.in_session(ctx.session);
         let fields = fetch.fetched.fields();
         let reader = match &fetch.target {
             FetchTarget::File => {

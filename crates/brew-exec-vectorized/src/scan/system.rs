@@ -25,12 +25,12 @@ use brew_pipeline::{Morsel, Progress};
 use brew_vector::Chunk;
 
 use crate::scan::source::{Handout, position};
-use crate::schema::Schema;
+use brew_expr::BoundSchema;
 
 /// The rows of one metadata or virtual system table, in the columns the plan asked for.
 #[derive(Debug)]
 pub(crate) struct Metadata {
-    schema: Schema,
+    schema: BoundSchema,
     chunks: Vec<Chunk>,
     handout: Handout,
 }
@@ -62,7 +62,7 @@ impl Metadata {
                 })?;
             positions.push(position);
         }
-        let schema = Schema::numbered(wanted, index);
+        let schema = BoundSchema::numbered(wanted, index);
         let chunks = brew_functions::table::metadata_chunks(name, all, rows, &positions)?;
         let handout = Handout::new(chunks.len());
         Ok(Self { schema, chunks, handout })

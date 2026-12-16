@@ -1,6 +1,6 @@
 [package]
 name = "brew-expr"
-description = "Bound expression arenas, function contracts and versioned registries."
+description = "Bound expressions, batch evaluation, predicates and function contracts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,6 +15,10 @@ readme.workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-vector.workspace = true
+
+[features]
+test-inspect = []
+test-counters = []
 
 [lints]
 workspace = true

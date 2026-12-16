@@ -3,14 +3,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::{Prepared, Scratch};
 use brew_common::{Cancel, Error, LogicalType, Memory, Result, Session, Value};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_logical_planner::Plan;
 use brew_pipeline::Lease;
 use brew_pipeline::{GlobalSourceState, Morsel, Progress, Sink};
 use brew_vector::{Chunk, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::aggregate::sink::{AggregateSink, Partitioned};
 
@@ -18,7 +17,7 @@ use crate::operators::aggregate::sink::{AggregateSink, Partitioned};
 #[derive(Debug)]
 pub(crate) struct GroupingSetsSink<'a> {
     aggregates: Vec<AggregateSink<'a>>,
-    inputs: Prepared,
+    inputs: ExpressionExecutor,
     input_maps: Vec<Vec<usize>>,
     cancel: Cancel,
     output: Arc<GroupingSetsSource>,
@@ -27,7 +26,7 @@ pub(crate) struct GroupingSetsSink<'a> {
 #[derive(Debug)]
 pub(crate) struct Local {
     aggregates: Vec<Partitioned>,
-    scratch: Scratch,
+    scratch: ExpressionState,
     evaluated: Vec<Vector>,
 }
 
@@ -46,7 +45,7 @@ pub(crate) struct GroupingSetsSource {
 impl<'a> GroupingSetsSink<'a> {
     pub(crate) fn new(
         plan: &'a Plan,
-        input: &Schema,
+        input: &BoundSchema,
         operator: &crate::GroupingSets,
         memory: &Memory,
         session: &Session,
@@ -101,7 +100,7 @@ impl<'a> GroupingSetsSink<'a> {
             prefixes: Mutex::default(),
             handed: AtomicU64::default(),
         });
-        let inputs = Prepared::shared(plan, &roots, input)?.in_session(session);
+        let inputs = ExpressionExecutor::shared(plan, &roots, input)?.in_session(session);
         Ok((
             Self {
                 aggregates,

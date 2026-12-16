@@ -8,10 +8,10 @@ mod source;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// Full-input pipeline-breaking sort (`ORDER BY`).
 #[derive(Debug, Clone)]
@@ -23,7 +23,7 @@ pub struct Sort {
     /// Sort key expressions.
     pub exprs: Vec<ExprRef>,
     /// Output layout inherited from child.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
 }
@@ -59,7 +59,7 @@ impl PhysicalOperator for Sort {
         std::slice::from_ref(&self.input)
     }
 
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
 

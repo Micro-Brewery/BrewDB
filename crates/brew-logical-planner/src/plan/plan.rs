@@ -1276,6 +1276,12 @@ impl brew_expr::ExprAccess for Plan {
     }
 }
 
+impl brew_expr::ExecutionInput for Plan {
+    fn function_provider(&self) -> &brew_expr::FunctionProvider {
+        &brew_functions::FUNCTION_PROVIDER
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate as logical;

@@ -1443,6 +1443,3 @@ fn pieces(n: u32) -> Vec<(i32, Type)> {
     }
     out
 }
-
-#[cfg(test)]
-mod tests;

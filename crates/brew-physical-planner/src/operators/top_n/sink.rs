@@ -121,12 +121,11 @@ use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::Schema;
 use crate::operators::Buffered;
 use crate::operators::common::order::{Place, rank};
 use crate::operators::common::rows;
 use crate::operators::top_n::cutoff::Cutoff;
-use crate::{Prepared, Scratch};
+use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// Above this bound, moving a sorted candidate array costs more than trimming in batches.
 const SORTED_BOUND: usize = 64;
@@ -400,7 +399,7 @@ fn place(left: &Cell, right: &Cell, key: SortKey) -> Result<Ordering> {
 pub(crate) struct TopNSink {
     keys: Vec<SortKey>,
     /// The key expressions, evaluated against the input's schema.
-    exprs: Prepared,
+    exprs: ExpressionExecutor,
     /// The input's types, which are also the output's.
     types: Vec<LogicalType>,
     /// Whether candidates carry their key as an integer as well, see [`Candidate::ordinal`].
@@ -430,7 +429,7 @@ pub(crate) struct TopNSink {
 #[derive(Debug)]
 pub(crate) struct Running {
     kept: Vec<Candidate>,
-    scratch: Scratch,
+    scratch: ExpressionState,
     charged: Reservation,
     failure: Option<Error>,
     /// The morsel this instance is reading and how many of its rows have arrived.
@@ -468,7 +467,7 @@ impl TopNSink {
     /// If a sort key does not resolve against the input's schema.
     pub(crate) fn new(
         plan: &Plan,
-        input: &Schema,
+        input: &BoundSchema,
         keys: Vec<SortKey>,
         count: u64,
         offset: u64,
@@ -484,7 +483,7 @@ impl TopNSink {
         let out = Buffered::new();
         let top = Self {
             ordinal,
-            exprs: Prepared::new(plan, &exprs, input)?,
+            exprs: ExpressionExecutor::new(plan, &exprs, input)?,
             keys,
             types: input.types(),
             count,

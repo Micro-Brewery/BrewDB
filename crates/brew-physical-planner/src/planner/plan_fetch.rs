@@ -1,7 +1,8 @@
 //! Both logical fetch forms lower to the same unary physical operator.
 use crate::plan::validation::single_input;
-use crate::{Fetch, FetchTarget, Operator, PhysicalOperator, Schema, TableReference};
+use crate::{Fetch, FetchTarget, Operator, PhysicalOperator, TableReference};
 use brew_common::Result;
+use brew_expr::BoundSchema;
 use brew_logical_planner::{self as logical, Plan};
 use std::sync::Arc;
 
@@ -44,9 +45,9 @@ pub(super) fn plan_fetch(
         }
     };
     exprs.push(row);
-    let fetched = Schema::numbered(plan.field_list(columns).to_vec(), index);
+    let fetched = BoundSchema::numbered(plan.field_list(columns).to_vec(), index);
     let output =
-        if keep_input { Schema::concat(child.output(), &fetched) } else { fetched.clone() };
+        if keep_input { BoundSchema::concat(child.output(), &fetched) } else { fetched.clone() };
     Ok(Arc::new(Fetch {
         input,
         index,

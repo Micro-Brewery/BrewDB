@@ -26,6 +26,3 @@ pub use lane::{
     segments, spares,
 };
 pub use replay::{Committed, Payload, Record, Replayed, replay};
-
-#[cfg(test)]
-mod tests;

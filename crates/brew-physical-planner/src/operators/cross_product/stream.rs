@@ -1,9 +1,7 @@
 //! Expand one left input against stored right chunks.
-use crate::{
-    Schema,
-    operators::{Buffered, common::gather::widen},
-};
+use crate::operators::{Buffered, common::gather::widen};
 use brew_common::{Error, LogicalType, Result, Value};
+use brew_expr::BoundSchema;
 use brew_pipeline::{Progress, Stream};
 use brew_vector::Chunk;
 /// An unconditional cross product.
@@ -27,7 +25,7 @@ use brew_vector::Chunk;
 pub(crate) struct CrossProductStream {
     left_types: Vec<LogicalType>,
     types: Vec<LogicalType>,
-    schema: Schema,
+    schema: BoundSchema,
     /// The right side, filled by the pipeline this one depends on.
     right: Buffered,
 }
@@ -43,13 +41,13 @@ pub(crate) struct Crossing {
 
 impl CrossProductStream {
     /// `right` is the handle on the chunks the other pipeline kept.
-    pub(crate) fn new(left: &Schema, right_schema: &Schema, right: Buffered) -> Self {
-        let schema = Schema::concat(left, right_schema);
+    pub(crate) fn new(left: &BoundSchema, right_schema: &BoundSchema, right: Buffered) -> Self {
+        let schema = BoundSchema::concat(left, right_schema);
         Self { left_types: left.types(), types: schema.types(), schema, right }
     }
 
     /// What this operator produces, which is both sides' columns.
-    pub(crate) fn schema(&self) -> &Schema {
+    pub(crate) fn schema(&self) -> &BoundSchema {
         &self.schema
     }
 }
@@ -108,8 +106,8 @@ mod tests {
             .expect("integer data");
         Chunk::new(vec![column]).expect("one column")
     }
-    fn schema(name: &str, table: u32) -> Schema {
-        Schema::numbered(vec![Field::new(name, LogicalType::Integer)], table)
+    fn schema(name: &str, table: u32) -> BoundSchema {
+        BoundSchema::numbered(vec![Field::new(name, LogicalType::Integer)], table)
     }
     /// Every output chunk of one cross product over one left chunk, in the order it produced them.
     fn crossed(cross: &CrossProductStream, left: &[i32]) -> Vec<Vec<Value>> {

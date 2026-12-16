@@ -4,10 +4,10 @@ mod state;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprRef, Slice};
 
 use crate::plan::validation::single_input;
-use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
+use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
 /// One input and multiple independent grouping-set states. Output columns are keys, mask,
 /// then aggregate results; set order and repeated instances are semantic metadata.
@@ -26,7 +26,7 @@ pub struct GroupingSets {
     /// Scalar group expressions followed by aggregate expression roots.
     pub exprs: Vec<ExprRef>,
     /// Keys, internal mask and aggregate result schema.
-    pub output: Schema,
+    pub output: BoundSchema,
     /// Proven physical properties.
     pub provided: Properties,
 }
@@ -64,7 +64,7 @@ impl PhysicalOperator for GroupingSets {
     fn inputs(&self) -> &[usize] {
         std::slice::from_ref(&self.input)
     }
-    fn schema(&self) -> &Schema {
+    fn schema(&self) -> &BoundSchema {
         &self.output
     }
     fn properties(&self) -> Properties {

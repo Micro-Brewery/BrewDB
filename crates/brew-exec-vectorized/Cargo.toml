@@ -13,6 +13,7 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+brew-expr.workspace = true
 brew-common.workspace = true
 brew-functions.workspace = true
 brew-logical-planner.workspace = true

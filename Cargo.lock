@@ -145,6 +145,7 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
+ "brew-expr",
  "brew-formats",
  "brew-functions",
  "brew-logical-planner",
@@ -267,6 +268,7 @@ dependencies = [
  "brew-logical-planner",
  "brew-pipeline",
  "brew-storage",
+ "brew-txn",
  "brew-vector",
 ]
 
@@ -356,6 +358,7 @@ version = "0.10.16"
 dependencies = [
  "brew-catalog",
  "brew-common",
+ "brew-expr",
  "brew-io",
  "brew-storage",
  "brew-vector",
@@ -1152,7 +1155,7 @@ version = "0.10.16"
 dependencies = [
  "brew",
  "brew-common",
- "brew-exec-vectorized",
+ "brew-expr",
  "brew-formats",
  "brew-functions",
  "brew-io",

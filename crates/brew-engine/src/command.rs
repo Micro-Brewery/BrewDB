@@ -1035,7 +1035,12 @@ impl Shared {
                         if let Some(told) = self.instance.loading.lock().unwrap().take() {
                             let _ = told.send(());
                         }
-                        cancel.note(plan, &reading.catalog);
+                        cancel.record_reads(
+                            plan,
+                            &reading.catalog,
+                            &session,
+                            brew_physical_planner::planner::ReadPurpose::Query,
+                        );
                         let resolver: &DatabaseState = &reading;
                         let query = brew_exec_vectorized::build_measured_into(
                             plan,
@@ -1292,11 +1297,11 @@ impl Shared {
                 let place = (cancel, &seams, &session);
                 let mut checks = insert.checks.take();
                 let changes = || {
-                    crate::read_predicate::note(
-                        cancel.reads(),
+                    cancel.record_reads(
                         &insert.source,
                         &state.catalog,
-                        true,
+                        &session,
+                        brew_physical_planner::planner::ReadPurpose::Change,
                     );
                     let under = Under::new(
                         self.budget(),
@@ -1305,9 +1310,14 @@ impl Shared {
                         &session,
                         Rows::ForATable,
                     )
-                    .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns })
-                    .without_reads();
-                    run(sql, &insert.source, &state, cancel, under).map(QueryResult::into_chunks)
+                    .after(Planning {
+                        parse_ns,
+                        bind_ns,
+                        rewrite_ns,
+                        optimize_ns,
+                    });
+                    crate::execution::run_recorded(sql, &insert.source, &state, cancel, under)
+                        .map(QueryResult::into_chunks)
                 };
                 let mut projected = None;
                 let mut measured = None;

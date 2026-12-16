@@ -54,7 +54,7 @@ impl ExplainMetadata<'_> {
 
 use crate::register::registries;
 
-use crate::Schema;
+use brew_expr::BoundSchema;
 
 /// Pre-resolved full table column types keyed by `(catalog, schema, table)`.
 pub type TableColumnMap = HashMap<(String, String, String), Vec<LogicalType>>;
@@ -62,13 +62,13 @@ pub type TableColumnMap = HashMap<(String, String, String), Vec<LogicalType>>;
 /// Static leaf source yielding pre-formatted `EXPLAIN` chunks built during pipeline construction.
 #[derive(Debug)]
 pub struct ExplainChunks {
-    schema: Schema,
+    schema: BoundSchema,
     one: AtomicBool,
     chunks: Mutex<VecDeque<Chunk>>,
 }
 
 impl ExplainChunks {
-    pub fn new(schema: Schema, chunks: VecDeque<Chunk>) -> Self {
+    pub fn new(schema: BoundSchema, chunks: VecDeque<Chunk>) -> Self {
         Self { schema, one: AtomicBool::new(false), chunks: Mutex::new(chunks) }
     }
 }
@@ -100,7 +100,7 @@ pub fn build_static_explain<'a>(
     seams: &Settings,
     metadata: Option<ExplainMetadata<'_>>,
     session: &Session,
-) -> Result<(ExplainChunks, Schema)> {
+) -> Result<(ExplainChunks, BoundSchema)> {
     let mut inner = plan.clone();
     inner.set_root(explain_op.logical_input);
 
@@ -204,7 +204,7 @@ pub struct ExplainAnalyzeSource {
     build_cpu_ns: u64,
     statistics: bool,
     postgres: Option<PostgresOptions>,
-    schema: Schema,
+    schema: BoundSchema,
     one: AtomicBool,
     chunks: Mutex<Option<VecDeque<Chunk>>>,
 }
@@ -377,7 +377,7 @@ pub fn collect_table_columns<'a>(
 
 fn drain_chunk(
     queue: &mut VecDeque<Chunk>,
-    schema: &Schema,
+    schema: &BoundSchema,
     morsel: &mut Morsel,
     out: &mut Chunk,
 ) -> Result<Progress> {
