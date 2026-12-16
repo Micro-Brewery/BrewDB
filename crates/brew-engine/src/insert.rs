@@ -1,15 +1,19 @@
 //! Bind one transaction to one terminal physical Insert. The worker never holds the
 //! exclusive database borrow used here for constraints, journaling and publication.
-mod parallel;
-mod write;
 
 use crate::{
-    LoadTarget, database::Shared, execution::nanos, foreign, persistence::appendable, query::Query,
-    settings::COMPILED_ENGINE, state::DatabaseState,
+    LoadTarget,
+    database::Shared,
+    execution::nanos,
+    foreign,
+    persistence::appendable,
+    query::Query,
+    settings::COMPILED_ENGINE,
+    state::{DatabaseState, key_specs},
 };
-use brew_catalog::{DEFAULT_CATALOG, QualifiedName};
+use brew_catalog::{DEFAULT_CATALOG, Key, QualifiedName};
 use brew_common::{
-    Error, Field, Result, Session, Value,
+    Clustering, Error, Field, Memory, Reservation, Result, Session, Value,
     metrics::{Document, Operator, Report},
     seam::Settings,
 };
@@ -18,13 +22,20 @@ use brew_logical_planner::{
     bind::{Checks, Parameters, bind_checks, bind_insert_batches},
 };
 use brew_physical_planner::InsertGlobalState;
-use brew_storage::engine::{TxnContext, TxnId, WriteContext};
-use brew_vector::{Chunk, VECTOR_SIZE, Vector};
-pub(crate) use parallel::ParallelWrite;
-use std::sync::{Arc, PoisonError, atomic::Ordering};
+use brew_storage::{
+    KeySpec,
+    engine::{
+        LocalTableWriter, TableStorage, TableWriter, TxnContext, WriteCapabilities, WriteContext,
+        WriteWorkers,
+    },
+    key_set::Seen,
+    persisted::{Constraints, StreamWriteSpec},
+};
+use brew_txn::TableAppend;
+use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector};
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
-pub(crate) use write::{InsertBatch, InsertInput};
-use write::{InsertEffect, InsertOutcome, Ordered, TableAppend};
 
 #[inline]
 pub(crate) fn matches_column(value: &Value, field: &Field) -> bool {
@@ -92,7 +103,7 @@ impl Shared {
         {
             return Err(Error::invalid_input("cannot execute INSERT on a read-only database"));
         }
-        if let Some(open) = self.open().as_ref() {
+        if let Some(open) = self.conn.txn.access() {
             if open.aborted {
                 return Err(Error::transaction(
                     "Current transaction is aborted (please ROLLBACK)".to_owned(),
@@ -114,7 +125,7 @@ impl Shared {
         scope: &Query<'_>,
     ) -> Result<()> {
         self.check_insert_access(target)?;
-        let writing = (!self.transacting()).then(|| self.writing());
+        let writing = (!self.conn.txn.transacting()).then(|| self.writing());
         let result = (|| {
             let mut state = self.write();
             target.verify(self, &state)?;
@@ -222,7 +233,7 @@ impl InsertOperation<'_> {
         let shared = self.shared;
         let Some(path) = shared.instance.path.as_ref() else { return Ok(None) };
         if !shared.instance.writable
-            || shared.transacting()
+            || shared.conn.txn.transacting()
             || !self.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
             || self.checks.is_some()
             || self.state.row_storage(self.name).is_err()
@@ -273,15 +284,7 @@ impl InsertOperation<'_> {
         }
         let memory = shared.budget().memory;
         let ordered = if self.state.row_storage(self.name).is_err() {
-            if shared.transacting() || conflict {
-                return Err(Error::not_implemented(
-                    "table writer cannot roll back a published INSERT in a transaction",
-                ));
-            }
-            let txn = TxnContext::read_write(
-                TxnId(shared.instance.transactions.fetch_add(1, Ordering::Relaxed) + 1),
-                brew_catalog::revision_now(),
-            );
+            let txn = shared.conn.txn.external_write(conflict)?;
             let storage = self.state.table_storage_arc(self.name)?;
             let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
             if !defer && storage.supports_parallel_write() {
@@ -329,7 +332,7 @@ impl InsertOperation<'_> {
                     .as_ref()
                     .ok_or_else(|| Error::internal("missing load path"))?;
                 load.publish(global, &self.write_context(global.received()))?;
-                shared.unlogged();
+                shared.conn.txn.unlogged();
                 let reader =
                     crate::persisted_store().open_catalog(path, None)?.table(&self.name.table)?;
                 let count = reader.row_count();
@@ -349,7 +352,7 @@ impl InsertOperation<'_> {
                     )?;
                     let oid = self.state.catalog.table(self.name)?.oid();
                     cancel.reads().note_table(oid);
-                    shared.wrote(oid, |written, _| written.opaque());
+                    shared.conn.txn.opaque(oid);
                     InsertOutcome { count, written }
                 } else {
                     InsertInput::Batches(batch).write(self, capture)?
@@ -485,9 +488,6 @@ impl InsertOperation<'_> {
     fn foreign_keys(&self, rows: &[Chunk]) -> Result<()> {
         foreign::missing(self.state, self.name, rows)
     }
-    fn conflicts(&self, rows: &[Chunk]) -> Result<()> {
-        self.shared.refuse_keys_since(self.state, self.name, rows)
-    }
     fn project(&mut self, rows: &[Chunk]) -> Result<()> {
         if let Some(plan) = self.returning.take() {
             self.projected = Some(self.shared.project_returning(
@@ -508,65 +508,470 @@ impl InsertOperation<'_> {
         self.state.catalog.table_appending(self.name)?;
         Ok(())
     }
-    fn stage(&mut self, input: TableAppend<'_>, effect: InsertEffect) -> Result<()> {
-        let shared = self.shared;
-        let name = self.name;
-        let tx = effect == InsertEffect::Append && shared.transacting();
-        let log = effect == InsertEffect::Append && shared.journals(name);
-        let mut staged = None;
-        let mut noted = None;
-        let mut values = None;
-        match &input {
-            TableAppend::Chunks(chunks) => {
-                if log {
-                    let fields = self.state.catalog.table(name)?.columns();
-                    staged = shared
-                        .journal()
-                        .as_ref()
-                        .map(|journal| journal.encode(&name.schema, &name.table, fields, chunks));
-                }
-                if tx {
-                    noted = Some(chunks.clone());
-                }
-            }
-            TableAppend::Rows(rows) => {
-                if tx {
-                    let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-                    shared.refuse_row_keys_since(self.state, name, &refs)?;
-                }
-                if tx || log {
-                    values = Some(std::borrow::Cow::Borrowed(*rows));
-                }
-            }
-            TableAppend::Single(row) => {
-                if tx {
-                    shared.refuse_row_keys_since(self.state, name, &[*row])?;
-                }
-                if tx || log {
-                    values = Some(std::borrow::Cow::Owned(vec![row.to_vec()]));
-                }
-            }
-        }
-        let (meta, storage) = self.state.table_appending(name)?;
-        input.apply(storage, shared.budget().pool.threads())?;
-        if let Some(rows) = values {
-            if log {
-                shared.stage_rows(name, meta.columns(), &rows);
-            }
-            if tx {
-                shared.wrote(meta.oid(), |written, _| {
-                    written.appended_values(meta.columns(), rows.into_owned())
-                });
-            }
-        }
-        if let Some(noted) = noted {
-            shared.wrote(meta.oid(), |written, _| written.appended(noted));
-        }
-        if let Some(payload) = staged
-            && let Some(journal) = shared.journal().as_mut()
+}
+
+fn key_constraints(keys: &[Key]) -> Result<Constraints> {
+    let mut stored = Constraints::default();
+    for key in keys {
+        let columns = key
+            .columns
+            .iter()
+            .map(|&column| u16::try_from(column))
+            .collect::<std::result::Result<Vec<u16>, _>>()
+            .map_err(|_| Error::internal("a key over a column past what a file can name"))?;
+        stored.keys.push((columns, key.primary));
+    }
+    Ok(stored)
+}
+
+/// Keep the abort guard until all producer borrows have ended and commit succeeds.
+pub(crate) struct ParallelWrite {
+    writer: PendingWriter,
+    workers: Arc<dyn WriteWorkers>,
+}
+
+impl ParallelWrite {
+    fn bind(
+        target: &InsertTarget,
+        writer: Box<dyn TableWriter>,
+        checks: Option<(&[Key], &Memory)>,
+    ) -> Result<(Self, Arc<InsertGlobalState>)> {
+        let writer = PendingWriter::Open(Some(writer));
+        let mut workers = writer.workers()?;
+        if let Some((keys, memory)) = checks
+            && (!keys.is_empty() || target.fields.iter().any(|f| f.not_null))
         {
-            journal.stage(payload);
+            workers = Arc::new(CheckedWrite::new(target.clone(), workers, key_specs(keys), memory));
+        }
+        let global = Arc::new(InsertGlobalState::new(target.clone(), workers.clone()));
+        Ok((Self { writer, workers }, global))
+    }
+
+    pub(crate) fn load(
+        path: &Path,
+        target: &InsertTarget,
+        clustering: Option<Clustering>,
+        keys: &[Key],
+        memory: &Memory,
+        create_new_file: bool,
+    ) -> Result<(Self, Arc<InsertGlobalState>)> {
+        let spec = StreamWriteSpec {
+            target: path.to_path_buf(),
+            table_name: target.name.table.clone(),
+            fields: target.fields.to_vec(),
+            clustering,
+            constraints: key_constraints(keys)?,
+            memory_limit: memory.limit(),
+            create_new_file,
+        };
+        let writer = crate::persisted_store().open_stream_writer(spec)?;
+        Self::bind(target, writer, Some((keys, memory)))
+    }
+
+    pub(crate) fn publish(
+        mut self,
+        global: &InsertGlobalState,
+        ctx: &WriteContext<'_>,
+    ) -> Result<()> {
+        global.take(&self.workers)?;
+        self.writer.publish(ctx)
+    }
+}
+
+/// An empty table can validate keys as rows arrive. All workers share the
+/// same set, including workers assigned disjoint source partitions.
+#[derive(Debug)]
+struct CheckedWrite {
+    target: InsertTarget,
+    workers: Arc<dyn WriteWorkers>,
+    keys: Vec<KeySpec>,
+    seen: Mutex<(Vec<Seen>, Reservation)>,
+}
+
+impl CheckedWrite {
+    fn new(
+        target: InsertTarget,
+        workers: Arc<dyn WriteWorkers>,
+        keys: Vec<KeySpec>,
+        memory: &Memory,
+    ) -> Self {
+        let seen =
+            Mutex::new((keys.iter().map(|_| Seen::default()).collect(), memory.reservation()));
+        Self { target, workers, keys, seen }
+    }
+    fn check(&self, chunk: &Chunk) -> Result<()> {
+        let target = &self.target;
+        for (at, field) in target.fields.iter().enumerate().filter(|(_, f)| f.not_null) {
+            let vector = chunk.column(at)?;
+            let null = match vector.form() {
+                Form::Dictionary | Form::Rle => (0..vector.len()).any(|row| vector.is_null_at(row)),
+                _ => vector.validity().has_nulls(vector.len()),
+            };
+            if null {
+                let row = (0..vector.len()).find(|&row| vector.is_null_at(row)).unwrap_or(0);
+                let row = brew_storage::row_of(chunk, row)?;
+                return Err(brew_catalog::null_in(&target.name, &field.name, &row));
+            }
+        }
+        // Retain just the keys. Detect the duplicate while its row is still available,
+        // so reporting it never requires evaluating an input expression a second time.
+        if !self.keys.is_empty() {
+            let mut seen = self.seen.lock().map_err(|_| Error::internal("poisoned insert keys"))?;
+            let (sets, held) = &mut *seen;
+            for (keys, spec) in sets.iter_mut().zip(&self.keys) {
+                keys.absorb_stream(
+                    chunk,
+                    (&target.name.schema, &target.name.table),
+                    spec,
+                    &target.fields,
+                    held,
+                )?;
+            }
         }
         Ok(())
+    }
+}
+
+impl WriteWorkers for CheckedWrite {
+    fn capabilities(&self) -> WriteCapabilities {
+        self.workers.capabilities()
+    }
+    fn local(self: Arc<Self>) -> Box<dyn LocalTableWriter> {
+        Box::new(CheckedWorker { writer: self.workers.clone().local(), checks: self })
+    }
+}
+
+#[derive(Debug)]
+struct CheckedWorker {
+    checks: Arc<CheckedWrite>,
+    writer: Box<dyn LocalTableWriter>,
+}
+
+impl LocalTableWriter for CheckedWorker {
+    fn start_morsel(&mut self, index: u64) -> Result<()> {
+        self.writer.start_morsel(index)
+    }
+    fn push(&mut self, chunk: Chunk) -> Result<()> {
+        self.checks.check(&chunk)?;
+        self.writer.push(chunk)
+    }
+    fn finish(self: Box<Self>) -> Result<()> {
+        self.writer.finish()
+    }
+}
+
+/// Complete input, taken exactly once after the driver releases its lease.
+#[derive(Debug)]
+pub(crate) struct InsertBatch {
+    /// Evaluated rows in delivery order.
+    pub chunks: Vec<Chunk>,
+    held: Reservation,
+    pending: Option<PendingWriter>,
+    rows: usize,
+}
+
+impl InsertBatch {
+    /// Retain the rows selected by ON CONFLICT before applying ordinary constraints.
+    ///
+    /// # Errors
+    /// An external writer cannot revisit input it has already received.
+    pub(crate) fn select(&mut self, chunks: Vec<Chunk>) -> Result<()> {
+        if self.pending.is_some() {
+            return Err(Error::internal("cannot select writer input twice"));
+        }
+        self.rows = chunks.iter().map(Chunk::len).sum();
+        self.chunks = chunks;
+        Ok(())
+    }
+}
+
+/// One worker at a time delivers rows in order. It hands off the batch
+/// after the final push, so the transaction never holds a lock per input chunk.
+#[derive(Debug)]
+struct Ordered {
+    defer: bool,
+    result: Mutex<Option<InsertBatch>>,
+}
+
+impl Ordered {
+    fn new(
+        memory: &Memory,
+        external: Option<(Arc<dyn TableStorage>, TxnContext)>,
+        defer: bool,
+    ) -> Arc<Self> {
+        let batch = InsertBatch {
+            chunks: Vec::new(),
+            held: memory.reservation(),
+            rows: 0,
+            pending: external.map(|(storage, txn)| PendingWriter::Lazy(storage, txn)),
+        };
+        Arc::new(Self { defer, result: Mutex::new(Some(batch)) })
+    }
+
+    fn take(self: &Arc<Self>, global: &InsertGlobalState) -> Result<InsertBatch> {
+        global.take(&(self.clone() as Arc<dyn WriteWorkers>))?;
+        self.result
+            .lock()
+            .map_err(|_| Error::internal("poisoned Insert batch"))?
+            .take()
+            .ok_or_else(|| Error::internal("missing Insert batch"))
+    }
+}
+
+#[derive(Debug)]
+struct OrderedWorker {
+    owner: Arc<Ordered>,
+    batch: Option<InsertBatch>,
+}
+
+impl WriteWorkers for Ordered {
+    fn local(self: Arc<Self>) -> Box<dyn LocalTableWriter> {
+        // Drain runs after combine. Continue the same batch and writer so
+        // unmatched outer-join rows are part of the same atomic mutation.
+        let batch = self.result.lock().ok().and_then(|mut slot| slot.take());
+        Box::new(OrderedWorker { owner: self, batch })
+    }
+}
+
+impl LocalTableWriter for OrderedWorker {
+    fn push(&mut self, chunk: Chunk) -> Result<()> {
+        let batch = self
+            .batch
+            .as_mut()
+            .ok_or_else(|| Error::internal("ordered Insert worker already active"))?;
+        batch.rows += chunk.len();
+        if !self.owner.defer
+            && let Some(writer) = &mut batch.pending
+        {
+            return writer.push(chunk);
+        }
+        batch.held.grow(chunk.footprint() as u64)?;
+        batch.chunks.push(chunk.into_pages());
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<()> {
+        let mut result =
+            self.owner.result.lock().map_err(|_| Error::internal("poisoned Insert batch"))?;
+        if result.is_some() || self.batch.is_none() {
+            return Err(Error::internal("unexpected second ordered Insert worker"));
+        }
+        *result = self.batch;
+        Ok(())
+    }
+}
+
+/// Result of the physical write, before statement-level returning and commit.
+#[derive(Debug)]
+pub(crate) struct InsertOutcome {
+    /// Affected rows.
+    pub count: usize,
+    /// Rows needed by RETURNING or a transition table.
+    pub written: Vec<Chunk>,
+}
+
+/// Input to the transaction phase. Prepared rows can remain borrowed for its duration.
+#[derive(Debug)]
+pub(crate) enum InsertInput<'a> {
+    /// The plan has evaluated the input, including any generated columns.
+    Batches(InsertBatch),
+    /// Rows retained after applying the conflict action.
+    Selected(InsertBatch),
+    /// Aligned, borrowed rows passing the same admission checks as direct binding.
+    Typed(&'a [Vec<Value>]),
+    /// Direct binding admits only row storage without CHECK, FK or generated columns.
+    Rows(&'a [&'a [Value]]),
+}
+
+impl InsertInput<'_> {
+    fn borrowed(
+        env: &mut InsertOperation<'_>,
+        capture: bool,
+        rows: TableAppend<'_>,
+        count: usize,
+    ) -> Result<InsertOutcome> {
+        if capture {
+            return Err(Error::internal("borrowed Insert rows require direct projection"));
+        }
+        env.shared
+            .conn
+            .txn
+            .prepare_append(env.state, env.name, rows)?
+            .apply(env.state, env.shared.budget().pool.threads())?;
+        Ok(InsertOutcome { count, written: Vec::new() })
+    }
+
+    /// Apply a sealed batch after all source borrows have ended.
+    ///
+    /// # Errors
+    /// Constraint or storage failures are terminal. A writer consumed by finish
+    /// owns cleanup of a failed publication.
+    pub(crate) fn write(
+        self,
+        env: &mut InsertOperation<'_>,
+        capture: bool,
+    ) -> Result<InsertOutcome> {
+        let (batch, selected) = match self {
+            Self::Rows([row]) => {
+                return Self::borrowed(env, capture, TableAppend::Single(row), 1);
+            }
+            Self::Rows(rows) => {
+                let owned = rows.iter().map(|r| r.to_vec()).collect::<Vec<_>>();
+                return Self::borrowed(env, capture, TableAppend::Rows(&owned), rows.len());
+            }
+            Self::Typed(rows) => {
+                return Self::borrowed(env, capture, TableAppend::Rows(rows), rows.len());
+            }
+            Self::Batches(batch) => (batch, false),
+            Self::Selected(batch) => (batch, true),
+        };
+        let mut pending = batch.pending;
+        let chunks = batch.chunks;
+        let count = batch.rows;
+        if count == 0 {
+            env.project(&[])?;
+            return Ok(InsertOutcome { count, written: Vec::new() });
+        }
+        let written = if capture { chunks.clone() } else { Vec::new() };
+        if !chunks.is_empty() {
+            env.check(&chunks)?;
+            env.foreign_keys(&chunks)?;
+        }
+        if let Some(ref mut writer) = pending {
+            for chunk in chunks {
+                writer.push(chunk)?;
+            }
+            env.project(&written)?;
+            writer.publish(&env.write_context(count as u64))?;
+            env.written()?;
+        } else {
+            let input =
+                if selected { TableAppend::Selected(chunks) } else { TableAppend::Chunks(chunks) };
+            let append = env.shared.conn.txn.prepare_append(env.state, env.name, input)?;
+            env.project(append.chunks())?;
+            append.apply(env.state, env.shared.budget().pool.threads())?;
+        }
+        Ok(InsertOutcome { count, written })
+    }
+}
+
+/// An unpublished writer remains abortable through sink, combine, finalize and
+/// cancellation. Consuming finish transfers cleanup responsibility to the writer.
+#[derive(Debug)]
+enum PendingWriter {
+    Lazy(Arc<dyn TableStorage>, TxnContext),
+    Open(Option<Box<dyn TableWriter>>),
+}
+
+impl PendingWriter {
+    fn workers(&self) -> Result<Arc<dyn WriteWorkers>> {
+        match self {
+            Self::Open(Some(writer)) => writer.workers(),
+            _ => None,
+        }
+        .ok_or_else(|| Error::internal("writer did not provide its advertised workers"))
+    }
+
+    fn push(&mut self, chunk: Chunk) -> Result<()> {
+        if let Self::Lazy(storage, txn) = self {
+            *self = Self::Open(Some(storage.create_writer(txn)?));
+        }
+        let Self::Open(Some(writer)) = self else {
+            return Err(Error::internal("missing table writer"));
+        };
+        let expected = chunk.len() as u64;
+        if writer.append_owned(chunk)? != expected {
+            return Err(Error::internal("incomplete table write"));
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, ctx: &WriteContext<'_>) -> Result<()> {
+        ctx.cancel.check()?;
+        let Self::Open(writer) = self else {
+            return Err(Error::internal("empty writer"));
+        };
+        let writer = writer.take().ok_or_else(|| Error::internal("writer already published"))?;
+        let result = writer.finish_with_result(ctx)?;
+        if result.rows != ctx.rows {
+            return Err(Error::internal("published row count differs from Insert input"));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingWriter {
+    fn drop(&mut self) {
+        if let Self::Open(writer) = self
+            && let Some(writer) = writer.take()
+        {
+            let _ = writer.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brew_common::LogicalType;
+    use brew_pipeline::{Lease, Sink};
+
+    fn target() -> InsertTarget {
+        InsertTarget {
+            name: QualifiedName::new("memory", "main", "d"),
+            oid: 1,
+            fields: vec![Field::new("i", LogicalType::Integer)].into(),
+        }
+    }
+
+    fn chunk(i: i32) -> Chunk {
+        Chunk::new(vec![Vector::from_values(LogicalType::Integer, &[Value::Integer(i)]).unwrap()])
+            .unwrap()
+    }
+
+    #[test]
+    fn concurrent_executions_seal_and_release_only_their_own_rows() {
+        let target = target();
+        let memory = Memory::unlimited();
+        std::thread::scope(|threads| {
+            for value in 0..4 {
+                let memory = &memory;
+                let target = target.clone();
+                threads.spawn(move || {
+                    let ordered = Ordered::new(memory, None, false);
+                    let state = InsertGlobalState::new(target, ordered.clone());
+                    let lease = Lease::alone();
+                    state.prepare(&lease).unwrap();
+                    assert!(state.prepare(&lease).is_err());
+                    let mut local = state.local();
+                    state.sink(&chunk(value), &mut local).unwrap();
+                    assert!(state.finalize(&lease).is_err());
+                    state.combine(local).unwrap();
+                    assert!(ordered.take(&state).is_err());
+                    state.finalize(&lease).unwrap();
+                    assert!(Ordered::new(memory, None, false).take(&state).is_err());
+                    let batch = ordered.take(&state).unwrap();
+                    assert_eq!(batch.chunks[0].value_at(0, 0), Value::Integer(value));
+                    assert!(ordered.take(&state).is_err());
+                    assert!(state.finalize(&lease).is_err());
+                });
+            }
+        });
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn exceeding_the_budget_releases_the_unpublished_prefix() {
+        let first = chunk(1);
+        let memory = Memory::with_limit(first.footprint() as u64);
+        let ordered = Ordered::new(&memory, None, false);
+        let state = InsertGlobalState::new(target(), ordered.clone());
+        state.prepare(&Lease::alone()).unwrap();
+        let mut local = state.local();
+        state.sink(&first, &mut local).unwrap();
+        assert!(state.sink(&chunk(2), &mut local).is_err());
+        drop(local);
+        assert_eq!(memory.used(), 0);
+        assert!(ordered.take(&state).is_err());
     }
 }

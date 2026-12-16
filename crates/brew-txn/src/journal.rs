@@ -74,7 +74,7 @@ const WRITER_DELAY: Duration = Duration::from_millis(200);
 
 /// A record staged for the commit: its kind, its payload, and the rows it inserts.
 #[derive(Debug)]
-pub(crate) struct Record {
+pub struct Record {
     kind: Kind,
     payload: Vec<u8>,
     inserted: usize,
@@ -82,12 +82,12 @@ pub(crate) struct Record {
 
 /// A change read back out of the log, for the table it names.
 #[derive(Debug)]
-pub(crate) struct Replayed {
+pub struct Replayed {
     kind: Kind,
     /// The table's schema.
-    pub(crate) schema: String,
+    pub schema: String,
     /// The table.
-    pub(crate) table: String,
+    pub table: String,
     /// The payload after the name, which [`Self::change`] reads against the table's columns.
     payload: Payload,
     /// Where the rest starts in it.
@@ -98,7 +98,7 @@ pub(crate) struct Replayed {
 
 /// What a replayed record does to its table.
 #[derive(Debug)]
-pub(crate) enum Change {
+pub enum Change {
     /// Rows appended at the end. More than one chunk when an insert logged more rows than a chunk
     /// holds.
     Insert(Vec<Chunk>),
@@ -116,7 +116,7 @@ impl Change {
     /// # Errors
     ///
     /// If a row number is past the last row, or new values do not fit their columns.
-    pub(crate) fn apply(self, fields: &[Field], chunks: &mut Vec<Chunk>) -> Result<()> {
+    pub fn apply(self, fields: &[Field], chunks: &mut Vec<Chunk>) -> Result<()> {
         match self {
             Self::Insert(new) => chunks.extend(new),
             Self::Delete(runs) => {
@@ -191,7 +191,7 @@ impl Change {
 
 impl Replayed {
     /// Whether this is a Ddl record, which [`Self::statement`] reads.
-    pub(crate) fn is_statement(&self) -> bool {
+    pub fn is_statement(&self) -> bool {
         self.kind == Kind::Ddl
     }
 
@@ -200,7 +200,7 @@ impl Replayed {
     /// # Errors
     ///
     /// If the payload does not read as one statement's text.
-    pub(crate) fn statement(&self) -> Result<Option<String>> {
+    pub fn statement(&self) -> Result<Option<String>> {
         if self.kind != Kind::Ddl {
             return Ok(None);
         }
@@ -213,7 +213,7 @@ impl Replayed {
     }
 
     /// How many bytes of the log the change took.
-    pub(crate) fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         self.payload.len()
     }
 
@@ -222,7 +222,7 @@ impl Replayed {
     /// # Errors
     ///
     /// If the payload does not read as a change to a table of those columns.
-    pub(crate) fn change(&self, fields: &[Field]) -> Result<Change> {
+    pub fn change(&self, fields: &[Field]) -> Result<Change> {
         let bytes = &self.payload[self.rest_at..];
         match self.kind {
             Kind::Insert => Ok(Change::Insert(decode_rows(bytes, fields, self.version)?.1)),
@@ -249,7 +249,7 @@ impl Replayed {
 
 /// The log of one database file, and the appends the current statement or transaction has staged.
 #[derive(Debug)]
-pub(crate) struct Journal {
+pub struct Journal<F> {
     fs: Arc<dyn Filesystem>,
     dir: PathBuf,
     /// The id every segment header carries.
@@ -286,8 +286,8 @@ pub(crate) struct Journal {
     /// The records committed since a checkpoint in flight took its copy of the catalog, while one
     /// is. See [`Self::since`].
     window: Option<Window>,
-    /// The checkpoint writing the file on a thread of its own, see `database::launch`.
-    pub(crate) flight: Option<crate::persistence::Flight>,
+    /// The checkpoint writing the file on a thread of its own, owned by the host.
+    pub flight: Option<F>,
 }
 
 /// Starts the log writer when it does not run. It syncs the lane every [`WRITER_DELAY`] while a
@@ -346,7 +346,7 @@ const WINDOW_BYTES: usize = 64 << 20;
 
 /// A block queued in the lane that its commit has not waited for yet.
 #[derive(Debug)]
-pub(crate) struct Pending {
+pub struct Pending {
     lane: Arc<Lane>,
     end: u64,
     sync: CommitSync,
@@ -367,7 +367,7 @@ impl Pending {
     /// # Errors
     ///
     /// If the lane failed, now or earlier, or the lane of the commit this one depends on did.
-    pub(crate) fn wait(self) -> Result<()> {
+    pub fn wait(self) -> Result<()> {
         if let Err(error) = self.lane.settle(self.end, self.sync) {
             self.cut.fail();
             return Err(error);
@@ -387,7 +387,7 @@ pub(crate) fn directory(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-impl Journal {
+impl<F> Journal<F> {
     /// Reads the log of the database file at `path`, whose anchor is `anchor`, and hands back the
     /// journal and every change above the cut in commit order.
     ///
@@ -397,7 +397,7 @@ impl Journal {
     /// # Errors
     ///
     /// If the log cannot be read, or holds segments of another database.
-    pub(crate) fn recover(
+    pub fn recover(
         path: &Path,
         anchor: Option<&LogAnchor>,
         writable: bool,
@@ -552,7 +552,7 @@ impl Journal {
 
     /// The Ddl record for the schema change `sql`, which replay runs again as it is. `None` for a
     /// statement too long for a record's text, which the commit then checkpoints.
-    pub(crate) fn encode_ddl(&self, sql: &str) -> Option<Record> {
+    pub fn encode_ddl(&self, sql: &str) -> Option<Record> {
         if self.dirty {
             return None;
         }
@@ -602,7 +602,7 @@ impl Journal {
     }
 
     /// Stages a record for the commit, or marks the commit to checkpoint when there is none.
-    pub(crate) fn stage(&mut self, record: Option<Record>) {
+    pub fn stage(&mut self, record: Option<Record>) {
         if self.dirty {
             return;
         }
@@ -616,12 +616,12 @@ impl Journal {
     }
 
     /// Whether the commit still logs rather than checkpoints.
-    pub(crate) fn logs(&self) -> bool {
+    pub fn logs(&self) -> bool {
         !self.dirty
     }
 
     /// Marks the commit to checkpoint.
-    pub(crate) fn dirty(&mut self) {
+    pub fn dirty(&mut self) {
         self.dirty = true;
         if let Some(window) = &mut self.window {
             window.broken = true;
@@ -631,20 +631,20 @@ impl Journal {
     }
 
     /// Drops what was staged, for a transaction that rolled back.
-    pub(crate) fn discard(&mut self) {
+    pub fn discard(&mut self) {
         self.dirty = false;
         self.staged.clear();
         self.staged_bytes = 0;
     }
 
     /// Whether the commit has to checkpoint.
-    pub(crate) fn needs_checkpoint(&self) -> bool {
+    pub fn needs_checkpoint(&self) -> bool {
         self.dirty || ((self.torn || !self.anchored) && !self.staged.is_empty())
     }
 
     /// Whether the log has grown to `threshold` bytes since the last checkpoint, after which the
     /// commit that grew it checkpoints so the next open has at most that much to replay.
-    pub(crate) fn over(&self, threshold: u64) -> bool {
+    pub fn over(&self, threshold: u64) -> bool {
         self.logged >= threshold
     }
 
@@ -664,7 +664,7 @@ impl Journal {
     /// The block goes to lane `worker` modulo `lanes`, `None` for the lanes the device card chose.
     /// It depends on the commit before it, which every commit here does since they are made one at
     /// a time, and waits for that one too when it went to another lane.
-    pub(crate) fn enqueue(
+    pub fn enqueue(
         &mut self,
         sync: CommitSync,
         worker: usize,
@@ -733,18 +733,18 @@ impl Journal {
 
     /// Starts keeping the records of every commit from here on, for a checkpoint that just took
     /// its copy of the catalog. See [`Self::since`].
-    pub(crate) fn open_window(&mut self) {
+    pub fn open_window(&mut self) {
         self.window = Some(Window::default());
     }
 
     /// Whether the log replays over the file, which a checkpoint off the commit path needs: the
     /// file has an anchor and replay left nothing out.
-    pub(crate) fn steady(&self) -> bool {
+    pub fn steady(&self) -> bool {
         self.anchored && !self.torn
     }
 
     /// The payload bytes committed to the log since the last checkpoint, see [`Self::over`].
-    pub(crate) fn logged(&self) -> u64 {
+    pub fn logged(&self) -> u64 {
         self.logged
     }
 
@@ -756,7 +756,7 @@ impl Journal {
     /// # Errors
     ///
     /// If a record kept does not read back.
-    pub(crate) fn since(&mut self) -> Result<Option<Vec<Replayed>>> {
+    pub fn since(&mut self) -> Result<Option<Vec<Replayed>>> {
         let Some(window) = self.window.take() else { return Ok(None) };
         if window.broken || self.dirty {
             return Ok(None);
@@ -795,7 +795,7 @@ impl Journal {
     }
 
     /// The anchor a checkpoint of everything committed so far writes into the file.
-    pub(crate) fn anchor(&self) -> LogAnchor {
+    pub fn anchor(&self) -> LogAnchor {
         let lanes = self.lanes.iter().map(|lane| {
             let (sequence, offset) = match lane {
                 Some(lane) => lane.position(),
@@ -822,7 +822,7 @@ impl Journal {
     /// # Errors
     ///
     /// If a segment cannot be renamed or removed, or the record cannot be written.
-    pub(crate) fn checkpointed(&mut self, tables: &[i64], generation: u64) -> Result<()> {
+    pub fn checkpointed(&mut self, tables: &[i64], generation: u64) -> Result<()> {
         // Blocks still queued under `commit_sync = none` go out first, so none of them is left to
         // be written into a segment this is about to remove.
         for lane in self.opened() {
@@ -867,7 +867,7 @@ impl Journal {
     /// # Errors
     ///
     /// If a segment cannot be renamed or removed, or the record cannot be written.
-    pub(crate) fn landed(
+    pub fn landed(
         &mut self,
         anchor: &LogAnchor,
         logged: u64,
@@ -917,7 +917,7 @@ impl Journal {
     /// # Errors
     ///
     /// If a segment or the directory cannot be removed.
-    pub(crate) fn close(&mut self) -> Result<()> {
+    pub fn close(&mut self) -> Result<()> {
         self.discard();
         // A lane still shared with a committer outlives this, and its spares thread with it, so
         // that thread is stopped here rather than left to make a spare after the removal.

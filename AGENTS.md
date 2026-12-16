@@ -5,6 +5,11 @@
 - Keep development designs, refactor plans and task drafts under `docs/dev/`, which is ignored by Git.
 - Once the design is complete and validated, write a separate maintained specification under `docs/specs/`; do not publish an unfinished development draft there.
 
+## SQL regression coverage
+
+- For SQL-visible fixes, features and refactors, add or extend end-to-end cases in `tests/slt/` alongside the change. Prefer a case that reproduces the original problem and checks the resulting rows or error. For failed writes, query the affected tables afterwards to verify atomicity.
+- Keep Rust integration tests for behavior that needs API calls, controlled interleaving, cancellation or crash injection. Cover the SQL-visible part in SLT where practical. Follow `tests/README.md` for counts and validation.
+
 ## PR delivery and CI
 
 - When the user requests a PR, complete the requested changes, local validation, commit, push, PR creation or update, and CI follow-up as one task. Do not stop after opening the PR or starting checks. Merge only when already authorized by the user.

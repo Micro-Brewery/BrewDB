@@ -18,13 +18,13 @@ mod export;
 mod foreign;
 mod functions;
 pub use functions::builtin_functions;
-mod journal;
 mod mirror;
 mod ordered;
 mod persistence;
 mod prepared;
 mod query;
 mod query_scope;
+mod read_predicate;
 mod recluster;
 mod result;
 mod runtime;
@@ -35,7 +35,7 @@ mod statements;
 mod stream;
 #[doc(hidden)]
 pub mod syntax;
-mod txn;
+mod transaction;
 mod upsert;
 
 pub use brew_catalog::{

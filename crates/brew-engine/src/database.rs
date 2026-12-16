@@ -15,10 +15,10 @@ use brew_storage::{ReadGuard, ReadMostly, WriteGuard};
 
 use crate::config::Config;
 use crate::connection::Connection;
-use crate::journal::Journal;
+use crate::persistence::{Flight, Journal};
 use crate::settings::Settings;
 use crate::state::DatabaseState;
-use crate::txn::Board;
+use brew_txn::Manager;
 
 use crate::persistence::{
     Upkeep, attached_files, persist, persist_main, recover_database, restore_catalog,
@@ -110,9 +110,7 @@ pub(crate) struct DatabaseInstance {
     pub(crate) replacement_scans: Mutex<Vec<Arc<dyn brew_functions::table::ReplacementScan>>>,
     /// Registered storage engine implementations, keyed by lowercase engine name.
     pub(crate) storage_engines: RwLock<HashMap<String, Arc<dyn StorageEngine>>>,
-    /// What every statement reads, under a lock whose readers write no line another thread does,
-    /// see [`ReadMostly`].
-    pub(crate) state: ReadMostly<DatabaseState>,
+    pub(crate) transactions: Arc<Manager<DatabaseState, Flight>>,
     /// Held by whatever might write the file or change the catalog, for as long as it does, and
     /// always taken before the catalog lock.
     ///
@@ -123,13 +121,8 @@ pub(crate) struct DatabaseInstance {
     /// ends, and reads can run while the rows go in. Every other writer takes this too, which is
     /// what stops a checkpoint or a second load from writing the file under the first one.
     pub(crate) writer: Mutex<()>,
-    /// Which rows the open transactions have written. See [`crate::txn`].
-    pub(crate) registry: Arc<Board>,
     /// How many connections were made after the first, which numbers the next one.
     pub(crate) workers: AtomicUsize,
-    /// The log of the file, for a database that has one it may write. Taken after the catalog lock
-    /// by whatever holds both.
-    pub(crate) journal: Mutex<Option<Journal>>,
     /// Told when a load has let go of the catalog, so a test can run a query in the middle of one.
     #[cfg(test)]
     pub(crate) loading: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -171,8 +164,6 @@ pub(crate) struct DatabaseInstance {
     pub(crate) declined: Mutex<BTreeSet<(String, bool)>>,
     /// A successful setting statement invalidates the one cached Cask aggregate plan.
     pub(crate) settings_revision: AtomicU64,
-    /// How many transactions have begun, a statement outside a block being one of its own.
-    pub(crate) transactions: AtomicU64,
     pub(crate) cask_aggregate_plan: Mutex<Option<CachedCaskAggregate>>,
     /// What the compiled engine handed back under `SET engine = 'compiled'`, one line per query
     /// and the latest [`REFUSALS_KEPT`] of them, for [`Database::refusals`].
@@ -200,9 +191,9 @@ impl Drop for DatabaseInstance {
     fn drop(&mut self) {
         // What the transactions still open changed is in their own states, so this one is only
         // what was committed.
-        let state = self.state.get_mut();
+        let state = &mut *self.transactions.committed();
         if let Some(path) = self.path.as_ref().filter(|_| self.writable) {
-            let journal = self.journal.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let journal = &mut *self.transactions.journal();
             let upkeep = Upkeep::of(&self.settings.current());
             let _ = persist_main(path, state, &self.pages, journal, true, &upkeep);
         }
@@ -338,7 +329,7 @@ impl Database {
         storage: Arc<dyn TableStorage>,
     ) -> Result<()> {
         let writing = self.shared.writing();
-        self.shared.unlogged();
+        self.shared.conn.txn.unlogged();
         let registered = {
             let mut state = self.shared.write();
             state.register_table_storage(name, storage)
@@ -409,11 +400,9 @@ impl Database {
             functions: Mutex::new(functions),
             replacement_scans: Mutex::default(),
             storage_engines: RwLock::new(storage_engines),
-            state: ReadMostly::new(DatabaseState::new()),
+            transactions: Manager::new(DatabaseState::new(), None),
             writer: Mutex::default(),
-            registry: Arc::default(),
             workers: AtomicUsize::new(1),
-            journal: Mutex::default(),
             #[cfg(test)]
             loading: Mutex::default(),
             path: None,
@@ -426,7 +415,6 @@ impl Database {
             relationships: Mutex::default(),
             declined: Mutex::default(),
             settings_revision: AtomicU64::new(0),
-            transactions: AtomicU64::new(0),
             cask_aggregate_plan: Mutex::default(),
             refusals: Mutex::default(),
             switches: Mutex::default(),
@@ -532,11 +520,9 @@ impl Database {
             functions: Mutex::new(functions),
             replacement_scans: Mutex::default(),
             storage_engines: RwLock::new(storage_engines),
-            state: ReadMostly::new(state),
+            transactions: Manager::new(state, journal),
             writer: Mutex::default(),
-            registry: Arc::default(),
             workers: AtomicUsize::new(1),
-            journal: Mutex::new(journal),
             #[cfg(test)]
             loading: Mutex::default(),
             path: Some(path),
@@ -549,7 +535,6 @@ impl Database {
             relationships: Mutex::default(),
             declined: Mutex::default(),
             settings_revision: AtomicU64::new(0),
-            transactions: AtomicU64::new(0),
             cask_aggregate_plan: Mutex::default(),
             refusals: Mutex::default(),
             switches: Mutex::default(),
@@ -672,14 +657,14 @@ impl Shared {
 impl Shared {
     /// The committed state, whatever transaction is open, for what writes the file.
     pub(crate) fn committed(&self) -> WriteGuard<'_, DatabaseState> {
-        self.instance.state.write()
+        self.instance.transactions.committed()
     }
 }
 
 impl Shared {
     /// The log of the committed state, whatever transaction is open.
     pub(crate) fn committed_journal(&self) -> MutexGuard<'_, Option<Journal>> {
-        self.instance.journal.lock().unwrap_or_else(PoisonError::into_inner)
+        self.instance.transactions.journal()
     }
 }
 
@@ -687,14 +672,7 @@ impl Shared {
     /// The state this connection's statements run against, taking the transaction's snapshot
     /// when one is open and has not taken it yet.
     pub(crate) fn state(&self) -> &ReadMostly<DatabaseState> {
-        if !self.conn.private.load(Ordering::Acquire) {
-            self.snapshot();
-        }
-        if self.conn.private.load(Ordering::Acquire) {
-            &self.conn.state
-        } else {
-            &self.instance.state
-        }
+        self.conn.txn.state()
     }
 }
 

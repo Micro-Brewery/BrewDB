@@ -59,7 +59,8 @@ use brew_storage::persisted::{
 };
 use brew_vector::Chunk;
 
-use crate::journal::{Change, Journal, Replayed};
+use brew_txn::journal::{Change, Replayed};
+pub(crate) type Journal = brew_txn::journal::Journal<Flight>;
 use crate::settings::{Settings, Visibility};
 use crate::state::{DatabaseState, declared_is_stored, storage_constraints_of};
 
@@ -1354,15 +1355,6 @@ pub(crate) fn attach_database(
 }
 
 impl Shared {
-    /// Marks the commit of what is being written to checkpoint rather than log.
-    pub(crate) fn unlogged(&self) {
-        if let Some(journal) = self.journal().as_mut() {
-            journal.dirty();
-        }
-    }
-}
-
-impl Shared {
     /// Whether the log has passed `checkpoint_threshold` since the last checkpoint, or four times
     /// that while a checkpoint is in flight, see [`Self::checkpoint`].
     pub(crate) fn over(&self, journal: &Journal) -> bool {
@@ -1381,7 +1373,7 @@ impl Shared {
     }
 
     pub(crate) fn settle(&self, writing: MutexGuard<'_, ()>) -> Result<()> {
-        if self.transacting() {
+        if self.conn.txn.transacting() {
             return Ok(());
         }
         let Some(path) = self.instance.path.as_ref().filter(|_| self.instance.writable) else {

@@ -155,12 +155,6 @@ impl DatabaseState {
         Self { catalog: Catalog::new(), tables: BTreeMap::new() }
     }
 
-    /// Minimal empty database state used as a placeholder when a connection has no open snapshot.
-    #[must_use]
-    pub(crate) fn bare() -> Self {
-        Self { catalog: Catalog::bare(), tables: BTreeMap::new() }
-    }
-
     /// Borrows the pure SQL catalog metadata.
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
@@ -193,12 +187,6 @@ impl DatabaseState {
     #[must_use]
     pub(crate) fn table_storage_by_oid(&self, oid: i64) -> Option<&dyn TableStorage> {
         self.tables.get(&oid).map(Arc::as_ref)
-    }
-
-    /// Returns a shared handle to the [`TableStorage`] by table `oid`.
-    #[must_use]
-    pub(crate) fn table_storage_arc_by_oid(&self, oid: i64) -> Option<Arc<dyn TableStorage>> {
-        self.tables.get(&oid).cloned()
     }
 
     /// Borrows the built-in [`RowStorage`] backing `name`, if backed by a row storage engine.
@@ -282,21 +270,6 @@ impl DatabaseState {
         let rev = meta.revision();
         let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
         storage.touch_rows(rev);
-        Ok((meta, storage))
-    }
-
-    /// Borrows [`TableMeta`] and [`RowStorageMut`] to update cached internal state (such as
-    /// settling key runs) without advancing catalog generation or table revision.
-    ///
-    /// # Errors
-    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
-    pub(crate) fn table_noting(
-        &mut self,
-        name: &QualifiedName,
-    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
-        let meta = self.catalog.table_noting(name)?;
-        let oid = meta.oid();
-        let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
         Ok((meta, storage))
     }
 
@@ -542,12 +515,6 @@ impl DatabaseState {
             }
         }
         Ok(gone)
-    }
-
-    /// Installs a committing transaction's state into the committed state.
-    pub(crate) fn install(&mut self, next: Self) {
-        self.catalog.install(next.catalog);
-        self.tables = next.tables;
     }
 
     /// Restores a previously saved state on rollback.
@@ -830,5 +797,64 @@ impl<'a> TableResolver<'a> for &'a DatabaseState {
 
     fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
         Arc::new(*self)
+    }
+}
+
+impl brew_txn::State for DatabaseState {
+    fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+    fn row_storage_by_oid(&self, oid: i64) -> Option<&dyn RowStorage> {
+        self.row_storage_by_oid(oid)
+    }
+    fn row_storage(&self, name: &QualifiedName) -> Result<&dyn RowStorage> {
+        self.row_storage(name)
+    }
+    fn table_appending(
+        &mut self,
+        name: &QualifiedName,
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
+        self.table_appending(name)
+    }
+    fn table_mut(
+        &mut self,
+        name: &QualifiedName,
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
+        self.table_mut(name)
+    }
+    fn replace_table(
+        &mut self,
+        name: &QualifiedName,
+        meta: TableMeta,
+        storage: Arc<dyn TableStorage>,
+    ) -> Result<()> {
+        self.replace_table(name, meta, storage)
+    }
+    /// Minimal empty database state used as a placeholder when a connection has no open snapshot.
+    fn bare() -> Self {
+        Self { catalog: Catalog::bare(), tables: BTreeMap::new() }
+    }
+    /// Returns a shared handle to the [`TableStorage`] by table `oid`.
+    fn table_storage_arc_by_oid(&self, oid: i64) -> Option<Arc<dyn TableStorage>> {
+        self.tables.get(&oid).cloned()
+    }
+    /// Borrows [`TableMeta`] and [`RowStorageMut`] to update cached internal state (such as
+    /// settling key runs) without advancing catalog generation or table revision.
+    ///
+    /// # Errors
+    /// Returns an error if the table is missing or not backed by mutable [`RowStorage`].
+    fn table_noting(
+        &mut self,
+        name: &QualifiedName,
+    ) -> Result<(&mut TableMeta, &mut dyn RowStorageMut)> {
+        let meta = self.catalog.table_noting(name)?;
+        let oid = meta.oid();
+        let storage = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
+        Ok((meta, storage))
+    }
+    /// Installs a committing transaction's state into the committed state.
+    fn install(&mut self, next: Self) {
+        self.catalog.install(next.catalog);
+        self.tables = next.tables;
     }
 }

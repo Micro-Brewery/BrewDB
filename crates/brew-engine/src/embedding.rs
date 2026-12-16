@@ -123,7 +123,7 @@ impl Database {
     /// A checkpoint that fails is tried again by the next commit.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         let writing = self.shared.writing();
-        self.shared.unlogged();
+        self.shared.conn.txn.unlogged();
         let written = {
             let mut state = self.shared.write();
             let written = write(&mut state.catalog);
@@ -150,7 +150,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
-        self.shared.unlogged();
+        self.shared.conn.txn.unlogged();
         let created = {
             let mut state = self.shared.write();
             state
@@ -173,7 +173,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
-        self.shared.unlogged();
+        self.shared.conn.txn.unlogged();
         let dropped = {
             let mut state = self.shared.write();
             state

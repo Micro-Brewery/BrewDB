@@ -724,3 +724,57 @@ fn a_younger_transaction_that_holds_a_row_does_not_wait() {
     fails(&two, "UPDATE t SET v = 12 WHERE id = 1", "Conflict on update!");
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
+
+#[test]
+fn appender_conflict_discards_other_table_writes_and_releases_claims() {
+    let (_db, one, two) = two();
+    one.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)").unwrap();
+    one.execute("BEGIN").unwrap();
+    one.prepare("UPDATE t SET v = ? WHERE id = ?")
+        .unwrap()
+        .execute(&[Value::Integer(11), Value::Integer(1)])
+        .unwrap();
+    let mut app = one.appender("items").unwrap();
+    app.append_row([Value::Integer(7)]).unwrap();
+    app.flush().unwrap();
+    app.append_row([Value::Integer(8)]).unwrap();
+    app.close().unwrap();
+    assert_eq!(two.value("SELECT count(*) FROM items").unwrap(), Value::BigInt(0));
+    two.execute("INSERT INTO items VALUES (8)").unwrap();
+    fails(&one, "COMMIT", "Failed to commit");
+    assert_eq!(one.transaction(), brew::Transaction::Idle);
+    assert_eq!(one.value("SELECT v FROM t WHERE id = 1").unwrap(), Value::Integer(10));
+    assert_eq!(rows(&two, "SELECT id FROM items"), vec![vec![Value::Integer(8)]]);
+    two.execute("UPDATE t SET v = 12 WHERE id = 1").unwrap();
+}
+
+#[test]
+fn appender_and_prepared_rows_replay_only_the_successful_block() {
+    let path = file("mixed-inputs");
+    let db = Database::open(path.to_str().unwrap()).unwrap();
+    db.execute("CREATE TABLE items(id INTEGER PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO items VALUES (0)").unwrap();
+    db.execute("CREATE TABLE audit(id INTEGER)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let con = db.connect();
+    let insert = con.prepare("INSERT INTO audit VALUES (?)").unwrap();
+    for (id, end) in [(1, "ROLLBACK"), (2, "COMMIT")] {
+        con.execute("BEGIN").unwrap();
+        let mut app = con.appender("items").unwrap();
+        app.append_row([Value::Integer(id)]).unwrap();
+        app.close().unwrap();
+        insert.execute(&[Value::Integer(id)]).unwrap();
+        con.execute(end).unwrap();
+    }
+    drop((insert, con));
+    std::mem::forget(db);
+    let db = Database::open(path.to_str().unwrap()).unwrap();
+    let con = db.connect();
+    assert_eq!(
+        rows(&con, "SELECT id FROM items ORDER BY id"),
+        vec![vec![Value::Integer(0)], vec![Value::Integer(2)]]
+    );
+    assert_eq!(rows(&con, "SELECT id FROM audit"), vec![vec![Value::Integer(2)]]);
+    drop((con, db));
+    remove(&path);
+}

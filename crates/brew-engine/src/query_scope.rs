@@ -9,7 +9,7 @@ use brew_logical_planner::Plan;
 use brew_pipeline::{Budget, Execution};
 
 use crate::database::Shared;
-use crate::txn::serial::Reads;
+use brew_txn::Reads;
 
 /// No resource ownership lives here. Reads remain the connection's; cancellation retains the
 /// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
@@ -30,14 +30,14 @@ impl Shared {
         let statement = self.conn.received.load(Ordering::Acquire);
         let statement =
             if statement == 0 { brew_logical_planner::bind::micros_now() } else { statement };
-        let transaction = self.conn.begun.load(Ordering::Acquire);
+        let transaction = self.conn.txn.begun();
         let query_id = NEXT.fetch_add(1, Ordering::Relaxed);
         Query {
             query_id,
             external_output: true,
             output_bound: crate::stream::bind(sql, query_id),
             cancel,
-            reads: &self.conn.reads,
+            reads: self.conn.txn.reads(),
             statement,
             transaction: if transaction == 0 { statement } else { transaction },
         }
@@ -104,7 +104,7 @@ impl Query<'_> {
     }
 
     pub(crate) fn note(&self, plan: &Plan, catalog: &Catalog) {
-        self.reads.note(plan, catalog);
+        crate::read_predicate::note(self.reads, plan, catalog, false);
     }
 }
 
