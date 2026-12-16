@@ -2,6 +2,10 @@
 # description: Prepared parameters and nested queries share the current namespace
 # group: [binder]
 
+# Create both namespaces atomically in the same session. File databases only support main.
+statement ok
+BEGIN;
+
 statement ok
 CREATE SCHEMA reports;
 
@@ -18,10 +22,18 @@ statement ok
 INSERT INTO reports.items VALUES (1), (2);
 
 statement ok
-SET search_path = 'reports';
+COMMIT;
 
 statement ok
 PREPARE picked AS SELECT id FROM items WHERE id > ? ORDER BY id;
+
+query I
+EXECUTE picked(0);
+----
+100
+
+statement ok
+SET search_path = 'reports';
 
 query I
 EXECUTE picked(1);
@@ -46,5 +58,10 @@ SET search_path = 'main';
 
 query I
 SELECT id FROM items;
+----
+100
+
+query I
+EXECUTE picked(0);
 ----
 100
