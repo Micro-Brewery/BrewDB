@@ -296,7 +296,9 @@ pub(crate) fn indexnames(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Value
 /// # Errors
 ///
 /// If the plan asks for a column this table does not have.
-pub(crate) fn dependencies(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+pub(crate) fn dependencies(
+    catalog: &brew_catalog::NameResolver<'_>,
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut pairs = BTreeMap::new();
     let default = catalog.databases().iter().find(|held| held.name() == catalog.default_catalog());
     if let Some(database) = default {
@@ -721,7 +723,9 @@ fn column_row(
 /// # Errors
 ///
 /// If the plan asks for a column this table does not have.
-pub(crate) fn showtables(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
+pub(crate) fn showtables(
+    catalog: &brew_catalog::NameResolver<'_>,
+) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut names = Vec::new();
     for database in catalog.databases() {
         let reachable = database.name().eq_ignore_ascii_case(catalog.default_catalog())

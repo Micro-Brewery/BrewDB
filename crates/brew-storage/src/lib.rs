@@ -73,3 +73,6 @@ pub use tally::{TALLY_VALUES, Tally};
 pub use temper::{Costs, Picked, Rate, Temper, Turns};
 pub use undo::{Collected, Heads, Row, SpillLimits, Spilled, UndoBuffer, UndoSpace};
 pub use zone::{Probe, Range, Zone};
+
+/// Configuration owned by this module.
+pub mod config;

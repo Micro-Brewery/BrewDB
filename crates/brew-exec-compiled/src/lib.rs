@@ -30,3 +30,6 @@ pub use driver::{
     ScanHandoff, Switch, Switches, Tier, TopCutoff, Under, compile_insert, compile_physical,
     moved_up,
 };
+
+/// Configuration owned by this module.
+pub mod config;

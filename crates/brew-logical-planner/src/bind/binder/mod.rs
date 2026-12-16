@@ -90,7 +90,8 @@ pub fn bind_with(
         [_] => return Err(Error::not_implemented("a statement that is not a query")),
         _ => return Err(Error::not_implemented("a script of more than one statement")),
     };
-    let mut binder = Binder::with(catalog, parameters, session);
+    let names = brew_catalog::NameResolver::for_session(catalog, session);
+    let mut binder = Binder::with(&names, parameters, session);
     let (root, _) = binder.bind_query(ast, query)?;
     let mut plan = binder.into_plan();
     plan.set_root(root);
@@ -438,7 +439,7 @@ type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 /// The state one binding run carries.
 #[derive(Debug)]
 pub(crate) struct Binder<'a> {
-    catalog: &'a Catalog,
+    catalog: &'a brew_catalog::NameResolver<'a>,
     /// What the parameters were given, empty for a statement that is not prepared.
     pub(crate) parameters: &'a Parameters,
     pub(crate) functions: Option<brew_functions::common::FunctionView>,
@@ -646,7 +647,7 @@ struct HeldSide {
 
 impl<'a> Binder<'a> {
     pub(crate) fn with_context(
-        catalog: &'a Catalog,
+        catalog: &'a brew_catalog::NameResolver<'a>,
         context: &crate::bind::parameters::BindingContext<'a>,
         session: &'a Session,
     ) -> Self {
@@ -661,7 +662,7 @@ impl<'a> Binder<'a> {
     }
 
     pub(crate) fn with(
-        catalog: &'a Catalog,
+        catalog: &'a brew_catalog::NameResolver<'a>,
         parameters: &'a Parameters,
         session: &'a Session,
     ) -> Self {
@@ -748,7 +749,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    pub(crate) fn catalog(&self) -> &Catalog {
+    pub(crate) fn catalog(&self) -> &'a brew_catalog::NameResolver<'a> {
         self.catalog
     }
 

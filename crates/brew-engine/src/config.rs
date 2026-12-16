@@ -2,36 +2,24 @@
 
 use std::time::Duration;
 
+use brew_common::config::{
+    ConfigKey, ConfigSnapshot, DATABASE, RegistryBuilder, boolean_of, text_of,
+};
 pub use brew_common::parse_size;
 use brew_common::{Error, Result};
+
+const READ_ONLY: ConfigKey<bool> = ConfigKey::new("read_only");
+const MIRROR: ConfigKey<bool> = ConfigKey::new("parquet_mirror");
+const ROWS: ConfigKey<u64> = ConfigKey::new("mirror_rows");
+const YIELDING: ConfigKey<bool> = ConfigKey::new("yielding");
+const TIMEOUT: ConfigKey<Option<Duration>> = ConfigKey::new("query_timeout");
 
 /// The fewest rows a Parquet file has to hold before a mirror of it is made, by default.
 ///
 /// Document 32 put a Cask query's floor at about nine and a half megabytes, and below a million
 /// rows decoding the file is cheaper than anything a mirror saves. Document 33 is the rest.
-pub(crate) const MIRROR_ROWS: u64 = 1 << 20;
-
-/// The settings a database is opened with.
-///
-/// Three of them today: how much memory the engine may use, how many threads it may run a query on,
-/// and how long a query may take. They are set once, at open time, and read back afterwards. That
-/// is deliberately narrower than DuckDB, where almost anything can be changed by `SET` in the
-/// middle of a session, and the narrower version is the one worth having first: a setting that can
-/// change under a running query is a setting every operator has to re-read, and there is no
-/// operator yet that would honour a change.
-///
-/// # What reads these, and what does not yet
-///
-/// `--print-config` prints them, and a harness that opened the database is the thing that told it
-/// what to print, so the two agree by construction rather than by both being kept up to date. That
-/// is the whole reason this exists now: a benchmark result that does not say how many threads it
-/// used is not a result, and a run that says eight while the engine used one is worse than one that
-/// says nothing.
-///
-/// The query timeout, memory limit and thread ceiling are enforced. A pipeline may use fewer
-/// workers when its source has fewer morsels or one of its operators has to run serially. Metrics
-/// record the instances that actually ran, so the configured ceiling and the measured work can be
-/// read together.
+const MIRROR_ROWS: u64 = 1 << 20;
+/// Immutable parameters used to initialize a database and reset resource settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     memory_limit: Option<u64>,
@@ -45,15 +33,12 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Self {
-        let threads = brew_io::execution_cores();
         Self {
             memory_limit: brew_io::default_memory_limit(),
-            threads,
+            threads: brew_io::execution_cores(),
             query_timeout: None,
             read_only: false,
-            // On unless disabled. See `docs/specs/storage/09-external-files-and-mirrors.md`.
-            parquet_mirror: std::env::var_os("BREW_PARQUET_MIRROR")
-                .is_none_or(|value| value != "0"),
+            parquet_mirror: std::env::var_os("BREW_PARQUET_MIRROR").is_none_or(|v| v != "0"),
             mirror_rows: std::env::var("BREW_MIRROR_ROWS")
                 .ok()
                 .and_then(|rows| rows.parse().ok())
@@ -64,6 +49,72 @@ impl Default for Config {
 }
 
 impl Config {
+    pub(crate) fn register_open(self, r: &mut RegistryBuilder) -> Result<()> {
+        for (key, default) in
+            [(READ_ONLY, self.read_only), (MIRROR, self.parquet_mirror), (YIELDING, self.yielding)]
+        {
+            r.register(key, DATABASE, &[], default, boolean_of, ToString::to_string)?;
+        }
+        r.register(
+            ROWS,
+            DATABASE,
+            &[],
+            self.mirror_rows,
+            |v| {
+                text_of(v)
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::invalid_input("mirror_rows requires a row count"))
+            },
+            ToString::to_string,
+        )?;
+        r.register(
+            TIMEOUT,
+            DATABASE,
+            &[],
+            self.query_timeout,
+            |v| {
+                let text = text_of(v);
+                let text = text.trim();
+                if text.eq_ignore_ascii_case("none") {
+                    return Ok(None);
+                }
+                text.strip_suffix("ms")
+                    .unwrap_or(text)
+                    .parse()
+                    .map(|ms| Some(Duration::from_millis(ms)))
+                    .map_err(|_| {
+                        Error::invalid_input("query_timeout requires milliseconds or none")
+                    })
+            },
+            |t| t.map_or_else(|| "none".to_string(), |t| format!("{}ms", t.as_millis())),
+        )?;
+        for key in [READ_ONLY.0, MIRROR.0, ROWS.0, YIELDING.0, TIMEOUT.0] {
+            r.sql_access(key, brew_common::config::SqlAccess::Startup)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn from_snapshot(snapshot: &ConfigSnapshot) -> Result<Self> {
+        use crate::runtime::{MEMORY, MEMORY_CAP};
+        use brew_pipeline::config as workers;
+        // A runtime cap constrains resources after the requested values have been resolved.
+        let threads = (*snapshot.get(workers::THREADS)?).min(*snapshot.get(workers::THREAD_CAP)?);
+        let mut memory_limit = *snapshot.get(MEMORY)?;
+        if let Some(cap) = *snapshot.get(MEMORY_CAP)? {
+            memory_limit = Some(memory_limit.map_or(cap, |n| n.min(cap)));
+        }
+        Ok(Self {
+            threads,
+            memory_limit,
+            query_timeout: *snapshot.get(TIMEOUT)?,
+            read_only: *snapshot.get(READ_ONLY)?,
+            parquet_mirror: *snapshot.get(MIRROR)?,
+            mirror_rows: *snapshot.get(ROWS)?,
+            yielding: *snapshot.get(YIELDING)?,
+        })
+    }
+
     /// The defaults.
     #[must_use]
     pub fn new() -> Self {

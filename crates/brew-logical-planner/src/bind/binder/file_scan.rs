@@ -12,7 +12,7 @@ type FileSettings = Vec<(&'static str, Value)>;
 
 #[derive(Debug)]
 struct ReaderCatalog<'a> {
-    catalog: &'a Catalog,
+    catalog: &'a brew_catalog::NameResolver<'a>,
     mirror: std::cell::OnceCell<Mirror>,
 }
 

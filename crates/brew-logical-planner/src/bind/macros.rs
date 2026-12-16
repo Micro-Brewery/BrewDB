@@ -25,7 +25,7 @@ use crate::bind::host::{
     parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case, tokenize_sql as tokenize,
 };
 use crate::plan::{ExprRef, NodeRef};
-use brew_catalog::{Catalog, Overload, Parameter, QualifiedName};
+use brew_catalog::{NameResolver, Overload, Parameter, QualifiedName};
 use brew_common::{Error, LogicalType, Result, Session, Value};
 use brew_parser::NONE;
 use brew_parser::dialect::LexKind as Kind;
@@ -813,7 +813,7 @@ struct Fit {
 /// can do is not an error about the macro.
 pub(crate) fn statement(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &NameResolver<'_>,
     given: &Parameters,
     session: &Session,
     index: ast::MacroRef,
@@ -952,7 +952,7 @@ pub fn kept_macro(sql: &str, database: &str, aggregating: &[bool]) -> Result<bre
 /// type without being asked to, or is a whole number written out that fits in it, so `1` is a
 /// good default for a `TINYINT` and `1::INTEGER` and `64 + 63` are not.
 fn checked_default(
-    catalog: &Catalog,
+    catalog: &NameResolver<'_>,
     given: &Parameters,
     session: &Session,
     name: &str,
@@ -1045,7 +1045,7 @@ fn first_target(parsed: &Ast) -> Option<ast::ExprRef> {
 /// Binds a table macro's body with a null in place of each parameter, which the pin does too, so
 /// that a body reading a table that is not there is refused when it is made.
 fn read_tables(
-    catalog: &Catalog,
+    catalog: &NameResolver<'_>,
     given: &Parameters,
     session: &Session,
     body: &str,
@@ -1076,7 +1076,7 @@ fn read_tables(
 /// Binds a scalar macro's body with a null in place of each parameter, and answers whether it has
 /// an aggregate in it.
 fn checked(
-    catalog: &Catalog,
+    catalog: &NameResolver<'_>,
     given: &Parameters,
     session: &Session,
     body: &str,
@@ -1149,7 +1149,12 @@ fn checked(
 }
 
 /// Whether a body calls the macro of that name, itself or through the macros it calls.
-fn depends(catalog: &Catalog, body: &str, name: &QualifiedName, seen: &mut Vec<String>) -> bool {
+fn depends(
+    catalog: &NameResolver<'_>,
+    body: &str,
+    name: &QualifiedName,
+    seen: &mut Vec<String>,
+) -> bool {
     let Ok(tokens) = tokenize(body) else {
         return false;
     };

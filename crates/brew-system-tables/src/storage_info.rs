@@ -20,7 +20,6 @@
 //! the honest answer is to leave them out rather than to claim they are stored plain.
 
 use crate::fields::storage_info_fields;
-use brew_catalog::Catalog;
 use brew_common::identifier::identifier_parts;
 use brew_common::{Field, LogicalType, Result, Value};
 use brew_storage::TableResolver;
@@ -39,7 +38,7 @@ use crate::text;
 /// If the name does not resolve to a table, if a page or checksum the reader has to open is
 /// invalid, or if the plan asks for a column this table does not have.
 pub(crate) fn storage_info<'a>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'a>,
     written: &str,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {

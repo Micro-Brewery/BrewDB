@@ -313,15 +313,10 @@ pub struct Alter {
 
 /// A bound `CREATE INDEX` or `DROP INDEX`.
 #[derive(Debug)]
-pub struct IndexChange {
-    /// The table a create is over, and `None` on a drop.
-    pub table: Option<QualifiedName>,
-    /// The index a create makes, stamped by the catalog when it goes in, and `None` on a drop.
-    pub index: Option<brew_catalog::Index>,
-    /// The name a drop removes, as written, and empty on a create.
-    pub name: Vec<String>,
-    /// Whether `IF NOT EXISTS` or `IF EXISTS` was written.
-    pub quiet: bool,
+pub enum IndexChange {
+    Create { table: QualifiedName, index: brew_catalog::Index, quiet: bool },
+    Drop(QualifiedName),
+    Missing(String),
 }
 
 /// A bound `CREATE TRIGGER` or `DROP TRIGGER`.
@@ -455,7 +450,12 @@ enum RowClause {
 /// written expressions are read here, before they are bound. The pin words each clause the way its
 /// binder for that clause does, and PostgreSQL names the clause. An aggregate in the arguments of
 /// a window function is found first, because PostgreSQL transforms the arguments before the call.
-fn per_row(ast: &Ast, catalog: &Catalog, exprs: &[ast::ExprRef], clause: RowClause) -> Result<()> {
+fn per_row(
+    ast: &Ast,
+    catalog: &brew_catalog::NameResolver<'_>,
+    exprs: &[ast::ExprRef],
+    clause: RowClause,
+) -> Result<()> {
     let user = |name: &str| catalog.aggregating_macro(name);
     for &expr in exprs {
         let aggregate = crate::bind::expr::first_aggregate(ast, expr, &user);
@@ -508,7 +508,7 @@ fn per_row(ast: &Ast, catalog: &Catalog, exprs: &[ast::ExprRef], clause: RowClau
 /// `INSERT` or an `UPDATE` returns, and refuses the name as a column the table does not have.
 fn returning(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     query: Option<ast::QueryRef>,
@@ -618,7 +618,7 @@ pub struct BindDispatchContext;
 #[derive(Debug)]
 pub struct BindRequest<'a> {
     /// Catalog snapshot against which names are resolved.
-    pub catalog: &'a Catalog,
+    pub catalog: &'a brew_catalog::NameResolver<'a>,
     /// Parameter values, placeholder tracker, and function snapshot.
     pub(crate) parameters: &'a BindingContext<'a>,
     /// Active session semantics and settings.
@@ -1171,7 +1171,12 @@ pub fn bind_sql_statement_with_dispatcher(
     dispatcher: &ScopedStatementDispatcher<BindDispatchContext, Bound>,
 ) -> Result<Bound> {
     let context = BindingContext::new(parameters, functions);
-    let mut req = BindRequest { catalog, parameters: &context, session, outlined };
+    let mut req = BindRequest {
+        catalog: &brew_catalog::NameResolver::for_session(catalog, session),
+        parameters: &context,
+        session,
+        outlined,
+    };
     bind_statement_with_visitor(stmt, &mut req, Some(dispatcher))
 }
 
@@ -1188,7 +1193,12 @@ fn bind_one_context(
         _ => return Err(Error::not_implemented("a script of more than one statement")),
     }
     let stmts = from_ast(ast.clone());
-    let mut req = BindRequest { catalog, parameters, session, outlined };
+    let mut req = BindRequest {
+        catalog: &brew_catalog::NameResolver::for_session(catalog, session),
+        parameters,
+        session,
+        outlined,
+    };
     bind_statement_with_visitor(stmts[0].as_ref(), &mut req, None)
 }
 
@@ -1206,7 +1216,7 @@ pub fn bind_statement_sql(sql: &str, catalog: &Catalog) -> Result<Bound> {
 /// A written type, with any name `CREATE TYPE` made read through `catalog`, and the made types it
 /// was read through, which a type made from this one depends on.
 pub(crate) fn written_type(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     text: &str,
 ) -> Result<(LogicalType, Vec<QualifiedName>)> {
     typed_in(catalog, text, None)
@@ -1216,7 +1226,7 @@ pub(crate) fn written_type(
 /// own schema before anywhere else, as the pin does for the columns of a table in another
 /// database.
 fn typed_in(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     text: &str,
     home: Option<&QualifiedName>,
 ) -> Result<(LogicalType, Vec<QualifiedName>)> {
@@ -1237,14 +1247,17 @@ fn typed_in(
 }
 
 /// [`written_type`] for a caller that only wants the type.
-pub(crate) fn read_type(catalog: &Catalog, text: &str) -> Result<LogicalType> {
+pub(crate) fn read_type(
+    catalog: &brew_catalog::NameResolver<'_>,
+    text: &str,
+) -> Result<LogicalType> {
     written_type(catalog, text).map(|(ty, _)| ty)
 }
 
 /// [`read_type`] in a session. A PostgreSQL session reads `oid` and `"char"` as PostgreSQL does,
 /// and not as DuckDB does.
 pub(crate) fn session_type(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     session: &Session,
     text: &str,
 ) -> Result<LogicalType> {
@@ -1253,7 +1266,7 @@ pub(crate) fn session_type(
 
 /// [`session_type`] for a column of table `home`, see [`typed_in`].
 fn column_type(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     session: &Session,
     text: &str,
     home: Option<&QualifiedName>,
@@ -1291,7 +1304,7 @@ fn pg_declared(text: &str, ty: &LogicalType) -> Option<DeclaredType> {
 
 fn create_table(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::CreateTableRef,
@@ -1626,7 +1639,7 @@ fn identity_options(
 /// The name PostgreSQL gives the sequence of a `serial` column: `<table>_<column>_seq`, cut to the
 /// 63 bytes of a name, with a number after it when the name is taken.
 fn serial_sequence(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     table: &QualifiedName,
     column: &str,
     made: &[(QualifiedName, brew_common::sequence::Options)],
@@ -1685,7 +1698,7 @@ fn constraint(held: ast::Constraint) -> brew_catalog::Constraint {
 /// The referenced table is the one being made when the name is its own, and then its columns and
 /// keys are the ones this statement declares.
 fn foreign_key(
-    (catalog, compare): (&Catalog, IdentifierCompare),
+    (catalog, compare): (&brew_catalog::NameResolver<'_>, IdentifierCompare),
     made: &QualifiedName,
     (columns, keys): (&[Field], &[brew_catalog::Key]),
     (names, parts, wanted): (&[&str], &[&str], &[&str]),
@@ -1786,7 +1799,7 @@ fn check_text(
     ast: &Ast,
     expr: ast::ExprRef,
     columns: &[Field],
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Result<String> {
@@ -1837,7 +1850,11 @@ fn generated_columns(
     ast: &Ast,
     defs: &[ast::ColumnDef],
     columns: &mut [Field],
-    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
+    (catalog, parameters, session): (
+        &brew_catalog::NameResolver<'_>,
+        &BindingContext<'_>,
+        &Session,
+    ),
 ) -> Result<Vec<Option<String>>> {
     let compare = session.semantics().identifier_compare();
     let mut texts = vec![None; defs.len()];
@@ -1981,11 +1998,16 @@ pub fn bind_checks(
 ) -> Result<Option<Checks>> {
     let context =
         BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    bind_checks_context(catalog, &context, session, name)
+    bind_checks_context(
+        &brew_catalog::NameResolver::for_session(catalog, session),
+        &context,
+        session,
+        name,
+    )
 }
 
 fn bind_checks_context(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     name: &QualifiedName,
@@ -2035,7 +2057,7 @@ fn bind_checks_context(
 fn default_text(
     ast: &Ast,
     expr: ast::ExprRef,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
 ) -> Result<(String, Vec<QualifiedName>)> {
@@ -2065,7 +2087,7 @@ fn default_text(
 /// constraint is over.
 fn alter(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::AlterRef,
@@ -2369,7 +2391,7 @@ fn alter(
 /// `b` and `((a + 1))`, which is what the pin's `sql` and `expressions` show.
 fn create_index(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     at: ast::IndexRef,
@@ -2381,7 +2403,7 @@ fn create_index(
 /// with. That is how `index_key` learns the key of an index over expressions, whose types the
 /// catalog does not keep.
 pub(crate) fn index_key_types(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     sql: &str,
@@ -2396,7 +2418,7 @@ pub(crate) fn index_key_types(
 /// [`create_index`] and the type of each element of the index.
 fn create_typed_index(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     at: ast::IndexRef,
@@ -2404,7 +2426,17 @@ fn create_typed_index(
     let written = ast.index(at);
     let parts: Vec<String> = ast.name(written.name).map(str::to_string).collect();
     if written.drop {
-        let drop = IndexChange { table: None, index: None, name: parts, quiet: written.quiet };
+        let written_name: Vec<_> = parts.iter().map(String::as_str).collect();
+        let drop = match catalog.resolve_index(&written_name)? {
+            Some(name) => IndexChange::Drop(name),
+            None => {
+                let name = parts.last().cloned().unwrap_or_default();
+                if !written.quiet {
+                    return Err(Error::catalog(format!("Index with name {name} does not exist!")));
+                }
+                IndexChange::Missing(name)
+            }
+        };
         return Ok((Bound::Index(drop), Vec::new()));
     }
     let written_table: Vec<&str> = ast.name(written.table).collect();
@@ -2535,19 +2567,14 @@ fn create_typed_index(
         sql,
         oid: 0,
     };
-    let change = IndexChange {
-        table: Some(name),
-        index: Some(index),
-        name: Vec::new(),
-        quiet: written.quiet,
-    };
+    let change = IndexChange::Create { table: name, index, quiet: written.quiet };
     Ok((Bound::Index(change), types))
 }
 
 /// Whether a column is in one of its table's foreign keys, or is a column another table's foreign
 /// key points at.
 fn in_foreign_key(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     name: &QualifiedName,
     table: &brew_catalog::TableMeta,
     at: usize,
@@ -2562,7 +2589,11 @@ fn in_foreign_key(
 /// the column expressions and their names in order and can add, drop or replace any of them.
 fn table_rewrite(
     ast: &Ast,
-    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
+    (catalog, parameters, session): (
+        &brew_catalog::NameResolver<'_>,
+        &BindingContext<'_>,
+        &Session,
+    ),
     name: &QualifiedName,
     change: impl FnOnce(
         &mut Binder<'_>,
@@ -2680,7 +2711,7 @@ fn deduplicate(columns: &mut [Field]) {
 /// follows the tables underneath it and a plan is a photograph of the day it was built.
 fn create_view(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::CreateViewRef,
@@ -2728,7 +2759,7 @@ fn create_view(
 /// fires fails now instead.
 fn trigger(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::TriggerRef,
@@ -2910,7 +2941,10 @@ fn trigger(
 /// Refuses a trigger that would set off itself, through any run of the triggers already there,
 /// and a row trigger that writes rows a row trigger would then fire on, which the pin does not
 /// support yet either, in its words for each.
-fn refuse_chains(catalog: &Catalog, made: &brew_catalog::Trigger) -> Result<()> {
+fn refuse_chains(
+    catalog: &brew_catalog::NameResolver<'_>,
+    made: &brew_catalog::Trigger,
+) -> Result<()> {
     let others = |held: &&brew_catalog::Trigger| {
         !(same_name(&held.name, &made.name) && held.table == made.table)
     };
@@ -2958,7 +2992,11 @@ pub fn cascading(trigger: &brew_catalog::Trigger) -> Error {
     ))
 }
 
-fn drop_table(ast: &Ast, catalog: &Catalog, index: ast::DropTableRef) -> Result<Bound> {
+fn drop_table(
+    ast: &Ast,
+    catalog: &brew_catalog::NameResolver<'_>,
+    index: ast::DropTableRef,
+) -> Result<Bound> {
     let written = ast.drop_table(index);
     let kind = if written.view { Entry::View } else { Entry::Table };
     let mut names = Vec::new();
@@ -2996,7 +3034,7 @@ fn drop_table(ast: &Ast, catalog: &Catalog, index: ast::DropTableRef) -> Result<
 /// For an argument that does not fold to a constant.
 fn call(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     query: ast::QueryRef,
@@ -3058,7 +3096,7 @@ fn call(
 /// of this that held the list would be the binder holding a copy of something it cannot enforce.
 fn setting(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::SettingRef,
@@ -3099,7 +3137,7 @@ fn setting(
 /// Binds an `ATTACH`, folding the path and every option value to a constant.
 fn attach(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::AttachRef,
@@ -3275,7 +3313,7 @@ fn bucketed(
 /// an error at the name, except for `TRUNCATE`, whose error PostgreSQL gives with no position.
 fn written_target(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     written: &ast::Insert,
     parts: &[&str],
 ) -> Result<QualifiedName> {
@@ -3290,7 +3328,7 @@ fn written_target(
 
 fn insert(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::InsertRef,
@@ -3543,7 +3581,8 @@ pub fn bind_default_values(
 ) -> Result<Plan> {
     let context =
         BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    let mut binder = Binder::with_context(catalog, &context, session);
+    let names = brew_catalog::NameResolver::for_session(catalog, session);
+    let mut binder = Binder::with_context(&names, &context, session);
     let expr = binder.bind_default(Some(default), &field.ty)?;
     let chunks = (0..rows)
         .step_by(brew_vector::VECTOR_SIZE)
@@ -3583,7 +3622,8 @@ pub fn bind_insert_batches(
     }
     let context =
         BindingContext::new(parameters, parameters.functions().cloned().unwrap_or_default());
-    let mut binder = Binder::with_context(catalog, &context, session);
+    let names = brew_catalog::NameResolver::for_session(catalog, session);
+    let mut binder = Binder::with_context(&names, &context, session);
     let index = binder.fresh_index();
     let input = binder.plan_mut().add_node(logical::ChunkScan {
         index,
@@ -3718,7 +3758,11 @@ fn generated_order(table: &brew_catalog::TableMeta) -> Result<Vec<usize>> {
 /// that changed the columns they read.
 fn regenerate(
     ast: &Ast,
-    (catalog, parameters, session): (&Catalog, &BindingContext<'_>, &Session),
+    (catalog, parameters, session): (
+        &brew_catalog::NameResolver<'_>,
+        &BindingContext<'_>,
+        &Session,
+    ),
     name: &QualifiedName,
 ) -> Result<Plan> {
     let table = catalog.table(name)?;
@@ -3781,7 +3825,7 @@ fn all_default(ast: &Ast, source: ast::QueryRef, from: usize) -> bool {
 /// names no key or leaves which key open when that matters.
 fn bind_conflict(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     name: &QualifiedName,
@@ -4051,7 +4095,7 @@ fn repeated_update_column(column: &str) -> Error {
 /// `DELETE` takes out.
 fn change(
     ast: &Ast,
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     parameters: &BindingContext<'_>,
     session: &Session,
     index: ast::InsertRef,

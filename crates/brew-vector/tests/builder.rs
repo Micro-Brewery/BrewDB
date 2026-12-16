@@ -1,10 +1,10 @@
 //! Retained memory and completed prefixes of charged column builders.
-use brew_common::{LogicalType, Memory, Value};
+use brew_common::{LogicalType, Value, memory::MemoryControl};
 use brew_vector::{Builder, Data};
 
 #[test]
 fn failed_growth_keeps_the_column_and_reservation() {
-    let memory = Memory::with_limit(64);
+    let memory = MemoryControl::new(Some(64), None);
     let mut held = memory.reservation();
     let mut column = Builder::new(LogicalType::Integer, 0);
     for i in 0..16 {
@@ -35,7 +35,7 @@ fn failed_growth_keeps_the_column_and_reservation() {
 
 #[test]
 fn inline_strings_share_the_view_budget_and_long_strings_pay_for_the_arena() {
-    let memory = Memory::with_limit(256);
+    let memory = MemoryControl::new(Some(256), None);
     let mut held = memory.reservation();
     let mut column = Builder::new(LogicalType::Varchar, 0);
     column.push_reserved(&Value::Varchar("a".repeat(12)), &mut held).unwrap();

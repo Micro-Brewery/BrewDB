@@ -432,7 +432,12 @@ pub fn apply_fill_defaults(
 /// Returns `None` for any other default expression or a value that requires more than a widening
 /// cast to fit the column, signaling fallback to the general bound plan.
 #[must_use]
-pub fn fill_of(catalog: &Catalog, table: &TableMeta, at: usize, text: &str) -> Option<Fill> {
+pub fn fill_of(
+    catalog: &brew_catalog::NameResolver<'_>,
+    table: &TableMeta,
+    at: usize,
+    text: &str,
+) -> Option<Fill> {
     const TIMESTAMP: u32 = 1114;
     const TIMESTAMPTZ: u32 = 1184;
     let field = &table.columns()[at];
@@ -491,7 +496,7 @@ pub fn fill_of(catalog: &Catalog, table: &TableMeta, at: usize, text: &str) -> O
 /// returning `None` when any name is not a plain table, a qualifier does not match, or a column is
 /// unknown or ambiguous.
 #[must_use]
-pub fn lookup_target(catalog: &Catalog, lookup: &Lookup) -> Option<Target> {
+pub fn lookup_target(catalog: &brew_catalog::NameResolver<'_>, lookup: &Lookup) -> Option<Target> {
     let parts: Vec<&str> = lookup.name.iter().map(String::as_str).collect();
     let name = catalog.resolve(&parts).ok()?;
     if catalog.entry(&name).ok()? != Entry::Table {
@@ -552,7 +557,7 @@ pub fn lookup_target(catalog: &Catalog, lookup: &Lookup) -> Option<Target> {
 
 /// Shared implementation for [`direct_targets`] and `DirectWriteEnv`-based target resolution.
 fn direct_targets_with(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     has_row_storage: impl FnOnce(&QualifiedName) -> bool,
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
@@ -624,7 +629,7 @@ fn direct_targets_with(
 /// columns, repeats or omits a column in an unsupported way, or has an unrecognized default.
 #[must_use]
 pub fn direct_targets(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'_>,
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
@@ -644,7 +649,10 @@ pub fn direct_targets(
 /// Resolves the target table, key columns, and `SET` column indices for a [`PointWrite`], returning
 /// `None` for attached-database tables, unknown columns, or `GENERATED ALWAYS` identity columns.
 #[must_use]
-pub fn point_write_target(catalog: &Catalog, write: &PointWrite) -> Option<Target> {
+pub fn point_write_target(
+    catalog: &brew_catalog::NameResolver<'_>,
+    write: &PointWrite,
+) -> Option<Target> {
     let mut target = lookup_target(catalog, &write.lookup)?;
     if !target.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG) {
         return None;
@@ -682,7 +690,7 @@ pub fn writes_in_place(catalog: &Catalog, target: &Target) -> bool {
 
 /// Shared implementation for [`upsert_target`] and `DirectWriteEnv`-based upsert resolution.
 fn upsert_target_with<'s>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     row_storage: impl Fn(&QualifiedName) -> Option<&'s dyn RowStorage>,
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
@@ -756,7 +764,7 @@ fn upsert_target_with<'s>(
 /// [`Upsert`], returning `None` if the table is ineligible for direct keyed upsert.
 #[must_use]
 pub fn upsert_target(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'_>,
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
@@ -912,7 +920,7 @@ pub fn format_direct_plan(shape: DirectPlanShape<'_>) -> String {
 /// read-only transactions) before invoking this function.
 #[must_use]
 pub fn direct_plan(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'_>,
     shape: Shape<'_>,
 ) -> Option<String> {
@@ -1081,7 +1089,7 @@ pub struct DirectReadOutcome {
 /// requiring full-plan coercion, range limit above [`RANGE_ROWS`], or storage unable to answer by
 /// key), allowing the caller to fall back cleanly to general bind/plan/execute.
 pub fn run_read<'a>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'a>,
     shape: Shape<'_>,
     given: Given<'_>,
@@ -1095,7 +1103,10 @@ pub fn run_read<'a>(
     }
 }
 
-fn cached_lookup_target(catalog: &Catalog, lookup: &Lookup) -> Option<Arc<Target>> {
+fn cached_lookup_target(
+    catalog: &brew_catalog::NameResolver<'_>,
+    lookup: &Lookup,
+) -> Option<Arc<Target>> {
     let naming = catalog.naming();
     match lookup.found.get(naming) {
         Some(target) => Some(target),
@@ -1108,7 +1119,7 @@ fn cached_lookup_target(catalog: &Catalog, lookup: &Lookup) -> Option<Arc<Target
 }
 
 fn run_lookup<'a>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'a>,
     lookup: &Lookup,
     given: Given<'_>,
@@ -1145,7 +1156,7 @@ fn run_lookup<'a>(
 }
 
 fn run_range<'a>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'a>,
     range: &RangeRead,
     given: Given<'_>,
@@ -1193,7 +1204,7 @@ fn run_range<'a>(
 }
 
 fn run_front<'a>(
-    catalog: &Catalog,
+    catalog: &brew_catalog::NameResolver<'_>,
     resolver: &dyn TableResolver<'a>,
     front: &FrontRead,
     given: Given<'_>,
@@ -1334,6 +1345,11 @@ pub trait DirectWriteEnv {
     /// Borrows the current transactional [`Catalog`].
     fn catalog(&self) -> &Catalog;
 
+    /// Namespace of the executing statement, including any query override.
+    fn names(&self) -> brew_catalog::NameResolver<'_> {
+        self.catalog().resolver()
+    }
+
     /// Borrows the read-only [`TableStorage`] registered for `name`.
     ///
     /// # Errors
@@ -1446,7 +1462,7 @@ fn direct_targets_env<E: DirectWriteEnv>(
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
     direct_targets_with(
-        env.catalog(),
+        &env.names(),
         |name| env.table_storage(name).ok().and_then(TableStorage::row_storage).is_some(),
         direct,
     )
@@ -1457,13 +1473,16 @@ fn upsert_target_env<E: DirectWriteEnv>(
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
     upsert_target_with(
-        env.catalog(),
+        &env.names(),
         |name| env.table_storage(name).ok().and_then(TableStorage::row_storage),
         upsert,
     )
 }
 
-fn cached_point_write_target(catalog: &Catalog, write: &PointWrite) -> Option<Arc<Target>> {
+fn cached_point_write_target(
+    catalog: &brew_catalog::NameResolver<'_>,
+    write: &PointWrite,
+) -> Option<Arc<Target>> {
     let naming = catalog.naming();
     match write.lookup.found.get(naming) {
         Some(target) => Some(target),
@@ -1480,7 +1499,7 @@ fn run_insert<E: DirectWriteEnv>(
     direct: &Direct,
     given: Given<'_>,
 ) -> Option<Result<DirectWriteOutcome>> {
-    let (name, targets) = match direct.found.take(env.catalog().generation()) {
+    let (name, targets) = match direct.found.take(env.names().insert_stamp()) {
         Some(found) => found,
         None => direct_targets_env(env, direct)?,
     };
@@ -1532,7 +1551,7 @@ fn run_insert<E: DirectWriteEnv>(
         Ok(outcome)
     });
     if result.is_ok() {
-        direct.found.keep(env.catalog().generation(), name, targets);
+        direct.found.keep(env.names().insert_stamp(), name, targets);
     }
     Some(result)
 }
@@ -1665,7 +1684,7 @@ fn run_update<E: DirectWriteEnv>(
 ) -> Option<Result<DirectWriteOutcome>> {
     let keys =
         write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
-    let target = cached_point_write_target(env.catalog(), write)?;
+    let target = cached_point_write_target(&env.names(), write)?;
     let name = &target.name;
     let sets = target.sets.as_slice();
     let (spotted, oid, table_rows) = {
@@ -1748,7 +1767,7 @@ fn run_delete<E: DirectWriteEnv>(
 ) -> Option<Result<DirectWriteOutcome>> {
     let keys =
         write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
-    let target = cached_point_write_target(env.catalog(), write)?;
+    let target = cached_point_write_target(&env.names(), write)?;
     let name = &target.name;
     if env.catalog().referenced(name) {
         return None;
@@ -2936,12 +2955,12 @@ mod tests {
             found: Resolved::default(),
         };
         assert_eq!(
-            direct_plan(&env.catalog, &resolver, Shape::Lookup(&lookup)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &resolver, Shape::Lookup(&lookup)).as_deref(),
             Some("POINT Lookup items(id)")
         );
         let params = [Value::BigInt(2)];
         let outcome = run_read(
-            &env.catalog,
+            &env.catalog.resolver(),
             &resolver,
             Shape::Lookup(&lookup),
             Given::Positional(&params),
@@ -2958,7 +2977,7 @@ mod tests {
                 if table_oid == oid && key == &[0] && values == &[Value::BigInt(2)]
         ));
         // Second execution reuses cached Resolved target.
-        assert!(lookup.found.get(env.catalog.naming()).is_some());
+        assert!(lookup.found.get(env.names().naming()).is_some());
 
         // Range Read plan + execution using default_descending = true.
         let range = RangeRead {
@@ -2975,12 +2994,12 @@ mod tests {
             limit: Limit::Given(Item::Parameter("2".into(), Some(1))),
         };
         assert_eq!(
-            direct_plan(&env.catalog, &resolver, Shape::Range(&range)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &resolver, Shape::Range(&range)).as_deref(),
             Some("Range items(id)")
         );
         let range_params = [Value::BigInt(2), Value::Integer(10)];
         let outcome = run_read(
-            &env.catalog,
+            &env.catalog.resolver(),
             &resolver,
             Shape::Range(&range),
             Given::Positional(&range_params),
@@ -2999,7 +3018,7 @@ mod tests {
         let too_many = [Value::BigInt(1), Value::BigInt((RANGE_ROWS + 1) as i64)];
         assert!(
             run_read(
-                &env.catalog,
+                &env.catalog.resolver(),
                 &resolver,
                 Shape::Range(&range),
                 Given::Positional(&too_many),
@@ -3027,12 +3046,12 @@ mod tests {
             limit: Some(Limit::Rows(10)),
         };
         assert_eq!(
-            direct_plan(&env.catalog, &resolver, Shape::Front(&front)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &resolver, Shape::Front(&front)).as_deref(),
             Some("Range items(grp, id)")
         );
         let front_params = [Value::Integer(10)];
         let outcome = run_read(
-            &env.catalog,
+            &env.catalog.resolver(),
             &resolver,
             Shape::Front(&front),
             Given::Positional(&front_params),
@@ -3094,7 +3113,8 @@ mod tests {
             found: Found::default(),
         };
         assert_eq!(
-            direct_plan(&env.catalog, &MockResolver(&env), Shape::Insert(&insert)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &MockResolver(&env), Shape::Insert(&insert))
+                .as_deref(),
             Some("InsertOne items")
         );
         let ins_vals = [Value::SmallInt(7)]; // widens SmallInt -> Integer
@@ -3111,8 +3131,8 @@ mod tests {
             Value::Timestamp(env.txn_start_utc + 3_600_000_000)
         );
         // Found cache is updated to post-append catalog generation.
-        let gen_after = env.catalog.generation();
-        assert!(insert.found.take(gen_after).is_some());
+        let stamp = env.names().insert_stamp();
+        assert!(insert.found.take(stamp).is_some());
 
         // 2. Direct DeltaOne UPDATE (qty = qty + ? WHERE id = ?).
         let update = PointWrite {
@@ -3128,7 +3148,8 @@ mod tests {
             delete: false,
         };
         assert_eq!(
-            direct_plan(&env.catalog, &MockResolver(&env), Shape::Write(&update)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &MockResolver(&env), Shape::Write(&update))
+                .as_deref(),
             Some("DeltaOne items(id) SET qty")
         );
         let upd_vals = [Value::Integer(5), Value::BigInt(1)];
@@ -3175,7 +3196,8 @@ mod tests {
             )]),
         };
         assert_eq!(
-            direct_plan(&env.catalog, &MockResolver(&env), Shape::Upsert(&upsert)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &MockResolver(&env), Shape::Upsert(&upsert))
+                .as_deref(),
             Some("Upsert items(id)")
         );
         // Existing key 1 -> updates qty from 12 to 15.
@@ -3213,7 +3235,8 @@ mod tests {
             delete: true,
         };
         assert_eq!(
-            direct_plan(&env.catalog, &MockResolver(&env), Shape::Write(&delete)).as_deref(),
+            direct_plan(&env.catalog.resolver(), &MockResolver(&env), Shape::Write(&delete))
+                .as_deref(),
             Some("DeleteOne items(id)")
         );
         let del_vals = [Value::BigInt(2)];
@@ -3249,16 +3272,22 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(matches!(fill_of(&catalog, &meta, 0, "42"), Some(Fill::Value(Value::BigInt(42)))));
         assert!(matches!(
-            fill_of(&catalog, &meta, 1, "'a''b'"),
+            fill_of(&catalog.resolver(), &meta, 0, "42"),
+            Some(Fill::Value(Value::BigInt(42)))
+        ));
+        assert!(matches!(
+            fill_of(&catalog.resolver(), &meta, 1, "'a''b'"),
             Some(Fill::Value(Value::Varchar(ref s))) if s == "a'b"
         ));
         assert!(matches!(
-            fill_of(&catalog, &meta, 2, "TRUE"),
+            fill_of(&catalog.resolver(), &meta, 2, "TRUE"),
             Some(Fill::Value(Value::Boolean(true)))
         ));
-        assert!(matches!(fill_of(&catalog, &meta, 3, "CURRENT_TIMESTAMP"), Some(Fill::Now)));
-        assert!(fill_of(&catalog, &meta, 0, "random()").is_none());
+        assert!(matches!(
+            fill_of(&catalog.resolver(), &meta, 3, "CURRENT_TIMESTAMP"),
+            Some(Fill::Now)
+        ));
+        assert!(fill_of(&catalog.resolver(), &meta, 0, "random()").is_none());
     }
 }

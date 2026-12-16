@@ -22,7 +22,7 @@ use brew_storage::txn::log::CommitSync;
 
 use crate::journal::Journal;
 use crate::result::QueryResult;
-use crate::settings::{Local, Settings};
+use crate::settings::{Local, Snapshot};
 use crate::state::DatabaseState;
 use crate::txn::serial::Reads;
 use crate::txn::{Board, Open};
@@ -233,18 +233,9 @@ impl Drop for Conn {
 }
 
 impl Shared {
-    /// What the settings are now, read once and handed to both the binder and the executor.
-    ///
-    /// It used to be read only for a plan that turned out to mention `duckdb_settings()`, on the
-    /// argument that no other query looks at a setting. `current_setting()` is the other one that
-    /// does and the binder folds it, so the values have to be in hand before there is a plan to
-    /// look at, and the check that would say whether a statement needs them is a walk of the parse
-    /// tree that costs about what reading them costs. So it is read once per statement and the
-    /// special case is gone. [`crate::settings::Settings::session`] takes two locks for it.
+    /// Attach transaction and protocol state to the shared SQL projection.
     pub(crate) fn session(&self) -> Session {
-        let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut session = self.instance.settings.session_for(local.as_deref());
-        drop(local);
+        let mut session = self.config_snapshot().session.clone();
         session.set_random(self.conn.random.clone());
         let postgres = self.conn.postgres.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if postgres.is_some() {
@@ -265,28 +256,127 @@ impl Shared {
     }
 }
 
-impl Shared {
-    /// Reads the setting `name` from the values this connection set for itself when it set it,
-    /// and from the database's otherwise.
-    pub(crate) fn reading<T>(&self, name: &str, read: impl FnOnce(&Settings) -> T) -> T {
-        let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
-        match local.as_deref() {
-            Some(local) if local.wrote(name) => read(local.settings()),
-            _ => read(&self.instance.settings),
-        }
-    }
+/// Captured once at the statement boundary, including the revision used for plan caching.
+#[derive(Debug)]
+pub(crate) struct BoundConfig {
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) revision: u64,
+    pub(crate) query_override: bool,
+    pub(crate) pool: brew_pipeline::Pool,
+    pub(crate) memory: Option<brew_common::Memory>,
 }
 
 impl Shared {
-    /// Whether this connection set any setting for itself, which a plan kept for every
-    /// connection cannot have been bound under.
+    pub(crate) fn config_snapshot(&self) -> Arc<Snapshot> {
+        if let Some(bound) = &self.bound {
+            return Arc::clone(&bound.snapshot);
+        }
+        let local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
+        self.instance.settings.snapshot(local.as_deref())
+    }
+
+    /// Check for schema drops and detachments by other connections before binding.
+    pub(crate) fn entry_snapshot(&self) -> Arc<Snapshot> {
+        let snapshot = self.config_snapshot();
+        if self.bound.is_none() && !snapshot.search().entries().is_empty() {
+            let state = self.state().read();
+            if self.reconcile_search(&state.catalog, &snapshot).expect("registered search settings")
+            {
+                return self.config_snapshot();
+            }
+        }
+        snapshot
+    }
+
+    pub(crate) fn refresh_search(&self, catalog: &Catalog) -> Result<()> {
+        self.reconcile_search(catalog, &self.config_snapshot()).map(|_| ())
+    }
+
+    fn reconcile_search(&self, catalog: &Catalog, snapshot: &Snapshot) -> Result<bool> {
+        let Some(path) = snapshot.search().reconciled(catalog) else { return Ok(false) };
+        let mut local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(current) = local.as_deref() else { return Ok(false) };
+        // A concurrent SET on this connection takes precedence over an older statement.
+        let active = self.instance.settings.snapshot(Some(current));
+        if !std::ptr::eq(active.search(), snapshot.search()) {
+            return Ok(false);
+        }
+        let mut layer = (*current.layer).clone();
+        if path.is_empty() {
+            layer.reset("schema")?;
+            layer.reset("search_path")?;
+        } else {
+            crate::settings::store_search(&path, &mut layer)?;
+        }
+        Local::replace_layer(&mut local, layer);
+        self.instance.settings_revision.fetch_add(1, Ordering::Release);
+        Ok(true)
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.bound
+            .as_ref()
+            .map_or_else(|| self.instance.settings_revision.load(Ordering::Acquire), |b| b.revision)
+    }
+
+    pub(crate) fn has_query_override(&self) -> bool {
+        self.bound.as_ref().is_some_and(|b| b.query_override)
+    }
+
     pub(crate) fn has_local(&self) -> bool {
-        self.conn
-            .local
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_deref()
-            .is_some_and(|local| !local.is_empty())
+        self.config_snapshot().local
+    }
+
+    pub(crate) fn fresh_statement(&self) -> Self {
+        Self { bound: None, ..self.clone() }.statement()
+    }
+
+    pub(crate) fn statement(&self) -> Self {
+        if self.bound.is_some() {
+            return self.clone();
+        }
+        let revision = self.revision();
+        self.bind_config(self.entry_snapshot(), revision, false)
+    }
+
+    fn bind_config(&self, snapshot: Arc<Snapshot>, revision: u64, query_override: bool) -> Self {
+        let pool = self.instance.pool.for_statement(snapshot.open.threads());
+        let memory = snapshot
+            .private_memory
+            .then(|| self.instance.memory.for_statement(snapshot.open.memory_limit()));
+        let bound = Arc::new(BoundConfig { snapshot, revision, pool, memory, query_override });
+        Self { bound: Some(bound), ..self.clone() }
+    }
+
+    pub(crate) fn with_query_config(&self, config: &crate::QueryConfig) -> Result<Self> {
+        let revision = self.revision();
+        let base = self.entry_snapshot();
+        let layer = crate::runtime::options(
+            &base.config,
+            brew_common::config::Scope::Query,
+            config.iter(),
+            Some(self),
+        )?;
+        Ok(self.bind_config(base.overlay(Arc::new(layer))?, revision, true))
+    }
+
+    pub(crate) fn with_session_config(
+        &self,
+        config: &crate::SessionConfig,
+    ) -> Result<crate::Connection> {
+        let shared = self.another();
+        let base = shared.instance.settings.current();
+        let layer = crate::runtime::options(
+            &base.config,
+            brew_common::config::Scope::Session,
+            config.iter(),
+            Some(&shared),
+        )?;
+        if !layer.is_empty() {
+            *shared.conn.local.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some(Box::new(Local::new(layer)));
+        }
+        Ok(crate::Connection::new(shared))
     }
 }
 
@@ -308,7 +398,7 @@ impl Shared {
             })
         });
         drop(postgres);
-        if off { CommitSync::None } else { self.instance.settings.commit_sync() }
+        if off { CommitSync::None } else { self.config_snapshot().commit_sync() }
     }
 }
 
@@ -365,12 +455,13 @@ impl Shared {
 impl Shared {
     /// [`Shared::restart`] with the limits of the engine only.
     pub(crate) fn restart_engine(&self, cancel: &Cancel) -> Cancel {
-        let millis = self.reading("max_execution_time", Settings::max_execution_time);
+        let snapshot = self.config_snapshot();
+        let millis = snapshot.timeout;
         if millis > 0 {
             let limit = Duration::from_millis(millis.unsigned_abs());
             return cancel.restart(Some(limit)).from_setting();
         }
-        cancel.restart(self.instance.settings.config().query_timeout())
+        cancel.restart(snapshot.open.query_timeout())
     }
 }
 
@@ -561,7 +652,10 @@ impl Shared {
             )));
         }
         supply_parameters(&cancel.session(self.session()), &named.names, &mut parameters)?;
-        parameters.keep_in(named.kept.clone());
+        // A private configuration must neither read nor replace the connection's bound plan.
+        if !self.has_query_override() {
+            parameters.keep_in(named.kept.clone());
+        }
         self.execute_statements(&named.statements, &named.sql, &parameters, cancel, 0)
     }
 }

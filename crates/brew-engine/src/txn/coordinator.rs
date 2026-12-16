@@ -15,7 +15,6 @@ use brew_vector::{Chunk, Vector};
 
 use crate::journal::Journal;
 use crate::result::QueryResult;
-use crate::settings::Settings;
 use crate::state::DatabaseState;
 use crate::txn::{self, Open, Registry};
 
@@ -120,7 +119,7 @@ impl Shared {
         // spec. Without waiting there is no retry, as on the pin. A statement outside a block is
         // the first statement of its own transaction, and it meets a row committed since its
         // snapshot when the holder commits between the snapshot and the write reaching the row.
-        let lock_timeout = self.instance.settings.lock_timeout();
+        let lock_timeout = self.config_snapshot().lock_timeout();
         let first = !lock_timeout.is_zero()
             && self.open().as_ref().is_none_or(|open| open.snapshot.is_none());
         let deadline = first.then(|| Instant::now() + lock_timeout);
@@ -171,10 +170,11 @@ impl Shared {
     /// the pin that goes by the kind of error rather than by where it was raised, so a `CREATE
     /// TABLE` of a name that is taken leaves it open and a failed cast does not.
     pub(crate) fn aborts(&self, error: &Error) -> bool {
-        let keeps = self.reading(
-            "default_transaction_invalidation_policy",
-            Settings::syntactic_errors_keep_transaction,
-        );
+        let keeps = self
+            .config_snapshot()
+            .config
+            .text("default_transaction_invalidation_policy")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("SYNTACTIC_ERRORS_DO_NOT_INVALIDATE"));
         match error.code() {
             brew_common::ErrorCode::Parser | brew_common::ErrorCode::NotImplemented => false,
             brew_common::ErrorCode::Binder | brew_common::ErrorCode::Catalog => !keeps,
@@ -349,7 +349,7 @@ impl Shared {
         let reads =
             reads.filter(|_| mine.catalog.generation() != snapshot.base.catalog.generation());
         let merged = if commit {
-            let workers = self.instance.pool.threads();
+            let workers = self.budget().pool.threads();
             let blend = self.registry().blends(snapshot.id);
             self.serialized(reads.as_deref(), &snapshot, &committed)
                 .and_then(|()| txn::merge(&mut committed, mine, &mut snapshot, workers, &blend))
@@ -569,7 +569,7 @@ impl Shared {
         match clash {
             None => Ok(()),
             Some(txn::Clash::Open(holder))
-                if !self.instance.settings.lock_timeout().is_zero()
+                if !self.config_snapshot().lock_timeout().is_zero()
                     && registry.may_wait(me, holder) =>
             {
                 self.conn.blocked.store(holder, Ordering::Release);

@@ -529,8 +529,14 @@ impl DatabaseState {
     ///
     /// # Errors
     /// Returns any catalog refusal.
-    pub(crate) fn detach(&mut self, name: &str) -> Result<CatalogDatabase> {
-        let gone = self.catalog.detach(name)?;
+    pub(crate) fn detach(
+        &mut self,
+        name: &str,
+        path: &brew_catalog::SearchPath,
+    ) -> Result<CatalogDatabase> {
+        let active =
+            brew_catalog::NameResolver::new(&self.catalog, path).default_catalog().to_owned();
+        let gone = self.catalog.detach_from(name, &active)?;
         for schema in gone.schemas() {
             for table in schema.tables() {
                 self.tables.remove(&table.oid());

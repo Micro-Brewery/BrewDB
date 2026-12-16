@@ -280,6 +280,7 @@ pub(crate) fn simple_cacheable(
     catalog: &Catalog,
     session: &Session,
 ) -> bool {
+    let catalog = brew_catalog::NameResolver::for_session(catalog, session);
     const MOVING: [&str; 4] = ["now", "today", "tomorrow", "yesterday"];
     let Some(select_stmt) = stmt.downcast_ref::<SelectStatement>() else { return false };
     let ast: &Ast = &select_stmt.ast;

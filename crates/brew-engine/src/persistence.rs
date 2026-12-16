@@ -20,7 +20,7 @@ pub(crate) fn restore_catalog(
             state.create_snapshot_table(persisted_catalog.table(&name)?)?;
         }
         // Tables precede views so catalog name validation keeps the same error order.
-        let database = state.catalog.default_catalog().to_string();
+        let database = state.catalog.base_catalog().to_string();
         for view in &persisted_catalog.views() {
             create_cask_entry(state, &database, view)?;
         }
@@ -35,11 +35,12 @@ pub(crate) fn recover_database(
     path: &Path,
     anchor: Option<&LogAnchor>,
     writable: bool,
+    settings: &Settings,
 ) -> Result<Option<Journal>> {
     // Retain replayed lanes until the next checkpoint. Opening must not checkpoint all replayed
     // rows, and a second crash must still replay commits before and after this open.
     let (journal, changes) = Journal::recover(path, anchor, writable)?;
-    replay_changes(state, changes)?;
+    replay_changes(state, changes, settings)?;
     Ok(writable.then_some(journal))
 }
 
@@ -58,7 +59,6 @@ use brew_storage::persisted::{
 };
 use brew_vector::Chunk;
 
-use crate::config::Config;
 use crate::journal::{Change, Journal, Replayed};
 use crate::settings::{Settings, Visibility};
 use crate::state::{DatabaseState, declared_is_stored, storage_constraints_of};
@@ -80,9 +80,9 @@ pub(crate) fn persist(
 /// text has to name at replay what it named when it ran, so a search path that was set, which
 /// replay does not have, keeps a change off the log, and so does anything a table's rows would
 /// have to come with.
-pub(crate) fn replayable(bound: &Bound, catalog: &Catalog) -> bool {
+pub(crate) fn replayable(bound: &Bound, path: &brew_catalog::SearchPath) -> bool {
     let home = |name: &QualifiedName| name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG);
-    catalog.search_path().is_empty()
+    path.entries().is_empty()
         && match bound {
             Bound::CreateTable(create) => create.source.is_none() && home(&create.name),
             Bound::CreateView(create) => home(&create.name),
@@ -115,12 +115,15 @@ pub(crate) fn stage_counters(catalog: &Catalog, journal: &mut Journal) {
 /// borrows the catalog for the statement. `runner` is that database, made at the first one.
 pub(crate) fn replay_statement(
     runner: &mut Option<Database>,
+    settings: &Settings,
     state: &mut DatabaseState,
     sql: &str,
 ) -> Result<()> {
     let runner = match runner {
         Some(runner) => runner,
-        None => runner.insert(Database::with_config(Config::default().with_threads(1)?)),
+        None => runner.insert(
+            settings.runtime.open_internal(":memory:", settings.config().with_threads(1)?)?,
+        ),
     };
     std::mem::swap(&mut *runner.shared.write(), state);
     let ran = runner.execute(sql);
@@ -133,9 +136,13 @@ pub(crate) fn replay_statement(
 /// Appends go straight in. A table an update or a delete touches is read into memory once, takes
 /// that change and every one after it there, and is replaced at the end, or before the next
 /// schema change, which runs against the catalog as the changes before it left it.
-pub(crate) fn replay_changes(state: &mut DatabaseState, changes: Vec<Replayed>) -> Result<()> {
+pub(crate) fn replay_changes(
+    state: &mut DatabaseState,
+    changes: Vec<Replayed>,
+    settings: &Settings,
+) -> Result<()> {
     let mut pending = Pending::default();
-    let workers = std::thread::available_parallelism().map_or(1, usize::from);
+    let workers = settings.config().threads();
     let mut runner = None;
     let mut changes = changes.into_iter().peekable();
     loop {
@@ -150,7 +157,7 @@ pub(crate) fn replay_changes(state: &mut DatabaseState, changes: Vec<Replayed>) 
         let Some(replayed) = changes.next() else { break };
         let Some(sql) = replayed.statement()? else { continue };
         pending.settle(state, workers)?;
-        replay_statement(&mut runner, state, &sql)?;
+        replay_statement(&mut runner, settings, state, &sql)?;
     }
     pending.settle(state, workers)
 }
@@ -430,13 +437,13 @@ pub(crate) fn persist_main(
 ) -> Result<()> {
     let Some(journal) = journal.as_mut() else {
         let refresh = drifted(state, DEFAULT_CATALOG);
-        reclustered(state, upkeep.depth, &refresh, |state| {
+        reclustered(state, upkeep, &refresh, |state| {
             persist_anchored(path, state, pages, DEFAULT_CATALOG, None, false, &refresh)
         })?;
         return relink(path, state, pages, &upkeep.links, &refresh);
     };
     // A checkpoint in flight lands first, since this one writes the file from where it left it.
-    land(state, journal, true)?;
+    land(state, journal, true, upkeep.workers)?;
     let anchor = journal.anchor();
     // What the file is about to say of each counter, read before it is written, so a value a
     // counter hands out while the file is written is logged at the next commit.
@@ -447,7 +454,7 @@ pub(crate) fn persist_main(
         .map(|held| (Arc::clone(held.counter()), held.counter().snapshot().1))
         .collect();
     let refresh = drifted(state, DEFAULT_CATALOG);
-    reclustered(state, upkeep.depth, &refresh, |state| {
+    reclustered(state, upkeep, &refresh, |state| {
         persist_anchored(path, state, pages, DEFAULT_CATALOG, Some(&anchor), false, &refresh)
     })?;
     relink(path, state, pages, &upkeep.links, &refresh)?;
@@ -464,11 +471,12 @@ pub(crate) fn persist_main(
 
 pub(crate) fn reclustered(
     state: &mut DatabaseState,
-    depth: f64,
+    upkeep: &Upkeep,
     whole: &BTreeSet<String>,
     write: impl FnOnce(&mut DatabaseState) -> Result<()>,
 ) -> Result<()> {
-    let before = crate::recluster::reorder(state, DEFAULT_CATALOG, depth, whole)?;
+    let before =
+        crate::recluster::reorder(state, DEFAULT_CATALOG, upkeep.depth, whole, upkeep.workers)?;
     let written = write(state);
     if written.is_err() {
         crate::recluster::restore(state, before);
@@ -479,6 +487,7 @@ pub(crate) fn reclustered(
 /// What a checkpoint of the default database looks after besides writing what changed, read from
 /// the settings once per checkpoint.
 pub(crate) struct Upkeep {
+    workers: usize,
     /// How far a clustered table may decay before it is put back in order, see
     /// [`crate::recluster`].
     pub(crate) depth: f64,
@@ -487,8 +496,12 @@ pub(crate) struct Upkeep {
 }
 
 impl Upkeep {
-    pub(crate) fn of(settings: &Settings) -> Self {
-        Self { depth: settings.recluster_depth(), links: settings.links() }
+    pub(crate) fn of(settings: &crate::settings::Snapshot) -> Self {
+        Self {
+            depth: settings.recluster_depth(),
+            links: settings.links(),
+            workers: settings.open.threads(),
+        }
     }
 }
 
@@ -598,7 +611,12 @@ pub(crate) fn launch(
     true
 }
 
-pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool) -> Result<()> {
+pub(crate) fn land(
+    state: &mut DatabaseState,
+    journal: &mut Journal,
+    wait: bool,
+    workers: usize,
+) -> Result<()> {
     let Some(flight) = journal.flight.take_if(|flight| wait || flight.handle.is_finished()) else {
         return Ok(());
     };
@@ -630,7 +648,7 @@ pub(crate) fn land(state: &mut DatabaseState, journal: &mut Journal, wait: bool)
     if let Some(since) = since
         && !changed.is_empty()
     {
-        rebase(state, &written, &changed, since);
+        rebase(state, &written, &changed, since, workers);
     }
     for (counter, uses) in flight.counters {
         counter.covered(uses);
@@ -644,6 +662,7 @@ pub(crate) fn rebase(
     written: &DatabaseState,
     changed: &[QualifiedName],
     since: Vec<Replayed>,
+    workers: usize,
 ) {
     let statement = |replayed: &Replayed| {
         replayed.statement().ok().flatten().is_none_or(|sql| !sql.starts_with("SELECT setval("))
@@ -673,7 +692,11 @@ pub(crate) fn rebase(
         if state.replace_table(name, then_meta.clone(), then_storage).is_err() {
             continue;
         }
-        let played = replay_changes(state, records).is_ok()
+        // This partition contains only row changes for one table, never DDL.
+        let mut pending = Pending::default();
+        let played = replay_span(state, &records, workers, &mut pending)
+            .and_then(|()| pending.settle(state, workers))
+            .is_ok()
             && state.row_storage(name).is_ok_and(|rs| rs.rows().len() == now_len);
         if played {
             if let Ok(storage) = state.row_storage_mut(name) {
@@ -1185,6 +1208,7 @@ pub(crate) fn attach_database(
     attach: brew_logical_planner::bind::Attach,
     state: &mut DatabaseState,
     pages: &Arc<dyn PersistedPageCache>,
+    path: &brew_catalog::SearchPath,
 ) -> Result<()> {
     let memory = attach.path.is_empty() || attach.path == MEMORY;
     // Whether the statement asked for a mode, which the pin holds a second attach of the same
@@ -1276,7 +1300,7 @@ pub(crate) fn attach_database(
             if let Some(path) = file {
                 persist(&path, state, pages, &held)?;
             }
-            state.detach(&held)?;
+            state.detach(&held, path)?;
         }
     }
     if memory {
@@ -1342,7 +1366,7 @@ impl Shared {
     /// Whether the log has passed `checkpoint_threshold` since the last checkpoint, or four times
     /// that while a checkpoint is in flight, see [`Self::checkpoint`].
     pub(crate) fn over(&self, journal: &Journal) -> bool {
-        let threshold = self.instance.settings.checkpoint_threshold();
+        let threshold = self.config_snapshot().checkpoint_threshold();
         match journal.flight {
             Some(_) => journal.over(threshold.saturating_mul(4)),
             None => journal.over(threshold),
@@ -1368,7 +1392,7 @@ impl Shared {
         let Some(held) = journal.as_mut() else { return Ok(()) };
         // A checkpoint in flight that is done lands here, so the commit after it finds the log
         // short again.
-        land(&mut state, held, false)?;
+        land(&mut state, held, false, self.budget().pool.threads())?;
         stage_counters(&state.catalog, held);
         // A block the lane refused is followed by the checkpoint, which makes the same rows
         // durable the slow way.
@@ -1376,12 +1400,12 @@ impl Shared {
             match held.enqueue(
                 self.commit_sync(),
                 self.conn.worker,
-                self.instance.settings.log_lanes(),
+                self.config_snapshot().log_lanes(),
             ) {
                 Ok(None) if !self.over(held) => return Ok(()),
                 Ok(None) => return self.checkpoint(path, &mut state, &mut journal),
                 Ok(Some(pending)) => {
-                    if self.instance.settings.visibility() == Visibility::Committed {
+                    if self.config_snapshot().visibility() == Visibility::Committed {
                         drop(journal);
                         drop(state);
                         drop(writing);
@@ -1405,7 +1429,7 @@ impl Shared {
                             &self.instance.pages,
                             &mut journal,
                             false,
-                            &Upkeep::of(&self.instance.settings),
+                            &Upkeep::of(&self.config_snapshot()),
                         );
                     }
                     if pending.wait().is_ok() {
@@ -1418,7 +1442,7 @@ impl Shared {
                 Err(_) => {}
             }
         }
-        let upkeep = Upkeep::of(&self.instance.settings);
+        let upkeep = Upkeep::of(&self.config_snapshot());
         persist_main(path, &mut state, &self.instance.pages, &mut journal, false, &upkeep)
     }
 }
@@ -1430,12 +1454,12 @@ impl Shared {
         state: &mut DatabaseState,
         journal: &mut Option<Journal>,
     ) -> Result<()> {
-        let upkeep = Upkeep::of(&self.instance.settings);
-        if self.instance.settings.background_checkpoint()
+        let upkeep = Upkeep::of(&self.config_snapshot());
+        if self.config_snapshot().background_checkpoint()
             && let Some(held) = journal.as_mut()
         {
             if held.flight.is_some() {
-                land(state, held, true)?;
+                land(state, held, true, upkeep.workers)?;
                 if !self.over(held) {
                     return Ok(());
                 }
@@ -1462,7 +1486,7 @@ impl Shared {
     /// If the log cannot recycle what the file now holds.
     pub(crate) fn land_flight(&self, state: &mut DatabaseState) -> Result<()> {
         match self.committed_journal().as_mut() {
-            Some(journal) => land(state, journal, true),
+            Some(journal) => land(state, journal, true, self.budget().pool.threads()),
             None => Ok(()),
         }
     }
