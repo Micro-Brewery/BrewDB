@@ -3,28 +3,19 @@ pub mod arithmetic;
 pub mod batch;
 pub mod cast;
 pub mod coercion;
-pub use brew_expr::kernels::compare;
 mod declaration;
 mod factory;
-pub use brew_expr::kernels::fallback;
 mod form;
 pub mod formatting;
 pub mod hash;
 pub mod interval;
 pub mod json;
-pub use brew_expr::kernels::logic;
 pub mod map;
-pub use brew_expr::kernels::membership;
 pub mod nested_text;
-pub use brew_expr::kernels::number;
 pub(crate) mod overload;
-pub use brew_expr::kernels::peel;
-pub use brew_expr::kernels::prepare;
 mod registration;
 mod registry;
-pub use brew_expr::kernels::select;
 pub mod series;
-pub use brew_expr::kernels::shape;
 pub mod signature;
 pub mod sort_key;
 pub mod temporal;
@@ -32,6 +23,8 @@ mod unary;
 pub mod variant;
 
 pub use crate::by_form;
+pub use brew_expr::predicate::{compare, logic, membership, peel, prepare, select};
+pub use brew_expr::{fallback, number, shape};
 pub use cast::{
     cast, cast_in_time_zone, cast_value, cast_value_in_time_zone, percentage, plain_timestamp,
     row_count,

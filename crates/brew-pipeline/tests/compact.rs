@@ -1,8 +1,8 @@
-use brew_common::seam::{Context, Settings};
+use brew_common::seam::{Context, SeamId, Settings};
 use brew_common::{Field, LogicalType, Value};
 use brew_vector::{Chunk, Data, Selection, Vector};
 
-use super::{Compaction, Copied, Gauge, SeamId, compaction, narrow};
+use brew_pipeline::{Compaction, Copied, Gauge, compaction, narrow};
 
 /// A chunk of `columns` integer columns and `rows` rows.
 fn chunk(columns: usize, rows: usize) -> Chunk {

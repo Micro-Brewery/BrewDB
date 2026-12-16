@@ -78,6 +78,3 @@ pub use statement::{
     bind_insert_batches, cascading, default_statement_dispatcher, new_statement_dispatcher,
 };
 pub use vacuum::Vacuum;
-
-#[cfg(test)]
-pub(crate) mod tests;

@@ -1,4 +1,4 @@
-use super::keep_pages;
+use brew_pipeline::keep_pages;
 
 #[test]
 fn keeping_pages_works_on_glibc_and_is_harmless_everywhere_else() {

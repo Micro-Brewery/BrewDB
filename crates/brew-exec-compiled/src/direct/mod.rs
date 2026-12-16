@@ -27,9 +27,6 @@ pub mod analysis;
 pub mod asm;
 mod codegen;
 
-#[cfg(test)]
-mod tests;
-
 /// Why a function was not compiled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {

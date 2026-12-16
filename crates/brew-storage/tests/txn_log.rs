@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use brew_io::{Crash, Filesystem, Op, OpenMode, SimFilesystem};
 
-use super::{
+use brew_storage::txn::log::{
     Block, CommitSync, Committed, Kind, Lane, Options, SEGMENT_HEADER, SegmentHeader,
     parse_segment_name, remove_spare, replay, segment_name, spares,
 };

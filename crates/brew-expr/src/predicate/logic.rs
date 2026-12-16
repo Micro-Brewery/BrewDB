@@ -35,8 +35,8 @@
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Buffer, Data, Form, Validity, Vector};
 
-use crate::kernels::fallback::{self, Kernel};
-use crate::kernels::shape::{identity, nulls_of};
+use crate::fallback::{self, Kernel};
+use crate::shape::{identity, nulls_of};
 
 pub use crate::ConjunctionOp as Connective;
 

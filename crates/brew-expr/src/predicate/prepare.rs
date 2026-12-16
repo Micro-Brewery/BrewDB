@@ -1,6 +1,6 @@
 //! Prepared literals and dictionary memos shared by comparison consumers.
-use crate::kernels::peel::{Lookup, Peel};
-use crate::kernels::shape::single;
+use crate::predicate::peel::{Lookup, Peel};
+use crate::shape::single;
 use brew_common::{LogicalType, Value};
 use brew_vector::Vector;
 

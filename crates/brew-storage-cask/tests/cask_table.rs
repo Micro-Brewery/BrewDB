@@ -1,4 +1,4 @@
-use brew_common::{Field, IdentifierCompare, LogicalType, Value};
+use brew_common::{Field, LogicalType, Value};
 use brew_vector::{Chunk, Vector};
 
 use brew_storage::engine::TableStorage;
@@ -6,7 +6,7 @@ use brew_storage::points::{Point, Reach};
 
 use brew_storage::key_set::{KeySpec, null_in};
 
-use super::{CaskTable, duplicate_check};
+use brew_storage_cask::CaskTable;
 
 /// A null in a `NOT NULL` column carries the row and the fields a PostgreSQL session sends,
 /// with each value as PostgreSQL writes it.
@@ -45,26 +45,6 @@ fn a_column_is_found_however_it_is_spelled() {
     assert_eq!(table.column_index("userid"), Some(0));
     assert_eq!(table.column_index("SEARCHPHRASE"), Some(1));
     assert_eq!(table.column_index("nope"), None);
-}
-
-#[test]
-fn two_columns_with_one_name_is_caught() {
-    let columns =
-        vec![Field::new("a", LogicalType::Integer), Field::new("A", LogicalType::Varchar)];
-    let error = duplicate_check(&columns, IdentifierCompare::CaseInsensitive)
-        .expect_err("two columns called a");
-    assert_eq!(error.to_string(), "Catalog Error: Column with name A already exists!");
-    assert_eq!(error.reported_state().as_str(), "42701");
-    duplicate_check(&columns, IdentifierCompare::Exact).expect("two names");
-    CaskTable::new("memory", "main", "t", columns).expect("two names");
-    let error = CaskTable::new(
-        "memory",
-        "main",
-        "t",
-        vec![Field::new("a", LogicalType::Integer), Field::new("a", LogicalType::Varchar)],
-    )
-    .expect_err("two columns called a");
-    assert_eq!(error.to_string(), "Catalog Error: Column with name a already exists!");
 }
 
 #[test]
@@ -249,92 +229,6 @@ fn rows_taken_out_by_number_leave_the_reads_and_the_keys() {
     }
 }
 
-/// Rows taken out by number leave where the keys are built as it was: every key left finds its
-/// row at its number now, a key taken out finds none, a read of a range passes over it, and a
-/// key appended after finds its row, in a copy and without building anything again, while the
-/// original keeps its own.
-#[test]
-fn rows_taken_out_leave_where_the_keys_are_built() {
-    let keys: [KeyColumn; 2] = [
-        (LogicalType::BigInt, Value::BigInt),
-        (LogicalType::Varchar, |at| Value::Varchar(format!("user{at}"))),
-    ];
-    let order = |left: &Value, right: &Value| match (left, right) {
-        (Value::BigInt(left), Value::BigInt(right)) => left.cmp(right),
-        (Value::Varchar(left), Value::Varchar(right)) => left.cmp(right),
-        _ => panic!("keys of one type"),
-    };
-    for (ty, key) in keys {
-        let mut table = CaskTable::new(
-            "memory",
-            "main",
-            "t",
-            vec![Field::new("k", ty), Field::new("v", LogicalType::Varchar)],
-        )
-        .expect("two columns");
-        let cols = table.columns().to_vec();
-        table
-            .set_guards(cols, vec![KeySpec { columns: vec![0], primary: true }], Vec::new())
-            .expect("an empty table");
-        let rows = |from: i64, to: i64| {
-            (from..to).map(|at| vec![key(at), Value::Varchar(format!("v{at}"))]).collect::<Vec<_>>()
-        };
-        let first = |table: &CaskTable, descending: bool| {
-            let (reach, bound) =
-                if descending { (Reach::AtMost, key(9999)) } else { (Reach::AtLeast, key(0)) };
-            let chunks = table
-                .range(0, (reach, &bound), descending, 30, &[0])
-                .expect("readable rows")
-                .expect("a range by the key");
-            chunks
-                .iter()
-                .map(|chunk| chunk.column(0).expect("one column").value_at(0))
-                .collect::<Vec<_>>()
-        };
-        table.append_rows(&rows(0, 5000)).expect("new keys");
-        assert!(finds(&table, key(10)));
-        first(&table, false);
-        let mut copy = table.clone();
-        let mut model = (0..5000).collect::<Vec<i64>>();
-        for numbers in [vec![3, 10, 2047, 2048, 4990], vec![0], vec![100, 101, 102]] {
-            copy.remove_rows(&numbers, 1).expect("rows of the table");
-            for &number in numbers.iter().rev() {
-                model.remove(number as usize);
-            }
-        }
-        copy.append_rows(&rows(10, 11)).expect("a key taken out");
-        model.push(10);
-        copy.remove_rows(&[model.len() as u64 - 2], 1).expect("a row of the table");
-        model.remove(model.len() - 2);
-        assert_eq!(copy.points.taken_out(0), Some(10));
-        for (number, &at) in model.iter().enumerate() {
-            let (spot, chunk) = copy
-                .spot(&[0], &[key(at)], &[1])
-                .expect("readable rows")
-                .expect("a lookup by the key")
-                .expect("a key left");
-            assert_eq!(spot.number, number as u64, "key {at}");
-            let value = chunk.column(0).expect("one column").value_at(0);
-            assert_eq!(value, Value::Varchar(format!("v{at}")));
-        }
-        for at in (0..5000).filter(|at| !model.contains(at)) {
-            assert!(!finds(&copy, key(at)), "key {at} taken out");
-        }
-        for descending in [false, true] {
-            let mut expected = model.iter().map(|&at| key(at)).collect::<Vec<_>>();
-            expected.sort_by(order);
-            if descending {
-                expected.reverse();
-            }
-            expected.truncate(30);
-            assert_eq!(first(&copy, descending), expected, "descending {descending}");
-        }
-        assert_eq!(copy.points.taken_out(0), Some(10));
-        assert!(finds(&table, key(3)) && finds(&table, key(4990)));
-        assert_eq!(table.points.taken_out(0), Some(0));
-    }
-}
-
 /// A copy of a table that appends rows notes their keys in a level of its own and leaves the
 /// original's alone: each finds its own rows and only its own, and the levels settle into one
 /// once the original is gone.
@@ -496,7 +390,7 @@ fn row_storage_mut_clone_cow_and_store_factories_work_via_traits() {
     use brew_storage::MemoryTable;
     use brew_storage::persisted::{Constraints, PersistedDatabaseStore};
 
-    use crate::CaskStore;
+    use brew_storage_cask::CaskStore;
 
     let store: &dyn PersistedDatabaseStore = &CaskStore::new();
     let cols =

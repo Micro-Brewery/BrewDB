@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use brew_common::{DeclaredType, Field, LogicalType, Origin, Span, Value, days_from_civil};
 
-use crate::{Config, Database, VECTOR_SIZE, arrow};
+use brew::{Config, Database, VECTOR_SIZE, arrow};
 
 /// `t(x INTEGER, s VARCHAR)` with a null in it, plus an empty table to test the degenerate cases.
 fn database() -> Database {
@@ -6800,7 +6800,7 @@ fn every_name_the_pass_list_publishes_is_a_name_the_statement_accepts() {
     // The two have to agree or the corpus cannot turn the optimizer off, since the way it does
     // that is to join this list with commas and hand it to the statement. A pass added without a
     // name the setting knows would fail here rather than in another repository.
-    let names = crate::optimizers();
+    let names = brew::optimizers();
     assert!(names.len() >= 6, "{names:?}");
     let db = Database::new();
     for name in &names {
@@ -7465,7 +7465,7 @@ fn a_seam_is_set_and_read_back_through_the_statement_everything_else_goes_throug
     // Quoted, because a seam name has dots in it and DuckDB's grammar has no dot in an identifier.
     db.execute("SET \"seam.hash.table\" = 'unchained'").unwrap();
     assert_eq!(db.setting("seam.hash.table").unwrap(), "unchained");
-    assert_eq!(db.seams().pinned(crate::seam::SeamId::HashTable), Some("unchained"));
+    assert_eq!(db.seams().pinned(brew::seam::SeamId::HashTable), Some("unchained"));
 
     // Underscores for the dots is the spelling that needs no quotes, and it is the same seam.
     db.execute("SET seam_hash_table = 'linear-chained'").unwrap();
@@ -7473,7 +7473,7 @@ fn a_seam_is_set_and_read_back_through_the_statement_everything_else_goes_throug
 
     db.execute("RESET seam_hash_table").unwrap();
     assert_eq!(db.setting("seam.hash.table").unwrap(), "default");
-    assert_eq!(db.seams().pinned(crate::seam::SeamId::HashTable), None);
+    assert_eq!(db.seams().pinned(brew::seam::SeamId::HashTable), None);
 }
 
 #[test]
@@ -7517,7 +7517,7 @@ fn a_pinned_seam_reads_back_through_current_setting_and_not_only_through_the_api
 fn the_policy_is_a_seam_like_the_rest_and_a_mistyped_one_names_the_seams() {
     let db = Database::new();
     db.execute("SET seam_policy = 'reference'").unwrap();
-    assert_eq!(db.seams().mode(), crate::seam::PolicyMode::Reference);
+    assert_eq!(db.seams().mode(), brew::seam::PolicyMode::Reference);
     assert_eq!(db.setting("seam.policy").unwrap(), "reference");
 
     let error = db.execute("SET \"seam.hash.tabel\" = 'unchained'").unwrap_err();
@@ -7536,8 +7536,8 @@ fn a_hint_pins_a_seam_for_one_query_and_leaves_the_session_alone() {
     assert_eq!(db.value(sql).unwrap(), Value::Integer(42));
 
     let seams = db.seams_for(sql).unwrap();
-    assert_eq!(seams.pinned(crate::seam::SeamId::HashTable), Some("unchained"));
-    assert_eq!(db.seams().pinned(crate::seam::SeamId::HashTable), None, "the session is untouched");
+    assert_eq!(seams.pinned(brew::seam::SeamId::HashTable), Some("unchained"));
+    assert_eq!(db.seams().pinned(brew::seam::SeamId::HashTable), None, "the session is untouched");
 }
 
 #[test]
@@ -13808,7 +13808,7 @@ fn a_postgres_session_names_columns_in_ddl_and_joins_by_their_bytes() {
 fn a_join_puts_its_merged_columns_where_each_dialect_does() {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
-    let rows = |connection: &crate::Connection, sql: &str| {
+    let rows = |connection: &brew::Connection, sql: &str| {
         let result = connection.execute(sql).expect(sql);
         let rows: Vec<Vec<Value>> = result.rows().map(|row| row.to_vec()).collect();
         (result.names().to_vec(), rows)
@@ -13898,7 +13898,7 @@ fn a_join_puts_its_merged_columns_where_each_dialect_does() {
 fn each_dialect_types_sum_and_avg_and_names_the_columns_of_values() {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
-    let types = |connection: &crate::Connection| {
+    let types = |connection: &brew::Connection| {
         let mut types = Vec::new();
         for sql in [
             "SELECT typeof(sum(x)), typeof(sum(y)), typeof(avg(x)) \
@@ -13935,7 +13935,7 @@ fn each_dialect_types_sum_and_avg_and_names_the_columns_of_values() {
 fn each_dialect_names_columns_and_types_literals_and_character_types() {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
-    let first = |connection: &crate::Connection, sql: &str| {
+    let first = |connection: &brew::Connection, sql: &str| {
         let result = connection.execute(sql).expect(sql);
         let row = result.rows().next().expect("a row").to_vec();
         (result.names().to_vec(), row)
@@ -13982,11 +13982,11 @@ fn each_dialect_names_columns_and_types_literals_and_character_types() {
 fn each_dialect_types_unknown_values_and_operators() {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
-    let first = |connection: &crate::Connection, sql: &str| {
+    let first = |connection: &brew::Connection, sql: &str| {
         let result = connection.execute(sql).expect(sql);
         result.rows().next().expect("a row").to_vec()
     };
-    let described = |connection: &crate::Connection, sql: &str| {
+    let described = |connection: &brew::Connection, sql: &str| {
         let description = connection.prepare(sql).expect(sql).describe(&[]).expect(sql);
         let fields = description.fields.unwrap_or_default();
         (description.parameters, fields.into_iter().map(|field| field.ty).collect::<Vec<_>>())
@@ -14019,14 +14019,14 @@ fn each_dialect_types_unknown_values_and_operators() {
 fn each_dialect_has_its_functions_errors_and_sequence_owners() {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
-    let rows = |connection: &crate::Connection, sql: &str| -> Vec<Vec<Value>> {
+    let rows = |connection: &brew::Connection, sql: &str| -> Vec<Vec<Value>> {
         connection.execute(sql).expect(sql).rows().map(|row| row.to_vec()).collect()
     };
-    let failed = |connection: &crate::Connection, sql: &str| {
+    let failed = |connection: &brew::Connection, sql: &str| {
         let error = connection.execute(sql).expect_err(sql);
         (error.message().to_string(), error.reported_state().as_str().to_string())
     };
-    let setup = |connection: &crate::Connection| {
+    let setup = |connection: &brew::Connection| {
         for sql in ["CREATE TABLE z (x int)", "CREATE TABLE o (id int)", "CREATE SEQUENCE q"] {
             connection.execute(sql).expect(sql);
         }
@@ -14927,7 +14927,7 @@ fn every_arm_of_a_case_in_a_lambda_reads_the_parameter() {
 }
 
 /// A connection with a PostgreSQL session and the two temp tables the `EXPLAIN` tests read.
-fn postgres_explain_connection() -> crate::Connection {
+fn postgres_explain_connection() -> brew::Connection {
     use brew_common::guc::Settings;
     use brew_common::session::Postgres;
 
@@ -14946,7 +14946,7 @@ fn postgres_explain_connection() -> crate::Connection {
 }
 
 /// The rows of an `EXPLAIN` in the PostgreSQL format, one line each.
-fn postgres_explain(connection: &crate::Connection, sql: &str) -> String {
+fn postgres_explain(connection: &brew::Connection, sql: &str) -> String {
     let result = connection.execute(sql).unwrap();
     assert_eq!(result.width(), 1);
     (0..result.len()).map(|row| result.text_at(row, 0)).collect::<Vec<_>>().join("\n")

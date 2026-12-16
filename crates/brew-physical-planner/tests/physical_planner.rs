@@ -1,13 +1,13 @@
-use crate::{
-    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, Join, Limit, MaterializedCte,
-    Project, SetOp, Sort, TopN, Values, plan_physical,
-};
 use brew_common::{ErrorCode, LogicalType, Result};
 use brew_expr::{
     ColumnBinding, ColumnExpr, CompareExpr, ExprAccess, FunctionExpr, InputExpr, LambdaExpr,
     LambdaParamExpr,
 };
 use brew_logical_planner::{ExpressionScope, LogicalOperator, NodeRef, Plan};
+use brew_physical_planner::{
+    Aggregate, CrossProduct, CteScan, Distinct, Dummy, Filter, Join, Limit, MaterializedCte,
+    Project, SetOp, Sort, TopN, Values, plan_physical,
+};
 
 #[test]
 fn planned_scan_filter_project_has_fixed_slots() {
@@ -16,7 +16,7 @@ fn planned_scan_filter_project_has_fixed_slots() {
     let physical = plan_physical(&plan, plan.root()).expect("plan");
     assert_eq!(physical.operators().len(), 2);
     let input = &physical.operators()[0];
-    let scan = input.node.downcast_ref::<crate::TableScan>().expect("scan");
+    let scan = input.node.downcast_ref::<brew_physical_planner::TableScan>().expect("scan");
     let pushed = scan.predicate.as_ref().expect("predicate");
     assert_eq!(input.logical_output(), pushed.logical);
     assert_ne!(input.logical, pushed.logical);
@@ -164,7 +164,8 @@ fn grouping_sets_have_a_nonnull_mask_between_keys_and_aggregate_results() {
     let logical = Plan::parse("GroupingSets #1 groups=[#0.0::INTEGER] sets=[[0], [], [0]] aggregates=[sum(#0.1::INTEGER)::HUGEINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER, v::INTEGER]").unwrap();
     let physical = plan_physical(&logical, logical.root()).unwrap();
     physical.validate(&logical).unwrap();
-    let relation = physical.root().node.downcast_ref::<crate::GroupingSets>().unwrap();
+    let relation =
+        physical.root().node.downcast_ref::<brew_physical_planner::GroupingSets>().unwrap();
     assert_eq!(relation.sets.len(), 3);
     assert_eq!(relation.output.fields()[1].ty, LogicalType::BigInt);
     assert!(relation.output.fields()[1].not_null);
@@ -285,7 +286,7 @@ fn unmapped_extension_operator_returns_not_implemented_before_resolving_sources(
 fn physical_planner_visitor_supports_extension_rules_and_empty_mode() {
     use std::sync::Arc;
 
-    use crate::{Operator, PhysicalOperator, PhysicalPlanner, PhysicalPlannerRule};
+    use brew_physical_planner::{Operator, PhysicalOperator, PhysicalPlanner, PhysicalPlannerRule};
 
     #[derive(Debug)]
     struct PassthroughUnknownRule;
@@ -353,19 +354,25 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     .expect("logical");
     let replacement = plan.add_constant(brew_common::Value::Boolean(false));
     let physical = plan_physical(&plan, plan.root()).expect("physical");
-    let scan = physical.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
+    let scan = physical.operators()[0]
+        .node
+        .downcast_ref::<brew_physical_planner::TableScan>()
+        .expect("scan");
     assert!(!scan.predicate.as_ref().unwrap().bounds.tests.is_empty());
     assert!(scan.predicate.as_ref().expect("predicate").bounds.whole);
     let rewritten = physical
         .rewrite(&plan, &mut |node, context| {
-            if node.downcast_ref::<crate::TableScan>().is_some() {
+            if node.downcast_ref::<brew_physical_planner::TableScan>().is_some() {
                 node.with_new_expressions(&[replacement], context)
             } else {
                 node.with_new_expressions(node.expressions(), context)
             }
         })
         .expect("predicate rewrite");
-    let scan = rewritten.operators()[0].node.downcast_ref::<crate::TableScan>().expect("scan");
+    let scan = rewritten.operators()[0]
+        .node
+        .downcast_ref::<brew_physical_planner::TableScan>()
+        .expect("scan");
     let predicate = scan.predicate.as_ref().expect("predicate");
     assert!(predicate.bounds.tests.is_empty());
     assert!(predicate.bounds.needles.is_empty());
@@ -379,7 +386,7 @@ fn rewriting_a_fused_predicate_invalidates_its_old_pruning_proofs() {
     assert!(
         physical
             .rewrite(&plan, &mut |node, context| {
-                if node.downcast_ref::<crate::TableScan>().is_some() {
+                if node.downcast_ref::<brew_physical_planner::TableScan>().is_some() {
                     node.with_new_expressions(&[numeric], context)
                 } else {
                     node.with_new_expressions(node.expressions(), context)
@@ -410,9 +417,12 @@ fn literal_sources_use_rewritten_expressions_and_independent_cursors() -> Result
             op.with_new_expressions(&roots, ctx)
         })?;
         let op = &physical.root().node;
-        assert_eq!(op.execution_capabilities()?, crate::ExecutionCapabilities::SOURCE);
+        assert_eq!(
+            op.execution_capabilities()?,
+            brew_physical_planner::ExecutionCapabilities::SOURCE
+        );
         assert!(!op.reads_storage());
-        let ctx = crate::PrepareContext {
+        let ctx = brew_physical_planner::PrepareContext {
             plan: &plan,
             logical: plan.root(),
             inputs: &[],
@@ -437,7 +447,9 @@ fn literal_sources_use_rewritten_expressions_and_independent_cursors() -> Result
 
 #[test]
 fn logical_file_and_table_fetch_share_a_unary_physical_node() {
-    use crate::{ExecutionCapabilities, Fetch, FetchTarget, PhysicalOperator, PhysicalRole};
+    use brew_physical_planner::{
+        ExecutionCapabilities, Fetch, FetchTarget, PhysicalOperator, PhysicalRole,
+    };
     for (fetch, file, keep) in [
         ("Fetch args=['items.parquet'::VARCHAR] row=#0.0::BIGINT", true, false),
         ("TableFetch memory.main.t row=#0.0::BIGINT", false, false),
@@ -474,7 +486,7 @@ fn fetch_reads_distinct_ordinals_once_and_restores_join_multiplicity() {
     .unwrap();
     let input = Chunk::new(vec![ids.clone()]).unwrap();
     for keep in [true, false] {
-        let out = crate::Fetch::gather(&input, &ids, keep, |rows| {
+        let out = brew_physical_planner::Fetch::gather(&input, &ids, keep, |rows| {
             assert_eq!(rows, &[2, 7]);
             Chunk::new(vec![Vector::from_values(
                 LogicalType::Integer,
@@ -495,11 +507,14 @@ fn fetch_reads_distinct_ordinals_once_and_restores_join_multiplicity() {
         let bad = Vector::from_values(LogicalType::BigInt, &[value]).unwrap();
         let batch = Chunk::new(vec![bad.clone()]).unwrap();
         assert!(
-            crate::Fetch::gather(&batch, &bad, false, |_| panic!(
+            brew_physical_planner::Fetch::gather(&batch, &bad, false, |_| panic!(
                 "invalid ordinal reached storage"
             ))
             .is_err()
         );
     }
-    assert!(crate::Fetch::gather(&input, &ids, false, |_| Ok(Chunk::empty(&[]))).is_err());
+    assert!(
+        brew_physical_planner::Fetch::gather(&input, &ids, false, |_| Ok(Chunk::empty(&[])))
+            .is_err()
+    );
 }

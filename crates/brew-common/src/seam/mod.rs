@@ -79,9 +79,6 @@ mod registry;
 mod settings;
 mod strategy;
 
-#[cfg(test)]
-mod tests;
-
 pub use context::Context;
 pub use id::SeamId;
 pub use policy::{ChoiceReason, Policy, PolicyMode};

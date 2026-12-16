@@ -1,11 +1,14 @@
-//! Bound expressions, function contracts, batch execution and shared vector kernels.
+//! Bound expressions, function contracts, batch execution and predicate evaluation.
 #![forbid(unsafe_code)]
 
 pub mod bound;
 mod schema;
 pub use schema::Schema;
 pub mod executor;
-pub mod kernels;
+pub mod fallback;
+pub mod number;
+pub mod predicate;
+pub mod shape;
 pub use executor::*;
 pub mod function;
 

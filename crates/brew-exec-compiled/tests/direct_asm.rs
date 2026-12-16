@@ -1,6 +1,6 @@
 use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter, MemorySizeOptions};
 
-use super::*;
+use brew_exec_compiled::direct::asm::*;
 
 const B: [&str; 16] = [
     "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b",
@@ -19,8 +19,24 @@ const Q: [&str; 16] = [
     "r14", "r15",
 ];
 const SIZES: [Size; 4] = [Size::B, Size::W, Size::D, Size::Q];
-const CC: [&str; 16] =
-    ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"];
+const CC: [(Cc, &str); 16] = [
+    (Cc::O, "o"),
+    (Cc::No, "no"),
+    (Cc::B, "b"),
+    (Cc::Ae, "ae"),
+    (Cc::E, "e"),
+    (Cc::Ne, "ne"),
+    (Cc::Be, "be"),
+    (Cc::A, "a"),
+    (Cc::S, "s"),
+    (Cc::Ns, "ns"),
+    (Cc::P, "p"),
+    (Cc::Np, "np"),
+    (Cc::L, "l"),
+    (Cc::Ge, "ge"),
+    (Cc::Le, "le"),
+    (Cc::G, "g"),
+];
 
 fn regs() -> impl Iterator<Item = Reg> {
     (0..16).map(Reg)
@@ -325,10 +341,11 @@ fn flags_bits_and_bytes() {
         (Bits::Popcnt, "popcnt"),
     ];
     for d in regs() {
-        for (i, cc) in Cc::ALL.into_iter().enumerate() {
+        for (i, (cc, name)) in CC.into_iter().enumerate() {
             assert_eq!(cc as usize, i);
+            assert_eq!(cc.invert(), CC[i ^ 1].0);
             assert_eq!(cc.invert().invert(), cc);
-            check(&format!("set{} {}", CC[i], B[d.0 as usize]), |a| a.setcc(cc, d));
+            check(&format!("set{name} {}", B[d.0 as usize]), |a| a.setcc(cc, d));
         }
         for s in regs() {
             for size in [Size::D, Size::Q] {

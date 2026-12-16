@@ -7,8 +7,10 @@
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Session, Span};
 
-use crate::bind::{BindContext, Binder, Bound, Parameters, StatementContext};
+use brew_logical_planner::bind::{BindContext, Binder, Bound, Parameters, StatementContext};
+use brew_logical_planner::optimizer::{optimize, optimize_timed, pass::Context};
 use brew_parser::statement::single_statement;
+use std::time::Instant;
 
 fn statement(sql: &str, catalog: &Catalog, session: &Session) -> brew_common::Result<Bound> {
     let bind = BindContext::new(catalog, session);
@@ -21,7 +23,7 @@ fn statement(sql: &str, catalog: &Catalog, session: &Session) -> brew_common::Re
     Binder::bind(&StatementContext::new(&bind, &parameters), single_statement(&batch.statements)?)
 }
 
-pub(crate) fn query_plan(sql: &str, catalog: &Catalog) -> brew_common::Result<crate::Plan> {
+fn query_plan(sql: &str, catalog: &Catalog) -> brew_common::Result<brew_logical_planner::Plan> {
     statement(sql, catalog, &Session::new())?.into_query()
 }
 
@@ -1280,4 +1282,34 @@ fn a_window_in_a_subquery_stays_in_the_block_that_wrote_it() {
     // shows up on a query with a window on both sides.
     let printed = plan("SELECT sum(counter) OVER () FROM (SELECT counter FROM hits) t");
     assert_eq!(printed.matches("Window").count(), 1, "{printed}");
+}
+
+#[test]
+fn the_rewrites_are_part_of_the_optimizer_time() {
+    let sql = "SELECT x FROM (VALUES (1), (2)) t(x) WHERE x > 1 AND 1 = 1";
+    let mut plan = query_plan(sql, &Catalog::new()).expect("the query binds");
+    let started = Instant::now();
+    let rewrite_ns = optimize_timed(&mut plan, &Context::new()).expect("it optimizes");
+    let whole = u64::try_from(started.elapsed().as_nanos()).expect("a short run");
+    assert!(rewrite_ns > 0 && rewrite_ns <= whole, "{rewrite_ns} of {whole}");
+}
+
+#[test]
+fn every_optimizer_allocation_keeps_a_source_span() {
+    let sql = "SELECT count(DISTINCT x) FROM (VALUES ('a'), ('b'), ('b')) t(x) WHERE true LIMIT 1";
+    let mut plan = query_plan(sql, &Catalog::new()).expect("the query binds");
+    let nodes = plan.node_count();
+    let exprs = plan.expr_count();
+
+    optimize(&mut plan).expect("the complete optimizer sequence succeeds");
+
+    assert!(!plan.node_span(plan.root()).is_empty(), "the optimized root keeps a source range");
+    for at in nodes..plan.node_count() {
+        let at = u32::try_from(at).expect("the plan arena fits in a reference");
+        assert!(!plan.node_span(at).is_empty(), "optimizer node {at} has no source range");
+    }
+    for at in exprs..plan.expr_count() {
+        let at = u32::try_from(at).expect("the expression arena fits in a reference");
+        assert!(!plan.expr_span(at).is_empty(), "optimizer expression {at} has no source range");
+    }
 }

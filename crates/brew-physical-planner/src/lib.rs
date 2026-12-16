@@ -18,19 +18,9 @@ pub mod direct_exec;
 pub mod operators;
 pub mod plan;
 pub mod planner;
-#[cfg(test)]
-#[path = "../tests/prepared.rs"]
-mod prepared_tests;
 mod register;
 pub mod scan_driver;
 pub use register::registries;
-
-#[cfg(test)]
-#[path = "../tests/physical_plan.rs"]
-mod physical_plan_tests;
-#[cfg(test)]
-#[path = "../tests/physical_planner.rs"]
-mod physical_planner_tests;
 
 use brew_expr::{InputBindings, evaluate_all, evaluate_all_in_time_zone};
 pub use brew_logical_planner::{Bound, BuildSide, JoinKind, NodeRef};

@@ -4,12 +4,12 @@
 
 use std::collections::BTreeSet;
 
-use crate::ir::{Module, parse, verify};
+use brew_exec_compiled::ir::{Module, parse, verify};
 use iced_x86::{Code, Decoder, DecoderOptions};
 
-use super::*;
+use brew_exec_compiled::direct::{Backend, Function};
 
-const FORMS: &str = include_str!("../../tests/text/forms.qir");
+const FORMS: &str = include_str!("text/forms.qir");
 
 const ALL: Backend = Backend { sse42: true, popcnt: true, lzcnt: true, bmi1: true };
 

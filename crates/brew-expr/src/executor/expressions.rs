@@ -224,7 +224,7 @@ fn validate_inputs(
 }
 
 impl<E: super::ExecutionInput + ?Sized> super::ExecutionInput for InputExpressions<'_, E> {
-    fn kernels(&self) -> &super::Kernels {
-        self.source.kernels()
+    fn function_provider(&self) -> &super::FunctionProvider {
+        self.source.function_provider()
     }
 }

@@ -1,12 +1,12 @@
-//! Test the public binding boundary rather than only calling compatibility helpers.
-use crate::common::{FunctionRegistry, ScalarBindContext};
+//! Nested functions bound through the public registry.
 use brew_common::{LogicalType as T, Session, Value, random::Generator};
 use brew_expr::function::{Signature, Volatility};
+use brew_functions::common::{FunctionRegistry, ScalarBindContext};
 use brew_vector::Vector;
 use std::sync::Arc;
-fn view() -> crate::common::FunctionView {
+fn view() -> brew_functions::common::FunctionView {
     let mut registry = FunctionRegistry::default();
-    super::register_all(&mut registry).unwrap();
+    brew_functions::nested::register_all(&mut registry).unwrap();
     registry.view()
 }
 #[test]

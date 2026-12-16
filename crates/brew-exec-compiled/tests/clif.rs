@@ -1,9 +1,11 @@
+#![cfg(feature = "qc-clif")]
+
 //! What can be checked without running the code: that every form lowers, that Cranelift takes the
 //! result, and that the only relocations are the runtime entries. Running it against the
 //! interpreter needs the code arena, which is above this crate, so those tests live in `brew-qc`.
 
-use super::*;
-use crate::ir::{Module, parse, verify};
+use brew_exec_compiled::clif::{Backend, Function};
+use brew_exec_compiled::ir::{Module, parse, verify};
 
 fn module(text: &str) -> Module {
     let m = parse(text).expect("the test module parses");
@@ -22,7 +24,7 @@ fn compile(text: &str) -> Vec<Function> {
 
 #[test]
 fn every_form_lowers() {
-    let text = include_str!("../../tests/text/forms.qir");
+    let text = include_str!("text/forms.qir");
     let out = compile(text);
     assert_eq!(out.len(), 1);
     let f = &out[0];
@@ -68,7 +70,7 @@ block b3:
 
 #[test]
 fn compiling_is_deterministic() {
-    let text = include_str!("../../tests/text/forms.qir");
+    let text = include_str!("text/forms.qir");
     assert_eq!(compile(text), compile(text));
 }
 

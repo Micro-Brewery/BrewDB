@@ -24,10 +24,6 @@ mod serial;
 mod state;
 mod watch;
 
-#[cfg(test)]
-#[path = "../tests/pipeline.rs"]
-mod tests;
-
 pub use compact::{Compaction, Copied, Gauge, compaction, compaction_registry, narrow};
 pub use executor::Executor;
 pub use morsel::Morsel;

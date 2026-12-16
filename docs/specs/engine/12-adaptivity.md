@@ -25,7 +25,7 @@ The reference mode covers registered seams. Specialized executor paths controlle
 
 ## 12.4 Kernel and scan selection
 
-Prepared recipes can retain lookup and comparison setup. Kernels select loops from the current physical form and validity, and native scans can compare observed costs of alternative key reads. Graph restriction planning also checks density before committing to adjacency enumeration. These local decisions can change work without changing the logical query. [Prepared recipes](../../../crates/brew-kernels/src/prepare.rs), [kernel dispatch](../../../crates/brew-kernels/src/compare.rs), [scan cost choices](../../../crates/brew-exec/src/source.rs)
+Prepared recipes can retain lookup and comparison setup. Kernels select loops from the current physical form and validity, and native scans can compare observed costs of alternative key reads. Graph restriction planning also checks density before committing to adjacency enumeration. These local decisions can change work without changing the logical query. [Prepared recipes](../../../crates/brew-expr/src/predicate/prepare.rs), [kernel dispatch](../../../crates/brew-expr/src/predicate/compare.rs), [scan cost choices](../../../crates/brew-exec/src/source.rs)
 
 Recorded measurements must distinguish these decisions from SQL planning and from registry policy. For example, the Q7 investigation found that preparing an overly dense adjacency restriction increased wall time despite lowering later scan work. [Q7 evidence](../perf/186-q7-rejects-unusable-adjacency-estimates.md)
 
@@ -35,6 +35,6 @@ The vectorized query builder fixes the pipeline graph before `Query::run`. Runti
 
 ## 12.6 Verification and measurement
 
-A comparison pins only supported settings and retains the selected strategies in the metrics. Registry tests check reference precedence, bad pins and applicability. Compaction tests compare the selected rows across all registered alternatives. Timing evidence uses the same binary, workload and settings except for the intended control. [Registry tests](../../../crates/brew-seam/src/tests.rs), [compaction tests](../../../crates/brew-pipeline/src/compact.rs), [measurement](13-measurement.md)
+A comparison pins only supported settings and retains the selected strategies in the metrics. Registry tests check reference precedence, bad pins and applicability. Compaction tests compare the selected rows across all registered alternatives. Timing evidence uses the same binary, workload and settings except for the intended control. [Registry tests](../../../crates/brew-common/tests/seam.rs), [compaction tests](../../../crates/brew-pipeline/tests/compact.rs), [measurement](13-measurement.md)
 
 The current querybrew runner compares explicitly configured systems. Automated seam sweeps, a Pareto command and an attribution ledger from the old roadmap remain unimplemented. [Runner integration](../15-brewdb-bench.md#current-runner)

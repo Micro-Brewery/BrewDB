@@ -1,9 +1,9 @@
 //! The analysis against what it stands in for: the loops against the ones the builder declared,
 //! and the intervals against liveness computed the slow way, by iterating to a fixpoint.
 
-use crate::ir::{Block, Func, Module, Val, parse, verify};
+use brew_exec_compiled::ir::{Block, Func, Module, Val, parse, verify};
 
-use super::{Analysis, Irreducible, NONE, PINS};
+use brew_exec_compiled::direct::analysis::{Analysis, Irreducible, NONE, PINS};
 
 fn module(text: &str) -> Module {
     let m = parse(text).expect("the test module parses");
@@ -49,8 +49,8 @@ block b6:
   ret 0
 ";
 
-const FORMS: &str = include_str!("../../../tests/text/forms.qir");
-const Q1A: &str = include_str!("../../../tests/text/q1a.qir");
+const FORMS: &str = include_str!("text/forms.qir");
+const Q1A: &str = include_str!("text/q1a.qir");
 
 fn succs(f: &Func, b: Block) -> Vec<Block> {
     let mut out = Vec::new();

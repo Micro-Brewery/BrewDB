@@ -2,8 +2,9 @@ use brew_common::{Field, LogicalType};
 use brew_expr::{ColumnBinding, ColumnExpr, ExprAccess, ExprArena, InputExpr};
 use std::sync::Arc;
 
-use crate::{InputBindings, Operator, Schema};
-use crate::{PhysicalPlan, Project, TableReference, TableScan};
+use brew_expr::InputBindings;
+use brew_physical_planner::{Operator, Schema};
+use brew_physical_planner::{PhysicalPlan, Project, TableReference, TableScan};
 
 fn layout(bindings: &[ColumnBinding]) -> Schema {
     Schema::new(
@@ -91,7 +92,7 @@ fn replacing_a_scan_layout_rebinds_downstream_projection_slots() {
         exprs: vec![expr],
         bindings: InputBindings::resolve(&arena, &[expr], &scan.output).expect("bindings"),
         output: Schema::numbered(vec![Field::new("a", LogicalType::Integer)], 2),
-        provided: crate::PhysicalOperator::properties(&scan),
+        provided: brew_physical_planner::PhysicalOperator::properties(&scan),
     };
     let plan = PhysicalPlan::new(
         vec![
@@ -136,7 +137,7 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
         TableReference { catalog: "memory".into(), schema: "main".into(), table: "t".into() },
         1,
     );
-    let provided = crate::PhysicalOperator::properties(&scan);
+    let provided = brew_physical_planner::PhysicalOperator::properties(&scan);
     let source = Operator { logical: 0, node: Arc::new(scan) };
     let project = Operator {
         logical: 1,

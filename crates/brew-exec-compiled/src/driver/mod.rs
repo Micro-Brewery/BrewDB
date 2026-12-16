@@ -32,9 +32,6 @@ mod merge;
 mod output;
 mod tier;
 
-#[cfg(test)]
-mod tests;
-
 use std::time::Instant;
 
 use crate::codegen::{Known, Out, Query};

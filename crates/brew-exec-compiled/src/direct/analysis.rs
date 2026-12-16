@@ -333,6 +333,3 @@ impl Analysis {
         self.end[x] > p || (self.end[x] == p && self.full[x])
     }
 }
-
-#[cfg(test)]
-mod tests;

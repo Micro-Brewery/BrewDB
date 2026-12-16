@@ -1,13 +1,13 @@
 //! The contract of the seam machinery, which is the contract every seam inherits.
 
-use crate::ErrorCode;
+use brew_common::ErrorCode;
 
-use crate::seam::SeamId;
-use crate::seam::context::Context;
-use crate::seam::policy::{ChoiceReason, Policy, PolicyMode};
-use crate::seam::registry::{Registries, Registry, RegistryView};
-use crate::seam::settings::Settings;
-use crate::seam::strategy::{Determinism, Provenance, Strategy};
+use brew_common::seam::Context;
+use brew_common::seam::SeamId;
+use brew_common::seam::Settings;
+use brew_common::seam::{ChoiceReason, Policy, PolicyMode};
+use brew_common::seam::{Determinism, Provenance, Strategy};
+use brew_common::seam::{Registries, Registry, RegistryView};
 
 use std::sync::Arc;
 

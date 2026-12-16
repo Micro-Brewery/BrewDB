@@ -28,13 +28,13 @@
 //! references to them into a `Vec<&Vector>` so a kernel can take a slice, which is one allocation of
 //! pointers rather than a copy of any data, and which a node of one, two or three operands does on
 //! the stack instead. And every kernel allocates the vector it returns, because no kernel in
-//! `brew-kernels` takes an output parameter. The second is much the larger of the two and it is the
+//! the expression evaluator takes an output parameter. The second is much the larger of the two and it is the
 //! one tier 1 fusion removes, which is scheduled after layer six for the reason
 //! `docs/specs/engine/04-expressions.md` gives: once the tree walk is gone what is left to save is pass
 //! count, and at 1024 rows the intermediate vectors are eight kilobytes and stay in L1.
 
 use super::calls::Call;
-use crate::kernels::{
+use crate::predicate::{
     Comparison, Connective, Found, Held, Lookup, Members, combine, compare_prepared, in_set,
     refine_flags, refine_prepared, select_prepared, selection,
 };
@@ -946,7 +946,7 @@ impl ExpressionExecutor {
     /// `l_shipdate >= date '1994-01-01' and l_shipdate < date '1995-01-01'` is two comparisons that
     /// each keep most of a chunk and together keep a seventh of it, so running one and then the
     /// other walks most of the chunk twice and builds a selection of most of it in between. Here it
-    /// is one pass with one test a row, see [`crate::kernels::select_range`]. The plan does not change
+    /// is one pass with one test a row, see [`crate::predicate::select_range`]. The plan does not change
     /// and neither does the order the operands learn, since both of them are told what the pair
     /// kept. `None` when there is no such pair, when the column has a form the range has no loop
     /// for, and for steps built to be shared, whose slots a later operand may read.
@@ -983,7 +983,7 @@ impl ExpressionExecutor {
         };
         let values = self.operand(left, chunk, &scratch.slots)?;
         let live = live.map(Selection::indices);
-        Ok(crate::kernels::select_range(values, lower, upper, live).map(|kept| (other, kept)))
+        Ok(crate::predicate::select_range(values, lower, upper, live).map(|kept| (other, kept)))
     }
 
     /// The operands of an `AND` that compare an integer column with a literal, answered together a
@@ -992,12 +992,12 @@ impl ExpressionExecutor {
     /// The operands are grouped by column, so `l_discount >= 0.05 AND l_discount <= 0.07` is one
     /// pass over the column, and the columns go in the order the connective has learned, so the one
     /// that keeps the fewest rows goes first and the ones after it skip the blocks it left empty.
-    /// See [`crate::kernels::mask_within`] for why a mask rather than a list of rows. Once the rows
+    /// See [`crate::predicate::mask_within`] for why a mask rather than a list of rows. Once the rows
     /// left are fewer than one in [`MASK_FLOOR`] the rest are left to the threaded walk, because a
     /// block with one row in it is read whole here and a list reads only that row.
     ///
     /// A comparison of two columns of the chunk, `l_commitdate < l_receiptdate` in q12, narrows the
-    /// same mask through [`crate::kernels::mask_against`] as a pass of its own, so q12's range and its
+    /// same mask through [`crate::predicate::mask_against`] as a pass of its own, so q12's range and its
     /// two date comparisons come out as rows once rather than three times.
     ///
     /// `None` when fewer than two passes would be made, since one is a single pass already, and for
@@ -1045,7 +1045,7 @@ impl ExpressionExecutor {
             }
             let left = match *column {
                 Masking::Within(column) => {
-                    let bounds: Vec<crate::kernels::Bound<'_>> = those
+                    let bounds: Vec<crate::predicate::Bound<'_>> = those
                         .iter()
                         .filter_map(|&which| self.end(operands[which]).map(|(_, bound)| bound))
                         .collect();
@@ -1053,11 +1053,11 @@ impl ExpressionExecutor {
                         continue;
                     }
                     let values = chunk.column(column)?;
-                    crate::kernels::mask_within(values, &bounds, &mut words, fresh)
+                    crate::predicate::mask_within(values, &bounds, &mut words, fresh)
                 }
                 Masking::Against(op, left, right) => {
                     let (left, right) = (chunk.column(left)?, chunk.column(right)?);
-                    crate::kernels::mask_against(op, left, right, &mut words, fresh)
+                    crate::predicate::mask_against(op, left, right, &mut words, fresh)
                 }
             };
             let Some(left) = left else { continue };
@@ -1071,11 +1071,11 @@ impl ExpressionExecutor {
         if fresh {
             return Ok(None);
         }
-        Ok(Some((crate::kernels::mask_selection(words, kept), answered)))
+        Ok(Some((crate::predicate::mask_selection(words, kept), answered)))
     }
 
     /// The comparison and the places in the chunk of the two columns an operand compares with each
-    /// other, which [`crate::kernels::mask_against`] may take.
+    /// other, which [`crate::predicate::mask_against`] may take.
     fn pairing(&self, operand: usize) -> Option<Masking> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(one), Step::Column(other)) = (&self.steps[*left], &self.steps[*right])
@@ -1089,7 +1089,7 @@ impl ExpressionExecutor {
     }
 
     /// The place in the chunk of the column an operand compares with a literal, when the comparison
-    /// is one [`crate::kernels::mask_within`] takes.
+    /// is one [`crate::predicate::mask_within`] takes.
     fn masking(&self, operand: usize) -> Option<usize> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(column), Step::Constant(value)) =
@@ -1131,10 +1131,10 @@ impl ExpressionExecutor {
     }
 
     /// The column step of a comparison [`Self::bound`] accepted, and its end of the range.
-    fn end(&self, operand: usize) -> Option<(usize, crate::kernels::Bound<'_>)> {
+    fn end(&self, operand: usize) -> Option<(usize, crate::predicate::Bound<'_>)> {
         let Step::Compare { op, left, right, held } = &self.steps[operand] else { return None };
         let Step::Constant(value) = &self.steps[*right] else { return None };
-        Some((*left, crate::kernels::Bound { op: *op, value, held: held.as_ref() }))
+        Some((*left, crate::predicate::Bound { op: *op, value, held: held.as_ref() }))
     }
 
     /// What each operand of a connective costs to run over a chunk, for the ordering to divide by.
@@ -1233,10 +1233,10 @@ impl ExpressionExecutor {
         live: Option<&Selection>,
     ) -> Result<Selection> {
         // Straight to the rows it keeps, and only among the ones still in play, where the list and
-        // the column allow it. See [`crate::kernels::select_in`].
+        // the column allow it. See [`crate::predicate::select_in`].
         if let Step::InSet { input, members } = &self.steps[index] {
             let column = self.operand(*input, chunk, &scratch.slots)?;
-            if let Some(kept) = crate::kernels::select_in(column, members, live) {
+            if let Some(kept) = crate::predicate::select_in(column, members, live) {
                 return Ok(kept);
             }
         }
@@ -1602,7 +1602,7 @@ impl ExpressionExecutor {
         if let Some((stamp, count)) = stamped_seconds(plan, expr) {
             let (start, len) = self.push_list(plan, &[stamp, count], schema)?;
             let step = Step::Function {
-                function: Call::Intrinsic((plan.kernels().scalar)(
+                function: Call::Intrinsic((plan.function_provider().scalar)(
                     "__brew_stamp_seconds",
                     &self.literals(start, len),
                 )),
@@ -1615,7 +1615,7 @@ impl ExpressionExecutor {
         if let Some((call, one, other)) = widened(plan, expr) {
             let (start, len) = self.push_list(plan, &[one, other], schema)?;
             let step = Step::Function {
-                function: Call::Intrinsic((plan.kernels().scalar)(call, &[])),
+                function: Call::Intrinsic((plan.function_provider().scalar)(call, &[])),
                 written: written(plan, expr, schema),
                 start,
                 len,
@@ -1663,7 +1663,7 @@ impl ExpressionExecutor {
             fn visit_cast(&mut self, node: &CastExpr) {
                 self.result = Some((|| {
                     Ok(Step::Cast {
-                        cast: self.plan.kernels().cast,
+                        cast: self.plan.function_provider().cast,
                         input: self.prepared.push(self.plan, node.input, self.schema)?,
                         try_cast: node.try_cast,
                     })
@@ -1757,7 +1757,7 @@ impl ExpressionExecutor {
                     let literals = self.prepared.literals(start, len);
                     let function = match self.plan.function(name) {
                         Some(f) => Call::Registered(f.prepared(&literals)?),
-                        None => Call::Intrinsic((self.plan.kernels().scalar)(
+                        None => Call::Intrinsic((self.plan.function_provider().scalar)(
                             self.plan.string(name),
                             &literals,
                         )),

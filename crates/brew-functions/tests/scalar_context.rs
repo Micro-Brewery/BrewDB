@@ -1,9 +1,9 @@
-use crate::common::{FunctionView, ScalarBindContext};
 use brew_common::advisory::Locks;
 use brew_common::sequence::{Counter, Options};
 use brew_common::session::Postgres;
 use brew_common::{Cancel, LogicalType, Session, Value};
 use brew_expr::function::{BoundFunction, Signature};
+use brew_functions::common::{FunctionView, ScalarBindContext};
 use brew_vector::Vector;
 use std::sync::Arc;
 
@@ -42,7 +42,7 @@ fn take(function: &BoundFunction, key: i64) -> Value {
 }
 #[test]
 fn equal_backend_numbers_in_different_scopes_keep_locks_and_cleanup_separate() {
-    let view = super::context_functions().unwrap();
+    let view = brew_functions::scalar::context_functions().unwrap();
     let first = Arc::new(Locks::default());
     let second = Arc::new(Locks::default());
     let a = session(&first, 1001);
@@ -70,7 +70,7 @@ fn equal_backend_numbers_in_different_scopes_keep_locks_and_cleanup_separate() {
 }
 #[test]
 fn prepared_sleep_reads_the_latest_cancel_in_its_own_scope() {
-    let view = super::context_functions().unwrap();
+    let view = brew_functions::scalar::context_functions().unwrap();
     let first = Arc::new(Locks::default());
     let second = Arc::new(Locks::default());
     let a = session(&first, 1001);
@@ -91,7 +91,7 @@ fn prepared_sleep_reads_the_latest_cancel_in_its_own_scope() {
 }
 #[test]
 fn sequence_binding_keeps_its_counter_and_does_not_collapse_constant_rows() {
-    let view = super::context_functions().unwrap();
+    let view = brew_functions::scalar::context_functions().unwrap();
     let session = Session::default();
     let counter =
         Counter::register("s", Options { start: 1, increment: 1, min: 1, max: 100, cycle: false });
@@ -116,7 +116,7 @@ fn sequence_binding_keeps_its_counter_and_does_not_collapse_constant_rows() {
 }
 #[test]
 fn scoped_factories_refuse_incorrect_final_signatures() {
-    let view = super::context_functions().unwrap();
+    let view = brew_functions::scalar::context_functions().unwrap();
     let locks = Arc::new(Locks::default());
     let session = session(&locks, 1001);
     let signature =
@@ -145,8 +145,8 @@ fn scoped_factories_refuse_incorrect_final_signatures() {
 
 #[test]
 fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
-    let mut registry = crate::common::FunctionRegistry::default();
-    crate::scalar::register_all(&mut registry).unwrap();
+    let mut registry = brew_functions::common::FunctionRegistry::default();
+    brew_functions::scalar::register_all(&mut registry).unwrap();
     let function = registry
         .view()
         .bind_scalar("json_array", &Signature { arguments: vec![], returns: LogicalType::Json })
@@ -163,8 +163,8 @@ fn a_registered_zero_argument_json_builder_obeys_the_batch_row_count() {
 
 #[test]
 fn pure_postgres_and_json_builtins_retain_the_original_compiled_entry() {
-    let mut registry = crate::common::FunctionRegistry::default();
-    crate::scalar::register_all(&mut registry).unwrap();
+    let mut registry = brew_functions::common::FunctionRegistry::default();
+    brew_functions::scalar::register_all(&mut registry).unwrap();
     let postgres = registry
         .view()
         .bind_scalar(

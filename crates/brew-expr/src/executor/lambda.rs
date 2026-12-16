@@ -80,7 +80,7 @@ impl Lambda {
             }
         });
         let schema = Schema::concat(schema, &Schema::new(fields, bindings)?);
-        let implementation = (plan.kernels().lambda)(
+        let implementation = (plan.function_provider().lambda)(
             kind,
             schema.fields().iter().map(|field| field.ty.clone()).collect(),
             captured,

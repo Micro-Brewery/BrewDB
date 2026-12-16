@@ -1277,8 +1277,8 @@ impl brew_expr::ExprAccess for Plan {
 }
 
 impl brew_expr::ExecutionInput for Plan {
-    fn kernels(&self) -> &brew_expr::Kernels {
-        &brew_functions::KERNELS
+    fn function_provider(&self) -> &brew_expr::FunctionProvider {
+        &brew_functions::FUNCTION_PROVIDER
     }
 }
 

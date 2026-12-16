@@ -6,7 +6,7 @@
 
 ## 7.2 General state
 
-The general table maps a group key to a slot. Aggregate states are held in vectors indexed by that slot. `Call` records each function's arguments, filter, distinct flag and result type once at build time. Shared or derived calls can reuse an earlier state, such as repeated aggregates and eligible sums derived from a count and another sum. [Group state and calls](../../../crates/brew-exec/src/group.rs), [accumulators](../../../crates/brew-kernels/src/aggregate.rs)
+The general table maps a group key to a slot. Aggregate states are held in vectors indexed by that slot. `Call` records each function's arguments, filter, distinct flag and result type once at build time. Shared or derived calls can reuse an earlier state, such as repeated aggregates and eligible sums derived from a count and another sum. [Group state and calls](../../../crates/brew-exec/src/group.rs), [accumulators](../../../crates/brew-functions/src/aggregate/aggregate.rs)
 
 ## 7.3 Specialized representations
 
@@ -24,7 +24,7 @@ Each specialized path checks its types, forms, null handling and call shape. Rem
 
 ## 7.4 Encoded and ordered input
 
-Eligible kernels fold runs or dictionary-derived group maps in bulk. Multiple calls can share a walk over the same rows. Packed arguments can be decoded a block at a time into the scratch needed by the selected kernel. A physical order certificate allows a group to finish when the key changes. [Aggregate kernels](../../../crates/brew-kernels/src/aggregate.rs), [closed-group planning](../../../crates/brew-optimizer/src/cluster.rs), [run iteration](../../../crates/brew-exec/src/runs.rs)
+Eligible kernels fold runs or dictionary-derived group maps in bulk. Multiple calls can share a walk over the same rows. Packed arguments can be decoded a block at a time into the scratch needed by the selected kernel. A physical order certificate allows a group to finish when the key changes. [Aggregate kernels](../../../crates/brew-functions/src/aggregate/aggregate.rs), [closed-group planning](../../../crates/brew-optimizer/src/cluster.rs), [run iteration](../../../crates/brew-exec/src/runs.rs)
 
 ## 7.5 TopN and HAVING
 

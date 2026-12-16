@@ -26,7 +26,7 @@
 //! actually produces. Constant on the left is the same code with the comparison turned around,
 //! which [`Comparison::flip`] does, so there is one loop rather than two. Everything else falls
 //! through to the row at a time path, which is still here, is still correct, and now increments a
-//! counter in [`crate::kernels::fallback`] on the way past so that a combination worth specializing shows up
+//! counter in [`crate::fallback`] on the way past so that a combination worth specializing shows up
 //! as a number rather than as an opinion.
 //!
 //! The second decision is the physical type, which a macro turns into one loop per layout. Fifteen
@@ -73,12 +73,12 @@ use brew_vector::{
     Against, Coded, Data, Form, Packed, Selection, StringColumn, StringView, Validity, Vector,
 };
 
-use crate::kernels::fallback::{self, Kernel};
-use crate::kernels::logic::is_true;
-use crate::kernels::number::{approximate, integral};
-use crate::kernels::peel::{self, Found};
-use crate::kernels::prepare::Held;
-use crate::kernels::shape::{first, identity, nulls_of, single};
+use crate::fallback::{self, Kernel};
+use crate::number::{approximate, integral};
+use crate::predicate::logic::is_true;
+use crate::predicate::peel::{self, Found};
+use crate::predicate::prepare::Held;
+use crate::shape::{first, identity, nulls_of, single};
 
 pub use crate::CompareOp as Comparison;
 
@@ -183,7 +183,7 @@ pub fn compare_prepared(
 }
 
 /// The rows the comparison is true on, which is [`compare_prepared`] and then
-/// [`crate::kernels::select::selection`] without the flag vector in between.
+/// [`crate::predicate::select::selection`] without the flag vector in between.
 ///
 /// The first conjunct of a filter asks exactly this, and going the long way round built a
 /// `BOOLEAN` vector, wrote false into every null of it, and then had `selection` take the vector
@@ -234,7 +234,7 @@ pub fn select_prepared(
     // and so this does too rather than casting past it.
     if u32::try_from(len).is_ok() {
         if let Some(answers) = external_text_literal(op, left, right, len, identity, held)? {
-            return Ok(crate::kernels::select::picked_flat(
+            return Ok(crate::predicate::select::picked_flat(
                 &answers[..len],
                 &left_valid.and(&right_valid, len),
             ));
@@ -255,10 +255,10 @@ pub fn select_prepared(
         {
             let validity =
                 if op.is_total() { Validity::AllValid } else { left_valid.and(&right_valid, len) };
-            return Ok(crate::kernels::select::picked_flat(&answers[..len], &validity));
+            return Ok(crate::predicate::select::picked_flat(&answers[..len], &validity));
         }
     }
-    Ok(crate::kernels::select::selection(&compare_prepared(op, left, right, held)?, len))
+    Ok(crate::predicate::select::selection(&compare_prepared(op, left, right, held)?, len))
 }
 
 /// The validity of the side that is not the null literal, and whether a row holds when that side is
@@ -291,7 +291,7 @@ fn against_null<'a>(
 /// The common shape of a scan's first filter, `AdvEngineID <> 0` on ClickBench Q1, and of the date
 /// checks in TPC-H q4, q12 and q21, `l_commitdate < l_receiptdate`. The general path gets there in
 /// two passes: an ordering per row into a run of booleans, through index closures the loop cannot
-/// see past, and then [`crate::kernels::select::picked`] or [`narrowed`] over the booleans. Here the two
+/// see past, and then [`crate::predicate::select::picked`] or [`narrowed`] over the booleans. Here the two
 /// sides are compared in place and the row goes straight into the selection, so the loop is two
 /// loads, a compare and a store, and it no longer writes a byte per row that is read once and
 /// thrown away. `rows` is the rows the conjuncts before this one kept, or `None` for every row.
@@ -996,7 +996,7 @@ pub(crate) fn kept_in_blocks(
 ///
 /// The answer is the rows of `kept`, in the order `kept` has them, for which the comparison is true.
 /// Null is not true, so a row whose either side is null is dropped on the six ordinary comparisons,
-/// which is the same rule [`crate::kernels::select::selection`] applies to a flag vector and the reason both
+/// which is the same rule [`crate::predicate::select::selection`] applies to a flag vector and the reason both
 /// of them are a kernel rather than a line at the call site.
 ///
 /// # Errors
@@ -1310,7 +1310,7 @@ where
 /// the dictionary it was read out of, so the caller hands that dictionary over and this refuses
 /// rather than trusting it.
 ///
-/// Null rows are dropped, which is what [`crate::kernels::select::selection`] does with a null flag and
+/// Null rows are dropped, which is what [`crate::predicate::select::selection`] does with a null flag and
 /// therefore what the caller would have got by going the long way round.
 #[must_use]
 pub fn select_against_rank(
@@ -1428,7 +1428,7 @@ where
 
 /// The positions of `rows` whose answer is true and whose row is live, without a branch per row.
 ///
-/// The same shape as the loop in `crate::kernels::select` and for the same reason: which rows a filter keeps is
+/// The same shape as the loop in `crate::predicate::select` and for the same reason: which rows a filter keeps is
 /// what the data decides rather than what the code does, so the branch is unpredictable by
 /// construction and a mispredict is worth more than the rest of the loop put together. Every slot
 /// writes its row at the current length and only a slot that is kept moves the length on.
@@ -2709,7 +2709,7 @@ mod tests {
         let picked = select_prepared(op, left, right, None).expect("selects");
         assert_eq!(
             picked.indices(),
-            crate::kernels::select::selection(&slow, slow.len()).indices(),
+            crate::predicate::select::selection(&slow, slow.len()).indices(),
             "{op:?} selected on a {:?} against a {:?}",
             left.form(),
             right.form()
@@ -3790,7 +3790,7 @@ mod tests {
     /// The rows the oracle's flags keep out of `kept`, or out of every row.
     fn wanted(op: Comparison, left: &Vector, right: &Vector, kept: Option<&Selection>) -> Vec<u32> {
         let flags = oracle(op, left, right);
-        let every = crate::kernels::select::selection(&flags, flags.len());
+        let every = crate::predicate::select::selection(&flags, flags.len());
         match kept {
             None => every.indices().to_vec(),
             Some(kept) => {
@@ -4251,7 +4251,7 @@ mod tests {
             ] {
                 let against = Vector::constant(LogicalType::Varchar, value.clone(), rows);
                 let flags = compare(op, &column, &against).expect("the search path answers");
-                let wanted = crate::kernels::select::selection(&flags, rows);
+                let wanted = crate::predicate::select::selection(&flags, rows);
                 let got = select_against_rank(op, &column, &dictionary, rank, rows)
                     .expect("the rank path answers");
                 assert_eq!(got.indices(), wanted.indices(), "row {row} under {op:?}");
@@ -4323,7 +4323,7 @@ mod tests {
                     .expect("the peeled path selects");
                 assert_eq!(
                     picked.indices(),
-                    crate::kernels::select::selection(&wanted, column.len()).indices(),
+                    crate::predicate::select::selection(&wanted, column.len()).indices(),
                     "{literal:?} under {op:?}, selected"
                 );
                 // A fresh memo for the selection, since the one above belongs to that call's node.

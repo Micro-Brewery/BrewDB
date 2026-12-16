@@ -4,7 +4,7 @@ use brew_common::Cancel;
 use brew_logical_planner::Plan;
 use brew_physical_planner::plan_physical;
 
-use super::{Options, Tier, compile_physical};
+use brew_exec_compiled::{Options, Tier, compile_physical};
 
 #[test]
 fn compiles_validated_physical_plan_directly() {

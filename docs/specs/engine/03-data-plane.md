@@ -22,11 +22,11 @@
 
 ## 3.2 Typed access
 
-`Data` has a buffer for each fixed-width physical type and a string column for variable-width values. The layout macro enumerates those cases so kernels can dispatch outside the row loop and operate on primitive slices. Dates and decimals retain logical meaning while sharing physical storage with integers. [Layouts](../../../crates/brew-vector/src/layout.rs), [typed comparisons](../../../crates/brew-kernels/src/compare.rs)
+`Data` has a buffer for each fixed-width physical type and a string column for variable-width values. The layout macro enumerates those cases so kernels can dispatch outside the row loop and operate on primitive slices. Dates and decimals retain logical meaning while sharing physical storage with integers. [Layouts](../../../crates/brew-vector/src/layout.rs), [typed comparisons](../../../crates/brew-expr/src/predicate/compare.rs)
 
 ## 3.3 Encoded access
 
-Block decoding, gathers, code comparisons and run iteration are vector APIs. A consumer uses a specialized path when the input representation supports it and falls back to general value access otherwise. Dictionary predicates can evaluate distinct values once and map the result through the codes. [Vector accessors](../../../crates/brew-vector/src/vector.rs), [dictionary predicates](../../../crates/brew-kernels/src/peel.rs)
+Block decoding, gathers, code comparisons and run iteration are vector APIs. A consumer uses a specialized path when the input representation supports it and falls back to general value access otherwise. Dictionary predicates can evaluate distinct values once and map the result through the codes. [Vector accessors](../../../crates/brew-vector/src/vector.rs), [dictionary predicates](../../../crates/brew-expr/src/predicate/peel.rs)
 
 ## 3.4 Validity
 
@@ -34,7 +34,7 @@ Block decoding, gathers, code comparisons and run iteration are vector APIs. A c
 
 ## 3.5 Strings
 
-`StringView` occupies 16 bytes. Short strings are inline. Long strings carry a prefix and a block and offset into an arena held by the column. Sharing the arena lets slices and gathers retain the string bytes while copying or sharing the views. UTF-8 character operations and byte operations such as `strlen` use different kernels. [String storage](../../../crates/brew-vector/src/string.rs), [string kernels](../../../crates/brew-kernels/src/scalar.rs)
+`StringView` occupies 16 bytes. Short strings are inline. Long strings carry a prefix and a block and offset into an arena held by the column. Sharing the arena lets slices and gathers retain the string bytes while copying or sharing the views. UTF-8 character operations and byte operations such as `strlen` use different kernels. [String storage](../../../crates/brew-vector/src/string.rs), [string kernels](../../../crates/brew-functions/src/scalar/string.rs)
 
 ## 3.6 Selection and compaction
 
@@ -58,4 +58,4 @@ Flattening converts a representation to plain values when a consumer requires th
 
 A chunk is `Send`, checked at compile time. Shared backing data retains thread-safe owners. Mutable expression scratch and operator-local state belong to one pipeline instance. [Chunk thread assertion](../../../crates/brew-vector/src/chunk.rs), [pipeline locals](../../../crates/brew-pipeline/src/dynamic.rs)
 
-Vector tests cover forms, validity, slices, nested values and shared-buffer mutation. Kernel tests compare specialized paths with general evaluation over the same values. [Vector tests](../../../crates/brew-vector/src/vector.rs), [kernel comparisons](../../../crates/brew-kernels/src/compare.rs)
+Vector tests cover forms, validity, slices, nested values and shared-buffer mutation. Kernel tests compare specialized paths with general evaluation over the same values. [Vector tests](../../../crates/brew-vector/src/vector.rs), [kernel comparisons](../../../crates/brew-expr/src/predicate/compare.rs)

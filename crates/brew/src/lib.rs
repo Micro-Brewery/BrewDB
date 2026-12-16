@@ -108,8 +108,6 @@
 #![forbid(unsafe_code)]
 
 mod database;
-#[cfg(test)]
-mod tests;
 
 /// Typed keys, registry and provenance of effective settings.
 pub use brew_common::config;

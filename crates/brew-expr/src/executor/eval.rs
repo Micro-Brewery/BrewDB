@@ -20,7 +20,7 @@
 //! first one, and the interesting bugs in a database are exactly the places where two such things
 //! disagree.
 
-use crate::kernels::{combine, compare, is_true};
+use crate::predicate::{combine, compare, is_true};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
 
 use crate::{
@@ -124,7 +124,12 @@ pub(crate) fn evaluate_in_time_zone(
                     self.chunk,
                     self.time_zone,
                 )?;
-                (self.plan.kernels().cast)(&inner, &self.ty, node.try_cast, Some(self.time_zone))
+                (self.plan.function_provider().cast)(
+                    &inner,
+                    &self.ty,
+                    node.try_cast,
+                    Some(self.time_zone),
+                )
             })());
         }
         fn visit_compare(&mut self, node: &CompareExpr) {
@@ -240,13 +245,14 @@ pub(crate) fn evaluate_in_time_zone(
                 // by zero, so a chunk that computes nothing but answers pays nothing for it.
                 let name = self.plan.string(name);
                 let args: Vec<_> = args.iter().collect();
-                super::calls::Call::Intrinsic((self.plan.kernels().scalar)(name, &[])).evaluate(
-                    &args,
-                    self.chunk.len(),
-                    &self.ty,
-                    self.time_zone,
-                    Some(&|| written(self.plan, self.expr, self.schema)),
-                )
+                super::calls::Call::Intrinsic((self.plan.function_provider().scalar)(name, &[]))
+                    .evaluate(
+                        &args,
+                        self.chunk.len(),
+                        &self.ty,
+                        self.time_zone,
+                        Some(&|| written(self.plan, self.expr, self.schema)),
+                    )
             })());
         }
         fn visit_aggregate(&mut self, node: &AggregateExpr) {

@@ -1,4 +1,5 @@
-use super::*;
+use brew_common::{Field, LogicalType};
+use brew_expr::{ColumnBinding, Schema};
 
 fn two() -> Schema {
     Schema::numbered(

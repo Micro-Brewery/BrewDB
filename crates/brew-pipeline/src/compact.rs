@@ -370,7 +370,3 @@ pub fn compaction_registry() -> &'static std::sync::Arc<Registry<dyn Compaction>
         std::sync::OnceLock::new();
     REGISTRY.get_or_init(|| std::sync::Arc::new(compaction()))
 }
-
-#[cfg(test)]
-#[path = "../tests/compact.rs"]
-mod tests;

@@ -5,8 +5,8 @@ use brew_functions::common::is_true;
 use brew_logical_planner::{ExprRef, Plan};
 use brew_vector::{Chunk, Selection, Vector};
 
-use crate::Schema;
 use brew_expr::ExpressionExecutor;
+use brew_expr::Schema;
 use brew_expr::evaluate;
 
 /// Two columns with a null in each, because every disagreement between these two evaluators

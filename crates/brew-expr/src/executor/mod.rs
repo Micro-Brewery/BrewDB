@@ -13,4 +13,4 @@ pub use expressions::{InputBindings, InputExpressions};
 pub use program::{ExpressionExecutor, ExpressionState, Projection};
 pub use written::written;
 mod calls;
-pub use calls::{ExecutionInput, Intrinsic, Kernels, LambdaKind};
+pub use calls::{ExecutionInput, FunctionProvider, Intrinsic, LambdaKind};

@@ -40,14 +40,14 @@ type LambdaFactory = fn(
 /// Entry points supplied by the function library at expression preparation time.
 /// No catalog, session or planner reference escapes into the prepared program.
 #[derive(Debug)]
-pub struct Kernels {
+pub struct FunctionProvider {
     pub cast: Cast,
     pub lambda: LambdaFactory,
     pub scalar: fn(&str, &[Option<Value>]) -> Intrinsic,
 }
 /// An expression owner that can resolve casts, internal calls and collection functions.
 pub trait ExecutionInput: crate::ExprAccess {
-    fn kernels(&self) -> &Kernels;
+    fn function_provider(&self) -> &FunctionProvider;
 }
 /// A compiler-generated or unregistered scalar call with literal-dependent state.
 #[derive(Debug)]

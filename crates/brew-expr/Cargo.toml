@@ -1,6 +1,6 @@
 [package]
 name = "brew-expr"
-description = "Bound expressions, batch evaluation, vector kernels and function contracts."
+description = "Bound expressions, batch evaluation, predicates and function contracts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
