@@ -294,7 +294,7 @@ impl<'a> Binder<'a> {
             request.target = self.copy_into.as_deref();
             request.options = &written_options;
             request.catalog = Some(&catalog);
-            request.outlined = self.request.outlined;
+            request.outlined = self.outlined;
             let storage = reader.bind_read(&request)?;
             let paths = storage
                 .input_paths()

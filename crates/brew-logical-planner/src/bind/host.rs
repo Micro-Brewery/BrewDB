@@ -315,7 +315,7 @@ impl<'a> StatementBinder<'a> {
             _ => return Err(Error::not_implemented("a script of more than one statement")),
         };
         let req = BindRequest::from_host(self.context, parameters);
-        let mut binder = Binder::from_request(&req);
+        let mut binder = Binder::for_query(&req);
         let (root, _) = binder.bind_query(ast, query)?;
         let mut plan = binder.into_plan();
         plan.set_root(root);

@@ -761,7 +761,7 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             if let Some(call) = call(ast, req, query)? {
                 return Ok(Bound::Call(call));
             }
-            let mut binder = Binder::from_request(req);
+            let mut binder = Binder::for_query(req);
             let (root, scope) = binder.bind_query(ast, query)?;
             if let Some(placeholders) = req.parameters.placeholders() {
                 placeholders.answer(scope.fields());
@@ -2665,7 +2665,7 @@ fn create_view(ast: &Ast, req: &BindRequest<'_>, index: ast::CreateViewRef) -> R
     let mut binder = Binder::from_request(req);
     // The plan is thrown away and the columns are all that is kept, so a file is read for its
     // columns and nothing else.
-    binder.request.outlined = true;
+    binder.outlined = true;
     let (_, mut scope) = binder.bind_query(ast, written.query)?;
     if aliases.len() > scope.len() {
         return Err(Error::binder("More VIEW aliases than columns in query result"));

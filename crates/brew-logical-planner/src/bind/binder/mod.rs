@@ -446,6 +446,9 @@ type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 #[derive(Debug)]
 pub(crate) struct Binder<'a> {
     pub(super) request: crate::bind::statement::BindRequest<'a>,
+    /// Only a disposable plan can omit Parquet statistics. EXPLAIN and nested
+    /// expressions need the complete file metadata even during a mirror probe.
+    pub(super) outlined: bool,
     pub(crate) table_functions: brew_functions::table::TableFunctionView,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
     pub(crate) semantics: Semantics,
@@ -633,6 +636,12 @@ struct HeldSide {
 }
 
 impl<'a> Binder<'a> {
+    pub(super) fn for_query(req: &crate::bind::statement::BindRequest<'a>) -> Self {
+        let mut binder = Self::from_request(req);
+        binder.outlined = req.outlined;
+        binder
+    }
+
     pub(crate) fn from_request(req: &crate::bind::statement::BindRequest<'a>) -> Self {
         let mut plan = Plan::new();
         if let Some(functions) = &req.functions {
@@ -643,6 +652,7 @@ impl<'a> Binder<'a> {
         }
         Self {
             request: req.clone(),
+            outlined: false,
             table_functions: super::expansion::tables(req.functions.as_ref()),
             semantics: req.session.semantics(),
             plan,
