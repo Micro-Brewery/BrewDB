@@ -41,11 +41,11 @@ The existing `Config` builder and standalone database constructors remain availa
 
 `schema` and `search_path` are paired session or query settings. `SET`, `USE`, `SessionConfig` and `QueryConfig` validate names against the visible catalog and the previous path. A failed change preserves both values. Resetting either removes both overrides. The configuration layer owns the parsed `SearchPath`. Statements that inherit this value share its entries and revision.
 
-`NameResolver` borrows the visible catalog and the effective search path. Queries, DDL, prepared statements, direct point operations, system tables and bulk loads all use this namespace. A table lookup checks temporary tables first. A regular `CREATE TABLE` skips them. A drop of the active schema sends the connection back to `main` in that database. Detaching a database removes its entries. Affected connections check for these changes against their own transaction view at statement entry.
+The session owns the effective search path. Each `Catalog` name resolution method takes the path explicitly. Queries, DDL, prepared statements, direct point operations, system tables and bulk loads all use this namespace. A table lookup checks temporary tables first. A regular `CREATE TABLE` skips them. A drop of the active schema sends the connection back to `main` in that database. Detaching a database removes its entries. Affected connections check for these changes against their own transaction view at statement entry.
 
 A path change leaves the catalog address, generation and shape unchanged. Name resolution takes no private copy of the catalog and never installs a path on shared metadata. Cached point reads and writes use the catalog shape and path revision. Direct inserts check the catalog generation and path revision. Prepared plans also check the settings revision.
 
-`with_catalog` and `with_catalog_mut` expose metadata. Use `SET schema`, `SET search_path` or `USE` to change a connection's namespace. Standalone catalog lookups have an empty explicit path. Callers binding SQL with a session can construct `NameResolver::for_session(catalog, session)`.
+`with_catalog` and `with_catalog_mut` expose metadata. Use `SET schema`, `SET search_path` or `USE` to change a connection's namespace. Standalone callers pass `&SearchPath::EMPTY` for the default namespace. SQL callers pass `SearchPath::of(session)` to methods such as `catalog.resolve(path, parts)`. A lookup by `QualifiedName` needs no search path.
 
 ### Statement snapshots
 

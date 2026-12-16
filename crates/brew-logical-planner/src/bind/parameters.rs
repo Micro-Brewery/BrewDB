@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use brew_common::{DeclaredType, Error, Field, LogicalType, Origin, Value};
 
-use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
 use crate::bind::kept::Kept;
 
 /// What a prepared statement was handed, by identifier.
@@ -32,61 +31,6 @@ pub struct Parameters {
     nulls: Vec<(String, LogicalType)>,
     kept: Option<Kept>,
     functions: Option<brew_functions::common::FunctionView>,
-}
-
-/// A statement's borrowed parameters and the immutable function/table-function environments
-/// selected by its owner.
-#[derive(Debug)]
-pub(crate) struct BindingContext<'a> {
-    pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: brew_functions::common::FunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
-    pub(crate) expr_dispatcher: &'a ExprBinderDispatcher,
-    pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
-}
-impl<'a> BindingContext<'a> {
-    pub(crate) fn new(
-        parameters: &'a Parameters,
-        functions: impl Into<brew_functions::common::FunctionView>,
-    ) -> Self {
-        Self {
-            parameters,
-            functions: functions.into(),
-            replacement_scans: Vec::new(),
-            expr_dispatcher: default_expr_dispatcher(),
-            bind_context: None,
-        }
-    }
-    pub(crate) fn with_replacement_scans(
-        mut self,
-        replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
-    ) -> Self {
-        self.replacement_scans = replacement_scans;
-        self
-    }
-    pub(crate) fn with_expr_dispatcher(
-        mut self,
-        expr_dispatcher: &'a ExprBinderDispatcher,
-    ) -> Self {
-        self.expr_dispatcher = expr_dispatcher;
-        self
-    }
-    pub(crate) fn with_bind_context(
-        mut self,
-        bind_context: Option<&'a dyn crate::bind::BindContext>,
-    ) -> Self {
-        self.bind_context = bind_context;
-        self
-    }
-    pub(crate) fn uncaught(&self) -> Parameters {
-        self.parameters.uncaught().with_functions(self.functions.clone())
-    }
-}
-impl std::ops::Deref for BindingContext<'_> {
-    type Target = Parameters;
-    fn deref(&self) -> &Parameters {
-        self.parameters
-    }
 }
 
 /// What a statement takes and gives, found by binding it with no values, which is what a client

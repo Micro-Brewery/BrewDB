@@ -20,7 +20,7 @@ pub mod optimizer;
 pub mod plan;
 pub mod planner;
 
-pub use bind::{BindContext, BindEnv, StatementBinder};
+pub use bind::{BindContext, Binder, StatementContext};
 pub use explain::{
     BrewExplainFormatter, ExplainColumns, ExplainFormatter, ExplainInput, ExplainOutput,
     ExplainRun, PgExplainFormatter, TableColumns, format_explain,

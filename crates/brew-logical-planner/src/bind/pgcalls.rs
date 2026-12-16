@@ -11,7 +11,7 @@
 
 use crate::plan as logical;
 use crate::plan::{ColumnBinding, ColumnExpr, ExprRef, FunctionExpr, NodeRef, WindowBound};
-use brew_catalog::{NameResolver, same_name};
+use brew_catalog::{Catalog, same_name};
 use brew_common::{
     Error, FunctionRules, LogicalType, RegexRules, Result, SetFunctions, SqlState, Subscripts,
     Value,
@@ -293,7 +293,12 @@ fn folded_parts(text: &str) -> Vec<String> {
 /// case unless it is in quotes. The names are then found without regard to case, because a name
 /// written with no quotes is not folded when a table is created here yet, and a table made as
 /// `FooBar` is to be found as `foobar`.
-fn serial_sequence_of(catalog: &NameResolver<'_>, table: &str, column: &str) -> Result<Value> {
+fn serial_sequence_of(
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
+    table: &str,
+    column: &str,
+) -> Result<Value> {
     let parts = folded_parts(table);
     let written = parts.join(".");
     let missing = || {
@@ -303,7 +308,7 @@ fn serial_sequence_of(catalog: &NameResolver<'_>, table: &str, column: &str) -> 
             .unplaced()
     };
     let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-    let name = catalog.resolve(&parts).map_err(|_| missing())?;
+    let name = catalog.resolve(path, &parts).map_err(|_| missing())?;
     let held = catalog.table(&name).map_err(|_| missing())?;
     let Some(at) = held.columns().iter().position(|field| same_name(&field.name, column)) else {
         return Err(Error::binder(format!(
@@ -318,7 +323,7 @@ fn serial_sequence_of(catalog: &NameResolver<'_>, table: &str, column: &str) -> 
     };
     let parts = brew_parser::identifier_parts(&sequence);
     let parts = parts.iter().map(String::as_str).collect::<Vec<_>>();
-    let Ok(sequence) = catalog.resolve_sequence(&parts) else {
+    let Ok(sequence) = catalog.resolve_sequence(path, &parts) else {
         return Ok(Value::Null);
     };
     if catalog.sequence(&sequence)?.owner() != Some(&name) {
@@ -898,6 +903,8 @@ impl Binder<'_> {
             returns: returns.clone(),
         };
         let function = self
+            .context
+            .bind
             .functions
             .as_ref()
             .map(|functions| {
@@ -905,7 +912,7 @@ impl Binder<'_> {
                     &spelling,
                     &signature,
                     brew_functions::common::ScalarBindContext {
-                        session: self.session,
+                        session: self.context.bind.session,
                         sequence: None,
                     },
                 )
@@ -1159,7 +1166,7 @@ impl Binder<'_> {
         oid: brew_pgtypes::Oid,
         ty: &LogicalType,
     ) -> Result<ExprRef> {
-        let session = self.session;
+        let session = self.context.bind.session;
         let read = session.postgres().and_then(|postgres| postgres.input.as_ref());
         let value = match read.and_then(|input| input.read(oid, text)) {
             Some(value) => self.add_constant(value?),
@@ -1258,21 +1265,31 @@ impl Binder<'_> {
             return Err(self.misplaced_set_function());
         }
         if arguments.is_empty() && named("pg_client_encoding") {
-            let setting = self.session.postgres().and_then(|pg| pg.settings.get("client_encoding"));
+            let setting = self
+                .context
+                .bind
+                .session
+                .postgres()
+                .and_then(|pg| pg.settings.get("client_encoding"));
             let encoding =
                 setting.as_deref().and_then(brew_common::guc::encoding).unwrap_or("UTF8");
             let constant = self.add_constant(Value::Varchar(encoding.into()));
             return Ok(Some(constant));
         }
         if arguments.is_empty() && named("pg_backend_pid") {
-            let backend = self.session.postgres().map_or(0, |postgres| postgres.backend);
+            let backend =
+                self.context.bind.session.postgres().map_or(0, |postgres| postgres.backend);
             return Ok(Some(self.add_constant(Value::Integer(backend))));
         }
         // `now()` gives the start of the transaction, `statement_timestamp()` the start of this
         // statement and `clock_timestamp()` the clock at each row.
         if arguments.is_empty() && named("statement_timestamp") {
-            let started =
-                self.session.statement_start().unwrap_or_else(crate::bind::context::micros_now);
+            let started = self
+                .context
+                .bind
+                .session
+                .statement_start()
+                .unwrap_or_else(crate::bind::context::micros_now);
             return Ok(Some(self.add_constant(Value::TimestampTz(started))));
         }
         if arguments.is_empty() && named("clock_timestamp") {
@@ -1287,7 +1304,7 @@ impl Binder<'_> {
             && let (Some(table), Some(column)) =
                 (string_literal(ast, *table), string_literal(ast, *column))
         {
-            let value = serial_sequence_of(self.catalog(), table, column)?;
+            let value = serial_sequence_of(self.catalog(), self.search_path(), table, column)?;
             let constant = self.add_constant(value);
             return Ok(Some(self.cast_to(constant, &LogicalType::Varchar)));
         }
@@ -1634,7 +1651,7 @@ impl Binder<'_> {
         let type_name = self.bind_expr(ast, type_name, scope)?;
         let type_name = self.cast_to(type_name, &LogicalType::Varchar);
         let setting = |name: &str, default: &str| {
-            let value = self.session.postgres().and_then(|pg| pg.settings.get(name));
+            let value = self.context.bind.session.postgres().and_then(|pg| pg.settings.get(name));
             Value::Varchar(value.unwrap_or_else(|| default.to_owned()))
         };
         let date_style = setting("DateStyle", "ISO, MDY");

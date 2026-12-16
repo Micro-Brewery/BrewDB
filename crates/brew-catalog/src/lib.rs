@@ -23,9 +23,9 @@ pub mod view;
 
 pub use alter::Alteration;
 pub use catalog::{
-    Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, Schema, Sequence, UserType,
+    Catalog, DEFAULT_CATALOG, DEFAULT_SCHEMA, DETACHED, Database, Entry, NameStamp, Schema,
+    Sequence, UserType,
 };
-pub use catalog::{NameResolver, NameStamp};
 pub use constraints::{ForeignKeySpec, IndexSpec, TableConstraints};
 pub use index::Index;
 pub use keys::{Constraint, ForeignKey, Identity, Key};

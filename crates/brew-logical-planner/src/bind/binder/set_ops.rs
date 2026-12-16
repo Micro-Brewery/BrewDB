@@ -13,7 +13,7 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         let text = ast.name_text(name);
         let parts: Vec<&str> = ast.name(name).collect();
-        let table_exists = self.catalog.resolve(&parts).is_ok();
+        let table_exists = self.context.bind.catalog.resolve(self.search_path(), &parts).is_ok();
         let as_table = match self.semantics.show_behavior() {
             ShowBehavior::Auto => table_exists,
             ShowBehavior::Setting => false,
@@ -26,7 +26,13 @@ impl<'a> Binder<'a> {
         // which case [`Binder::beyond`] reads it, or it is nothing, in which case that says so in
         // upstream's words. `SHOW` prints and printing is text, so a rule's boolean comes back here
         // as the word it reads back as rather than as a boolean column.
-        let shown = match self.session.iter().find(|(name, _)| name.eq_ignore_ascii_case(&text)) {
+        let shown = match self
+            .context
+            .bind
+            .session
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(&text))
+        {
             Some((_, value)) => value.to_string(),
             None => match self.beyond(&text)? {
                 Some(Value::Varchar(declared)) => declared,
@@ -83,7 +89,7 @@ impl<'a> Binder<'a> {
         query: &ast::Query,
         inner: ast::QueryRef,
     ) -> Result<(NodeRef, Scope)> {
-        let (_, described) = self.bind_query(ast, inner)?;
+        let (_, described) = self.bind_query_node(ast, inner)?;
         let fields: Vec<Field> = ["column_name", "column_type", "null", "key", "default", "extra"]
             .iter()
             .map(|name| Field::new(*name, LogicalType::Varchar))
@@ -156,7 +162,7 @@ impl<'a> Binder<'a> {
             let value = self.plan.add_value(Value::Null);
             return Ok(self.plan.add_expression(ConstantExpr::new(value), ty.clone()));
         };
-        let ast = parse_ast(&format!("SELECT {text}"))?;
+        let ast = self.context.parse(&format!("SELECT {text}"))?;
         let found = match ast.statements.first() {
             Some(&ast::Statement::Query(query)) => match ast.query(query).body {
                 ast::QueryBody::Select(select) => {
@@ -412,9 +418,9 @@ impl<'a> Binder<'a> {
     ) -> Result<(NodeRef, Scope)> {
         // A parameter of no type in one side takes the type of the column of the other side.
         self.unknowns_kept = true;
-        let (left_node, mut left_scope) = self.bind_query(ast, left)?;
+        let (left_node, mut left_scope) = self.bind_query_node(ast, left)?;
         self.unknowns_kept = true;
-        let (right_node, mut right_scope) = self.bind_query(ast, right)?;
+        let (right_node, mut right_scope) = self.bind_query_node(ast, right)?;
         let mut common = Vec::new();
         if !operator.by_name
             && left_scope.len() == right_scope.len()

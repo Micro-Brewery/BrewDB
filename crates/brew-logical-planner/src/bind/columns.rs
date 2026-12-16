@@ -628,13 +628,13 @@ impl Binder<'_> {
                 if !column.table.is_empty() {
                     let catalog = self.catalog();
                     let name = brew_catalog::QualifiedName::new(
-                        catalog.default_catalog(),
-                        catalog.default_schema(),
+                        self.search_path().default_catalog(),
+                        self.search_path().default_schema(),
                         column.table.as_str(),
                     );
                     if catalog.entry(&name).is_ok() {
-                        parts.push(catalog.default_catalog().to_string());
-                        parts.push(catalog.default_schema().to_string());
+                        parts.push(self.search_path().default_catalog().to_string());
+                        parts.push(self.search_path().default_schema().to_string());
                     }
                     parts.push(column.table.clone());
                 }

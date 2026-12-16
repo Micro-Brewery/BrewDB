@@ -183,7 +183,7 @@ impl Binder<'_> {
             self.read_per_transaction();
         }
         let instant = self.instant();
-        let local = self.session.local_micros(instant);
+        let local = self.context.bind.session.local_micros(instant);
         let midnight = || local.rem_euclid(MICROS_PER_DAY);
         let value = match what {
             Context::Instant => Value::TimestampTz(instant),
@@ -197,11 +197,12 @@ impl Binder<'_> {
                 Value::TimeTz(brew_common::time_tz::pack(midnight(), offset))
             }
             Context::LocalTime => Value::Time(midnight()),
-            Context::Database => Value::Varchar(self.catalog().default_catalog().to_string()),
-            Context::Schema => Value::Varchar(self.catalog().default_schema().to_string()),
+            Context::Database => Value::Varchar(self.search_path().default_catalog().to_string()),
+            Context::Schema => Value::Varchar(self.search_path().default_schema().to_string()),
             // A PostgreSQL session has a user, and the database alone has the user of DuckDB.
             Context::User | Context::SessionUser => {
-                let settings = self.session.postgres().map(|postgres| &postgres.settings);
+                let settings =
+                    self.context.bind.session.postgres().map(|postgres| &postgres.settings);
                 let role = settings
                     .and_then(|settings| settings.get("role"))
                     .filter(|role| what == Context::User && !role.is_empty() && role != "none");
@@ -236,7 +237,7 @@ impl Binder<'_> {
             _ => return Ok(None),
         };
         let values =
-            self.catalog().search_schemas(implicit).into_iter().map(Value::Varchar).collect();
+            self.search_path().search_schemas(implicit).into_iter().map(Value::Varchar).collect();
         Ok(Some(self.add_constant(Value::List { element: LogicalType::Varchar, values })))
     }
 

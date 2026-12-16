@@ -510,7 +510,7 @@ fn the_catalog_is_readable_and_writable_for_the_call_and_no_longer() {
     database.execute("CREATE TABLE t (a INTEGER)").expect("creates");
     assert!(database.with_catalog(|catalog| catalog.tables().any(|t| t.name().table == "t")));
     database.with_catalog_mut(|catalog| {
-        let name = catalog.resolve(&["t"]).expect("resolves");
+        let name = catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves");
         catalog.drop_table(&name).expect("drops");
     });
     assert!(database.table_names().is_empty());
@@ -541,7 +541,8 @@ fn a_declared_row_order_survives_a_checkpoint_and_a_reopen() {
     database.execute("CREATE TABLE nation (n_nationkey INTEGER)").expect("creates");
     database.execute("INSERT INTO nation VALUES (1)").expect("inserts");
     database.with_catalog_mut(|catalog| {
-        let table = catalog.resolve(&["lineitem"]).expect("resolves");
+        let table =
+            catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["lineitem"]).expect("resolves");
         catalog
             .table_mut(&table)
             .expect("the table is there")
@@ -553,13 +554,15 @@ fn a_declared_row_order_survives_a_checkpoint_and_a_reopen() {
 
     let reopened = Database::open(&name).expect("the Cask database reopens");
     reopened.with_catalog(|catalog| {
-        let table = catalog.resolve(&["lineitem"]).expect("resolves");
+        let table =
+            catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["lineitem"]).expect("resolves");
         assert_eq!(
             catalog.table(&table).expect("the table is there").clustering(),
             Some(&stage_zero),
             "the order the table was declared with came back out of the file"
         );
-        let plain = catalog.resolve(&["nation"]).expect("resolves");
+        let plain =
+            catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["nation"]).expect("resolves");
         assert_eq!(
             catalog.table(&plain).expect("the table is there").clustering(),
             None,
@@ -588,7 +591,7 @@ fn declaring_an_order_after_a_checkpoint_gets_the_file_rewritten() {
     database.execute("INSERT INTO t VALUES (1, DATE '2020-01-01')").expect("inserts");
     database.execute("CHECKPOINT").expect("commits once, with no declaration");
     database.with_catalog_mut(|catalog| {
-        let table = catalog.resolve(&["t"]).expect("resolves");
+        let table = catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves");
         catalog.table_mut(&table).expect("there").cluster_by(Some(asked.clone())).expect("valid");
     });
     database.execute("CHECKPOINT").expect("commits again, for the declaration alone");
@@ -596,7 +599,7 @@ fn declaring_an_order_after_a_checkpoint_gets_the_file_rewritten() {
 
     let reopened = Database::open(&name).expect("the Cask database reopens");
     reopened.with_catalog(|catalog| {
-        let table = catalog.resolve(&["t"]).expect("resolves");
+        let table = catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves");
         assert_eq!(catalog.table(&table).expect("there").clustering(), Some(&asked));
     });
     std::fs::remove_file(path).expect("removes the temporary database");

@@ -7,7 +7,23 @@
 use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{Field, LogicalType, Session, Span};
 
-use crate::bind::{bind_sql, bind_sql_with};
+use crate::bind::{BindContext, Binder, Bound, Parameters, StatementContext};
+use brew_parser::statement::single_statement;
+
+fn statement(sql: &str, catalog: &Catalog, session: &Session) -> brew_common::Result<Bound> {
+    let bind = BindContext::new(catalog, session);
+    let batch = bind.dialect().parse_statements_with_case(
+        sql,
+        brew_parser::dialect::ParseMode::Strict,
+        session.semantics().identifier_case(),
+    )?;
+    let parameters = Parameters::new();
+    Binder::bind(&StatementContext::new(&bind, &parameters), single_statement(&batch.statements)?)
+}
+
+pub(crate) fn query_plan(sql: &str, catalog: &Catalog) -> brew_common::Result<crate::Plan> {
+    statement(sql, catalog, &Session::new())?.into_query()
+}
 
 /// A catalog with two tables in it, which is enough for a join and for every name rule.
 fn catalog() -> Catalog {
@@ -36,14 +52,14 @@ fn catalog() -> Catalog {
 
 /// The printed plan for a query that is expected to bind.
 fn plan(query: &str) -> String {
-    bind_sql(query, &catalog())
+    query_plan(query, &catalog())
         .unwrap_or_else(|error| panic!("{query} should bind: {error}"))
         .to_string()
 }
 
 /// The message for a query that is expected not to bind.
 fn failure(query: &str) -> String {
-    match bind_sql(query, &catalog()) {
+    match query_plan(query, &catalog()) {
         Ok(plan) => panic!("{query} should not bind, it produced\n{plan}"),
         Err(error) => error.message().to_string(),
     }
@@ -565,7 +581,7 @@ fn describe_says_no_for_a_column_that_refuses_nulls_until_something_is_done_to_i
         )
         .expect("a table nothing else has created");
     let says = |query: &str| {
-        bind_sql(query, &catalog).unwrap_or_else(|error| panic!("{query}: {error}")).to_string()
+        query_plan(query, &catalog).unwrap_or_else(|error| panic!("{query}: {error}")).to_string()
     };
     assert!(says("DESCRIBE strict").contains("'NO'"));
     assert!(says("DESCRIBE SELECT * FROM strict").contains("'NO'"));
@@ -581,16 +597,15 @@ fn describe_says_no_for_a_column_that_refuses_nulls_until_something_is_done_to_i
 // the name landed on, which column each value goes into, and which type each one arrives as. What
 // happens to the catalog afterwards is `brew`'s test to write, because the binder never touches it.
 
-use crate::bind::{Bound, bind_statement_sql};
-
 /// One statement, bound against the two table catalog.
 fn bound(sql: &str) -> Bound {
-    bind_statement_sql(sql, &catalog()).unwrap_or_else(|error| panic!("{sql} should bind: {error}"))
+    statement(sql, &catalog(), &Session::new())
+        .unwrap_or_else(|error| panic!("{sql} should bind: {error}"))
 }
 
 /// The message for a statement that is expected not to bind.
 fn statement_failure(sql: &str) -> String {
-    match bind_statement_sql(sql, &catalog()) {
+    match statement(sql, &catalog(), &Session::new()) {
         Ok(_) => panic!("{sql} should not bind"),
         Err(error) => error.message().to_string(),
     }
@@ -789,12 +804,14 @@ fn a_setting_is_folded_to_a_constant_of_the_type_the_setting_holds() {
     let mut session = Session::new();
     session.set("threads", "8");
     session.set("memory_limit", "1.0 GiB");
-    let printed = bind_sql_with("SELECT current_setting('threads')", &catalog(), &session)
+    let printed = statement("SELECT current_setting('threads')", &catalog(), &session)
+        .and_then(Bound::into_query)
         .expect("a setting reads")
         .to_string();
     // The call is gone by the time there is a plan, which is what upstream's EXPLAIN shows too.
     assert!(printed.contains("8::BIGINT"), "{printed}");
-    let text = bind_sql_with("SELECT current_setting('memory_limit')", &catalog(), &session)
+    let text = statement("SELECT current_setting('memory_limit')", &catalog(), &session)
+        .and_then(Bound::into_query)
         .expect("a setting reads")
         .to_string();
     assert!(text.contains("'1.0 GiB'::VARCHAR"), "{text}");
@@ -802,7 +819,7 @@ fn a_setting_is_folded_to_a_constant_of_the_type_the_setting_holds() {
 
 #[test]
 fn a_binder_with_no_database_behind_it_has_no_settings_to_read() {
-    // `bind_sql` passes an empty session, so every name is unrecognized rather than answered with
+    // `query_plan` passes an empty session, so every name is unrecognized rather than answered with
     // a default this crate would have had to invent.
     let message = failure("SELECT current_setting('threads')");
     assert!(message.starts_with("unrecognized configuration parameter \"threads\""), "{message}");
@@ -811,7 +828,7 @@ fn a_binder_with_no_database_behind_it_has_no_settings_to_read() {
 #[test]
 fn bound_expressions_keep_the_ast_source_ranges() {
     let sql = "SELECT 1 + 22";
-    let plan = bind_sql(sql, &catalog()).expect("the expression binds");
+    let plan = query_plan(sql, &catalog()).expect("the expression binds");
     let spans: Vec<Span> = (0..plan.expr_count() as u32).map(|expr| plan.expr_span(expr)).collect();
     assert!(spans.contains(&Span::new(7, 8)), "the first literal is missing from {spans:?}");
     assert!(spans.contains(&Span::new(11, 13)), "the second literal is missing from {spans:?}");
@@ -822,7 +839,7 @@ fn bound_expressions_keep_the_ast_source_ranges() {
 #[test]
 fn a_binder_error_keeps_the_smallest_expression_range() {
     let sql = "SELECT missing + 1 FROM hits";
-    let error = bind_sql(sql, &catalog()).expect_err("the column is not in scope");
+    let error = query_plan(sql, &catalog()).expect_err("the column is not in scope");
     assert_eq!(error.span(), Some(Span::new(7, 14)));
 }
 
@@ -1188,8 +1205,7 @@ fn a_writing_statement_refuses_a_window_or_an_aggregate_in_a_clause_of_one_row()
             "Aggregate functions are not supported here",
         ),
     ] {
-        let ast = brew_parser_duckdb::parse_ast(sql).expect("a statement that parses");
-        match crate::bind::bind_statement(&ast, &catalog()) {
+        match statement(sql, &catalog(), &Session::new()) {
             Ok(_) => panic!("{sql} should not bind"),
             Err(error) => assert_eq!(error.message(), message, "{sql}"),
         }

@@ -11,7 +11,7 @@ use brew_logical_planner::bind::{Bound, Parameters, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
     DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
-    UpdateStatement,
+    UpdateStatement, single_statement,
 };
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
@@ -30,8 +30,7 @@ use crate::persistence::{
     replayable, seal, sketch, split, stored, vacuum_main, written_database,
 };
 use crate::query::{
-    kept, optimized, parse_client_statements, parse_statements, plain_parameters_for,
-    single_statement, timed,
+    kept, optimized, parse_client_statements, parse_statements, plain_parameters_for, timed,
 };
 use crate::session::*;
 
@@ -231,13 +230,13 @@ impl Shared {
         {
             let state = self.read();
             let snapshot = self.config_snapshot();
-            let catalog = snapshot.names(&state.catalog);
+            let catalog = &state.catalog;
             for statement in stmts {
                 let Some(delete) = statement.downcast_ref::<DeleteStatement>() else { continue };
                 let parts: Vec<&str> =
                     delete.ast.name(delete.ast.inserts[delete.delete as usize].name).collect();
                 let name = catalog
-                    .resolve(&parts)
+                    .resolve(snapshot.search(), &parts)
                     .map_err(|missing| missing_relation(missing, &parts).unplaced())?;
                 if !tables.contains(&name) {
                     tables.push(name);
@@ -418,9 +417,9 @@ impl Shared {
         let parts: Vec<&str> = ast.name(written.name).collect();
         let state = self.read();
         let snapshot = self.config_snapshot();
-        let catalog = snapshot.names(&state.catalog);
+        let catalog = &state.catalog;
         // A table that is not there is the statement's own error to make.
-        let Ok(table) = catalog.resolve(&parts) else { return Ok(None) };
+        let Ok(table) = catalog.resolve(snapshot.search(), &parts) else { return Ok(None) };
         let set: Vec<&str> = ast.name(written.columns).collect();
         let mut fired: Vec<brew_catalog::Trigger> = catalog
             .triggers_on(&table)
@@ -672,10 +671,7 @@ impl Shared {
         // bound with, and sets the values of the next execution into it.
         let kept = parameters.kept();
         let search_path = brew_catalog::SearchPath::of(&session);
-        let at = (
-            brew_catalog::NameResolver::new(&state.catalog, search_path).naming(),
-            self.revision(),
-        );
+        let at = (state.catalog.naming(search_path), self.revision());
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
@@ -686,11 +682,9 @@ impl Shared {
             {
                 return Ok(Bound::Query(plan));
             }
-            if outlined {
-                self.bind_sql_statement_outlined(stmt, &state, parameters, &session)
-            } else {
-                self.bind_sql_statement(stmt, &state, parameters, &session)
-            }
+            let bind = self.bind_context(&state, &session).with_outlined(outlined);
+            let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+            brew_logical_planner::Binder::bind(&ctx, stmt)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {
@@ -735,7 +729,7 @@ impl Shared {
         if writes && self.conn.txn.access().is_some_and(|open| open.read_only) {
             return Err(Error::transaction(format!(
                 "Cannot write to database \"\"{}\"\" - transaction is launched in read-only mode",
-                brew_catalog::NameResolver::new(&state.catalog, search_path).default_catalog()
+                search_path.default_catalog()
             )));
         }
         // A plain append, an update and a delete have log records, staged once the rows are in,
@@ -983,12 +977,9 @@ impl Shared {
                 let name = database.name().to_string();
                 // Written before it goes, and not when it is the default database, which the
                 // detach below refuses.
-                if let Some(path) = file.filter(|_| {
-                    !name.eq_ignore_ascii_case(
-                        brew_catalog::NameResolver::new(&state.catalog, search_path)
-                            .default_catalog(),
-                    )
-                }) {
+                if let Some(path) =
+                    file.filter(|_| !name.eq_ignore_ascii_case(search_path.default_catalog()))
+                {
                     persist(&path, &mut state, &self.instance.pages, &name)?;
                 }
                 state.detach(&name, search_path)?;
@@ -1283,7 +1274,7 @@ impl Shared {
                         }
                     }
                     IndexChange::Drop(name) => {
-                        state.drop_index(&[&name.catalog, &name.schema, &name.table], false)?;
+                        state.drop_index(&name, false)?;
                     }
                     IndexChange::Missing(name) => notices.push(Notice::skipped("index", &name)),
                 }

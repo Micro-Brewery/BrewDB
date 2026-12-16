@@ -26,15 +26,14 @@ use brew_catalog::{Catalog, DETACHED, Entry, FileStamp, QualifiedName, same_name
 use brew_common::{
     AggregateTypes, Collations, CommonTypes, ConditionTypes, DeclaredType, DistinctOrder,
     EmptyTargets, Error, ErrorTexts, Field, FrameOffsets, FunctionRules, JoinColumns, LogicalType,
-    Origin, RecursiveUnion, Result, Semantics, Session, ShowBehavior, SortOperators, SortedTargets,
-    Span, SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
+    Origin, RecursiveUnion, Result, Semantics, ShowBehavior, SortOperators, SortedTargets, Span,
+    SqlState, Stat, StateKey, TableNames, UnknownTypes, Value, ValuesNames, WindowOrder,
 };
 use brew_functions::common::{percentage, row_count};
 use brew_functions::{Columns, FunctionKind, Resolved, kind_of, resolve};
 use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::format::{is_file, is_pattern};
 
-use crate::bind::host::{parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case};
 use crate::plan::{
     AggregateExpr, Arm, Bound, BoundExprVisitor, BuildSide, CaseExpr, CastExpr, ColumnBinding,
     ColumnExpr, CompareExpr, ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression,
@@ -48,7 +47,7 @@ use crate::bind::expr::{describe, postgres_oid, written_oid};
 use crate::bind::fold;
 use crate::bind::ordinality::unnumbered;
 use crate::bind::overcall;
-use crate::bind::parameters::{Parameters, Written};
+use crate::bind::parameters::Written;
 use crate::bind::pgcalls::ENGINE_SERIES;
 use crate::bind::scope::{Joined, Scope, Visible};
 
@@ -57,47 +56,6 @@ const NAME: DeclaredType = DeclaredType { oid: brew_pgtypes::oid::NAME, typmod: 
 const VOID: DeclaredType = DeclaredType { oid: brew_pgtypes::oid::VOID, typmod: -1 };
 /// The name a table's row number answers to.
 pub(crate) const ROWID: &str = "rowid";
-
-/// Binds a parsed statement against a catalog.
-///
-/// # Errors
-///
-/// If the script does not hold exactly one statement, if a name does not resolve, if a type does
-/// not work out, or if the query uses something M0 does not bind yet.
-pub fn bind(ast: &Ast, catalog: &Catalog) -> Result<Plan> {
-    bind_with(ast, catalog, &Parameters::new(), &Session::new())
-}
-
-/// Binds a parsed query against a catalog, with values for its parameters and its settings.
-///
-/// The session is what `current_setting()` reads, and a caller with no database behind it passes an
-/// empty one, which makes every setting name unrecognized rather than making up an answer.
-///
-/// # Errors
-///
-/// Everything [`bind`] reports, plus an error for a parameter that was given no value.
-pub fn bind_with(
-    ast: &Ast,
-    catalog: &Catalog,
-    parameters: &Parameters,
-    session: &Session,
-) -> Result<Plan> {
-    let query = match ast.statements.as_slice() {
-        [ast::Statement::Query(query)] => *query,
-        [] => return Err(Error::binder("no statement to bind")),
-        // One statement that is not a query is its own answer. Reporting it as a script of several
-        // reads as a count being wrong, and the count is right.
-        [_] => return Err(Error::not_implemented("a statement that is not a query")),
-        _ => return Err(Error::not_implemented("a script of more than one statement")),
-    };
-    let names = brew_catalog::NameResolver::for_session(catalog, session);
-    let mut binder = Binder::with(&names, parameters, session);
-    let (root, _) = binder.bind_query(ast, query)?;
-    let mut plan = binder.into_plan();
-    plan.set_root(root);
-    plan.validate()?;
-    Ok(plan)
-}
 
 /// Records on `plan` what the stored table bound at `index` knows about its rows, which is what the
 /// estimates are made from and what a plan kept to run again reads again off a catalog whose rows
@@ -137,25 +95,6 @@ pub(crate) fn attach_facts(
     for (column, bytes) in stats.widths() {
         plan.measure_width(index, &column, bytes);
     }
-}
-
-/// Parses and binds one query, which is the whole front end in one call.
-///
-/// # Errors
-///
-/// Anything the parser or the binder reports.
-pub fn bind_sql(query: &str, catalog: &Catalog) -> Result<Plan> {
-    bind_sql_with(query, catalog, &Session::new())
-}
-
-/// Parses and binds one query, with the settings a call to `current_setting()` reads.
-///
-/// # Errors
-///
-/// Anything the parser or the binder reports.
-pub fn bind_sql_with(query: &str, catalog: &Catalog, session: &Session) -> Result<Plan> {
-    let ast = parse_ast_with_case(query, session.semantics().identifier_case())?;
-    bind_with(&ast, catalog, &Parameters::new(), session)
 }
 
 /// What an aggregating select block has decided so far.
@@ -436,21 +375,15 @@ enum Side {
 /// The expressions of a select list, the name of each and the table column of each.
 type Targets = (Vec<ExprRef>, Vec<String>, Vec<Option<Origin>>);
 
-/// The state one binding run carries.
+/// Binds a parsed SQL statement against a [`crate::bind::StatementContext`].
+/// Each query owns its plan and scopes. Recursive queries bind into that same plan.
 #[derive(Debug)]
-pub(crate) struct Binder<'a> {
-    catalog: &'a brew_catalog::NameResolver<'a>,
-    /// What the parameters were given, empty for a statement that is not prepared.
-    pub(crate) parameters: &'a Parameters,
-    pub(crate) functions: Option<brew_functions::common::FunctionView>,
+pub struct Binder<'a> {
+    pub(super) context: crate::bind::statement::StatementContext<'a>,
+    /// Only a disposable plan can omit Parquet statistics. EXPLAIN and nested
+    /// expressions need the complete file metadata even during a mirror probe.
+    pub(super) outlined: bool,
     pub(crate) table_functions: brew_functions::table::TableFunctionView,
-    pub(crate) replacement_scans: Vec<Arc<dyn brew_functions::table::ReplacementScan>>,
-    /// Open `TypeId`-indexed dispatcher binding each [`brew_parser::ParsedExpression`].
-    pub(crate) expr_dispatcher: &'a crate::bind::expr_dispatcher::ExprBinderDispatcher,
-    /// Optional bind context for read-only storage metadata/statistics lookup.
-    pub(crate) bind_context: Option<&'a dyn crate::bind::BindContext>,
-    /// What the settings are now, which is what `current_setting()` folds to.
-    pub(crate) session: &'a Session,
     /// Meaning-changing choices copied once and resolved into the plan above execution.
     pub(crate) semantics: Semantics,
     plan: Plan,
@@ -589,15 +522,6 @@ pub(crate) struct Binder<'a> {
     /// Whether a name that is no column is read as the string it spells, which is what the pin
     /// does in the arguments of most table functions. See [`brew_functions::table::TableExecution::supports_lateral`].
     pub(crate) identifiers_as_strings: bool,
-    /// Whether a Parquet file that could be read through a native mirror is bound from its outline
-    /// alone, which is the columns and the row count and none of the row groups.
-    ///
-    /// Set by a bind whose plan is thrown away: a `CREATE VIEW`, and the first bind of a query that
-    /// may be bound again once its mirrors are in. A plan bound this way knows no bounds and no
-    /// distinct counts for the file, so the caller must not run it, and every read it did this for
-    /// asked for a mirror, which is how the caller knows to bind again. See
-    /// [`brew_formats::parquet::Outline`].
-    pub(crate) outlined: bool,
     /// The views whose bodies are open on the stack, which is what catches a cycle.
     expanding: Vec<String>,
     /// The materialised `WITH` definitions whose bodies are being bound, innermost last.
@@ -646,49 +570,31 @@ struct HeldSide {
 }
 
 impl<'a> Binder<'a> {
-    pub(crate) fn with_context(
-        catalog: &'a brew_catalog::NameResolver<'a>,
-        context: &crate::bind::parameters::BindingContext<'a>,
-        session: &'a Session,
-    ) -> Self {
-        let mut binder = Self::with(catalog, context.parameters, session);
-        binder.functions = Some(context.functions.clone());
-        binder.table_functions = super::expansion::tables(Some(&context.functions));
-        binder.replacement_scans = context.replacement_scans.clone();
-        binder.expr_dispatcher = context.expr_dispatcher;
-        binder.bind_context = context.bind_context;
-        binder.plan.set_function_version(context.functions.version());
+    pub(super) fn for_query(ctx: &crate::bind::statement::StatementContext<'a>) -> Self {
+        let mut binder = Self::new(ctx);
+        binder.outlined = ctx.outlined;
         binder
     }
 
-    pub(crate) fn with(
-        catalog: &'a brew_catalog::NameResolver<'a>,
-        parameters: &'a Parameters,
-        session: &'a Session,
-    ) -> Self {
+    pub(crate) fn new(ctx: &crate::bind::statement::StatementContext<'a>) -> Self {
         let mut plan = Plan::new();
-        if let Some(functions) = parameters.functions() {
+        if let Some(functions) = &ctx.bind.functions {
             plan.set_function_version(functions.version());
         }
-        if parameters.kept().is_some() {
+        if ctx.parameters.kept().is_some() {
             plan.watch_parameters();
         }
         Self {
-            catalog,
-            parameters,
-            functions: parameters.functions().cloned(),
-            table_functions: super::expansion::tables(parameters.functions()),
-            replacement_scans: Vec::new(),
-            expr_dispatcher: crate::bind::expr_dispatcher::default_expr_dispatcher(),
-            bind_context: None,
-            session,
-            semantics: session.semantics(),
+            context: *ctx,
+            outlined: false,
+            table_functions: super::expansion::tables(ctx.bind.functions.as_ref()),
+            semantics: ctx.bind.session.semantics(),
             plan,
             next_index: 0,
             current_span: Span::new(0, 0),
             pinned_span: None,
             collated: crate::bind::collate::Collated::default(),
-            pin_collated: crate::bind::collation::PinCollated::for_session(session),
+            pin_collated: crate::bind::collation::PinCollated::for_session(ctx.bind.session),
             inlined: None,
             aggregation: None,
             want_ascending: false,
@@ -735,7 +641,6 @@ impl<'a> Binder<'a> {
             exporting: false,
             clause: "SELECT clause",
             identifiers_as_strings: false,
-            outlined: false,
             expanding: Vec::new(),
             materialized: Vec::new(),
             recursing: Vec::new(),
@@ -749,8 +654,12 @@ impl<'a> Binder<'a> {
         }
     }
 
-    pub(crate) fn catalog(&self) -> &'a brew_catalog::NameResolver<'a> {
-        self.catalog
+    pub(crate) fn search_path(&self) -> &'a brew_catalog::SearchPath {
+        self.context.search_path()
+    }
+
+    pub(crate) fn catalog(&self) -> &'a Catalog {
+        self.context.bind.catalog
     }
 
     /// When this statement started, in microseconds since the epoch.
@@ -760,14 +669,15 @@ impl<'a> Binder<'a> {
     /// in the `stability` column of `duckdb_functions()`, where every one of these is
     /// `CONSISTENT_WITHIN_QUERY`. A query that never asks never reads the clock.
     pub(crate) fn instant(&mut self) -> i64 {
-        let begun = self.session.begun().or(self.session.statement_start());
+        let begun =
+            self.context.bind.session.begun().or(self.context.bind.session.statement_start());
         *self.started.get_or_insert_with(|| begun.unwrap_or_else(crate::bind::context::micros_now))
     }
 
     /// Notes, for a statement that is being described, that it calls a function whose answer is
     /// settled once per transaction. See [`crate::bind::Described::per_transaction`].
     pub(crate) fn read_per_transaction(&self) {
-        if let Some(placeholders) = self.parameters.placeholders() {
+        if let Some(placeholders) = self.context.parameters.placeholders() {
             placeholders.read_per_transaction();
         }
     }
@@ -880,7 +790,7 @@ impl<'a> Binder<'a> {
 
     // ---------------------------------------------------------------- queries
 
-    pub(crate) fn bind_query(
+    pub(crate) fn bind_query_node(
         &mut self,
         ast: &Ast,
         query: ast::QueryRef,
@@ -974,7 +884,7 @@ impl<'a> Binder<'a> {
                 bound?;
                 continue;
             }
-            let (_, mut scope) = self.bind_query(ast, defined.query)?;
+            let (_, mut scope) = self.bind_query_node(ast, defined.query)?;
             let name = ast.string(defined.name);
             self.declare_columns(ast, defined.columns, name, Some(defined.span), &mut scope)?;
         }
@@ -1033,7 +943,7 @@ impl<'a> Binder<'a> {
         let (node, mut scope) = if held.dml.is_some() {
             self.bind_written(index, &name)?
         } else {
-            self.bind_query(ast, held.query)?
+            self.bind_query_node(ast, held.query)?
         };
         self.declare_columns(ast, held.columns, &name, ast.defined_at(index), &mut scope)?;
         let table = self.fresh_index();
@@ -1071,7 +981,7 @@ impl<'a> Binder<'a> {
     /// handed in with the parameters. A plan wanted without running it, which is what `EXPLAIN`
     /// asks for, has no rows to read.
     fn bind_written(&mut self, index: u32, name: &str) -> Result<(NodeRef, Scope)> {
-        let Some(written) = self.parameters.written(index) else {
+        let Some(written) = self.context.parameters.written(index) else {
             return Err(Error::not_implemented(
                 "a data-modifying WITH definition in a statement that does not run it",
             ));
@@ -1155,7 +1065,7 @@ impl<'a> Binder<'a> {
             Some(cycle) => Some(self.cycle_mark(ast, &cycle)?),
             None => None,
         };
-        let (anchor, mut scope) = self.bind_query(ast, left)?;
+        let (anchor, mut scope) = self.bind_query_node(ast, left)?;
         self.declare_columns(ast, held.columns, &name, ast.defined_at(index), &mut scope)?;
         let fields = scope.fields();
         let width = fields.len();
@@ -1209,7 +1119,7 @@ impl<'a> Binder<'a> {
             self.passing = Some(self.passing(ast, index, (left, right), width, added)?);
         }
         self.recursing.push(index);
-        let bound = self.bind_query(ast, right);
+        let bound = self.bind_query_node(ast, right);
         self.recursing.pop();
         let passed = self.passing.take().map_or(0, |passing| passing.len());
         let (recursive, other) = bound?;
@@ -2517,7 +2427,7 @@ impl<'a> Binder<'a> {
                     target_node.downcast_ref::<ast::ParameterExpr>()
                 {
                     // A parameter is of the type that the client declared for it, as in PostgreSQL.
-                    self.parameters.declared_type(ast.string(name)).map(Origin::typed)
+                    self.context.parameters.declared_type(ast.string(name)).map(Origin::typed)
                 } else if let Some(&ast::CastExpr { ty, .. }) =
                     target_node.downcast_ref::<ast::CastExpr>()
                 {

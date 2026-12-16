@@ -276,7 +276,7 @@ pub struct Target {
 
 /// The [`Target`] a [`Lookup`] resolved to, with the [`naming`] stamp for its namespace.
 ///
-/// [`naming`]: brew_catalog::NameResolver::naming
+/// [`naming`]: brew_catalog::Catalog::naming
 #[derive(Debug, Default)]
 pub struct Resolved(Mutex<Option<(NameStamp, Arc<Target>)>>);
 

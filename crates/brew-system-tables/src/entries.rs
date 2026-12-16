@@ -297,10 +297,11 @@ pub(crate) fn indexnames(catalog: &Catalog) -> Result<(Vec<Field>, Vec<Vec<Value
 ///
 /// If the plan asks for a column this table does not have.
 pub(crate) fn dependencies(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut pairs = BTreeMap::new();
-    let default = catalog.databases().iter().find(|held| held.name() == catalog.default_catalog());
+    let default = catalog.databases().iter().find(|held| held.name() == path.default_catalog());
     if let Some(database) = default {
         let schemas = database.schemas();
         let tables = || schemas.iter().flat_map(Schema::tables);
@@ -724,17 +725,18 @@ fn column_row(
 ///
 /// If the plan asks for a column this table does not have.
 pub(crate) fn showtables(
-    catalog: &brew_catalog::NameResolver<'_>,
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
 ) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let mut names = Vec::new();
     for database in catalog.databases() {
-        let reachable = database.name().eq_ignore_ascii_case(catalog.default_catalog())
+        let reachable = database.name().eq_ignore_ascii_case(path.default_catalog())
             || database.name().eq_ignore_ascii_case(TEMP_CATALOG);
         if !reachable {
             continue;
         }
         for schema in database.schemas() {
-            if !schema.name().eq_ignore_ascii_case(catalog.default_schema()) {
+            if !schema.name().eq_ignore_ascii_case(path.default_schema()) {
                 continue;
             }
             names.extend(schema.tables().iter().map(|table| table.name().table.clone()));

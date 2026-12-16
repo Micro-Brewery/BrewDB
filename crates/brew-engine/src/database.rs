@@ -65,6 +65,17 @@ impl Shared {
     pub(crate) fn replacement_scans(&self) -> Vec<Arc<dyn brew_functions::table::ReplacementScan>> {
         self.instance.replacement_scans.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
+    pub(crate) fn bind_context<'a>(
+        &self,
+        state: &'a DatabaseState,
+        session: &'a brew_common::Session,
+    ) -> brew_logical_planner::BindContext<'a> {
+        brew_logical_planner::BindContext::new(&state.catalog, session)
+            .with_table_resolver(state)
+            .with_functions(self.function_view())
+            .with_replacement_scans(self.replacement_scans())
+    }
+
     pub(crate) fn bind_sql_statement(
         &self,
         stmt: &dyn brew_parser::statement::SqlStatement,
@@ -72,27 +83,9 @@ impl Shared {
         parameters: &brew_logical_planner::bind::Parameters,
         session: &brew_common::Session,
     ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
-            .with_table_resolver(&state)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans());
-        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
-    }
-    pub(crate) fn bind_sql_statement_outlined(
-        &self,
-        stmt: &dyn brew_parser::statement::SqlStatement,
-        state: &DatabaseState,
-        parameters: &brew_logical_planner::bind::Parameters,
-        session: &brew_common::Session,
-    ) -> Result<brew_logical_planner::bind::Bound> {
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, session)
-            .with_table_resolver(&state)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans())
-            .with_outlined(true);
-        brew_logical_planner::bind::StatementBinder::new(&env).bind_statement(stmt, parameters)
+        let bind = self.bind_context(state, session);
+        let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+        brew_logical_planner::Binder::bind(&ctx, stmt)
     }
 
     /// A handle on a new database, speaking for its first connection.
@@ -251,11 +244,13 @@ impl Database {
     ) -> Result<brew_expr::function::FunctionId> {
         let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
-        let names = snapshot.names(&state.catalog);
-        if std::iter::once(&descriptor.name)
-            .chain(&descriptor.aliases)
-            .any(|name| brew_logical_planner::bind::registration_name_conflict(name, &names))
-        {
+        if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
+            brew_logical_planner::bind::registration_name_conflict(
+                name,
+                &state.catalog,
+                snapshot.search(),
+            )
+        }) {
             return Err(brew_common::Error::binder(
                 "user registration conflicts with a builtin function name",
             ));
@@ -283,10 +278,11 @@ impl Database {
         // Keep the extension alive until both guards drop. On a name conflict its
         // destructor may call back into the database to inspect other functions.
         let registration = brew_functions::table::TableRegistration::new(Arc::clone(&function))?;
+        let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
-                || state.catalog.resolve_macro(&[name], Some(true)).is_some()
+                || state.catalog.resolve_macro(snapshot.search(), &[name], Some(true)).is_some()
             {
                 return Err(brew_common::Error::binder(format!(
                     "table function registration conflict for {name}"

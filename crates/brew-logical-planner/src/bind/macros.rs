@@ -21,12 +21,10 @@
 
 use std::cell::Cell;
 
-use crate::bind::host::{
-    parse_sql as parse_ast, parse_sql_with_case as parse_ast_with_case, tokenize_sql as tokenize,
-};
+use crate::bind::host::parse_sql as parse_ast;
 use crate::plan::{ExprRef, NodeRef};
-use brew_catalog::{NameResolver, Overload, Parameter, QualifiedName};
-use brew_common::{Error, LogicalType, Result, Session, Value};
+use brew_catalog::{Catalog, Overload, Parameter, QualifiedName};
+use brew_common::{Error, LogicalType, Result, Value};
 use brew_parser::NONE;
 use brew_parser::dialect::LexKind as Kind;
 use brew_parser::{Ast, ast, deparse, quoted};
@@ -34,9 +32,8 @@ use brew_parser::{Ast, ast, deparse, quoted};
 use brew_functions::{FunctionKind, kind_of};
 
 use crate::bind::binder::{Binder, WindowCall};
-use crate::bind::parameters::Parameters;
 use crate::bind::scope::Scope;
-use crate::bind::statement::{Bound, MacroChange};
+use crate::bind::statement::{Bound, MacroChange, StatementContext};
 
 /// One overload of a built-in macro, as `duckdb_functions()` lists it.
 struct Macro {
@@ -307,7 +304,7 @@ impl Binder<'_> {
         self.keep_statement(ast);
         let texts: Vec<String> =
             arguments.iter().map(|&argument| deparse::expression(ast, argument)).collect();
-        let text = substitute(chosen.body, chosen.parameters, &texts)?;
+        let text = substitute(self.context.bind.dialect(), chosen.body, chosen.parameters, &texts)?;
         self.bind_macro_body(chosen.name, &text, scope).map(Some)
     }
 
@@ -332,7 +329,15 @@ impl Binder<'_> {
         self.keep_statement(ast);
         let texts: Vec<String> =
             call.args.iter().map(|&argument| deparse::expression(ast, argument)).collect();
-        let text = windowed(ast, call, chosen.name, chosen.body, chosen.parameters, &texts)?;
+        let text = windowed(
+            self.context.bind.dialect(),
+            ast,
+            call,
+            chosen.name,
+            chosen.body,
+            chosen.parameters,
+            &texts,
+        )?;
         self.bind_macro_body(chosen.name, &text, scope).map(Some)
     }
 
@@ -343,8 +348,7 @@ impl Binder<'_> {
         text: &str,
         scope: &Scope,
     ) -> Result<ExprRef> {
-        let body =
-            parse_ast_with_case(&format!("SELECT {text}"), self.semantics.identifier_case())?;
+        let body = self.context.parse(&format!("SELECT {text}"))?;
         let expr = match body.statements.first() {
             Some(&ast::Statement::Query(query)) => match body.query(query).body {
                 ast::QueryBody::Select(select) => {
@@ -374,6 +378,7 @@ impl Binder<'_> {
 /// call's with `AND`. An `ORDER BY` inside the call's brackets is dropped, the way the pin drops
 /// it, and one inside the aggregate's is kept.
 fn windowed(
+    dialect: &dyn brew_parser::dialect::SqlDialect,
     ast: &Ast,
     call: &WindowCall<'_>,
     name: &str,
@@ -381,7 +386,7 @@ fn windowed(
     parameters: &[&str],
     texts: &[String],
 ) -> Result<String> {
-    let tokens = tokenize(body)?;
+    let tokens = dialect.tokenize(body)?;
     let word = |at: usize| tokens.get(at).map_or("", |token| token.text(body));
     let closing = |open: usize| {
         let mut depth = 0usize;
@@ -452,7 +457,7 @@ fn windowed(
         if word(close + 3).eq_ignore_ascii_case("WHERE") {
             condition = body[tokens[close + 3].end as usize..tokens[end].start as usize].trim();
         }
-        filters.push(format!("({})", substitute(condition, parameters, texts)?));
+        filters.push(format!("({})", substitute(dialect, condition, parameters, texts)?));
         rest = tokens[end].end as usize;
     }
     if call.filter != NONE {
@@ -467,13 +472,13 @@ fn windowed(
         && !inner.trim_start().get(..8).is_some_and(|said| said.eq_ignore_ascii_case("DISTINCT"));
     Ok(format!(
         "{}{}{}{}){} {}{}",
-        substitute(&body[..open], parameters, texts)?,
+        substitute(dialect, &body[..open], parameters, texts)?,
         if distinct { "DISTINCT " } else { "" },
-        substitute(inner, parameters, texts)?,
+        substitute(dialect, inner, parameters, texts)?,
         if call.ignore_nulls { " IGNORE NULLS" } else { "" },
         filter,
         deparse::over(ast, call.spec),
-        substitute(&body[rest..], parameters, texts)?,
+        substitute(dialect, &body[rest..], parameters, texts)?,
     ))
 }
 
@@ -502,12 +507,24 @@ fn deeper() -> Result<usize> {
     Ok(depth)
 }
 
+pub(super) fn aggregating_call(
+    catalog: &Catalog,
+    path: &brew_catalog::SearchPath,
+    ast: &Ast,
+    name: ast::Slice,
+) -> bool {
+    catalog.macros().next().is_some()
+        && catalog.aggregating_macro(path, &ast.name(name).collect::<Vec<_>>())
+}
+
 impl Binder<'_> {
     /// Whether an expression has an aggregate in it, counting a call to a user's macro whose body
     /// has one.
     pub(crate) fn aggregates(&self, ast: &Ast, expr: ast::ExprRef) -> bool {
         let catalog = self.catalog();
-        crate::bind::expr::aggregating(ast, expr, &|name| catalog.aggregating_macro(name))
+        crate::bind::expr::aggregating(ast, expr, &|name| {
+            aggregating_call(catalog, self.search_path(), ast, name)
+        })
     }
 
     /// The expansion of a call to a scalar macro a user made, or `None` if the name is not one.
@@ -526,7 +543,7 @@ impl Binder<'_> {
         scope: &Scope,
     ) -> Result<Option<ExprRef>> {
         let parts: Vec<&str> = ast.name(name).collect();
-        let Some(found) = self.catalog().resolve_macro(&parts, None) else {
+        let Some(found) = self.catalog().resolve_macro(self.search_path(), &parts, None) else {
             return Ok(None);
         };
         let called = found.name.table.clone();
@@ -571,7 +588,8 @@ impl Binder<'_> {
         scope: &Scope,
     ) -> Result<Option<ExprRef>> {
         let parts: Vec<&str> = ast.name(name).collect();
-        let Some(found) = self.catalog().resolve_macro(&parts, Some(false)) else {
+        let Some(found) = self.catalog().resolve_macro(self.search_path(), &parts, Some(false))
+        else {
             return Ok(None);
         };
         let called = found.name.table.clone();
@@ -585,7 +603,8 @@ impl Binder<'_> {
         let (body, names, texts) =
             self.overload_for(ast, &called, &overloads, positional, named, scope)?;
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let text = windowed(ast, call, &called, &body, &names, &texts)?;
+        let text =
+            windowed(self.context.bind.dialect(), ast, call, &called, &body, &names, &texts)?;
         let depth = deeper()?;
         let bound = self.bind_macro_body(&called, &text, scope);
         DEPTH.set(depth);
@@ -605,7 +624,8 @@ impl Binder<'_> {
         columns: ast::Slice,
     ) -> Result<Option<(NodeRef, Scope)>> {
         let parts: Vec<&str> = ast.name(name).collect();
-        let Some(found) = self.catalog().resolve_macro(&parts, Some(true)) else {
+        let Some(found) = self.catalog().resolve_macro(self.search_path(), &parts, Some(true))
+        else {
             return Ok(None);
         };
         let called = found.name.table.clone();
@@ -640,12 +660,12 @@ impl Binder<'_> {
         self.keep_statement(ast);
         let empty = Scope::empty();
         let text = self.expanded(ast, &called, &overloads, &positional, &named, &empty)?;
-        let parsed = parse_ast_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = self.context.parse(&text)?;
         let Some(&ast::Statement::Query(query)) = parsed.statements.first() else {
             return Err(Error::internal(format!("the body of {called}")));
         };
         let depth = deeper()?;
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         DEPTH.set(depth);
         let (node, mut scope) = bound?;
         let label = if alias == NONE { called } else { ast.string(alias).to_string() };
@@ -671,7 +691,7 @@ impl Binder<'_> {
         let (body, names, texts) =
             self.overload_for(ast, called, overloads, positional, named, scope)?;
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        substitute(&body, &names, &texts)
+        substitute(self.context.bind.dialect(), &body, &names, &texts)
     }
 
     /// The body of the overload the arguments fit best, the names of its parameters and the text
@@ -760,7 +780,9 @@ impl Binder<'_> {
         let mut fit = Fit { untyped: 0, cost: 0, texts: Vec::with_capacity(parameters.len()) };
         for (parameter, argument) in parameters.iter().zip(given) {
             let wanted = match &parameter.ty {
-                Some(ty) => Some(crate::bind::statement::read_type(self.catalog(), ty)?),
+                Some(ty) => {
+                    Some(crate::bind::statement::read_type(self.catalog(), self.search_path(), ty)?)
+                }
                 None => None,
             };
             let Some(argument) = argument else {
@@ -813,15 +835,14 @@ struct Fit {
 /// can do is not an error about the macro.
 pub(crate) fn statement(
     ast: &Ast,
-    catalog: &NameResolver<'_>,
-    given: &Parameters,
-    session: &Session,
+    ctx: &StatementContext<'_>,
     index: ast::MacroRef,
 ) -> Result<Bound> {
+    let catalog = ctx.bind.catalog;
     let written = ast.macro_def(index);
     let parts: Vec<&str> = ast.name(written.name).collect();
     if written.drop {
-        let found = catalog.resolve_macro(&parts, written.table);
+        let found = catalog.resolve_macro(ctx.search_path(), &parts, written.table);
         if found.is_none() && !written.quiet {
             return Err(Error::catalog(format!(
                 "{} with name {} does not exist!",
@@ -840,7 +861,7 @@ pub(crate) fn statement(
     let name = if written.temporary {
         catalog.resolve_for_create_temporary(&parts)?
     } else {
-        catalog.resolve_for_create(&parts)?
+        catalog.resolve_for_create(ctx.search_path(), &parts)?
     };
     let typed = written
         .overloads
@@ -860,10 +881,10 @@ pub(crate) fn statement(
         for (name, ty, default) in &overload.parameters {
             let ty = ty
                 .as_deref()
-                .map(|ty| crate::bind::statement::read_type(catalog, ty))
+                .map(|ty| crate::bind::statement::read_type(catalog, ctx.search_path(), ty))
                 .transpose()?;
             if let Some(default) = default {
-                checked_default(catalog, given, session, name, ty.as_ref(), default)?;
+                checked_default(ctx, name, ty.as_ref(), default)?;
             }
             parameters.push(Parameter {
                 name: name.clone(),
@@ -872,10 +893,10 @@ pub(crate) fn statement(
             });
         }
         let aggregating = if overload.table {
-            read_tables(catalog, given, session, &overload.body, &parameters)?;
+            read_tables(ctx, &overload.body, &parameters)?;
             false
         } else {
-            checked(catalog, given, session, &overload.body, &parameters)?
+            checked(ctx, &overload.body, &parameters)?
         };
         overloads.push(Overload { parameters, body: overload.body.clone(), aggregating });
     }
@@ -895,7 +916,7 @@ pub(crate) fn statement(
     if written.or_replace {
         let mut seen = Vec::new();
         let calls_itself =
-            overloads.iter().any(|overload| depends(catalog, &overload.body, &name, &mut seen));
+            overloads.iter().any(|overload| depends(ctx, &overload.body, &name, &mut seen));
         if calls_itself {
             return Err(Error::catalog("CREATE OR REPLACE is not allowed to depend on itself"));
         }
@@ -952,17 +973,13 @@ pub fn kept_macro(sql: &str, database: &str, aggregating: &[bool]) -> Result<bre
 /// type without being asked to, or is a whole number written out that fits in it, so `1` is a
 /// good default for a `TINYINT` and `1::INTEGER` and `64 + 63` are not.
 fn checked_default(
-    catalog: &NameResolver<'_>,
-    given: &Parameters,
-    session: &Session,
+    ctx: &StatementContext<'_>,
     name: &str,
     ty: Option<&LogicalType>,
     default: &str,
 ) -> Result<()> {
-    let parsed =
-        parse_ast_with_case(&format!("SELECT {default}"), session.semantics().identifier_case())?;
-    if let Err(error) =
-        crate::bind::statement::bind_one(&parsed, catalog, &given.uncaught(), session, false)
+    let parsed = ctx.parse(&format!("SELECT {default}"))?;
+    if let Err(error) = ctx.bind_nested(&parsed, &ctx.parameters().uncaught())
         && error.to_string().contains("Referenced column")
     {
         return Err(Error::binder(format!(
@@ -972,8 +989,8 @@ fn checked_default(
     let Some(expr) = first_target(&parsed) else {
         return Ok(());
     };
-    let uncaught = given.uncaught();
-    let mut binder = Binder::with(catalog, &uncaught, session);
+    let uncaught = ctx.parameters().uncaught();
+    let mut binder = Binder::new(&ctx.with_parameters(&uncaught));
     let Ok(bound) = binder.bind_expr(&parsed, expr, &Scope::empty()) else {
         return Ok(());
     };
@@ -1044,22 +1061,14 @@ fn first_target(parsed: &Ast) -> Option<ast::ExprRef> {
 
 /// Binds a table macro's body with a null in place of each parameter, which the pin does too, so
 /// that a body reading a table that is not there is refused when it is made.
-fn read_tables(
-    catalog: &NameResolver<'_>,
-    given: &Parameters,
-    session: &Session,
-    body: &str,
-    parameters: &[Parameter],
-) -> Result<()> {
+fn read_tables(ctx: &StatementContext<'_>, body: &str, parameters: &[Parameter]) -> Result<()> {
     let names: Vec<&str> = parameters.iter().map(|parameter| parameter.name.as_str()).collect();
     let nulls = vec!["NULL".to_string(); names.len()];
-    let text = substitute(body, &names, &nulls)?;
-    let Ok(parsed) = parse_ast_with_case(&text, session.semantics().identifier_case()) else {
+    let text = substitute(ctx.bind.dialect(), body, &names, &nulls)?;
+    let Ok(parsed) = ctx.parse(&text) else {
         return Ok(());
     };
-    let Err(error) =
-        crate::bind::statement::bind_one(&parsed, catalog, &given.uncaught(), session, false)
-    else {
+    let Err(error) = ctx.bind_nested(&parsed, &ctx.parameters().uncaught()) else {
         return Ok(());
     };
     let message = error.to_string();
@@ -1075,13 +1084,7 @@ fn read_tables(
 
 /// Binds a scalar macro's body with a null in place of each parameter, and answers whether it has
 /// an aggregate in it.
-fn checked(
-    catalog: &NameResolver<'_>,
-    given: &Parameters,
-    session: &Session,
-    body: &str,
-    parameters: &[Parameter],
-) -> Result<bool> {
+fn checked(ctx: &StatementContext<'_>, body: &str, parameters: &[Parameter]) -> Result<bool> {
     let names: Vec<&str> = parameters.iter().map(|parameter| parameter.name.as_str()).collect();
     let nulls: Vec<String> = parameters
         .iter()
@@ -1090,18 +1093,15 @@ fn checked(
             None => "NULL".to_string(),
         })
         .collect();
-    let text = substitute(body, &names, &nulls)?;
-    let parsed =
-        parse_ast_with_case(&format!("SELECT {text}"), session.semantics().identifier_case())?;
+    let text = substitute(ctx.bind.dialect(), body, &names, &nulls)?;
+    let parsed = ctx.parse(&format!("SELECT {text}"))?;
     let Some(expr) = first_target(&parsed) else {
         return Ok(false);
     };
     if parsed.is_expr::<ast::StarExpr>(expr) {
         return Err(Error::binder("STAR expression is not supported here"));
     }
-    if let Err(error) =
-        crate::bind::statement::bind_one(&parsed, catalog, &given.uncaught(), session, false)
-    {
+    if let Err(error) = ctx.bind_nested(&parsed, &ctx.parameters().uncaught()) {
         // A missing function counts only when the body names it, since `x.a.b` binds to
         // `struct_extract` over a `NULL`, which has no field to take.
         let message = error.to_string();
@@ -1125,37 +1125,30 @@ fn checked(
         for (index, name) in names.iter().enumerate() {
             let mut values = nulls.clone();
             values[index] = quoted(name);
-            let text = substitute(body, &names, &values)?;
-            if text == substitute(body, &names, &nulls)? {
+            let text = substitute(ctx.bind.dialect(), body, &names, &values)?;
+            if text == substitute(ctx.bind.dialect(), body, &names, &nulls)? {
                 continue;
             }
-            let parsed = parse_ast_with_case(
-                &format!("SELECT {text}"),
-                session.semantics().identifier_case(),
-            )?;
-            let bound = crate::bind::statement::bind_one(
-                &parsed,
-                catalog,
-                &given.uncaught(),
-                session,
-                false,
-            );
+            let parsed = ctx.parse(&format!("SELECT {text}"))?;
+            let bound = ctx.bind_nested(&parsed, &ctx.parameters().uncaught());
             if bound.is_ok() {
                 return Err(Error::binder(format!("Conflicting column names for column {name}!")));
             }
         }
     }
-    Ok(crate::bind::expr::aggregating(&parsed, expr, &|name| catalog.aggregating_macro(name)))
+    Ok(crate::bind::expr::aggregating(&parsed, expr, &|name| {
+        aggregating_call(ctx.bind.catalog, ctx.search_path(), &parsed, name)
+    }))
 }
 
 /// Whether a body calls the macro of that name, itself or through the macros it calls.
 fn depends(
-    catalog: &NameResolver<'_>,
+    ctx: &StatementContext<'_>,
     body: &str,
     name: &QualifiedName,
     seen: &mut Vec<String>,
 ) -> bool {
-    let Ok(tokens) = tokenize(body) else {
+    let Ok(tokens) = ctx.bind.dialect().tokenize(body) else {
         return false;
     };
     for (at, token) in tokens.iter().enumerate() {
@@ -1164,7 +1157,7 @@ fn depends(
         }
         let text = token.text(body);
         let word = text.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(text);
-        let Some(found) = catalog.resolve_macro(&[word], None) else {
+        let Some(found) = ctx.bind.catalog.resolve_macro(ctx.search_path(), &[word], None) else {
             continue;
         };
         if found.name == *name {
@@ -1175,7 +1168,7 @@ fn depends(
             continue;
         }
         seen.push(key);
-        if found.overloads.iter().any(|overload| depends(catalog, &overload.body, name, seen)) {
+        if found.overloads.iter().any(|overload| depends(ctx, &overload.body, name, seen)) {
             return true;
         }
     }
@@ -1187,8 +1180,13 @@ fn depends(
 /// A mention is a bare or quoted word that spells the parameter and is not a function's name or a
 /// named argument's, which rules out the `"day"` in `"day"(last_day(date))` and would rule out the
 /// `"key"` before a `:=`.
-fn substitute(body: &str, parameters: &[&str], arguments: &[String]) -> Result<String> {
-    let tokens = tokenize(body)?;
+fn substitute(
+    dialect: &dyn brew_parser::dialect::SqlDialect,
+    body: &str,
+    parameters: &[&str],
+    arguments: &[String],
+) -> Result<String> {
+    let tokens = dialect.tokenize(body)?;
     let mut out = String::with_capacity(body.len());
     let mut copied = 0;
     for (at, token) in tokens.iter().enumerate() {
@@ -1229,7 +1227,7 @@ mod tests {
     fn a_parameter_is_replaced_where_it_is_a_value_and_nowhere_else() {
         let one = |body: &str, parameters: &[&str], arguments: &[&str]| {
             let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-            substitute(body, parameters, &arguments).unwrap()
+            substitute(crate::bind::host::default_dialect(), body, parameters, &arguments).unwrap()
         };
         assert_eq!(
             one("(x - (y * floor((x / y))))", &["x", "y"], &["a", "2"]),

@@ -280,7 +280,7 @@ pub(crate) fn simple_cacheable(
     catalog: &Catalog,
     session: &Session,
 ) -> bool {
-    let catalog = brew_catalog::NameResolver::for_session(catalog, session);
+    let path = brew_catalog::SearchPath::of(session);
     const MOVING: [&str; 4] = ["now", "today", "tomorrow", "yesterday"];
     let Some(select_stmt) = stmt.downcast_ref::<SelectStatement>() else { return false };
     let ast: &Ast = &select_stmt.ast;
@@ -292,7 +292,7 @@ pub(crate) fn simple_cacheable(
         ast::Source::Table { name, .. } => {
             tables += 1;
             let parts: Vec<&str> = ast.name(name).collect();
-            catalog.resolve(&parts).is_ok_and(|name| catalog.table(&name).is_ok())
+            catalog.resolve(path, &parts).is_ok_and(|name| catalog.table(&name).is_ok())
         }
         ast::Source::Function { .. } | ast::Source::Calls { .. } | ast::Source::Pivot { .. } => {
             false
@@ -320,7 +320,7 @@ pub(crate) fn simple_cacheable(
                         .iter()
                         .any(|allowed| name.eq_ignore_ascii_case(allowed))
                 })
-                && catalog.resolve_macro(&parts, None).is_none();
+                && catalog.resolve_macro(path, &parts, None).is_none();
         }
         if expr.is::<ast::WindowExpr>()
             || expr.is::<ast::ParameterExpr>()

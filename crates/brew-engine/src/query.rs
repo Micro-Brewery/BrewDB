@@ -11,7 +11,7 @@ use brew_common::metrics::Span;
 use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_logical_planner::Plan;
 use brew_logical_planner::bind::{Bound, Parameters};
-use brew_parser::statement::SqlStatement;
+use brew_parser::statement::{SqlStatement, single_statement};
 
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
@@ -364,10 +364,7 @@ impl Shared {
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
         // does for the statements that write.
         let kept = parameters.kept();
-        let at = (
-            brew_catalog::NameResolver::for_session(&state.catalog, &session).naming(),
-            self.revision(),
-        );
+        let at = (state.catalog.naming(brew_catalog::SearchPath::of(&session)), self.revision());
         let (mut bound, bind_ns) = timed(|| {
             if let Some(plan) = kept
                 .and_then(|kept| {
@@ -378,11 +375,9 @@ impl Shared {
             {
                 return Ok(Bound::Query(plan));
             }
-            if outlined {
-                self.bind_sql_statement_outlined(stmt, &state, parameters, &session)
-            } else {
-                self.bind_sql_statement(stmt, &state, parameters, &session)
-            }
+            let bind = self.bind_context(&state, &session).with_outlined(outlined);
+            let ctx = brew_logical_planner::StatementContext::new(&bind, parameters);
+            brew_logical_planner::Binder::bind(&ctx, stmt)
         })?;
         noted.bind_ns = bind_ns;
         if mirror {
@@ -680,20 +675,10 @@ impl Shared {
         let state = self.read();
         let context = self.optimizer(&state)?;
         let session = self.session();
-        let dialect = crate::dialects::duckdb();
-        let parsed = dialect.parse_with_case(
-            sql,
-            brew_parser::dialect::ParseMode::Strict,
-            session.semantics().identifier_case(),
-        )?;
-        let resolver: &DatabaseState = &state;
-        let snapshot = self.function_view();
-        let env = brew_logical_planner::bind::BindEnv::new(&state.catalog, &session)
-            .with_table_resolver(&resolver)
-            .with_functions(snapshot)
-            .with_replacement_scans(self.replacement_scans());
-        let mut plan = brew_logical_planner::bind::StatementBinder::new(&env)
-            .bind_query(&parsed.ast, &Parameters::new())?;
+        let statements = parse_statements(&session, sql)?;
+        let stmt = single_statement(&statements)?;
+        let mut plan =
+            self.bind_sql_statement(stmt, &state, &Parameters::new(), &session)?.into_query()?;
         brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
         Ok(plan)
     }
@@ -736,24 +721,6 @@ pub(crate) fn optimized(
     let (rewrite_ns, optimize_ns) =
         timed(|| brew_logical_planner::optimizer::optimize_timed(plan, context))?;
     Ok((optimize_ns, rewrite_ns))
-}
-
-/// Parse a script in the dialect of the session. Every parse of a statement that a session runs
-/// comes through here, `08-the-dialect.md` section 8.1. A PostgreSQL session parses with the
-/// PostgreSQL grammar, which folds unquoted names itself, so the identifier case of the session
-/// is for the DuckDB grammar only.
-///
-/// The notices of the PostgreSQL grammar are dropped here. A text that the client sent is parsed
-/// by [`parse_statement`], which raises them.
-/// The values of the parameters of a statement sent with none, which are the variables of the
-/// named ones, as [`supply_parameters`] finds them.
-/// Validates that `stmts` contains exactly one [`SqlStatement`].
-pub(crate) fn single_statement(stmts: &[Box<dyn SqlStatement>]) -> Result<&dyn SqlStatement> {
-    match stmts {
-        [stmt] => Ok(stmt.as_ref()),
-        [] => Err(Error::binder("no statement to bind")),
-        _ => Err(Error::not_implemented("a script of more than one statement")),
-    }
 }
 
 /// Collects parameter placeholder names across a parsed statement batch.
@@ -814,6 +781,7 @@ pub(crate) fn supply_parameters(
     )))
 }
 
+/// Parse internal SQL with the session's dialect and identifier case, discarding notices.
 pub(crate) fn parse_statements(session: &Session, sql: &str) -> Result<Vec<Box<dyn SqlStatement>>> {
     crate::dialects::for_session(session)
         .parse_statements_with_case(

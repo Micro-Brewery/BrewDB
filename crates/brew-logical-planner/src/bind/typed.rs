@@ -145,7 +145,7 @@ impl Binder<'_> {
             _ if name.contains(['[', '(']) => {
                 Err(Error::catalog(format!("Type with name {name} does not exist!")))
             }
-            _ => crate::bind::statement::read_type(self.catalog(), name),
+            _ => crate::bind::statement::read_type(self.catalog(), self.search_path(), name),
         }
     }
 
@@ -165,7 +165,7 @@ fn parameter_type(parameter: &Parameter) -> LogicalType {
 fn read_parameter(binder: &Binder<'_>, parameter: &Parameter) -> Result<LogicalType> {
     match (&parameter.ty, &parameter.value) {
         (LogicalType::Type, Value::Varchar(text)) => {
-            crate::bind::statement::read_type(binder.catalog(), text)
+            crate::bind::statement::read_type(binder.catalog(), binder.search_path(), text)
         }
         (LogicalType::Type, Value::Null) => Ok(LogicalType::Null),
         (ty, _) => Err(Error::binder(format!("a type parameter of type {ty}"))),

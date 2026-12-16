@@ -2,15 +2,14 @@
 
 use std::sync::Arc;
 
-use brew_catalog::NameResolver;
-use brew_common::{Error, Field, LogicalType, Result, Session};
+use brew_common::{Error, Field, LogicalType, Result};
 use brew_functions::table::{TableFunctionBindContext, WriteBindArgs, WriteOption, Written};
 use brew_parser::NONE;
 use brew_parser::ast::{self, Ast};
 use brew_storage::engine::TableStorage;
 
 use crate::bind::binder::Binder;
-use crate::bind::parameters::BindingContext;
+use crate::bind::statement::StatementContext;
 use crate::plan::Plan;
 
 /// Input plan and immutable destination of a bound `COPY ... TO`.
@@ -24,7 +23,7 @@ pub struct CopyTo {
 pub(crate) fn bind_copy_to(
     ast: &Ast,
     copy: &ast::CopyTo,
-    req: &super::statement::BindRequest<'_>,
+    ctx: &StatementContext<'_>,
     schema: &[Field],
     plan: Plan,
 ) -> Result<CopyTo> {
@@ -40,16 +39,16 @@ pub(crate) fn bind_copy_to(
     if let Some((_, Some(written))) = copy.options.iter().rev().find(|(name, _)| name == "format") {
         format_name = written.trim_matches('\'').to_ascii_lowercase();
     }
-    let (_, function) = req.table_functions().resolve_format(&format_name).ok_or_else(|| {
+    let (_, function) = ctx.table_functions().resolve_format(&format_name).ok_or_else(|| {
         Error::catalog(format!("Copy Function with name {format_name} does not exist!"))
     })?;
-    let options = copy_values(ast, copy, req.catalog, req.parameters, req.session);
+    let options = copy_values(ast, copy, ctx);
     let target = function.bind_write(&WriteBindArgs {
         path: &copy.path,
         format: &format_name,
         schema,
         options: &options,
-        context: TableFunctionBindContext::new(req.session),
+        context: TableFunctionBindContext::new(ctx.bind.session),
     })?;
     Ok(CopyTo { plan, target })
 }
@@ -60,19 +59,13 @@ pub(crate) fn bind_copy_to(
 ///
 /// `FIELD_IDS` is bound with a name that is no column read as the string it spells, the way the
 /// pin binds it, and keeps the error of a value that does not bind or fold, which the pin gives.
-fn copy_values(
-    ast: &Ast,
-    copy: &ast::CopyTo,
-    catalog: &NameResolver<'_>,
-    parameters: &BindingContext<'_>,
-    session: &Session,
-) -> Vec<WriteOption> {
+fn copy_values(ast: &Ast, copy: &ast::CopyTo, ctx: &StatementContext<'_>) -> Vec<WriteOption> {
     let written = |name: &str, expr: ast::ExprRef| {
         if expr == NONE {
             return None;
         }
         let ids = name == "field_ids";
-        let mut binder = Binder::with_context(catalog, parameters, session);
+        let mut binder = Binder::new(ctx);
         binder.identifiers_as_strings = ids;
         let bound = match binder.bind_expr(ast, expr, &crate::bind::scope::Scope::empty()) {
             Ok(bound) => bound,

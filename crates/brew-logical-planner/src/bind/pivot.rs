@@ -16,7 +16,6 @@
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
-use crate::bind::host::parse_sql_with_case;
 use crate::plan::NodeRef;
 use brew_catalog::same_name;
 use brew_common::{Error, LogicalType, Result, Value};
@@ -84,12 +83,12 @@ impl Binder<'_> {
             text.push_str(&filter.join(" AND "));
         }
         self.keep_statement(ast);
-        let parsed = parse_sql_with_case(&text, self.semantics.identifier_case())?;
+        let parsed = self.context.parse(&text)?;
         let Some(&ast::Statement::Query(query)) = parsed.statements.first() else {
             return Err(Error::internal("the query a pivot stands for"));
         };
         self.pivot_sources.push((held, node, scope));
-        let bound = self.bind_query(&parsed, query);
+        let bound = self.bind_query_node(&parsed, query);
         self.pivot_sources.pop();
         let (node, mut scope) = bound?;
         scope.relabel(&label);
@@ -161,7 +160,7 @@ impl Binder<'_> {
             }
             if column.enum_name != NONE {
                 let name = ast.string(column.enum_name);
-                let ty = read_type(self.catalog(), name)?;
+                let ty = read_type(self.catalog(), self.search_path(), name)?;
                 let Some(labels) = ty.labels() else {
                     return Err(Error::binder(format!(
                         "Pivot must reference an ENUM type: \"{name}\" is of type \"{ty}\""

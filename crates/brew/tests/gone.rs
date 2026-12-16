@@ -74,7 +74,9 @@ fn both(file: &Database, memory: &Database, sql: &str) {
 }
 
 fn masked(db: &Database) -> bool {
-    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let name = db.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves")
+    });
     db.with_table_storage(&name, |storage| {
         storage.row_storage().expect("row storage").rows().gone().is_some()
     })
@@ -84,7 +86,9 @@ fn masked(db: &Database) -> bool {
 /// The sum and non-null count of `v` as the table answers them without reading its rows, which
 /// for a table with rows gone is the file's sum less the one written down with those rows.
 fn summed(db: &Database) -> Option<(i128, u64)> {
-    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let name = db.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves")
+    });
     db.with_table_storage(&name, |storage| {
         storage.row_storage().expect("row storage").rows().exact_sum(3).expect("sums")
     })
@@ -228,7 +232,9 @@ fn a_delete_that_returns_its_rows_or_is_logged_still_marks_them() {
 }
 
 fn patched(db: &Database) -> bool {
-    let name = db.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let name = db.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves")
+    });
     db.with_table_storage(&name, |storage| {
         storage.row_storage().expect("row storage").rows().gone().is_some_and(Gone::is_patched)
     })
@@ -328,7 +334,9 @@ fn an_update_beside_a_file_is_replayed_and_rolled_back() {
     // file the way the statements did, with only the columns the update set marked as set.
     let file = open(&path);
     assert!(patched(&file) && masked(&file), "replay read the table into memory");
-    let name = file.with_catalog(|catalog| catalog.resolve(&["t"]).expect("resolves"));
+    let name = file.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["t"]).expect("resolves")
+    });
     let set = file
         .with_table_storage(&name, |storage| {
             let gone = storage.row_storage().expect("row storage").rows().gone().cloned();
@@ -393,7 +401,9 @@ fn an_update_beside_a_file_keeps_to_the_table_constraints() {
 /// What holds table `k`: `"file"`, `"grown"` or `"masked"` with how many rows came since, or
 /// `"memory"`.
 fn shape(db: &Database) -> String {
-    let name = db.with_catalog(|catalog| catalog.resolve(&["k"]).expect("resolves"));
+    let name = db.with_catalog(|catalog| {
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["k"]).expect("resolves")
+    });
     db.with_table_storage(&name, |storage| {
         let rows = storage.row_storage().expect("row storage").rows();
         match (rows.appended_rows(), rows.gone()) {

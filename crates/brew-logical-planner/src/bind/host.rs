@@ -1,31 +1,19 @@
-//! Abstract bind-time environment contract ([`BindContext`]), default borrowed implementation
-//! ([`BindEnv`]), and unified [`StatementBinder`] entry point.
-//!
-//! Decouples SQL binding from concrete database/engine structs by exposing every read-only
-//! dependency of the binder layer — catalog, session, [`FunctionView`],
-//! [`SqlDialect`], and [`ScopedStatementDispatcher`] — behind one cohesive
-//! trait boundary.
+//! Catalog, session and extensions shared by SQL statements.
 
-use std::fmt::Debug;
 use std::sync::Arc;
 
-use brew_catalog::Catalog;
+use brew_catalog::{Catalog, QualifiedName};
 use brew_common::session::IdentifierCase;
-use brew_common::{Error, Result, Session};
+use brew_common::{Result, Session};
 use brew_functions::common::FunctionView;
 use brew_functions::table::ReplacementScan;
-use brew_parser::ast::{self, Ast};
-use brew_parser::dialect::{LexToken, ParseMode, SqlDialect};
-use brew_parser::statement::{ScopedStatementDispatcher, SqlStatement};
+use brew_parser::ast::Ast;
+use brew_parser::dialect::{ParseMode, SqlDialect};
+use brew_parser::statement::ScopedStatementDispatcher;
+use brew_storage::engine::TableStorage;
 
-use crate::bind::binder::Binder;
 use crate::bind::expr_dispatcher::{ExprBinderDispatcher, default_expr_dispatcher};
-use crate::bind::parameters::{BindingContext, Parameters};
-use crate::bind::statement::{
-    BindDispatchContext, BindRequest, Bound, bind_statement_with_visitor,
-    default_statement_dispatcher,
-};
-use crate::plan::Plan;
+use crate::bind::statement::{BindDispatchContext, Bound, default_statement_dispatcher};
 
 #[cfg(test)]
 fn ensure_test_defaults() {
@@ -55,102 +43,70 @@ pub(crate) fn parse_sql_with_case(sql: &str, case: IdentifierCase) -> Result<Ast
     Ok(default_dialect().parse_with_case(sql, ParseMode::Strict, case)?.ast)
 }
 
-/// Tokenizes SQL text using the active default [`SqlDialect`].
-pub(crate) fn tokenize_sql(sql: &str) -> Result<Vec<LexToken>> {
-    default_dialect().tokenize(sql)
+// Binding only borrows a table for the duration of a lookup. Keep the
+// resolver's transaction lifetime independent of short-lived SQL parameters.
+trait TableLookup: std::fmt::Debug + Send + Sync {
+    fn lookup(&self, name: &QualifiedName) -> Option<&dyn TableStorage>;
 }
 
-/// Read-only bind-time environment required by SQL name, type, and overload resolution.
-///
-/// Implementations supply read-only snapshots of catalog metadata, function and table-function
-/// registries, active session settings, SQL dialect parsing, and statement dispatch without
-/// coupling the binder to engine internals.
-pub trait BindContext: Debug + Send + Sync {
-    /// Catalog snapshot used for table, view, schema, macro, type, and sequence resolution.
-    fn catalog(&self) -> &Catalog;
-
-    /// Active session settings and language semantics.
-    fn session(&self) -> &Session;
-
-    /// Lock-free snapshot of registered expression and table functions.
-    fn functions(&self) -> FunctionView;
-
-    /// Registered replacement-scan hooks mapping unresolved table names to table functions.
-    fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
-        Vec::new()
-    }
-
-    /// SQL dialect parser used for raw SQL text, view definitions, and macro bodies.
-    fn dialect(&self) -> &dyn SqlDialect {
-        default_dialect()
-    }
-
-    /// Extensible statement dispatcher mapping open [`SqlStatement`] nodes to [`Bound`].
-    fn statement_dispatcher(&self) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
-        default_statement_dispatcher()
-    }
-
-    /// Extensible expression dispatcher mapping open [`brew_parser::ParsedExpression`] nodes
-    /// to bound expressions.
-    fn expr_dispatcher(&self) -> &ExprBinderDispatcher {
-        default_expr_dispatcher()
-    }
-
-    /// Whether Parquet scans may bind from file outlines before Cask mirrors are built.
-    fn outlined(&self) -> bool {
-        false
-    }
-
-    /// Optional bind-time lookup for a table's [`brew_storage::engine::TableStorage`] used to
-    /// attach table statistics and inspect storage capabilities (such as masked deletes).
-    fn table_storage(
-        &self,
-        _catalog: &str,
-        _schema: &str,
-        _table: &str,
-    ) -> Option<&dyn brew_storage::engine::TableStorage> {
-        None
+impl<T: std::fmt::Debug + Send + Sync> TableLookup for T
+where
+    for<'s> &'s T: brew_storage::TableResolver<'s>,
+{
+    fn lookup(&self, name: &QualifiedName) -> Option<&dyn TableStorage> {
+        brew_storage::TableResolver::resolve_table(&self, &name.catalog, &name.schema, &name.table)
+            .ok()
     }
 }
 
-/// Zero-overhead borrowed [`BindContext`] bundling a catalog, session, and optional registry,
-/// dialect, or dispatcher overrides.
+/// Reusable inputs for binding SQL against one catalog and session.
+/// Supply a function snapshot and any extensions before binding statements.
 #[derive(Debug)]
-pub struct BindEnv<'a> {
-    catalog: &'a Catalog,
-    session: &'a Session,
-    functions: FunctionView,
-    replacement_scans: Vec<Arc<dyn ReplacementScan>>,
+pub struct BindContext<'a> {
+    /// Catalog snapshot used for name resolution.
+    pub catalog: &'a Catalog,
+    /// Session semantics and effective settings.
+    pub session: &'a Session,
+    pub(super) functions: Option<FunctionView>,
+    pub(super) replacement_scans: Vec<Arc<dyn ReplacementScan>>,
     dialect: Option<&'a dyn SqlDialect>,
     dispatcher: Option<&'a ScopedStatementDispatcher<BindDispatchContext, Bound>>,
     expr_dispatcher: Option<&'a ExprBinderDispatcher>,
-    outlined: bool,
-    table_resolver: Option<&'a dyn brew_storage::TableResolver<'a>>,
+    pub(super) outlined: bool,
+    table_lookup: Option<&'a dyn TableLookup>,
 }
 
-impl<'a> BindEnv<'a> {
+impl<'a> BindContext<'a> {
     /// Creates a bind environment backed by `catalog` and `session` with built-in table functions
     /// and an empty exact-function view (call [`Self::with_functions`] to attach an instance's
     /// [`FunctionView`]).
     #[must_use]
     pub fn new(catalog: &'a Catalog, session: &'a Session) -> Self {
+        Self::with_snapshot(catalog, session, Some(super::expansion::standalone()))
+    }
+
+    pub(super) fn with_snapshot(
+        catalog: &'a Catalog,
+        session: &'a Session,
+        functions: Option<FunctionView>,
+    ) -> Self {
         Self {
             catalog,
             session,
-            functions: super::expansion::standalone(),
+            functions,
             replacement_scans: Vec::new(),
             dialect: None,
             dispatcher: None,
             expr_dispatcher: None,
             outlined: false,
-            table_resolver: None,
+            table_lookup: None,
         }
     }
 
     /// Attaches an explicit [`FunctionView`] snapshot.
     #[must_use]
     pub fn with_functions(mut self, functions: FunctionView) -> Self {
-        self.functions = functions;
+        self.functions = Some(functions);
         self
     }
 
@@ -171,7 +127,7 @@ impl<'a> BindEnv<'a> {
         self
     }
 
-    /// Overrides the statement dispatcher used to bind open [`SqlStatement`] values.
+    /// Overrides the statement dispatcher used to bind open [`brew_parser::statement::SqlStatement`] values.
     #[must_use]
     pub fn with_dispatcher(
         mut self,
@@ -198,151 +154,38 @@ impl<'a> BindEnv<'a> {
     /// Attaches a [`brew_storage::TableResolver`] for bind-time statistics and storage capability
     /// lookup.
     #[must_use]
-    pub fn with_table_resolver(
-        mut self,
-        resolver: &'a dyn brew_storage::TableResolver<'a>,
-    ) -> Self {
-        self.table_resolver = Some(resolver);
+    pub fn with_table_resolver<T: std::fmt::Debug + Send + Sync>(mut self, resolver: &'a T) -> Self
+    where
+        for<'s> &'s T: brew_storage::TableResolver<'s>,
+    {
+        self.table_lookup = Some(resolver);
         self
     }
-}
 
-impl BindContext for BindEnv<'_> {
-    fn catalog(&self) -> &Catalog {
-        self.catalog
-    }
-
-    fn session(&self) -> &Session {
-        self.session
-    }
-
-    fn functions(&self) -> FunctionView {
-        self.functions.clone()
-    }
-
-    fn replacement_scans(&self) -> Vec<Arc<dyn ReplacementScan>> {
-        self.replacement_scans.clone()
-    }
-
-    fn dialect(&self) -> &dyn SqlDialect {
-        match self.dialect {
-            Some(dialect) => dialect,
-            None => default_dialect(),
-        }
-    }
-
-    fn statement_dispatcher(&self) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
-        match self.dispatcher {
-            Some(dispatcher) => dispatcher,
-            None => default_statement_dispatcher(),
-        }
-    }
-
-    fn expr_dispatcher(&self) -> &ExprBinderDispatcher {
-        match self.expr_dispatcher {
-            Some(dispatcher) => dispatcher,
-            None => default_expr_dispatcher(),
-        }
-    }
-
-    fn outlined(&self) -> bool {
-        self.outlined
-    }
-
-    fn table_storage(
-        &self,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-    ) -> Option<&dyn brew_storage::engine::TableStorage> {
-        self.table_resolver.and_then(|resolver| resolver.resolve_table(catalog, schema, table).ok())
-    }
-}
-
-/// Unified binder facade operating strictly against a [`BindContext`].
-#[derive(Debug, Clone, Copy)]
-pub struct StatementBinder<'a> {
-    context: &'a dyn BindContext,
-}
-
-impl<'a> StatementBinder<'a> {
-    /// Creates a statement binder over `context`.
+    /// Function snapshot used by statements bound against this context.
     #[must_use]
-    pub fn new(context: &'a dyn BindContext) -> Self {
-        Self { context }
+    pub fn functions(&self) -> &FunctionView {
+        static EMPTY: std::sync::OnceLock<FunctionView> = std::sync::OnceLock::new();
+        self.functions.as_ref().unwrap_or_else(|| EMPTY.get_or_init(Default::default))
     }
 
-    /// Returns the underlying bind environment.
+    /// SQL dialect used for statements and stored expressions.
     #[must_use]
-    pub fn context(&self) -> &'a dyn BindContext {
-        self.context
+    pub fn dialect(&self) -> &'a dyn SqlDialect {
+        self.dialect.unwrap_or_else(|| default_dialect())
     }
 
-    /// Binds one open [`SqlStatement`] through the context's statement dispatcher.
-    ///
-    /// # Errors
-    ///
-    /// Returns any binding error or `NotImplemented` if no statement handler is registered.
-    pub fn bind_statement(
+    pub(super) fn statement_dispatcher(
         &self,
-        stmt: &dyn SqlStatement,
-        parameters: &Parameters,
-    ) -> Result<Bound> {
-        let context = BindingContext::new(parameters, self.context.functions())
-            .with_replacement_scans(self.context.replacement_scans())
-            .with_expr_dispatcher(self.context.expr_dispatcher())
-            .with_bind_context(Some(self.context));
-        let mut req = BindRequest {
-            catalog: &brew_catalog::NameResolver::for_session(
-                self.context.catalog(),
-                self.context.session(),
-            ),
-            parameters: &context,
-            session: self.context.session(),
-            outlined: self.context.outlined(),
-        };
-        bind_statement_with_visitor(stmt, &mut req, Some(self.context.statement_dispatcher()))
+    ) -> &ScopedStatementDispatcher<BindDispatchContext, Bound> {
+        self.dispatcher.unwrap_or_else(|| default_statement_dispatcher())
     }
 
-    /// Parses one SQL statement using the context's [`SqlDialect`] and binds it.
-    ///
-    /// # Errors
-    ///
-    /// Returns a parse error if SQL parsing fails, a binder error if the script is empty, or
-    /// `NotImplemented` if more than one statement is present.
-    pub fn bind_sql(&self, sql: &str, parameters: &Parameters) -> Result<Bound> {
-        let parsed = self.context.dialect().parse_statements(sql, ParseMode::Strict)?;
-        match parsed.statements.as_slice() {
-            [] => Err(Error::binder("no statement to bind")),
-            [only] => self.bind_statement(only.as_ref(), parameters),
-            _ => Err(Error::not_implemented("a script of more than one statement")),
-        }
+    pub(super) fn expr_dispatcher(&self) -> &'a ExprBinderDispatcher {
+        self.expr_dispatcher.unwrap_or_else(|| default_expr_dispatcher())
     }
 
-    /// Binds a single query [`Ast`] directly into a validated logical [`Plan`].
-    ///
-    /// # Errors
-    ///
-    /// Returns a binder error if `ast` is not a single query or if binding/validation fails.
-    pub fn bind_query(&self, ast: &Ast, parameters: &Parameters) -> Result<Plan> {
-        let query = match ast.statements.as_slice() {
-            [ast::Statement::Query(query)] => *query,
-            [] => return Err(Error::binder("no statement to bind")),
-            [_] => return Err(Error::not_implemented("a statement that is not a query")),
-            _ => return Err(Error::not_implemented("a script of more than one statement")),
-        };
-        let context = BindingContext::new(parameters, self.context.functions())
-            .with_replacement_scans(self.context.replacement_scans())
-            .with_expr_dispatcher(self.context.expr_dispatcher())
-            .with_bind_context(Some(self.context));
-        let names =
-            brew_catalog::NameResolver::for_session(self.context.catalog(), self.context.session());
-        let mut binder = Binder::with_context(&names, &context, self.context.session());
-        binder.outlined = self.context.outlined();
-        let (root, _) = binder.bind_query(ast, query)?;
-        let mut plan = binder.into_plan();
-        plan.set_root(root);
-        plan.validate()?;
-        Ok(plan)
+    pub(super) fn table_storage(&self, name: &QualifiedName) -> Option<&dyn TableStorage> {
+        self.table_lookup?.lookup(name)
     }
 }
