@@ -27,14 +27,14 @@ use std::sync::{Arc, OnceLock};
 use brew_common::{LogicalType, Result, Value};
 use brew_vector::{Data, Form, Live, PREFETCH_AHEAD, Selection, Validity, Vector, prefetch};
 
-use crate::common::fallback::{self, Kernel};
-use crate::common::peel::{Found, Peel, search};
-use crate::common::shape::{first, identity, nulls_of, single};
+use crate::kernels::fallback::{self, Kernel};
+use crate::kernels::peel::{Found, Peel, search};
+use crate::kernels::shape::{first, identity, nulls_of, single};
 
 /// The list of an `IN`, in the shape a loop can look a row up in.
 ///
 /// Built once when the pipeline is built, because the list is literals the user wrote and cannot
-/// change from chunk to chunk. This is the same idea as [`crate::common::prepare`] and is a separate type
+/// change from chunk to chunk. This is the same idea as [`crate::kernels::prepare`] and is a separate type
 /// only because an `IN` is not a function call by the time it reaches here.
 #[derive(Debug)]
 pub struct Members {
@@ -56,7 +56,7 @@ pub struct Members {
 
 /// The codes one list sits at in one dictionary, searched once and remembered.
 ///
-/// The same idea as [`crate::common::peel::Lookup`], which does it for a single literal, and a separate
+/// The same idea as [`crate::kernels::peel::Lookup`], which does it for a single literal, and a separate
 /// type because a list is several literals and the answer is therefore a set of codes rather than
 /// one. Short, since it is as long as the list the query wrote out.
 #[derive(Debug)]

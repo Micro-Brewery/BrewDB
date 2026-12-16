@@ -1549,7 +1549,7 @@ impl<'a> Keyed<'a> {
     pub fn keys(&self, chunk: &Chunk) -> Result<Option<Vector>> {
         match self {
             Self::Evaluated { plan, expr, schema, time_zone } => {
-                let keys = evaluate_all_in_time_zone(plan, &[*expr], schema, chunk, *time_zone)?;
+                let keys = evaluate_all_in_time_zone(*plan, &[*expr], schema, chunk, *time_zone)?;
                 Ok(keys.into_iter().next())
             }
             Self::Made => Ok(chunk.columns().first().cloned()),

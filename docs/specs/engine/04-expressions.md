@@ -2,21 +2,23 @@
 
 ## 4.1 Execution boundaries
 
-Binding produces typed expressions in the plan arena. `Schema` maps plan column bindings to chunk positions. The vectorized executor prepares expressions when it builds an operator, shares the prepared program across instances, and gives each instance its own scratch. [Schema](../../../crates/brew-exec/src/schema.rs), [prepared evaluation](../../../crates/brew-exec/src/prepared.rs)
+Binding produces typed expressions in the plan arena. `Schema` maps plan column bindings to chunk positions. The vectorized executor prepares expressions when it builds an operator, shares the prepared program across instances, and gives each instance its own scratch. [Schema](../../../crates/brew-expr/src/schema.rs), [prepared evaluation](../../../crates/brew-expr/src/executor/program.rs)
 
 ## 4.2 Prepared programs
 
-`Prepared` stores a postorder array of steps, resolved column positions, result types and prepared function recipes. Evaluation walks that array over a chunk. Constants and column references can be read directly, while computed steps retain intermediate vectors in `Scratch`. This removes repeated binding work from the batch loop. [Prepared and Scratch](../../../crates/brew-exec/src/prepared.rs)
+`ExpressionExecutor` stores a postorder array of steps, resolved column positions, result types and prepared function recipes. Evaluation walks that array over a chunk. Constants and column references can be read directly, while computed steps retain intermediate vectors in `ExpressionState`. This removes repeated binding work from the batch loop. [Prepared and Scratch](../../../crates/brew-expr/src/executor/program.rs)
 
-The general evaluator in `expr.rs` handles the plan's expression tree and supplies a correctness reference. Kernels accept typed vectors and choose the physical representation path at batch boundaries. Unsupported combinations enter general value evaluation and increment fallback counters. [General evaluator](../../../crates/brew-exec/src/expr.rs), [kernel entry points](../../../crates/brew-kernels/src/lib.rs)
+The general evaluator in `executor/eval.rs` handles the plan's expression tree and supplies a correctness reference. Kernels accept typed vectors and choose the physical representation path at batch boundaries. Unsupported combinations enter general value evaluation and increment fallback counters. [General evaluator](../../../crates/brew-expr/src/executor/eval.rs), [kernel entry points](../../../crates/brew-expr/src/kernels/mod.rs)
 
 ## 4.3 Function preparation
 
-Function recipes retain expensive query-constant setup, including regular-expression compilation, membership lookup and prepared comparisons. A dictionary input may evaluate a function on distinct values before mapping through its codes when the function and representation permit it. Function binding and runtime dispatch are separate stages. [Recipes](../../../crates/brew-kernels/src/prepare.rs), [regex kernels](../../../crates/brew-kernels/src/regexp.rs), [function catalog](../../../crates/brew-functions/src/lib.rs)
+The [execution input](../../../crates/brew-expr/src/executor/calls.rs) supplies cast, lambda and scalar entry points from the function library. Registered calls retain their bound implementations and batch checks. Internal calls use the same scalar step with a prepared implementation.
+
+Function recipes retain expensive query-constant setup, including regular-expression compilation, membership lookup and prepared comparisons. A dictionary input may evaluate a function on distinct values before mapping through its codes when the function and representation permit it. Function binding and runtime dispatch are separate stages. [Recipes](../../../crates/brew-functions/src/scalar/prepare.rs), [regex kernels](../../../crates/brew-functions/src/scalar/regexp.rs), [function catalog](../../../crates/brew-functions/src/lib.rs)
 
 ## 4.4 Selected rows
 
-Prepared predicates refine a selection and combine tests over the same input. Conjunction and disjunction respect SQL null and error behavior. `CASE` evaluates each branch over its selected rows and restricts gathered columns to the branch's dependencies. These rules matter for expressions whose unused rows would otherwise produce errors. [Prepared selections and branches](../../../crates/brew-exec/src/prepared.rs), [selection kernels](../../../crates/brew-kernels/src/select.rs)
+Prepared predicates refine a selection and combine tests over the same input. Conjunction and disjunction respect SQL null and error behavior. `CASE` evaluates each branch over its selected rows and restricts gathered columns to the branch's dependencies. These rules matter for expressions whose unused rows would otherwise produce errors. [Prepared selections and branches](../../../crates/brew-expr/src/executor/program.rs), [selection kernels](../../../crates/brew-expr/src/kernels/select.rs)
 
 ## 4.5 Predicate order
 
@@ -24,7 +26,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 
 ## 4.6 Fused arithmetic
 
-`Fused` recognizes eligible signed and decimal arithmetic chains and evaluates them in a specialized loop. This reduces passes over intermediate vectors while retaining overflow, type and null rules. The prepared evaluator uses the general path when a chain falls outside the recognized shape. [Fused evaluator](../../../crates/brew-exec/src/fused.rs), [prepared integration](../../../crates/brew-exec/src/prepared.rs)
+`Fused` recognizes eligible signed and decimal arithmetic chains and evaluates them in a specialized loop. This reduces passes over intermediate vectors while retaining overflow, type and null rules. The prepared evaluator uses the general path when a chain falls outside the recognized shape. [Fused evaluator](../../../crates/brew-expr/src/executor/fused.rs), [prepared integration](../../../crates/brew-expr/src/executor/program.rs)
 
 ## 4.7 Query compilation
 
@@ -41,4 +43,4 @@ Compilation is deferred until a pipeline starts. Compiled and interpreted functi
 
 ## 4.8 Verification
 
-Expression tests exercise prepared and general evaluation, selected branches, casts, nulls and encoded inputs. Compiler tests compare backends and forced tier transitions. SQL compatibility uses the sibling corpus described in [measurement](13-measurement.md#139-compatibility). [Prepared tests](../../../crates/brew-exec/src/prepared.rs), [compiler tests](../../../crates/brew-qc/src/tests.rs)
+Expression tests exercise prepared and general evaluation, selected branches, casts, nulls and encoded inputs. Compiler tests compare backends and forced tier transitions. SQL compatibility uses the sibling corpus described in [measurement](13-measurement.md#139-compatibility). [Prepared tests](../../../crates/brew-expr/src/executor/program.rs), [compiler tests](../../../crates/brew-qc/src/tests.rs)

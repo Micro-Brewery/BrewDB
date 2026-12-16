@@ -16,7 +16,7 @@ use brew_vector::{Chunk, VECTOR_SIZE};
 
 use crate::Schema;
 use crate::operators::common::rows;
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 
 /// The document and the path one row walks.
 type Call = (String, Option<String>);
@@ -28,7 +28,7 @@ pub(crate) struct LateralJson {
     /// directly inside it.
     tree: bool,
     /// The document and the path, read against a row of the input.
-    args: Prepared,
+    args: ExpressionExecutor,
     /// Which of the eight columns a walk produces are wanted, in the order they are, since a column
     /// nothing reads is dropped from the plan before this is built.
     picks: Vec<usize>,
@@ -44,7 +44,7 @@ pub(crate) struct LateralJson {
 /// Where one instance of the operator is in the input chunk it was given.
 #[derive(Debug)]
 pub(crate) struct Walking {
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The input chunk being walked, held while there is any of it left to answer.
     input: Option<Chunk>,
     /// Each row's document and path, or nothing where either is null.
@@ -95,7 +95,7 @@ impl LateralJson {
         Ok(Self {
             tree,
             picks,
-            args: Prepared::new(plan, exprs, input)?,
+            args: ExpressionExecutor::new(plan, exprs, input)?,
             types: schema.types(),
             schema,
             ordinality,
@@ -109,7 +109,7 @@ impl LateralJson {
     }
 
     /// The document and the path each row of `chunk` walks, or nothing where it walks nothing.
-    fn calls(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Vec<Option<Call>>> {
+    fn calls(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<Vec<Option<Call>>> {
         let mut evaluated = Vec::new();
         self.args.evaluate(chunk, scratch, &mut evaluated)?;
         let mut calls = Vec::with_capacity(chunk.len());

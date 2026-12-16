@@ -30,7 +30,7 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 `brew-pgtypes` (rank 2), PostgreSQL OID catalog, binary and text wire codecs, and type metadata.
 
-`brew-expr` (rank 2), bound expression types, the `Expression` trait (12 concrete typed expression structs in `bound/expressions/`, `BoundExpr`, `BoundExprVisitor`, `ExprVisitor`, `ExprRewriter`, with no closed `Expr` or `ExpressionClass` enum), contiguous zero-HashMap `ExpressionPool` + lazy extension pools (`ExprArena`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate and window contracts, and bound implementation handles. Depends only on `brew-common` and `brew-vector`.
+`brew-expr` (rank 2), bound expression types, the `Expression` trait (12 concrete typed expression structs in `bound/expressions/`, `BoundExpr`, `BoundExprVisitor`, `ExprVisitor`, `ExprRewriter`, with no closed `Expr` or `ExpressionClass` enum), contiguous zero-HashMap `ExpressionPool` + lazy extension pools (`ExprArena`), read access (`ExprAccess`), function identities, descriptors, signatures, scalar, aggregate and window contracts, and bound implementation handles. It owns `Schema`, `InputBindings`, the shared vector kernels, `ExpressionExecutor` and per-worker `ExpressionState`. Depends only on `brew-common` and `brew-vector`.
 
 `brew-functions` (rank 3) groups builtins under `scalar/`, `nested/`, `aggregate/`, `window/` and `table/`. The `common/` module owns shared computation, declarations, overload selection, factories and immutable `FunctionView` snapshots. The `regex/` module implements regular expression matching. The `table/` module owns relation contracts, system table metadata, series and lateral implementations, the typed `TableFunctionView` and the read-only `TableFunctionStorage` adapter.
 
@@ -38,7 +38,7 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 `brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `RowAccess`, `ColumnarSnapshot`), in-memory table storage, MVCC data structures, physical WAL segments and replay, key indexes, and column synopses.
 
-`brew-txn` (rank 3) owns the transaction manager shared by an instance and the coordinator for each connection. It manages lazy snapshots, read and write sets, conflict detection, commit, rollback and logical journal records. `State` supplies copy-on-write access to metadata and table handles. The engine derives serializable read predicates from plans and implements `ReadPredicate` for their evaluation. The transaction crate has no planner or executor dependency.
+`brew-txn` (rank 3) owns the transaction manager shared by an instance and the coordinator for each connection. It manages lazy snapshots, read and write sets, conflict detection, commit, rollback and logical journal records. `State` supplies copy-on-write access to metadata and table handles. The physical planner prepares serializable read scopes. The transaction crate replays their immutable `brew-expr` programs without depending on a planner or execution backend.
 
 **Storage engines and formats.**
 
@@ -56,7 +56,7 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 `brew-logical-planner` (rank 5), logical query compilation organized into four explicit responsibility areas: `plan/` (immutable bound logical plan IR, `OperatorArena`, `PlanAnnotations` side tables, validation, `Shape`, and textual round-trip), `operators/` (`LogicalOperator` trait, `LogicalOperatorVisitor`, and all 26 concrete logical operators in dedicated modules), `bind/` (`BindContext`, `StatementContext`, `Binder`, visitor-driven statement/expression binding with `ScopedStatementDispatcher` and `ExprBinderDispatcher` extension registries, SQL name, type, overload, and subquery binding), and `optimizer/` (unified `Pass` / `OptimizerRule` trait, extensible `OptimizerPipeline`, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
 
-`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, expression compilation with `InputBindings` (`BoundExprVisitor`), and visitor-driven `PhysicalPlanner` (`LogicalOperatorVisitor` dispatching into per-operator-family `plan_*.rs` builders, plus `PhysicalPlannerRule` extension/override hooks) shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/`, `operators/`, and `expr/`.
+`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, preparation of serializable read sets, and visitor-driven `PhysicalPlanner` (`LogicalOperatorVisitor` dispatching into per-operator-family `plan_*.rs` builders, plus `PhysicalPlannerRule` extension/override hooks) shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/` and `operators/`.
 
 **Execution backends (Rank 13 equal siblings).**
 

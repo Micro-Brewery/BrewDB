@@ -1,15 +1,5 @@
 use super::{Ordering, WINDOW, Window};
-use brew_functions::common::Connective;
-
-impl Ordering {
-    /// The order the operands are run in.
-    ///
-    /// For the tests that say the learning happened, since nothing in the engine asks a connective
-    /// what order it settled on. It runs the operands itself.
-    pub(crate) fn order(&self) -> &[usize] {
-        &self.order
-    }
-}
+use crate::kernels::Connective;
 
 /// An ordering over `costs`, with no history yet.
 fn ordering(op: Connective, costs: &[f64]) -> Ordering {

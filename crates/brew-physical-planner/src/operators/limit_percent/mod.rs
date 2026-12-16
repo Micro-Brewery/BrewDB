@@ -1,11 +1,11 @@
 //! Percentage limits.
 mod sink;
 use super::limit::edge;
-use crate::Prepared;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
 use brew_common::{Error, Result};
 use brew_expr::ExprRef;
+use brew_expr::ExpressionExecutor;
 use brew_logical_planner::{Bound, Plan, Share};
 use sink::{LimitPercentSink, Portion};
 use std::sync::Arc;
@@ -124,6 +124,6 @@ impl PhysicalOperator for LimitPercent {
 fn portion(plan: &Plan, share: Share, input: &Schema) -> Result<Portion> {
     Ok(match share {
         Share::Percent(percent) => Portion::Percent(percent),
-        Share::Read(expr) => Portion::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        Share::Read(expr) => Portion::Read(Box::new(ExpressionExecutor::one(plan, expr, input)?)),
     })
 }

@@ -45,7 +45,7 @@ use brew_vector::{Chunk, Selection};
 
 use crate::operators::Buffered;
 use crate::operators::limit::state::Edge;
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 
 /// The share while the query runs, which is the [`Edge`] of a plain limit with a fraction in it.
 #[derive(Debug)]
@@ -53,7 +53,7 @@ pub(crate) enum Portion {
     /// A share the binder worked out, already checked to be between nought and a hundred.
     Percent(f64),
     /// An expression over the input, holding the share in every row.
-    Read(Box<Prepared>),
+    Read(Box<ExpressionExecutor>),
 }
 
 /// A share of the input, held until there is an input to take a share of.
@@ -80,10 +80,10 @@ pub(crate) struct Gathered {
 
 impl Portion {
     /// Working space sized for this share, which is nothing at all unless it is read off the rows.
-    fn scratch(&self) -> Scratch {
+    fn scratch(&self) -> ExpressionState {
         match self {
             Self::Read(prepared) => prepared.scratch(),
-            Self::Percent(_) => Scratch::default(),
+            Self::Percent(_) => ExpressionState::default(),
         }
     }
 
@@ -93,7 +93,7 @@ impl Portion {
     /// count is every row. The range is checked here for a share that had to be read, because here
     /// is the first point anybody has the value. See the module documentation for the two
     /// sentences.
-    fn share(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Option<f64>> {
+    fn share(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<Option<f64>> {
         let prepared = match self {
             Self::Percent(percent) => return Ok(Some(*percent)),
             Self::Read(prepared) => prepared,

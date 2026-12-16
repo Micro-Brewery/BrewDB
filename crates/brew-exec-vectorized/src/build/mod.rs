@@ -84,6 +84,7 @@ use crate::scan::source::{
 };
 use crate::scan::system::Metadata;
 use crate::schema::Schema;
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_physical_planner::operators::AggregateBound;
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::common::key::{Digest, Key, RowMap};
@@ -95,7 +96,6 @@ use brew_physical_planner::operators::{
     link_join::{Linked, Resolve, Tested},
 };
 use brew_physical_planner::registries;
-use brew_physical_planner::{Prepared, Scratch};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -1546,7 +1546,7 @@ struct Anchored<'a> {
     rows: &'a dyn RowAccess,
     types: Vec<LogicalType>,
     stored: Vec<usize>,
-    prepared: Prepared,
+    prepared: ExpressionExecutor,
     occurrences: brew_storage::persisted::FrequencyOccurrences,
 }
 
@@ -1596,14 +1596,14 @@ impl<'a> Anchored<'a> {
         }
         let Some(occurrences) = anchored else { return Ok(None) };
         let schema = Schema::numbered(fields.to_vec(), index);
-        let Ok(prepared) = Prepared::new(plan, keys, &schema) else { return Ok(None) };
+        let Ok(prepared) = ExpressionExecutor::new(plan, keys, &schema) else { return Ok(None) };
         let types = fields.iter().map(|field| field.ty.clone()).collect();
         Ok(Some(Self { rows, types, stored, prepared, occurrences }))
     }
 
     /// Adds the rows at `ordinals` to the count of the group each of them falls in.
     fn count(&self, ordinals: &[u64], counts: &mut RowMap<u64>) -> Result<()> {
-        let mut scratch = Scratch::default();
+        let mut scratch = ExpressionState::default();
         let mut vectors = Vec::with_capacity(self.stored.len());
         for ordinals in ordinals.chunks(VECTOR_SIZE) {
             let chunk = self.rows.rows_at(&self.types, &self.stored, ordinals)?;
@@ -2889,7 +2889,7 @@ impl<'a> Building<'a, '_> {
             let schema = Schema::numbered(scanned, parent_index);
             let tests = tests
                 .iter()
-                .map(|&test| Prepared::one(plan, test, &schema))
+                .map(|&test| ExpressionExecutor::one(plan, test, &schema))
                 .collect::<Result<Vec<_>>>()?;
             Some(Tested { columns, tests })
         };

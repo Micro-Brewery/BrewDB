@@ -118,7 +118,6 @@ pub(crate) struct Under<'a> {
     pub(crate) session: &'a Session,
     pub(crate) going: Rows,
     pub(crate) planning: Planning,
-    pub(crate) track_reads: bool,
     pub(crate) optimizer: Option<&'a brew_logical_planner::optimizer::pass::Context>,
 }
 
@@ -137,14 +136,8 @@ impl<'a> Under<'a> {
             session,
             going,
             planning: Planning::default(),
-            track_reads: true,
             optimizer: None,
         }
-    }
-
-    pub(crate) fn without_reads(mut self) -> Self {
-        self.track_reads = false;
-        self
     }
 
     /// Attaches read-only optimizer pass context for `logical::Explain` operators.
@@ -402,6 +395,23 @@ pub(crate) fn run(
     cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
+    cancel.record_reads(
+        plan,
+        &state.catalog,
+        under.session,
+        brew_physical_planner::planner::ReadPurpose::Query,
+    );
+    run_recorded(sql, plan, state, cancel, under)
+}
+
+/// Execute after the read has been recorded, including a fallback from compilation.
+pub(crate) fn run_recorded(
+    sql: &str,
+    plan: &Plan,
+    state: &DatabaseState,
+    cancel: &crate::query::Query<'_>,
+    under: Under<'_>,
+) -> Result<QueryResult> {
     let first = built(plan, state, cancel, &under)?;
     finish(sql, plan, cancel, under, first)
 }
@@ -423,9 +433,6 @@ pub(crate) fn built<'a>(
     under: &Under<'a>,
 ) -> Result<Built<'a>> {
     let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
-    if under.track_reads && !is_explain(plan) {
-        cancel.note(plan, &state.catalog);
-    }
     // The budget is shared by the database and its high-water mark survives a query. Reset it to
     // what is live now before measuring this execution, otherwise a metrics document either says
     // zero forever (when nobody copies the mark) or inherits the largest earlier query. A caller
@@ -719,9 +726,6 @@ pub(crate) fn run_compiled(
 ) -> Result<QueryResult> {
     let Codegen { compiled, codegen_ns, switches } = compiled;
     let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
-    if under.track_reads {
-        cancel.note(plan, &state.catalog);
-    }
     memory.forget_peak();
     let driving = Span::start();
     let host = brew_exec_vectorized::scan_driver(plan, &state);

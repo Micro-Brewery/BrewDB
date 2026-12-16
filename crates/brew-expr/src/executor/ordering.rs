@@ -27,7 +27,7 @@
 //! rank function below is the one place that would change if a benchmark ever says otherwise, and
 //! timing would go behind it rather than beside it.
 
-use brew_functions::common::Connective;
+use crate::kernels::Connective;
 
 /// How many chunks of history an operand keeps.
 ///
@@ -167,6 +167,17 @@ impl Window {
     }
 }
 
+#[cfg(any(test, feature = "test-inspect"))]
+impl Ordering {
+    /// The order the operands are run in.
+    ///
+    /// For the tests that say the learning happened, since nothing in the engine asks a connective
+    /// what order it settled on. It runs the operands itself.
+    pub(crate) fn order(&self) -> &[usize] {
+        &self.order
+    }
+}
+
 #[cfg(test)]
-#[path = "../../tests/ordering.rs"]
+#[path = "ordering_tests.rs"]
 mod tests;

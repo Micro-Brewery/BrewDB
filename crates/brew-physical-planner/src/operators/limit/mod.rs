@@ -1,10 +1,10 @@
 //! Limit and offset, with shared boundary evaluation for ties and percentages.
 pub(super) mod state;
-use crate::Prepared;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
 use brew_common::{Error, Result};
 use brew_expr::ExprRef;
+use brew_expr::ExpressionExecutor;
 use brew_logical_planner::{Bound, Plan};
 use state::{Edge, LimitStream};
 use std::sync::Arc;
@@ -126,7 +126,7 @@ pub(super) fn edge(plan: &Plan, bound: Bound, input: &Schema) -> Result<Edge> {
     Ok(match bound {
         Bound::All => Edge::All,
         Bound::Rows(rows) => Edge::Rows(rows),
-        Bound::Read(expr) => Edge::Read(Box::new(Prepared::one(plan, expr, input)?)),
+        Bound::Read(expr) => Edge::Read(Box::new(ExpressionExecutor::one(plan, expr, input)?)),
     })
 }
 

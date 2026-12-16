@@ -69,7 +69,7 @@ use brew_storage::graph_model::{Link, NO_PARENT, Rid};
 use brew_vector::{Chunk, Data, NO_ROW, Selection, Vector};
 
 use crate::Schema;
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_pipeline::compaction_registry as compaction;
 
 /// How a link join finds the parent row of a child row.
@@ -111,7 +111,7 @@ pub(crate) struct LinkJoinStream {
     /// the join is on, and `None` for one that has to be gathered. See [`Self::taking_keys`].
     keys: Vec<Option<usize>>,
     /// The child column holding the row id, which the plan named.
-    rid: Prepared,
+    rid: ExpressionExecutor,
     /// The filters over the parent, when the plan put any between its scan and the join.
     tested: Option<Tested>,
     schema: Schema,
@@ -128,13 +128,13 @@ pub struct Tested {
     /// its type. One no test reads is a null of its type rather than a gather nobody looks at.
     pub columns: Vec<(Option<usize>, LogicalType)>,
     /// One per filter, over the parent's scan as its schema, innermost first.
-    pub tests: Vec<Prepared>,
+    pub tests: Vec<ExpressionExecutor>,
 }
 
 /// Everything one instance of a link join mutates.
 #[derive(Debug)]
 pub(crate) struct Linking {
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The parent row id of each child row in the chunk, with [`NO_ROW`] where there is none.
     ///
     /// One buffer per instance, reused per chunk, and handed to every projected parent column of
@@ -144,7 +144,7 @@ pub(crate) struct Linking {
     children: Vec<Rid>,
     parents: Vec<Rid>,
     /// One per test of a filtered parent.
-    tested: Vec<Scratch>,
+    tested: Vec<ExpressionState>,
     gauge: Gauge,
 }
 
@@ -194,7 +194,7 @@ impl LinkJoinStream {
         let types = child.types();
         let context = Context::new(SeamId::ChunkCompaction, seams).with_types(&types);
         let compaction = compaction().choose(&context)?.strategy();
-        let rid = Prepared::one(plan, rid, child)?;
+        let rid = ExpressionExecutor::one(plan, rid, child)?;
         Ok(Self {
             kind,
             by,
@@ -438,7 +438,7 @@ impl Stream for LinkJoinStream {
             children: Vec::new(),
             parents: Vec::new(),
             tested: self.tested.as_ref().map_or_else(Vec::new, |tested| {
-                tested.tests.iter().map(Prepared::scratch).collect()
+                tested.tests.iter().map(ExpressionExecutor::scratch).collect()
             }),
             gauge: Gauge::new(1),
         }
@@ -535,8 +535,8 @@ mod tests {
     use brew_vector::{Chunk, Vector};
 
     use super::{LinkJoinStream, Resolve, Tested};
-    use crate::Prepared;
     use crate::Schema;
+    use brew_expr::ExpressionExecutor;
 
     /// A parent of `rows` rows whose one column is its own row number, so that a gathered value
     /// says which parent row it came from and a wrong link shows up as a wrong number.
@@ -628,7 +628,7 @@ mod tests {
             CompareExpr { op: CompareOp::Greater, left: column, right: one },
             LogicalType::Boolean,
         );
-        let test = Prepared::one(&plan, over, &gathered_schema(true)).expect("a test");
+        let test = ExpressionExecutor::one(&plan, over, &gathered_schema(true)).expect("a test");
         operator(kind, parents, rows)
             .testing(Some(Tested {
                 columns: vec![(Some(0), LogicalType::Integer)],

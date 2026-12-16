@@ -53,7 +53,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 use brew_common::{Field, LogicalType, Value};
-use brew_exec_vectorized::{Prepared, Schema, evaluate_all};
+use brew_expr::{ExpressionExecutor, Schema, evaluate_all};
 use brew_functions::common::{Comparison, compare, fallback, selection};
 use brew_functions::scalar::dispatch::call;
 use brew_logical_planner::{Plan, Project};
@@ -943,8 +943,8 @@ fn expressions(cells: &mut Vec<Cell>) {
         let list = plan.expr_list(exprs).to_vec();
         for &rows in CHUNKS {
             let (schema, chunk) = expression_input(rows);
-            let prepared =
-                Prepared::new(&plan, &list, &schema).expect("every shape here is a resolvable one");
+            let prepared = ExpressionExecutor::new(&plan, &list, &schema)
+                .expect("every shape here is a resolvable one");
             let mut scratch = prepared.scratch();
 
             fallback::reset();
@@ -1055,9 +1055,9 @@ fn filter_shapes() -> Vec<Shape> {
 /// The filter table: a predicate evaluated whole against the same predicate threaded.
 ///
 /// Both sides are the prepared form, so what is between them is the threading and nothing else. The
-/// whole side is what [`Prepared::evaluate_one`] and [`selection`] were doing before there was a
+/// whole side is what [`ExpressionExecutor::evaluate_one`] and [`selection`] were doing before there was a
 /// threaded path: every conjunct over every row, the flag vectors combined, and the selection built
-/// from the answer. The threaded side is [`Prepared::evaluate_filter`], which runs a conjunct at a
+/// from the answer. The threaded side is [`ExpressionExecutor::evaluate_filter`], which runs a conjunct at a
 /// time over the rows the ones before it left.
 ///
 /// The two are checked against each other before either is timed, for the reason [`expressions`]
@@ -1083,8 +1083,8 @@ fn filters(cells: &mut Vec<Cell>) {
         let list = plan.expr_list(exprs).to_vec();
         for &rows in CHUNKS {
             let (schema, chunk) = filter_input(rows);
-            let prepared =
-                Prepared::new(&plan, &list, &schema).expect("every shape here is a resolvable one");
+            let prepared = ExpressionExecutor::new(&plan, &list, &schema)
+                .expect("every shape here is a resolvable one");
             let mut scratch = prepared.scratch();
 
             fallback::reset();

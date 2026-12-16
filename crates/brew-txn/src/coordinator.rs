@@ -12,7 +12,7 @@ use brew_storage::{ReadMostly, RowStorage, WriteGuard};
 use brew_vector::{Chunk, Vector};
 
 use crate::{
-    Marks, Reads, State, Transaction,
+    Marks, ReadSet, State, Transaction,
     journal::Journal,
     merge::merge,
     registry::{self, Board, Clash, Registry},
@@ -46,7 +46,7 @@ impl<S: State, F> Manager<S, F> {
             state: ReadMostly::narrow(S::bare()),
             private: AtomicBool::new(false),
             staged: Mutex::default(),
-            reads: Reads::default(),
+            reads: ReadSet::default(),
             begun: AtomicI64::new(0),
             transaction: AtomicU64::new(0),
             met: AtomicBool::new(false),
@@ -75,7 +75,7 @@ pub struct Coordinator<S, F> {
     state: ReadMostly<S>,
     private: AtomicBool,
     staged: Mutex<Option<Journal<F>>>,
-    reads: Reads,
+    reads: ReadSet,
     begun: AtomicI64,
     transaction: AtomicU64,
     met: AtomicBool,
@@ -99,7 +99,7 @@ impl<S: State, F> Coordinator<S, F> {
         if self.private.load(Ordering::Acquire) { &self.state } else { &self.manager.state }
     }
 
-    pub fn reads(&self) -> &Reads {
+    pub fn reads(&self) -> &ReadSet {
         &self.reads
     }
     pub fn begun(&self) -> i64 {
@@ -288,7 +288,7 @@ impl<S: State, F> Coordinator<S, F> {
         let taken = self.open().as_mut().and_then(|open| open.snapshot.take());
         if let Some(snapshot) = taken {
             self.discard(snapshot);
-            self.reads.begin(self.reads.noting());
+            self.reads.begin(self.reads.active());
         }
     }
 
@@ -305,7 +305,7 @@ impl<S: State, F> Coordinator<S, F> {
     fn publish(
         &self,
         mut snapshot: Snapshot<S>,
-        reads: Option<Vec<serial::Read>>,
+        reads: Option<Vec<serial::ReadSetEntry>>,
         workers: usize,
     ) -> Result<()> {
         let mine = std::mem::replace(&mut *self.state.write(), S::bare());
@@ -365,7 +365,7 @@ impl<S: State, F> Coordinator<S, F> {
     /// serializable. Called with the committed state held, so nothing commits in between.
     fn serialized(
         &self,
-        reads: Option<&[serial::Read]>,
+        reads: Option<&[serial::ReadSetEntry]>,
         snapshot: &Snapshot<S>,
         committed: &S,
     ) -> Result<()> {

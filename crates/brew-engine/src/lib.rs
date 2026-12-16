@@ -24,7 +24,6 @@ mod persistence;
 mod prepared;
 mod query;
 mod query_scope;
-mod read_predicate;
 mod recluster;
 mod result;
 mod runtime;

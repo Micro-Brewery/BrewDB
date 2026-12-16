@@ -1,14 +1,14 @@
 //! Plan/schema preparation and body evaluation for higher-order collection calls.
-//! Collection computation belongs to brew-functions-nested; this adapter owns expression bindings.
+//! Collection functions receive the bound body as a callback.
 
+use super::LambdaKind as Kind;
 use crate::Schema;
+use crate::function::LambdaFunction;
+use crate::{ColumnBinding, ExprRef, InputExpr, LambdaExpr, LambdaParamExpr, Slice};
 use brew_common::{Error, Field, LogicalType, Result};
-use brew_expr::function::LambdaFunction;
-use brew_functions::nested::lambda::Kind;
-use brew_logical_planner::{ColumnBinding, ExprRef, InputExpr, LambdaExpr, LambdaParamExpr, Slice};
 use brew_vector::{Chunk, Vector};
 pub(crate) fn lambda_call(
-    plan: &impl brew_expr::ExprAccess,
+    plan: &impl crate::ExprAccess,
     args: Slice,
 ) -> Option<(ExprRef, Vec<ExprRef>)> {
     let is_lambda = |lambda: ExprRef| plan.is_expr::<LambdaExpr>(lambda);
@@ -24,11 +24,11 @@ pub(crate) fn lambda_call(
 #[derive(Debug)]
 pub(crate) struct Lambda {
     schema: Schema,
-    implementation: brew_functions::nested::lambda::Lambda,
+    implementation: Box<dyn LambdaFunction>,
 }
 impl Lambda {
     pub(crate) fn new(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl super::ExecutionInput,
         name: &str,
         lambda: ExprRef,
         inputs: &[ExprRef],
@@ -66,13 +66,13 @@ impl Lambda {
                 captured[position] = true;
             }
         });
-        brew_expr::visit_expr(plan, body, &mut |reference| {
+        crate::visit_expr(plan, body, &mut |reference| {
             if let Some(input) = plan.expr_as::<InputExpr>(reference)
                 && let Some(flag) = captured.get_mut(input.index as usize)
             {
                 *flag = true;
             }
-            brew_expr::VisitControl::Continue
+            crate::VisitControl::Continue
         });
         plan.read_parameters(body, &mut |binding| {
             if let Some(position) = schema.position_of(binding) {
@@ -80,7 +80,7 @@ impl Lambda {
             }
         });
         let schema = Schema::concat(schema, &Schema::new(fields, bindings)?);
-        let implementation = brew_functions::nested::lambda::Lambda::new(
+        let implementation = (plan.kernels().lambda)(
             kind,
             schema.fields().iter().map(|field| field.ty.clone()).collect(),
             captured,
@@ -101,12 +101,7 @@ impl Lambda {
         self.implementation.evaluate(inputs, chunk, body)
     }
 }
-fn read_types(
-    plan: &impl brew_expr::ExprAccess,
-    expr: ExprRef,
-    table: u32,
-    types: &mut [LogicalType],
-) {
+fn read_types(plan: &impl crate::ExprAccess, expr: ExprRef, table: u32, types: &mut [LogicalType]) {
     if let Some(param) = plan.expr_as::<LambdaParamExpr>(expr)
         && param.binding.table == table
         && let Some(slot) = types.get_mut(param.binding.column as usize)

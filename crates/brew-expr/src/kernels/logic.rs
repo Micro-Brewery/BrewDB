@@ -35,23 +35,16 @@
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Buffer, Data, Form, Validity, Vector};
 
-use crate::common::fallback::{self, Kernel};
-use crate::common::shape::{identity, nulls_of};
+use crate::kernels::fallback::{self, Kernel};
+use crate::kernels::shape::{identity, nulls_of};
 
-/// Which connective.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Connective {
-    /// `AND`.
-    And,
-    /// `OR`.
-    Or,
-}
+pub use crate::ConjunctionOp as Connective;
 
 /// Combines two or more boolean vectors.
 ///
 /// The children are anything that hands back a [`Vector`] by reference, which is `&[Vector]` for a
 /// caller holding a list it built and `&[&Vector]` for one whose operands are somewhere else. The
-/// evaluator at layer twelve is the second kind: its operands are slots in a scratch array and
+/// batch evaluator uses the second form because its operands are slots in a scratch array and
 /// columns of the chunk it was handed, and a signature that demanded a `Vec<Vector>` would make it
 /// copy every column of every conjunct on every chunk to satisfy the type rather than the work.
 ///

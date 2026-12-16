@@ -3,28 +3,28 @@ pub mod arithmetic;
 pub mod batch;
 pub mod cast;
 pub mod coercion;
-pub mod compare;
+pub use brew_expr::kernels::compare;
 mod declaration;
 mod factory;
-pub mod fallback;
+pub use brew_expr::kernels::fallback;
 mod form;
 pub mod formatting;
 pub mod hash;
 pub mod interval;
 pub mod json;
-pub mod logic;
+pub use brew_expr::kernels::logic;
 pub mod map;
-pub mod membership;
+pub use brew_expr::kernels::membership;
 pub mod nested_text;
-pub mod number;
+pub use brew_expr::kernels::number;
 pub(crate) mod overload;
-pub mod peel;
-pub mod prepare;
+pub use brew_expr::kernels::peel;
+pub use brew_expr::kernels::prepare;
 mod registration;
 mod registry;
-pub mod select;
+pub use brew_expr::kernels::select;
 pub mod series;
-pub mod shape;
+pub use brew_expr::kernels::shape;
 pub mod signature;
 pub mod sort_key;
 pub mod temporal;
@@ -37,9 +37,9 @@ pub use cast::{
     row_count,
 };
 pub use compare::{
-    Bound, Comparison, compare, compare_prepared, compare_values, mask_against, mask_selection,
-    mask_within, order, order_with_nulls, rank_at, rank_within, refine, refine_prepared,
-    select_against_rank, select_prepared, select_range,
+    Bound, Comparison, compare_prepared, compare_values, mask_against, mask_selection, mask_within,
+    order, order_with_nulls, rank_at, rank_within, refine, refine_prepared, select_against_rank,
+    select_prepared, select_range,
 };
 pub use declaration::{
     Arity, DeclarationRule, FunctionDefinition, SignatureRule, function_aliases, function_names,

@@ -9,16 +9,16 @@ use brew_logical_planner::Plan;
 use brew_pipeline::{Budget, Execution};
 
 use crate::database::Shared;
-use brew_txn::Reads;
+use brew_txn::ReadSet;
 
-/// No resource ownership lives here. Reads remain the connection's; cancellation retains the
+/// No resource ownership lives here. The read set belongs to the connection; cancellation retains the
 /// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
 pub(crate) struct Query<'a> {
     pub(crate) query_id: u64,
     external_output: bool,
     output_bound: bool,
     cancel: Cancel,
-    reads: &'a Reads,
+    reads: &'a ReadSet,
     statement: i64,
     transaction: i64,
 }
@@ -99,12 +99,23 @@ impl Query<'_> {
         self.transaction
     }
 
-    pub(crate) fn reads(&self) -> &Reads {
+    pub(crate) fn reads(&self) -> &ReadSet {
         self.reads
     }
 
-    pub(crate) fn note(&self, plan: &Plan, catalog: &Catalog) {
-        crate::read_predicate::note(self.reads, plan, catalog, false);
+    pub(crate) fn record_reads(
+        &self,
+        plan: &Plan,
+        catalog: &Catalog,
+        session: &Session,
+        purpose: brew_physical_planner::planner::ReadPurpose,
+    ) {
+        if self.reads.active() {
+            for read in brew_physical_planner::planner::plan_reads(plan, catalog, session, purpose)
+            {
+                self.reads.record(read);
+            }
+        }
     }
 }
 

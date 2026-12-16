@@ -15,18 +15,18 @@
 
 use std::fmt::{self, Write};
 
-use brew_common::{Field, LogicalType, Value};
-use brew_logical_planner::{
+use crate::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
     LambdaParamExpr, WindowExpr,
 };
+use brew_common::{Field, LogicalType, Value};
 
 use crate::Schema;
 
 /// How this bound expression is written in an error message.
 #[must_use]
-pub fn written(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> String {
+pub fn written(plan: &impl crate::ExprAccess, expr: ExprRef, schema: &Schema) -> String {
     let mut out = String::new();
     // A `String` is not a writer that can fail, so the result of writing into one says nothing.
     // Dropped rather than unwrapped, because the caller is an error message and an error message is
@@ -36,7 +36,7 @@ pub fn written(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema
 }
 
 fn form<W: Write>(
-    plan: &impl brew_expr::ExprAccess,
+    plan: &impl crate::ExprAccess,
     out: &mut W,
     expr: ExprRef,
     schema: &Schema,
@@ -48,7 +48,7 @@ fn form<W: Write>(
         schema: &'a Schema,
         result: fmt::Result,
     }
-    impl<P: brew_expr::ExprAccess, W: Write> BoundExprVisitor for Formatter<'_, P, W> {
+    impl<P: crate::ExprAccess, W: Write> BoundExprVisitor for Formatter<'_, P, W> {
         fn visit_input(&mut self, node: &InputExpr) {
             self.result = match self.schema.fields().get(node.index as usize) {
                 Some(field) => self.out.write_str(&field.name),
@@ -202,10 +202,10 @@ fn form<W: Write>(
 /// comes out as `(a // 0)` and unary minus comes out as `-(a)`, brackets and all, the same as a call
 /// to a function whose name happens to be a dash.
 fn call<W: Write>(
-    plan: &impl brew_expr::ExprAccess,
+    plan: &impl crate::ExprAccess,
     out: &mut W,
     name: &str,
-    args: brew_logical_planner::Slice,
+    args: crate::Slice,
     schema: &Schema,
 ) -> fmt::Result {
     let name = match name {

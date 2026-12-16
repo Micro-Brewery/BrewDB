@@ -24,13 +24,13 @@ use brew_vector::vector::NO_ROW;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
 use crate::Schema;
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 
 /// One `unnest` of one or more lists per input row, with the input row beside every element.
 #[derive(Debug)]
 pub(crate) struct LateralUnnest {
     /// The lists, read against a row of the input.
-    args: Prepared,
+    args: ExpressionExecutor,
     /// The type of each element column, in the order of the arguments.
     elements: Vec<LogicalType>,
     /// The input's columns followed by one column per list.
@@ -53,7 +53,7 @@ struct Taken {
 /// Where one instance of the operator is in the input chunk it was given.
 #[derive(Debug)]
 pub(crate) struct Unnesting {
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The input chunk being walked, held while there is any of it left to answer.
     input: Option<Chunk>,
     /// Each argument's lists over that chunk, or nothing for an argument that is always null.
@@ -98,7 +98,7 @@ impl LateralUnnest {
         let produced = Schema::numbered(fields, index);
         let schema = Schema::concat(input, &produced);
         Ok(Self {
-            args: Prepared::new(plan, exprs, input)?,
+            args: ExpressionExecutor::new(plan, exprs, input)?,
             elements,
             schema,
             ordinality,

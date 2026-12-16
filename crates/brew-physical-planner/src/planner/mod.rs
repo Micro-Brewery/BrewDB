@@ -1,5 +1,8 @@
 //! Logical-to-physical planning rules and physical compaction policies.
 
+mod read_set;
+pub use read_set::{ReadPurpose, plan_reads};
+
 pub(crate) mod compaction_policy;
 pub(crate) mod physical_planner;
 pub(crate) mod plan_aggregate;

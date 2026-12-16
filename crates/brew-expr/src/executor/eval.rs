@@ -7,7 +7,7 @@
 //! that loop respectively. Neither of those can be checked against anything until this exists, so
 //! this exists first and stays.
 //!
-//! What runs in a pipeline is [`Prepared`](crate::Prepared), which does once per pipeline the four
+//! What runs in a pipeline is [`ExpressionExecutor`](crate::ExpressionExecutor), which does once per pipeline the four
 //! things this does once per chunk. This stays as the reference the prepared form is checked
 //! against, for the reason `docs/specs/engine/04-expressions.md` gives for keeping every slow path that
 //! a fast path replaced: a fast path with nothing to disagree with is a fast path nobody can tell
@@ -20,17 +20,17 @@
 //! first one, and the interesting bugs in a database are exactly the places where two such things
 //! disagree.
 
+use crate::kernels::{combine, compare, is_true};
 use brew_common::{Error, LogicalType, Result, SessionTimeZone, Value};
-use brew_functions::common::{cast_in_time_zone, combine, compare, is_true};
 
-use brew_logical_planner::{
+use crate::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
-    ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, Plan,
-    WindowExpr,
+    ConstantExpr, ExecutionInput, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, WindowExpr,
 };
 use brew_vector::{Chunk, Vector};
 
-use super::prepared::{attempt, comparison, connective, narrow};
+use super::program::{attempt, narrow};
 use super::written::written;
 use crate::Schema;
 
@@ -42,20 +42,25 @@ use crate::Schema;
 ///
 /// If a column reference names a binding the schema does not have, if an aggregate appears outside
 /// an aggregate operator, or anything a kernel reports.
-pub fn evaluate(plan: &Plan, expr: ExprRef, schema: &Schema, chunk: &Chunk) -> Result<Vector> {
+pub fn evaluate(
+    plan: &impl ExecutionInput,
+    expr: ExprRef,
+    schema: &Schema,
+    chunk: &Chunk,
+) -> Result<Vector> {
     evaluate_in_time_zone(plan, expr, schema, chunk, SessionTimeZone::default())
 }
 
 /// Evaluates one expression using the parsed zone of the query session.
 pub(crate) fn evaluate_in_time_zone(
-    plan: &Plan,
+    plan: &impl ExecutionInput,
     expr: ExprRef,
     schema: &Schema,
     chunk: &Chunk,
     time_zone: SessionTimeZone,
 ) -> Result<Vector> {
-    struct Evaluator<'a> {
-        plan: &'a Plan,
+    struct Evaluator<'a, P: ExecutionInput> {
+        plan: &'a P,
         expr: ExprRef,
         schema: &'a Schema,
         chunk: &'a Chunk,
@@ -63,7 +68,7 @@ pub(crate) fn evaluate_in_time_zone(
         ty: LogicalType,
         result: Option<Result<Vector>>,
     }
-    impl BoundExprVisitor for Evaluator<'_> {
+    impl<P: ExecutionInput> BoundExprVisitor for Evaluator<'_, P> {
         fn visit_input(&mut self, node: &InputExpr) {
             self.result = Some(
                 self.chunk
@@ -119,7 +124,7 @@ pub(crate) fn evaluate_in_time_zone(
                     self.chunk,
                     self.time_zone,
                 )?;
-                cast_in_time_zone(&inner, &self.ty, node.try_cast, Some(self.time_zone))
+                (self.plan.kernels().cast)(&inner, &self.ty, node.try_cast, Some(self.time_zone))
             })());
         }
         fn visit_compare(&mut self, node: &CompareExpr) {
@@ -138,7 +143,7 @@ pub(crate) fn evaluate_in_time_zone(
                     self.chunk,
                     self.time_zone,
                 )?;
-                compare(comparison(node.op), &left, &right)
+                compare(node.op, &left, &right)
             })());
         }
         fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
@@ -150,7 +155,7 @@ pub(crate) fn evaluate_in_time_zone(
                     self.chunk,
                     self.time_zone,
                 )?;
-                combine(connective(node.op), &children)
+                combine(node.op, &children)
             })());
         }
         fn visit_function(&mut self, node: &FunctionExpr) {
@@ -165,10 +170,11 @@ pub(crate) fn evaluate_in_time_zone(
                         self.time_zone,
                     )?;
                     let refs: Vec<_> = vectors.iter().collect();
-                    return function.evaluate_written(
+                    return function.evaluate_in_time_zone(
                         &refs,
                         self.chunk.len(),
                         Some(&|| written(self.plan, self.expr, self.schema)),
+                        self.time_zone,
                     );
                 }
                 if let ("try", [only]) = (self.plan.string(name), self.plan.expr_list(args)) {
@@ -178,7 +184,7 @@ pub(crate) fn evaluate_in_time_zone(
                     });
                 }
                 if let (name, [only, column]) = (self.plan.string(name), self.plan.expr_list(args))
-                    && name == brew_logical_planner::GENERATED
+                    && name == crate::GENERATED
                     && let Some(column) = self.plan.expr_as::<ConstantExpr>(*column)
                 {
                     let column = self.plan.value(column.value).as_str().unwrap_or_default();
@@ -189,7 +195,7 @@ pub(crate) fn evaluate_in_time_zone(
                         self.chunk,
                         self.time_zone,
                     )
-                    .map_err(|error| brew_logical_planner::incorrect_generated(column, error));
+                    .map_err(|error| crate::incorrect_generated(column, error));
                 }
                 if let Some((lambda, inputs)) = super::lambda::lambda_call(self.plan, args) {
                     let runner = super::lambda::Lambda::new(
@@ -223,17 +229,6 @@ pub(crate) fn evaluate_in_time_zone(
                         })
                         .map_err(|error| error.with_fallback_span(self.plan.expr_span(self.expr)));
                 }
-                // `random()`, the UUID makers and the kernels of `pg_proc` with no argument have no
-                // argument to take a row count from, so they are given the chunk's.
-                if brew_functions::scalar::dispatch::needs_rows(self.plan.string(name))
-                    && self.plan.expr_list(args).is_empty()
-                {
-                    return brew_functions::scalar::dispatch::call_rows(
-                        self.plan.string(name),
-                        &self.ty,
-                        self.chunk.len(),
-                    );
-                }
                 let args = evaluate_all_in_time_zone(
                     self.plan,
                     self.plan.expr_list(args),
@@ -244,20 +239,14 @@ pub(crate) fn evaluate_in_time_zone(
                 // The renderer runs only if a kernel asks for it, which is only on the row that divides
                 // by zero, so a chunk that computes nothing but answers pays nothing for it.
                 let name = self.plan.string(name);
-                match brew_functions::scalar::zoned::call_in_time_zone(
-                    name,
+                let args: Vec<_> = args.iter().collect();
+                super::calls::Call::Intrinsic((self.plan.kernels().scalar)(name, &[])).evaluate(
                     &args,
+                    self.chunk.len(),
                     &self.ty,
                     self.time_zone,
-                ) {
-                    Some(answer) => answer,
-                    None => brew_functions::scalar::dispatch::call(
-                        name,
-                        &args,
-                        &self.ty,
-                        Some(&|| written(self.plan, self.expr, self.schema)),
-                    ),
-                }
+                    Some(&|| written(self.plan, self.expr, self.schema)),
+                )
             })());
         }
         fn visit_aggregate(&mut self, node: &AggregateExpr) {
@@ -359,7 +348,7 @@ pub(crate) fn evaluate_in_time_zone(
 ///
 /// Anything [`evaluate`] reports, on the first expression that reports it.
 pub fn evaluate_all(
-    plan: &Plan,
+    plan: &impl ExecutionInput,
     exprs: &[ExprRef],
     schema: &Schema,
     chunk: &Chunk,
@@ -373,7 +362,7 @@ pub fn evaluate_all(
 /// # Errors
 /// Returns the first expression evaluation error.
 pub fn evaluate_all_in_time_zone(
-    plan: &Plan,
+    plan: &impl ExecutionInput,
     exprs: &[ExprRef],
     schema: &Schema,
     chunk: &Chunk,

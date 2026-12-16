@@ -61,8 +61,8 @@ fn every_file_in_the_committed_corpus_passes_body() {
     assert_eq!(summary.skipped.total(), 0, "nothing here should need a directive we do not have");
     // A corpus that silently stopped being read would pass every assertion above it, so the count
     // is pinned. Raise it when a file is added, which is the point at which somebody is looking.
-    assert_eq!(summary.files, 61, "the corpus gained or lost a file");
-    assert_eq!(summary.passed, 1329, "the corpus gained or lost a record");
+    assert_eq!(summary.files, 63, "the corpus gained or lost a file");
+    assert_eq!(summary.passed, 1397, "the corpus gained or lost a record");
 }
 
 /// The same corpus with every optimizer pass turned off, which has to answer the same.
@@ -171,14 +171,24 @@ fn the_shell_matches_the_library_on_single_connection_records_body() {
     // Pin the gap and its count so any new unsupported records fail this test.
     assert_eq!(
         summary.skipped_files,
-        vec![(
-            "conflicts.test".to_owned(),
-            Skipped::Changes {
-                what: "a record on connection con1".to_owned(),
-                gap: Gap::Harness,
-                records: 38,
-            }
-        )]
+        vec![
+            (
+                "conflicts.test".to_owned(),
+                Skipped::Changes {
+                    what: "a record on connection con1".to_owned(),
+                    gap: Gap::Harness,
+                    records: 38,
+                }
+            ),
+            (
+                "serializable_read_set.test".to_owned(),
+                Skipped::Changes {
+                    what: "a record on connection con1".to_owned(),
+                    gap: Gap::Harness,
+                    records: 53,
+                }
+            )
+        ]
     );
     // The same corpus and the same engine, so the two ways in have to agree on the count as well
     // as on the outcome. A file the shell quietly did not read would otherwise pass every

@@ -15,8 +15,8 @@
 //!
 //! # What is shared and what is not
 //!
-//! [`Prepared`] is immutable after it is built and is `Send` and `Sync`, so one of them serves every
-//! thread running a copy of the pipeline. [`Scratch`] is the per chunk working space and there is
+//! [`ExpressionExecutor`] is immutable after it is built and is `Send` and `Sync`, so one of them serves every
+//! thread running a copy of the pipeline. [`ExpressionState`] is the per chunk working space and there is
 //! one per pipeline instance. That split is not for this layer's benefit. It is the same split every
 //! operator needs at layer eight, where the scheduler runs one pipeline on as many threads as it has
 //! morsels for, and building it here means the operators above are written against it from the start
@@ -33,19 +33,19 @@
 //! `docs/specs/engine/04-expressions.md` gives: once the tree walk is gone what is left to save is pass
 //! count, and at 1024 rows the intermediate vectors are eight kilobytes and stay in L1.
 
+use super::calls::Call;
+use crate::kernels::{
+    Comparison, Connective, Found, Held, Lookup, Members, combine, compare_prepared, in_set,
+    refine_flags, refine_prepared, select_prepared, selection,
+};
+use crate::{
+    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
+    ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr,
+    LambdaParamExpr, WindowExpr,
+};
 use brew_common::stage::{self, Stage};
 use brew_common::{
     Error, ErrorCode, LogicalType, PhysicalType, Result, Session, SessionTimeZone, Span, Value,
-};
-use brew_functions::common::{
-    Comparison, Connective, Found, Held, Lookup, Members, cast_in_time_zone, combine,
-    compare_prepared, in_set, refine_flags, refine_prepared, select_prepared, selection,
-};
-use brew_functions::scalar::prepare::Recipe;
-use brew_logical_planner::{
-    AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, CompareOp,
-    ConjunctionExpr, ConjunctionOp, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
-    LambdaExpr, LambdaParamExpr, WindowExpr,
 };
 use brew_vector::{Assembly, Chunk, Selection, Vector};
 use std::collections::HashMap;
@@ -65,16 +65,16 @@ use crate::Schema;
 /// compiler here, exactly as [`Chunk`] does for the data plane.
 const _: () = {
     const fn assert_shareable<T: Send + Sync>() {}
-    assert_shareable::<Prepared>();
+    assert_shareable::<ExpressionExecutor>();
 };
 
 /// One or more bound expressions, flattened and resolved against a schema.
 ///
-/// Built once per pipeline with [`Prepared::new`] and evaluated per chunk with
-/// [`Prepared::evaluate`] or [`Prepared::evaluate_one`], each of which wants the [`Scratch`] that
-/// [`Prepared::scratch`] hands out.
+/// Built once per pipeline with [`ExpressionExecutor::new`] and evaluated per chunk with
+/// [`ExpressionExecutor::evaluate`] or [`ExpressionExecutor::evaluate_one`], each of which wants the [`ExpressionState`] that
+/// [`ExpressionExecutor::scratch`] hands out.
 #[derive(Debug)]
-pub struct Prepared {
+pub struct ExpressionExecutor {
     /// The nodes in post order, so every node's operands have already been computed when it runs.
     steps: Vec<Step>,
     /// The type each step produces, indexed the same way as `steps`.
@@ -122,7 +122,7 @@ pub struct Prepared {
     time_zone: SessionTimeZone,
 }
 
-/// How few rows the masks of [`Prepared::masked`] go on to read after, as one in this many.
+/// How few rows the masks of [`ExpressionExecutor::masked`] go on to read after, as one in this many.
 ///
 /// A mask reads a block of 64 rows whole if any row of it is left, and a packed block compared in
 /// lanes is about a hundred instructions, under two a row. The threaded walk reads only the rows
@@ -131,7 +131,7 @@ pub struct Prepared {
 /// about one row in forty, and sixty four leaves it the blocks where most rows are gone.
 const MASK_FLOOR: usize = 64;
 
-/// What one pass of [`Prepared::masked`] narrows the mask by.
+/// What one pass of [`ExpressionExecutor::masked`] narrows the mask by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Masking {
     /// The column at this place in the chunk against the literals of the operands that compare it.
@@ -142,7 +142,7 @@ enum Masking {
 
 /// One node of a flattened expression.
 ///
-/// A step refers to its operands by their index in [`Prepared::steps`], which is always smaller than
+/// A step refers to its operands by their index in [`ExpressionExecutor::steps`], which is always smaller than
 /// its own because the array is in post order.
 #[derive(Debug)]
 enum Step {
@@ -155,6 +155,7 @@ enum Step {
     Constant(Value),
     /// A cast to this step's own type.
     Cast {
+        cast: super::calls::Cast,
         /// The step being cast.
         input: usize,
         /// Whether a failed cast yields null instead of raising.
@@ -177,7 +178,7 @@ enum Step {
         /// comparison is decided by.
         held: Option<Held>,
     },
-    /// An `AND` or `OR` over a run of [`Prepared::operands`].
+    /// An `AND` or `OR` over a run of [`ExpressionExecutor::operands`].
     Conjunction {
         /// Which connective.
         op: Connective,
@@ -186,21 +187,9 @@ enum Step {
         /// How many operands it has.
         len: usize,
     },
-    /// A scalar function over a run of [`Prepared::operands`].
-    Registered {
-        function: brew_expr::function::BoundFunction,
-        written: String,
-        start: usize,
-        len: usize,
-    },
+    /// A scalar function over a run of [`ExpressionExecutor::operands`].
     Function {
-        /// The call, with the name resolved and whatever the kernel could work out from the
-        /// arguments that were literals already worked out.
-        ///
-        /// Held here so the plan is not consulted per chunk, and built here so that a regular
-        /// expression is compiled once for the query rather than once for each of the hundred
-        /// thousand chunks a pipeline over `hits` runs.
-        recipe: Recipe,
+        function: Call,
         /// How the call is written, for the one error message that quotes it.
         ///
         /// Rendered when the pipeline is built rather than when a chunk arrives, because the plan
@@ -237,7 +226,7 @@ enum Step {
         /// The `WHEN`/`THEN` pairs, in order.
         arms: Vec<PreparedArm>,
         /// The `ELSE`, if there is one. Absent means null.
-        otherwise: Option<Prepared>,
+        otherwise: Option<ExpressionExecutor>,
         /// The columns of the chunk the `ELSE` reads, see [`PreparedArm::then_reads`].
         otherwise_reads: Vec<usize>,
         /// How to answer it as codes, for the shape that can be. Absent means read the values.
@@ -247,13 +236,13 @@ enum Step {
     /// again one row at a time.
     Try {
         /// The operand.
-        inner: Box<Prepared>,
+        inner: Box<ExpressionExecutor>,
     },
     /// A generated column's value, whose operand is a prepared expression of its own so an error
     /// it raises can be told apart and named for the column.
     Generated {
         /// The operand.
-        inner: Box<Prepared>,
+        inner: Box<ExpressionExecutor>,
         /// The column, as the error names it.
         column: String,
     },
@@ -266,7 +255,7 @@ enum Step {
         /// The program.
         fused: Box<Fused>,
         /// The steps it replaced.
-        fallback: Box<Prepared>,
+        fallback: Box<ExpressionExecutor>,
     },
     /// A call to a function that takes a lambda, whose body is a prepared expression of its own.
     ///
@@ -280,7 +269,7 @@ enum Step {
         /// The layout of what the body runs over and what to do with its answers.
         runner: Box<Lambda>,
         /// The body, prepared against the runner's schema.
-        body: Box<Prepared>,
+        body: Box<ExpressionExecutor>,
     },
 }
 
@@ -288,9 +277,9 @@ enum Step {
 #[derive(Debug)]
 struct PreparedArm {
     /// The condition.
-    when: Prepared,
+    when: ExpressionExecutor,
     /// The result if the condition is true.
-    then: Prepared,
+    then: ExpressionExecutor,
     /// The columns of the chunk the condition reads, in order, which are the only ones cut down to
     /// the rows it runs over.
     when_reads: Vec<usize>,
@@ -341,14 +330,14 @@ enum Branch {
     Literal(usize),
 }
 
-/// The per chunk working space of one [`Prepared`].
+/// The per chunk working space of one [`ExpressionExecutor`].
 ///
 /// One per pipeline instance and never shared, which is the mutable half of the split the module
-/// documentation describes. It is handed back in rather than made inside [`Prepared::evaluate`] so
+/// documentation describes. It is handed back in rather than made inside [`ExpressionExecutor::evaluate`] so
 /// that the array of slots survives from one chunk to the next instead of being allocated a hundred
 /// thousand times over a scan.
 #[derive(Debug, Default)]
-pub struct Scratch {
+pub struct ExpressionState {
     /// What each step produced, or `None` for a step that produces nothing and for one that has not
     /// run yet.
     slots: Vec<Option<Vector>>,
@@ -357,11 +346,11 @@ pub struct Scratch {
     /// Empty for every step that is not a connective and for a connective a filter has not reached
     /// yet, since it is built the first time one runs and the shape it needs is not known before
     /// then. This is the mutable half of the adaptive ordering and it is here rather than in
-    /// [`Prepared`] because a prepared expression is shared by every thread running the pipeline.
+    /// [`ExpressionExecutor`] because a prepared expression is shared by every thread running the pipeline.
     orders: Vec<Option<Ordering>>,
 }
 
-impl Prepared {
+impl ExpressionExecutor {
     /// Prepares `exprs` against `schema`.
     ///
     /// # Errors
@@ -371,7 +360,7 @@ impl Prepared {
     /// data, which is why they are found here, once, rather than on some chunk in the middle of a
     /// scan.
     pub fn new(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
         schema: &Schema,
     ) -> Result<Self> {
@@ -380,7 +369,7 @@ impl Prepared {
 
     /// Prepares expressions whose caller can evaluate a shared expression graph as one unit.
     pub fn shared(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
         schema: &Schema,
     ) -> Result<Self> {
@@ -388,7 +377,7 @@ impl Prepared {
     }
 
     fn build(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
         schema: &Schema,
         share: bool,
@@ -397,7 +386,7 @@ impl Prepared {
     }
 
     fn built(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
         schema: &Schema,
         share: bool,
@@ -442,6 +431,18 @@ impl Prepared {
             match step {
                 Step::Lambda { body, .. } => body.set_time_zone(time_zone),
                 Step::Fused { fallback, .. } => fallback.set_time_zone(time_zone),
+                Step::Generated { inner, .. } | Step::Try { inner } => {
+                    inner.set_time_zone(time_zone)
+                }
+                Step::Case { arms, otherwise, .. } => {
+                    for arm in arms {
+                        arm.when.set_time_zone(time_zone);
+                        arm.then.set_time_zone(time_zone);
+                    }
+                    if let Some(otherwise) = otherwise {
+                        otherwise.set_time_zone(time_zone);
+                    }
+                }
                 _ => {}
             }
         }
@@ -481,11 +482,7 @@ impl Prepared {
         let text = |ty: &LogicalType| matches!(ty, LogicalType::Varchar | LogicalType::Blob);
         if !matches!(
             self.steps[index],
-            Step::Cast { .. }
-                | Step::Compare { .. }
-                | Step::Registered { .. }
-                | Step::Function { .. }
-                | Step::InSet { .. }
+            Step::Cast { .. } | Step::Compare { .. } | Step::Function { .. } | Step::InSet { .. }
         ) {
             return false;
         }
@@ -511,9 +508,7 @@ impl Prepared {
                 visit(*left);
                 visit(*right);
             }
-            Step::Conjunction { start, len, .. }
-            | Step::Registered { start, len, .. }
-            | Step::Function { start, len, .. } => {
+            Step::Conjunction { start, len, .. } | Step::Function { start, len, .. } => {
                 for &operand in &self.operands[*start..*start + *len] {
                     visit(operand);
                 }
@@ -525,15 +520,15 @@ impl Prepared {
     ///
     /// # Errors
     ///
-    /// Whatever [`Prepared::new`] reports.
-    pub fn one(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> Result<Self> {
+    /// Whatever [`ExpressionExecutor::new`] reports.
+    pub fn one(plan: &impl crate::ExecutionInput, expr: ExprRef, schema: &Schema) -> Result<Self> {
         Self::new(plan, &[expr], schema)
     }
 
     /// Working space sized for this expression.
     #[must_use]
-    pub fn scratch(&self) -> Scratch {
-        Scratch {
+    pub fn scratch(&self) -> ExpressionState {
+        ExpressionState {
             slots: (0..self.steps.len()).map(|_| None).collect(),
             orders: (0..self.steps.len()).map(|_| None).collect(),
         }
@@ -560,7 +555,7 @@ impl Prepared {
     /// own reading of that row is counted in.
     ///
     /// What reads it is the scan, through the weight an operator reports to the pipeline. See
-    /// [`Stream::weight`](brew_pipeline::Stream::weight).
+    /// `Stream::weight`.
     #[must_use]
     pub fn passes(&self) -> usize {
         self.steps
@@ -579,7 +574,7 @@ impl Prepared {
     pub fn evaluate(
         &self,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         out: &mut Vec<Vector>,
     ) -> Result<()> {
         self.run(chunk, scratch)?;
@@ -613,34 +608,38 @@ impl Prepared {
     pub fn evaluate_taking(
         &self,
         chunk: Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         out: &mut Vec<Vector>,
     ) -> Result<()> {
         self.run(&chunk, scratch)?;
         self.hand_over(chunk, scratch, out)
     }
 
-    /// Runs every step over `chunk` and keeps the answers in `scratch`, for
-    /// [`hand_over`](Self::hand_over) to take. A caller that wants `chunk` back when a step fails
-    /// calls the two halves of [`evaluate_taking`](Self::evaluate_taking) itself.
+    /// Run every step while keeping the input available on failure.
+    /// Call [`Projection::finish`] to transfer the output columns on success.
     ///
     /// # Errors
     ///
     /// Anything a kernel reports.
-    pub(crate) fn steps(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<()> {
-        self.run(chunk, scratch)
+    pub fn project<'a, 'b>(
+        &'a self,
+        chunk: &'b mut Chunk,
+        scratch: &'a mut ExpressionState,
+    ) -> Result<Projection<'a, 'b>> {
+        self.run(chunk, scratch)?;
+        Ok(Projection { program: self, chunk, scratch })
     }
 
     /// The second half of [`evaluate_taking`](Self::evaluate_taking), after
-    /// [`steps`](Self::steps) ran over the same chunk.
+    /// [`Self::run`] ran over the same chunk.
     ///
     /// # Errors
     ///
     /// An internal error if a root has no answer in `scratch`.
-    pub(crate) fn hand_over(
+    fn hand_over(
         &self,
         chunk: Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         out: &mut Vec<Vector>,
     ) -> Result<()> {
         let width = chunk.width();
@@ -690,7 +689,7 @@ impl Prepared {
     pub fn evaluate_one<'s>(
         &'s self,
         chunk: &'s Chunk,
-        scratch: &'s mut Scratch,
+        scratch: &'s mut ExpressionState,
     ) -> Result<&'s Vector> {
         let [root] = self.roots[..] else {
             return Err(Error::internal(format!(
@@ -745,7 +744,11 @@ impl Prepared {
     ///
     /// Anything a kernel reports, and an internal error if this was not built from exactly one
     /// expression.
-    pub fn evaluate_filter(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Selection> {
+    pub fn evaluate_filter(
+        &self,
+        chunk: &Chunk,
+        scratch: &mut ExpressionState,
+    ) -> Result<Selection> {
         let [root] = self.roots[..] else {
             return Err(Error::internal(format!(
                 "evaluate_filter over a prepared expression of {} roots",
@@ -789,7 +792,7 @@ impl Prepared {
     pub fn evaluate_settled(
         &self,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         settled: &[bool],
     ) -> Result<Selection> {
         if self.conjuncts() != Some(settled.len()) || !settled.contains(&true) {
@@ -832,7 +835,7 @@ impl Prepared {
         index: usize,
         begin: usize,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         live: Option<&Selection>,
         settled: &[bool],
     ) -> Result<Selection> {
@@ -943,7 +946,7 @@ impl Prepared {
     /// `l_shipdate >= date '1994-01-01' and l_shipdate < date '1995-01-01'` is two comparisons that
     /// each keep most of a chunk and together keep a seventh of it, so running one and then the
     /// other walks most of the chunk twice and builds a selection of most of it in between. Here it
-    /// is one pass with one test a row, see [`brew_functions::common::select_range`]. The plan does not change
+    /// is one pass with one test a row, see [`crate::kernels::select_range`]. The plan does not change
     /// and neither does the order the operands learn, since both of them are told what the pair
     /// kept. `None` when there is no such pair, when the column has a form the range has no loop
     /// for, and for steps built to be shared, whose slots a later operand may read.
@@ -955,7 +958,7 @@ impl Prepared {
         settled: &[bool],
         ranged: u128,
         chunk: &Chunk,
-        scratch: &Scratch,
+        scratch: &ExpressionState,
         live: Option<&Selection>,
     ) -> Result<Option<(usize, Selection)>> {
         if self.share {
@@ -980,8 +983,7 @@ impl Prepared {
         };
         let values = self.operand(left, chunk, &scratch.slots)?;
         let live = live.map(Selection::indices);
-        Ok(brew_functions::common::select_range(values, lower, upper, live)
-            .map(|kept| (other, kept)))
+        Ok(crate::kernels::select_range(values, lower, upper, live).map(|kept| (other, kept)))
     }
 
     /// The operands of an `AND` that compare an integer column with a literal, answered together a
@@ -990,12 +992,12 @@ impl Prepared {
     /// The operands are grouped by column, so `l_discount >= 0.05 AND l_discount <= 0.07` is one
     /// pass over the column, and the columns go in the order the connective has learned, so the one
     /// that keeps the fewest rows goes first and the ones after it skip the blocks it left empty.
-    /// See [`brew_functions::common::mask_within`] for why a mask rather than a list of rows. Once the rows
+    /// See [`crate::kernels::mask_within`] for why a mask rather than a list of rows. Once the rows
     /// left are fewer than one in [`MASK_FLOOR`] the rest are left to the threaded walk, because a
     /// block with one row in it is read whole here and a list reads only that row.
     ///
     /// A comparison of two columns of the chunk, `l_commitdate < l_receiptdate` in q12, narrows the
-    /// same mask through [`brew_functions::common::mask_against`] as a pass of its own, so q12's range and its
+    /// same mask through [`crate::kernels::mask_against`] as a pass of its own, so q12's range and its
     /// two date comparisons come out as rows once rather than three times.
     ///
     /// `None` when fewer than two passes would be made, since one is a single pass already, and for
@@ -1043,7 +1045,7 @@ impl Prepared {
             }
             let left = match *column {
                 Masking::Within(column) => {
-                    let bounds: Vec<brew_functions::common::Bound<'_>> = those
+                    let bounds: Vec<crate::kernels::Bound<'_>> = those
                         .iter()
                         .filter_map(|&which| self.end(operands[which]).map(|(_, bound)| bound))
                         .collect();
@@ -1051,11 +1053,11 @@ impl Prepared {
                         continue;
                     }
                     let values = chunk.column(column)?;
-                    brew_functions::common::mask_within(values, &bounds, &mut words, fresh)
+                    crate::kernels::mask_within(values, &bounds, &mut words, fresh)
                 }
                 Masking::Against(op, left, right) => {
                     let (left, right) = (chunk.column(left)?, chunk.column(right)?);
-                    brew_functions::common::mask_against(op, left, right, &mut words, fresh)
+                    crate::kernels::mask_against(op, left, right, &mut words, fresh)
                 }
             };
             let Some(left) = left else { continue };
@@ -1069,11 +1071,11 @@ impl Prepared {
         if fresh {
             return Ok(None);
         }
-        Ok(Some((brew_functions::common::mask_selection(words, kept), answered)))
+        Ok(Some((crate::kernels::mask_selection(words, kept), answered)))
     }
 
     /// The comparison and the places in the chunk of the two columns an operand compares with each
-    /// other, which [`brew_functions::common::mask_against`] may take.
+    /// other, which [`crate::kernels::mask_against`] may take.
     fn pairing(&self, operand: usize) -> Option<Masking> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(one), Step::Column(other)) = (&self.steps[*left], &self.steps[*right])
@@ -1087,7 +1089,7 @@ impl Prepared {
     }
 
     /// The place in the chunk of the column an operand compares with a literal, when the comparison
-    /// is one [`brew_functions::common::mask_within`] takes.
+    /// is one [`crate::kernels::mask_within`] takes.
     fn masking(&self, operand: usize) -> Option<usize> {
         let Step::Compare { op, left, right, .. } = &self.steps[operand] else { return None };
         let (Step::Column(column), Step::Constant(value)) =
@@ -1129,10 +1131,10 @@ impl Prepared {
     }
 
     /// The column step of a comparison [`Self::bound`] accepted, and its end of the range.
-    fn end(&self, operand: usize) -> Option<(usize, brew_functions::common::Bound<'_>)> {
+    fn end(&self, operand: usize) -> Option<(usize, crate::kernels::Bound<'_>)> {
         let Step::Compare { op, left, right, held } = &self.steps[operand] else { return None };
         let Step::Constant(value) = &self.steps[*right] else { return None };
-        Some((*left, brew_functions::common::Bound { op: *op, value, held: held.as_ref() }))
+        Some((*left, crate::kernels::Bound { op: *op, value, held: held.as_ref() }))
     }
 
     /// What each operand of a connective costs to run over a chunk, for the ordering to divide by.
@@ -1172,7 +1174,7 @@ impl Prepared {
             // One hash and one probe a row, whatever the list holds, which is the point of it. It
             // is dearer than a comparison and much cheaper than the chain of them it replaced.
             Step::InSet { input, .. } => 2.0 * touching(&self.types[*input]),
-            Step::Registered { start, len, .. } | Step::Function { start, len, .. } => {
+            Step::Function { start, len, .. } => {
                 let widest = self.operands[*start..*start + *len]
                     .iter()
                     .map(|&argument| touching(&self.types[argument]))
@@ -1205,7 +1207,7 @@ impl Prepared {
         index: usize,
         begin: usize,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         live: Option<&Selection>,
     ) -> Result<Selection> {
         if matches!(self.steps[index], Step::Conjunction { .. }) {
@@ -1227,14 +1229,14 @@ impl Prepared {
         &self,
         index: usize,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         live: Option<&Selection>,
     ) -> Result<Selection> {
         // Straight to the rows it keeps, and only among the ones still in play, where the list and
-        // the column allow it. See [`brew_functions::common::select_in`].
+        // the column allow it. See [`crate::kernels::select_in`].
         if let Step::InSet { input, members } = &self.steps[index] {
             let column = self.operand(*input, chunk, &scratch.slots)?;
-            if let Some(kept) = brew_functions::common::select_in(column, members, live) {
+            if let Some(kept) = crate::kernels::select_in(column, members, live) {
                 return Ok(kept);
             }
         }
@@ -1259,11 +1261,8 @@ impl Prepared {
             // Only a trusted builtin tag permits this LIKE optimization; SQL spelling alone
             // must not change the batch contract of an extension with the same name.
             let call = match &self.steps[index] {
-                Step::Registered { function, start, len, .. } => {
-                    Some((function.scalar()?.builtin_lowering(), *start, *len))
-                }
-                Step::Function { recipe, start, len, .. } => {
-                    Some((Some(recipe.name()), *start, *len))
+                Step::Function { function, start, len, .. } => {
+                    Some((function.name(), *start, *len))
                 }
                 _ => None,
             };
@@ -1276,16 +1275,13 @@ impl Prepared {
                             .collect::<Result<Vec<_>>>()?;
                         let narrowed = gathered.iter().collect::<Vec<_>>();
                         match &self.steps[index] {
-                            Step::Registered { function, written, .. } => function
-                                .evaluate_written(&narrowed, live.len(), Some(&|| written.clone())),
-                            Step::Function { recipe, written, .. } => {
-                                brew_functions::scalar::dispatch::call_prepared(
-                                    recipe,
-                                    &narrowed,
-                                    &self.types[index],
-                                    Some(&|| written.clone()),
-                                )
-                            }
+                            Step::Function { function, written, .. } => function.evaluate(
+                                &narrowed,
+                                live.len(),
+                                &self.types[index],
+                                self.time_zone,
+                                Some(&|| written.clone()),
+                            ),
                             _ => Err(Error::internal("a narrowed LIKE lost its function")),
                         }
                     })
@@ -1302,7 +1298,7 @@ impl Prepared {
     }
 
     /// Runs every step in order, filling the slots.
-    fn run(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<()> {
+    fn run(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<()> {
         scratch.slots.clear();
         scratch.slots.resize_with(self.steps.len(), || None);
         for index in 0..self.steps.len() {
@@ -1312,7 +1308,7 @@ impl Prepared {
     }
 
     /// Runs one step and empties the slot of every operand this was the last step to read.
-    fn run_step(&self, index: usize, chunk: &Chunk, scratch: &mut Scratch) -> Result<()> {
+    fn run_step(&self, index: usize, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<()> {
         let timing = self.strings[index].then(|| stage::Timing::start(Stage::Strings));
         let produced = self.step(index, chunk, &scratch.slots);
         if let Some(timing) = timing {
@@ -1340,7 +1336,7 @@ impl Prepared {
         let produced = match &self.steps[index] {
             Step::Column(_) => None,
             Step::Constant(value) => Some(Vector::constant(ty.clone(), value.clone(), chunk.len())),
-            Step::Cast { input, try_cast } => Some(cast_in_time_zone(
+            Step::Cast { input, try_cast, cast } => Some(cast(
                 self.operand(*input, chunk, slots)?,
                 ty,
                 *try_cast,
@@ -1359,33 +1355,15 @@ impl Prepared {
                     })?,
                 )
             }
-            Step::Registered { function, written, start, len } => {
+            Step::Function { function, written, start, len } => {
                 Some(self.with_operands(*start, *len, chunk, slots, |args| {
-                    function.evaluate_written(args, chunk.len(), Some(&|| written.clone()))
-                })?)
-            }
-            // The calls with no argument to take a row count from, so they are given the chunk's.
-            Step::Function { recipe, len: 0, .. }
-                if brew_functions::scalar::dispatch::needs_rows(recipe.name()) =>
-            {
-                Some(brew_functions::scalar::dispatch::call_rows(recipe.name(), ty, chunk.len())?)
-            }
-            Step::Function { recipe, written, start, len } => {
-                Some(self.with_operands(*start, *len, chunk, slots, |args| {
-                    match brew_functions::scalar::zoned::call_in_time_zone(
-                        recipe.name(),
+                    function.evaluate(
                         args,
+                        chunk.len(),
                         ty,
                         self.time_zone,
-                    ) {
-                        Some(answer) => answer,
-                        None => brew_functions::scalar::dispatch::call_prepared(
-                            recipe,
-                            args,
-                            ty,
-                            Some(&|| written.clone()),
-                        ),
-                    }
+                        Some(&|| written.clone()),
+                    )
                 })?)
             }
             Step::InSet { input, members } => {
@@ -1406,7 +1384,7 @@ impl Prepared {
                 inner
                     .evaluate_one(chunk, &mut inner.scratch())
                     .cloned()
-                    .map_err(|error| brew_logical_planner::incorrect_generated(column, error))?,
+                    .map_err(|error| crate::incorrect_generated(column, error))?,
             ),
             Step::Fused { fused, fallback } => Some(match fused.run(chunk) {
                 Some(answer) => answer,
@@ -1510,7 +1488,7 @@ impl Prepared {
         &self,
         chunk: &Chunk,
         arms: &[PreparedArm],
-        otherwise: Option<(&Prepared, &[usize])>,
+        otherwise: Option<(&ExpressionExecutor, &[usize])>,
         blend: Option<&Blend>,
         ty: &LogicalType,
     ) -> Result<Vector> {
@@ -1604,7 +1582,7 @@ impl Prepared {
     /// Flattens one expression, appending its steps and returning the index of its last one.
     fn push(
         &mut self,
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         expr: ExprRef,
         schema: &Schema,
     ) -> Result<usize> {
@@ -1624,7 +1602,10 @@ impl Prepared {
         if let Some((stamp, count)) = stamped_seconds(plan, expr) {
             let (start, len) = self.push_list(plan, &[stamp, count], schema)?;
             let step = Step::Function {
-                recipe: Recipe::new("__brew_stamp_seconds", &self.literals(start, len)),
+                function: Call::Intrinsic((plan.kernels().scalar)(
+                    "__brew_stamp_seconds",
+                    &self.literals(start, len),
+                )),
                 written: written(plan, expr, schema),
                 start,
                 len,
@@ -1634,7 +1615,7 @@ impl Prepared {
         if let Some((call, one, other)) = widened(plan, expr) {
             let (start, len) = self.push_list(plan, &[one, other], schema)?;
             let step = Step::Function {
-                recipe: Recipe::plain(call),
+                function: Call::Intrinsic((plan.kernels().scalar)(call, &[])),
                 written: written(plan, expr, schema),
                 start,
                 len,
@@ -1642,14 +1623,14 @@ impl Prepared {
             return Ok(self.place(plan, expr, step, ty));
         }
         struct StepBuilder<'a, P> {
-            prepared: &'a mut Prepared,
+            prepared: &'a mut ExpressionExecutor,
             plan: &'a P,
             expr: ExprRef,
             schema: &'a Schema,
             ty: &'a LogicalType,
             result: Option<Result<Step>>,
         }
-        impl<P: brew_expr::ExprAccess> BoundExprVisitor for StepBuilder<'_, P> {
+        impl<P: crate::ExecutionInput> BoundExprVisitor for StepBuilder<'_, P> {
             fn visit_input(&mut self, node: &InputExpr) {
                 let position = node.index as usize;
                 self.result = Some(
@@ -1682,6 +1663,7 @@ impl Prepared {
             fn visit_cast(&mut self, node: &CastExpr) {
                 self.result = Some((|| {
                     Ok(Step::Cast {
+                        cast: self.plan.kernels().cast,
                         input: self.prepared.push(self.plan, node.input, self.schema)?,
                         try_cast: node.try_cast,
                     })
@@ -1692,7 +1674,7 @@ impl Prepared {
                     let left = self.prepared.push(self.plan, node.left, self.schema)?;
                     let right = self.prepared.push(self.plan, node.right, self.schema)?;
                     Ok(Step::Compare {
-                        op: comparison(node.op),
+                        op: node.op,
                         left,
                         right,
                         held: self.prepared.held(left, right),
@@ -1702,17 +1684,12 @@ impl Prepared {
             fn visit_conjunction(&mut self, node: &ConjunctionExpr) {
                 self.result = Some((|| {
                     let list = self.plan.expr_list(node.children).to_vec();
-                    match self.prepared.membership(
-                        self.plan,
-                        connective(node.op),
-                        &list,
-                        self.schema,
-                    )? {
+                    match self.prepared.membership(self.plan, node.op, &list, self.schema)? {
                         Some(step) => Ok(step),
                         None => {
                             let (start, len) =
                                 self.prepared.push_list(self.plan, &list, self.schema)?;
-                            Ok(Step::Conjunction { op: connective(node.op), start, len })
+                            Ok(Step::Conjunction { op: node.op, start, len })
                         }
                     }
                 })());
@@ -1733,7 +1710,7 @@ impl Prepared {
                             &inputs,
                             self.schema,
                         )?;
-                        let body = Prepared::one(self.plan, body, runner.schema())?;
+                        let body = ExpressionExecutor::one(self.plan, body, runner.schema())?;
                         let mut steps = Vec::with_capacity(inputs.len());
                         for &input in &inputs {
                             steps.push(self.prepared.push(self.plan, input, self.schema)?);
@@ -1749,10 +1726,10 @@ impl Prepared {
                             return Err(Error::internal("a TRY without exactly one operand"));
                         };
                         return Ok(Step::Try {
-                            inner: Box::new(Prepared::one(self.plan, only, self.schema)?),
+                            inner: Box::new(ExpressionExecutor::one(self.plan, only, self.schema)?),
                         });
                     }
-                    if self.plan.string(name) == brew_logical_planner::GENERATED {
+                    if self.plan.string(name) == crate::GENERATED {
                         let [only, column] = self.plan.expr_list(args)[..] else {
                             return Err(Error::internal(
                                 "a generated column without its operand and name",
@@ -1768,22 +1745,8 @@ impl Prepared {
                             ));
                         };
                         return Ok(Step::Generated {
-                            inner: Box::new(Prepared::one(self.plan, only, self.schema)?),
+                            inner: Box::new(ExpressionExecutor::one(self.plan, only, self.schema)?),
                             column,
-                        });
-                    }
-                    if let Some(function) = self.plan.function(name) {
-                        let (start, len) = self.prepared.push_list(
-                            self.plan,
-                            self.plan.expr_list(args),
-                            self.schema,
-                        )?;
-                        let function = function.prepared(&self.prepared.literals(start, len))?;
-                        return Ok(Step::Registered {
-                            function,
-                            written: written(self.plan, self.expr, self.schema),
-                            start,
-                            len,
                         });
                     }
                     let (start, len) = self.prepared.push_list(
@@ -1791,11 +1754,16 @@ impl Prepared {
                         self.plan.expr_list(args),
                         self.schema,
                     )?;
-                    Ok(Step::Function {
-                        recipe: Recipe::new(
+                    let literals = self.prepared.literals(start, len);
+                    let function = match self.plan.function(name) {
+                        Some(f) => Call::Registered(f.prepared(&literals)?),
+                        None => Call::Intrinsic((self.plan.kernels().scalar)(
                             self.plan.string(name),
-                            &self.prepared.literals(start, len),
-                        ),
+                            &literals,
+                        )),
+                    };
+                    Ok(Step::Function {
+                        function,
                         written: written(self.plan, self.expr, self.schema),
                         start,
                         len,
@@ -1839,8 +1807,8 @@ impl Prepared {
                     let mut prepared = Vec::new();
                     for &arm in self.plan.arm_list(arms) {
                         prepared.push(PreparedArm {
-                            when: Prepared::one(self.plan, arm.when, self.schema)?,
-                            then: Prepared::one(self.plan, arm.then, self.schema)?,
+                            when: ExpressionExecutor::one(self.plan, arm.when, self.schema)?,
+                            then: ExpressionExecutor::one(self.plan, arm.then, self.schema)?,
                             when_reads: reads(self.plan, arm.when, self.schema),
                             then_reads: reads(self.plan, arm.then, self.schema),
                         });
@@ -1849,7 +1817,9 @@ impl Prepared {
                         .map(|otherwise| reads(self.plan, otherwise, self.schema))
                         .unwrap_or_default();
                     let otherwise = match otherwise {
-                        Some(otherwise) => Some(Prepared::one(self.plan, otherwise, self.schema)?),
+                        Some(otherwise) => {
+                            Some(ExpressionExecutor::one(self.plan, otherwise, self.schema)?)
+                        }
                         None => None,
                     };
                     let blend = blending(self.ty, &prepared, otherwise.as_ref());
@@ -1872,7 +1842,7 @@ impl Prepared {
     /// Appends a built step and answers its index.
     fn place(
         &mut self,
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         expr: ExprRef,
         step: Step,
         ty: LogicalType,
@@ -1893,7 +1863,7 @@ impl Prepared {
     /// because a child that is itself a list would otherwise interleave its run with this one.
     fn push_list(
         &mut self,
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         exprs: &[ExprRef],
         schema: &Schema,
     ) -> Result<(usize, usize)> {
@@ -1923,7 +1893,7 @@ impl Prepared {
     /// leave every equality in place and running.
     fn membership(
         &mut self,
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExecutionInput,
         op: Connective,
         children: &[ExprRef],
         schema: &Schema,
@@ -1980,7 +1950,7 @@ impl Prepared {
     /// The literal behind each argument in a run of the operand list, and `None` for an argument
     /// that is anything else.
     ///
-    /// This is what a [`Recipe`] hoists from. An argument that is a literal in the plan arrives as a
+    /// This is what a literal preparation hoists from. An argument that is a literal in the plan arrives as a
     /// constant vector holding exactly this value on every chunk, so what a kernel reads here is
     /// what it would have read per chunk. An argument that is a cast of a literal reads as `None`,
     /// which is a call the kernel decides per chunk as it always did, and the optimizer folds most
@@ -2001,7 +1971,7 @@ impl Prepared {
 /// The binder binds the subject of an `IN` once and points every comparison it writes at that one
 /// reference, so the answer is almost always the first line. A plan that has been through a rewrite,
 /// and a plan read back from its own text, hold two copies of the same tree instead, and for the
-/// fold in [`Prepared::membership`] those are the same expression.
+/// fold in [`ExpressionExecutor::membership`] those are the same expression.
 ///
 /// The four shapes handled are what an `IN` is written over: a column, a literal, a cast of either,
 /// and a call, which is TPC-H query 22 asking whether the first two digits of a phone number are in
@@ -2010,9 +1980,9 @@ impl Prepared {
 /// The timestamp and the whole count of `stamp + to_seconds(CAST(count AS DOUBLE))`, the shape the
 /// benchmark view writes `INTERVAL (EventTime) SECOND` in, and `None` for anything else.
 ///
-/// It runs as one call, [`brew_functions::scalar`]'s `__brew_stamp_seconds`, rather than as a cast to a
+/// It runs as one call, the function library's `__brew_stamp_seconds`, rather than as a cast to a
 /// double, an interval per row and a shift by it.
-fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
+fn stamped_seconds(plan: &impl crate::ExecutionInput, expr: ExprRef) -> Option<(ExprRef, ExprRef)> {
     let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     if plan.string(name) != "+" || plan.expr_type(expr) != &LogicalType::Timestamp {
         return None;
@@ -2050,11 +2020,11 @@ fn stamped_seconds(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(
 /// third subtracting them, where the sides were 64 bit numbers whose sum or difference is under
 /// twice 10^18 and so cannot overflow either the 64 bits it is computed in or the 19 digits it is
 /// stored as. TPC-H q09's `amount` is this, at 319 thousand rows a run, and the two casts were
-/// about 27 million of its 366 million instructions. It runs as one call, [`brew_functions::scalar`]'s
+/// about 27 million of its 366 million instructions. It runs as one call, the function library's
 /// `__brew_widened_add` or `__brew_widened_subtract`, which reads the 64 bit sides and writes the
 /// answer once.
 fn widened(
-    plan: &impl brew_expr::ExprAccess,
+    plan: &impl crate::ExecutionInput,
     expr: ExprRef,
 ) -> Option<(&'static str, ExprRef, ExprRef)> {
     let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
@@ -2083,7 +2053,7 @@ fn widened(
 }
 
 /// The text and the character count of `substring(text, 1, count)`, when that is what `expr` is.
-fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef, usize)> {
+fn leading(plan: &impl crate::ExecutionInput, expr: ExprRef) -> Option<(ExprRef, usize)> {
     let &FunctionExpr { name, args } = plan.expr_as::<FunctionExpr>(expr)?;
     let &[text, start, count] = plan.expr_list(args) else { return None };
     if !matches!(plan.string(name), "substring" | "substr")
@@ -2104,7 +2074,7 @@ fn leading(plan: &impl brew_expr::ExprAccess, expr: ExprRef) -> Option<(ExprRef,
     Some((text, usize::try_from(whole(count)?).ok()?))
 }
 
-fn same(plan: &impl brew_expr::ExprAccess, left: ExprRef, right: ExprRef) -> bool {
+fn same(plan: &impl crate::ExecutionInput, left: ExprRef, right: ExprRef) -> bool {
     if left == right {
         return true;
     }
@@ -2116,7 +2086,7 @@ fn same(plan: &impl brew_expr::ExprAccess, left: ExprRef, right: ExprRef) -> boo
         right: ExprRef,
         matched: bool,
     }
-    impl<P: brew_expr::ExprAccess> BoundExprVisitor for Same<'_, P> {
+    impl<P: crate::ExecutionInput> BoundExprVisitor for Same<'_, P> {
         fn visit_column(&mut self, one: &ColumnExpr) {
             self.matched = self.plan.expr_as::<ColumnExpr>(self.right) == Some(one);
         }
@@ -2174,7 +2144,7 @@ fn touching(ty: &LogicalType) -> f64 {
 ///
 /// This cannot happen while the array is in post order, since every operand's index is smaller than
 /// the index of the step using it and every step runs in order. It is an error rather than a panic
-/// because the property it depends on is a property of [`Prepared::push`], and the day somebody
+/// because the property it depends on is a property of [`ExpressionExecutor::push`], and the day somebody
 /// writes a pass that reorders the array is the day it stops holding.
 fn missing(index: usize) -> Error {
     Error::internal(format!("step {index} was used as an operand before it produced anything"))
@@ -2263,7 +2233,11 @@ fn agreed(chunk: &Chunk, blend: &Blend) -> Result<Option<(Arc<Vector>, Vec<u32>)
 }
 
 /// The blend a `CASE` can be answered by, or `None` for one that has to read its branches' values.
-fn blending(ty: &LogicalType, arms: &[PreparedArm], otherwise: Option<&Prepared>) -> Option<Blend> {
+fn blending(
+    ty: &LogicalType,
+    arms: &[PreparedArm],
+    otherwise: Option<&ExpressionExecutor>,
+) -> Option<Blend> {
     if !matches!(ty, LogicalType::Varchar) {
         return None;
     }
@@ -2280,7 +2254,7 @@ fn blending(ty: &LogicalType, arms: &[PreparedArm], otherwise: Option<&Prepared>
 }
 
 /// The branch a prepared expression stands for, when it names a value rather than computing one.
-fn named(prepared: &Prepared, literals: &mut Vec<(String, Lookup)>) -> Option<Branch> {
+fn named(prepared: &ExpressionExecutor, literals: &mut Vec<(String, Lookup)>) -> Option<Branch> {
     match prepared.steps.as_slice() {
         [Step::Column(position)] => Some(Branch::Column(*position)),
         [Step::Constant(Value::Varchar(text))] => {
@@ -2366,13 +2340,13 @@ fn narrow_reading(chunk: &Chunk, rows: &[usize], reads: &[usize]) -> Result<Chun
 }
 
 /// The columns of `schema` that `expr` reads, in order and each once.
-fn reads(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> Vec<usize> {
+fn reads(plan: &impl crate::ExecutionInput, expr: ExprRef, schema: &Schema) -> Vec<usize> {
     let mut reads = Vec::new();
     plan.read_columns(expr, &mut |_, binding| reads.extend(schema.position_of(binding)));
     // Inside a lambda's body the parameters are columns of the chunk too, and a cut that left
     // them out would give an arm after the first a null where each element should be.
     plan.read_parameters(expr, &mut |binding| reads.extend(schema.position_of(binding)));
-    fn slots(plan: &impl brew_expr::ExprAccess, expr: ExprRef, reads: &mut Vec<usize>) {
+    fn slots(plan: &impl crate::ExecutionInput, expr: ExprRef, reads: &mut Vec<usize>) {
         if let Some(input) = plan.expr_as::<InputExpr>(expr) {
             reads.push(input.index as usize);
         }
@@ -2384,31 +2358,93 @@ fn reads(plan: &impl brew_expr::ExprAccess, expr: ExprRef, schema: &Schema) -> V
     reads
 }
 
-/// The kernels' comparison for the plan's.
-///
-/// A translation rather than one shared enum, because the kernels are rank 3 and the plan is rank
-/// 9. This function is the whole of what that separation costs.
-pub(crate) fn comparison(op: CompareOp) -> Comparison {
-    match op {
-        CompareOp::Equal => Comparison::Equal,
-        CompareOp::NotEqual => Comparison::NotEqual,
-        CompareOp::Less => Comparison::Less,
-        CompareOp::LessOrEqual => Comparison::LessOrEqual,
-        CompareOp::Greater => Comparison::Greater,
-        CompareOp::GreaterOrEqual => Comparison::GreaterOrEqual,
-        CompareOp::DistinctFrom => Comparison::DistinctFrom,
-        CompareOp::NotDistinctFrom => Comparison::NotDistinctFrom,
+/// Successful projection whose columns can be transferred exactly once.
+#[derive(Debug)]
+pub struct Projection<'a, 'b> {
+    program: &'a ExpressionExecutor,
+    chunk: &'b mut Chunk,
+    scratch: &'a mut ExpressionState,
+}
+impl Projection<'_, '_> {
+    pub fn finish(self, output: &mut Vec<Vector>) -> Result<()> {
+        let taken = std::mem::replace(self.chunk, Chunk::with_rows(Vec::new(), 0)?);
+        self.program.hand_over(taken, self.scratch, output)
     }
 }
 
-/// The kernels' connective for the plan's.
-pub(crate) fn connective(op: ConjunctionOp) -> Connective {
-    match op {
-        ConjunctionOp::And => Connective::And,
-        ConjunctionOp::Or => Connective::Or,
+#[cfg(feature = "test-inspect")]
+mod inspect {
+    use super::*;
+    impl ExpressionState {
+        /// The order a connective's operands are run in.
+        ///
+        /// For the tests that say the learning reached the walk. Nothing in the engine asks a scratch
+        /// this, because the walk is the only thing that reads an ordering and it reads its own.
+        pub fn order(&self, step: usize) -> Option<&[usize]> {
+            self.orders[step].as_ref().map(Ordering::order)
+        }
+    }
+
+    impl ExpressionExecutor {
+        /// How many comparisons have their literal side already built.
+        ///
+        /// For the tests, for the same reason as [`Self::sets`]: an answer that moved would be a bug,
+        /// so the only thing a test can look at is whether the building happened.
+        pub fn literals_built(&self) -> usize {
+            self.steps
+                .iter()
+                .filter(|step| matches!(step, Step::Compare { held: Some(_), .. }))
+                .count()
+        }
+
+        /// How many of the steps are an `IN` list folded back up.
+        ///
+        /// For the tests, which cannot see the fold in an answer because an answer that changed would
+        /// be a bug.
+        pub fn sets(&self) -> usize {
+            self.steps.iter().filter(|step| matches!(step, Step::InSet { .. })).count()
+        }
+
+        /// How many of the steps are a tree of decimal arithmetic run as one loop.
+        pub fn fused(&self) -> usize {
+            self.steps.iter().filter(|step| matches!(step, Step::Fused { .. })).count()
+        }
+
+        /// How many of the function steps worked something out when this was built.
+        ///
+        /// For the tests, which cannot see the hoisting in an answer because an answer that changed
+        /// would be a bug.
+        pub fn hoisted(&self) -> usize {
+            self.steps
+            .iter()
+            .filter(|step| matches!(step, Step::Function { function: Call::Intrinsic(f), .. } if f.hoisted))
+            .count()
+        }
+    }
+
+    impl ExpressionExecutor {
+        pub fn without_fusion(
+            plan: &impl crate::ExecutionInput,
+            roots: &[ExprRef],
+            schema: &Schema,
+        ) -> Result<Self> {
+            Self::built(plan, roots, schema, false, false)
+        }
+        pub fn root_step(&self) -> usize {
+            self.roots[0]
+        }
+        pub fn step_count(&self) -> usize {
+            self.steps.len()
+        }
+        pub fn uses_stamp_seconds(&self) -> bool {
+            self.steps.iter().any(
+            |step| matches!(step, Step::Function { function, .. } if function.name() == Some("__brew_stamp_seconds"))
+        )
+        }
+    }
+    impl ExpressionState {
+        pub fn live_slots(&self) -> usize {
+            self.slots.iter().filter(|slot| slot.is_some()).count()
+        }
     }
 }
-
-#[cfg(test)]
-#[path = "../../tests/prepared.rs"]
-mod tests;

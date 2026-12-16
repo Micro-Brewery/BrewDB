@@ -19,12 +19,12 @@
 //! goes through the same steps it always did, prepared on the side for exactly that. So every error
 //! and every null is the one the unfused path gives, because it is the unfused path that gives it.
 
-use brew_common::{LogicalType, Value};
-use brew_logical_planner::{
+use crate::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr, ConjunctionExpr,
     ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr,
     WindowExpr,
 };
+use brew_common::{LogicalType, Value};
 use brew_vector::{Chunk, Data, Form, Packed, Vector};
 use std::borrow::Cow;
 
@@ -115,7 +115,7 @@ impl Fused {
     /// The tree rooted at `expr` as one program, or `None` when it is not all decimal arithmetic
     /// this covers, when it reads no column, or when there is no arithmetic in it to save.
     pub(crate) fn compile(
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExprAccess,
         expr: ExprRef,
         schema: &Schema,
     ) -> Option<Self> {
@@ -430,7 +430,7 @@ impl Builder {
     /// not cover.
     fn node(
         &mut self,
-        plan: &impl brew_expr::ExprAccess,
+        plan: &impl crate::ExprAccess,
         expr: ExprRef,
         schema: &Schema,
     ) -> Option<usize> {
@@ -444,7 +444,7 @@ impl Builder {
             scale: u8,
             kind: Option<Kind>,
         }
-        impl<P: brew_expr::ExprAccess> BoundExprVisitor for NodeBuilder<'_, P> {
+        impl<P: crate::ExprAccess> BoundExprVisitor for NodeBuilder<'_, P> {
             fn visit_column(&mut self, node: &ColumnExpr) {
                 let Some(position) = self.schema.position_of(node.binding) else { return };
                 self.kind = Some(Kind::Leaf(self.builder.leaf_index(position)));

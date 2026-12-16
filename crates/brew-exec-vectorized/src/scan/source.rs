@@ -42,11 +42,11 @@ use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Vector};
 
 use crate::schema::Schema;
-use brew_physical_planner::evaluate_all_in_time_zone;
+use brew_expr::evaluate_all_in_time_zone;
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_physical_planner::operators::common::hash::{Across, hash};
 use brew_physical_planner::operators::join::sideways::{Domain, Keys, Sideways};
 use brew_physical_planner::operators::top_n::cutoff::{Cutoff, Through};
-use brew_physical_planner::{Prepared, Scratch};
 use brew_physical_planner::{later_passes, marking_pays};
 use brew_pipeline::compaction_registry as compaction;
 
@@ -894,7 +894,7 @@ fn reader() -> usize {
 /// The filter a scan applies itself, once it has been prepared against the scan's own columns.
 #[derive(Debug)]
 struct Pushed {
-    predicate: Prepared,
+    predicate: ExpressionExecutor,
     /// A necessary single-column LIKE that can run before the other projected column is read.
     late: Option<Late>,
     /// The conjuncts that read one text column and nothing else, by column. See [`Valued`].
@@ -948,8 +948,8 @@ struct Pushed {
 /// One reader's share of what a pushed filter mutates.
 #[derive(Debug)]
 struct Working {
-    scratch: Scratch,
-    late_scratch: Option<Scratch>,
+    scratch: ExpressionState,
+    late_scratch: Option<ExpressionState>,
     gauge: Gauge,
 }
 
@@ -964,7 +964,7 @@ struct Working {
 #[derive(Debug)]
 struct Valued {
     input: usize,
-    tests: Vec<Prepared>,
+    tests: Vec<ExpressionExecutor>,
 }
 
 impl Valued {
@@ -1025,7 +1025,7 @@ impl Valued {
         dictionary: &Arc<Vector>,
         range: Range<usize>,
     ) -> Option<Vec<u32>> {
-        let mut scratches = self.tests.iter().map(Prepared::scratch).collect::<Vec<_>>();
+        let mut scratches = self.tests.iter().map(ExpressionExecutor::scratch).collect::<Vec<_>>();
         let mut codes = Vec::new();
         let mut pass = Vec::new();
         for at in range.clone().step_by(VECTOR_SIZE) {
@@ -1069,7 +1069,7 @@ fn valued(
     schema: &Schema,
     predicate: ExprRef,
     session: &Session,
-    bindings: &brew_physical_planner::InputBindings,
+    bindings: &brew_expr::InputBindings,
 ) -> Vec<Valued> {
     let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
         Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => {
@@ -1095,7 +1095,7 @@ fn valued(
         if unknown || types[input] != LogicalType::Varchar {
             continue;
         }
-        let prepared = Prepared::one(&bindings.expressions(plan), conjunct, schema);
+        let prepared = ExpressionExecutor::one(&bindings.expressions(plan), conjunct, schema);
         let Ok(test) = prepared else { continue };
         let test = test.in_session(session);
         match out.iter_mut().find(|one| one.input == input) {
@@ -1110,7 +1110,7 @@ fn valued(
 #[derive(Debug)]
 struct Late {
     input: usize,
-    predicate: Prepared,
+    predicate: ExpressionExecutor,
     seen: AtomicUsize,
     kept: AtomicUsize,
 }
@@ -1367,7 +1367,8 @@ impl Pushed {
                 Some(onto(columns, tests)).filter(|probes| probes.len() == wanted)
             })
             .collect();
-        let prepare = |expr| Prepared::one(&pushdown.inputs.expressions(plan), expr, schema);
+        let prepare =
+            |expr| ExpressionExecutor::one(&pushdown.inputs.expressions(plan), expr, schema);
         let predicate = prepare(pushdown.predicate)?.in_session(session);
         let settles = (predicate.conjuncts() == Some(settles.len())
             && settles.iter().any(Option::is_some))

@@ -4,8 +4,8 @@ use crate::operators::common::{
     key::{Key, RowSet, fill},
     rows,
 };
-use crate::{Prepared, Schema, Scratch};
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, Value};
+use brew_expr::{ExpressionExecutor, ExpressionState, Schema};
 use brew_logical_planner::Plan;
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_vector::Chunk;
@@ -31,7 +31,7 @@ use std::sync::Mutex;
 #[derive(Debug)]
 pub(crate) struct DistinctSink {
     /// The expressions `DISTINCT ON` names, empty for a plain `DISTINCT`.
-    on: Prepared,
+    on: ExpressionExecutor,
     /// Whether the key is the whole row, which is what a plain `DISTINCT` is.
     whole: bool,
     /// The input's types, which are also the output's, since a distinct drops rows and not columns.
@@ -65,7 +65,7 @@ pub(crate) struct Keeping {
     seen: RowSet,
     /// The rows this instance kept, with the key each of them was kept for.
     kept: Vec<(Key, Vec<Value>)>,
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The buffer the key of the row being looked at is built in, reused per row.
     key: Key,
     rows: Reservation,
@@ -96,7 +96,7 @@ impl DistinctSink {
         let out = Buffered::new();
         let distinct = Self {
             whole: on.is_empty(),
-            on: Prepared::new(plan, on, input)?,
+            on: ExpressionExecutor::new(plan, on, input)?,
             types: input.types(),
             memory: memory.clone(),
             global: Mutex::new(Held {

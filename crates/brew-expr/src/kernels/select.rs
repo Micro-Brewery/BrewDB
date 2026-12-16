@@ -22,7 +22,7 @@
 //!
 //! A conjunct that is not the first one does not start from a range of rows, it starts from what
 //! the conjuncts before it left, which is what [`refine`] is for. Most conjuncts never get here at
-//! all because [`crate::common::compare::refine`] threads the selection into the comparison itself and
+//! all because [`crate::kernels::compare::refine`] threads the selection into the comparison itself and
 //! produces the rows directly, and this one catches the conjuncts that are not comparisons.
 //!
 //! Three valued logic is what makes this a kernel rather than a line. A filter keeps a row when the
@@ -34,14 +34,14 @@
 use brew_common::{Error, LogicalType, Result};
 use brew_vector::{Data, Form, Selection, Validity, Vector};
 
-use crate::common::fallback::{self, Kernel};
-use crate::common::logic::is_true;
-use crate::common::shape::{identity, nulls_of};
+use crate::kernels::fallback::{self, Kernel};
+use crate::kernels::logic::is_true;
+use crate::kernels::shape::{identity, nulls_of};
 
 /// The first `rows` positions of `flags` where the flag is true and not null.
 ///
 /// A vector that is not boolean, or is in a form with no loop here, falls through to reading it a
-/// value at a time and records itself in [`crate::common::fallback`]. The answer is the same either way.
+/// value at a time and records itself in [`crate::kernels::fallback`]. The answer is the same either way.
 #[must_use]
 pub fn selection(flags: &Vector, rows: usize) -> Selection {
     let rows = rows.min(flags.len());
@@ -57,7 +57,7 @@ pub fn selection(flags: &Vector, rows: usize) -> Selection {
 /// The rows of `kept` whose flag is true and not null.
 ///
 /// [`selection`] for a conjunct that is not the first one. A predicate is threaded through the
-/// comparison kernel where it can be, because [`crate::common::compare::refine`] reads only the rows it is
+/// comparison kernel where it can be, because [`crate::kernels::compare::refine`] reads only the rows it is
 /// given and never builds a flag vector at all, and through this where it cannot: a conjunct that is
 /// a bare boolean column, a function call or a nested connective produces flags over the whole chunk
 /// and then has to be intersected with what the conjuncts before it left. The second one is worth
@@ -209,11 +209,11 @@ fn swept(flags: &Vector, rows: usize) -> Option<Selection> {
 /// each block's flags and its validity word into one mask the way [`kept_in_blocks`] does for a
 /// comparison, so a block with nothing kept costs a few vector instructions and nothing else.
 ///
-/// [`kept_in_blocks`]: crate::common::compare::kept_in_blocks
+/// [`kept_in_blocks`]: crate::kernels::compare::kept_in_blocks
 pub(crate) fn picked_flat(values: &[bool], nulls: &Validity) -> Selection {
     let rows = values.len();
     match nulls {
-        Validity::AllValid => crate::common::compare::kept_in_blocks(
+        Validity::AllValid => crate::kernels::compare::kept_in_blocks(
             rows,
             |base, flags| {
                 for (flag, &value) in flags.iter_mut().zip(&values[base..base + 64]) {
@@ -223,7 +223,7 @@ pub(crate) fn picked_flat(values: &[bool], nulls: &Validity) -> Selection {
             |index| values[index],
         ),
         Validity::AllInvalid => Selection::empty(),
-        Validity::Mask(mask) => crate::common::compare::kept_in_blocks(
+        Validity::Mask(mask) => crate::kernels::compare::kept_in_blocks(
             rows,
             |base, flags| {
                 let word = mask.word(base / 64);

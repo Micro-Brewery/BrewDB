@@ -1056,28 +1056,7 @@ pub fn direct_plan(
 // Unified Direct Read Execution
 // ---------------------------------------------------------------------------
 
-/// Serializable isolation (SSI) read footprint recorded for a direct keyed read or spot lookup.
-#[derive(Debug, Clone)]
-pub enum DirectReadNote {
-    /// A single-key lookup against `(table_oid, table_name)` on columns `key` with `values`.
-    Key {
-        /// Catalog table OID.
-        table_oid: i64,
-        /// Resolved table name.
-        table_name: QualifiedName,
-        /// Key column indices in lookup order.
-        key: Vec<usize>,
-        /// Key values in lookup order.
-        values: Vec<Value>,
-    },
-    /// A bounded range or prefix scan treated by SSI as reading the whole table.
-    WholeTable {
-        /// Catalog table OID.
-        table_oid: i64,
-        /// Resolved table name.
-        table_name: QualifiedName,
-    },
-}
+use brew_txn::ReadSetEntry;
 
 /// Result payload produced by [`run_read`].
 #[derive(Debug)]
@@ -1093,7 +1072,7 @@ pub struct DirectReadOutcome {
     /// Whether any output column may carry a `TIMESTAMPTZ` requiring session formatting.
     pub zoned: bool,
     /// SSI read footprint to record for serializable transactions.
-    pub note: DirectReadNote,
+    pub read: ReadSetEntry,
 }
 
 /// Runs a direct keyed read (`Shape::Lookup`, `Shape::Range`, or `Shape::Front`) against `catalog`
@@ -1166,12 +1145,7 @@ fn run_lookup<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        note: DirectReadNote::Key {
-            table_oid: table.oid(),
-            table_name: target.name.clone(),
-            key: target.key.clone(),
-            values,
-        },
+        read: ReadSetEntry::key(table, &target.key, values),
     }))
 }
 
@@ -1217,10 +1191,7 @@ fn run_range<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        note: DirectReadNote::WholeTable {
-            table_oid: table.oid(),
-            table_name: target.name.clone(),
-        },
+        read: ReadSetEntry::table(table.oid()),
     }))
 }
 
@@ -1274,10 +1245,7 @@ fn run_front<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        note: DirectReadNote::WholeTable {
-            table_oid: table.oid(),
-            table_name: target.name.clone(),
-        },
+        read: ReadSetEntry::table(table.oid()),
     }))
 }
 
@@ -1444,9 +1412,9 @@ pub trait DirectWriteEnv {
         f: impl FnOnce(&TableMeta, &mut dyn RowStorageMut) -> Result<T>,
     ) -> Result<T>;
 
-    /// Records an SSI read note emitted by a direct spot lookup before mutation.
-    fn on_read_note(&mut self, note: DirectReadNote) {
-        let _ = note;
+    /// Records an serializable read emitted by a direct spot lookup before mutation.
+    fn on_read(&mut self, entry: ReadSetEntry) {
+        let _ = entry;
     }
 
     /// Records WAL, transaction write-set, and row-claim effects produced by a direct write that
@@ -1587,7 +1555,7 @@ fn run_upsert<E: DirectWriteEnv>(
     let transacting = env.transacting();
     let (name, targets, key) = upsert_target_env(env, upsert)?;
     let [items] = upsert.insert.rows.as_slice() else { return None };
-    let (row, values, spotted, oid, table_rows) = {
+    let (row, read, spotted, oid, table_rows) = {
         let table = env.catalog().table(&name).ok()?;
         let storage = env.table_storage(&name).ok()?.row_storage()?;
         let fields = table.columns();
@@ -1598,14 +1566,9 @@ fn run_upsert<E: DirectWriteEnv>(
         let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
         let all: Vec<usize> = (0..fields.len()).collect();
         let spotted = execute_spot(storage, &key, &values, &all).ok()??;
-        (row, values, spotted, table.oid(), storage.rows().len())
+        (row, ReadSetEntry::key(table, &key, values), spotted, table.oid(), storage.rows().len())
     };
-    env.on_read_note(DirectReadNote::Key {
-        table_oid: oid,
-        table_name: name.clone(),
-        key: key.clone(),
-        values,
-    });
+    env.on_read(read);
     let Some((spot, held)) = spotted else {
         // Nobody holds the key, so the row goes in.
         if transacting {
@@ -1710,7 +1673,7 @@ fn run_update<E: DirectWriteEnv>(
     let target = cached_point_write_target(env.catalog(), env.search_path(), write)?;
     let name = &target.name;
     let sets = target.sets.as_slice();
-    let (spotted, oid, table_rows) = {
+    let (spotted, oid, table_rows, read) = {
         let table = env.catalog().table(name).ok()?;
         let storage = env.table_storage(name).ok()?.row_storage()?;
         if !writes_in_place(env.catalog(), &target)
@@ -1719,14 +1682,9 @@ fn run_update<E: DirectWriteEnv>(
             return None;
         }
         let spotted = execute_spot(storage, &target.key, &keys, &target.columns).ok()??;
-        (spotted, table.oid(), storage.rows().len())
+        (spotted, table.oid(), storage.rows().len(), ReadSetEntry::key(table, &target.key, keys))
     };
-    env.on_read_note(DirectReadNote::Key {
-        table_oid: oid,
-        table_name: name.clone(),
-        key: target.key.clone(),
-        values: keys,
-    });
+    env.on_read(read);
     let Some((spot, row)) = spotted else {
         // No row holds the key, so nothing changes and there is nothing to commit.
         return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
@@ -1795,21 +1753,16 @@ fn run_delete<E: DirectWriteEnv>(
     if env.catalog().referenced(name) {
         return None;
     }
-    let (spotted, oid, len) = {
+    let (spotted, oid, len, read) = {
         let table = env.catalog().table(name).ok()?;
         let storage = env.table_storage(name).ok()?.row_storage()?;
         if !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &keys) {
             return None;
         }
         let spotted = execute_spot(storage, &target.key, &keys, &target.key).ok()??;
-        (spotted, table.oid(), storage.rows().len())
+        (spotted, table.oid(), storage.rows().len(), ReadSetEntry::key(table, &target.key, keys))
     };
-    env.on_read_note(DirectReadNote::Key {
-        table_oid: oid,
-        table_name: name.clone(),
-        key: target.key.clone(),
-        values: keys,
-    });
+    env.on_read(read);
     let Some((spot, _)) = spotted else {
         return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
     };
@@ -2459,7 +2412,7 @@ mod tests {
         allow_claim: bool,
         refuse_keys: bool,
         txn_start_utc: i64,
-        read_notes: Vec<DirectReadNote>,
+        reads: Vec<ReadSetEntry>,
         effects: Vec<DirectWriteEffect>,
         last_claim_delta: Option<bool>,
     }
@@ -2474,7 +2427,7 @@ mod tests {
                 allow_claim: true,
                 refuse_keys: false,
                 txn_start_utc: 1_700_000_000_000_000,
-                read_notes: Vec::new(),
+                reads: Vec::new(),
                 effects: Vec::new(),
                 last_claim_delta: None,
             }
@@ -2600,8 +2553,8 @@ mod tests {
             f(meta, storage)
         }
 
-        fn on_read_note(&mut self, note: DirectReadNote) {
-            self.read_notes.push(note);
+        fn on_read(&mut self, entry: ReadSetEntry) {
+            self.reads.push(entry);
         }
 
         fn on_write_effect(&mut self, effect: DirectWriteEffect) {
@@ -3001,9 +2954,9 @@ mod tests {
         assert_eq!(outcome.chunks.len(), 1);
         assert_eq!(outcome.chunks[0].column(0).unwrap().value_at(0), Value::Varchar("b".into()));
         assert!(matches!(
-            outcome.note,
-            DirectReadNote::Key { table_oid, ref key, ref values, .. }
-                if table_oid == oid && key == &[0] && values == &[Value::BigInt(2)]
+            outcome.read,
+            ReadSetEntry { oid:table_oid, scope:brew_txn::ReadScope::Key { ref fields,ref values } }
+                if table_oid == oid && fields == &env.catalog.table(&qname).unwrap().columns()[..1] && values == &[Value::BigInt(2)]
         ));
         // Second execution reuses cached Resolved target.
         assert!(lookup.found.get(env.catalog().naming(env.search_path())).is_some());
@@ -3042,7 +2995,7 @@ mod tests {
             outcome.chunks.iter().map(|c| c.column(0).unwrap().value_at(0)).collect();
         assert_eq!(vals, vec![Value::Varchar("c".into()), Value::Varchar("b".into())]);
         assert!(
-            matches!(outcome.note, DirectReadNote::WholeTable { table_oid, .. } if table_oid == oid)
+            matches!(outcome.read, ReadSetEntry{oid:table_oid,scope:brew_txn::ReadScope::Table} if table_oid == oid)
         );
 
         // Limit above RANGE_ROWS declines to fallback.

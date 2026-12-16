@@ -59,7 +59,7 @@ use crate::operators::Buffered;
 use crate::operators::common::order::{Arrival, Place, compare};
 use crate::operators::common::rows;
 use crate::operators::common::ties::{self, Leading};
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 
 /// What a call reads to answer, which is five entirely different things.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,7 +251,7 @@ struct Ranged {
 pub(crate) struct WindowSink {
     /// Everything evaluated against the input, in one array: the partition keys, the order keys,
     /// each call's arguments and filter, and then the frame's offsets.
-    values: Prepared,
+    values: ExpressionExecutor,
     /// How many partition keys there are, which is also where the order keys start.
     partitions: usize,
     /// The order keys, which decide who is a peer of whom.
@@ -290,7 +290,7 @@ pub(crate) struct WindowSink {
 pub(crate) struct Gathered {
     rows: Vec<Windowed>,
     chunks: Vec<Chunk>,
-    scratch: Scratch,
+    scratch: ExpressionState,
     charged: Reservation,
     place: Place,
 }
@@ -437,7 +437,7 @@ impl WindowSink {
         let leading = sorting.first().and_then(|&key| Leading::of(plan.expr_type(key.expr), key));
         let out = Buffered::new();
         let window = Self {
-            values: Prepared::new(plan, &gathered, input)?,
+            values: ExpressionExecutor::new(plan, &gathered, input)?,
             partitions,
             order,
             sorting,

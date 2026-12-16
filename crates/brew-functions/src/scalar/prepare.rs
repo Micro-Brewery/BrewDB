@@ -131,6 +131,28 @@ impl Hoisted {
     }
 }
 
+impl brew_expr::function::ScalarFunction for Recipe {
+    fn builtin_lowering(&self) -> Option<&str> {
+        Some(self.name())
+    }
+    fn evaluate(
+        &self,
+        call: brew_expr::function::ScalarFunctionArgs<'_>,
+    ) -> brew_common::Result<brew_vector::Vector> {
+        use crate::scalar::{dispatch, zoned};
+        let ty = call.return_field.logical_type;
+        if call.arguments.is_empty() && dispatch::needs_rows(self.name()) {
+            return dispatch::call_rows(self.name(), ty, call.rows);
+        }
+        if let Some(answer) =
+            zoned::call_in_time_zone(self.name(), call.arguments, ty, call.time_zone)
+        {
+            return answer;
+        }
+        dispatch::call_prepared(self, call.arguments, ty, call.written)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use brew_common::Value;

@@ -1,9 +1,9 @@
 //! LIMIT with ties on the ordering keys.
 use super::limit::{edge, state::LimitStream};
-use crate::Prepared;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties, Schema};
 use brew_common::{Error, Result};
+use brew_expr::ExpressionExecutor;
 use brew_expr::{ExprRef, Slice};
 use brew_logical_planner::Bound;
 use std::sync::Arc;
@@ -45,7 +45,7 @@ impl PhysicalOperator for LimitTies {
             edge(ctx.plan, self.count, input)?,
             edge(ctx.plan, self.offset, input)?,
         )
-        .with_ties(Prepared::new(ctx.plan, keys, input)?)
+        .with_ties(ExpressionExecutor::new(ctx.plan, keys, input)?)
         .in_session(ctx.session);
         Ok(crate::OperatorStates::stream(Arc::new(limit)))
     }

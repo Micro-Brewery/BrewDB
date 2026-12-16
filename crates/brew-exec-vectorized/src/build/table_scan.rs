@@ -129,7 +129,7 @@ pub(super) fn try_prepare<'a>(
                         .as_any()
                         .downcast_ref::<TableFunctionStorage>()
                         .ok_or_else(|| Error::internal("missing runtime table function"))?;
-                    let vectors = brew_physical_planner::evaluate_all_in_time_zone(
+                    let vectors = brew_expr::evaluate_all_in_time_zone(
                         building.plan,
                         &args.expressions,
                         &Schema::empty(),

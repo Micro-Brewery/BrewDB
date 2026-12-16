@@ -90,7 +90,7 @@ impl Kernel {
     /// The same kernel as the metrics document names it.
     ///
     /// Two enums for one list of kernels is not ideal and it is the layer rule rather than a
-    /// preference. The document is written at rank 4 and this crate is at rank 3, so the vocabulary
+    /// preference. The document is written at rank 4 and this crate is at rank 2, so the vocabulary
     /// the document is spelled in has to be somewhere both can see, which is rank 0. The test below
     /// is what keeps the two lists the same list.
     const fn cause(self) -> Cause {

@@ -58,7 +58,7 @@ use crate::operators::aggregate::spill::{Reader, Spill};
 use crate::operators::common::hash::{Origin, Probe, Table, Walk, held_at, slot_at};
 use crate::operators::common::key::{BigIntSet, Key, RowSet, fill, mix, set, spread};
 use crate::operators::common::rows;
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 
 /// One aggregate call, taken apart once when the operator is built.
 #[derive(Debug, Clone)]
@@ -317,7 +317,7 @@ pub(crate) struct AggregateSink<'a> {
     /// the group, so doing it per group was a six way string match a million times over to reach a
     /// million equal answers. It is one clone from here instead.
     template: Option<Vec<Accumulator>>,
-    inputs: Prepared,
+    inputs: ExpressionExecutor,
     schema: Schema,
     /// Whether there are no group expressions, so every row goes to the one slot.
     alone: bool,
@@ -1666,7 +1666,7 @@ impl<'a> AggregateSink<'a> {
             }
             inputs.extend(call.filter);
         }
-        let inputs = Prepared::shared(plan, &inputs, &input_schema)?;
+        let inputs = ExpressionExecutor::shared(plan, &inputs, &input_schema)?;
         let by_vector: Vec<bool> =
             calls.iter().map(|call| alone && !call.distinct && call.filter.is_none()).collect();
         // Every group of one operator starts from the same accumulator per call, so the one a group
@@ -2034,7 +2034,7 @@ impl<'a> AggregateSink<'a> {
     ///
     /// The same shape a spill file is read back into, which is what lets one row loop serve a chunk
     /// that was pushed and a chunk that was written out and read again.
-    fn read(&self, chunk: &Chunk, scratch: &mut Scratch) -> Result<Rows> {
+    fn read(&self, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<Rows> {
         let mut evaluated = Vec::new();
         let Some(kept) = chunk.kept() else {
             self.inputs.evaluate(chunk, scratch, &mut evaluated)?;
@@ -5825,7 +5825,7 @@ pub(crate) struct Partitioned {
     /// limit and the fold opens no more. Before that it is this instance's own keys in there, every
     /// one of which is in the agreed set because it was put there on the way past.
     installed: bool,
-    expressions: Scratch,
+    expressions: ExpressionState,
     spreading: Spreading,
     /// One table per partition, belonging to this instance and to nobody else.
     ///

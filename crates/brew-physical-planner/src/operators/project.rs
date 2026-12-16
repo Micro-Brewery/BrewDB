@@ -34,7 +34,7 @@ impl PhysicalOperator for Project {
     ) -> Result<crate::OperatorStates<'a>> {
         let input = context.input(0)?;
         let expressions = self.bindings.expressions(context.plan);
-        let prepared = Prepared::new(&expressions, &self.exprs, input)?;
+        let prepared = ExpressionExecutor::new(&expressions, &self.exprs, input)?;
         Ok(crate::OperatorStates::stream(self.prepare_state(context, prepared)))
     }
 
@@ -106,7 +106,7 @@ impl PhysicalOperator for Project {
     }
 }
 
-use crate::{Prepared, Scratch};
+use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_pipeline::Progress;
 use brew_vector::{Chunk, Selection};
 
@@ -114,7 +114,7 @@ use brew_vector::{Chunk, Selection};
 #[derive(Debug)]
 pub struct ProjectState {
     operator: Arc<Project>,
-    exprs: Prepared,
+    exprs: ExpressionExecutor,
     /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
     /// sends the rows it made before an error.
     before: bool,
@@ -123,7 +123,7 @@ pub struct ProjectState {
 /// What one instance of a projection holds between two chunks.
 #[derive(Debug, Default)]
 pub struct Projecting {
-    scratch: Scratch,
+    scratch: ExpressionState,
     /// The error of a row, held while the rows before it go on.
     failed: Option<Error>,
 }
@@ -134,7 +134,7 @@ impl Project {
     pub fn prepare_state(
         self: Arc<Self>,
         context: &crate::PrepareContext<'_, '_>,
-        exprs: Prepared,
+        exprs: ExpressionExecutor,
     ) -> Arc<ProjectState> {
         let state = ProjectState {
             operator: self,
@@ -152,7 +152,7 @@ impl ProjectState {
     fn before(
         &self,
         chunk: &Chunk,
-        scratch: &mut Scratch,
+        scratch: &mut ExpressionState,
         mut error: Error,
     ) -> Result<(Option<Chunk>, Error)> {
         let start = |rows: usize| chunk.clone().select(&Selection::identity(rows));
@@ -160,8 +160,8 @@ impl ProjectState {
         let (mut good, mut bad) = (0, chunk.len());
         while bad - good > 1 {
             let middle = good + (bad - good) / 2;
-            match self.exprs.steps(&start(middle)?, scratch) {
-                Ok(()) => good = middle,
+            match self.exprs.project(&mut start(middle)?, scratch) {
+                Ok(_) => good = middle,
                 Err(failed) => (bad, error) = (middle, failed),
             }
         }
@@ -190,28 +190,29 @@ impl Project {
         }
         let mut columns = Vec::with_capacity(state.exprs.len());
         let rows = chunk.len();
-        let taken = std::mem::replace(chunk, Chunk::with_rows(Vec::new(), 0)?);
-        if let Err(error) = state.exprs.steps(&taken, &mut local.scratch) {
-            if !state.before || taken.kept().is_some() {
-                return Err(error);
+        match state.exprs.project(chunk, &mut local.scratch) {
+            Ok(result) => result.finish(&mut columns)?,
+            Err(error) => {
+                if !state.before || chunk.kept().is_some() {
+                    return Err(error);
+                }
+                // The rows before the error go on, and the error comes at the next call, which is
+                // after those rows went through everything below. A limit below that has its rows by
+                // then stops the query, and the error is not seen, as in PostgreSQL.
+                let (rows, error) = state.before(chunk, &mut local.scratch, error)?;
+                let Some(rows) = rows else {
+                    return Err(error);
+                };
+                *chunk = rows;
+                local.failed = Some(error);
+                return Ok(Progress::Again);
             }
-            // The rows before the error go on, and the error comes at the next call, which is
-            // after those rows went through everything below. A limit below that has its rows by
-            // then stops the query, and the error is not seen, as in PostgreSQL.
-            let (rows, error) = state.before(&taken, &mut local.scratch, error)?;
-            let Some(rows) = rows else {
-                return Err(error);
-            };
-            *chunk = rows;
-            local.failed = Some(error);
-            return Ok(Progress::Again);
         }
-        state.exprs.hand_over(taken, &mut local.scratch, &mut columns)?;
         *chunk = Chunk::with_rows(columns, rows)?;
         Ok(Progress::More)
     }
 
-    /// A pass over the rows for every step that does anything to one. See [`Prepared::passes`].
+    /// A pass over the rows for every step that does anything to one. See [`ExpressionExecutor::passes`].
     ///
     /// A projection that only names columns answers zero, which is what most of them are and what
     /// the rule above the scan was calibrated against.

@@ -226,11 +226,11 @@ fn a_bound_plan_retains_its_selected_implementation_after_the_registry_owner_is_
         panic!("projection")
     };
     let expr = cloned.expr_list(exprs)[0];
-    let schema = brew_exec_vectorized::Schema::new(Vec::new(), Vec::new()).unwrap();
+    let schema = brew_expr::Schema::new(Vec::new(), Vec::new()).unwrap();
     let chunk = brew_vector::Chunk::with_rows(Vec::new(), 1).unwrap();
-    let walked = brew_exec_vectorized::evaluate(&cloned, expr, &schema, &chunk).unwrap();
+    let walked = brew_expr::evaluate(&cloned, expr, &schema, &chunk).unwrap();
     assert_eq!(walked.value_at(0), Value::BigInt(10));
-    let prepared = brew_exec_vectorized::Prepared::new(&cloned, &[expr], &schema).unwrap();
+    let prepared = brew_expr::ExpressionExecutor::new(&cloned, &[expr], &schema).unwrap();
     drop(cloned);
     assert_eq!(
         prepared.evaluate_one(&chunk, &mut prepared.scratch()).unwrap().value_at(0),

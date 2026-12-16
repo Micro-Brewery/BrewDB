@@ -14,7 +14,7 @@ readme.workspace = true
 
 [features]
 # Unit tests in dependent crates can opt into the same per-thread counters as local unit tests.
-test-counters = []
+test-counters = ["brew-expr/test-counters"]
 
 [dependencies]
 brew-common.workspace = true
@@ -27,3 +27,6 @@ memchr.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+brew-expr = { workspace = true, features = ["test-counters"] }

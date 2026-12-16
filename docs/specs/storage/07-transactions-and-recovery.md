@@ -6,6 +6,10 @@ The native snapshot protocol publishes pages and directories through a catalog s
 
 The [transaction coordinator](../../../crates/brew-txn/src/coordinator.rs) validates serializable reads and merges the private snapshot under the committed state lock. It publishes staged records only after a successful merge. Rollback releases claims and discards the private state and journal. The engine then handles file synchronization and checkpoint scheduling according to the database settings.
 
+Each serializable statement registers a [read set](../../../crates/brew-txn/src/serial.rs) before execution, including empty results and missing keys. The [physical planner](../../../crates/brew-physical-planner/src/planner/read_set.rs) collects independent table accesses and prepares their filter and projection steps through the last safe filter. Programs capture the statement time zone and bound parameter values. If an unsafe expression prevents replay, the preceding safe filter still protects its full range. A scan with no such filter protects the entire table.
+
+Commit checks changed rows against both images. When row positions change, validation compares the projected results with duplicate counts preserved. Failed replay conservatively reports a serialization conflict. Each invocation owns its expression state. No plan or backend is needed at commit.
+
 The journal logs appends, updates, deletes and replayable DDL. Other changes can require a checkpoint at commit. [Journal integration](../../../crates/brew-txn/src/journal.rs), [log implementation](../../../crates/brew-storage/src/txn/log/mod.rs)
 
 The durability promised by a return from COMMIT also depends on its configured synchronization policy. Do not test a relaxed mode and describe it as a synchronous power-loss guarantee.

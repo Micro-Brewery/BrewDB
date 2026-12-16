@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use brew_common::{Error, LogicalType, Result, Span, Value};
-use brew_expr::{
+use crate::{
     AggregateExpr, Arm, BoundExprVisitor, CaseExpr, CastExpr, ColumnExpr, CompareExpr,
     ConjunctionExpr, ConstantExpr, ExprAccess, ExprRef, Expression, FunctionExpr, InputExpr,
     LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef, ValueRef, WindowExpr,
 };
+use brew_common::{Error, LogicalType, Result, Span, Value};
 
 use crate::Schema;
 
@@ -180,7 +180,7 @@ impl<E: ExprAccess + ?Sized> ExprAccess for InputExpressions<'_, E> {
         self.source.arm_list(slice)
     }
 
-    fn function(&self, name: StrRef) -> Option<&brew_expr::function::BoundFunction> {
+    fn function(&self, name: StrRef) -> Option<&crate::function::BoundFunction> {
         self.source.function(name)
     }
 
@@ -221,4 +221,10 @@ fn validate_inputs(
         check(source, &actual, &resolved, root)?;
     }
     Ok(())
+}
+
+impl<E: super::ExecutionInput + ?Sized> super::ExecutionInput for InputExpressions<'_, E> {
+    fn kernels(&self) -> &super::Kernels {
+        self.source.kernels()
+    }
 }

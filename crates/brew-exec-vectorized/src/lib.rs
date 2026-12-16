@@ -19,7 +19,6 @@ mod schema;
 mod tests;
 
 pub use brew_physical_planner::registries;
-pub use brew_physical_planner::{Prepared, Scratch, evaluate, evaluate_all, written};
 pub use build::{
     BuildContext, ExplainMetadata, Handoff, TableResolver, TopCut, build, build_cut_into,
     build_execution, build_handed_into, build_insert, build_measured, build_measured_into,
