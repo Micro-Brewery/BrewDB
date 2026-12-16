@@ -4,7 +4,9 @@
 
 The native snapshot protocol publishes pages and directories through a catalog slot. The database journal makes eligible transaction changes durable between checkpoints. Transaction visibility, log commit and native-generation publication are separate boundaries.
 
-The old statement that every commit merely waits for a later checkpoint is obsolete. The journal logs appends, updates, deletes and replayable DDL; other shapes can checkpoint at commit. [Journal integration](../../../crates/brew-engine/src/journal.rs), [log implementation](../../../crates/brew-txn/src/log/mod.rs)
+The [transaction coordinator](../../../crates/brew-txn/src/coordinator.rs) validates serializable reads and merges the private snapshot under the committed state lock. It publishes staged records only after a successful merge. Rollback releases claims and discards the private state and journal. The engine then handles file synchronization and checkpoint scheduling according to the database settings.
+
+The journal logs appends, updates, deletes and replayable DDL. Other changes can require a checkpoint at commit. [Journal integration](../../../crates/brew-txn/src/journal.rs), [log implementation](../../../crates/brew-storage/src/txn/log/mod.rs)
 
 The durability promised by a return from COMMIT also depends on its configured synchronization policy. Do not test a relaxed mode and describe it as a synchronous power-loss guarantee.
 
@@ -12,7 +14,7 @@ The durability promised by a return from COMMIT also depends on its configured s
 
 A file-backed database uses a companion `<database>.wal/` directory with log lanes and segments. Records carry logical operations; replay restores them in the required committed order against the checkpointed schema.
 
-The native catalog stores a log anchor containing database identity, durable cut and per-lane replay positions, with void timestamps supported by the format. A checkpoint publishes the anchor before recycling covered segments. A crash in between must not apply the same committed change twice. [Anchor](../../../crates/brew-native/src/anchor.rs), [replay](../../../crates/brew-txn/src/log/replay.rs)
+The native catalog stores a log anchor containing database identity, durable cut and per-lane replay positions, with void timestamps supported by the format. A checkpoint publishes the anchor before recycling covered segments. A crash in between must not apply the same committed change twice. [Anchor](../../../crates/brew-storage-cask/src/anchor.rs), [replay](../../../crates/brew-storage/src/txn/log/replay.rs)
 
 Records larger than supported staging limits, unsupported value encodings and schema changes outside replayable DDL use the database's checkpoint fallback. A WAL format primitive alone does not establish coverage for every SQL write.
 

@@ -9,17 +9,7 @@ use crate::database::Shared;
 use crate::prepared::Prepared;
 use crate::result::{Notice, QueryResult};
 
-/// Where a connection is in a transaction block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Transaction {
-    /// No `BEGIN` is open. Each statement is its own transaction.
-    Idle,
-    /// A `BEGIN` is open.
-    Open,
-    /// A statement failed in the open transaction, and only `COMMIT` or `ROLLBACK` runs until it
-    /// ends.
-    Aborted,
-}
+pub use brew_txn::Transaction;
 
 /// The resolved destination of a COPY or appender. Data-only changes do not invalidate it.
 #[derive(Debug, Clone)]
@@ -116,13 +106,13 @@ impl Connection {
     /// Where the connection is in a transaction block. A PostgreSQL server sends this in each
     /// `ReadyForQuery`.
     pub fn transaction(&self) -> Transaction {
-        self.shared.block()
+        self.shared.conn.txn.block()
     }
 
     /// Marks the open transaction block as aborted, for a statement that failed outside of the
     /// engine, such as a `SET ROLE` that a server runs itself. Does nothing with no block open.
     pub fn abort_transaction(&self) {
-        self.shared.abort_block();
+        self.shared.conn.txn.abort_block();
     }
 
     /// Records the PostgreSQL session that speaks through this connection. From the next statement
@@ -336,7 +326,7 @@ impl Connection {
         let result = run("", &plan, &state, &cancel.internal(), under);
         let moved = state.catalog.sequences().any(|seq| seq.counter().moved());
         drop(state);
-        if moved && !self.shared.transacting() {
+        if moved && !self.shared.conn.txn.transacting() {
             self.shared.settle(self.shared.writing())?;
         }
         let result = result?;
@@ -364,7 +354,7 @@ impl Connection {
         shared.insert_batches(target, input, &token).map_err(|error| {
             let error = self.shared.process_error(error);
             if self.shared.aborts(&error) {
-                self.shared.abort_block();
+                self.shared.conn.txn.abort_block();
             }
             error
         })

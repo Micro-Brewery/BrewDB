@@ -412,3 +412,26 @@ fn scanner_errors_and_cancellation_discard_partial_results() -> Result<()> {
     assert_eq!(db.value("SELECT sum(id) FROM custom_seq(3)")?, Value::HugeInt(6));
     Ok(())
 }
+
+#[test]
+fn cancelled_insert_rolls_back_an_earlier_flush_in_the_same_transaction() -> Result<()> {
+    let db = Database::new();
+    db.register_table_function(Arc::new(CustomSeqFunction::default()))?;
+    let con = db.connect();
+    con.execute("CREATE TABLE dst(id BIGINT)")?;
+    con.execute("BEGIN")?;
+    let mut app = con.appender("dst")?;
+    app.append_row([Value::BigInt(99)])?;
+    app.close()?;
+    con.execute("SET max_execution_time=100")?;
+    let error = con
+        .execute("INSERT INTO dst SELECT id FROM custom_seq(3, prefix := 'stall_after_chunk')")
+        .expect_err("the blocked scan must be cancelled");
+    assert!(error.to_string().contains("maximum execution time"), "{error}");
+    assert_eq!(con.transaction(), brew::Transaction::Aborted);
+    con.execute("COMMIT")?;
+    assert_eq!(con.transaction(), brew::Transaction::Idle);
+    con.execute("SET max_execution_time=60000")?;
+    assert_eq!(con.value("SELECT count(*) FROM dst")?, Value::BigInt(0));
+    Ok(())
+}

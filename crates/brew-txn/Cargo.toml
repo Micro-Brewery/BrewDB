@@ -1,0 +1,23 @@
+[package]
+name = "brew-txn"
+description = "Snapshot transactions, write conflicts, commit and logical journaling."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-common.workspace = true
+brew-io.workspace = true
+brew-storage.workspace = true
+brew-vector.workspace = true
+
+[lints]
+workspace = true

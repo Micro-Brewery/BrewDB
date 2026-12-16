@@ -25,15 +25,16 @@ use brew_physical_planner::InsertGlobalState;
 use brew_storage::{
     KeySpec,
     engine::{
-        LocalTableWriter, TableStorage, TableWriter, TxnContext, TxnId, WriteCapabilities,
-        WriteContext, WriteWorkers,
+        LocalTableWriter, TableStorage, TableWriter, TxnContext, WriteCapabilities, WriteContext,
+        WriteWorkers,
     },
     key_set::Seen,
     persisted::{Constraints, StreamWriteSpec},
 };
+use brew_txn::TableAppend;
 use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector};
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError, atomic::Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 #[inline]
@@ -102,7 +103,7 @@ impl Shared {
         {
             return Err(Error::invalid_input("cannot execute INSERT on a read-only database"));
         }
-        if let Some(open) = self.open().as_ref() {
+        if let Some(open) = self.conn.txn.access() {
             if open.aborted {
                 return Err(Error::transaction(
                     "Current transaction is aborted (please ROLLBACK)".to_owned(),
@@ -124,7 +125,7 @@ impl Shared {
         scope: &Query<'_>,
     ) -> Result<()> {
         self.check_insert_access(target)?;
-        let writing = (!self.transacting()).then(|| self.writing());
+        let writing = (!self.conn.txn.transacting()).then(|| self.writing());
         let result = (|| {
             let mut state = self.write();
             target.verify(self, &state)?;
@@ -232,7 +233,7 @@ impl InsertOperation<'_> {
         let shared = self.shared;
         let Some(path) = shared.instance.path.as_ref() else { return Ok(None) };
         if !shared.instance.writable
-            || shared.transacting()
+            || shared.conn.txn.transacting()
             || !self.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
             || self.checks.is_some()
             || self.state.row_storage(self.name).is_err()
@@ -283,15 +284,7 @@ impl InsertOperation<'_> {
         }
         let memory = shared.budget().memory;
         let ordered = if self.state.row_storage(self.name).is_err() {
-            if shared.transacting() || conflict {
-                return Err(Error::not_implemented(
-                    "table writer cannot roll back a published INSERT in a transaction",
-                ));
-            }
-            let txn = TxnContext::read_write(
-                TxnId(shared.instance.transactions.fetch_add(1, Ordering::Relaxed) + 1),
-                brew_catalog::revision_now(),
-            );
+            let txn = shared.conn.txn.external_write(conflict)?;
             let storage = self.state.table_storage_arc(self.name)?;
             let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
             if !defer && storage.supports_parallel_write() {
@@ -339,7 +332,7 @@ impl InsertOperation<'_> {
                     .as_ref()
                     .ok_or_else(|| Error::internal("missing load path"))?;
                 load.publish(global, &self.write_context(global.received()))?;
-                shared.unlogged();
+                shared.conn.txn.unlogged();
                 let reader =
                     crate::persisted_store().open_catalog(path, None)?.table(&self.name.table)?;
                 let count = reader.row_count();
@@ -359,7 +352,7 @@ impl InsertOperation<'_> {
                     )?;
                     let oid = self.state.catalog.table(self.name)?.oid();
                     cancel.reads().note_table(oid);
-                    shared.wrote(oid, |written, _| written.opaque());
+                    shared.conn.txn.opaque(oid);
                     InsertOutcome { count, written }
                 } else {
                     InsertInput::Batches(batch).write(self, capture)?
@@ -495,9 +488,6 @@ impl InsertOperation<'_> {
     fn foreign_keys(&self, rows: &[Chunk]) -> Result<()> {
         foreign::missing(self.state, self.name, rows)
     }
-    fn conflicts(&self, rows: &[Chunk]) -> Result<()> {
-        self.shared.refuse_keys_since(self.state, self.name, rows)
-    }
     fn project(&mut self, rows: &[Chunk]) -> Result<()> {
         if let Some(plan) = self.returning.take() {
             self.projected = Some(self.shared.project_returning(
@@ -516,67 +506,6 @@ impl InsertOperation<'_> {
     }
     fn written(&mut self) -> Result<()> {
         self.state.catalog.table_appending(self.name)?;
-        Ok(())
-    }
-    fn stage(&mut self, input: TableAppend<'_>, effect: InsertEffect) -> Result<()> {
-        let shared = self.shared;
-        let name = self.name;
-        let tx = effect == InsertEffect::Append && shared.transacting();
-        let log = effect == InsertEffect::Append && shared.journals(name);
-        let mut staged = None;
-        let mut noted = None;
-        let mut values = None;
-        match &input {
-            TableAppend::Chunks(chunks) => {
-                if log {
-                    let fields = self.state.catalog.table(name)?.columns();
-                    staged = shared
-                        .journal()
-                        .as_ref()
-                        .map(|journal| journal.encode(&name.schema, &name.table, fields, chunks));
-                }
-                if tx {
-                    noted = Some(chunks.clone());
-                }
-            }
-            TableAppend::Rows(rows) => {
-                if tx {
-                    let refs = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
-                    shared.refuse_row_keys_since(self.state, name, &refs)?;
-                }
-                if tx || log {
-                    values = Some(std::borrow::Cow::Borrowed(*rows));
-                }
-            }
-            TableAppend::Single(row) => {
-                if tx {
-                    shared.refuse_row_keys_since(self.state, name, &[*row])?;
-                }
-                if tx || log {
-                    values = Some(std::borrow::Cow::Owned(vec![row.to_vec()]));
-                }
-            }
-        }
-        let (meta, storage) = self.state.table_appending(name)?;
-        input.apply(storage, shared.budget().pool.threads())?;
-        if let Some(rows) = values {
-            if log {
-                shared.stage_rows(name, meta.columns(), &rows);
-            }
-            if tx {
-                shared.wrote(meta.oid(), |written, _| {
-                    written.appended_values(meta.columns(), rows.into_owned())
-                });
-            }
-        }
-        if let Some(noted) = noted {
-            shared.wrote(meta.oid(), |written, _| written.appended(noted));
-        }
-        if let Some(payload) = staged
-            && let Some(journal) = shared.journal().as_mut()
-        {
-            journal.stage(payload);
-        }
         Ok(())
     }
 }
@@ -832,32 +761,6 @@ impl LocalTableWriter for OrderedWorker {
     }
 }
 
-/// One atomic row-store mutation. Only owned column batches can outlive
-/// the call. A prepared single row can be consumed without materialization.
-#[derive(Debug)]
-pub(crate) enum TableAppend<'a> {
-    /// The sealed output of the sink.
-    Chunks(Vec<Chunk>),
-    /// An embedding client already has a slice of correctly typed rows.
-    Rows(&'a [Vec<Value>]),
-    /// A prepared statement's directly bound row.
-    Single(&'a [Value]),
-}
-
-impl TableAppend<'_> {
-    /// Apply all rows in a single storage call after the transaction has admitted them.
-    ///
-    /// # Errors
-    /// Propagates constraint violations and storage failures.
-    fn apply(self, storage: &mut dyn brew_storage::RowStorageMut, workers: usize) -> Result<()> {
-        match self {
-            Self::Chunks(chunks) => storage.append_all(chunks, workers),
-            Self::Rows(rows) => storage.append_rows(rows),
-            Self::Single(row) => storage.append_row(row),
-        }
-    }
-}
-
 /// Result of the physical write, before statement-level returning and commit.
 #[derive(Debug)]
 pub(crate) struct InsertOutcome {
@@ -865,16 +768,6 @@ pub(crate) struct InsertOutcome {
     pub count: usize,
     /// Rows needed by RETURNING or a transition table.
     pub written: Vec<Chunk>,
-}
-
-/// How the transaction coordinator records newly inserted rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InsertEffect {
-    /// Ordinary appends have individual key claims and WAL records.
-    Append,
-    /// ON CONFLICT has classified the rows against its snapshot. The enclosing
-    /// operation records a single opaque change and detects conflicts at commit.
-    Upsert,
 }
 
 /// Input to the transaction phase. Prepared rows can remain borrowed for its duration.
@@ -900,7 +793,11 @@ impl InsertInput<'_> {
         if capture {
             return Err(Error::internal("borrowed Insert rows require direct projection"));
         }
-        env.stage(rows, InsertEffect::Append)?;
+        env.shared
+            .conn
+            .txn
+            .prepare_append(env.state, env.name, rows)?
+            .apply(env.state, env.shared.budget().pool.threads())?;
         Ok(InsertOutcome { count, written: Vec::new() })
     }
 
@@ -914,7 +811,7 @@ impl InsertInput<'_> {
         env: &mut InsertOperation<'_>,
         capture: bool,
     ) -> Result<InsertOutcome> {
-        let (batch, effect) = match self {
+        let (batch, selected) = match self {
             Self::Rows([row]) => {
                 return Self::borrowed(env, capture, TableAppend::Single(row), 1);
             }
@@ -925,8 +822,8 @@ impl InsertInput<'_> {
             Self::Typed(rows) => {
                 return Self::borrowed(env, capture, TableAppend::Rows(rows), rows.len());
             }
-            Self::Batches(batch) => (batch, InsertEffect::Append),
-            Self::Selected(batch) => (batch, InsertEffect::Upsert),
+            Self::Batches(batch) => (batch, false),
+            Self::Selected(batch) => (batch, true),
         };
         let mut pending = batch.pending;
         let chunks = batch.chunks;
@@ -948,11 +845,11 @@ impl InsertInput<'_> {
             writer.publish(&env.write_context(count as u64))?;
             env.written()?;
         } else {
-            if effect == InsertEffect::Append {
-                env.conflicts(&chunks)?;
-            }
-            env.project(&chunks)?;
-            env.stage(TableAppend::Chunks(chunks), effect)?;
+            let input =
+                if selected { TableAppend::Selected(chunks) } else { TableAppend::Chunks(chunks) };
+            let append = env.shared.conn.txn.prepare_append(env.state, env.name, input)?;
+            env.project(append.chunks())?;
+            append.apply(env.state, env.shared.budget().pool.threads())?;
         }
         Ok(InsertOutcome { count, written })
     }

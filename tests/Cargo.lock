@@ -65,6 +65,7 @@ dependencies = [
  "brew-pipeline",
  "brew-storage",
  "brew-system-tables",
+ "brew-txn",
  "brew-vector",
  "iana-time-zone",
 ]
@@ -248,6 +249,17 @@ dependencies = [
  "brew-catalog",
  "brew-common",
  "brew-functions",
+ "brew-io",
+ "brew-storage",
+ "brew-vector",
+]
+
+[[package]]
+name = "brew-txn"
+version = "0.10.16"
+dependencies = [
+ "brew-catalog",
+ "brew-common",
  "brew-io",
  "brew-storage",
  "brew-vector",

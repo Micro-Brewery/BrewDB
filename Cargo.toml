@@ -86,6 +86,7 @@ brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
 brew-storage-file = { version = "=0.10.16", path = "crates/brew-storage-file" }
 brew-storage-cask = { version = "=0.10.16", path = "crates/brew-storage-cask" }
 brew-system-tables = { version = "=0.10.16", path = "crates/brew-system-tables" }
+brew-txn = { version = "=0.10.16", path = "crates/brew-txn" }
 brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 ring = "0.17.14"

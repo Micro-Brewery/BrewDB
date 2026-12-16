@@ -40,7 +40,7 @@ Fresh-file database paths can use a temporary file and publication rename. Appen
 
 ## 02.6 Checkpoint and WAL
 
-A transaction commit can be durable through the WAL before a checkpoint writes native pages. Checkpoint publishes a log anchor in the native catalog before retiring covered log segments. Large writes or unsupported log encodings can take a checkpoint path instead of ordinary row logging. [Journal integration](../../../crates/brew-engine/src/journal.rs)
+A transaction commit can be durable through the WAL before a checkpoint writes native pages. Checkpoint publishes a log anchor in the native catalog before retiring covered log segments. Large writes or unsupported log encodings can take a checkpoint path instead of ordinary row logging. [Journal integration](../../../crates/brew-txn/src/journal.rs)
 
 Automatic checkpoint settings and explicit CHECKPOINT belong to database transaction integration. Finishing a standalone native writer does not prove that the SQL transaction manager's entire durability contract was exercised.
 
