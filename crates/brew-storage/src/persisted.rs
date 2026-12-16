@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use brew_common::bounds::{Bound, Frequencies, Zones};
-use brew_common::metrics::LoadProfile;
 use brew_common::stat::Stat;
 use brew_common::{
     Clustering, ColumnFacts, DeclaredType, Error, Field, LogicalType, Result, Value,
@@ -22,7 +21,7 @@ use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
 use crate::MemoryTable;
-use crate::engine::TableStorage;
+use crate::engine::{TableStorage, TableWriter};
 use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
 use crate::key_set::KeySpec;
 use crate::zone::{Probe, Range};
@@ -890,42 +889,6 @@ pub struct StreamWriteSpec {
     pub create_new_file: bool,
 }
 
-/// Per-worker parallel encoding lane owned by one pipeline worker during a streaming load.
-pub trait PersistedStreamLane: Debug + Send {
-    /// Marks the start of a new source morsel, flushing any open stripe from the previous morsel.
-    ///
-    /// # Errors
-    /// Returns an error if encoding or writing the previous stripe fails.
-    fn start_morsel(&mut self, morsel: u64) -> Result<()>;
-    /// Absorbs one chunk of rows into this worker's active stripe buffer.
-    ///
-    /// # Errors
-    /// Returns an error if encoding or writing a full stripe fails.
-    fn push(&mut self, chunk: Chunk) -> Result<()>;
-    /// Flushes remaining rows in this lane and reports worker timing to the load profile.
-    ///
-    /// # Errors
-    /// Returns an error if final stripe encoding or writing fails.
-    fn finish(self: Box<Self>) -> Result<()>;
-}
-
-/// Parallel streaming table writer supporting concurrent stripe encoding and atomic publication.
-pub trait PersistedStreamWriter: Debug + Send + Sync {
-    /// Preferred morsel gather row count for optimal stripe sizing.
-    fn gather_rows(&self) -> usize;
-    /// Live load profile tracking encode, merge, write, and publish stages.
-    fn profile(&self) -> Arc<LoadProfile>;
-    /// Allocates a worker-local lane for parallel chunk ingestion.
-    fn new_lane(&self) -> Box<dyn PersistedStreamLane>;
-    /// Finalizes and atomically publishes the loaded table to disk.
-    ///
-    /// # Errors
-    /// Returns an error if closing the writer or publishing the file fails.
-    fn commit(&self) -> Result<()>;
-    /// Aborts the load, removing any temporary file and closing the load profile.
-    fn abort(&self);
-}
-
 /// Pending text-sketch (trigram/posting) work prepared against a persisted catalog snapshot.
 pub trait PendingTextSketches: Debug + Send {
     /// Table names whose text sketches need rebuilding.
@@ -1085,7 +1048,7 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns an error if initializing the writer or scratch file fails.
-    fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Arc<dyn PersistedStreamWriter>>;
+    fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Box<dyn TableWriter>>;
 
     /// Creates a new empty in-memory row table storage.
     ///

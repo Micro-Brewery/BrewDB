@@ -166,9 +166,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
             query: self.query,
             expressions: None,
         };
-        brew_physical_planner::operators::insert::InsertInput::Rows(rows)
-            .write(&mut env, false)
-            .map(|_| ())
+        crate::insert::InsertInput::Rows(rows).write(&mut env, false).map(|_| ())
     }
 
     fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {

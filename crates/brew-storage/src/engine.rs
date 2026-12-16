@@ -474,8 +474,56 @@ pub struct WrittenFile {
     pub partition: Option<Vec<(String, Value)>>,
 }
 
+/// Scheduling requirements for one statement's write workers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WriteCapabilities {
+    /// Workers may receive independent parts of the input concurrently.
+    pub parallel: bool,
+    /// Preserve source partition boundaries when packing small batches.
+    pub keeps_morsels: bool,
+    /// Preferred number of rows in a source partition, or zero for no preference.
+    pub gather_rows: usize,
+}
+
+/// Private input owned by one worker until it joins the statement.
+pub trait LocalTableWriter: Debug + Send {
+    /// Start a source partition. Ordered writers may ignore the boundary.
+    ///
+    /// # Errors
+    /// Returns any error flushing the previous partition.
+    fn start_morsel(&mut self, _index: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Accept one complete batch into private state.
+    ///
+    /// # Errors
+    /// Returns validation, memory or storage failures.
+    fn push(&mut self, chunk: Chunk) -> Result<()>;
+    /// Join this worker's state without publishing its rows.
+    ///
+    /// # Errors
+    /// Returns any error flushing or merging private state.
+    fn finish(self: Box<Self>) -> Result<()>;
+}
+
+/// The input side of a write. Only the statement owner may publish it.
+pub trait WriteWorkers: Debug + Send + Sync {
+    /// Scheduling requirements, fixed for the lifetime of this write.
+    fn capabilities(&self) -> WriteCapabilities {
+        WriteCapabilities::default()
+    }
+    /// Create one independent worker.
+    fn local(self: Arc<Self>) -> Box<dyn LocalTableWriter>;
+}
+
 /// Transactional write handle for inserting, deleting, or updating rows in a [`TableStorage`].
 pub trait TableWriter: Debug + Send {
+    /// Optional worker factory for this write. A caller uses either worker
+    /// input or serial append, then publishes through the same finish call.
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+        None
+    }
+
     /// Appends a batch of rows and returns the number of rows written.
     ///
     /// # Errors
@@ -599,6 +647,13 @@ pub trait TableStorage: Debug + Send + Sync {
     /// Returns an error if the table or transaction is read-only.
     fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
         Err(brew_common::Error::transaction("cannot write to a read-only table"))
+    }
+
+    /// Whether to open the writer before scheduling input to obtain its
+    /// worker factory. Otherwise it opens lazily on the first accepted row.
+    /// Deferred writes always use the serial append interface.
+    fn supports_parallel_write(&self) -> bool {
+        false
     }
 
     /// Expanded paths for serializing a bound scan without repeating discovery.

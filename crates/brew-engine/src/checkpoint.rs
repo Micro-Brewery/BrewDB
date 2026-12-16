@@ -1,22 +1,22 @@
-//! Catalog-level persisted storage helpers, maintenance indexing, and streamed load sink.
+//! Catalog-level persisted storage helpers, maintenance indexing, and load eligibility.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use brew_catalog::{Catalog, DEFAULT_CATALOG, Key, QualifiedName, TableMeta};
-use brew_common::{Clustering, Error, Field, LogicalType, Result, Value};
+use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta};
+use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
-    Constraints, GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
-    PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
+    GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
+    SectionAttachment, ViewEntry,
 };
 use brew_storage::{RowAccess, RowStorage};
 use brew_vector::{Chunk, Data, Selection, Vector};
 
 use crate::database::*;
 use crate::persistence::{dropped, held_rows};
-use crate::state::{DatabaseState, key_specs, storage_constraints_of};
+use crate::state::{DatabaseState, storage_constraints_of};
 
 pub(crate) use brew_storage::persisted::check_block_size;
 
@@ -667,68 +667,4 @@ pub(crate) fn appendable(
         .map(|table| table.name().table.clone())
         .collect::<BTreeSet<_>>();
     Ok(carried == persisted && others == persisted.len())
-}
-
-fn key_constraints(keys: &[Key]) -> Result<Constraints> {
-    let mut stored = Constraints::default();
-    for key in keys {
-        let columns = key
-            .columns
-            .iter()
-            .map(|&column| u16::try_from(column))
-            .collect::<std::result::Result<Vec<u16>, _>>()
-            .map_err(|_| Error::internal("a key over a column past what a file can name"))?;
-        stored.keys.push((columns, key.primary));
-    }
-    Ok(stored)
-}
-
-/// A stream remains private until the engine has released the read side of the query.
-pub(crate) struct PendingLoad {
-    writer: Arc<dyn PersistedStreamWriter>,
-    published: bool,
-}
-impl PendingLoad {
-    pub(crate) fn open(
-        path: &Path,
-        target: &brew_logical_planner::InsertTarget,
-        clustering: Option<Clustering>,
-        keys: &[Key],
-        memory: &brew_common::Memory,
-        create_new_file: bool,
-    ) -> Result<(Self, Arc<brew_physical_planner::InsertGlobalState>)> {
-        let spec = StreamWriteSpec {
-            target: path.to_path_buf(),
-            table_name: target.name.table.clone(),
-            fields: target.fields.to_vec(),
-            clustering,
-            constraints: key_constraints(keys)?,
-            memory_limit: memory.limit(),
-            create_new_file,
-        };
-        let writer = crate::persisted_store().open_stream_writer(spec)?;
-        let global = brew_physical_planner::InsertGlobalState::streaming(
-            target.clone(),
-            memory,
-            writer.clone(),
-            key_specs(keys),
-        );
-        Ok((Self { writer, published: false }, global))
-    }
-    pub(crate) fn publish(
-        mut self,
-        global: &brew_physical_planner::InsertGlobalState,
-    ) -> Result<()> {
-        global.take_stream(&self.writer)?;
-        self.writer.commit()?;
-        self.published = true;
-        Ok(())
-    }
-}
-impl Drop for PendingLoad {
-    fn drop(&mut self) {
-        if !self.published {
-            self.writer.abort();
-        }
-    }
 }

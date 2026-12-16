@@ -7,10 +7,12 @@ use std::any::Any;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
+use brew::functions::{
+    LocalTableWriter, TableStorage, TableWriter, TxnContext, WriteCapabilities, WriteWorkers,
+};
 use brew::{Database, Field, LogicalType, Value};
 use brew_catalog::QualifiedName;
 use brew_common::{Error, Result};
-use brew_storage::engine::{TableStorage, TableWriter, TxnContext};
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
     TableScanner, TableStatistics,
@@ -19,6 +21,7 @@ use brew_vector::Chunk;
 
 #[derive(Debug)]
 struct ExternalTable {
+    parallel: bool,
     events: Arc<RwLock<Vec<&'static str>>>,
     fail: Option<&'static str>,
     requests: RwLock<Vec<ScanRequest>>,
@@ -30,6 +33,7 @@ struct ExternalTable {
 impl ExternalTable {
     fn new(schema: Vec<Field>) -> Self {
         Self {
+            parallel: false,
             events: Arc::default(),
             fail: None,
             requests: RwLock::default(),
@@ -118,7 +122,50 @@ impl TableScanner for ExternalScan {
 }
 
 #[derive(Debug)]
+struct Workers {
+    events: Arc<RwLock<Vec<&'static str>>>,
+    staged: RwLock<Vec<Chunk>>,
+    fail: Option<&'static str>,
+}
+
+impl WriteWorkers for Workers {
+    fn capabilities(&self) -> WriteCapabilities {
+        WriteCapabilities { parallel: true, keeps_morsels: true, gather_rows: 4096 }
+    }
+    fn local(self: Arc<Self>) -> Box<dyn LocalTableWriter> {
+        Box::new(Worker { owner: self, chunks: Vec::new() })
+    }
+}
+
+#[derive(Debug)]
+struct Worker {
+    owner: Arc<Workers>,
+    chunks: Vec<Chunk>,
+}
+
+impl LocalTableWriter for Worker {
+    fn start_morsel(&mut self, _: u64) -> Result<()> {
+        self.owner.events.write().unwrap().push("morsel");
+        Ok(())
+    }
+    fn push(&mut self, chunk: Chunk) -> Result<()> {
+        self.owner.events.write().unwrap().push("push");
+        self.chunks.push(chunk);
+        Ok(())
+    }
+    fn finish(self: Box<Self>) -> Result<()> {
+        self.owner.events.write().unwrap().push("combine");
+        self.owner.staged.write().unwrap().extend(self.chunks);
+        if self.owner.fail == Some("combine") {
+            return Err(Error::internal("injected combine failure"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct ExternalWriter {
+    workers: Option<Arc<Workers>>,
     events: Arc<RwLock<Vec<&'static str>>>,
     fail: Option<&'static str>,
     chunks: Arc<RwLock<Vec<Chunk>>>,
@@ -127,6 +174,10 @@ struct ExternalWriter {
 }
 
 impl TableWriter for ExternalWriter {
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+        self.workers.clone().map(|w| w as Arc<dyn WriteWorkers>)
+    }
+
     fn append(&mut self, chunk: &Chunk) -> Result<u64> {
         self.events.write().unwrap().push("append");
         if self.fail == Some("append") || (self.fail == Some("second") && !self.staged.is_empty()) {
@@ -153,6 +204,9 @@ impl TableWriter for ExternalWriter {
         let mut guard =
             self.chunks.write().map_err(|_| Error::internal("external chunks lock poisoned"))?;
         guard.extend(self.staged);
+        if let Some(workers) = self.workers {
+            guard.append(&mut workers.staged.write().unwrap());
+        }
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -220,12 +274,23 @@ impl TableStorage for ExternalTable {
         }))
     }
 
+    fn supports_parallel_write(&self) -> bool {
+        self.parallel
+    }
+
     fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
         self.events.write().unwrap().push("create");
         if self.fail == Some("create") {
             return Err(Error::internal("injected create failure"));
         }
         Ok(Box::new(ExternalWriter {
+            workers: (self.parallel && self.fail != Some("missing")).then(|| {
+                Arc::new(Workers {
+                    events: self.events.clone(),
+                    staged: RwLock::default(),
+                    fail: self.fail,
+                })
+            }),
             events: self.events.clone(),
             fail: self.fail,
             chunks: Arc::clone(&self.chunks),
@@ -303,9 +368,17 @@ fn custom_non_cask_table_storage_runs_insert_select_filter_and_aggregate_e2e() {
 }
 
 fn destination(fail: Option<&'static str>) -> (Database, Arc<ExternalTable>) {
+    writer_destination(false, fail)
+}
+
+fn writer_destination(
+    parallel: bool,
+    fail: Option<&'static str>,
+) -> (Database, Arc<ExternalTable>) {
     let db = Database::new();
     let mut table = ExternalTable::new(vec![Field::new("id", LogicalType::Integer)]);
     table.fail = fail;
+    table.parallel = parallel;
     let table = Arc::new(table);
     db.register_table_storage(QualifiedName::new("memory", "main", "dst"), table.clone()).unwrap();
     (db, table)
@@ -386,4 +459,87 @@ fn returning_errors_abort_external_writes_before_publication() {
     let result = db.execute("INSERT INTO dst VALUES (17) RETURNING id").unwrap();
     assert_eq!(result.value_at(0, 0), Value::Integer(17));
     assert_eq!(table.events.read().unwrap().last(), Some(&"finish"));
+}
+
+#[test]
+fn both_backends_deliver_to_external_workers_and_publish_once() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = writer_destination(true, None);
+        db.execute("CREATE TABLE src AS SELECT i::INTEGER AS i FROM range(20000) t(i)").unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        let result = db.execute("INSERT INTO dst SELECT i FROM src").unwrap();
+        assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), backend == "compiled");
+        assert_eq!(db.value("SELECT count(*) FROM dst").unwrap(), Value::BigInt(20000));
+        assert_eq!(db.value("SELECT sum(id) FROM dst").unwrap(), Value::HugeInt(199_990_000));
+        let events = table.events.read().unwrap();
+        assert_eq!(events.first(), Some(&"create"));
+        assert!(events.contains(&"push") && events.contains(&"combine"));
+        if backend == "vectorized" {
+            assert!(events.contains(&"morsel"));
+        }
+        assert!(!events.contains(&"append"));
+        assert_eq!(events.last(), Some(&"finish"));
+        assert_eq!(events.iter().filter(|&&e| e == "finish").count(), 1);
+        drop(events);
+        table.events.write().unwrap().clear();
+        assert!(db.execute("INSERT INTO dst SELECT i + 2147464000 FROM src").is_err());
+        assert_eq!(table.events.read().unwrap().last(), Some(&"abort"));
+        assert_eq!(db.value("SELECT count(*) FROM dst").unwrap(), Value::BigInt(20000));
+    }
+}
+
+#[test]
+fn parallel_writer_failures_never_retry_on_the_serial_interface() {
+    for fail in ["missing", "combine", "finish"] {
+        let (db, table) = writer_destination(true, Some(fail));
+        db.execute("INSERT INTO dst VALUES (1)").unwrap_err();
+        let events = table.events.read().unwrap();
+        assert!(!events.contains(&"append"));
+        assert_eq!(events.iter().filter(|&&e| e == "create").count(), 1);
+        assert_eq!(events.last(), Some(if fail == "finish" { &"finish" } else { &"abort" }));
+        assert!(table.chunks.read().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn appender_uses_workers_but_returning_defers_delivery_until_validation() {
+    let (db, table) = writer_destination(true, None);
+    let con = db.connect();
+    let mut app = con.appender("dst").unwrap();
+    app.append_row([Value::Integer(7)]).unwrap();
+    app.flush().unwrap();
+    assert!(table.events.read().unwrap().contains(&"push"));
+    table.events.write().unwrap().clear();
+    db.execute("INSERT INTO dst VALUES (300) RETURNING id::TINYINT").unwrap_err();
+    assert_eq!(*table.events.read().unwrap(), ["create", "append", "abort"]);
+    assert_eq!(db.value("SELECT id FROM dst").unwrap(), Value::Integer(7));
+}
+
+#[test]
+fn outer_join_drain_uses_the_same_ordered_writer() {
+    let (db, table) = destination(None);
+    db.execute("SET engine = 'vectorized'").unwrap();
+    db.execute("INSERT INTO dst SELECT b.k::INTEGER FROM range(5) a(k) RIGHT JOIN range(3, 9) b(k) ON a.k = b.k").unwrap();
+    let rows: Vec<_> = db.query("SELECT id FROM dst ORDER BY id").unwrap().rows().collect();
+    assert_eq!(rows, (3..9).map(|i| vec![Value::Integer(i)]).collect::<Vec<_>>());
+    let events = table.events.read().unwrap();
+    assert_eq!(events.iter().filter(|&&e| e == "create").count(), 1);
+    assert_eq!(events.iter().filter(|&&e| e == "finish").count(), 1);
+}
+
+#[test]
+fn empty_input_does_not_publish_either_writer() {
+    for parallel in [false, true] {
+        let (db, table) = writer_destination(parallel, None);
+        db.execute("INSERT INTO dst SELECT 1 WHERE false").unwrap();
+        assert!(table.chunks.read().unwrap().is_empty());
+        let events = table.events.read().unwrap();
+        if parallel {
+            assert_eq!(events.first(), Some(&"create"));
+            assert_eq!(events.last(), Some(&"abort"));
+            assert!(!events.contains(&"finish"));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
 }

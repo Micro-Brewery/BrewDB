@@ -14,14 +14,15 @@ use brew_common::metrics::{LoadProfile, Span, Stage};
 use brew_common::{Clustering, Error, Field, LogicalType, Result};
 use brew_io::RealFilesystem;
 use brew_storage::MemoryTable;
-use brew_storage::engine::TableStorage;
+use brew_storage::engine::{
+    LocalTableWriter, TableStorage, TableWriter, WriteCapabilities, WriteWorkers,
+};
 use brew_storage::graph_model::Edge;
 use brew_storage::key_set::KeySpec;
 use brew_storage::persisted::{
     ColumnarSnapshot, Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
     PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore, PersistedPageCache,
-    PersistedStreamLane, PersistedStreamWriter, SectionAttachment, StreamWriteSpec, ViewEntry,
-    atomic_publish, dictionary_budget, scratch_path,
+    SectionAttachment, StreamWriteSpec, ViewEntry, atomic_publish, dictionary_budget, scratch_path,
 };
 use brew_vector::Chunk;
 
@@ -374,7 +375,7 @@ impl CaskStreamLane {
     }
 }
 
-impl PersistedStreamLane for CaskStreamLane {
+impl LocalTableWriter for CaskStreamLane {
     fn start_morsel(&mut self, morsel: u64) -> Result<()> {
         self.ensure_started();
         self.shared.hand_over(&mut self.state)?;
@@ -419,20 +420,17 @@ impl PersistedStreamLane for CaskStreamLane {
     }
 }
 
-impl PersistedStreamWriter for CaskStreamWriter {
-    fn gather_rows(&self) -> usize {
-        GATHER_ROWS
+impl WriteWorkers for CaskStreamWriter {
+    fn capabilities(&self) -> WriteCapabilities {
+        WriteCapabilities { parallel: true, keeps_morsels: true, gather_rows: GATHER_ROWS }
     }
 
-    fn profile(&self) -> Arc<LoadProfile> {
-        Arc::clone(&self.profile)
+    fn local(self: Arc<Self>) -> Box<dyn LocalTableWriter> {
+        Box::new(CaskStreamLane { shared: self, state: CaskStreamLaneState::default() })
     }
+}
 
-    fn new_lane(&self) -> Box<dyn PersistedStreamLane> {
-        // Clone via Arc from the owning call site; we hold a self-arc in the outer wrapper.
-        unreachable!("CaskStreamWriterHandle supplies lanes")
-    }
-
+impl CaskStreamWriter {
     fn commit(&self) -> Result<()> {
         let writer = self
             .writer
@@ -464,31 +462,52 @@ impl PersistedStreamWriter for CaskStreamWriter {
     }
 }
 
+/// The coordinator owns publication. A serial caller gets one private lane
+/// on its first append. Parallel callers allocate lanes directly from the stream.
 #[derive(Debug)]
-struct CaskStreamWriterHandle(Arc<CaskStreamWriter>);
+struct CaskLoad {
+    stream: Arc<CaskStreamWriter>,
+    serial: Option<Box<dyn LocalTableWriter>>,
+}
 
-impl PersistedStreamWriter for CaskStreamWriterHandle {
-    fn gather_rows(&self) -> usize {
-        self.0.gather_rows()
+impl TableWriter for CaskLoad {
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+        Some(self.stream.clone())
     }
 
-    fn profile(&self) -> Arc<LoadProfile> {
-        self.0.profile()
+    fn append(&mut self, chunk: &Chunk) -> Result<u64> {
+        self.append_owned(chunk.clone())
     }
 
-    fn new_lane(&self) -> Box<dyn PersistedStreamLane> {
-        Box::new(CaskStreamLane {
-            shared: Arc::clone(&self.0),
-            state: CaskStreamLaneState::default(),
-        })
+    fn append_owned(&mut self, chunk: Chunk) -> Result<u64> {
+        let rows = chunk.len() as u64;
+        self.serial.get_or_insert_with(|| self.stream.clone().local()).push(chunk)?;
+        Ok(rows)
     }
 
-    fn commit(&self) -> Result<()> {
-        self.0.commit()
+    fn delete_rows(&mut self, _: &[u64]) -> Result<u64> {
+        Err(Error::not_implemented("a load cannot delete rows"))
     }
 
-    fn abort(&self) {
-        self.0.abort();
+    fn update_rows(&mut self, _: &[u64], _: &Chunk) -> Result<u64> {
+        Err(Error::not_implemented("a load cannot update rows"))
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<()> {
+        let result = self
+            .serial
+            .take()
+            .map_or(Ok(()), |lane| lane.finish())
+            .and_then(|()| self.stream.commit());
+        if result.is_err() {
+            self.stream.abort();
+        }
+        result
+    }
+
+    fn abort(self: Box<Self>) -> Result<()> {
+        self.stream.abort();
+        Ok(())
     }
 }
 
@@ -660,8 +679,8 @@ impl PersistedDatabaseStore for CaskStore {
         Ok(Box::new(CaskPendingTextSketches { path: path.to_path_buf(), tables, stale }))
     }
 
-    fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Arc<dyn PersistedStreamWriter>> {
-        Ok(Arc::new(CaskStreamWriterHandle(CaskStreamWriter::open(spec)?)))
+    fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Box<dyn TableWriter>> {
+        Ok(Box::new(CaskLoad { stream: CaskStreamWriter::open(spec)?, serial: None }))
     }
 
     fn create_table(
@@ -701,5 +720,44 @@ impl PersistedDatabaseStore for CaskStore {
         cask.set_clustering(clustering);
         cask.set_revision(revision);
         Ok(Arc::new(cask))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brew_common::Value;
+    use brew_vector::Vector;
+
+    #[test]
+    fn a_load_can_use_the_serial_table_writer_contract() {
+        let path =
+            std::env::temp_dir().join(format!("brew-serial-load-{}.brew", std::process::id()));
+        let spec = || StreamWriteSpec {
+            target: path.clone(),
+            table_name: "t".to_owned(),
+            fields: vec![Field::new("id", LogicalType::Integer)],
+            clustering: None,
+            constraints: Constraints::default(),
+            memory_limit: None,
+            create_new_file: true,
+        };
+        let chunk = Chunk::new(vec![
+            Vector::from_values(LogicalType::Integer, &[Value::Integer(7)]).unwrap(),
+        ])
+        .unwrap();
+        let mut writer = CaskStore.open_stream_writer(spec()).unwrap();
+        assert_eq!(writer.append(&chunk).unwrap(), 1);
+        writer.abort().unwrap();
+        assert!(!path.exists());
+
+        let mut writer = CaskStore.open_stream_writer(spec()).unwrap();
+        assert_eq!(writer.append(&chunk).unwrap(), 1);
+        assert_eq!(writer.append_owned(chunk).unwrap(), 1);
+        writer.finish().unwrap();
+        let reader = CaskStore.open_catalog(&path, None).unwrap().table("t").unwrap();
+        assert_eq!(reader.row_count(), 2);
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
     }
 }

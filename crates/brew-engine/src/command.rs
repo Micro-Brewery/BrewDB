@@ -28,8 +28,8 @@ use crate::execution::{
     Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
 };
 use crate::persistence::{
-    PendingLoad, Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist,
-    persist_main, replayable, seal, sketch, split, stored, vacuum_main, written_database,
+    Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist, persist_main,
+    replayable, seal, sketch, split, stored, vacuum_main, written_database,
 };
 use crate::query::{
     kept, optimized, parse_client_statements, parse_statements, plain_parameters_for,
@@ -1058,7 +1058,7 @@ impl Shared {
                             oid: pending.oid(),
                             fields: create.columns.as_slice().into(),
                         };
-                        let (load, sink) = PendingLoad::open(
+                        let (load, sink) = crate::insert::ParallelWrite::load(
                             path,
                             &target,
                             None,
@@ -1086,7 +1086,14 @@ impl Shared {
                         query.run_loading(cancel, self.budget().pool)?;
                         drop(query);
                         drop(reading);
-                        load.publish(&sink)?;
+                        load.publish(
+                            &sink,
+                            &brew_storage::engine::WriteContext {
+                                rows: sink.received(),
+                                max_threads: self.budget().pool.threads(),
+                                cancel,
+                            },
+                        )?;
                         let reader =
                             crate::persisted_store().open_catalog(path, None)?.table(&table)?;
                         let mut state = self.write();
@@ -1650,7 +1657,7 @@ impl Shared {
             brew_logical_planner::bind::Conflict,
             Option<&mut brew_logical_planner::bind::Checks>,
         ),
-        mut batch: brew_physical_planner::operators::insert::InsertBatch,
+        mut batch: crate::insert::InsertBatch,
     ) -> Result<(usize, Vec<Chunk>)> {
         let workers = self.budget().pool.threads();
         let (table, storage) = state.table_and_storage(name)?;
@@ -1758,8 +1765,7 @@ impl Shared {
                 expressions: Some((seams, session)),
             };
             batch.select(rows)?;
-            let outcome = brew_physical_planner::operators::insert::InsertInput::Selected(batch)
-                .write(&mut env, true)?;
+            let outcome = crate::insert::InsertInput::Selected(batch).write(&mut env, true)?;
             return Ok((outcome.count, outcome.written));
         }
         if let Some(checks) = checks {
