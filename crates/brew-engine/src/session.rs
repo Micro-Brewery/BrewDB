@@ -1,7 +1,7 @@
 //! Connection state, session projection and cleanup.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -17,44 +17,22 @@ use brew_parser::statement::{
     DeallocateStatement, ExecuteStatement, PrepareStatement, SelectStatement, SqlStatement,
     StatementKind,
 };
-use brew_storage::ReadMostly;
 use brew_storage::txn::log::CommitSync;
 
-use crate::journal::Journal;
+use crate::persistence::Flight;
 use crate::result::QueryResult;
 use crate::settings::{Local, Snapshot};
 use crate::state::DatabaseState;
-use crate::txn::serial::Reads;
-use crate::txn::{Board, Open};
+use brew_txn::Coordinator;
 
 use crate::database::*;
 use crate::query::{parse_statements, single_statement, statement_parameters, supply_parameters};
 
-/// What one connection holds apart from the others. See [`crate::txn`].
+/// What one connection holds apart from the others. See [`brew_txn`].
 #[derive(Debug)]
 pub(crate) struct Conn {
     random: Arc<brew_common::random::Generator>,
-    /// The transaction a `BEGIN` opened, until a `COMMIT` or a `ROLLBACK` closes it.
-    pub(crate) open: Mutex<Option<Open>>,
-    /// The transaction's own database state once it has touched the database, and an empty one otherwise.
-    pub(crate) state: ReadMostly<DatabaseState>,
-    /// Whether the statements read and write [`Conn::state`] rather than the committed state.
-    pub(crate) private: AtomicBool,
-    /// The log records the transaction staged for its commit, when the database has a log.
-    pub(crate) staged: Mutex<Option<Journal>>,
-    /// The database's, so a connection dropped in the middle of a transaction can close it.
-    pub(crate) registry: Arc<Board>,
-    /// The transaction the last statement met a row of and may wait for, zero for none. Set by
-    /// [`Shared::claim`] as it fails the statement, and taken by [`Shared::execute_ast`], which
-    /// waits once the statement has let go of everything and runs it again.
-    pub(crate) blocked: AtomicU64,
-    /// The number of the transaction the statement runs in, which `txid_current()` answers with.
-    /// See [`Shared::in_transaction`].
-    pub(crate) transaction: AtomicU64,
-    /// Whether the last statement failed because it met a row another transaction holds or
-    /// committed since the snapshot, set by [`Shared::clashed`] whether or not it may wait. See
-    /// [`Shared::in_transaction`], which runs the first statement of a transaction again then.
-    pub(crate) met: AtomicBool,
+    pub(crate) txn: Coordinator<DatabaseState, Flight>,
     /// Its number among the database's connections, which picks the log lane its commits go to.
     pub(crate) worker: usize,
     /// The statements `PREPARE` named, by the name in lower case, since the pin finds `"S"` under
@@ -66,9 +44,6 @@ pub(crate) struct Conn {
     /// The PostgreSQL session that speaks through this connection, from
     /// [`crate::Connection::set_postgres`].
     pub(crate) postgres: Mutex<Option<Arc<Postgres>>>,
-    /// When the transaction a `BEGIN` opened began, in microseconds since the epoch, zero for none.
-    /// Kept apart from [`Conn::open`] so that reading the session does not take that lock.
-    pub(crate) begun: AtomicI64,
     /// When the client sent the statement that runs now, zero when no server records it. See
     /// [`crate::Connection::set_statement_start`].
     pub(crate) received: AtomicI64,
@@ -92,8 +67,6 @@ pub(crate) struct Conn {
     /// The settings this connection set for itself, which it reads in front of the database's.
     /// See [`crate::settings::Local`].
     pub(crate) local: Mutex<Option<Box<Local>>>,
-    /// What the open transaction read, when it is a serializable one.
-    pub(crate) reads: Reads,
 }
 
 /// How many plans a connection keeps by the text of their query.
@@ -129,18 +102,9 @@ pub(crate) struct Named {
 
 impl Conn {
     pub(crate) fn new(instance: &Arc<DatabaseInstance>, worker: usize) -> Self {
-        let registry = Arc::clone(&instance.registry);
         Self {
             random: Arc::default(),
-            open: Mutex::default(),
-            // Only the thread of the connection reads it, so one reader slot is enough.
-            state: ReadMostly::narrow(DatabaseState::bare()),
-            private: AtomicBool::new(false),
-            staged: Mutex::default(),
-            registry,
-            blocked: AtomicU64::new(0),
-            transaction: AtomicU64::new(0),
-            met: AtomicBool::new(false),
+            txn: instance.transactions.connect(),
             worker,
             prepared: Mutex::default(),
             listed: Mutex::default(),
@@ -148,12 +112,10 @@ impl Conn {
             truncating: Mutex::default(),
             local: Mutex::default(),
             postgres: Mutex::default(),
-            begun: AtomicI64::new(0),
             received: AtomicI64::new(0),
             making: Mutex::default(),
             temporary: Mutex::default(),
             database: Arc::downgrade(instance),
-            reads: Reads::default(),
         }
     }
 
@@ -167,7 +129,7 @@ impl Conn {
         }
         let Some(instance) = self.database.upgrade() else { return };
         let _writing = instance.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut state = instance.state.write();
+        let mut state = instance.transactions.committed();
         for (name, oid) in made.iter().rev() {
             // A failure leaves the object where it is, which is what the session had before.
             let _ = match temporary_oid(&state.catalog, name) {
@@ -219,10 +181,6 @@ pub(crate) fn temporary_made(bound: &Bound) -> Option<QualifiedName> {
 /// connection ends.
 impl Drop for Conn {
     fn drop(&mut self) {
-        let open = self.open.get_mut().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some(snapshot) = open.and_then(|open| open.snapshot) {
-            self.registry.end(snapshot.id, false);
-        }
         if let Some(postgres) =
             self.postgres.get_mut().unwrap_or_else(PoisonError::into_inner).as_ref()
         {
@@ -241,7 +199,7 @@ impl Shared {
         if postgres.is_some() {
             session.set_postgres(postgres);
         }
-        let begun = self.conn.begun.load(Ordering::Acquire);
+        let begun = self.conn.txn.begun();
         if begun != 0 {
             session.set_begun(Some(begun));
         }
@@ -249,7 +207,7 @@ impl Shared {
         if received != 0 {
             session.set_statement_start(Some(received));
         }
-        session.set_transaction(self.conn.transaction.load(Ordering::Relaxed));
+        session.set_transaction(self.conn.txn.transaction_id());
         session
             .set_prepared(self.conn.listed.lock().unwrap_or_else(PoisonError::into_inner).clone());
         session

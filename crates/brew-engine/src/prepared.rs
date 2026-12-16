@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta};
+use brew_catalog::{Catalog, QualifiedName, TableMeta};
 use brew_common::{
     Cancel, DeclaredType, Error, Field, LogicalType, Memory, Origin, Result, Session, Value,
 };
@@ -109,7 +109,7 @@ struct EngineDirectWriteEnv<'a, 'q> {
     path: &'a brew_catalog::SearchPath,
     query: &'a crate::query::Query<'q>,
     transacting: bool,
-    pending_claim: Option<(i64, crate::txn::Marks)>,
+    pending_claim: Option<brew_txn::Marks>,
 }
 
 impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
@@ -130,7 +130,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn journals(&self, name: &QualifiedName) -> bool {
-        self.shared.journals(name)
+        self.shared.conn.txn.journals(name)
     }
 
     fn workers(&self) -> usize {
@@ -170,7 +170,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
-        self.shared.refuse_row_keys_since(self.state, name, rows)
+        self.shared.conn.txn.refuse_row_keys_since(self.state, name, rows)
     }
 
     fn prepare_row_claim(
@@ -181,7 +181,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         delete: bool,
         updated_columns: Option<(&[usize], bool)>,
     ) -> bool {
-        let watched = self.transacting || self.shared.registry().watched();
+        let watched = self.transacting || self.shared.conn.txn.watched();
         if !watched {
             self.pending_claim = None;
             return true;
@@ -191,13 +191,21 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         };
         // Only added to, which another writer adding to the row does not meet, unless waiting
         // is off and every write of a row is to fail as the pin's does.
+        let wait = !self.shared.config_snapshot().lock_timeout().is_zero();
         let columns = updated_columns.map(|(cols, all_additive)| {
-            let delta = all_additive && !self.shared.config_snapshot().lock_timeout().is_zero();
+            let delta = all_additive && wait;
             (cols, delta)
         });
-        match self.shared.claim(table, storage, delete, (&[row_number], table_rows), columns) {
+        match self.shared.conn.txn.claim(
+            table,
+            storage,
+            delete,
+            (&[row_number], table_rows),
+            columns,
+            wait,
+        ) {
             Ok(marks) => {
-                self.pending_claim = marks.map(|marks| (table.oid(), marks));
+                self.pending_claim = marks;
                 true
             }
             Err(_) => false,
@@ -218,28 +226,20 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn on_write_effect(&mut self, effect: DirectWriteEffect) {
+        let txn = &self.shared.conn.txn;
+        let marks = self.pending_claim.take();
         match effect {
             DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } => {
-                if let Some((oid, marks)) = self.pending_claim.take() {
-                    self.shared.claimed(oid, marks);
-                }
-                self.shared.wrote(table_oid, |written, _| {
-                    written.updated(&[row_number], std::slice::from_ref(&image));
-                });
-                if let Some(fields) = fields
-                    && table_name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-                    && let Some(journal) = self.shared.journal().as_mut()
-                    && journal.logs()
-                {
-                    let record = journal.encode_update(
-                        &table_name.schema,
-                        &table_name.table,
-                        &fields,
-                        &[row_number],
-                        std::slice::from_ref(&image),
-                    );
-                    journal.stage(record);
-                }
+                txn.record_change(
+                    table_oid,
+                    &table_name,
+                    marks,
+                    &[row_number],
+                    brew_txn::Mutation::Update {
+                        fields: fields.as_deref(),
+                        images: std::slice::from_ref(&image),
+                    },
+                );
             }
             DirectWriteEffect::DeletedRow {
                 table_oid,
@@ -247,21 +247,13 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
                 row_number,
                 previous_table_len,
             } => {
-                if let Some((oid, marks)) = self.pending_claim.take() {
-                    self.shared.claimed(oid, marks);
-                }
-                let number = [row_number];
-                self.shared.wrote(table_oid, |written, base| {
-                    written.deleted(&number, previous_table_len, base);
-                });
-                if table_name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-                    && let Some(journal) = self.shared.journal().as_mut()
-                    && journal.logs()
-                {
-                    let record =
-                        journal.encode_delete(&table_name.schema, &table_name.table, &number);
-                    journal.stage(record);
-                }
+                txn.record_change(
+                    table_oid,
+                    &table_name,
+                    marks,
+                    &[row_number],
+                    brew_txn::Mutation::Delete { previous_len: previous_table_len },
+                );
             }
         }
     }
@@ -373,7 +365,7 @@ impl Shared {
             return None;
         }
         // An aborted or read only transaction is refused by the plan, in its words.
-        let transacting = match self.open().as_ref() {
+        let transacting = match self.conn.txn.access() {
             Some(open) if open.aborted || open.read_only => return None,
             open => open.is_some(),
         };
@@ -471,7 +463,7 @@ impl Shared {
         if is_write && !self.instance.writable {
             return None;
         }
-        let refused = match self.open().as_ref() {
+        let refused = match self.conn.txn.access() {
             Some(open) if is_write => open.aborted || open.read_only,
             Some(open) => open.aborted,
             None => false,

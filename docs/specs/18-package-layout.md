@@ -6,7 +6,7 @@ The failure mode being avoided is a crate tree that looks modular and is not: fo
 
 ## 18.1 The tree
 
-The workspace consists of 25 crates organized into strict downward-only ranks enforced by `xtask/layers.toml` and `cargo xtask layers`.
+Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo xtask layers`.
 
 **Foundation (Ranks 0 to 1).**
 
@@ -19,6 +19,8 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 `brew-parser` (rank 1), dialect-neutral SQL AST with contiguous zero-HashMap typed `ParsedExprPool`, spans, `SqlDialect`, `SqlStatement` (`StatementVisitor`), and `ParsedExpression` (`ParsedExprVisitor`) traits, lexer primitives, and textual round trip. Depends only on `brew-common`.
 
 `brew-pgwire` (rank 1), PostgreSQL wire protocol framing, startup negotiation, SCRAM authentication, and message codecs. Knows nothing about sockets or the query engine.
+
+`brew-catalog` (rank 1) owns versioned schemas, tables, views, sequences, constraints, dependency tracking and catalog snapshots.
 
 **Dialects, expressions, and runtime primitives (Ranks 2 to 3).**
 
@@ -34,11 +36,11 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 `brew-pipeline` (rank 3) drives morsels through `Pipeline` and schedules dependencies with `Executor`. It owns worker pools, leases, progress, instrumentation and execution state contracts. Storage adapters live in the scan implementations.
 
-`brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `RowAccess`, `ColumnarSnapshot`), in-memory table storage, MVCC transactions and WAL, key indexes, and column synopses.
+`brew-storage` (rank 2), unified storage engine contracts (`StorageEngine`, `TableStorage`, `TableScanner`, `TableWriter`, `RowAccess`, `ColumnarSnapshot`), in-memory table storage, MVCC data structures, physical WAL segments and replay, key indexes, and column synopses.
 
-**Storage engines, formats, and catalog (Rank 4 equal siblings).**
+`brew-txn` (rank 3) owns the transaction manager shared by an instance and the coordinator for each connection. It manages lazy snapshots, read and write sets, conflict detection, commit, rollback and logical journal records. `State` supplies copy-on-write access to metadata and table handles. The engine derives serializable read predicates from plans and implements `ReadPredicate` for their evaluation. The transaction crate has no planner or executor dependency.
 
-`brew-catalog` (rank 4), versioned schemas, tables, views, sequences, constraints, dependency tracking, and catalog snapshots. Depends on `brew-storage` traits rather than any concrete storage engine or format crate.
+**Storage engines and formats.**
 
 `brew-storage-cask` (rank 4), persistent columnar Cask storage engine (`CaskTable`, `CaskStore`, `CaskStorageEngine`), row-group stripes, graph links, and checkpointing implementing `brew-storage` contracts.
 
@@ -64,7 +66,7 @@ The workspace consists of 25 crates organized into strict downward-only ranks en
 
 **Engine, embedding, clients, and network protocols (Ranks 16 to 20).**
 
-`brew-engine` (rank 16), database instance ownership, session state, execution of bound storage operations, `CompiledHost` scan bridge, and execution backend routing.
+`brew-engine` (rank 16), database instance ownership, session state, SQL transaction statements, checkpoint scheduling, execution of bound storage operations, `CompiledHost` scan bridge, and execution backend routing.
 
 `brew` (rank 17), the composition root for file functions and Cask and the stable Rust embedding facade (`Database`, `Connection`, `Prepared`, `Appender`, `QueryResult`).
 

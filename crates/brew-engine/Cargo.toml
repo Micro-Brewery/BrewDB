@@ -28,6 +28,7 @@ brew-catalog.workspace = true
 brew-system-tables.workspace = true
 brew-functions.workspace = true
 brew-storage.workspace = true
+brew-txn.workspace = true
 brew-vector.workspace = true
 brew-io.workspace = true
 iana-time-zone.workspace = true

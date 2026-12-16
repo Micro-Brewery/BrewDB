@@ -4,7 +4,6 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
-use std::time::Instant;
 
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
 use brew_common::{Error, Field, LogicalType, Result, Session, SqlState, Value};
@@ -17,11 +16,10 @@ use brew_parser::statement::{
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
 
-use crate::journal::Journal;
 use crate::result::{Notice, QueryResult};
 use crate::state::DatabaseState;
-use crate::txn::Open;
 use crate::{foreign, upsert};
+use brew_txn::Mutation;
 
 use crate::database::*;
 use crate::execution::{
@@ -339,24 +337,14 @@ impl Shared {
         cancel: &crate::query::Query<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
-        let mut deadline = None;
-        loop {
-            self.conn.blocked.store(0, Ordering::Release);
-            let result = self.execute_once(stmts, sql, parameters, cancel, parse_ns);
-            self.keep_temporary(result.is_ok());
-            let holder = self.conn.blocked.swap(0, Ordering::AcqRel);
-            if result.is_ok() || holder == 0 {
-                return result;
-            }
-            // The statement met a row another transaction holds and changed nothing. It has let go
-            // of every lock by now, so it waits for the holder without holding up anyone else and
-            // runs again once the holder is done, all within one `lock_timeout`.
-            let deadline = *deadline
-                .get_or_insert_with(|| Instant::now() + self.config_snapshot().lock_timeout());
-            if !self.instance.registry.wait_for(holder, deadline) {
-                return result;
-            }
-        }
+        self.conn.txn.wait_for_holder(
+            || self.config_snapshot().lock_timeout(),
+            || {
+                let result = self.execute_once(stmts, sql, parameters, cancel, parse_ns);
+                self.keep_temporary(result.is_ok());
+                result
+            },
+        )
     }
 }
 
@@ -389,20 +377,14 @@ impl Shared {
         &self,
         run: impl FnOnce() -> Result<QueryResult>,
     ) -> Result<QueryResult> {
-        let own = !self.transacting();
-        if own {
-            *self.open() = Some(Open::new(false));
+        let txn = &self.conn.txn;
+        if txn.transacting() {
+            return run();
         }
+        txn.begin(false, false, 0)?;
         let result = run();
-        if !own {
-            return result;
-        }
-        let closed = self.open().take();
         let writing = self.writing();
-        let closed = match closed {
-            Some(closed) => self.close_transaction(closed, result.is_ok()),
-            None => Ok(()),
-        };
+        let closed = txn.finish(result.is_ok(), self.budget().pool.threads());
         let settled = self.settle(writing);
         let result = result?;
         closed?;
@@ -630,21 +612,11 @@ impl Shared {
         if self.implicit_statement(stmts) {
             // A transaction of its own, so the rows are found and changed on a copy of the
             // catalog without the writer lock, and only the commit waits for it.
-            *self.open() = Some(Open::new(false));
-            let result = kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+            return self.atomically(|| {
+                kept(sql, parse_ns, cancel, |noted| {
+                    self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+                })
             });
-            let closed = self.open().take();
-            let writing = self.writing();
-            let closed = match closed {
-                Some(closed) => self.close_transaction(closed, result.is_ok()),
-                None => Ok(()),
-            };
-            let settled = self.settle(writing);
-            let result = result?;
-            closed?;
-            settled?;
-            return Ok(result);
         }
         if self.reading_statement(stmts) {
             // A query runs without the writer lock, as a caller's `query` does, so a long one
@@ -760,7 +732,7 @@ impl Shared {
                 held.name()
             )));
         }
-        if writes && self.open().as_ref().is_some_and(|open| open.read_only) {
+        if writes && self.conn.txn.access().is_some_and(|open| open.read_only) {
             return Err(Error::transaction(format!(
                 "Cannot write to database \"\"{}\"\" - transaction is launched in read-only mode",
                 brew_catalog::NameResolver::new(&state.catalog, search_path).default_catalog()
@@ -779,7 +751,7 @@ impl Shared {
                 && (insert.write == Write::Append
                     || insert.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)));
         if writes && !logged {
-            self.unlogged();
+            self.conn.txn.unlogged();
         }
         *self.conn.making.lock().unwrap_or_else(PoisonError::into_inner) = temporary_made(&bound);
         match bound {
@@ -822,14 +794,14 @@ impl Shared {
                 Ok(result.with_origins(plan.origins()))
             }
             Bound::Vacuum(vacuum) => {
-                if vacuum.outside_transaction && self.transacting() {
+                if vacuum.outside_transaction && self.conn.txn.transacting() {
                     return Err(Error::transaction("VACUUM cannot run inside a transaction block")
                         .state(SqlState::ACTIVE_SQL_TRANSACTION)
                         .unplaced());
                 }
                 drop(state);
                 if vacuum.vacuum
-                    && !self.transacting()
+                    && !self.conn.txn.transacting()
                     && let Some(path) =
                         self.instance.path.as_ref().filter(|_| self.instance.writable)
                 {
@@ -969,7 +941,7 @@ impl Shared {
                 }
                 // What a transaction changed is not committed, so it is not what the file gets, and
                 // the pin refuses rather than write the file without it.
-                if self.transacting() && self.changed_locally(&state) {
+                if self.conn.txn.transacting() && self.conn.txn.changed_locally(&state) {
                     return Err(Error::transaction(
                         "Cannot CHECKPOINT: the current transaction has transaction local changes",
                     ));
@@ -1031,7 +1003,7 @@ impl Shared {
                 }
                 let writable = self.instance.writable
                     && create.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-                    && !self.transacting();
+                    && !self.conn.txn.transacting();
                 if let Some(path) = self.instance.path.as_ref().filter(|_| writable) {
                     // The sink writes the file, so a checkpoint writing it on a thread lands first.
                     self.land_flight(&mut state)?;
@@ -1105,7 +1077,7 @@ impl Shared {
                 }
                 let name = create.name.clone();
                 let skipped = create.if_not_exists && state.catalog.entry(&name).is_ok();
-                self.creating(&name)?;
+                self.conn.txn.creating(&name)?;
                 let written = create_table(
                     sql,
                     create,
@@ -1121,13 +1093,13 @@ impl Shared {
                 } else {
                     Vec::new()
                 };
-                self.created(name);
-                self.stage_ddl(ddl, sql);
+                self.conn.txn.created(name);
+                self.conn.txn.stage_ddl(ddl, sql);
                 Ok(QueryResult::created(written)?.noting(notices))
             }
             Bound::CreateView(create) => {
                 create_view(create, &mut state.catalog)?;
-                self.stage_ddl(ddl, sql);
+                self.conn.txn.stage_ddl(ddl, sql);
                 Ok(QueryResult::empty())
             }
             Bound::DropTable(drop) => {
@@ -1140,7 +1112,7 @@ impl Shared {
                         Entry::View => state.catalog.drop_view(name)?,
                     }
                 }
-                self.stage_ddl(ddl, sql);
+                self.conn.txn.stage_ddl(ddl, sql);
                 let kind = if drop.kind == Entry::View { "view" } else { "table" };
                 let notices = drop.missing.iter().map(|name| Notice::skipped(kind, name)).collect();
                 Ok(QueryResult::empty().noting(notices))
@@ -1258,10 +1230,10 @@ impl Shared {
                         ));
                     }
                     Some(trigger) => {
-                        self.altering(&change.table)?;
+                        self.conn.txn.altering(&change.table)?;
                         state.catalog.create_trigger(trigger, change.or_replace, change.quiet)?;
                         self.instance.triggered.store(true, Ordering::Release);
-                        self.held(change.table.clone());
+                        self.conn.txn.held(change.table.clone());
                     }
                     None => {
                         state.catalog.drop_trigger(&change.table, &change.name, change.quiet)?
@@ -1284,8 +1256,8 @@ impl Shared {
                         _ => {}
                     }
                 }
-                self.altering(&name)?;
-                self.held(name.clone());
+                self.conn.txn.altering(&name)?;
+                self.conn.txn.held(name.clone());
                 let rows = match alter.rewrite {
                     Some(mut plan) => {
                         let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
@@ -1329,7 +1301,12 @@ impl Shared {
                 let place = (cancel, &seams, &session);
                 let mut checks = insert.checks.take();
                 let changes = || {
-                    cancel.reads().note_change(&insert.source, &state.catalog);
+                    crate::read_predicate::note(
+                        cancel.reads(),
+                        &insert.source,
+                        &state.catalog,
+                        true,
+                    );
                     let under = Under::new(
                         self.budget(),
                         context.facts(),
@@ -1378,8 +1355,8 @@ impl Shared {
                         let chunks = changes()?;
                         let targets = insert.patched.clone().unwrap_or_default();
                         let name = &insert.name;
-                        let logs = self.journal().as_ref().is_some_and(Journal::logs);
-                        let watched = self.transacting() || self.registry().watched();
+                        let txn = &self.conn.txn;
+                        let watched = txn.transacting() || txn.watched();
                         let (_, values, count, flagged, scanned) =
                             split(chunks, false, true, false)?;
                         let (_, storage) = state.table_and_storage(name)?;
@@ -1396,39 +1373,35 @@ impl Shared {
                         foreign::missing(&state, name, &changed)?;
                         let (table, storage) = state.table_and_storage(name)?;
                         let claim = if watched {
-                            self.claim(table, storage, false, (&flagged, scanned), None)?
+                            txn.claim(
+                                table,
+                                storage,
+                                false,
+                                (&flagged, scanned),
+                                None,
+                                !self.config_snapshot().lock_timeout().is_zero(),
+                            )?
                         } else {
                             None
                         };
-                        let oid = table.oid();
-                        let staged = logs.then(|| {
-                            let journal = self.journal();
-                            journal.as_ref()?.encode_update(
-                                &name.schema,
-                                &name.table,
-                                table.columns(),
-                                &flagged,
-                                &changed,
-                            )
-                        });
-                        state.row_storage_mut(name)?.patch_rows(&flagged, &targets, &changed)?;
-                        if let Some(marks) = claim {
-                            self.claimed(oid, marks);
-                        }
-                        self.wrote(oid, |written, _| written.updated(&flagged, &changed));
-                        if let Some(record) = staged
-                            && let Some(journal) = self.journal().as_mut()
-                        {
-                            journal.stage(record);
-                        }
+                        let (table, storage) = state.table_mut(name)?;
+                        storage.patch_rows(&flagged, &targets, &changed)?;
+                        txn.record_change(
+                            table.oid(),
+                            name,
+                            claim,
+                            &flagged,
+                            Mutation::Update { fields: Some(table.columns()), images: &changed },
+                        );
                         (count, changed)
                     }
                     Write::Update | Write::Delete => {
                         let chunks = changes()?;
                         let delete = insert.write == Write::Delete;
                         let plain = state.catalog.table(&insert.name)?.foreign().is_empty();
-                        let logs = self.journal().as_ref().is_some_and(Journal::logs);
-                        let watched = self.transacting() || self.registry().watched();
+                        let txn = &self.conn.txn;
+                        let watched = txn.transacting() || txn.watched();
+                        let logs = txn.logs();
                         let needed =
                             wanted || checks.is_some() || !plain || (logs && !delete) || watched;
                         let (meta, storage) = state.table_and_storage(&insert.name)?;
@@ -1460,34 +1433,22 @@ impl Shared {
                         let name = &insert.name;
                         let (table, storage) = state.table_and_storage(name)?;
                         let claim = if watched {
-                            self.claim(table, storage, delete, (&flagged, scanned), None)?
+                            txn.claim(
+                                table,
+                                storage,
+                                delete,
+                                (&flagged, scanned),
+                                None,
+                                !self.config_snapshot().lock_timeout().is_zero(),
+                            )?
                         } else {
                             None
                         };
-                        let (oid, len) = (table.oid(), storage.rows().len());
-                        let staged = logs.then(|| {
-                            let journal = self.journal();
-                            let journal = journal.as_ref()?;
-                            if scanned != storage.rows().len() {
-                                return None;
-                            }
-                            if delete {
-                                journal.encode_delete(&name.schema, &name.table, &flagged)
-                            } else {
-                                let fields = table.columns();
-                                journal.encode_update(
-                                    &name.schema,
-                                    &name.table,
-                                    fields,
-                                    &flagged,
-                                    &changed,
-                                )
-                            }
-                        });
+                        let len = storage.rows().len();
                         if capture.is_some() && !delete && scanned == len {
                             before = numbered_rows(storage, &flagged)?;
                         }
-                        let (_, storage) = state.table_mut(name)?;
+                        let (table, storage) = state.table_mut(name)?;
                         if taken {
                             storage.take_rows(&flagged)?;
                         } else if removed {
@@ -1497,23 +1458,14 @@ impl Shared {
                         } else {
                             storage.update_all(kept, workers)?;
                         }
-                        if let Some(marks) = claim {
-                            self.claimed(oid, marks);
-                        }
-                        self.wrote(oid, |written, base| {
-                            if scanned != len {
-                                written.opaque();
-                            } else if delete {
-                                written.deleted(&flagged, len, base);
-                            } else {
-                                written.updated(&flagged, &changed);
-                            }
-                        });
-                        if let Some(record) = staged
-                            && let Some(journal) = self.journal().as_mut()
-                        {
-                            journal.stage(record);
-                        }
+                        let mutation = if scanned != len {
+                            Mutation::Opaque
+                        } else if delete {
+                            Mutation::Delete { previous_len: len }
+                        } else {
+                            Mutation::Update { fields: Some(table.columns()), images: &changed }
+                        };
+                        txn.record_change(table.oid(), name, claim, &flagged, mutation);
                         (count, changed)
                     }
                 };

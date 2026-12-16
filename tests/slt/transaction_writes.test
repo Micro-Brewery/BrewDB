@@ -1,0 +1,134 @@
+# name: slt/transaction_writes.test
+# description: Mixed prepared and planned writes share one transaction across tables
+# group: [transaction]
+
+statement ok
+CREATE TABLE stock (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL);
+
+statement ok
+CREATE TABLE audit (id INTEGER, qty INTEGER);
+
+statement ok
+INSERT INTO stock VALUES (1, 10), (2, 20);
+
+statement ok
+PREPARE add_item AS INSERT INTO stock VALUES (?, ?);
+
+statement ok
+PREPARE adjust AS UPDATE stock SET qty = qty + ? WHERE id = ?;
+
+# Read your own inserts and updates through a second table, then undo all writes.
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE add_item(3, 30);
+
+statement ok
+EXECUTE adjust(5, 1);
+
+statement ok
+DELETE FROM stock WHERE id = 2;
+
+statement ok
+INSERT INTO audit SELECT id, qty FROM stock;
+
+query II
+SELECT id, qty FROM audit ORDER BY id;
+----
+1	15
+3	30
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT id, qty FROM stock ORDER BY id;
+----
+1	10
+2	20
+
+query I
+SELECT count(*) FROM audit;
+----
+0
+
+# Reuse the prepared statements and the rolled-back key in a fresh snapshot.
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE add_item(3, 33);
+
+statement ok
+EXECUTE adjust(-4, 2);
+
+statement ok
+INSERT INTO audit SELECT id, qty FROM stock WHERE qty >= 15;
+
+statement ok
+COMMIT;
+
+query II
+SELECT id, qty FROM stock ORDER BY id;
+----
+1	10
+2	16
+3	33
+
+query II
+SELECT id, qty FROM audit ORDER BY id;
+----
+2	16
+3	33
+
+# Both branches of ON CONFLICT and a schema change belong to this block.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO stock VALUES (2, 4), (4, 40) ON CONFLICT (id) DO UPDATE SET qty = qty + excluded.qty;
+
+statement ok
+CREATE TABLE snapshot_items AS SELECT id, qty FROM stock WHERE id IN (2, 4);
+
+query II
+SELECT id, qty FROM snapshot_items ORDER BY id;
+----
+2	20
+4	40
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT id, qty FROM stock ORDER BY id;
+----
+1	10
+2	16
+3	33
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_name = 'snapshot_items';
+----
+0
+
+# An error after a successful insert must leave neither table changed after rollback.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO audit VALUES (9, 90);
+
+statement error
+INSERT INTO stock VALUES (9, 90), (3, 300);
+----
+Duplicate key "id: 3" violates primary key constraint
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT (SELECT count(*) FROM stock WHERE id = 9), (SELECT count(*) FROM audit WHERE id = 9);
+----
+0	0

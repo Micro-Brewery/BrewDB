@@ -61,8 +61,8 @@ fn every_file_in_the_committed_corpus_passes_body() {
     assert_eq!(summary.skipped.total(), 0, "nothing here should need a directive we do not have");
     // A corpus that silently stopped being read would pass every assertion above it, so the count
     // is pinned. Raise it when a file is added, which is the point at which somebody is looking.
-    assert_eq!(summary.files, 58, "the corpus gained or lost a file");
-    assert_eq!(summary.passed, 1267, "the corpus gained or lost a record");
+    assert_eq!(summary.files, 60, "the corpus gained or lost a file");
+    assert_eq!(summary.passed, 1311, "the corpus gained or lost a record");
 }
 
 /// The same corpus with every optimizer pass turned off, which has to answer the same.
@@ -292,4 +292,17 @@ fn rollup_combines_exported_sum_states() {
     assert!(summary.failures.is_empty(), "{:?}", summary.failures);
     assert_eq!(summary.skipped.total(), 0);
     assert_eq!(summary.passed, 5, "three setup statements and two plan assertions");
+}
+
+#[test]
+fn duckdb_reproduces_the_transaction_write_fixtures() {
+    let shell = Shell::duckdb().expect("cargo xtask conform requires the pinned DuckDB CLI");
+    for file in ["slt/transaction_writes.test", "slt/insert_atomicity.test"] {
+        let mut session = Session::new(shell.clone()).on_a_file();
+        let summary = run_path(&mut session, Path::new(file), false).expect("run write fixture");
+        assert!(summary.failures.is_empty(), "{file}: {:?}", summary.failures);
+        assert!(summary.skipped_files.is_empty(), "{file}: {:?}", summary.skipped_files);
+        assert_eq!(summary.skipped.total(), 0, "{file}");
+        assert!(summary.passed > 0, "{file}");
+    }
 }

@@ -19,24 +19,25 @@
 //! serializable at its snapshot as it is: every commit that wrote is placed at its commit, where
 //! its reads still hold.
 
-use brew_logical_planner as logical;
-use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
-
-use brew_catalog::{Catalog, QualifiedName, TableMeta};
+use crate::{Marks, State, merge::by_oid};
+use brew_catalog::TableMeta;
 use brew_common::{Error, Field, Result, Value};
-use brew_exec_vectorized::Schema;
-use brew_logical_planner::{ExprRef, NodeRef, Plan};
 use brew_storage::RowStorage;
 use brew_vector::{Chunk, Selection};
+use std::collections::BTreeSet;
+use std::sync::{Mutex, PoisonError};
 
-use crate::state::DatabaseState;
-use crate::txn::Marks;
+/// A statement's predicate over the columns of a single table.
+/// Return None when the predicate cannot be evaluated so validation fails conservatively.
+pub trait ReadPredicate: std::fmt::Debug + Send + Sync {
+    fn fields(&self) -> &[Field];
+    fn pick(&self, chunk: Chunk) -> Option<Chunk>;
+}
 
 /// What a connection's serializable transaction has read so far, and nothing when the connection
 /// has no such transaction open.
 #[derive(Debug, Default)]
-pub(crate) struct Reads(Mutex<Option<Vec<Read>>>);
+pub struct Reads(Mutex<Option<Vec<Read>>>);
 
 impl Reads {
     /// Starts noting for a transaction just begun, or stops for one that is not serializable.
@@ -50,28 +51,19 @@ impl Reads {
     }
 
     /// Whether the open transaction is a serializable one.
-    pub(crate) fn noting(&self) -> bool {
+    pub fn noting(&self) -> bool {
         self.held().is_some()
     }
 
-    /// Notes what the plan reads, run against `catalog`.
-    pub(crate) fn note(&self, plan: &Plan, catalog: &Catalog) {
+    /// Record a predicate against the stable identity of the scanned table.
+    pub fn note_predicate(&self, oid: i64, predicate: Box<dyn ReadPredicate>) {
         if let Some(reads) = self.held().as_mut() {
-            reads.extend(reading(plan, catalog, false));
-        }
-    }
-
-    /// Notes what the source of an `UPDATE` or a `DELETE` reads, which is a project over the table
-    /// whose last column is the flag that says which rows the statement changes. Its rows are the
-    /// ones the flag picks rather than every row the source passes on.
-    pub(crate) fn note_change(&self, plan: &Plan, catalog: &Catalog) {
-        if let Some(reads) = self.held().as_mut() {
-            reads.extend(reading(plan, catalog, true));
+            reads.push(Read { oid, picked: Pick::Rows(predicate) });
         }
     }
 
     /// Notes a read of every row of the table `oid`, for what reads a table without a plan.
-    pub(crate) fn note_table(&self, oid: i64) {
+    pub fn note_table(&self, oid: i64) {
         if let Some(reads) = self.held().as_mut() {
             reads.push(Read { oid, picked: Pick::All });
         }
@@ -79,7 +71,7 @@ impl Reads {
 
     /// Notes a read of the rows of `table` whose columns `key` hold `values`, which a lookup by
     /// key reads. The values are ones [`brew_storage::looks_up`] takes for their columns.
-    pub(crate) fn note_key(&self, table: &TableMeta, key: &[usize], values: &[Value]) {
+    pub fn note_key(&self, table: &TableMeta, key: &[usize], values: &[Value]) {
         if let Some(reads) = self.held().as_mut() {
             let fields = key.iter().map(|&at| table.columns()[at].clone()).collect();
             let keyed = Keyed { fields, values: values.to_vec() };
@@ -103,7 +95,7 @@ pub(crate) struct Read {
 #[derive(Debug)]
 enum Pick {
     All,
-    Rows(Picked),
+    Rows(Box<dyn ReadPredicate>),
     Key(Keyed),
 }
 
@@ -114,139 +106,6 @@ struct Keyed {
     values: Vec<Value>,
 }
 
-/// The rows of a table a read picked: the columns the scan read, then the filters and projects the
-/// plan put over the scan, from the scan up to the last filter.
-#[derive(Debug)]
-struct Picked {
-    plan: Arc<Plan>,
-    /// The table index the scan's columns bind against.
-    index: u32,
-    /// The columns the scan read.
-    fields: Vec<Field>,
-    steps: Vec<Step>,
-}
-
-#[derive(Debug, Clone)]
-enum Step {
-    /// Keeps the rows the predicate is true for.
-    Keep(ExprRef),
-    /// Works out new columns, bound against `index`.
-    Make { index: u32, exprs: Vec<ExprRef> },
-}
-
-/// The reads of `plan`, one for each table it scans.
-fn reading(plan: &Plan, catalog: &Catalog, change: bool) -> Vec<Read> {
-    let mut scans = Vec::new();
-    {
-        if let Some(logical::Project { input, exprs, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Project>().copied()
-            && (change)
-        {
-            {
-                let above = plan.expr_list(exprs).last().map(|&flag| Step::Keep(flag));
-                scans_of(plan, input, above.into_iter().collect(), &mut scans);
-            }
-        } else {
-            scans_of(plan, plan.root(), Vec::new(), &mut scans)
-        }
-    }
-    let mut shared: Option<Arc<Plan>> = None;
-    let mut reads = Vec::new();
-    'reading_loop: for (scan, mut above) in scans {
-        let (catalog_name, schema, table, index, columns) = {
-            let matched_relation = plan.node(scan);
-
-            if let Some(logical::CatalogScan { catalog, schema, table, index, columns, .. }) =
-                matched_relation.catalog_scan().copied()
-            {
-                (catalog, schema, table, Some(index), columns)
-            } else if let Some(logical::TableFetch { catalog, schema, table, columns, .. }) =
-                matched_relation.downcast_ref::<logical::TableFetch>().copied()
-            {
-                (catalog, schema, table, None, columns)
-            } else {
-                continue 'reading_loop;
-            }
-        };
-        let name =
-            QualifiedName::new(plan.string(catalog_name), plan.string(schema), plan.string(table));
-        // A scan of something that is not a stored table, which a commit cannot change.
-        let Ok(table) = catalog.table(&name) else { continue };
-        let oid = table.oid();
-        above.reverse();
-        // What comes after the last filter picks no fewer rows than it does.
-        let kept = above.iter().rposition(|step| matches!(step, Step::Keep(_)));
-        let picked = match (index, kept) {
-            (Some(index), Some(last)) => {
-                above.truncate(last + 1);
-                let plan = Arc::clone(shared.get_or_insert_with(|| Arc::new(plan.clone())));
-                let fields = plan.field_list(columns).to_vec();
-                Pick::Rows(Picked { plan, index, fields, steps: above })
-            }
-            _ => Pick::All,
-        };
-        reads.push(Read { oid, picked });
-    }
-    reads
-}
-
-/// Finds the scans under `node`, each with the filters and projects straight over it, outermost
-/// first, in `above`.
-fn scans_of(
-    plan: &Plan,
-    node: NodeRef,
-    mut above: Vec<Step>,
-    scans: &mut Vec<(NodeRef, Vec<Step>)>,
-) {
-    {
-        let matched_relation = plan.node(node);
-
-        if matched_relation.catalog_scan().is_some() {
-            scans.push((node, above))
-        } else if let Some(logical::Filter { input, predicate }) =
-            matched_relation.downcast_ref::<logical::Filter>().copied()
-        {
-            {
-                above.push(Step::Keep(predicate));
-                scans_of(plan, input, above, scans);
-            }
-        } else if let Some(logical::Project { input, index, exprs, .. }) =
-            matched_relation.downcast_ref::<logical::Project>().copied()
-        {
-            {
-                above.push(Step::Make { index, exprs: plan.expr_list(exprs).to_vec() });
-                scans_of(plan, input, above, scans);
-            }
-        } else
-        // Rows read back by number are rows of the whole table as far as this can tell.
-        if let Some(logical::TableFetch { input, .. }) =
-            matched_relation.downcast_ref::<logical::TableFetch>().copied()
-        {
-            {
-                scans.push((node, Vec::new()));
-                scans_of(plan, input, Vec::new(), scans);
-            }
-        } else if let Some(logical::Consistent { reducer, .. }) =
-            matched_relation.downcast_ref::<logical::Consistent>().copied()
-        {
-            {
-                for leaf in &plan.reducer(reducer).leaves {
-                    scans_of(plan, leaf.input, Vec::new(), scans);
-                }
-            }
-        } else {
-            {
-                let other = matched_relation;
-                {
-                    for child in other.inputs() {
-                        scans_of(plan, child, Vec::new(), scans);
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Fails the commit of a serializable transaction when one of its reads picks a row committed since
 /// its snapshot. `base` is the snapshot's catalog and `now` the committed one, and `marks` gives
 /// the rows each commit since the snapshot updated or deleted in a table, which the registry kept
@@ -255,10 +114,10 @@ fn scans_of(
 /// # Errors
 ///
 /// The serialization failure, or an error reading the rows.
-pub(crate) fn check(
+pub(crate) fn check<S: State>(
     reads: &[Read],
-    base: &DatabaseState,
-    now: &DatabaseState,
+    base: &S,
+    now: &S,
     marks: impl Fn(i64) -> Vec<Marks>,
 ) -> Result<()> {
     for read in reads {
@@ -378,7 +237,7 @@ impl Pick {
     fn fields(&self) -> Option<&[Field]> {
         match self {
             Self::All => None,
-            Self::Rows(picked) => Some(&picked.fields),
+            Self::Rows(picked) => Some(picked.fields()),
             Self::Key(keyed) => Some(&keyed.fields),
         }
     }
@@ -411,45 +270,4 @@ fn same_key(held: &Value, value: &Value) -> bool {
         (None, None) => held == value && !held.is_null(),
         _ => false,
     }
-}
-
-impl Picked {
-    /// The rows of `chunk`, which holds the scan's columns, that the filters keep, with the columns
-    /// of the last of them. `None` when one of them fails on the rows.
-    fn pick(&self, mut chunk: Chunk) -> Option<Chunk> {
-        let mut schema = Schema::numbered(self.fields.clone(), self.index);
-        for step in &self.steps {
-            match step {
-                Step::Keep(predicate) => {
-                    let kept =
-                        brew_exec_vectorized::evaluate(&self.plan, *predicate, &schema, &chunk)
-                            .ok()?;
-                    let selection = Selection::from_predicate(chunk.len(), |row| {
-                        kept.value_at(row) == Value::Boolean(true)
-                    });
-                    chunk = chunk.compact(&selection).ok()?;
-                }
-                Step::Make { index, exprs } => {
-                    let columns = exprs
-                        .iter()
-                        .map(|&expr| {
-                            brew_exec_vectorized::evaluate(&self.plan, expr, &schema, &chunk)
-                        })
-                        .collect::<Result<Vec<_>>>()
-                        .ok()?;
-                    let fields = exprs
-                        .iter()
-                        .map(|&expr| Field::new(String::new(), self.plan.expr_type(expr).clone()))
-                        .collect();
-                    chunk = Chunk::with_rows(columns, chunk.len()).ok()?;
-                    schema = Schema::numbered(fields, *index);
-                }
-            }
-        }
-        Some(chunk)
-    }
-}
-
-fn by_oid(state: &DatabaseState, oid: i64) -> Option<&TableMeta> {
-    state.catalog.tables().find(|table| table.oid() == oid)
 }

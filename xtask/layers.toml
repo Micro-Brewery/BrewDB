@@ -30,6 +30,8 @@ brew-expr = 2
 # Unified storage contracts (TableScanner, TableFunction, CopyFormat, StorageEngine), in-memory
 # storage, MVCC WAL, key indexes, and column synopses.
 brew-storage = 2
+# Transaction coordination over catalog and storage contracts.
+brew-txn = 3
 # Unified scalar, nested, aggregate, window, regex, and metadata function library.
 brew-functions = 3
 # Pure morsel-driven pipeline execution runtime and state contracts, decoupled from concrete operators.
@@ -66,6 +68,7 @@ brew-expr = core
 brew-functions = core
 brew-pipeline = core
 brew-storage = core
+brew-txn = core
 brew-catalog = core
 brew-logical-planner = core
 brew-physical-planner = core
