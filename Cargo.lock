@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "brew"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "brew-arrow"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-vector",
@@ -78,14 +78,14 @@ dependencies = [
 
 [[package]]
 name = "brew-catalog"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-cli"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew",
  "libmimalloc-sys",
@@ -93,11 +93,11 @@ dependencies = [
 
 [[package]]
 name = "brew-common"
-version = "0.10.16"
+version = "0.12.17"
 
 [[package]]
 name = "brew-engine"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-arrow",
  "brew-catalog",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "brew-exec-compiled"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-expr",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "brew-exec-vectorized"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "brew-expr"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-vector",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "brew-ffi"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew",
  "brew-common",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "brew-formats"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-arrow",
  "brew-common",
@@ -188,7 +188,7 @@ dependencies = [
 
 [[package]]
 name = "brew-functions"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-expr",
@@ -201,14 +201,14 @@ dependencies = [
 
 [[package]]
 name = "brew-io"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-logical-planner"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -224,14 +224,14 @@ dependencies = [
 
 [[package]]
 name = "brew-parser"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-parser-duckdb"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-parser",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "brew-parser-pg"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-parser",
@@ -248,18 +248,18 @@ dependencies = [
 
 [[package]]
 name = "brew-pgtypes"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-pgwire"
-version = "0.10.16"
+version = "0.12.17"
 
 [[package]]
 name = "brew-physical-planner"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "brew-pipeline"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-vector",
@@ -282,7 +282,7 @@ dependencies = [
 
 [[package]]
 name = "brew-protocol-pg"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew",
  "brew-common",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "brew-server"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "aws-lc-rs",
  "brew",
@@ -311,7 +311,7 @@ dependencies = [
 
 [[package]]
 name = "brew-storage"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-io",
@@ -320,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "brew-storage-cask"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-functions",
@@ -331,7 +331,7 @@ dependencies = [
 
 [[package]]
 name = "brew-storage-file"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-formats",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "brew-system-tables"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "brew-txn"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "brew-vector"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
@@ -1151,7 +1151,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xtask"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew",
  "brew-common",

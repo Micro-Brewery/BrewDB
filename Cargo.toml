@@ -6,7 +6,7 @@ members = ["crates/*", "xtask"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.10.16"
+version = "0.12.17"
 edition = "2024"
 # The floor was 1.85.0, which is only where edition 2024 starts, so it was never a support
 # commitment anybody made on purpose. 1.88.0 is the oldest toolchain that has the two things the
@@ -59,35 +59,35 @@ libm = "0.2.16"
 # second one.
 libmimalloc-sys = { version = "0.1", default-features = false, features = ["v2", "no_thp"] }
 memchr = "2.7.6"
-brew = { version = "=0.10.16", path = "crates/brew" }
-brew-arrow = { version = "=0.10.16", path = "crates/brew-arrow" }
-brew-engine = { version = "=0.10.16", path = "crates/brew-engine" }
-brew-logical-planner = { version = "=0.10.16", path = "crates/brew-logical-planner" }
-brew-ffi = { version = "=0.10.16", path = "crates/brew-ffi" }
-brew-catalog = { version = "=0.10.16", path = "crates/brew-catalog" }
-brew-cli = { version = "=0.10.16", path = "crates/brew-cli" }
-brew-common = { version = "=0.10.16", path = "crates/brew-common" }
-brew-exec-compiled = { version = "=0.10.16", path = "crates/brew-exec-compiled" }
-brew-exec-vectorized = { version = "=0.10.16", path = "crates/brew-exec-vectorized" }
-brew-expr = { version = "=0.10.16", path = "crates/brew-expr" }
-brew-formats = { version = "=0.10.16", path = "crates/brew-formats" }
-brew-functions = { version = "=0.10.16", path = "crates/brew-functions" }
-brew-io = { version = "=0.10.16", path = "crates/brew-io" }
-brew-parser = { version = "=0.10.16", path = "crates/brew-parser" }
-brew-parser-duckdb = { version = "=0.10.16", path = "crates/brew-parser-duckdb" }
-brew-parser-pg = { version = "=0.10.16", path = "crates/brew-parser-pg" }
-brew-pgwire = { version = "=0.10.16", path = "crates/brew-pgwire" }
-brew-pgtypes = { version = "=0.10.16", path = "crates/brew-pgtypes" }
-brew-physical-planner = { version = "=0.10.16", path = "crates/brew-physical-planner" }
-brew-pipeline = { version = "=0.10.16", path = "crates/brew-pipeline" }
-brew-protocol-pg = { version = "=0.10.16", path = "crates/brew-protocol-pg" }
-brew-server = { version = "=0.10.16", path = "crates/brew-server", default-features = false }
-brew-storage = { version = "=0.10.16", path = "crates/brew-storage" }
-brew-storage-file = { version = "=0.10.16", path = "crates/brew-storage-file" }
-brew-storage-cask = { version = "=0.10.16", path = "crates/brew-storage-cask" }
-brew-system-tables = { version = "=0.10.16", path = "crates/brew-system-tables" }
-brew-txn = { version = "=0.10.16", path = "crates/brew-txn" }
-brew-vector = { version = "=0.10.16", path = "crates/brew-vector" }
+brew = { version = "=0.12.17", path = "crates/brew" }
+brew-arrow = { version = "=0.12.17", path = "crates/brew-arrow" }
+brew-engine = { version = "=0.12.17", path = "crates/brew-engine" }
+brew-logical-planner = { version = "=0.12.17", path = "crates/brew-logical-planner" }
+brew-ffi = { version = "=0.12.17", path = "crates/brew-ffi" }
+brew-catalog = { version = "=0.12.17", path = "crates/brew-catalog" }
+brew-cli = { version = "=0.12.17", path = "crates/brew-cli" }
+brew-common = { version = "=0.12.17", path = "crates/brew-common" }
+brew-exec-compiled = { version = "=0.12.17", path = "crates/brew-exec-compiled" }
+brew-exec-vectorized = { version = "=0.12.17", path = "crates/brew-exec-vectorized" }
+brew-expr = { version = "=0.12.17", path = "crates/brew-expr" }
+brew-formats = { version = "=0.12.17", path = "crates/brew-formats" }
+brew-functions = { version = "=0.12.17", path = "crates/brew-functions" }
+brew-io = { version = "=0.12.17", path = "crates/brew-io" }
+brew-parser = { version = "=0.12.17", path = "crates/brew-parser" }
+brew-parser-duckdb = { version = "=0.12.17", path = "crates/brew-parser-duckdb" }
+brew-parser-pg = { version = "=0.12.17", path = "crates/brew-parser-pg" }
+brew-pgwire = { version = "=0.12.17", path = "crates/brew-pgwire" }
+brew-pgtypes = { version = "=0.12.17", path = "crates/brew-pgtypes" }
+brew-physical-planner = { version = "=0.12.17", path = "crates/brew-physical-planner" }
+brew-pipeline = { version = "=0.12.17", path = "crates/brew-pipeline" }
+brew-protocol-pg = { version = "=0.12.17", path = "crates/brew-protocol-pg" }
+brew-server = { version = "=0.12.17", path = "crates/brew-server", default-features = false }
+brew-storage = { version = "=0.12.17", path = "crates/brew-storage" }
+brew-storage-file = { version = "=0.12.17", path = "crates/brew-storage-file" }
+brew-storage-cask = { version = "=0.12.17", path = "crates/brew-storage-cask" }
+brew-system-tables = { version = "=0.12.17", path = "crates/brew-system-tables" }
+brew-txn = { version = "=0.12.17", path = "crates/brew-txn" }
+brew-vector = { version = "=0.12.17", path = "crates/brew-vector" }
 aws-lc-rs = { version = "1.18.1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 ring = "0.17.14"
 rustls = { version = "0.23.45", default-features = false, features = ["std", "tls12"] }

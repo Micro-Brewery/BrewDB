@@ -13,18 +13,18 @@ dependencies = [
 
 [[package]]
 name = "brew-catalog"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-common"
-version = "0.10.16"
+version = "0.12.17"
 
 [[package]]
 name = "brew-expr"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-vector",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "brew-functions"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-expr",
@@ -59,14 +59,14 @@ dependencies = [
 
 [[package]]
 name = "brew-io"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-logical-planner"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-catalog",
  "brew-common",
@@ -81,14 +81,14 @@ dependencies = [
 
 [[package]]
 name = "brew-parser"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-parser-duckdb"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-parser",
@@ -96,18 +96,18 @@ dependencies = [
 
 [[package]]
 name = "brew-pgtypes"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
 
 [[package]]
 name = "brew-pgwire"
-version = "0.10.16"
+version = "0.12.17"
 
 [[package]]
 name = "brew-storage"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
  "brew-io",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "brew-vector"
-version = "0.10.16"
+version = "0.12.17"
 dependencies = [
  "brew-common",
 ]
