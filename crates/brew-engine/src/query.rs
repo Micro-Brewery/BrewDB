@@ -180,9 +180,10 @@ impl Shared {
             under.session,
             brew_physical_planner::planner::ReadPurpose::Query,
         );
+        let tables = query_context.table_resolver(state);
         let walked = brew_physical_planner::operators::join::bindings::sibling_reads(
             plan,
-            &state,
+            &tables,
             under.session,
         );
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
@@ -191,7 +192,7 @@ impl Shared {
         } else {
             Backend::Vectorized
         };
-        run_recorded(sql, plan, state, query_context, under, backend)
+        run_recorded(sql, plan, &tables, query_context, under, backend)
     }
 }
 

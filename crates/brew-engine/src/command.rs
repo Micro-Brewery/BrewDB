@@ -1348,7 +1348,7 @@ impl Shared {
                     crate::execution::run_recorded(
                         sql,
                         &insert.source,
-                        &state,
+                        &query_context.table_resolver(&state),
                         query_context,
                         under,
                         Backend::Vectorized,

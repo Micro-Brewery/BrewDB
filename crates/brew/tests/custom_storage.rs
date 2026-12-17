@@ -1030,3 +1030,19 @@ fn plugin_failure_or_interrupt_releases_each_cursor_without_replaying() {
         }
     }
 }
+
+#[test]
+fn sibling_read_estimation_shares_table_access_with_execution() {
+    for backend in ["vectorized", "compiled"] {
+        for (kind, expected) in [("SEMI", 2), ("ANTI", 0)] {
+            let (db, table, columns) = columnar_table(false);
+            db.execute(&format!("SET engine = '{backend}'")).unwrap();
+            let sql = format!("SELECT a.id FROM dst a {kind} JOIN dst b ON a.id=b.id");
+            let result = db.query(&sql).unwrap();
+            assert_eq!(result.len(), expected);
+            assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), backend == "compiled");
+            assert_eq!(table.accesses.load(Ordering::Relaxed), 1);
+            assert_eq!(columns.reads.load(Ordering::Relaxed), 2);
+        }
+    }
+}
