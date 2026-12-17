@@ -13,14 +13,16 @@ use brew::functions::{
 use brew::{Database, Field, LogicalType, Value};
 use brew_catalog::QualifiedName;
 use brew_common::{Error, Result};
+use brew_storage::RowAccess;
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
     TableScanner, TableStatistics,
 };
-use brew_vector::Chunk;
+use brew_vector::{Chunk, Vector};
 
 #[derive(Debug)]
 struct ExternalTable {
+    columnar: Option<Columns>,
     parallel: bool,
     events: Arc<RwLock<Vec<&'static str>>>,
     fail: Option<&'static str>,
@@ -36,6 +38,7 @@ struct ExternalTable {
 impl ExternalTable {
     fn new(schema: Vec<Field>) -> Self {
         Self {
+            columnar: None,
             parallel: false,
             events: Arc::default(),
             fail: None,
@@ -226,6 +229,10 @@ impl TableWriter for ExternalWriter {
 }
 
 impl TableStorage for ExternalTable {
+    fn row_access(&self) -> Option<&dyn RowAccess> {
+        self.columnar.as_ref().map(|columns| columns as &dyn RowAccess)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -733,5 +740,198 @@ fn prepared_results_keep_their_rows_and_metrics_across_backend_changes() {
     for (result, total) in results.iter().zip(1..=3) {
         assert_eq!(result.value_at(0, 0), Value::HugeInt(total));
         assert!(ids.insert(result.metrics().unwrap().query.query_id.unwrap()));
+    }
+}
+
+/// A one-block plugin with an optional exact sum. Cursor construction asks for the block
+/// length even when the cursor is later discarded without ever reading a row.
+#[derive(Clone, Debug, Default)]
+struct Columns {
+    sum: Arc<RwLock<Option<i128>>>,
+    probes: Arc<AtomicUsize>,
+    ranges: Arc<AtomicUsize>,
+    chunk_counts: Arc<AtomicUsize>,
+    lengths: Arc<AtomicUsize>,
+    reads: Arc<AtomicUsize>,
+    fail: bool,
+}
+
+impl RowAccess for Columns {
+    fn exact_extremes(
+        &self,
+        column: usize,
+    ) -> Result<Option<(brew_common::bounds::Bound, brew_common::bounds::Bound)>> {
+        use brew_common::bounds::Bound;
+        assert_eq!(column, 0);
+        self.ranges.fetch_add(1, Ordering::Relaxed);
+        Ok(Some((Bound::Int(1), Bound::Int(2))))
+    }
+    fn distinct_values(&self, column: usize) -> Result<Option<u64>> {
+        assert_eq!(column, 0);
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(2))
+    }
+    fn share(&self) -> Arc<dyn RowAccess> {
+        Arc::new(self.clone())
+    }
+    fn len(&self) -> usize {
+        2
+    }
+    fn types(&self) -> Vec<LogicalType> {
+        vec![LogicalType::Integer]
+    }
+    fn chunk_count(&self) -> usize {
+        self.chunk_counts.fetch_add(1, Ordering::Relaxed);
+        1
+    }
+    fn chunk_len(&self, at: usize) -> Result<usize> {
+        assert_eq!(at, 0);
+        self.lengths.fetch_add(1, Ordering::Relaxed);
+        Ok(2)
+    }
+    fn stripe_parts(&self) -> Vec<std::ops::Range<usize>> {
+        std::iter::once(0..1).collect()
+    }
+    fn stripe_rows(&self, _: usize) -> usize {
+        2
+    }
+    fn read(&self, at: usize, columns: &[usize]) -> Result<Chunk> {
+        assert_eq!(at, 0);
+        assert_eq!(columns, &[0]);
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        Chunk::new(vec![Vector::from_values(
+            LogicalType::Integer,
+            &[Value::Integer(1), Value::Integer(2)],
+        )?])
+    }
+    fn read_rows(&self, _: usize, _: &[usize], _: &[u32]) -> Result<Chunk> {
+        unreachable!("no late materialization")
+    }
+    fn exact_sum(&self, column: usize) -> Result<Option<(i128, u64)>> {
+        assert_eq!(column, 0);
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        if self.fail {
+            return Err(Error::internal("injected summary failure"));
+        }
+        Ok(self.sum.read().unwrap().map(|sum| (sum, 2)))
+    }
+}
+
+fn columnar_table(fail: bool) -> (Database, Arc<ExternalTable>, Columns) {
+    let db = Database::new();
+    let columns = Columns { fail, ..Columns::default() };
+    let mut table = ExternalTable::new(vec![Field::new("id", LogicalType::Integer)]);
+    table.columnar = Some(columns.clone());
+    let table = Arc::new(table);
+    db.register_table_storage(QualifiedName::new("memory", "main", "dst"), table.clone()).unwrap();
+    db.execute("SET engine = 'compiled'").unwrap();
+    (db, table, columns)
+}
+
+#[test]
+fn a_summary_miss_prepares_only_the_selected_scan() {
+    for (sql, refused) in [
+        ("SELECT sum(id) FROM dst", false),
+        ("SELECT row_number() OVER (), s FROM (SELECT sum(id) AS s FROM dst) q", true),
+    ] {
+        let (db, table, columns) = columnar_table(false);
+        let result = db.query(sql).unwrap();
+        assert_eq!(result.value_at(0, usize::from(refused)), Value::HugeInt(3));
+        assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), !refused, "{sql}");
+        assert_eq!(db.refusals().len(), usize::from(refused));
+        assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 1, "{sql}");
+        assert_eq!(columns.lengths.load(Ordering::Relaxed), 1, "{sql}");
+        assert_eq!(columns.probes.load(Ordering::Relaxed), 1, "{sql}");
+        assert_eq!(columns.reads.load(Ordering::Relaxed), 1, "{sql}");
+        assert!(table.scan_contexts.read().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn prepared_aggregates_check_statistics_again_without_opening_a_cursor_on_a_hit() {
+    let (db, table, columns) = columnar_table(false);
+    let statement = db.prepare("SELECT sum(id) FROM dst").unwrap();
+    for (attempt, sum, scans) in [(1, Some(3), 0), (2, None, 1), (3, Some(3), 1)] {
+        *columns.sum.write().unwrap() = sum;
+        let result = statement.execute(&[]).unwrap();
+        assert_eq!(result.value_at(0, 0), Value::HugeInt(3));
+        assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), sum.is_none());
+        assert_eq!(columns.probes.load(Ordering::Relaxed), attempt);
+        assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), scans);
+        assert_eq!(columns.lengths.load(Ordering::Relaxed), scans);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), scans);
+    }
+    assert!(table.scan_contexts.read().unwrap().is_empty());
+    assert!(db.refusals().is_empty());
+}
+
+#[test]
+fn summary_errors_are_final_and_static_explain_does_not_read_the_summary() {
+    let (db, table, columns) = columnar_table(true);
+    db.query("EXPLAIN (CODEGEN) SELECT sum(id) FROM dst").unwrap();
+    assert_eq!(columns.probes.load(Ordering::Relaxed), 0);
+    let err = db.query("SELECT sum(id) FROM dst").unwrap_err();
+    assert!(err.message().contains("injected summary failure"));
+    assert_eq!(columns.probes.load(Ordering::Relaxed), 1);
+    assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 0);
+    assert_eq!(columns.lengths.load(Ordering::Relaxed), 0);
+    assert_eq!(columns.reads.load(Ordering::Relaxed), 0);
+    assert!(table.scan_contexts.read().unwrap().is_empty());
+    assert!(db.refusals().is_empty());
+}
+
+#[test]
+fn a_distinct_count_can_use_the_dictionary_after_grouping_rewrite() {
+    let (db, _, columns) = columnar_table(false);
+    let result = db.query("SELECT count(DISTINCT id) FROM dst").unwrap();
+    assert_eq!(result.value_at(0, 0), Value::BigInt(2));
+    assert_eq!(columns.probes.load(Ordering::Relaxed), 1);
+    assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 0);
+    assert_eq!(columns.lengths.load(Ordering::Relaxed), 0);
+    assert_eq!(columns.reads.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn aggregate_answers_are_scoped_to_each_input() {
+    let (db, _, hit) = columnar_table(false);
+    *hit.sum.write().unwrap() = Some(3);
+    let miss = Columns::default();
+    let mut other = ExternalTable::new(vec![Field::new("id", LogicalType::Integer)]);
+    other.columnar = Some(miss.clone());
+    db.register_table_storage(QualifiedName::new("memory", "main", "src"), Arc::new(other))
+        .unwrap();
+    let result = db.query("SELECT sum(id) FROM dst UNION ALL SELECT sum(id) FROM src").unwrap();
+    assert_eq!(result.value_at(0, 0), Value::HugeInt(3));
+    assert_eq!(result.value_at(1, 0), Value::HugeInt(3));
+    for (columns, scans) in [(hit, 0), (miss, 1)] {
+        assert_eq!(columns.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), scans);
+        assert_eq!(columns.lengths.load(Ordering::Relaxed), scans);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), scans);
+    }
+}
+
+#[test]
+fn paired_aggregates_share_the_same_column_statistics() {
+    for (backend, disabled) in [
+        ("vectorized", ""),
+        ("compiled", ""),
+        ("vectorized", "common_aggregate"),
+        ("compiled", "common_aggregate"),
+    ] {
+        let (db, _, columns) = columnar_table(false);
+        db.execute(&format!("SET disabled_optimizers = '{disabled}'")).unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        *columns.sum.write().unwrap() = Some(3);
+        let result = db.query("SELECT sum(id), min(id), avg(id), max(id) FROM dst").unwrap();
+        assert_eq!(result.value_at(0, 0), Value::HugeInt(3));
+        assert_eq!(result.value_at(0, 1), Value::Integer(1));
+        assert_eq!(result.value_at(0, 2), Value::Double(1.5));
+        assert_eq!(result.value_at(0, 3), Value::Integer(2));
+        assert_eq!(columns.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(columns.ranges.load(Ordering::Relaxed), 1);
+        assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 0);
+        assert_eq!(columns.lengths.load(Ordering::Relaxed), 0);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), 0);
     }
 }

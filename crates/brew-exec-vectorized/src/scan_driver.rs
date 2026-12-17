@@ -34,9 +34,9 @@ impl TopCutoff for VectorizedTopCutoff {
 /// `TableResolver<'b>` for any shorter local scope `'b` (such as a query-local sink inside
 /// [`ScanDriver::run_scan`]).
 #[derive(Debug, Clone, Copy)]
-struct ScopedResolver<'a>(&'a dyn TableResolver<'a>);
+pub(crate) struct ScopedResolver<'r, 'a>(pub(crate) &'r dyn TableResolver<'a>);
 
-impl<'a, 'b> TableResolver<'b> for ScopedResolver<'a>
+impl<'a, 'b> TableResolver<'b> for ScopedResolver<'_, 'a>
 where
     'a: 'b,
 {
@@ -96,6 +96,7 @@ where
 /// concrete catalog or storage implementations.
 #[derive(Debug, Clone, Copy)]
 pub struct VectorizedScanDriver<'a> {
+    pub(crate) answers: &'a [crate::build::AggregateAnswer<'a>],
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 }
@@ -106,7 +107,7 @@ pub fn scan_driver<'a>(
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 ) -> VectorizedScanDriver<'a> {
-    VectorizedScanDriver { plan, resolver }
+    VectorizedScanDriver { plan, resolver, answers: &[] }
 }
 
 impl ScanDriver for VectorizedScanDriver<'_> {
@@ -118,6 +119,11 @@ impl ScanDriver for VectorizedScanDriver<'_> {
         &self,
         scan: &brew_physical_planner::Operator,
     ) -> Result<Option<Vec<Value>>> {
+        if let Some(entry) = self.answers.iter().find(|entry| {
+            entry.input.logical == scan.logical && Arc::ptr_eq(&entry.input.node, &scan.node)
+        }) {
+            return Ok(entry.values());
+        }
         let scan_node = scan.logical;
         if let Some(predicate) = scan
             .node

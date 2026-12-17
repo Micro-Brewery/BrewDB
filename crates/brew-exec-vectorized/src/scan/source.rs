@@ -1492,9 +1492,12 @@ impl<'a> ColumnarScanCursor<'a> {
     ) -> Result<Self> {
         let fields = plan.field_list(projection).to_vec();
         let columns = scan_columns(table, &fields)?;
+        let rows = table
+            .row_access()
+            .ok_or_else(|| Error::not_implemented("columnar scan requires row access"))?;
         Self::with_projection(
             plan,
-            table,
+            rows,
             ProjectedScan { index, schema: BoundSchema::numbered(fields, index), columns },
             filters,
             seams,
@@ -1505,15 +1508,12 @@ impl<'a> ColumnarScanCursor<'a> {
     /// Opens a scan using its bound output columns.
     pub(crate) fn with_projection(
         plan: &Plan,
-        table: &'a dyn TableStorage,
+        rows: &'a dyn RowAccess,
         projection: ProjectedScan,
         filters: Filters<'a>,
         seams: &Settings,
         session: &Session,
     ) -> Result<Self> {
-        let rows = table
-            .row_access()
-            .ok_or_else(|| Error::not_implemented("columnar scan requires row access"))?;
         let ProjectedScan { index, schema, columns } = projection;
         let Filters { pruning, needles, pushed: pushdown, marks, sideways, also, cutoff } = filters;
         let probes = onto(&columns, pruning);
@@ -1523,8 +1523,8 @@ impl<'a> ColumnarScanCursor<'a> {
             .collect();
         let chunks = Handout::new(rows.chunk_count());
         let mut next = 0_i64;
-        let mut offsets = Vec::with_capacity(rows.chunk_count());
-        for at in 0..rows.chunk_count() {
+        let mut offsets = Vec::with_capacity(chunks.total());
+        for at in 0..chunks.total() {
             offsets.push(next);
             next = next.saturating_add(i64::try_from(rows.chunk_len(at)?).unwrap_or(i64::MAX));
         }
@@ -3237,7 +3237,7 @@ impl<'a> ColumnarScanCursor<'a> {
     fn unreached(&self, runs: &[Range<usize>]) {
         let Some(counters) = self.counters.as_ref() else { return };
         let covered: usize = runs.iter().map(|run| run.end.saturating_sub(run.start)).sum();
-        for _ in 0..self.rows.chunk_count().saturating_sub(covered) {
+        for _ in 0..self.chunks.total().saturating_sub(covered) {
             counters.part_pruned();
         }
     }
@@ -3547,7 +3547,7 @@ impl ScanCursor for ColumnarScanCursor<'_> {
         let through = self.cut_through();
         let at = loop {
             let at = position(morsel);
-            if at >= self.rows.chunk_count() || morsel.is_drained() {
+            if at >= self.chunks.total() || morsel.is_drained() {
                 *out = Chunk::empty(&self.schema.types());
                 return Ok(Progress::Done);
             }

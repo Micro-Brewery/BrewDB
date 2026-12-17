@@ -42,3 +42,32 @@ query I
 EXECUTE totals(3);
 ----
 NULL
+
+statement ok
+SET engine = 'compiled';
+
+statement ok
+PREPARE stats AS SELECT sum(v), count(v), count(*) FROM readings;
+
+query III
+EXECUTE stats;
+----
+6	3	3
+
+statement ok
+INSERT INTO readings VALUES (3), (NULL);
+
+query III
+EXECUTE stats;
+----
+9	4	5
+
+query II
+SELECT count(DISTINCT v), sum(v) FROM readings WHERE v > 1;
+----
+2	8
+
+query I
+SELECT count(*) FROM (SELECT v FROM readings GROUP BY v) g;
+----
+4

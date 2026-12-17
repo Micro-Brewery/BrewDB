@@ -41,6 +41,10 @@
 //! node is and wrap it.
 
 use brew_logical_planner as logical;
+mod aggregate_statistics;
+pub(crate) use aggregate_statistics::AggregateAnswer;
+pub use aggregate_statistics::AggregateStatistics;
+use aggregate_statistics::StoredAggregate;
 mod context;
 use brew_physical_planner::operators::explain;
 mod pipeline_builder;
@@ -197,10 +201,7 @@ pub fn build_physical<'a>(
     physical: &brew_physical_planner::PhysicalPlan,
     ctx: BuildContext<'a, '_>,
 ) -> Result<Query<'a>> {
-    if physical.root().logical_output() != plan.root() {
-        return Err(Error::internal("physical plan does not produce the query root"));
-    }
-    build_root(plan, ctx, RootMode::Planned(physical))
+    build_root(plan, ctx, RootMode::Planned(physical, Vec::new()))
 }
 
 /// Build using the statement inputs shared with the compiled backend.
@@ -426,8 +427,8 @@ impl<'a> Handoff<'a> {
     }
 }
 
-/// A conservative precondition for trying the exact aggregate shortcuts before
-/// compilation. A speculative build must never open a plugin or file scanner.
+/// Check for an aggregate over column-accessible storage. This does not prove an
+/// exact answer. Use [`BuildContext::aggregate_statistics`] for backend selection.
 ///
 /// # Errors
 /// Returns catalog errors when resolving a scan in the statement view.
@@ -555,8 +556,13 @@ pub fn build_insert<'a>(
 fn build_root<'a>(
     plan: &'a Plan,
     ctx: BuildContext<'a, '_>,
-    mode: RootMode<'_>,
+    mode: RootMode<'_, 'a>,
 ) -> Result<Query<'a>> {
+    if let RootMode::Planned(physical, _) = &mode
+        && physical.root().logical_output() != plan.root()
+    {
+        return Err(Error::internal("physical plan does not produce the query root"));
+    }
     let under = BuildUnder {
         cancel: ctx.execution.cancel,
         memory: ctx.execution.budget.memory,
@@ -569,8 +575,8 @@ fn build_root<'a>(
     build_from(plan, ctx.resolver, under, None, mode, Vec::new(), plan.root(), Vec::new())
 }
 
-enum RootMode<'p> {
-    Planned(&'p brew_physical_planner::PhysicalPlan),
+enum RootMode<'p, 'a> {
+    Planned(&'p brew_physical_planner::PhysicalPlan, Vec<AggregateAnswer<'a>>),
     Insert(&'p brew_physical_planner::PhysicalPlan, Arc<brew_physical_planner::InsertGlobalState>),
     Execute,
     PruneFilter,
@@ -674,7 +680,7 @@ fn build_from<'a>(
     catalog: &dyn TableResolver<'a>,
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
-    mode: RootMode<'_>,
+    mode: RootMode<'_, 'a>,
     handoffs: Vec<Arc<Sideways<'a>>>,
     top: NodeRef,
     held: Vec<Held>,
@@ -689,6 +695,7 @@ fn build_from<'a>(
     }
     let mut handoffs = handoffs.into_iter();
     let mut building = Building {
+        aggregate_answers: Vec::new(),
         insert: None,
         plan,
         catalog,
@@ -710,7 +717,6 @@ fn build_from<'a>(
         above: handoffs.collect(),
         armed: Vec::new(),
         cutoff,
-        top_counts: Vec::new(),
         marking: None,
         held,
     };
@@ -941,6 +947,7 @@ fn total_having_aggregate(
     Some((input, call, minimum))
 }
 
+#[derive(Debug)]
 struct CaskPairFrequencies {
     entries: Vec<(Vec<Value>, u64)>,
 }
@@ -2236,7 +2243,6 @@ fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Re
     // A grouping puts every null in a group of its own and a distinct count does not count it, so a
     // column with a null in it has one group more than it has distinct values. Both numbers are
     // exact, so adding them is exact too, and a file that answers the second answers the first.
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
     let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
     Ok(Some(distinct.saturating_add(u64::from(nulls > 0))))
 }
@@ -2270,8 +2276,14 @@ fn stored_summary(
         return Ok(None);
     }
     let below = whole_table(plan, catalog, input)?;
-    let mut values = Vec::with_capacity(plan.expr_list(aggregates).len());
-    for &aggregate in plan.expr_list(aggregates) {
+    let access = below.and_then(|(table, _, _)| table.row_access());
+    let calls = plan.expr_list(aggregates);
+    let mut values = Vec::with_capacity(calls.len());
+    // The storage API returns a pair for MIN/MAX and a total with its count
+    // for SUM/AVG. Keep each pair only for sibling calls on this same input.
+    let mut totals = std::collections::BTreeMap::<usize, (i128, u64)>::new();
+    let mut ranges = std::collections::BTreeMap::new();
+    for &aggregate in calls {
         let Some(&AggregateExpr { name, args, distinct, filter: None }) =
             plan.expr_as::<AggregateExpr>(aggregate)
         else {
@@ -2296,10 +2308,8 @@ fn stored_summary(
             let Some(column) = stored_column(plan, table, index, columns, binding) else {
                 return Ok(None);
             };
-            let Some(counted) = table
-                .row_access()
-                .and_then(|r| r.distinct_values(column).transpose())
-                .transpose()?
+            let Some(counted) =
+                access.and_then(|r| r.distinct_values(column).transpose()).transpose()?
             else {
                 return Ok(None);
             };
@@ -2307,7 +2317,14 @@ fn stored_summary(
             continue;
         }
         if call == "count_star" && args.is_empty() {
-            let Some(rows) = known_rows(plan, catalog, input)? else { return Ok(None) };
+            let rows = match (below, access) {
+                (_, Some(rows)) => rows.len() as u64,
+                (Some(_), None) => return Ok(None),
+                (None, _) => {
+                    let Some(rows) = known_rows(plan, catalog, input)? else { return Ok(None) };
+                    rows
+                }
+            };
             values.push(count(rows)?);
             continue;
         }
@@ -2337,16 +2354,36 @@ fn stored_summary(
         let Some(column) = stored_column(plan, table, index, columns, binding) else {
             return Ok(None);
         };
+        let Some(table_rows) = access else { return Ok(None) };
         match call {
             // Counting a column is counting the rows that are not null, and both of those numbers
             // are written down.
             "count" => {
-                let Some(table_rows) = table.row_access() else { return Ok(None) };
-                let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
-                values.push(count(table_rows.len() as u64 - nulls)?);
+                // The shared aggregate rewrite implements AVG as SUM and COUNT.
+                let non_nulls = if let Some(&(_, rows)) = totals.get(&column) {
+                    rows
+                } else {
+                    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
+                    table_rows.len() as u64 - nulls
+                };
+                values.push(count(non_nulls)?);
             }
             "min" | "max" => {
-                let Some(value) = extreme(table, column, call == "min")? else { return Ok(None) };
+                let smallest = call == "min";
+                let value = if let Some(value) = ranges.remove(&(column, smallest)) {
+                    value
+                } else {
+                    let Some(field) = table.schema().get(column) else { return Ok(None) };
+                    let Some((low, high)) = extremes(table_rows, column, &field.ty)? else {
+                        return Ok(None);
+                    };
+                    let (value, other) = if smallest { (low, high) } else { (high, low) };
+                    if calls.len() > 1 {
+                        ranges.insert((column, !smallest), other);
+                    }
+                    value
+                };
+                let Some(value) = value else { return Ok(None) };
                 values.push(value);
             }
             // Adding a column up is adding its stripe totals up, and dividing that by the rows that
@@ -2357,10 +2394,14 @@ fn stored_summary(
                 if !field.ty.is_integer() {
                     return Ok(None);
                 }
-                let Some((total, rows)) =
-                    table.row_access().and_then(|r| r.exact_sum(column).transpose()).transpose()?
-                else {
-                    return Ok(None);
+                let (total, rows) = if let Some(&sum) = totals.get(&column) {
+                    sum
+                } else {
+                    let Some(sum) = table_rows.exact_sum(column)? else { return Ok(None) };
+                    if calls.len() > 1 {
+                        totals.insert(column, sum);
+                    }
+                    sum
                 };
                 let returns = plan.expr_type(aggregate);
                 let state = if call == "sum" {
@@ -2451,14 +2492,16 @@ fn covering_grouped_distinct<'a>(
 /// two ends of that order are the answer with nothing to walk and nothing to convert. Everything
 /// else comes from the stripe ranges, which are only an answer when every stripe wrote ends it had
 /// really looked at rather than ends it was allowed to widen.
-fn extreme(table: &dyn TableStorage, column: usize, smallest: bool) -> Result<Option<Value>> {
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    if let Some((low, high)) = table_rows.text_extremes(column)? {
-        return Ok(Some(if smallest { low } else { high }));
+fn extremes(
+    rows: &dyn RowAccess,
+    column: usize,
+    ty: &LogicalType,
+) -> Result<Option<(Option<Value>, Option<Value>)>> {
+    if let Some((low, high)) = rows.text_extremes(column)? {
+        return Ok(Some((Some(low), Some(high))));
     }
-    let Some((low, high)) = table_rows.exact_extremes(column)? else { return Ok(None) };
-    let Some(field) = table.schema().get(column) else { return Ok(None) };
-    Ok(if smallest { low } else { high }.into_value(&field.ty))
+    let Some((low, high)) = rows.exact_extremes(column)? else { return Ok(None) };
+    Ok(Some((low.into_value(ty), high.into_value(ty))))
 }
 
 /// A row count as the BIGINT every count aggregate produces.
@@ -2516,6 +2559,7 @@ impl<'a> Segment<'a> {
 
 /// What the walk down the plan carries with it.
 struct Building<'a, 'b> {
+    aggregate_answers: Vec<AggregateAnswer<'a>>,
     insert: Option<Arc<brew_physical_planner::InsertGlobalState>>,
     plan: &'a Plan,
     catalog: &'b dyn TableResolver<'a>,
@@ -2575,9 +2619,6 @@ struct Building<'a, 'b> {
     /// of somebody else's file rather than by part of ours, so there is nothing down there for a
     /// cutoff to be measured against yet. See [`brew_physical_planner::operators::top_n::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
-    /// Aggregates whose parent TopN orders by COUNT descending, its count plus offset, and which
-    /// call of the aggregate that count is.
-    top_counts: Vec<(NodeRef, usize, usize)>,
     /// The filter directly under an aggregate that reads a marked chunk, for the filter arm to tell
     /// the scan or the filter operator to mark the rows it keeps rather than cut them. See
     /// [`marks_through`].

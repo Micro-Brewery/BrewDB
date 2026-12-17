@@ -54,11 +54,21 @@ impl<'a, 'b> BuildContext<'a, 'b> {
         physical: Option<&brew_physical_planner::PhysicalPlan>,
         metrics: &mut Document,
     ) -> brew_common::Result<crate::Query<'a>> {
-        let building = Span::start();
-        let query = match physical {
-            Some(physical) => super::build_physical(plan, physical, self)?,
-            None => super::build_with_context(plan, self)?,
+        let mode = match physical {
+            Some(physical) => super::RootMode::Planned(physical, Vec::new()),
+            None => super::RootMode::Execute,
         };
+        self.prepare_root(plan, mode, metrics)
+    }
+
+    pub(super) fn prepare_root(
+        self,
+        plan: &'a brew_logical_planner::Plan,
+        mode: super::RootMode<'_, 'a>,
+        metrics: &mut Document,
+    ) -> brew_common::Result<crate::Query<'a>> {
+        let building = Span::start();
+        let query = super::build_root(plan, self, mode)?;
         let (wall, cpu) = building.stop();
         metrics.timing.physical_ns = metrics.timing.physical_ns.saturating_add(wall);
         metrics.resource.build_cpu_ns = metrics.resource.build_cpu_ns.saturating_add(cpu);

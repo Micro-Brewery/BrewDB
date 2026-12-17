@@ -428,34 +428,29 @@ pub(crate) fn run_recorded(
     let tables = query_context.table_resolver(state);
     let mut metrics = query_context.document(sql);
     let report = Report::new();
-    let build = |physical: Option<&brew_physical_planner::PhysicalPlan>, metrics: &mut Document| {
-        // With concurrent statements this database-wide peak includes their reservations.
-        budget.memory.forget_peak();
-        brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report)
-            .with_explain(under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
-                context,
-                parse_ns: planning.parse_ns,
-                bind_ns: planning.bind_ns,
-                rewrite_ns: planning.rewrite_ns,
-                optimize_ns: planning.optimize_ns,
-            }))
-            .prepare(plan, physical, metrics)
-    };
+    let context = brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report)
+        .with_explain(under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
+            context,
+            parse_ns: planning.parse_ns,
+            bind_ns: planning.bind_ns,
+            rewrite_ns: planning.rewrite_ns,
+            optimize_ns: planning.optimize_ns,
+        }));
+    // With concurrent statements this database-wide peak includes their reservations.
+    budget.memory.forget_peak();
 
     let query = if let Backend::Compiled(shared) = backend {
         let planning = Span::start();
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let try_summary = brew_exec_vectorized::is_summary_candidate(&physical, &tables)?;
+        let statistics = context.aggregate_statistics(plan, &physical)?;
         let (plan_ns, plan_cpu) = planning.stop();
         metrics.timing.physical_ns = plan_ns;
         metrics.resource.build_cpu_ns = plan_cpu;
 
-        // Keep an inconclusive build for refusal so fallback never prepares another
-        // set of cursors. A statistics-only answer needs no compilation.
-        let prepared = try_summary.then(|| build(Some(&physical), &mut metrics)).transpose()?;
-        if prepared.as_ref().is_none_or(|query| query.reads_tables()) {
+        // No scan cursor or vectorized pipeline has been prepared.
+        if !statistics.is_exact() {
             let compiling = Span::start();
-            let host = brew_exec_vectorized::scan_driver(plan, &tables);
+            let host = statistics.scan_driver();
             let compiled = brew_exec_compiled::compile_physical(
                 &physical,
                 plan,
@@ -466,8 +461,6 @@ pub(crate) fn run_recorded(
             let (compile_ns, _) = compiling.stop();
             match compiled {
                 Ok(compiled) => {
-                    drop(prepared);
-                    budget.memory.forget_peak();
                     metrics.timing.physical_ns = plan_ns.saturating_add(compile_ns);
                     metrics.resource.build_cpu_ns = 0;
                     let input = brew_exec_compiled::Under { execution, seams, host: &host };
@@ -479,12 +472,9 @@ pub(crate) fn run_recorded(
                 Err(refusal) => shared.refused(sql, &refusal),
             }
         }
-        match prepared {
-            Some(query) => query,
-            None => build(Some(&physical), &mut metrics)?,
-        }
+        statistics.prepare(&mut metrics)?
     } else {
-        build(None, &mut metrics)?
+        context.prepare(plan, None, &mut metrics)?
     };
 
     let mut sink = (under.going == Rows::ForACaller
