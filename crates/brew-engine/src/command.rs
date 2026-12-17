@@ -26,8 +26,8 @@ use crate::execution::{
     Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
 };
 use crate::persistence::{
-    Upkeep, appendable, attach_database, holds_a_file, index, numbered_rows, persist, persist_main,
-    replayable, seal, sketch, split, stored, vacuum_main, written_database,
+    Upkeep, attach_database, holds_a_file, index, numbered_rows, persist, persist_main, replayable,
+    seal, sketch, split, stored, vacuum_main, written_database,
 };
 use crate::query::{
     kept, optimized, parse_client_statements, parse_statements, plain_parameters_for, timed,
@@ -1000,18 +1000,16 @@ impl Shared {
                     self.land_flight(&mut state)?;
                     let fresh =
                         create.source.is_some() && state.catalog.table(&create.name).is_err();
-                    let alone = fresh
-                        && !path.exists()
-                        && state
-                            .catalog
-                            .stored_tables()
-                            .filter(|t| state.row_storage_by_oid(t.oid()).is_some())
-                            .count()
-                            == 0;
-                    if fresh && (alone || appendable(path, &state, &create.name)?) {
+                    if fresh
+                        && let Some(file) = crate::insert::LoadFile::candidate(
+                            crate::persisted_store(),
+                            path,
+                            &state,
+                            &create.name,
+                        )?
+                    {
                         let plan = create.source.as_mut().expect("a source, asked for above");
                         brew_logical_planner::optimizer::optimize_with(plan, &context)?;
-                        let table = create.name.table.clone();
                         let pending = brew_catalog::TableMeta::new(
                             create.name.clone(),
                             create.columns.clone(),
@@ -1021,14 +1019,7 @@ impl Shared {
                             oid: pending.oid(),
                             fields: create.columns.as_slice().into(),
                         };
-                        let (load, sink) = crate::insert::ParallelWrite::load(
-                            path,
-                            &target,
-                            None,
-                            &[],
-                            self.budget().memory,
-                            alone,
-                        )?;
+                        let (load, sink) = file.start(&target, None, &[], self.budget().memory)?;
                         drop(state);
                         let reading = self.read();
                         #[cfg(test)]
@@ -1054,7 +1045,7 @@ impl Shared {
                         query.run_loading(cancel, self.budget().pool)?;
                         drop(query);
                         drop(reading);
-                        load.publish(
+                        let file = load.publish(
                             &sink,
                             &brew_storage::engine::WriteContext {
                                 rows: sink.received(),
@@ -1062,8 +1053,7 @@ impl Shared {
                                 cancel,
                             },
                         )?;
-                        let reader =
-                            crate::persisted_store().open_catalog(path, None)?.table(&table)?;
+                        let reader = file.reopen()?;
                         let mut state = self.write();
                         state.create_table(create.name.clone(), create.columns)?;
                         state.row_storage_mut(&create.name)?.commit_snapshot(reader)?;

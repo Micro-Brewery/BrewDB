@@ -54,8 +54,8 @@ use brew_io::{Filesystem, RealFilesystem};
 use brew_logical_planner::bind::{Bound, Write};
 use brew_storage::RowStorageMut;
 use brew_storage::persisted::{
-    Filed, LogAnchor, PersistedBatchWriter, PersistedPageCache, ViewEntry, atomic_publish,
-    scratch_path,
+    Filed, LogAnchor, PersistedBatchWriter, PersistedDatabaseStore, PersistedPageCache, ViewEntry,
+    atomic_publish, scratch_path,
 };
 use brew_vector::Chunk;
 
@@ -995,11 +995,14 @@ pub(crate) struct Held {
 ///
 /// Only one caller needs the counts and it needs them for one question, which is whether a table
 /// already in the file would be in the way of a load streaming into it. See [`appendable`].
-pub(crate) fn held_rows(path: &Path) -> Result<Option<BTreeMap<String, usize>>> {
+pub(crate) fn held_rows(
+    store: &dyn PersistedDatabaseStore,
+    path: &Path,
+) -> Result<Option<BTreeMap<String, usize>>> {
     if !path.exists() {
         return Ok(None);
     }
-    let held = crate::persisted_store().open_catalog(path, None)?;
+    let held = store.open_catalog(path, None)?;
     Ok(Some(
         held.names()
             .into_iter()
