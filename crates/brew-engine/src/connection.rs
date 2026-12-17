@@ -174,8 +174,8 @@ impl Connection {
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
         let shared = self.shared.statement();
-        let token = shared.scope(sql, shared.restart(&self.cancel));
-        shared.query(sql, &token).map_err(|error| shared.process_error(error))
+        let query_context = shared.query_context(sql, shared.restart(&self.cancel));
+        shared.query(sql, &query_context).map_err(|error| shared.process_error(error))
     }
 
     /// Runs one statement, which may change the database.
@@ -190,8 +190,8 @@ impl Connection {
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         drop(brew_common::notice::take());
         let shared = self.shared.statement();
-        let token = shared.scope(sql, shared.restart(&self.cancel));
-        shared.execute(sql, &token).map_err(|error| shared.process_error(error))
+        let query_context = shared.query_context(sql, shared.restart(&self.cancel));
+        shared.execute(sql, &query_context).map_err(|error| shared.process_error(error))
     }
 
     /// The plan for a query, in the textual form `docs/specs/history/07-execution.md` describes, without running
@@ -306,8 +306,8 @@ impl Connection {
         use crate::execution::{Rows, Under, run};
         use brew_logical_planner::bind::{Parameters, bind_default_values};
         self.shared.check_insert_access(target)?;
-        let cancel = self.shared.scope("", self.shared.restart(&self.cancel));
-        let session = cancel.session(self.shared.session());
+        let query_context = self.shared.query_context("", self.shared.restart(&self.cancel));
+        let session = query_context.session(self.shared.session());
         let seams = self.shared.config_snapshot().seams();
         let state = self.shared.read();
         target.verify(&self.shared, &state)?;
@@ -323,7 +323,7 @@ impl Connection {
         let context = self.shared.optimizer(&state)?;
         let under =
             Under::new(self.shared.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        let result = run("", &plan, &state, &cancel.internal(), under);
+        let result = run("", &plan, &state, &query_context.internal(), under);
         let moved = state.catalog.sequences().any(|seq| seq.counter().moved());
         drop(state);
         if moved && !self.shared.conn.txn.transacting() {
@@ -350,8 +350,8 @@ impl Connection {
         input: crate::insert::Input<'_>,
     ) -> Result<()> {
         let shared = self.shared.statement();
-        let token = shared.scope("", shared.restart(&self.cancel));
-        shared.insert_batches(target, input, &token).map_err(|error| {
+        let query_context = shared.query_context("", shared.restart(&self.cancel));
+        shared.insert_batches(target, input, &query_context).map_err(|error| {
             let error = self.shared.process_error(error);
             if self.shared.aborts(&error) {
                 self.shared.conn.txn.abort_block();
@@ -398,7 +398,7 @@ impl Connection {
             return Err(Error::invalid_input("query_with requires one statement"));
         }
         let shared = self.shared.with_query_config(&options)?;
-        let token = shared.scope(sql, shared.restart(&self.cancel));
-        shared.query(sql, &token).map_err(|error| shared.process_error(error))
+        let query_context = shared.query_context(sql, shared.restart(&self.cancel));
+        shared.query(sql, &query_context).map_err(|error| shared.process_error(error))
     }
 }

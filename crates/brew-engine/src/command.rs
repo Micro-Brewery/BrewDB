@@ -16,6 +16,7 @@ use brew_parser::statement::{
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
 
+use crate::query_context::QueryContext;
 use crate::result::{Notice, QueryResult};
 use crate::state::DatabaseState;
 use crate::{foreign, upsert};
@@ -60,22 +61,22 @@ impl Shared {
     pub(crate) fn execute(
         &self,
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<QueryResult> {
-        cancel.check()?;
+        query_context.cancel.check()?;
         if let Some(script) = several(sql) {
-            return self.run_script(&script, cancel, Self::execute);
+            return self.run_script(&script, &query_context.cancel, Self::execute);
         }
         self.in_transaction(sql, || {
-            if let Some(answer) = self.cached_simple(sql, cancel)? {
+            if let Some(answer) = self.cached_simple(sql, query_context)? {
                 return Ok(answer);
             }
-            if let Some(answer) = self.cached_cask_aggregate(sql, cancel)? {
+            if let Some(answer) = self.cached_cask_aggregate(sql, query_context)? {
                 return Ok(answer);
             }
-            let session = cancel.session(self.session());
+            let session = query_context.session(self.session());
             let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
-            if let Some(answer) = self.prepared_statement(&stmts, sql, cancel) {
+            if let Some(answer) = self.prepared_statement(&stmts, sql, query_context) {
                 return answer;
             }
             // A statement with its values written in takes the short ways of a prepared one, so an
@@ -88,13 +89,13 @@ impl Shared {
                     ),
                     brew_logical_planner::direct::Given::Positional(&[]),
                     sql,
-                    cancel,
+                    query_context,
                 )
             {
                 return answer;
             }
             let parameters = plain_parameters_for(&session, &stmts)?;
-            self.execute_statements(&stmts, sql, &parameters, cancel, parse_ns)
+            self.execute_statements(&stmts, sql, &parameters, query_context, parse_ns)
         })
     }
 }
@@ -109,8 +110,8 @@ impl Shared {
     pub(crate) fn run_script(
         &self,
         script: &[&str],
-        cancel: &crate::query::Query<'_>,
-        last: impl Fn(&Self, &str, &crate::query::Query<'_>) -> Result<QueryResult>,
+        cancel: &brew_common::Cancel,
+        last: impl Fn(&Self, &str, &QueryContext<'_>) -> Result<QueryResult>,
     ) -> Result<QueryResult> {
         let Some((final_statement, before)) = script.split_last() else {
             return Err(Error::binder("no statement to bind"));
@@ -119,10 +120,14 @@ impl Shared {
         // limits the statements after it, and a limit is on one statement and not on the script.
         for statement in before {
             let shared = self.fresh_statement();
-            shared.execute(statement, &shared.scope(statement, shared.restart(cancel)))?;
+            shared.execute(statement, &shared.query_context(statement, shared.restart(cancel)))?;
         }
         let shared = self.fresh_statement();
-        last(&shared, final_statement, &shared.scope(final_statement, shared.restart(cancel)))
+        last(
+            &shared,
+            final_statement,
+            &shared.query_context(final_statement, shared.restart(cancel)),
+        )
     }
 }
 
@@ -142,13 +147,13 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         if let Some(delete) = stmts.first().and_then(|s| s.downcast_ref::<DeleteStatement>())
             && let Some(options) = delete.truncate_options()
         {
-            return self.truncate(stmts, options, sql, parameters, cancel);
+            return self.truncate(stmts, options, sql, parameters, query_context);
         }
         if let [prelude @ .., _] = stmts
             && !prelude.is_empty()
@@ -161,7 +166,7 @@ impl Shared {
                     std::slice::from_ref(statement),
                     sql,
                     parameters,
-                    cancel,
+                    query_context,
                     parse_ns,
                 )?);
             }
@@ -173,7 +178,7 @@ impl Shared {
             && s.ast.insert(s.insert).explain == Some(false)
         {
             let state = self.read();
-            let session = cancel.session(self.session());
+            let session = query_context.session(self.session());
             let Bound::Insert(mut insert) =
                 self.bind_sql_statement(stmt.as_ref(), &state, parameters, &session)?
             else {
@@ -186,13 +191,20 @@ impl Shared {
         }
         let unwritten = unwritten_definitions(stmts, parameters);
         if !unwritten.is_empty() {
-            return self.execute_written(stmts, sql, parameters, cancel, parse_ns, &unwritten);
+            return self.execute_written(
+                stmts,
+                sql,
+                parameters,
+                query_context,
+                parse_ns,
+                &unwritten,
+            );
         }
         if self.instance.triggered.load(Ordering::Acquire)
             && let Some(fired) = self.fired(stmts)?
         {
             return self.atomically(|| {
-                self.run_triggered(stmts, sql, parameters, cancel, parse_ns, fired)
+                self.run_triggered(stmts, sql, parameters, query_context, parse_ns, fired)
             });
         }
         if let [stmt] = stmts
@@ -200,10 +212,11 @@ impl Shared {
             && s.has_returning()
             && s.ast.insert(s.insert).conflict.is_some()
         {
-            return self
-                .atomically(|| self.execute_unfired(stmts, sql, parameters, cancel, parse_ns));
+            return self.atomically(|| {
+                self.execute_unfired(stmts, sql, parameters, query_context, parse_ns)
+            });
         }
-        self.execute_unfired(stmts, sql, parameters, cancel, parse_ns)
+        self.execute_unfired(stmts, sql, parameters, query_context, parse_ns)
     }
 }
 
@@ -223,7 +236,7 @@ impl Shared {
         options: ast::Truncate,
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<QueryResult> {
         let mut tables: Vec<QualifiedName> = Vec::new();
         let mut notices = Vec::new();
@@ -286,7 +299,7 @@ impl Shared {
             }
             tables = ordered;
         }
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         *self.conn.truncating.lock().unwrap_or_else(PoisonError::into_inner) = tables.clone();
         let result = self.atomically(|| {
             let mut last = None;
@@ -298,7 +311,7 @@ impl Shared {
                     brew_parser::quoted(&name.table)
                 );
                 let step = parse_statements(&session, &delete)?;
-                last = Some(self.execute_statements(&step, sql, parameters, cancel, 0)?);
+                last = Some(self.execute_statements(&step, sql, parameters, query_context, 0)?);
             }
             if options.restart {
                 let state = self.read();
@@ -333,13 +346,13 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         self.conn.txn.wait_for_holder(
             || self.config_snapshot().lock_timeout(),
             || {
-                let result = self.execute_once(stmts, sql, parameters, cancel, parse_ns);
+                let result = self.execute_once(stmts, sql, parameters, query_context, parse_ns);
                 self.keep_temporary(result.is_ok());
                 result
             },
@@ -361,11 +374,13 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
-        self.atomically(|| self.run_written(stmts, sql, parameters, cancel, parse_ns, unwritten))
+        self.atomically(|| {
+            self.run_written(stmts, sql, parameters, query_context, parse_ns, unwritten)
+        })
     }
 }
 
@@ -475,22 +490,22 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
         fired: Vec<brew_catalog::Trigger>,
     ) -> Result<QueryResult> {
         let (before, after): (Vec<_>, Vec<_>) = fired.into_iter().partition(|held| held.before);
         let mut caught = brew_logical_planner::bind::Caught::default();
         for trigger in &before {
-            self.fire(trigger, &caught, cancel)?;
+            self.fire(trigger, &caught, query_context)?;
         }
         let capture = brew_logical_planner::bind::Capture::default();
         let mut catching = parameters.clone();
         catching.catch_into(capture.clone());
-        let answer = self.execute_unfired(stmts, sql, &catching, cancel, parse_ns)?;
+        let answer = self.execute_unfired(stmts, sql, &catching, query_context, parse_ns)?;
         caught = capture.take();
         for trigger in &after {
-            self.fire(trigger, &caught, cancel)?;
+            self.fire(trigger, &caught, query_context)?;
         }
         Ok(answer)
     }
@@ -503,7 +518,7 @@ impl Shared {
         &self,
         trigger: &brew_catalog::Trigger,
         caught: &brew_logical_planner::bind::Caught,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<()> {
         let fields = self.read().catalog.table(&trigger.table)?.columns().to_vec();
         let rows = |values: &[Vec<Value>]| brew_logical_planner::bind::Written {
@@ -530,8 +545,8 @@ impl Shared {
         if let Some(name) = &trigger.old_table {
             given.relate(name.clone(), rows(&caught.old));
         }
-        let body = parse_statements(&cancel.session(self.session()), &trigger.fired)?;
-        self.execute_statements(&body, &trigger.fired, &given, &cancel.internal(), 0)?;
+        let body = parse_statements(&query_context.session(self.session()), &trigger.fired)?;
+        self.execute_statements(&body, &trigger.fired, &given, &query_context.internal(), 0)?;
         Ok(())
     }
 }
@@ -543,12 +558,12 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
         unwritten: &[u32],
     ) -> Result<QueryResult> {
         let Some(ast) = stmts.first().and_then(|s| s.ast()) else {
-            return self.execute_statements(stmts, sql, parameters, cancel, parse_ns);
+            return self.execute_statements(stmts, sql, parameters, query_context, parse_ns);
         };
         let mut provided = parameters.clone();
         for &cte in unwritten {
@@ -570,7 +585,7 @@ impl Shared {
                 std::slice::from_ref(&step_stmt),
                 sql,
                 &provided,
-                &cancel.internal(),
+                &query_context.internal(),
                 0,
             )?;
             let written = if returning {
@@ -589,7 +604,7 @@ impl Shared {
             };
             provided.write(cte, written);
         }
-        self.execute_statements(stmts, sql, &provided, cancel, parse_ns)
+        self.execute_statements(stmts, sql, &provided, query_context, parse_ns)
     }
 }
 
@@ -600,20 +615,28 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
     ) -> Result<QueryResult> {
         if self.private_statement(stmts) {
-            return kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+            return kept(sql, parse_ns, query_context, |noted| {
+                self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
             });
         }
         if self.implicit_statement(stmts) {
             // A transaction of its own, so the rows are found and changed on a copy of the
             // catalog without the writer lock, and only the commit waits for it.
             return self.atomically(|| {
-                kept(sql, parse_ns, cancel, |noted| {
-                    self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+                kept(sql, parse_ns, query_context, |noted| {
+                    self.execute_mirrored(
+                        stmts,
+                        sql,
+                        parameters,
+                        query_context,
+                        parse_ns,
+                        true,
+                        noted,
+                    )
                 })
             });
         }
@@ -622,8 +645,8 @@ impl Shared {
             // keeps no writer and no other query waiting on it. It settles only what it moved,
             // which is the counters of a `nextval`, because settling writes the catalog and so
             // waits for every query still reading it.
-            let result = kept(sql, parse_ns, cancel, |noted| {
-                self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+            let result = kept(sql, parse_ns, query_context, |noted| {
+                self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
             });
             let moved = self.read().catalog.sequences().any(|held| held.counter().moved());
             let settled = if moved { self.settle(self.writing()) } else { Ok(()) };
@@ -632,8 +655,8 @@ impl Shared {
             return Ok(result);
         }
         let writing = self.writing();
-        let result = kept(sql, parse_ns, cancel, |noted| {
-            self.execute_mirrored(stmts, sql, parameters, cancel, parse_ns, true, noted)
+        let result = kept(sql, parse_ns, query_context, |noted| {
+            self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
         });
         let settled = self.settle(writing);
         let result = result?;
@@ -650,7 +673,7 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
         mirror: bool,
         noted: &mut Noted,
@@ -659,13 +682,21 @@ impl Shared {
             stmts,
             [stmt] if matches!(stmt.kind(), StatementKind::Select | StatementKind::Explain)
         ) {
-            return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, mirror, noted);
+            return self.read_mirrored(
+                stmts,
+                sql,
+                parameters,
+                query_context,
+                parse_ns,
+                mirror,
+                noted,
+            );
         }
         let stmt = single_statement(stmts)?;
         let seams = self.seams(sql)?;
         let mut state = self.write();
         let context = self.optimizer(&state)?;
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         let outlined = mirror && self.config_snapshot().open.parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it.
@@ -694,8 +725,15 @@ impl Shared {
                 drop(bound);
                 drop(state);
                 self.mirror(&wanted);
-                return self
-                    .execute_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
+                return self.execute_mirrored(
+                    stmts,
+                    sql,
+                    parameters,
+                    query_context,
+                    parse_ns,
+                    false,
+                    noted,
+                );
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound)
@@ -754,7 +792,7 @@ impl Shared {
                 // query runs, and a writer waits for the query as it waits for any other reader.
                 let state = WriteGuard::downgrade(state);
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if cancel.is_top_level() && parameters.is_empty() {
+                if query_context.is_top_level() && parameters.is_empty() {
                     self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
@@ -776,14 +814,14 @@ impl Shared {
                         &plan,
                         explain.input,
                         &state,
-                        cancel,
+                        query_context,
                         &session,
                         self.qc_options(),
                     )?
                 } else if parameters.is_empty() {
-                    self.answer(sql, &plan, &state, cancel, under)?
+                    self.answer(sql, &plan, &state, query_context, under)?
                 } else {
-                    run(sql, &plan, &state, cancel, under)?
+                    run(sql, &plan, &state, query_context, under)?
                 };
                 Ok(result.with_origins(plan.origins()))
             }
@@ -831,9 +869,9 @@ impl Shared {
                 crate::export::write(
                     copy.target.as_ref(),
                     self.budget().pool.threads(),
-                    cancel,
+                    &query_context.cancel,
                     || {
-                        let result = run(sql, &copy.plan, &state, &cancel.internal(), under);
+                        let result = run(sql, &copy.plan, &state, &query_context.internal(), under);
                         drop(state);
                         result
                     },
@@ -901,7 +939,7 @@ impl Shared {
                             &session,
                             Rows::ForACaller,
                         );
-                        let result = run(sql, &plan, &state, &cancel.internal(), under)?;
+                        let result = run(sql, &plan, &state, &query_context.internal(), under)?;
                         let value =
                             if result.is_empty() { Value::Null } else { result.value_at(0, 0) };
                         Some((value, result.column_type(0)))
@@ -914,7 +952,7 @@ impl Shared {
             }
             Bound::Transaction(kind) => {
                 drop(state);
-                self.transaction(kind, cancel)
+                self.transaction(kind, query_context)
             }
             Bound::Checkpoint(name) => {
                 // A read only database answers this the way the pinned DuckDB does, which is by
@@ -1026,23 +1064,23 @@ impl Shared {
                         if let Some(told) = self.instance.loading.lock().unwrap().take() {
                             let _ = told.send(());
                         }
-                        cancel.record_reads(
+                        query_context.record_reads(
                             plan,
                             &reading.catalog,
                             &session,
                             brew_physical_planner::planner::ReadPurpose::Query,
                         );
-                        let resolver = cancel.table_resolver(&reading);
+                        let resolver = query_context.table_resolver(&reading);
                         let query = brew_exec_vectorized::build_measured_into(
                             plan,
                             &resolver,
-                            cancel,
+                            &query_context.cancel,
                             self.budget().memory,
                             &seams,
                             &session,
                             sink.clone(),
                         )?;
-                        query.run_loading(cancel, self.budget().pool)?;
+                        query.run_loading(&query_context.cancel, self.budget().pool)?;
                         drop(query);
                         drop(reading);
                         let file = load.publish(
@@ -1050,7 +1088,7 @@ impl Shared {
                             &brew_storage::engine::WriteContext {
                                 rows: sink.received(),
                                 max_threads: self.budget().pool.threads(),
-                                cancel,
+                                cancel: &query_context.cancel,
                             },
                         )?;
                         let reader = file.reopen()?;
@@ -1068,7 +1106,7 @@ impl Shared {
                     sql,
                     create,
                     &mut state,
-                    cancel,
+                    query_context,
                     self.budget(),
                     &context,
                     &seams,
@@ -1162,7 +1200,7 @@ impl Shared {
                         let under =
                             Under::new(self.budget(), facts, &seams, &session, Rows::ForATable)
                                 .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
-                        let answer = run(sql, &plan, &state, cancel, under)?;
+                        let answer = run(sql, &plan, &state, query_context, under)?;
                         let mut labels: Vec<String> = Vec::new();
                         let mut seen = BTreeSet::new();
                         for row in answer.rows() {
@@ -1251,7 +1289,7 @@ impl Shared {
                         let under =
                             Under::new(self.budget(), facts, &seams, &session, Rows::ForATable)
                                 .after(Planning { parse_ns, bind_ns, rewrite_ns, optimize_ns });
-                        Some(run(sql, &plan, &state, cancel, under)?.into_chunks())
+                        Some(run(sql, &plan, &state, query_context, under)?.into_chunks())
                     }
                     None => None,
                 };
@@ -1284,10 +1322,10 @@ impl Shared {
                 let capture = parameters.capture().cloned();
                 let mut before = Vec::new();
                 let wanted = insert.returning.is_some() || capture.is_some();
-                let place = (cancel, &seams, &session);
+                let place = (query_context, &seams, &session);
                 let mut checks = insert.checks.take();
                 let changes = || {
-                    cancel.record_reads(
+                    query_context.record_reads(
                         &insert.source,
                         &state.catalog,
                         &session,
@@ -1306,8 +1344,14 @@ impl Shared {
                         rewrite_ns,
                         optimize_ns,
                     });
-                    crate::execution::run_recorded(sql, &insert.source, &state, cancel, under)
-                        .map(QueryResult::into_chunks)
+                    crate::execution::run_recorded(
+                        sql,
+                        &insert.source,
+                        &state,
+                        query_context,
+                        under,
+                    )
+                    .map(QueryResult::into_chunks)
                 };
                 let mut projected = None;
                 let mut measured = None;
@@ -1326,7 +1370,7 @@ impl Shared {
                             projected: None,
                             checks: checks.as_mut(),
                             sql,
-                            query: cancel,
+                            query_context,
                             expressions: Some((&seams, &session)),
                         };
                         let mut done =
@@ -1508,8 +1552,8 @@ impl Shared {
         &self,
         sql: &str,
         state: &DatabaseState,
-        (cancel, seams, session): (
-            &crate::query::Query<'_>,
+        (query_context, seams, session): (
+            &QueryContext<'_>,
             &brew_common::seam::Settings,
             &Session,
         ),
@@ -1521,7 +1565,7 @@ impl Shared {
         let context = self.optimizer(&preview)?;
         brew_logical_planner::optimizer::optimize_with(returning, &context)?;
         let under = Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
-        Ok(run(sql, returning, &preview, cancel, under)?.with_origins(returning.origins()))
+        Ok(run(sql, returning, &preview, query_context, under)?.with_origins(returning.origins()))
     }
 
     // Restrict scans of the target to this statement's candidate rows. The catalog
@@ -1552,8 +1596,8 @@ impl Shared {
         &self,
         sql: &str,
         state: &mut DatabaseState,
-        (cancel, seams, session): (
-            &crate::query::Query<'_>,
+        (query_context, seams, session): (
+            &QueryContext<'_>,
             &brew_common::seam::Settings,
             &Session,
         ),
@@ -1570,7 +1614,7 @@ impl Shared {
             brew_logical_planner::optimizer::optimize_with(&mut checks.plan, &context)?;
             let under =
                 Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
-            run(sql, &checks.plan, &preview, &cancel.internal(), under)
+            run(sql, &checks.plan, &preview, &query_context.internal(), under)
         })();
         let chunks = answer?.into_chunks();
         for (at, message) in checks.messages.iter().enumerate() {
@@ -1590,8 +1634,8 @@ impl Shared {
         &self,
         sql: &str,
         state: &mut DatabaseState,
-        (cancel, seams, session): (
-            &crate::query::Query<'_>,
+        (query_context, seams, session): (
+            &QueryContext<'_>,
             &brew_common::seam::Settings,
             &Session,
         ),
@@ -1656,7 +1700,7 @@ impl Shared {
                 let under =
                     Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
                 let values = upsert::rows_of(
-                    &run(sql, &plan, &preview, &cancel.internal(), under)?.into_chunks(),
+                    &run(sql, &plan, &preview, &query_context.internal(), under)?.into_chunks(),
                 );
                 for ((at, _), row) in clashes.iter().zip(&values) {
                     if row.last() != Some(&Value::Boolean(true)) {
@@ -1682,7 +1726,8 @@ impl Shared {
                         Rows::ForACaller,
                     );
                     let rows = upsert::rows_of(
-                        &run(sql, &generate, &preview, &cancel.internal(), under)?.into_chunks(),
+                        &run(sql, &generate, &preview, &query_context.internal(), under)?
+                            .into_chunks(),
                     );
                     for (&at, row) in updated.iter().zip(rows) {
                         held[at] = row;
@@ -1704,7 +1749,7 @@ impl Shared {
                 projected: None,
                 checks,
                 sql,
-                query: cancel,
+                query_context,
                 expressions: Some((seams, session)),
             };
             batch.select(rows)?;
@@ -1712,7 +1757,7 @@ impl Shared {
             return Ok((outcome.count, outcome.written));
         }
         if let Some(checks) = checks {
-            self.check(sql, state, (cancel, seams, session), name, checks, &rows)?;
+            self.check(sql, state, (query_context, seams, session), name, checks, &rows)?;
         }
         foreign::missing(state, name, &rows)?;
         held.extend(added);
@@ -1751,7 +1796,7 @@ pub(crate) fn create_table(
     sql: &str,
     mut create: brew_logical_planner::bind::CreateTable,
     state: &mut DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
     budget: Budget<'_>,
     context: &brew_logical_planner::optimizer::pass::Context,
     seams: &brew_common::seam::Settings,
@@ -1778,7 +1823,7 @@ pub(crate) fn create_table(
         Some(plan) => {
             brew_logical_planner::optimizer::optimize_with(plan, context)?;
             let under = Under::new(budget, context.facts(), seams, session, Rows::ForATable);
-            Some(run(sql, plan, state, cancel, under)?)
+            Some(run(sql, plan, state, query_context, under)?)
         }
         None => None,
     };

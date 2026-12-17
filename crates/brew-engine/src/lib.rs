@@ -23,7 +23,7 @@ mod ordered;
 mod persistence;
 mod prepared;
 mod query;
-mod query_scope;
+mod query_context;
 mod recluster;
 mod result;
 mod runtime;

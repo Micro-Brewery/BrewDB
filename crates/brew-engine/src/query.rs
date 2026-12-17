@@ -1,7 +1,5 @@
 //! Statement execution pipeline: SQL parsing, binding, optimization, caching, and mirroring.
 
-pub(crate) use crate::query_scope::Query;
-
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
@@ -13,6 +11,7 @@ use brew_logical_planner::Plan;
 use brew_logical_planner::bind::{Bound, Parameters};
 use brew_parser::statement::{SqlStatement, single_statement};
 
+use crate::query_context::QueryContext;
 use crate::result::QueryResult;
 use crate::settings::COMPILED_ENGINE;
 use crate::state::DatabaseState;
@@ -89,24 +88,24 @@ impl Shared {
     /// rows and this is the path that reads rows back. It takes the read lock like any other query,
     /// since printing a plan changes nothing. A statement that writes is refused here rather than
     /// run under a read lock.
-    pub(crate) fn query(&self, sql: &str, cancel: &Query<'_>) -> Result<QueryResult> {
-        cancel.check()?;
+    pub(crate) fn query(&self, sql: &str, query_context: &QueryContext<'_>) -> Result<QueryResult> {
+        query_context.cancel.check()?;
         if let Some(script) = several(sql) {
-            return self.run_script(&script, cancel, Self::query);
+            return self.run_script(&script, &query_context.cancel, Self::query);
         }
         // These answer through the connection rather than the catalog, and `EXECUTE` answers with
         // whatever the statement it runs does, so they take the path that may write.
         if names_prepared(sql) || writes_in_with(sql) || mentions_pivot(sql) {
-            return self.execute(sql, cancel);
+            return self.execute(sql, query_context);
         }
         self.in_transaction(sql, || {
-            if let Some(answer) = self.cached_simple(sql, cancel)? {
+            if let Some(answer) = self.cached_simple(sql, query_context)? {
                 return Ok(answer);
             }
-            if let Some(answer) = self.cached_cask_aggregate(sql, cancel)? {
+            if let Some(answer) = self.cached_cask_aggregate(sql, query_context)? {
                 return Ok(answer);
             }
-            kept(sql, 0, cancel, |noted| self.query_mirrored(sql, cancel, noted))
+            kept(sql, 0, query_context, |noted| self.query_mirrored(sql, query_context, noted))
         })
     }
 }
@@ -117,7 +116,7 @@ impl Shared {
     pub(crate) fn cached_cask_aggregate(
         &self,
         sql: &str,
-        cancel: &Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<Option<QueryResult>> {
         if self.has_local() {
             return Ok(None);
@@ -139,9 +138,9 @@ impl Shared {
         let Some(plan) = cached else { return Ok(None) };
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        run(sql, &plan, &state, cancel, under).map(Some)
+        run(sql, &plan, &state, query_context, under).map(Some)
     }
 }
 
@@ -156,7 +155,7 @@ impl Shared {
         sql: &str,
         plan: &Plan,
         state: &DatabaseState,
-        cancel: &Query<'_>,
+        query_context: &QueryContext<'_>,
         under: Under<'_>,
     ) -> Result<QueryResult> {
         if let Some(explain) =
@@ -167,15 +166,15 @@ impl Shared {
                 plan,
                 explain.input,
                 state,
-                cancel,
+                query_context,
                 under.session,
                 self.qc_options(),
             );
         }
         if is_explain(plan) {
-            return run(sql, plan, state, cancel, under);
+            return run(sql, plan, state, query_context, under);
         }
-        cancel.record_reads(
+        query_context.record_reads(
             plan,
             &state.catalog,
             under.session,
@@ -184,17 +183,17 @@ impl Shared {
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
         if self.config_snapshot().engine != COMPILED_ENGINE {
-            return crate::execution::run_recorded(sql, plan, state, cancel, under);
+            return crate::execution::run_recorded(sql, plan, state, query_context, under);
         }
 
         // A planning error is final. Only a backend refusal can switch execution engines.
         let planning = Span::start();
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let tables = cancel.table_resolver(state);
+        let tables = query_context.table_resolver(state);
         let try_summary = brew_exec_vectorized::is_summary_candidate(&physical, &tables)?;
         let (plan_ns, plan_cpu) = planning.stop();
         let build = || {
-            let mut first = built(plan, Some(&physical), &tables, cancel, &under)?;
+            let mut first = built(plan, Some(&physical), &tables, query_context, &under)?;
             first.wall = first.wall.saturating_add(plan_ns);
             first.cpu = first.cpu.saturating_add(plan_cpu);
             Ok::<_, Error>(first)
@@ -204,8 +203,8 @@ impl Shared {
         // build for fallback so a refusal never prepares a second set of cursors.
         let fallback = if try_summary {
             let first = build()?;
-            if !first.query.reads_tables() {
-                return finish(sql, plan, cancel, under, first);
+            if !first.reads_tables() {
+                return finish(sql, plan, query_context, under, first);
             }
             Some(first)
         } else {
@@ -217,7 +216,7 @@ impl Shared {
             &physical,
             plan,
             Some(&driver),
-            cancel,
+            &query_context.cancel,
             self.qc_options(),
         );
         let (compile_ns, _) = compiling.stop();
@@ -227,7 +226,7 @@ impl Shared {
                 let switches = &self.instance.switches;
                 let codegen_ns = plan_ns.saturating_add(compile_ns);
                 let compiled = Codegen { compiled, codegen_ns, switches };
-                run_compiled(sql, &driver, cancel, compiled, under)
+                run_compiled(sql, &driver, query_context, compiled, under)
             }
             Err(refusal) => {
                 self.refused(sql, &refusal);
@@ -235,7 +234,7 @@ impl Shared {
                     Some(first) => first,
                     None => build()?,
                 };
-                finish(sql, plan, cancel, under, first)
+                finish(sql, plan, query_context, under, first)
             }
         }
     }
@@ -286,7 +285,7 @@ impl Shared {
     pub(crate) fn cached_simple(
         &self,
         sql: &str,
-        cancel: &Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<Option<QueryResult>> {
         // Query overrides may affect the optimizer without changing the SQL session.
         if self.has_query_override() {
@@ -300,7 +299,7 @@ impl Shared {
             Arc::clone(held)
         };
         let state = self.read();
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         if plan.catalog_generation != state.catalog.generation()
             || plan.settings_revision != self.revision()
             || plan.plan.function_version() != Some(self.function_view().version())
@@ -311,7 +310,7 @@ impl Shared {
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        let result = self.answer(sql, &plan.plan, &state, cancel, under)?;
+        let result = self.answer(sql, &plan.plan, &state, query_context, under)?;
         Ok(Some(result.with_origins(plan.plan.origins())))
     }
 }
@@ -356,10 +355,10 @@ impl Shared {
     pub(crate) fn query_mirrored(
         &self,
         sql: &str,
-        cancel: &Query<'_>,
+        query_context: &QueryContext<'_>,
         noted: &mut Noted,
     ) -> Result<QueryResult> {
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         let (stmts, parse_ns) = timed(|| parse_client_statements(&session, sql))?;
         noted.parse_ns = parse_ns;
         let parameters = plain_parameters_for(&session, &stmts)?;
@@ -367,9 +366,9 @@ impl Shared {
             && let Some(insert) = stmt.downcast_ref::<brew_parser::statement::InsertStatement>()
             && insert.ast.insert(insert.insert).explain.is_some()
         {
-            return self.execute_statements(&stmts, sql, &parameters, cancel, parse_ns);
+            return self.execute_statements(&stmts, sql, &parameters, query_context, parse_ns);
         }
-        self.read_mirrored(&stmts, sql, &parameters, cancel, parse_ns, true, noted)
+        self.read_mirrored(&stmts, sql, &parameters, query_context, parse_ns, true, noted)
     }
 }
 
@@ -387,7 +386,7 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
         parameters: &Parameters,
-        cancel: &Query<'_>,
+        query_context: &QueryContext<'_>,
         parse_ns: u64,
         mirror: bool,
         noted: &mut Noted,
@@ -396,7 +395,7 @@ impl Shared {
         let state = self.read();
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
-        let session = cancel.session(self.session());
+        let session = query_context.session(self.session());
         let outlined = mirror && self.config_snapshot().open.parquet_mirror();
         // A prepared statement keeps its plan under the names it resolved and the settings it was
         // bound with, and sets the values of the next execution into it, as `execute_mirrored`
@@ -428,7 +427,15 @@ impl Shared {
                 drop(bound);
                 drop(state);
                 self.mirror(&wanted);
-                return self.read_mirrored(stmts, sql, parameters, cancel, parse_ns, false, noted);
+                return self.read_mirrored(
+                    stmts,
+                    sql,
+                    parameters,
+                    query_context,
+                    parse_ns,
+                    false,
+                    noted,
+                );
             }
         }
         if let (Some(kept), Bound::Query(plan)) = (kept, &mut bound)
@@ -439,7 +446,7 @@ impl Shared {
         match bound {
             Bound::Query(mut plan) => {
                 let (optimize_ns, rewrite_ns) = optimized(&mut plan, &context)?;
-                if cancel.is_top_level() && parameters.is_empty() {
+                if query_context.is_top_level() && parameters.is_empty() {
                     self.remember_cask_aggregate(sql, stmt, &plan, &state);
                     self.remember_simple(sql, stmt, &plan, &state, &session);
                 }
@@ -461,14 +468,14 @@ impl Shared {
                         &plan,
                         explain.input,
                         &state,
-                        cancel,
+                        query_context,
                         &session,
                         self.qc_options(),
                     )?
                 } else if parameters.is_empty() {
-                    self.answer(sql, &plan, &state, cancel, under)?
+                    self.answer(sql, &plan, &state, query_context, under)?
                 } else {
-                    run(sql, &plan, &state, cancel, under)?
+                    run(sql, &plan, &state, query_context, under)?
                 };
                 Ok(result.with_origins(plan.origins()))
             }
@@ -730,7 +737,7 @@ impl Shared {
 pub(crate) fn kept(
     sql: &str,
     parse_ns: u64,
-    query: &Query<'_>,
+    query_context: &QueryContext<'_>,
     statement: impl FnOnce(&mut Noted) -> Result<QueryResult>,
 ) -> Result<QueryResult> {
     let before = brew_common::metrics::remembered_here();
@@ -745,7 +752,7 @@ pub(crate) fn kept(
             noted.parse_ns,
             noted.bind_ns,
             total_ns,
-            Some(query.query_id),
+            Some(query_context.query_id),
         );
     }
     Ok(answer)

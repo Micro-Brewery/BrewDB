@@ -1,6 +1,5 @@
-//! A statement's explicit scope, shared by ordinary, prepared and nested execution.
+//! Statement context for ordinary, prepared and nested execution.
 
-use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,13 +46,14 @@ impl<'a> TableResolver<'a> for StatementTableResolver<'a> {
     }
 }
 
-/// No resource ownership lives here. The read set belongs to the connection; cancellation retains the
-/// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
-pub(crate) struct Query<'a> {
+/// State shared by a statement's execution paths. Retries and nested work keep the
+/// caller's cancellation flag and the connection's read set. Only the outer context
+/// owns the output binding.
+pub(crate) struct QueryContext<'a> {
     pub(crate) query_id: u64,
     external_output: bool,
     output_bound: bool,
-    cancel: Cancel,
+    pub(crate) cancel: Cancel,
     txn: &'a Coordinator<DatabaseState, Flight>,
     statement: i64,
     transaction: i64,
@@ -62,13 +62,18 @@ pub(crate) struct Query<'a> {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 impl Shared {
-    pub(crate) fn scope<'a>(&'a self, sql: &'a str, cancel: Cancel) -> Query<'a> {
+    /// A statement without a connection handle still observes the configured deadline.
+    pub(crate) fn default_query_context<'a>(&'a self, sql: &'a str) -> QueryContext<'a> {
+        self.query_context(sql, self.restart(&Cancel::new()))
+    }
+
+    pub(crate) fn query_context<'a>(&'a self, sql: &'a str, cancel: Cancel) -> QueryContext<'a> {
         let statement = self.conn.received.load(Ordering::Acquire);
         let statement =
             if statement == 0 { brew_logical_planner::bind::micros_now() } else { statement };
         let transaction = self.conn.txn.begun();
         let query_id = NEXT.fetch_add(1, Ordering::Relaxed);
-        Query {
+        QueryContext {
             query_id,
             external_output: true,
             output_bound: crate::stream::bind(sql, query_id),
@@ -80,9 +85,9 @@ impl Shared {
     }
 }
 
-impl Query<'_> {
-    pub(crate) fn internal(&self) -> Query<'_> {
-        Query {
+impl QueryContext<'_> {
+    pub(crate) fn internal(&self) -> QueryContext<'_> {
+        QueryContext {
             query_id: self.query_id,
             external_output: false,
             output_bound: false,
@@ -162,15 +167,7 @@ impl Query<'_> {
     }
 }
 
-impl Deref for Query<'_> {
-    type Target = Cancel;
-
-    fn deref(&self) -> &Self::Target {
-        &self.cancel
-    }
-}
-
-impl Drop for Query<'_> {
+impl Drop for QueryContext<'_> {
     fn drop(&mut self) {
         if self.output_bound {
             crate::stream::unbind(self.query_id);
@@ -215,16 +212,28 @@ mod tests {
     }
 
     #[test]
-    fn nested_scope_keeps_identity_deadline_and_session_cache_equivalence() {
+    fn nested_context_keeps_identity_deadline_and_session_cache_equivalence() {
         let db = Database::new();
-        let scope = db.shared.scope("outer", Cancel::after(Duration::ZERO));
-        let nested = scope.internal();
-        assert_eq!(scope.query_id, nested.query_id);
-        assert!(nested.check().is_err(), "nested execution must not restart the timeout");
-        let first = scope.session(db.shared.session());
+        let context = db.shared.query_context("outer", Cancel::after(Duration::ZERO));
+        let nested = context.internal();
+        assert_eq!(context.query_id, nested.query_id);
+        assert!(nested.cancel.check().is_err(), "nested execution must not restart the timeout");
+        let first = context.session(db.shared.session());
         assert_eq!(first, db.shared.session(), "execution time is not a plan cache key");
-        assert_eq!(first.statement_start(), Some(scope.statement_start()));
-        assert_eq!(first.begun(), Some(scope.transaction_start()));
+        assert_eq!(first.statement_start(), Some(context.statement_start()));
+        assert_eq!(first.begun(), Some(context.transaction_start()));
+    }
+
+    #[test]
+    fn nested_execution_observes_cancellation_after_it_starts() {
+        let db = Database::new();
+        let outer = db.shared.default_query_context("outer");
+        let nested = outer.internal();
+        nested.cancel.check().expect("starts active");
+        outer.cancel.cancel();
+        assert_eq!(nested.cancel.check().unwrap_err().code(), brew_common::ErrorCode::Interrupt);
+        let next = db.shared.default_query_context("next");
+        next.cancel.check().expect("a fresh statement has its own flag");
     }
 
     #[test]
@@ -232,7 +241,7 @@ mod tests {
         let db = Database::new();
         db.execute("CREATE TABLE cancelled (id BIGINT)").expect("table");
         let prepared = db.prepare("INSERT INTO cancelled VALUES (?)").expect("prepares");
-        let scope = db.shared.scope(prepared.sql(), Cancel::after(Duration::ZERO));
+        let context = db.shared.query_context(prepared.sql(), Cancel::after(Duration::ZERO));
         let given = [Value::BigInt(1)];
         let stmts = brew_parser::statement::from_ast(
             brew_parser_duckdb::parse_ast(prepared.sql()).expect("parses"),
@@ -244,7 +253,7 @@ mod tests {
                 &short,
                 brew_logical_planner::direct::Given::Positional(&given),
                 prepared.sql(),
-                &scope,
+                &context,
             )
             .expect("shortcut")
             .expect_err("expired");

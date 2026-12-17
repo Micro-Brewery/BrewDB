@@ -285,7 +285,9 @@ impl Database {
     /// mostly cast failures and arithmetic that leaves the range of its type.
     pub fn query(&self, sql: &str) -> Result<QueryResult> {
         let shared = self.shared.statement();
-        shared.query(sql, &shared.token(sql)).map_err(|error| shared.process_error(error))
+        shared
+            .query(sql, &shared.default_query_context(sql))
+            .map_err(|error| shared.process_error(error))
     }
 }
 
@@ -297,7 +299,9 @@ impl Database {
     /// A parse error, a binder error, a catalog error, or anything the operators raise.
     pub fn execute(&self, sql: &str) -> Result<QueryResult> {
         let shared = self.shared.statement();
-        shared.execute(sql, &shared.token(sql)).map_err(|error| shared.process_error(error))
+        shared
+            .execute(sql, &shared.default_query_context(sql))
+            .map_err(|error| shared.process_error(error))
     }
 }
 
@@ -354,7 +358,7 @@ impl Database {
             return Err(brew_common::Error::invalid_input("query_with requires one statement"));
         }
         let shared = self.shared.with_query_config(&options)?;
-        let token = shared.token(sql);
-        shared.query(sql, &token).map_err(|error| shared.process_error(error))
+        let query_context = shared.default_query_context(sql);
+        shared.query(sql, &query_context).map_err(|error| shared.process_error(error))
     }
 }

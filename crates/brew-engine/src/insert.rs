@@ -7,7 +7,7 @@ use crate::{
     execution::nanos,
     foreign,
     persistence::appendable,
-    query::Query,
+    query_context::QueryContext,
     settings::COMPILED_ENGINE,
     state::{DatabaseState, key_specs},
 };
@@ -122,7 +122,7 @@ impl Shared {
         &self,
         target: &LoadTarget,
         input: Input<'_>,
-        scope: &Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<()> {
         self.check_insert_access(target)?;
         let writing = (!self.conn.txn.transacting()).then(|| self.writing());
@@ -141,8 +141,8 @@ impl Shared {
                 Input::Chunks(chunks) if chunks.iter().all(Chunk::is_empty) => return Ok(()),
                 _ => {}
             }
-            scope.check()?;
-            let session = scope.session(self.session());
+            query_context.cancel.check()?;
+            let session = query_context.session(self.session());
             let seams = self.config_snapshot().seams();
             let parameters = Parameters::default().with_functions(self.function_view());
             let mut checks = bind_checks(&state.catalog, &parameters, &session, name)?;
@@ -156,7 +156,7 @@ impl Shared {
                 projected: None,
                 checks: checks.as_mut(),
                 sql: "",
-                query: scope,
+                query_context,
                 expressions: Some((&seams, &session)),
             };
             let chunks = match input {
@@ -180,7 +180,10 @@ impl Shared {
                 env.execute(&plan, None, false, false)?;
             } else {
                 let (global, pending) = env.prepare(&target.target, false, false)?;
-                let mut delivery = brew_pipeline::OrderedDelivery::prepare(global.as_ref(), scope)?;
+                let mut delivery = brew_pipeline::OrderedDelivery::prepare(
+                    global.as_ref(),
+                    &query_context.cancel,
+                )?;
                 for chunk in chunks {
                     delivery.push(chunk)?;
                 }
@@ -299,8 +302,8 @@ impl InsertOperation<'_> {
         capture: bool,
     ) -> Result<InsertOutcome> {
         let shared = self.shared;
-        let cancel = self.query;
-        cancel.check()?;
+        let query_context = self.query_context;
+        query_context.cancel.check()?;
         let outcome = match pending {
             Destination::External(write) => {
                 let count = usize::try_from(global.received())
@@ -331,7 +334,7 @@ impl InsertOperation<'_> {
                         batch,
                     )?;
                     let oid = self.state.catalog.table(self.name)?.oid();
-                    cancel.reads().record(brew_txn::ReadSetEntry::table(oid));
+                    query_context.reads().record(brew_txn::ReadSetEntry::table(oid));
                     shared.conn.txn.opaque(oid);
                     InsertOutcome { count, written }
                 } else {
@@ -351,7 +354,7 @@ impl InsertOperation<'_> {
     ) -> Result<ExecutedInsert> {
         let started = Instant::now();
         let shared = self.shared;
-        let (cancel, seams, session) = self.place()?;
+        let (query_context, seams, session) = self.place()?;
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
         physical.admit_execution(true)?;
         let explained = analyze.then(|| physical.explain());
@@ -363,22 +366,22 @@ impl InsertOperation<'_> {
         let memory = shared.budget().memory;
         let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
-        cancel.record_reads(
+        query_context.record_reads(
             plan,
             &state.catalog,
             session,
             brew_physical_planner::planner::ReadPurpose::Query,
         );
-        let execution = cancel.execution(shared.budget(), session);
-        let mut metrics = cancel.document(self.sql);
-        let tables = cancel.table_resolver(state);
+        let execution = query_context.execution(shared.budget(), session);
+        let mut metrics = query_context.document(self.sql);
+        let tables = query_context.table_resolver(state);
         let host = brew_exec_vectorized::scan_driver(plan, &tables);
         let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(
                 &physical,
                 plan,
                 Some(&host),
-                cancel,
+                &query_context.cancel,
                 shared.qc_options(),
             ) {
                 Ok(compiled) => Some(compiled),
@@ -409,9 +412,9 @@ impl InsertOperation<'_> {
             let query = brew_exec_vectorized::build_insert(plan, &physical, global.clone(), ctx)?;
             metrics.timing.physical_ns = nanos(started.elapsed());
             if matches!(pending, Destination::Load(_)) {
-                query.run_loading(cancel, shared.budget().pool)?;
+                query.run_loading(&query_context.cancel, shared.budget().pool)?;
             } else {
-                query.run(cancel, shared.budget().pool)?;
+                query.run(&query_context.cancel, shared.budget().pool)?;
             }
             drop(query);
             report.fill(&mut metrics);
@@ -452,15 +455,15 @@ pub(crate) struct InsertOperation<'a> {
     pub projected: Option<crate::result::QueryResult>,
     pub checks: Option<&'a mut Checks>,
     pub sql: &'a str,
-    pub query: &'a Query<'a>,
+    pub query_context: &'a QueryContext<'a>,
     /// Only a statement with bound expressions needs a session snapshot.
     pub expressions: Option<(&'a Settings, &'a Session)>,
 }
 impl<'a> InsertOperation<'a> {
-    fn place(&self) -> Result<(&'a Query<'a>, &'a Settings, &'a Session)> {
+    fn place(&self) -> Result<(&'a QueryContext<'a>, &'a Settings, &'a Session)> {
         let (seams, session) =
             self.expressions.ok_or_else(|| Error::internal("Insert needs bound expressions"))?;
-        Ok((self.query, seams, session))
+        Ok((self.query_context, seams, session))
     }
 }
 impl InsertOperation<'_> {
@@ -488,7 +491,11 @@ impl InsertOperation<'_> {
         Ok(())
     }
     fn write_context(&self, rows: u64) -> WriteContext<'_> {
-        WriteContext { rows, max_threads: self.shared.budget().pool.threads(), cancel: self.query }
+        WriteContext {
+            rows,
+            max_threads: self.shared.budget().pool.threads(),
+            cancel: &self.query_context.cancel,
+        }
     }
     fn written(&mut self) -> Result<()> {
         self.state.catalog.table_appending(self.name)?;
