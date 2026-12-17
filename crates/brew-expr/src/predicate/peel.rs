@@ -106,21 +106,6 @@ impl Peel {
         }
         Some(cache.run(dictionary, codes, len, map, decide))
     }
-
-    /// Compatibility entry point for [`Self::evaluate`].
-    pub fn answer<M, D>(
-        &self,
-        column: &Vector,
-        len: usize,
-        map: M,
-        decide: D,
-    ) -> Option<Result<Vec<bool>>>
-    where
-        M: Fn(usize) -> usize,
-        D: Fn(&Vector, usize) -> Result<bool>,
-    {
-        self.evaluate(column, len, map, decide)
-    }
 }
 
 /// Where one literal sits in a dictionary that came with its sorted order.
@@ -270,7 +255,7 @@ mod tests {
         let peel = Peel::default();
         let calls = AtomicUsize::new(0);
         let answers = peel
-            .answer(
+            .evaluate(
                 &column,
                 6,
                 |slot| slot,
@@ -327,7 +312,7 @@ mod tests {
     #[test]
     fn a_column_that_is_not_a_shared_dictionary_has_nothing_to_peel() {
         let flat = letters(&["apple", "pear"]);
-        assert!(Peel::default().answer(&flat, 2, |slot| slot, holds).is_none());
+        assert!(Peel::default().evaluate(&flat, 2, |slot| slot, holds).is_none());
     }
 
     /// Stands in for the values of a native column, which are reachable one at a time out of the

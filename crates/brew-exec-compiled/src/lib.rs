@@ -26,8 +26,8 @@ pub mod plan;
 pub mod rt;
 
 pub use driver::{
-    Ablate, Answer, ColumnStats, Compiled, CompiledInsert, CompiledResult, Options, Refusal,
-    Report, ScanDriver, ScanHandoff, Switch, Switches, Tier, TopCutoff, Under, compile_insert,
+    Ablate, ColumnStats, Compiled, CompiledInsert, CompiledResult, Options, Refusal, Report,
+    ScanDriver, ScanHandoff, Switch, Switches, Tier, TopCutoff, Under, compile_insert,
     compile_physical, moved_up,
 };
 

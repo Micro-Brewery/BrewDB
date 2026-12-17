@@ -42,7 +42,6 @@
 
 use brew_logical_planner as logical;
 mod aggregate_statistics;
-pub use aggregate_statistics::PreparedAggregates as AggregateStatistics;
 pub use brew_physical_planner::aggregate_statistics::summarized;
 use brew_physical_planner::aggregate_statistics::{self as statistics, count_scan_bound};
 use brew_physical_planner::operators::{stored_column, whole_table};
@@ -423,7 +422,7 @@ impl<'a> Handoff<'a> {
 }
 
 /// Check for an aggregate over column-accessible storage. This does not prove an
-/// exact answer. Use [`BuildContext::aggregate_statistics`] for backend selection.
+/// exact answer. Use [`brew_physical_planner::PhysicalPlan::aggregate_statistics`] for backend selection.
 ///
 /// # Errors
 /// Returns catalog errors when resolving a scan in the statement view.

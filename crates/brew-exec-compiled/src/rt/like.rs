@@ -152,18 +152,6 @@ impl Like {
             }
         }
     }
-
-    /// Compatibility entry point for [`Self::evaluate`].
-    pub fn answer<'t>(
-        &self,
-        rows: usize,
-        arena: &'t [u8],
-        place: impl Fn(usize) -> Option<std::ops::Range<usize>>,
-        text: impl Fn(usize) -> &'t [u8],
-        out: &mut [u8],
-    ) {
-        self.evaluate(rows, arena, place, text, out)
-    }
 }
 
 impl Pattern {
@@ -319,7 +307,7 @@ mod tests {
                     .map(|(t, place)| place.clone().map_or(t.as_bytes(), |r| &arena[r]))
                     .collect();
                 let rows = texts.len();
-                like.answer(rows, arena, |at| places[at].clone(), |at| texts[at], &mut out);
+                like.evaluate(rows, arena, |at| places[at].clone(), |at| texts[at], &mut out);
                 for (t, got) in texts.iter().zip(&out) {
                     assert_eq!(*got == 1, like.matches(t), "{t:?} LIKE {p}");
                 }

@@ -34,9 +34,9 @@ impl TopCutoff for VectorizedTopCutoff {
 /// `TableResolver<'b>` for any shorter local scope `'b` (such as a query-local sink inside
 /// [`ScanDriver::run_scan`]).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ScopedResolver<'r, 'a>(pub(crate) &'r dyn TableResolver<'a>);
+struct ScopedResolver<'a>(&'a dyn TableResolver<'a>);
 
-impl<'a, 'b> TableResolver<'b> for ScopedResolver<'_, 'a>
+impl<'a, 'b> TableResolver<'b> for ScopedResolver<'a>
 where
     'a: 'b,
 {
@@ -97,8 +97,6 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct VectorizedScanDriver<'a> {
     physical: Option<&'a brew_physical_planner::PhysicalPlan>,
-    pub(crate) statistics:
-        Option<&'a brew_physical_planner::aggregate_statistics::AggregateStatistics<'a>>,
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 }
@@ -109,7 +107,7 @@ pub fn scan_driver<'a>(
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 ) -> VectorizedScanDriver<'a> {
-    VectorizedScanDriver { plan, resolver, physical: None, statistics: None }
+    VectorizedScanDriver { plan, resolver, physical: None }
 }
 
 impl<'a> VectorizedScanDriver<'a> {
@@ -119,8 +117,17 @@ impl<'a> VectorizedScanDriver<'a> {
         self.physical = Some(physical);
         self
     }
+}
 
-    fn lookup_summary(&self, scan: &brew_physical_planner::Operator) -> Result<Option<Vec<Value>>> {
+impl ScanDriver for VectorizedScanDriver<'_> {
+    fn walks_siblings(&self) -> bool {
+        crate::walks_siblings(self.plan, self.resolver)
+    }
+
+    fn summarized_for_scan(
+        &self,
+        scan: &brew_physical_planner::Operator,
+    ) -> Result<Option<Vec<Value>>> {
         if let Some(physical) = self.physical {
             return physical.scalar_summary_for_scan(self.plan, self.resolver, scan);
         }
@@ -138,23 +145,6 @@ impl<'a> VectorizedScanDriver<'a> {
             return Ok(None);
         };
         crate::summarized(self.plan, self.resolver, aggregate)
-    }
-}
-
-impl ScanDriver for VectorizedScanDriver<'_> {
-    fn walks_siblings(&self) -> bool {
-        crate::walks_siblings(self.plan, self.resolver)
-    }
-
-    fn summarized_for_scan(
-        &self,
-        scan: &brew_physical_planner::Operator,
-    ) -> Result<Option<Vec<Value>>> {
-        if let Some(statistics) = self.statistics {
-            statistics.summary_for_scan(scan, || self.lookup_summary(scan))
-        } else {
-            self.lookup_summary(scan)
-        }
     }
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
@@ -408,7 +398,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_build_context_binds_the_same_statistics_as_the_physical_plan() {
+    fn physical_scan_driver_and_statistics_agree_on_a_scalar_count() {
         let store = sample_store();
         let resolver = TestCatalog(&store);
         let plan = Plan::parse(
@@ -417,22 +407,16 @@ mod tests {
         )
         .unwrap();
         let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
-        let execution = Execution {
-            query_id: 1,
-            cancel: &Cancel::new(),
-            budget: Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
-            session: &Session::new(),
-        };
-        let report = brew_common::metrics::Report::new();
-        let settings = Settings::new();
-        let context = crate::BuildContext::new(&resolver, execution, &settings, &report);
-        let prepared: crate::AggregateStatistics<'_, '_> =
-            context.aggregate_statistics(&plan, &physical).unwrap();
-        assert!(prepared.is_exact());
+        let statistics = physical.aggregate_statistics(&plan, &resolver, &Session::new()).unwrap();
+        assert!(statistics.is_exact());
+        let driver = scan_driver(&plan, &resolver).with_physical_plan(&physical);
+        let scan = &physical.operators()[0];
+        let expected = Some(vec![Value::BigInt(3)]);
         assert_eq!(
-            prepared.scan_driver().summarized_for_scan(&physical.operators()[0]).unwrap(),
-            Some(vec![Value::BigInt(3)])
+            statistics.summary_for_scan(scan, || panic!("unexpected miss")).unwrap(),
+            expected
         );
+        assert_eq!(driver.summarized_for_scan(scan).unwrap(), expected);
     }
 
     #[test]

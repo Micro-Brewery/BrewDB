@@ -1309,9 +1309,6 @@ pub fn finish_run(
     Ok(Some(vector.with_validity(Validity::from_run(&valid))))
 }
 
-/// Compatibility name for [`integer_result_vector`].
-pub use integer_result_vector as whole_answers;
-
 /// Write one integer aggregate per group, with a null where `valid` is false.
 /// The same range checks apply as in [`finish_run`].
 ///

@@ -98,11 +98,6 @@ impl Placeholders {
         }
     }
 
-    /// Compatibility entry point for [`Self::set_output_fields`].
-    pub fn answer(&self, fields: Vec<Field>) {
-        self.set_output_fields(fields);
-    }
-
     /// Record the bound statement's output schema.
     pub fn set_output_fields(&self, fields: Vec<Field>) {
         self.lock().fields = Some(fields);
@@ -122,11 +117,6 @@ impl Placeholders {
     #[must_use]
     pub fn none(&self) -> bool {
         self.lock().declared.is_empty()
-    }
-
-    /// Compatibility entry point for [`Self::set_output_origins`].
-    pub fn answer_origins(&self, origins: Vec<Option<Origin>>) {
-        self.set_output_origins(origins);
     }
 
     /// Record the source table column, when known, for each output field.

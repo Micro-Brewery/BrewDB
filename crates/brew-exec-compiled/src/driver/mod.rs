@@ -67,9 +67,6 @@ pub struct Compiled {
     rt: Rt,
 }
 
-/// Compatibility export for callers of [`Compiled::run`].
-pub use CompiledResult as Answer;
-
 /// Batches produced by compiled execution, including tier switches and generation metrics.
 #[derive(Debug)]
 pub struct CompiledResult {

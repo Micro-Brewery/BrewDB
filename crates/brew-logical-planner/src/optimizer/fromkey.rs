@@ -113,9 +113,6 @@ const SUPPORTED_AGGREGATES: [&str; 6] = ["avg", "count", "count_star", "max", "m
 #[derive(Debug, Clone, Copy)]
 pub struct GroupKeyAggregateRewrite;
 
-/// Compatibility name for the group key rewrite.
-pub use GroupKeyAggregateRewrite as AnswersFromTheKey;
-
 impl Pass for GroupKeyAggregateRewrite {
     fn name(&self) -> &'static str {
         "answers_from_the_key"

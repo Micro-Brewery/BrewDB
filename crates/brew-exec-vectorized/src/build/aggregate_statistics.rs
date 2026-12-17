@@ -45,58 +45,7 @@ pub(super) fn into_segment<'a>(
     }
 }
 
-/// Compatibility adapter for callers that prepare a vectorized query and
-/// its scan driver together. New callers can probe the physical plan directly.
-#[derive(Debug)]
-pub struct PreparedAggregates<'a, 'b> {
-    context: BuildContext<'a, 'b>,
-    plan: &'a Plan,
-    physical: &'b PhysicalPlan,
-    resolver: crate::scan_driver::ScopedResolver<'b, 'a>,
-    statistics: statistics::AggregateStatistics<'a>,
-}
-
-impl<'a> PreparedAggregates<'a, '_> {
-    /// Whether every input can use a stored result.
-    #[must_use]
-    pub fn is_exact(&self) -> bool {
-        self.statistics.is_exact()
-    }
-
-    /// Bind the compiled scan driver to this statement's metadata.
-    #[must_use]
-    pub fn scan_driver(&self) -> crate::VectorizedScanDriver<'_> {
-        let mut driver =
-            crate::scan_driver(self.plan, &self.resolver).with_physical_plan(self.physical);
-        driver.statistics = Some(&self.statistics);
-        driver
-    }
-
-    /// Prepare the vectorized query using the probed statistics.
-    ///
-    /// # Errors
-    /// Propagates preparation errors.
-    pub fn prepare(self, metrics: &mut brew_common::metrics::Document) -> Result<Query<'a>> {
-        self.context.prepare_with_statistics(self.plan, self.physical, self.statistics, metrics)
-    }
-}
-
-impl<'a, 'b> BuildContext<'a, 'b> {
-    /// Compatibility entry point for [`PhysicalPlan::aggregate_statistics`].
-    ///
-    /// # Errors
-    /// Propagates physical plan and storage errors.
-    pub fn aggregate_statistics(
-        self,
-        plan: &'a Plan,
-        physical: &'b PhysicalPlan,
-    ) -> Result<PreparedAggregates<'a, 'b>> {
-        let resolver = crate::scan_driver::ScopedResolver(self.resolver);
-        let statistics =
-            physical.aggregate_statistics(plan, self.resolver, self.execution.session)?;
-        Ok(PreparedAggregates { context: self, plan, physical, resolver, statistics })
-    }
-
+impl<'a> BuildContext<'a, '_> {
     /// Bind the chosen physical plan and its statement-local statistics.
     ///
     /// # Errors
