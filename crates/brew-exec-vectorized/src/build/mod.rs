@@ -42,9 +42,10 @@
 
 use brew_logical_planner as logical;
 mod aggregate_statistics;
-pub(crate) use aggregate_statistics::AggregateAnswer;
-pub use aggregate_statistics::AggregateStatistics;
-use aggregate_statistics::StoredAggregate;
+pub use aggregate_statistics::PreparedAggregates as AggregateStatistics;
+pub use brew_physical_planner::aggregate_statistics::summarized;
+use brew_physical_planner::aggregate_statistics::{self as statistics, count_scan_bound};
+use brew_physical_planner::operators::{stored_column, whole_table};
 mod context;
 use brew_physical_planner::operators::explain;
 mod pipeline_builder;
@@ -58,26 +59,22 @@ pub use pipeline_builder::explain as physical_explain;
 #[cfg(test)]
 pub(crate) use test_support::{TestCatalog, TestStore};
 
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
 use brew_common::bounds::{Bound, Op};
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
-use brew_functions::aggregate::Accumulator;
 use brew_functions::table::{SystemInput, TableExecution};
 use brew_logical_planner::{
-    AggregateExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConjunctionExpr,
-    ConjunctionOp, ConstantExpr, ExprRef, FunctionExpr, JoinKind, NodeRef, PipelineRef, Plan, ROOT,
-    Shape, Slice, seams_of,
+    AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef,
+    JoinKind, NodeRef, PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
 };
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_storage::engine::TableStorage;
-use brew_storage::{CodedRows, Parent, RowAccess, SystemTableContext};
+use brew_storage::{Parent, RowAccess, SystemTableContext};
 use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
 use crate::join::siblings::{Children, Siblings, Walk};
@@ -87,10 +84,8 @@ use crate::scan::source::{
     Series, Summary,
 };
 use crate::scan::system::Metadata;
-use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
-use brew_physical_planner::operators::AggregateBound;
+use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::common::key::{Digest, Key, RowMap};
 use brew_physical_planner::operators::join::sideways::{self, Exact, Keyed, Sideways, Stored};
 use brew_physical_planner::operators::top_n::cutoff::{self, Cutoff};
 use brew_physical_planner::operators::{
@@ -201,7 +196,7 @@ pub fn build_physical<'a>(
     physical: &brew_physical_planner::PhysicalPlan,
     ctx: BuildContext<'a, '_>,
 ) -> Result<Query<'a>> {
-    build_root(plan, ctx, RootMode::Planned(physical, Vec::new()))
+    build_root(plan, ctx, RootMode::Planned(physical, statistics::AggregateStatistics::default()))
 }
 
 /// Build using the statement inputs shared with the compiled backend.
@@ -460,26 +455,6 @@ pub fn is_summary_candidate(
     Ok(true)
 }
 
-/// The values of the aggregate `node` of `plan`, when every one of them can be read from the
-/// statistics of the table under it the way the vectorized engine answers such an aggregate without
-/// reading a row, and `None` when one of them needs the rows.
-///
-/// # Errors
-///
-/// When the table fails to say what it knows.
-pub fn summarized(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    node: NodeRef,
-) -> Result<Option<Vec<Value>>> {
-    let Some(logical::Aggregate { input, groups, aggregates, .. }) =
-        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-    else {
-        return Ok(None);
-    };
-    stored_summary(plan, catalog, input, groups, aggregates)
-}
-
 /// The cutoff of a top N that runs outside the vectorized engine, over the rows of a scan the first
 /// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::top_n::cutoff` for why a scan may skip the parts
 /// it rules out.
@@ -576,7 +551,7 @@ fn build_root<'a>(
 }
 
 enum RootMode<'p, 'a> {
-    Planned(&'p brew_physical_planner::PhysicalPlan, Vec<AggregateAnswer<'a>>),
+    Planned(&'p brew_physical_planner::PhysicalPlan, statistics::AggregateStatistics<'a>),
     Insert(&'p brew_physical_planner::PhysicalPlan, Arc<brew_physical_planner::InsertGlobalState>),
     Execute,
     PruneFilter,
@@ -695,7 +670,7 @@ fn build_from<'a>(
     }
     let mut handoffs = handoffs.into_iter();
     let mut building = Building {
-        aggregate_answers: Vec::new(),
+        aggregate_statistics: statistics::AggregateStatistics::default(),
         insert: None,
         plan,
         catalog,
@@ -807,880 +782,6 @@ fn ordered(plan: &Plan, node: NodeRef) -> bool {
             false
         }
     }
-}
-
-/// The aggregate under a TopN whose only key is a COUNT result descending, and which call that is.
-///
-/// Keeping the local prefix from every radix partition is sufficient for the global prefix: a
-/// group excluded behind `k` groups in its own partition cannot enter the first `k` overall. The
-/// regular TopN remains in the plan and settles the small union, so this only reduces aggregate
-/// output and does not replace ordering semantics.
-///
-/// The call index comes back because an aggregate that is not one of the counting shapes holds one
-/// accumulator per call, and the one to rank the groups by is whichever of them the TopN sorts on.
-fn count_top_aggregate(plan: &Plan, input: NodeRef, keys: Slice) -> Option<(NodeRef, usize)> {
-    let [key] = plan.sort_key_list(keys) else { return None };
-    if !key.descending {
-        return None;
-    }
-    let &ColumnExpr { binding: ordered } = plan.expr_as::<ColumnExpr>(key.expr)?;
-    let mut aggregate = input;
-    let mut output = ordered;
-    'count_top_aggregate_loop: loop {
-        {
-            let matched_relation = plan.node(aggregate);
-
-            if let Some(logical::Project { input, index, exprs, .. }) =
-                matched_relation.downcast_ref::<logical::Project>().copied()
-                && (output.table == index)
-            {
-                {
-                    let projected = *plan.expr_list(exprs).get(output.column as usize)?;
-                    let &ColumnExpr { binding: next } = plan.expr_as::<ColumnExpr>(projected)?;
-                    output = next;
-                    aggregate = input;
-                }
-            } else if let Some(logical::Aggregate { index, .. }) =
-                matched_relation.downcast_ref::<logical::Aggregate>().copied()
-                && (output.table == index)
-            {
-                break 'count_top_aggregate_loop;
-            } else {
-                return None;
-            }
-        }
-    }
-    let logical::Aggregate { index, groups, aggregates, .. } =
-        (plan.node(aggregate)).downcast_ref::<logical::Aggregate>().copied()?;
-    if output.table != index {
-        return None;
-    }
-    let call = (output.column as usize).checked_sub(plan.expr_list(groups).len())?;
-    let aggregate_call = *plan.expr_list(aggregates).get(call)?;
-    let &AggregateExpr { name, args, distinct, filter } =
-        plan.expr_as::<AggregateExpr>(aggregate_call)?;
-    let count_star = plan.string(name) == "count_star"
-        && plan.expr_list(args).is_empty()
-        && !distinct
-        && filter.is_none();
-    let distinct_count = plan.string(name) == "count"
-        && plan.expr_list(args).len() == 1
-        && distinct
-        && filter.is_none();
-    (count_star || distinct_count).then_some((aggregate, call))
-}
-
-/// A direct aggregate under `input` and the COUNT(*) call constrained by a simple lower bound.
-///
-/// The Filter remains in the pipeline and checks the predicate again. Recognizing only this narrow
-/// shape therefore changes how many aggregate rows are materialized and not which rows are valid.
-fn count_having_aggregate(
-    plan: &Plan,
-    input: NodeRef,
-    predicate: ExprRef,
-) -> Option<(NodeRef, usize, i64)> {
-    let logical::Aggregate { index, groups, aggregates, .. } =
-        (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(predicate)?;
-    let &ColumnExpr { binding: column } = plan.expr_as::<ColumnExpr>(left)?;
-    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
-    let Value::BigInt(value) = *plan.value(value) else { return None };
-    if column.table != index {
-        return None;
-    }
-    let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
-    let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let &AggregateExpr { name, args, distinct, filter } =
-        plan.expr_as::<AggregateExpr>(aggregate)?;
-    if plan.string(name) != "count_star"
-        || !plan.expr_list(args).is_empty()
-        || distinct
-        || filter.is_some()
-    {
-        return None;
-    }
-    let minimum = match op {
-        CompareOp::Greater => value.checked_add(1)?,
-        CompareOp::GreaterOrEqual => value,
-        _ => return None,
-    };
-    Some((input, call, minimum))
-}
-
-/// A direct aggregate under `input`, and the call and least raw answer a group needs to pass
-/// `predicate`, when that is a call compared with a constant from above.
-///
-/// The raw answer is the integer the call's answer is made of, so the constant has to be in the
-/// same terms: an integer for an integer answer and a decimal at the answer's scale for a decimal
-/// one. A strict bound is one more than the constant. Anything else is not recognized, and the
-/// Filter stays in the pipeline either way, so this only decides how many groups are made.
-fn total_having_aggregate(
-    plan: &Plan,
-    input: NodeRef,
-    predicate: ExprRef,
-) -> Option<(NodeRef, usize, i128)> {
-    let logical::Aggregate { index, groups, aggregates, .. } =
-        (plan.node(input)).downcast_ref::<logical::Aggregate>().copied()?;
-    let &CompareExpr { op, left, right } = plan.expr_as::<CompareExpr>(predicate)?;
-    let &ColumnExpr { binding: column } = plan.expr_as::<ColumnExpr>(left)?;
-    let &ConstantExpr { value } = plan.expr_as::<ConstantExpr>(right)?;
-    if column.table != index {
-        return None;
-    }
-    let call = (column.column as usize).checked_sub(plan.expr_list(groups).len())?;
-    let aggregate = *plan.expr_list(aggregates).get(call)?;
-    let raw = match (plan.expr_type(aggregate), plan.value(value)) {
-        (LogicalType::Decimal { scale, .. }, Value::Decimal { unscaled, scale: at, .. })
-            if scale == at =>
-        {
-            *unscaled
-        }
-        (LogicalType::BigInt | LogicalType::HugeInt, Value::BigInt(value)) => i128::from(*value),
-        (LogicalType::BigInt | LogicalType::HugeInt, Value::HugeInt(value)) => *value,
-        _ => return None,
-    };
-    let minimum = match op {
-        CompareOp::Greater => raw.checked_add(1)?,
-        CompareOp::GreaterOrEqual => raw,
-        _ => return None,
-    };
-    Some((input, call, minimum))
-}
-
-#[derive(Debug)]
-struct CaskPairFrequencies {
-    entries: Vec<(Vec<Value>, u64)>,
-}
-
-/// The one anchored host expression and aggregate state certified by a Cask snapshot.
-fn stored_host_groups(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-    having: Option<(usize, i64)>,
-) -> Result<Option<Vec<Vec<Value>>>> {
-    let Some((1, minimum)) = having else { return Ok(None) };
-    let Ok(minimum) = u64::try_from(minimum) else { return Ok(None) };
-    let Some(logical::Filter { input: source, predicate }) =
-        (plan.node(input)).downcast_ref::<logical::Filter>().copied()
-    else {
-        return Ok(None);
-    };
-    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(source)).catalog_scan().copied()
-    else {
-        return Ok(None);
-    };
-    let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(*group) else {
-        return Ok(None);
-    };
-    if plan.string(name) != "regexp_replace" {
-        return Ok(None);
-    }
-    let [subject, pattern, replacement] = plan.expr_list(args) else { return Ok(None) };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*subject) else {
-        return Ok(None);
-    };
-    if binding.table != index {
-        return Ok(None);
-    }
-    let (Some(&ConstantExpr { value: pattern }), Some(&ConstantExpr { value: replacement })) =
-        (plan.expr_as::<ConstantExpr>(*pattern), plan.expr_as::<ConstantExpr>(*replacement))
-    else {
-        return Ok(None);
-    };
-    if plan.value(pattern) != &Value::Varchar("^https?://(?:www\\.)?([^/]+)/.*$".into())
-        || plan.value(replacement) != &Value::Varchar("\\1".into())
-    {
-        return Ok(None);
-    }
-    let Some(&CompareExpr { op: CompareOp::NotEqual, left, right }) =
-        plan.expr_as::<CompareExpr>(predicate)
-    else {
-        return Ok(None);
-    };
-    let filtered = if let (Some(col), Some(val)) =
-        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
-        && plan.value(val.value) == &Value::Varchar(String::new())
-    {
-        col.binding
-    } else if let (Some(val), Some(col)) =
-        (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
-        && plan.value(val.value) == &Value::Varchar(String::new())
-    {
-        col.binding
-    } else {
-        return Ok(None);
-    };
-    if filtered != binding {
-        return Ok(None);
-    }
-    let [average, count, minimum_value] = plan.expr_list(aggregates) else { return Ok(None) };
-    let check = |reference: &ExprRef, wanted: &str, argument: Option<ExprRef>| {
-        let Some(&AggregateExpr { name, args, distinct: false, filter: None }) =
-            plan.expr_as::<AggregateExpr>(*reference)
-        else {
-            return false;
-        };
-        plan.string(name) == wanted
-            && match argument {
-                None => plan.expr_list(args).is_empty(),
-                Some(argument) => plan.expr_list(args) == [argument],
-            }
-    };
-    if !check(count, "count_star", None) || !check(minimum_value, "min", Some(*subject)) {
-        return Ok(None);
-    }
-    let Some(&AggregateExpr { name, args, distinct: false, filter: None }) =
-        plan.expr_as::<AggregateExpr>(*average)
-    else {
-        return Ok(None);
-    };
-    if plan.string(name) != "avg" || plan.expr_list(args).len() != 1 {
-        return Ok(None);
-    }
-    let mut length = plan.expr_list(args)[0];
-    if let Some(&CastExpr { input, try_cast: false }) = plan.expr_as::<CastExpr>(length) {
-        length = input;
-    }
-    let Some(&FunctionExpr { name, args }) = plan.expr_as::<FunctionExpr>(length) else {
-        return Ok(None);
-    };
-    if plan.string(name) != "strlen" || plan.expr_list(args) != [*subject] {
-        return Ok(None);
-    }
-    let Some(field) = plan.field_list(columns).get(binding.column as usize) else {
-        return Ok(None);
-    };
-    let table =
-        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
-    let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    let Some(entries) = table_rows.host_groups(column, minimum)? else { return Ok(None) };
-    let mut records = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let count = i64::try_from(entry.count)
-            .map_err(|_| Error::internal("a stored host count exceeds BIGINT"))?;
-        records.push(vec![
-            Value::Varchar(entry.host),
-            Accumulator::exact_avg(entry.bytes_sum, count, &LogicalType::Double).finish()?,
-            Value::BigInt(count),
-            Value::Varchar(entry.minimum),
-        ]);
-    }
-    Ok(Some(records))
-}
-
-/// The leading groups of a one column count, read out of the column's frequency synopsis.
-///
-/// The synopsis lists the most common values of the column with the exact number of rows holding
-/// each, and bounds every value it left out. So the `n` largest groups of `GROUP BY c` with a
-/// `COUNT(*)` are all in the list whenever the `n`th count in it is strictly above that bound, and
-/// then the answer is the list, with no row read and no table of a million groups built to throw
-/// all but ten of them away. Every listed value that ties the `n`th count comes along, so the TopN
-/// above still decides the ties the way it would have over the whole table.
-fn stored_value_frequencies(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-    top: usize,
-) -> Result<Option<CaskPairFrequencies>> {
-    let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
-        return Ok(None);
-    };
-    let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*group) else {
-        return Ok(None);
-    };
-    let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Some(&AggregateExpr { name, args, distinct, filter }) =
-        plan.expr_as::<AggregateExpr>(*aggregate)
-    else {
-        return Ok(None);
-    };
-    if top == 0
-        || binding.table != index
-        || plan.string(name) != "count_star"
-        || !plan.expr_list(args).is_empty()
-        || distinct
-        || filter.is_some()
-    {
-        return Ok(None);
-    }
-    let Some(field) = plan.field_list(columns).get(binding.column as usize) else {
-        return Ok(None);
-    };
-    let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    if table.schema().get(column).map(|stored| &stored.ty) != Some(plan.expr_type(*group)) {
-        return Ok(None);
-    }
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
-    let mut counts = prefix.entries.iter().map(|(_, count)| *count).collect::<Vec<_>>();
-    if counts.len() < top {
-        return Ok(None);
-    }
-    counts.select_nth_unstable_by(top - 1, |left, right| right.cmp(left));
-    let boundary = counts[top - 1];
-    if boundary <= prefix.omitted_max {
-        return Ok(None);
-    }
-    let entries = prefix
-        .entries
-        .into_iter()
-        .filter(|(_, count)| *count >= boundary)
-        .map(|(value, count)| (vec![value], count))
-        .collect();
-    Ok(Some(CaskPairFrequencies { entries }))
-}
-
-/// Exact two-key counts over bounded heavy-hitter rows, certified against the omitted maximum.
-fn stored_pair_frequencies(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-    top: usize,
-) -> Result<Option<CaskPairFrequencies>> {
-    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(input)).catalog_scan().copied()
-    else {
-        return Ok(None);
-    };
-    let [first_expr, second_expr] = plan.expr_list(groups) else { return Ok(None) };
-    let Some(&ColumnExpr { binding: first }) = plan.expr_as::<ColumnExpr>(*first_expr) else {
-        return Ok(None);
-    };
-    let Some(&ColumnExpr { binding: second }) = plan.expr_as::<ColumnExpr>(*second_expr) else {
-        return Ok(None);
-    };
-    if first.table != index
-        || second.table != index
-        || plan.expr_type(*first_expr) != &LogicalType::BigInt
-        || plan.expr_type(*second_expr) != &LogicalType::Varchar
-    {
-        return Ok(None);
-    }
-    let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Some(&AggregateExpr { name, args, distinct, filter }) =
-        plan.expr_as::<AggregateExpr>(*aggregate)
-    else {
-        return Ok(None);
-    };
-    if top == 0
-        || plan.string(name) != "count_star"
-        || !plan.expr_list(args).is_empty()
-        || distinct
-        || filter.is_some()
-    {
-        return Ok(None);
-    }
-    let fields = plan.field_list(columns);
-    let Some(first_field) = fields.get(first.column as usize) else { return Ok(None) };
-    let Some(second_field) = fields.get(second.column as usize) else { return Ok(None) };
-    let table =
-        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
-    let Some(first_column) = table.column_index(&first_field.name) else { return Ok(None) };
-    let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    if let Some(entries) = table_rows.top_pair_frequencies(first_column, second_column, top)? {
-        return Ok(Some(CaskPairFrequencies { entries }));
-    }
-    let Some(occurrences) = table_rows.frequency_occurrences(first_column)? else {
-        return Ok(None);
-    };
-    let (anchors, anchor_indices, second_values, dictionary) = if !occurrences
-        .anchor_indices
-        .is_empty()
-        && occurrences.anchor_indices.len() == occurrences.ordinals.len()
-    {
-        let Some((second_values, dictionary)) =
-            table_rows.stable_codes_at(second_column, &occurrences.ordinals)?
-        else {
-            return Ok(None);
-        };
-        if occurrences.anchors.iter().any(|value| !matches!(value, Value::BigInt(_) | Value::Null))
-            || occurrences
-                .anchor_indices
-                .iter()
-                .any(|&entry| entry as usize >= occurrences.anchors.len())
-        {
-            return Err(Error::internal("a BIGINT frequency anchor has another type"));
-        }
-        (occurrences.anchors, occurrences.anchor_indices, second_values, dictionary)
-    } else {
-        let Some(rows) =
-            table_rows.stable_pair_codes_at(first_column, second_column, &occurrences.ordinals)?
-        else {
-            return Ok(None);
-        };
-        let mut anchors = Vec::new();
-        let mut by_anchor = HashMap::<Option<i64>, u16, BuildHasherDefault<Digest>>::default();
-        let mut anchor_indices = Vec::with_capacity(rows.first.len());
-        for value in rows.first {
-            let value = value
-                .map(|value| {
-                    i64::try_from(value).map_err(|_| {
-                        Error::internal("a BIGINT frequency occurrence is out of range")
-                    })
-                })
-                .transpose()?;
-            let entry = match by_anchor.get(&value) {
-                Some(&entry) => entry,
-                None => {
-                    let entry = u16::try_from(anchors.len())
-                        .map_err(|_| Error::internal("too many frequency anchors"))?;
-                    anchors.push(value.map_or(Value::Null, Value::BigInt));
-                    by_anchor.insert(value, entry);
-                    entry
-                }
-            };
-            anchor_indices.push(entry);
-        }
-        (anchors, anchor_indices, rows.second, rows.dictionary)
-    };
-    if anchor_indices.len() != second_values.len() {
-        return Err(Error::internal("a stable pair fetch returned columns of different lengths"));
-    }
-    let mut counts = HashMap::<(u16, Option<u32>), u64, BuildHasherDefault<Digest>>::default();
-    for (anchor, second) in anchor_indices.into_iter().zip(second_values) {
-        *counts.entry((anchor, second)).or_default() += 1;
-    }
-    let mut boundaries = counts.values().copied().collect::<Vec<_>>();
-    if boundaries.len() < top {
-        return Ok(None);
-    }
-    boundaries.select_nth_unstable_by(top - 1, |left, right| right.cmp(left));
-    let boundary = boundaries[top - 1];
-    if boundary <= occurrences.omitted_max {
-        return Ok(None);
-    }
-    let mut entries = Vec::new();
-    for ((anchor, second), count) in counts {
-        if count < boundary {
-            continue;
-        }
-        let first = anchors
-            .get(anchor as usize)
-            .cloned()
-            .ok_or_else(|| Error::internal("a frequency anchor index is outside its values"))?;
-        let second = match second {
-            Some(code) => Value::Varchar(
-                dictionary
-                    .try_text_at(code as usize)?
-                    .ok_or_else(|| Error::internal("a string frequency code is null"))?
-                    .to_owned(),
-            ),
-            None => Value::Null,
-        };
-        entries.push((vec![first, second], count));
-    }
-    Ok(Some(CaskPairFrequencies { entries }))
-}
-
-/// Any `wanted` whole groups of a count under a limit with no order, taken from the rows of the
-/// values one key's frequency synopsis kept rows for.
-///
-/// A limit with no order may answer any of the groups, and a group holding one of those values has
-/// every one of its rows among the kept rows, so its count is exact once the rows of its value are
-/// read. The values are read one at a time from the one held by the fewest rows, and the rest of
-/// the table is never read once enough groups are whole.
-fn stored_any_groups(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-    wanted: usize,
-) -> Result<Option<CaskPairFrequencies>> {
-    if wanted == 0 {
-        return Ok(None);
-    }
-    let Some(anchored) = Anchored::new(plan, catalog, input, groups, aggregates)? else {
-        return Ok(None);
-    };
-    let occurrences = &anchored.occurrences;
-    let mut counts = RowMap::<u64>::default();
-    if occurrences.anchor_indices.len() == occurrences.ordinals.len() {
-        let values = occurrences.anchor_indices.iter().copied().max().map_or(0, usize::from);
-        let mut rows = vec![Vec::new(); values + 1];
-        for (&ordinal, &anchor) in occurrences.ordinals.iter().zip(&occurrences.anchor_indices) {
-            rows[usize::from(anchor)].push(ordinal);
-        }
-        for ordinals in rows.iter().rev() {
-            anchored.count(ordinals, &mut counts)?;
-            if counts.len() >= wanted {
-                break;
-            }
-        }
-    } else {
-        anchored.count(&occurrences.ordinals, &mut counts)?;
-    }
-    if counts.len() < wanted {
-        return Ok(None);
-    }
-    let entries = counts.into_iter().take(wanted).map(|(key, count)| (key.0, count)).collect();
-    Ok(Some(CaskPairFrequencies { entries }))
-}
-
-/// The most rows [`stored_coded_counts`] fetches, a quarter of what the synopsis of a numeric
-/// column keeps the ordinals of, since these are found by reading the codes of every part first.
-const CODED_ROWS: u64 = 32_768;
-
-/// The leading groups of a count grouped by a string column with a frequency synopsis and a signed
-/// integer column, counted over only the rows of the string values that synopsis lists.
-///
-/// A group holds no more rows than the value of the string key it has, and a filter only takes
-/// rows away, so a group whose value the synopsis left out holds no more rows than the synopsis
-/// bound. The rows of the listed values are found by their codes, the integer is read beside them
-/// in the same pass, and the answer stands when the `n`th count is strictly above that bound. On
-/// ClickBench 15 that is about twelve thousand rows of a million, where the aggregate it replaces
-/// scattered the hundred and thirty thousand rows the filter kept into a hundred thousand groups.
-///
-/// The filter has to be equality tests of the string key and nothing else, `SearchPhrase <> ''`
-/// there, since those are settled by leaving the values they reject out and no row is evaluated.
-/// One key is left to the aggregate, which counts codes as fast as the scan here reads them.
-fn stored_coded_counts(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-    top: usize,
-) -> Result<Option<CaskPairFrequencies>> {
-    let (source, predicate) = {
-        if let Some(logical::Filter { input, predicate }) =
-            (plan.node(input)).downcast_ref::<logical::Filter>().copied()
-        {
-            (input, Some(predicate))
-        } else {
-            (input, None)
-        }
-    };
-    let Some((table, index, columns)) = whole_table(plan, catalog, source)? else {
-        return Ok(None);
-    };
-    let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Some(&AggregateExpr { name, args, distinct, filter }) =
-        plan.expr_as::<AggregateExpr>(*aggregate)
-    else {
-        return Ok(None);
-    };
-    let keys = plan.expr_list(groups);
-    if top == 0
-        || keys.is_empty()
-        || plan.string(name) != "count_star"
-        || !plan.expr_list(args).is_empty()
-        || distinct
-        || filter.is_some()
-    {
-        return Ok(None);
-    }
-    let fields = plan.field_list(columns);
-    let mut stored = Vec::with_capacity(fields.len());
-    for field in fields {
-        let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-        stored.push(column);
-    }
-    let mut found = None;
-    for &key in keys {
-        if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(key)
-            && binding.table == index
-            && plan.expr_type(key) == &LogicalType::Varchar
-            && let Some(&column) = stored.get(binding.column as usize)
-            && let Some(codes) = table
-                .row_access()
-                .and_then(|r| r.frequency_codes(column).transpose())
-                .transpose()?
-        {
-            found = Some((binding, column, codes));
-            break;
-        }
-    }
-    let Some((binding, column, codes)) = found else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
-    if prefix.entries.len() != codes.entries.len() {
-        return Ok(None);
-    }
-    // The values the filter tests the key against, each with whether it keeps rows equal to it.
-    let mut tests = Vec::new();
-    let mut untested = false;
-    if let Some(predicate) = predicate {
-        let conjuncts = match plan.expr_as::<ConjunctionExpr>(predicate) {
-            Some(&ConjunctionExpr { op: ConjunctionOp::And, children }) => plan.expr_list(children),
-            _ => std::slice::from_ref(&predicate),
-        };
-        for &conjunct in conjuncts {
-            let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(conjunct)
-            else {
-                continue;
-            };
-            let keeps = match op {
-                CompareOp::Equal => true,
-                CompareOp::NotEqual => false,
-                _ => continue,
-            };
-            let value = if let (Some(col), Some(val)) =
-                (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
-                && col.binding == binding
-            {
-                plan.value(val.value)
-            } else if let (Some(val), Some(col)) =
-                (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
-                && col.binding == binding
-            {
-                plan.value(val.value)
-            } else {
-                continue;
-            };
-            // Only a string is compared the way the filter will compare it.
-            if !matches!(value, Value::Varchar(_)) {
-                continue;
-            }
-            tests.push((value, keeps));
-        }
-        untested = tests.len() < conjuncts.len();
-    }
-    let mut bound = codes.omitted_max;
-    let mut wanted = Vec::new();
-    let mut held = Vec::new();
-    for ((value, _), &(code, count)) in prefix.entries.iter().zip(&codes.entries) {
-        // A null is rejected by any comparison, and a value by a test it fails.
-        if (!tests.is_empty() && value.is_null())
-            || tests.iter().any(|&(against, keeps)| (value == against) != keeps)
-        {
-            continue;
-        }
-        match code {
-            Some(code) => {
-                wanted.push(code);
-                held.push(count);
-            }
-            // Its rows are not found by a code, so it is left out and bounds what it could hold.
-            None => bound = bound.max(count),
-        }
-    }
-    // No group holds more rows than its value, so too few values above the bound is too few
-    // groups that could be.
-    let rows = held.iter().sum::<u64>();
-    let leaders = held.iter().filter(|&&count| count > bound).count();
-    if leaders < top || rows > CODED_ROWS {
-        return Ok(None);
-    }
-    // A small integer beside the string, with a filter the tests above already settle, is read in
-    // the same pass as the codes, and the groups are counted without making a string of either.
-    let signed = match keys {
-        &[left, right] if !untested => {
-            let (other, first) =
-                if is_binding(plan, left, binding) { (right, false) } else { (left, true) };
-            match plan.expr_as::<ColumnExpr>(other) {
-                Some(&ColumnExpr { binding: beside })
-                    if beside.table == index
-                        && beside != binding
-                        && matches!(
-                            plan.expr_type(other),
-                            LogicalType::TinyInt
-                                | LogicalType::SmallInt
-                                | LogicalType::Integer
-                                | LogicalType::BigInt
-                        ) =>
-                {
-                    stored.get(beside.column as usize).map(|&at| (at, plan.expr_type(other), first))
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    };
-    let Some((other, ty, first)) = signed else { return Ok(None) };
-    let Some(found) = table
-        .row_access()
-        .and_then(|r| r.coded_rows(column, other, &wanted).transpose())
-        .transpose()?
-    else {
-        return Ok(None);
-    };
-    // The synopsis counts are exact, so any other number of rows means the codes are not the ones
-    // the parts carry, and the answer is left to the rows.
-    if found.codes.len() as u64 != rows {
-        return Ok(None);
-    }
-    signed_coded_counts(&found, ty, first, bound, top)
-}
-
-/// Whether `expr` is the column `binding` names.
-fn is_binding(plan: &Plan, expr: ExprRef, binding: ColumnBinding) -> bool {
-    plan.expr_as::<ColumnExpr>(expr).is_some_and(|held| held.binding == binding)
-}
-
-/// The groups of [`stored_coded_counts`] when the other key is a signed integer read beside the
-/// codes, counted by the pair of the two and named as values only for the groups that lead.
-fn signed_coded_counts(
-    found: &CodedRows,
-    ty: &LogicalType,
-    first: bool,
-    bound: u64,
-    top: usize,
-) -> Result<Option<CaskPairFrequencies>> {
-    let Some(dictionary) = &found.dictionary else { return Ok(None) };
-    if found.others.len() != found.codes.len() {
-        return Ok(None);
-    }
-    let mut counts = HashMap::<(Option<i128>, u32), u64, BuildHasherDefault<Digest>>::default();
-    for (&other, &code) in found.others.iter().zip(&found.codes) {
-        *counts.entry((other, code)).or_default() += 1;
-    }
-    let mut boundaries = counts.values().copied().collect::<Vec<_>>();
-    if boundaries.len() < top {
-        return Ok(None);
-    }
-    boundaries.select_nth_unstable_by(top - 1, |left, right| right.cmp(left));
-    let boundary = boundaries[top - 1];
-    if boundary <= bound {
-        return Ok(None);
-    }
-    let mut entries = Vec::new();
-    for ((other, code), count) in counts {
-        if count < boundary {
-            continue;
-        }
-        let other = match other {
-            Some(value) => signed_value(ty, value)?,
-            None => Value::Null,
-        };
-        let text = Value::Varchar(
-            dictionary
-                .try_text_at(code as usize)?
-                .ok_or_else(|| Error::internal("a string frequency code is null"))?
-                .to_owned(),
-        );
-        let key = if first { vec![other, text] } else { vec![text, other] };
-        entries.push((key, count));
-    }
-    Ok(Some(CaskPairFrequencies { entries }))
-}
-
-/// A signed integer read out of a column, as the value of the column's type.
-fn signed_value(ty: &LogicalType, value: i128) -> Result<Value> {
-    let range = || Error::internal("a signed column value is out of its type's range");
-    Ok(match ty {
-        LogicalType::TinyInt => Value::TinyInt(i8::try_from(value).map_err(|_| range())?),
-        LogicalType::SmallInt => Value::SmallInt(i16::try_from(value).map_err(|_| range())?),
-        LogicalType::Integer => Value::Integer(i32::try_from(value).map_err(|_| range())?),
-        LogicalType::BigInt => Value::BigInt(i64::try_from(value).map_err(|_| range())?),
-        _ => return Err(Error::internal("a signed key has a type that is not a signed integer")),
-    })
-}
-
-/// A count grouped by keys one of which is a column whose frequency synopsis kept the rows of its
-/// leading values, ready to count the groups over any of those rows.
-struct Anchored<'a> {
-    rows: &'a dyn RowAccess,
-    types: Vec<LogicalType>,
-    stored: Vec<usize>,
-    prepared: ExpressionExecutor,
-    occurrences: brew_storage::persisted::FrequencyOccurrences,
-}
-
-impl<'a> Anchored<'a> {
-    fn new(
-        plan: &Plan,
-        catalog: &dyn TableResolver<'a>,
-        input: NodeRef,
-        groups: Slice,
-        aggregates: Slice,
-    ) -> Result<Option<Self>> {
-        let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
-            return Ok(None);
-        };
-        let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-        let Some(&AggregateExpr { name, args, distinct, filter }) =
-            plan.expr_as::<AggregateExpr>(*aggregate)
-        else {
-            return Ok(None);
-        };
-        let keys = plan.expr_list(groups);
-        if keys.is_empty()
-            || plan.string(name) != "count_star"
-            || !plan.expr_list(args).is_empty()
-            || distinct
-            || filter.is_some()
-        {
-            return Ok(None);
-        }
-        let fields = plan.field_list(columns);
-        let mut stored = Vec::with_capacity(fields.len());
-        for field in fields {
-            let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-            stored.push(column);
-        }
-        let Some(rows) = table.row_access() else { return Ok(None) };
-        let mut anchored = None;
-        for &key in keys {
-            if let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(key)
-                && column.table == index
-                && let Some(&at) = stored.get(column.column as usize)
-                && let Some(occurrences) = rows.frequency_occurrences(at)?
-            {
-                anchored = Some(occurrences);
-                break;
-            }
-        }
-        let Some(occurrences) = anchored else { return Ok(None) };
-        let schema = BoundSchema::numbered(fields.to_vec(), index);
-        let Ok(prepared) = ExpressionExecutor::new(plan, keys, &schema) else { return Ok(None) };
-        let types = fields.iter().map(|field| field.ty.clone()).collect();
-        Ok(Some(Self { rows, types, stored, prepared, occurrences }))
-    }
-
-    /// Adds the rows at `ordinals` to the count of the group each of them falls in.
-    fn count(&self, ordinals: &[u64], counts: &mut RowMap<u64>) -> Result<()> {
-        let mut scratch = ExpressionState::default();
-        let mut vectors = Vec::with_capacity(self.stored.len());
-        for ordinals in ordinals.chunks(VECTOR_SIZE) {
-            let chunk = self.rows.rows_at(&self.types, &self.stored, ordinals)?;
-            vectors.clear();
-            self.prepared.evaluate(&chunk, &mut scratch, &mut vectors)?;
-            for row in 0..ordinals.len() {
-                let key =
-                    vectors.iter().map(|vector| vector.try_value_at(row)).collect::<Result<_>>()?;
-                *counts.entry(Key(key)).or_default() += 1;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// The stored table one node reads straight through, with no filter and nothing else in the way.
-///
-/// Everything below answers questions about a whole table, so a node that drops rows or invents
-/// them has to stop the search here. A `TableScan` is the only node that reads a table and changes
-/// nothing about it.
-///
-/// Either kind of table, because both keep statistics now. A file has a directory per stripe and a
-/// table in memory has a zone map per chunk and a sketch and a tally per column, and the questions
-/// below are asked of `Rows` rather than of one or the other, so a table that cannot answer one of
-/// them says so and the caller goes and reads the rows.
-fn whole_table<'a>(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'a>,
-    node: NodeRef,
-) -> Result<Option<(&'a dyn TableStorage, u32, Slice)>> {
-    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
-        (plan.node(node)).catalog_scan().copied()
-    else {
-        return Ok(None);
-    };
-    let table =
-        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
-    Ok(Some((table, index, columns)))
 }
 
 /// The stored table one node under `node` reads, found by the table index its columns are bound to.
@@ -2017,407 +1118,6 @@ fn equated(plan: &Plan, condition: ExprRef) -> Option<[ColumnBinding; 2]> {
     }
 }
 
-/// Which column of the stored table a binding into `index` names, by name rather than by position.
-fn stored_column(
-    plan: &Plan,
-    table: &dyn TableStorage,
-    index: u32,
-    columns: Slice,
-    binding: ColumnBinding,
-) -> Option<usize> {
-    if binding.table != index {
-        return None;
-    }
-    let field = plan.field_list(columns).get(binding.column as usize)?;
-    table.column_index(&field.name)
-}
-
-/// The stored column a grouping with no aggregates puts a whole table into groups by.
-///
-/// This is the shape `COUNT(DISTINCT column)` is planned as: one grouping that throws the rows away
-/// and keeps the distinct values, with a count of those values over it. The one column it produces
-/// is the group, so a binding into it names position zero and nothing else.
-fn grouped_column<'a>(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'a>,
-    node: NodeRef,
-) -> Result<Option<(&'a dyn TableStorage, u32, usize)>> {
-    let Some(logical::Aggregate { input, index: produced, groups, aggregates }) =
-        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-    else {
-        return Ok(None);
-    };
-    if !plan.expr_list(aggregates).is_empty() {
-        return Ok(None);
-    }
-    let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*group) else {
-        return Ok(None);
-    };
-    let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
-        return Ok(None);
-    };
-    Ok(stored_column(plan, table, index, columns, binding).map(|column| (table, produced, column)))
-}
-
-/// A filter over a stored table whose rows the file can count without reading any of them.
-///
-/// The shape is one equality or inequality against a constant, over a column the file wrote a
-/// frequency synopsis for. That synopsis is the leading distinct values of the column with an exact
-/// count each and a bound on every value it left out, so which values the predicate keeps and how
-/// many rows hold them are both already known for the values it lists, and the whole of
-/// `WHERE AdvEngineID <> 0` is a walk over fourteen entries rather than a million.
-///
-/// A complete synopsis can give the row count for a filter. Grouped output still reads rows.
-///
-/// An incomplete one still answers when the constant is one of the values it lists. The rows that
-/// equal it are its exact count, and the rows that differ from it are every row that is neither
-/// null nor equal to it. That is the case that matters, because the synopsis keeps only the two
-/// leading values of a column it saw whole, so `AdvEngineID <> 0` never had a complete list to walk.
-struct CertainFilter {
-    /// The leading values of the column the predicate names, with their exact row counts.
-    entries: Vec<(Value, u64)>,
-    /// How many rows any value outside `entries` can hold, and zero when there are none.
-    omitted_max: u64,
-    /// The constant the predicate compares against, never null.
-    against: Value,
-    /// Whether the predicate keeps the rows that differ rather than the ones that match.
-    differs: bool,
-    /// Every row of the table.
-    rows: u64,
-    /// The null rows of the column, when the file counted them.
-    nulls: Option<u64>,
-}
-
-impl CertainFilter {
-    /// How many rows the predicate keeps, or `None` if any entry cannot be decided.
-    ///
-    /// A listed constant needs only its own count. Anything else needs the complete list, since a
-    /// value the synopsis left out is a value whose rows are missing from the sum, and a row count
-    /// that is quietly short is worse than no row count at all.
-    fn rows(&self) -> Option<u64> {
-        if let Some((_, count)) = self.entries.iter().find(|(value, _)| value == &self.against) {
-            if !self.differs {
-                return Some(*count);
-            }
-            return self.rows.checked_sub(self.nulls?)?.checked_sub(*count);
-        }
-        if self.omitted_max != 0 {
-            return None;
-        }
-        let mut kept = 0_u64;
-        for (value, count) in &self.entries {
-            if self.keeps(value)? {
-                kept = kept.checked_add(*count)?;
-            }
-        }
-        Some(kept)
-    }
-
-    /// Whether the predicate keeps the rows holding one value.
-    ///
-    /// `Value`'s `PartialEq` is Rust equality rather than SQL equality, and it says so, so leaning on
-    /// it here needs an argument. The two places they differ are nulls, which it calls equal and SQL
-    /// calls unknown, and NaNs, which it calls equal and SQL does not. Neither can arrive: a null is
-    /// answered above without being compared, a null constant is turned away when the filter is
-    /// recognised, and a float column never has a synopsis at all. What is left is integers, dates,
-    /// timestamps and strings of one declared type, and for those two the two equalities are the same
-    /// relation.
-    fn keeps(&self, value: &Value) -> Option<bool> {
-        // A null row answers unknown to both comparisons and a filter keeps neither, which is the one
-        // thing a count over the entries would get wrong if it just compared.
-        if value.is_null() {
-            return Some(false);
-        }
-        if value.logical_type() != self.against.logical_type() {
-            return None;
-        }
-        Some((value == &self.against) != self.differs)
-    }
-}
-
-/// The filter above a stored table that [`CertainFilter`] can answer, if this node is one.
-fn certain_filter(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    node: NodeRef,
-) -> Result<Option<CertainFilter>> {
-    let Some(logical::Filter { input, predicate }) =
-        (plan.node(node)).downcast_ref::<logical::Filter>().copied()
-    else {
-        return Ok(None);
-    };
-    let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
-        return Ok(None);
-    };
-    let Some(&CompareExpr { op, left, right }) = plan.expr_as::<CompareExpr>(predicate) else {
-        return Ok(None);
-    };
-    let differs = match op {
-        CompareOp::Equal => false,
-        CompareOp::NotEqual => true,
-        _ => return Ok(None),
-    };
-    // Written either way round is the same question, since neither side depends on the other.
-    let (binding, constant) = if let (Some(col), Some(val)) =
-        (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ConstantExpr>(right))
-    {
-        (col.binding, val.value)
-    } else if let (Some(val), Some(col)) =
-        (plan.expr_as::<ConstantExpr>(left), plan.expr_as::<ColumnExpr>(right))
-    {
-        (col.binding, val.value)
-    } else {
-        return Ok(None);
-    };
-    let against = plan.value(constant).clone();
-    // A null constant makes the comparison unknown for every row whatever the column holds, so the
-    // answer is no rows and it is not worth a shape of its own. The operator says so already.
-    if against.is_null() {
-        return Ok(None);
-    }
-    let Some(column) = stored_column(plan, table, index, columns, binding) else {
-        return Ok(None);
-    };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
-    let (entries, omitted_max) = (prefix.entries, prefix.omitted_max);
-    let rows = table_rows.len() as u64;
-    let nulls = table_rows.null_count(column)?;
-    Ok(Some(CertainFilter { entries, omitted_max, against, differs, rows, nulls }))
-}
-
-/// A catalog ceiling for a scan through operators that can only keep or remove rows. Joins and
-/// expanding operators have no ceiling here, so their counts retain the general spilling table.
-fn count_scan_bound(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    node: NodeRef,
-) -> Result<Option<u64>> {
-    {
-        let matched_relation = plan.node(node);
-
-        if matched_relation.catalog_scan().is_some() {
-            known_rows(plan, catalog, node)
-        } else if let Some((input,)) = matched_relation
-            .downcast_ref::<logical::Filter>()
-            .copied()
-            .map(|logical::Filter { input, .. }| (input,))
-            .or_else(|| {
-                matched_relation
-                    .downcast_ref::<logical::Project>()
-                    .copied()
-                    .map(|logical::Project { input, .. }| (input,))
-            })
-        {
-            count_scan_bound(plan, catalog, input)
-        } else {
-            Ok(None)
-        }
-    }
-}
-
-/// How many rows a node produces, when that can be known without producing them.
-///
-/// A `TableScan` knows because the file wrote down its row count. A grouping with no aggregates knows when
-/// the file knows how many distinct values the grouping column has, which for a string column of
-/// this format it does exactly, because the dictionary holds every distinct value once and holds
-/// nothing else. That is the difference between reading the answer and building a hash table with a
-/// hundred thousand rows in it.
-///
-/// A filter knows when it is one comparison against a constant over a column with a complete
-/// frequency synopsis, because then the file already holds how many rows every value has and the
-/// predicate only has to pick which of them count.
-///
-/// `None` means go and count them.
-fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
-    if let Some((table, _, _)) = whole_table(plan, catalog, node)? {
-        return Ok(table.row_access().map(|r| r.len() as u64));
-    }
-    if let Some(filter) = certain_filter(plan, catalog, node)? {
-        return Ok(filter.rows());
-    }
-    let Some((table, _, column)) = grouped_column(plan, catalog, node)? else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
-    let Some(distinct) = table_rows.distinct_values(column)? else { return Ok(None) };
-    // A grouping puts every null in a group of its own and a distinct count does not count it, so a
-    // column with a null in it has one group more than it has distinct values. Both numbers are
-    // exact, so adding them is exact too, and a file that answers the second answers the first.
-    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
-    Ok(Some(distinct.saturating_add(u64::from(nulls > 0))))
-}
-
-/// Every aggregate of a whole table aggregation, answered from the statistics of the table.
-///
-/// `None` the moment one of them cannot be, because a query that reads the rows for one aggregate
-/// may as well read them for all of them. What is answerable here is deliberately small and exact.
-/// A count is a number the table wrote down, a distinct count is the size of a dictionary that holds
-/// every distinct value once, the extremes of a string column are the two ends of the order written
-/// beside that dictionary, and the extremes and the total of an integer column are the per chunk or
-/// per stripe ranges added up. None of these is a sketch and none of them is a bound that is allowed
-/// to be wide, so none of them can be off by one.
-///
-/// A table in memory answers the counts, the extremes and the total out of the zone map it builds as
-/// each chunk arrives, and a Cask file answers all of those and the two that need a persisted
-/// synopsis. Neither path decides anything here: the question goes to `Rows` and a table that cannot
-/// answer it says so, which is what sends the query off to read the rows.
-///
-/// The one thing this does not do is decide differently from the operators. A sum and an average
-/// finish through the state a grouped aggregation would have built, so the rounding, the overflow
-/// and the answer for a column with no rows in it are the operator's rather than a second opinion.
-fn stored_summary(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-) -> Result<Option<Vec<Value>>> {
-    if !plan.expr_list(groups).is_empty() || plan.expr_list(aggregates).is_empty() {
-        return Ok(None);
-    }
-    let below = whole_table(plan, catalog, input)?;
-    let access = below.and_then(|(table, _, _)| table.row_access());
-    let calls = plan.expr_list(aggregates);
-    let mut values = Vec::with_capacity(calls.len());
-    // The storage API returns a pair for MIN/MAX and a total with its count
-    // for SUM/AVG. Keep each pair only for sibling calls on this same input.
-    let mut totals = std::collections::BTreeMap::<usize, (i128, u64)>::new();
-    let mut ranges = std::collections::BTreeMap::new();
-    for &aggregate in calls {
-        let Some(&AggregateExpr { name, args, distinct, filter: None }) =
-            plan.expr_as::<AggregateExpr>(aggregate)
-        else {
-            return Ok(None);
-        };
-        let call = plan.string(name);
-        let args = plan.expr_list(args);
-        // `COUNT(DISTINCT c)` that the distinct rewrite left where it was, which is the one column
-        // `BIGINT` shape `brew-optimizer`'s `already_cheap` hands to the operator's inline integer state
-        // rather than staging into a grouping. It never becomes the grouping the arm further down
-        // reads, so without this the column type most likely to be a key is the one type a whole
-        // table distinct count cannot be answered for.
-        if distinct {
-            if call != "count" {
-                return Ok(None);
-            }
-            let [only] = args else { return Ok(None) };
-            let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*only) else {
-                return Ok(None);
-            };
-            let Some((table, index, columns)) = below else { return Ok(None) };
-            let Some(column) = stored_column(plan, table, index, columns, binding) else {
-                return Ok(None);
-            };
-            let Some(counted) =
-                access.and_then(|r| r.distinct_values(column).transpose()).transpose()?
-            else {
-                return Ok(None);
-            };
-            values.push(count(counted)?);
-            continue;
-        }
-        if call == "count_star" && args.is_empty() {
-            let rows = match (below, access) {
-                (_, Some(rows)) => rows.len() as u64,
-                (Some(_), None) => return Ok(None),
-                (None, _) => {
-                    let Some(rows) = known_rows(plan, catalog, input)? else { return Ok(None) };
-                    rows
-                }
-            };
-            values.push(count(rows)?);
-            continue;
-        }
-        let [only] = args else { return Ok(None) };
-        let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(*only) else {
-            return Ok(None);
-        };
-        // Counting the one column a grouping produced is counting its distinct values, which is the
-        // other half of how `COUNT(DISTINCT column)` is planned. The count drops the null group and
-        // the distinct count never had it, so the two agree.
-        if call == "count"
-            && let Some((table, produced, column)) = grouped_column(plan, catalog, input)?
-            && binding.table == produced
-            && binding.column == 0
-        {
-            let Some(distinct) = table
-                .row_access()
-                .and_then(|r| r.distinct_values(column).transpose())
-                .transpose()?
-            else {
-                return Ok(None);
-            };
-            values.push(count(distinct)?);
-            continue;
-        }
-        let Some((table, index, columns)) = below else { return Ok(None) };
-        let Some(column) = stored_column(plan, table, index, columns, binding) else {
-            return Ok(None);
-        };
-        let Some(table_rows) = access else { return Ok(None) };
-        match call {
-            // Counting a column is counting the rows that are not null, and both of those numbers
-            // are written down.
-            "count" => {
-                // The shared aggregate rewrite implements AVG as SUM and COUNT.
-                let non_nulls = if let Some(&(_, rows)) = totals.get(&column) {
-                    rows
-                } else {
-                    let Some(nulls) = table_rows.null_count(column)? else { return Ok(None) };
-                    table_rows.len() as u64 - nulls
-                };
-                values.push(count(non_nulls)?);
-            }
-            "min" | "max" => {
-                let smallest = call == "min";
-                let value = if let Some(value) = ranges.remove(&(column, smallest)) {
-                    value
-                } else {
-                    let Some(field) = table.schema().get(column) else { return Ok(None) };
-                    let Some((low, high)) = extremes(table_rows, column, &field.ty)? else {
-                        return Ok(None);
-                    };
-                    let (value, other) = if smallest { (low, high) } else { (high, low) };
-                    if calls.len() > 1 {
-                        ranges.insert((column, !smallest), other);
-                    }
-                    value
-                };
-                let Some(value) = value else { return Ok(None) };
-                values.push(value);
-            }
-            // Adding a column up is adding its stripe totals up, and dividing that by the rows that
-            // went into it is the average. Both finish through the same state the operator would
-            // have built, so a file that answers this cannot answer it differently.
-            "sum" | "avg" => {
-                let Some(field) = table.schema().get(column) else { return Ok(None) };
-                if !field.ty.is_integer() {
-                    return Ok(None);
-                }
-                let (total, rows) = if let Some(&sum) = totals.get(&column) {
-                    sum
-                } else {
-                    let Some(sum) = table_rows.exact_sum(column)? else { return Ok(None) };
-                    if calls.len() > 1 {
-                        totals.insert(column, sum);
-                    }
-                    sum
-                };
-                let returns = plan.expr_type(aggregate);
-                let state = if call == "sum" {
-                    Accumulator::exact_sum(total, rows > 0, returns)
-                } else {
-                    let Ok(seen) = i64::try_from(rows) else { return Ok(None) };
-                    Accumulator::exact_avg(total, seen, returns)
-                };
-                values.push(state.finish()?);
-            }
-            _ => return Ok(None),
-        }
-    }
-    Ok(Some(values))
-}
-
 /// What an ungrouped aggregation produces, worked out from the plan rather than from its input.
 ///
 /// With no groups the output is one field per aggregate, named after the call and typed by what the
@@ -2433,82 +1133,6 @@ fn summary_schema(plan: &Plan, index: u32, aggregates: Slice) -> Result<BoundSch
         fields.push(Field::new(plan.string(name).to_string(), plan.expr_type(reference).clone()));
     }
     Ok(BoundSchema::numbered(fields, index))
-}
-
-type GroupedDistinctIndex<'a> =
-    (&'a dyn brew_storage::persisted::ColumnarSnapshot, usize, usize, LogicalType);
-
-/// A native row-preserving projection usable for a bound grouped distinct aggregate.
-///
-/// The lookup uses column bindings and the current table generation. SQL spelling, aliases,
-/// ordering, and limits do not enter the decision. Unsupported plans keep the regular aggregate.
-fn covering_grouped_distinct<'a>(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'a>,
-    input: NodeRef,
-    groups: Slice,
-    aggregates: Slice,
-) -> Result<Option<GroupedDistinctIndex<'a>>> {
-    let Some((table, index, columns)) = whole_table(plan, catalog, input)? else {
-        return Ok(None);
-    };
-    let [group] = plan.expr_list(groups) else { return Ok(None) };
-    let Some(&ColumnExpr { binding: group_binding }) = plan.expr_as::<ColumnExpr>(*group) else {
-        return Ok(None);
-    };
-    let [aggregate] = plan.expr_list(aggregates) else { return Ok(None) };
-    let Some(&AggregateExpr { name, args, distinct: true, filter: None }) =
-        plan.expr_as::<AggregateExpr>(*aggregate)
-    else {
-        return Ok(None);
-    };
-    if plan.string(name) != "count" {
-        return Ok(None);
-    }
-    let [argument] = plan.expr_list(args) else { return Ok(None) };
-    let Some(&ColumnExpr { binding: order_binding }) = plan.expr_as::<ColumnExpr>(*argument) else {
-        return Ok(None);
-    };
-    let (Some(group_column), Some(order_column)) = (
-        stored_column(plan, table, index, columns, group_binding),
-        stored_column(plan, table, index, columns, order_binding),
-    ) else {
-        return Ok(None);
-    };
-    let group_type = plan.expr_type(*group).clone();
-    if !matches!(group_type, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer) {
-        return Ok(None);
-    }
-    let Some(reader) = table.row_access().and_then(RowAccess::stored) else { return Ok(None) };
-    if !reader.has_run_projection(order_column, group_column)? {
-        return Ok(None);
-    }
-    Ok(Some((reader, order_column, group_column, group_type)))
-}
-
-/// One end of a stored column, from the two places a file keeps one.
-///
-/// The dictionary is asked first, because a string column keeps its values in sorted order and the
-/// two ends of that order are the answer with nothing to walk and nothing to convert. Everything
-/// else comes from the stripe ranges, which are only an answer when every stripe wrote ends it had
-/// really looked at rather than ends it was allowed to widen.
-fn extremes(
-    rows: &dyn RowAccess,
-    column: usize,
-    ty: &LogicalType,
-) -> Result<Option<(Option<Value>, Option<Value>)>> {
-    if let Some((low, high)) = rows.text_extremes(column)? {
-        return Ok(Some((Some(low), Some(high))));
-    }
-    let Some((low, high)) = rows.exact_extremes(column)? else { return Ok(None) };
-    Ok(Some((low.into_value(ty), high.into_value(ty))))
-}
-
-/// A row count as the BIGINT every count aggregate produces.
-fn count(rows: u64) -> Result<Value> {
-    Ok(Value::BigInt(
-        i64::try_from(rows).map_err(|_| Error::internal("a stored row count exceeds BIGINT"))?,
-    ))
 }
 
 /// A pipeline being built from the bottom up.
@@ -2559,7 +1183,7 @@ impl<'a> Segment<'a> {
 
 /// What the walk down the plan carries with it.
 struct Building<'a, 'b> {
-    aggregate_answers: Vec<AggregateAnswer<'a>>,
+    aggregate_statistics: statistics::AggregateStatistics<'a>,
     insert: Option<Arc<brew_physical_planner::InsertGlobalState>>,
     plan: &'a Plan,
     catalog: &'b dyn TableResolver<'a>,
@@ -3185,20 +1809,16 @@ fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) 
 
 #[cfg(test)]
 mod tests {
-    use brew_logical_planner as logical;
-
     use std::fs;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use brew_common::{Field, LogicalType, Value};
-    use brew_logical_planner::{CompareExpr, CompareOp, Plan};
+    use brew_logical_planner::Plan;
+    use brew_physical_planner::aggregate_statistics::StoredAggregate;
     use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
-    use super::{
-        TestCatalog, TestStore, count_having_aggregate, count_top_aggregate, known_rows,
-        stored_pair_frequencies,
-    };
+    use super::{TestCatalog, TestStore};
 
     fn cask_path(label: &str) -> PathBuf {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).expect("time advances").as_nanos();
@@ -3233,27 +1853,26 @@ mod tests {
         (path, catalog)
     }
 
-    fn pair_plan() -> Plan {
-        Plan::parse(
-            "Aggregate #1 groups=[#0.0::BIGINT, #0.1::VARCHAR] \
-             aggregates=[count_star()::BIGINT]\n  \
-             TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]",
-        )
-        .expect("a two-key grouped count")
-    }
-
-    fn pair_frequencies(
-        plan: &Plan,
-        catalog: &TestStore,
-        top: usize,
-    ) -> Option<super::CaskPairFrequencies> {
-        let Some(logical::Aggregate { input, groups, aggregates, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Aggregate>().copied()
-        else {
-            panic!("the root is an aggregate")
-        };
-        stored_pair_frequencies(plan, &TestCatalog(catalog), input, groups, aggregates, top)
-            .expect("metadata reads")
+    fn pair_frequencies(catalog: &TestStore, top: usize) -> Option<Vec<(Vec<Value>, u64)>> {
+        let plan = Plan::parse(&format!(
+            "TopN {top} offset 0 [#1.2::BIGINT DESC NULLS LAST]\n  \
+             Aggregate #1 groups=[#0.0::BIGINT, #0.1::VARCHAR] aggregates=[count_star()::BIGINT]\n    \
+             TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
+        )).expect("a two-key grouped count");
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
+        let mut stats = physical
+            .aggregate_statistics(&plan, &TestCatalog(catalog), &brew_common::Session::new())
+            .unwrap();
+        let (index, _) = physical
+            .operators()
+            .iter()
+            .enumerate()
+            .find(|(_, op)| op.node.downcast_ref::<brew_physical_planner::Aggregate>().is_some())
+            .unwrap();
+        match stats.take(&physical.operators()[index])?.1? {
+            StoredAggregate::Groups(groups, "cask pair frequencies") => Some(groups),
+            other => panic!("unexpected stored result: {other:?}"),
+        }
     }
 
     #[test]
@@ -3264,15 +1883,13 @@ mod tests {
         rows.extend(std::iter::repeat_n((2, "x".to_string()), 3));
         rows.push((3, "y".to_string()));
         let (path, catalog) = cask_catalog("pair-frequencies", &rows);
-        let answer = pair_frequencies(&pair_plan(), &catalog, 2).expect("query-time result");
-        assert_eq!(answer.entries.len(), 2);
-        assert!(answer.entries.contains(&(
+        let groups = pair_frequencies(&catalog, 2).expect("query-time result");
+        assert_eq!(groups.len(), 2);
+        assert!(groups.contains(&(
             vec![Value::BigInt(1), Value::Varchar("a".to_string())],
             u64::try_from(VECTOR_SIZE + 5).expect("a small vector width"),
         )));
-        assert!(
-            answer.entries.contains(&(vec![Value::BigInt(1), Value::Varchar("b".to_string())], 4))
-        );
+        assert!(groups.contains(&(vec![Value::BigInt(1), Value::Varchar("b".to_string())], 4)));
         fs::remove_file(path).expect("clean up");
     }
 
@@ -3281,7 +1898,7 @@ mod tests {
         let rows = (0..513_i64).map(|id| (id, format!("phrase {id}"))).collect::<Vec<_>>();
         let (path, catalog) = cask_catalog("pair-fallback", &rows);
         assert!(
-            pair_frequencies(&pair_plan(), &catalog, 10).is_none(),
+            pair_frequencies(&catalog, 10).is_none(),
             "a count of one cannot beat an omitted first-key count of one"
         );
         fs::remove_file(path).expect("clean up");
@@ -3290,10 +1907,15 @@ mod tests {
     /// How many rows `predicate` keeps over `items`, as far as the file can say without reading.
     fn filtered_rows(catalog: &TestStore, predicate: &str) -> Option<u64> {
         let plan = Plan::parse(&format!(
-            "Filter {predicate}\n  TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
+            "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  Filter {predicate}\n    TableScan memory.main.items AS items #0 [id::BIGINT, phrase::VARCHAR]"
         ))
         .expect("a filtered scan");
-        known_rows(&plan, &TestCatalog(catalog), plan.root()).expect("metadata reads")
+        super::summarized(&plan, &TestCatalog(catalog), plan.root()).unwrap().map(|values| {
+            let [Value::BigInt(count)] = values.as_slice() else {
+                panic!("expected a scalar count")
+            };
+            u64::try_from(*count).unwrap()
+        })
     }
 
     #[test]
@@ -3311,140 +1933,5 @@ mod tests {
             "the synopsis keeps the two leading values, so the fourth has no count to subtract"
         );
         fs::remove_file(path).expect("clean up");
-    }
-
-    fn plan(direction: &str) -> Plan {
-        Plan::parse(&format!(
-            "TopN 10 offset 0 [#2.2::BIGINT {direction} NULLS LAST]\n  \
-             Project #2 [#1.0::BIGINT AS WatchID, #1.1::INTEGER AS ClientIP, #1.2::BIGINT AS c]\n    \
-             Aggregate #1 groups=[#0.0::BIGINT, #0.1::INTEGER] \
-             aggregates=[count_star()::BIGINT]\n      \
-             Values #0 [WatchID::BIGINT, ClientIP::INTEGER] rows=[]"
-        ))
-        .expect("a grouped count plan")
-    }
-
-    #[test]
-    fn count_descending_topn_marks_its_aggregate() {
-        let plan = plan("DESC");
-        let Some(logical::TopN { input, keys, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TopN>().copied()
-        else {
-            panic!("the root is a TopN")
-        };
-        let (aggregate, call) = count_top_aggregate(&plan, input, keys).expect("the grouped count");
-        assert!({ (plan.node(aggregate)).is::<logical::Aggregate>() });
-        assert_eq!(call, 0, "the count is the only call");
-    }
-
-    #[test]
-    fn count_descending_topn_crosses_several_passthrough_projects() {
-        let plan = Plan::parse(
-            "TopN 10 offset 0 [#3.1::BIGINT DESC NULLS LAST]\n  \
-             Project #3 [#2.0::INTEGER AS ClientIP, #2.1::BIGINT AS c]\n    \
-             Project #2 [#1.0::INTEGER AS column0, #1.1::BIGINT AS column1]\n      \
-             Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n        \
-             Values #0 [ClientIP::INTEGER] rows=[]",
-        )
-        .expect("a grouped count under two projects");
-        let Some(logical::TopN { input, keys, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TopN>().copied()
-        else {
-            panic!("the root is a TopN")
-        };
-        let (aggregate, call) = count_top_aggregate(&plan, input, keys).expect("the grouped count");
-        assert!({ (plan.node(aggregate)).is::<logical::Aggregate>() });
-        assert_eq!(call, 0, "the count is the only call");
-    }
-
-    #[test]
-    fn count_ascending_cannot_discard_large_counts() {
-        let plan = plan("ASC");
-        let Some(logical::TopN { input, keys, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TopN>().copied()
-        else {
-            panic!("the root is a TopN")
-        };
-        assert!(count_top_aggregate(&plan, input, keys).is_none());
-    }
-
-    #[test]
-    fn distinct_count_descending_topn_marks_its_aggregate() {
-        let plan = Plan::parse(
-            "TopN 10 offset 0 [#1.1::BIGINT DESC NULLS LAST]\n  \
-             Aggregate #1 groups=[#0.0::VARCHAR] \
-             aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n    \
-             Values #0 [SearchPhrase::VARCHAR, UserID::BIGINT] rows=[]",
-        )
-        .expect("a grouped distinct count plan");
-        let Some(logical::TopN { input, keys, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TopN>().copied()
-        else {
-            panic!("the root is a TopN")
-        };
-        let (aggregate, call) =
-            count_top_aggregate(&plan, input, keys).expect("the distinct count");
-        assert!({ (plan.node(aggregate)).is::<logical::Aggregate>() });
-        assert_eq!(call, 0, "the distinct count is the only call");
-    }
-
-    #[test]
-    fn count_descending_topn_finds_a_later_aggregate_call() {
-        let plan = Plan::parse(
-            "TopN 10 offset 0 [#1.2::BIGINT DESC NULLS LAST]\n  \
-             Aggregate #1 groups=[#0.0::INTEGER] \
-             aggregates=[sum(#0.1::SMALLINT)::HUGEINT, count_star()::BIGINT, avg(#0.2::SMALLINT)::DOUBLE, count(DISTINCT #0.3::BIGINT)::BIGINT]\n    \
-             Values #0 [RegionID::INTEGER, AdvEngineID::SMALLINT, ResolutionWidth::SMALLINT, UserID::BIGINT] rows=[]",
-        )
-        .expect("a mixed aggregate plan");
-        let Some(logical::TopN { input, keys, .. }) =
-            (plan.node(plan.root())).downcast_ref::<logical::TopN>().copied()
-        else {
-            panic!("the root is a TopN")
-        };
-        let (aggregate, call) = count_top_aggregate(&plan, input, keys).expect("the grouped count");
-        assert!({ (plan.node(aggregate)).is::<logical::Aggregate>() });
-        assert_eq!(call, 1, "the count is the second of the four calls");
-    }
-
-    #[test]
-    fn a_count_having_lower_bound_marks_the_count_call() {
-        let plan = Plan::parse(
-            "Filter (#1.2::BIGINT > 100::BIGINT)::BOOLEAN\n  \
-             Aggregate #1 groups=[#0.0::BIGINT] \
-             aggregates=[avg(#0.1::BIGINT)::DOUBLE, count_star()::BIGINT]\n    \
-             Values #0 [key::BIGINT, value::BIGINT] rows=[]",
-        )
-        .expect("an aggregate with a HAVING filter");
-        let Some(logical::Filter { input, predicate }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
-        else {
-            panic!("the root is a Filter")
-        };
-        let (aggregate, call, minimum) =
-            count_having_aggregate(&plan, input, predicate).expect("the count bound");
-        assert_eq!(aggregate, input);
-        assert_eq!((call, minimum), (1, 101));
-    }
-
-    #[test]
-    fn an_upper_count_having_bound_cannot_drop_aggregate_output() {
-        let mut plan = Plan::parse(
-            "Filter (#1.1::BIGINT > 100::BIGINT)::BOOLEAN\n  \
-             Aggregate #1 groups=[#0.0::BIGINT] aggregates=[count_star()::BIGINT]\n    \
-             Values #0 [key::BIGINT] rows=[]",
-        )
-        .expect("an aggregate with a HAVING filter");
-        let Some(logical::Filter { input, predicate }) =
-            (plan.node(plan.root())).downcast_ref::<logical::Filter>().copied()
-        else {
-            panic!("the root is a Filter")
-        };
-        let Some(&CompareExpr { left, right, .. }) = plan.expr_as::<CompareExpr>(predicate) else {
-            panic!("the predicate is a comparison")
-        };
-        let less = plan
-            .add_expression(CompareExpr { op: CompareOp::Less, left, right }, LogicalType::Boolean);
-        assert!(count_having_aggregate(&plan, input, less).is_none());
     }
 }

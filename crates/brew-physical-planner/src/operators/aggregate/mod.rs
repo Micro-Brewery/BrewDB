@@ -10,6 +10,7 @@ mod places;
 mod signed;
 pub(crate) mod sink;
 mod spill;
+pub mod statistics;
 
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};

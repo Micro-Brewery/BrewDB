@@ -55,7 +55,7 @@ impl<'a, 'b> BuildContext<'a, 'b> {
         metrics: &mut Document,
     ) -> brew_common::Result<crate::Query<'a>> {
         let mode = match physical {
-            Some(physical) => super::RootMode::Planned(physical, Vec::new()),
+            Some(physical) => super::RootMode::Planned(physical, Default::default()),
             None => super::RootMode::Execute,
         };
         self.prepare_root(plan, mode, metrics)

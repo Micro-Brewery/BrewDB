@@ -71,3 +71,18 @@ query I
 SELECT count(*) FROM (SELECT v FROM readings GROUP BY v) g;
 ----
 4
+
+# One input has a whole-table summary. The other needs a residual filter.
+query II rowsort
+SELECT sum(v), count(*) FROM readings
+UNION ALL
+SELECT sum(v), count(*) FROM readings WHERE v + 1 > 3;
+----
+6	2
+9	5
+
+# A grouped input can count a NULL group, while COUNT(v) excludes it.
+query II
+SELECT count(*), count(v) FROM (SELECT v FROM readings GROUP BY v) g;
+----
+4	3

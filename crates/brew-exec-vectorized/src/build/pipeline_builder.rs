@@ -40,8 +40,8 @@ impl<'a> Building<'a, '_> {
                 self.insert = Some(state);
                 self.prepare_plan(physical, allow_terminal)
             }
-            RootMode::Planned(physical, answers) => {
-                self.aggregate_answers = answers;
+            RootMode::Planned(physical, statistics) => {
+                self.aggregate_statistics = statistics;
                 self.prepare_plan(physical, allow_terminal)
             }
             RootMode::Execute => self.prepare_physical(reference, allow_terminal),
@@ -214,7 +214,7 @@ impl<'a> Building<'a, '_> {
                     let building_child = brew_common::metrics::Span::start();
                     let (child_reads, child_done, child_drivers, source) = {
                         let mut child = Building {
-                            aggregate_answers: Vec::new(),
+                            aggregate_statistics: Default::default(),
                             insert: None,
                             plan: self.builder.plan,
                             catalog: self.builder.catalog,
@@ -837,27 +837,12 @@ impl<'a> Building<'a, '_> {
         };
         let child = &physical.operators()[agg_op.input];
         let input = child.logical_output();
-        let (bound, answer) = match self.aggregate_answers.iter().position(|entry| entry.at == at) {
-            Some(index) => {
-                let entry = self.aggregate_answers.swap_remove(index);
-                (entry.bound, entry.answer)
-            }
-            None => {
-                let bound =
-                    aggregate_statistics::aggregate_bound(self.plan, physical.operators(), at);
-                let answer = StoredAggregate::lookup(
-                    self.plan,
-                    self.catalog,
-                    self.session,
-                    physical.operators(),
-                    agg_op,
-                    bound,
-                )?;
-                (bound, answer)
-            }
+        let (bound, stored) = match self.aggregate_statistics.take(operator) {
+            Some(entry) => entry,
+            None => physical.resolve_aggregate(self.plan, self.catalog, self.session, at)?,
         };
-        if let Some(answer) = answer {
-            return answer.into_segment(self, reference, agg_op);
+        if let Some(stored) = stored {
+            return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
         self.marking =
             marks_through(self.plan, input, agg_op.groups, agg_op.aggregates).then_some(input);
@@ -1338,7 +1323,7 @@ mod tests {
             let session = Session::new();
             let report = Report::new();
             let mut building = Building {
-                aggregate_answers: Vec::new(),
+                aggregate_statistics: Default::default(),
                 insert: None,
                 plan,
                 catalog,

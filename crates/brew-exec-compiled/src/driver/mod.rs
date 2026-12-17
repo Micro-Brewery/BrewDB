@@ -51,6 +51,7 @@ use brew_vector::Chunk;
 use crate::driver::feed::Feed;
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
+use brew_physical_planner::aggregate_statistics::AggregateStatistics;
 pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 
 /// A query the compiled engine has agreed to run.
@@ -351,7 +352,7 @@ impl Compiled {
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
     pub fn run(self, under: Under<'_>) -> Result<CompiledResult> {
-        self.drive(under, None)
+        self.drive(under, None, &AggregateStatistics::default())
     }
 
     /// Consume a compiled read query and retain the flat result under its execution budget.
@@ -366,8 +367,28 @@ impl Compiled {
         metrics: &mut Document,
         record_switches: impl FnOnce(Switches),
     ) -> Result<MaterializedResult> {
+        self.execute_with_statistics(
+            under,
+            &AggregateStatistics::default(),
+            metrics,
+            record_switches,
+        )
+    }
+
+    /// Execute using the storage decisions made for this physical plan and statement.
+    ///
+    /// # Errors
+    /// Execution and materialization errors are final.
+    pub fn execute_with_statistics(
+        self,
+        under: Under<'_>,
+        statistics: &AggregateStatistics<'_>,
+        metrics: &mut Document,
+        record_switches: impl FnOnce(Switches),
+    ) -> Result<MaterializedResult> {
         let driving = Span::start();
-        let CompiledResult { names, types, chunks, switches, report } = self.run(under)?;
+        let CompiledResult { names, types, chunks, switches, report } =
+            self.drive(under, None, statistics)?;
         let (wall, cpu) = driving.stop();
         record_switches(switches);
 
@@ -402,7 +423,7 @@ impl Compiled {
             _ => (self.graph.stages.len().saturating_sub(1), output::Limit::new(None, 0)),
         };
         let target = output::Output::prepare(sink, under.execution.cancel, limit)?;
-        let result = self.drive(under, Some((stage, &target)))?;
+        let result = self.drive(under, Some((stage, &target)), &AggregateStatistics::default())?;
         target.finish()?;
         Ok((result.switches, result.report))
     }
@@ -411,6 +432,7 @@ impl Compiled {
         mut self,
         under: Under<'_>,
         output: Option<(usize, &output::Output<'_>)>,
+        statistics: &AggregateStatistics<'_>,
     ) -> Result<CompiledResult> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
@@ -459,8 +481,11 @@ impl Compiled {
                     // vectorized engine, reads no rows.
                     if !self.tiers.rows()
                         && let Source::Scan { physical, .. } = &p.source
-                        && let Some(values) =
-                            under.host.summarized_for_scan(&self.physical.operators()[*physical])?
+                        && let Some(values) = {
+                            let scan = &self.physical.operators()[*physical];
+                            statistics
+                                .summary_for_scan(scan, || under.host.summarized_for_scan(scan))?
+                        }
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         let mut chunks = Vec::new();

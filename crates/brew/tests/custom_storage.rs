@@ -892,7 +892,7 @@ fn a_distinct_count_can_use_the_dictionary_after_grouping_rewrite() {
 }
 
 #[test]
-fn aggregate_answers_are_scoped_to_each_input() {
+fn aggregate_statistics_are_scoped_to_each_input() {
     let (db, _, hit) = columnar_table(false);
     *hit.sum.write().unwrap() = Some(3);
     let miss = Columns::default();

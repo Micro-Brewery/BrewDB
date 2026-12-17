@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 mod predicate;
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::{BoundSchema, ColumnBinding, ExprRef};
+use brew_logical_planner::{self as logical, NodeRef, Plan, Slice};
+use brew_storage::TableResolver;
 use brew_storage::engine::TableStorage;
 use brew_storage::table_scanner::{
     LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
@@ -19,6 +21,50 @@ use crate::{
     Boundedness, ExecutionCapabilities, OperatorContext, OperatorStates, PhysicalOperator,
     PhysicalRole, PrepareContext, Properties, ScanCursor, TableReference,
 };
+
+/// The stored table one node reads straight through, with no filter and nothing else in the way.
+///
+/// Everything below answers questions about a whole table, so a node that drops rows or invents
+/// them has to stop the search here. A `TableScan` is the only node that reads a table and changes
+/// nothing about it.
+///
+/// Either kind of table, because both keep statistics now. A file has a directory per stripe and a
+/// table in memory has a zone map per chunk and a sketch and a tally per column, and the questions
+/// below are asked of `Rows` rather than of one or the other, so a table that cannot answer one of
+/// them says so and the caller goes and reads the rows.
+///
+/// # Errors
+/// Returns catalog errors when resolving the scan.
+pub fn whole_table<'a>(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'a>,
+    node: NodeRef,
+) -> Result<Option<(&'a dyn TableStorage, u32, Slice)>> {
+    let Some(logical::CatalogScan { catalog: database, schema, table, index, columns, .. }) =
+        (plan.node(node)).catalog_scan().copied()
+    else {
+        return Ok(None);
+    };
+    let table =
+        catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
+    Ok(Some((table, index, columns)))
+}
+
+/// Which column of the stored table a binding into `index` names, by name rather than by position.
+#[must_use]
+pub fn stored_column(
+    plan: &Plan,
+    table: &dyn TableStorage,
+    index: u32,
+    columns: Slice,
+    binding: ColumnBinding,
+) -> Option<usize> {
+    if binding.table != index {
+        return None;
+    }
+    let field = plan.field_list(columns).get(binding.column as usize)?;
+    table.column_index(&field.name)
+}
 
 /// Named argument expressions follow positional ones in deterministic key order.
 #[derive(Debug, Clone)]
@@ -157,7 +203,7 @@ impl PhysicalOperator for TableScan {
         }
     }
 
-    fn fused_predicate(&self) -> Option<brew_logical_planner::NodeRef> {
+    fn fused_predicate(&self) -> Option<NodeRef> {
         self.predicate.as_ref().map(|p| p.logical)
     }
 

@@ -428,21 +428,24 @@ pub(crate) fn run_recorded(
     let tables = query_context.table_resolver(state);
     let mut metrics = query_context.document(sql);
     let report = Report::new();
-    let context = brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report)
-        .with_explain(under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
-            context,
-            parse_ns: planning.parse_ns,
-            bind_ns: planning.bind_ns,
-            rewrite_ns: planning.rewrite_ns,
-            optimize_ns: planning.optimize_ns,
-        }));
+    let vectorized = || {
+        brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report).with_explain(
+            under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
+                context,
+                parse_ns: planning.parse_ns,
+                bind_ns: planning.bind_ns,
+                rewrite_ns: planning.rewrite_ns,
+                optimize_ns: planning.optimize_ns,
+            }),
+        )
+    };
     // With concurrent statements this database-wide peak includes their reservations.
     budget.memory.forget_peak();
 
     let query = if let Backend::Compiled(shared) = backend {
         let planning = Span::start();
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let statistics = context.aggregate_statistics(plan, &physical)?;
+        let statistics = physical.aggregate_statistics(plan, &tables, session)?;
         let (plan_ns, plan_cpu) = planning.stop();
         metrics.timing.physical_ns = plan_ns;
         metrics.resource.build_cpu_ns = plan_cpu;
@@ -450,7 +453,8 @@ pub(crate) fn run_recorded(
         // No scan cursor or vectorized pipeline has been prepared.
         if !statistics.is_exact() {
             let compiling = Span::start();
-            let host = statistics.scan_driver();
+            let host =
+                brew_exec_vectorized::scan_driver(plan, &tables).with_physical_plan(&physical);
             let compiled = brew_exec_compiled::compile_physical(
                 &physical,
                 plan,
@@ -464,17 +468,22 @@ pub(crate) fn run_recorded(
                     metrics.timing.physical_ns = plan_ns.saturating_add(compile_ns);
                     metrics.resource.build_cpu_ns = 0;
                     let input = brew_exec_compiled::Under { execution, seams, host: &host };
-                    let result = compiled.execute(input, &mut metrics, |switches| {
-                        shared.record_switches(switches);
-                    })?;
+                    let result = compiled.execute_with_statistics(
+                        input,
+                        &statistics,
+                        &mut metrics,
+                        |switches| {
+                            shared.record_switches(switches);
+                        },
+                    )?;
                     return Ok(under.measured(QueryResult::from_batches(result), metrics));
                 }
                 Err(refusal) => shared.refused(sql, &refusal),
             }
         }
-        statistics.prepare(&mut metrics)?
+        vectorized().prepare_with_statistics(plan, &physical, statistics, &mut metrics)?
     } else {
-        context.prepare(plan, None, &mut metrics)?
+        vectorized().prepare(plan, None, &mut metrics)?
     };
 
     let mut sink = (under.going == Rows::ForACaller

@@ -20,6 +20,7 @@ pub mod plan;
 pub mod planner;
 mod register;
 pub mod scan_driver;
+pub use operators::aggregate_statistics;
 pub use register::registries;
 
 use brew_expr::{InputBindings, evaluate_all, evaluate_all_in_time_zone};

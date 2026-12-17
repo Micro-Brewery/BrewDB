@@ -32,6 +32,7 @@ pub mod top_n;
 pub(crate) mod values;
 pub(crate) mod window;
 
+pub use aggregate::statistics as aggregate_statistics;
 pub use aggregate::{Aggregate, AggregateBound};
 pub use consistent::{Consistent, ReductionInput, ReductionPlan};
 pub use cross_product::CrossProduct;
@@ -56,6 +57,7 @@ pub use set_op::SetOp;
 pub use sort::Sort;
 pub use table_scan::{
     ScanArguments, ScanPredicate, ScanState, TableFunction, TableScan, TableScanSource,
+    stored_column, whole_table,
 };
 pub use top_n::TopN;
 pub use values::Values;
