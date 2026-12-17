@@ -557,13 +557,13 @@ fn read_by(e: &Expr, sources: usize, likes: &[Matched], reads: &mut Vec<usize>) 
     match &e.kind {
         Kind::Column(c) if *c < sources && !reads.contains(c) => reads.push(*c),
         Kind::Function { .. } | Kind::Registered { .. } | Kind::Compare { .. }
-            if answered(e, likes).is_some() => {}
+            if predicate_index(e, likes).is_some() => {}
         _ => e.children(|c| read_by(c, sources, likes, reads)),
     }
 }
 
 /// The index in `likes` of the `LIKE` or comparison that `e` is, if it is one of them.
-fn answered(e: &Expr, likes: &[Matched]) -> Option<usize> {
+fn predicate_index(e: &Expr, likes: &[Matched]) -> Option<usize> {
     let (column, text, fold, order) = asked(e)?;
     likes.iter().position(|m| {
         (m.column, m.pattern.as_str(), m.fold, m.order) == (column, text, fold, order)
@@ -634,7 +634,7 @@ fn matched(e: &Expr, sources: usize, likes: &mut Vec<Matched>) {
     if let Some((column, text, fold, order)) = asked(e)
         && column < sources
     {
-        if answered(e, likes).is_none() {
+        if predicate_index(e, likes).is_none() {
             likes.push(Matched { column, pattern: text.to_owned(), fold, order, like: 0 });
         }
         return;
@@ -1064,11 +1064,11 @@ impl Gen<'_> {
 
     /// The row's answer to the `LIKE` or comparison `at` of [`Gen::matched`], which the driver
     /// made for the whole morsel, and whether its column is valid.
-    fn answer(&mut self, at: usize) -> Pair {
-        let (answers, valid, codes) = self.likes[at];
+    fn load_predicate(&mut self, at: usize) -> Pair {
+        let (matches, valid, codes) = self.likes[at];
         let ok = if self.nonull { self.truth() } else { self.b.load_bit(valid, self.row) };
         let code = self.code(codes);
-        let m = self.b.load(Ty::I1, answers, code, 1, 0, 0);
+        let m = self.b.load(Ty::I1, matches, code, 1, 0, 0);
         let no = self.b.bool(false);
         (self.b.select(ok, m, no), ok)
     }
@@ -1137,8 +1137,8 @@ impl Gen<'_> {
             Kind::Column(c) => Ok(self.loaded[c]),
             Kind::Constant(v) => self.constant(v, &e.ty, ty),
             Kind::Cast { input, try_cast } => self.cast(input, &e.ty, ty, *try_cast),
-            Kind::Compare { op, left, right } => match answered(e, &self.matched) {
-                Some(at) => Ok(self.answer(at)),
+            Kind::Compare { op, left, right } => match predicate_index(e, &self.matched) {
+                Some(at) => Ok(self.load_predicate(at)),
                 None => self.compare(*op, left, right),
             },
             Kind::And(children) => {
@@ -1643,8 +1643,8 @@ impl Gen<'_> {
             ("~~" | "!~~" | "~~*" | "!~~*", [s, pattern]) => {
                 let Kind::Constant(Value::Varchar(p)) = &pattern.kind else { return Ok(None) };
                 let fold = name.contains('*');
-                if let Some(at) = answered(e, &self.matched) {
-                    let (m, ok) = self.answer(at);
+                if let Some(at) = predicate_index(e, &self.matched) {
+                    let (m, ok) = self.load_predicate(at);
                     let m = if name.starts_with('!') { self.b.un(Op::Not, m) } else { m };
                     return Ok(Some((m, ok)));
                 }

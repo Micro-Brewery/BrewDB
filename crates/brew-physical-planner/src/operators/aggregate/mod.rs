@@ -10,11 +10,12 @@ mod places;
 mod signed;
 pub(crate) mod sink;
 mod spill;
+pub mod statistics;
 
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Memory, Result};
-use brew_expr::{BoundSchema, ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef, Slice};
 use std::sync::Arc;
 
 /// Physical hash/clustered/dense grouped or ungrouped aggregate (`Aggregate`).
@@ -24,9 +25,9 @@ pub struct Aggregate {
     pub input: usize,
     /// Table index introduced for group + aggregate output columns.
     pub index: u32,
-    /// Grouping key expressions slice.
+    /// Original grouping keys. Execute the roots from [`Self::effective_expressions`].
     pub groups: Slice,
-    /// Aggregate call expressions slice.
+    /// Original aggregate calls, before physical rewrites.
     pub aggregates: Slice,
     /// Combined grouping + aggregate expression roots.
     pub exprs: Vec<ExprRef>,
@@ -83,6 +84,7 @@ impl PhysicalOperator for Aggregate {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let _ = context.input(self.input)?;
+        self.effective_expressions()?;
         if self.output.width() != (self.groups.len + self.aggregates.len) as usize {
             return Err(Error::internal(
                 "physical Aggregate output width disagrees with groups+aggregates",
@@ -113,6 +115,11 @@ impl PhysicalOperator for Aggregate {
             return Err(Error::internal("physical Aggregate expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        let (groups, _) = self.effective_expressions()?;
+        if roots[..groups.len()] != *groups {
+            updated.clustered = false;
+            updated.grouped = false;
+        }
         updated.exprs = roots.to_vec();
         Ok(Arc::new(updated))
     }
@@ -132,6 +139,27 @@ pub struct AggregateBound {
 }
 
 impl Aggregate {
+    /// Current grouping keys and calls, in physical output order.
+    ///
+    /// # Errors
+    /// Reject a layout that disagrees with the number of groups or calls.
+    pub fn effective_expressions(&self) -> Result<(&[ExprRef], &[ExprRef])> {
+        self.exprs
+            .split_at_checked(self.groups.len as usize)
+            .filter(|(_, calls)| calls.len() == self.aggregates.len as usize)
+            .ok_or_else(|| Error::internal("invalid aggregate expression layout"))
+    }
+
+    /// Logical statistics and bounds apply only to the original expression roots.
+    #[must_use]
+    pub fn has_original_expressions(&self, plan: &dyn ExprAccess) -> bool {
+        self.exprs.iter().copied().eq(plan
+            .expr_list(self.groups)
+            .iter()
+            .chain(plan.expr_list(self.aggregates))
+            .copied())
+    }
+
     /// Bind grouping kernels to the current input layout and downstream bounds.
     ///
     /// # Errors
@@ -144,10 +172,7 @@ impl Aggregate {
         counted_input: Option<u64>,
     ) -> Result<crate::OperatorStates<'q>> {
         let index = self.index;
-        let (groups, calls) = self
-            .exprs
-            .split_at_checked(self.groups.len as usize)
-            .ok_or_else(|| Error::internal("invalid aggregate expression layout"))?;
+        let (groups, calls) = self.effective_expressions()?;
         let (aggregate, out) = sink::AggregateSink::new_expressions(
             ctx.plan,
             ctx.input(0)?,
@@ -177,11 +202,12 @@ impl Aggregate {
         } else {
             aggregate
         };
-        let aggregate = match ctx.plan.dense(index) {
+        let original_keys = groups == ctx.plan.expr_list(self.groups);
+        let aggregate = match ctx.plan.dense(index).filter(|_| original_keys) {
             Some((low, values)) => aggregate.over_range(low, values),
             None => aggregate,
         };
-        let aggregate = match ctx.plan.key_ends(index) {
+        let aggregate = match ctx.plan.key_ends(index).filter(|_| original_keys) {
             Some((low, values)) => aggregate.within(low, values),
             None => aggregate,
         };

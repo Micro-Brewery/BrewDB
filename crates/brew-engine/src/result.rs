@@ -73,6 +73,11 @@ struct Body {
 }
 
 impl QueryResult {
+    pub(crate) fn from_batches(result: brew_pipeline::MaterializedResult) -> Self {
+        let (names, types, chunks, held) = result.into_parts();
+        Self::new(names, types, chunks, held)
+    }
+
     /// A result of the given columns and chunks.
     #[must_use]
     pub(crate) fn new(

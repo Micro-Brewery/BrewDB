@@ -175,13 +175,13 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
         if explain {
             explained(&database, name, sql);
         }
-        let mut vectorized = answer(&database, "vectorized", sql);
+        let mut vectorized = run_query(&database, "vectorized", sql);
         if repeat > 1 {
             vectorized = steadied(&database, "vectorized", sql, vectorized, repeat);
         }
         let up = database.tier_ups();
         let logged = database.refusals().len();
-        let mut compiled = answer(&database, "compiled", sql);
+        let mut compiled = run_query(&database, "compiled", sql);
         if repeat > 1 && database.refusals().len() == logged {
             compiled = steadied(&database, "compiled", sql, compiled, repeat);
         }
@@ -295,7 +295,7 @@ fn ablate(
     }
     println!();
     let run = |sql: &str| {
-        let first = answer(database, "compiled", sql);
+        let first = run_query(database, "compiled", sql);
         if repeat > 1 { steadied(database, "compiled", sql, first, repeat) } else { first }
     };
     let mut logs = vec![0.0_f64; switches.len()];
@@ -436,7 +436,7 @@ fn tiers(
 }
 
 /// What one engine said about one query.
-struct Answer {
+struct QueryRun {
     rows: Result<Vec<Vec<Value>>, String>,
     seconds: f64,
     /// The `codegen_ns` of the query, in milliseconds: zero on the vectorized engine.
@@ -454,9 +454,9 @@ struct Answer {
     bytes: u64,
 }
 
-impl Default for Answer {
-    fn default() -> Answer {
-        Answer {
+impl Default for QueryRun {
+    fn default() -> QueryRun {
+        QueryRun {
             rows: Ok(Vec::new()),
             seconds: 0.0,
             compile_ms: 0.0,
@@ -491,28 +491,34 @@ fn explained(database: &Database, name: &str, sql: &str) {
     }
 }
 
-fn answer(database: &Database, engine: &str, sql: &str) -> Answer {
+fn run_query(database: &Database, engine: &str, sql: &str) -> QueryRun {
     if let Err(e) = database.execute(&format!("SET engine = '{engine}'")) {
-        return Answer { rows: Err(e.to_string()), ..Answer::default() };
+        return QueryRun { rows: Err(e.to_string()), ..QueryRun::default() };
     }
     let began = Instant::now();
     let (rows, sizes) = match database.query(sql) {
         Ok(result) => (Ok(result.rows().collect()), made(&result)),
-        Err(e) => (Err(e.to_string()), Answer::default()),
+        Err(e) => (Err(e.to_string()), QueryRun::default()),
     };
-    Answer { rows, seconds: began.elapsed().as_secs_f64(), ..sizes }
+    QueryRun { rows, seconds: began.elapsed().as_secs_f64(), ..sizes }
 }
 
 /// `first` with its timings replaced by the median of `repeat` runs of the same query on `engine`,
 /// so one slow run or compile does not stand for the query. Both engines are steadied the same way,
 /// so the two times compare like for like. The rows are the first run's, which is the one the
 /// verdict is about.
-fn steadied(database: &Database, engine: &str, sql: &str, first: Answer, repeat: usize) -> Answer {
+fn steadied(
+    database: &Database,
+    engine: &str,
+    sql: &str,
+    first: QueryRun,
+    repeat: usize,
+) -> QueryRun {
     let mut runs = vec![first];
     for _ in 1..repeat {
-        runs.push(answer(database, engine, sql));
+        runs.push(run_query(database, engine, sql));
     }
-    let median = |f: &dyn Fn(&Answer) -> f64| {
+    let median = |f: &dyn Fn(&QueryRun) -> f64| {
         let mut values: Vec<f64> = runs.iter().map(f).collect();
         values.sort_by(f64::total_cmp);
         values[values.len() / 2]
@@ -523,21 +529,21 @@ fn steadied(database: &Database, engine: &str, sql: &str, first: Answer, repeat:
     let qir_ms = median(&|a| a.qir_ms);
     let backend_ms = median(&|a| a.backend_ms);
     let first = runs.swap_remove(0);
-    Answer { seconds, compile_ms, lower_ms, qir_ms, backend_ms, ..first }
+    QueryRun { seconds, compile_ms, lower_ms, qir_ms, backend_ms, ..first }
 }
 
 /// What a query's code took to make and how big it came out, from its metrics document, as an
-/// [`Answer`] without the rows.
-fn made(result: &brew::QueryResult) -> Answer {
-    let Some(m) = result.metrics() else { return Answer::default() };
-    Answer {
+/// [`QueryRun`] without the rows.
+fn made(result: &brew::QueryResult) -> QueryRun {
+    let Some(m) = result.metrics() else { return QueryRun::default() };
+    QueryRun {
         compile_ms: m.timing.codegen_ns as f64 / 1e6,
         lower_ms: m.timing.lower_ns as f64 / 1e6,
         qir_ms: m.timing.qir_ns as f64 / 1e6,
         backend_ms: m.timing.backend_ns as f64 / 1e6,
         insts: m.codegen.qir_insts,
         bytes: m.codegen.code_bytes,
-        ..Answer::default()
+        ..QueryRun::default()
     }
 }
 
@@ -589,7 +595,7 @@ fn corpus(dir: &Path, tier: &str, seed: u64, threads: Option<u32>) -> Result<(),
                 continue;
             }
             queries += 1;
-            let vectorized = answer(&database, "vectorized", &sql);
+            let vectorized = run_query(&database, "vectorized", &sql);
             let logged = database.refusals().len();
             let mut runs = Vec::new();
             for (tier, switch) in
@@ -599,7 +605,7 @@ fn corpus(dir: &Path, tier: &str, seed: u64, threads: Option<u32>) -> Result<(),
                 database.execute(&set).map_err(|e| format!("{set}: {e}"))?;
                 let set = format!("SET qc_switch = '{switch}'");
                 database.execute(&set).map_err(|e| format!("{set}: {e}"))?;
-                let ran = answer(&database, "compiled", &sql);
+                let ran = run_query(&database, "compiled", &sql);
                 runs.push((format!("{tier} {switch}"), ran));
             }
             let _ = database.execute("SET qc_switch = 'off'");

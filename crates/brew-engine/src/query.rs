@@ -19,8 +19,8 @@ use crate::state::DatabaseState;
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::database::*;
 use crate::execution::{
-    Budget, Codegen, Noted, Planning, Rows, Under, asked_for_mirrors, built, columns_read_twice,
-    explain_codegen, finish, is_cacheable_summary_aggregate, is_explain, run, run_compiled,
+    Backend, Budget, Noted, Planning, Rows, Under, asked_for_mirrors, columns_read_twice,
+    explain_codegen, is_cacheable_summary_aggregate, is_explain, run, run_recorded,
     simple_cacheable,
 };
 use crate::session::*;
@@ -93,17 +93,17 @@ impl Shared {
         if let Some(script) = several(sql) {
             return self.run_script(&script, &query_context.cancel, Self::query);
         }
-        // These answer through the connection rather than the catalog, and `EXECUTE` answers with
+        // These run through the connection rather than the catalog, and `EXECUTE` returns
         // whatever the statement it runs does, so they take the path that may write.
         if names_prepared(sql) || writes_in_with(sql) || mentions_pivot(sql) {
             return self.execute(sql, query_context);
         }
         self.in_transaction(sql, || {
-            if let Some(answer) = self.cached_simple(sql, query_context)? {
-                return Ok(answer);
+            if let Some(result) = self.cached_simple(sql, query_context)? {
+                return Ok(result);
             }
-            if let Some(answer) = self.cached_cask_aggregate(sql, query_context)? {
-                return Ok(answer);
+            if let Some(result) = self.cached_cask_aggregate(sql, query_context)? {
+                return Ok(result);
             }
             kept(sql, 0, query_context, |noted| self.query_mirrored(sql, query_context, noted))
         })
@@ -112,7 +112,7 @@ impl Shared {
 
 impl Shared {
     /// Reuse a simple Cask aggregate plan while the table and settings are unchanged.
-    /// Execution still runs for every call, producing a fresh answer and metrics document.
+    /// Execution still runs for every call, producing a fresh result and metrics document.
     pub(crate) fn cached_cask_aggregate(
         &self,
         sql: &str,
@@ -150,7 +150,7 @@ impl Shared {
     ///
     /// Both ways a query comes in ask here, a caller's `query` and a statement the shell runs
     /// through `execute`, so the setting means the same thing whichever one a query took.
-    pub(crate) fn answer(
+    pub(crate) fn execute_query(
         &self,
         sql: &str,
         plan: &Plan,
@@ -182,61 +182,12 @@ impl Shared {
         );
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
-        if self.config_snapshot().engine != COMPILED_ENGINE {
-            return crate::execution::run_recorded(sql, plan, state, query_context, under);
-        }
-
-        // A planning error is final. Only a backend refusal can switch execution engines.
-        let planning = Span::start();
-        let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let tables = query_context.table_resolver(state);
-        let try_summary = brew_exec_vectorized::is_summary_candidate(&physical, &tables)?;
-        let (plan_ns, plan_cpu) = planning.stop();
-        let build = || {
-            let mut first = built(plan, Some(&physical), &tables, query_context, &under)?;
-            first.wall = first.wall.saturating_add(plan_ns);
-            first.cpu = first.cpu.saturating_add(plan_cpu);
-            Ok::<_, Error>(first)
-        };
-
-        // Exact statistics can answer some queries outright. Keep an inconclusive
-        // build for fallback so a refusal never prepares a second set of cursors.
-        let fallback = if try_summary {
-            let first = build()?;
-            if !first.reads_tables() {
-                return finish(sql, plan, query_context, under, first);
-            }
-            Some(first)
+        let backend = if self.config_snapshot().engine == COMPILED_ENGINE {
+            Backend::Compiled(self)
         } else {
-            None
+            Backend::Vectorized
         };
-        let compiling = Span::start();
-        let driver = brew_exec_vectorized::scan_driver(plan, &tables);
-        let compiled = brew_exec_compiled::compile_physical(
-            &physical,
-            plan,
-            Some(&driver),
-            &query_context.cancel,
-            self.qc_options(),
-        );
-        let (compile_ns, _) = compiling.stop();
-        match compiled {
-            Ok(compiled) => {
-                drop(fallback);
-                let switches = &self.instance.switches;
-                let codegen_ns = plan_ns.saturating_add(compile_ns);
-                let compiled = Codegen { compiled, codegen_ns, switches };
-                run_compiled(sql, &driver, query_context, compiled, under)
-            }
-            Err(refusal) => {
-                self.refused(sql, &refusal);
-                let first = match fallback {
-                    Some(first) => first,
-                    None => build()?,
-                };
-                finish(sql, plan, query_context, under, first)
-            }
-        }
+        run_recorded(sql, plan, state, query_context, under, backend)
     }
 }
 
@@ -310,7 +261,7 @@ impl Shared {
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        let result = self.answer(sql, &plan.plan, &state, query_context, under)?;
+        let result = self.execute_query(sql, &plan.plan, &state, query_context, under)?;
         Ok(Some(result.with_origins(plan.plan.origins())))
     }
 }
@@ -473,7 +424,7 @@ impl Shared {
                         self.qc_options(),
                     )?
                 } else if parameters.is_empty() {
-                    self.answer(sql, &plan, &state, query_context, under)?
+                    self.execute_query(sql, &plan, &state, query_context, under)?
                 } else {
                     run(sql, &plan, &state, query_context, under)?
                 };
@@ -743,7 +694,7 @@ pub(crate) fn kept(
     let before = brew_common::metrics::remembered_here();
     let started = Instant::now();
     let mut noted = Noted { parse_ns, bind_ns: 0 };
-    let answer = statement(&mut noted)?;
+    let result = statement(&mut noted)?;
     if brew_common::metrics::remembered_here() == before {
         let rest = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = parse_ns.saturating_add(rest);
@@ -755,7 +706,7 @@ pub(crate) fn kept(
             Some(query_context.query_id),
         );
     }
-    Ok(answer)
+    Ok(result)
 }
 
 /// Optimize a plan and say how long it took and how much of that was the rewrites, in that order.

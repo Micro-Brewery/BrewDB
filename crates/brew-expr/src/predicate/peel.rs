@@ -59,11 +59,11 @@ use brew_vector::Vector;
 /// A memo of one predicate's answers over the values of one dictionary.
 #[derive(Debug, Default)]
 pub struct Peel {
-    answers: OnceLock<Answers>,
+    cache: OnceLock<PredicateCache>,
 }
 
 #[derive(Debug)]
-struct Answers {
+struct PredicateCache {
     /// The dictionary these answers are about, recognised by pointer rather than by value.
     dictionary: Arc<Vector>,
     /// One per dictionary entry: zero for undecided, one for false and two for true.
@@ -75,7 +75,7 @@ struct Answers {
 }
 
 impl Peel {
-    /// The predicate's answer for every slot, deciding once per distinct code.
+    /// Evaluates the predicate for every slot, deciding once per distinct code.
     ///
     /// `column` is the vector the rows live in, `len` is how many slots the caller wants and `map`
     /// turns a slot into a row of the column, so this serves both a whole chunk and the rows an
@@ -85,7 +85,7 @@ impl Peel {
     /// `None` means there is nothing to peel and the caller should do what it did before: either
     /// the column is not a dictionary that shares its values, or this memo was built for a
     /// different dictionary, which happens when one query node sees two columns.
-    pub fn answer<M, D>(
+    pub fn evaluate<M, D>(
         &self,
         column: &Vector,
         len: usize,
@@ -97,14 +97,14 @@ impl Peel {
         D: Fn(&Vector, usize) -> Result<bool>,
     {
         let (codes, dictionary) = column.shared_dictionary_parts()?;
-        let answers = self.answers.get_or_init(|| Answers {
+        let cache = self.cache.get_or_init(|| PredicateCache {
             dictionary: Arc::clone(dictionary),
             decided: (0..dictionary.len()).map(|_| AtomicU8::new(0)).collect(),
         });
-        if !Arc::ptr_eq(&answers.dictionary, dictionary) {
+        if !Arc::ptr_eq(&cache.dictionary, dictionary) {
             return None;
         }
-        Some(answers.run(dictionary, codes, len, map, decide))
+        Some(cache.run(dictionary, codes, len, map, decide))
     }
 }
 
@@ -196,7 +196,7 @@ pub fn below(dictionary: &Vector, ranks: usize, wanted: &[u8]) -> Result<(usize,
     dictionary.below(ranks, wanted)
 }
 
-impl Answers {
+impl PredicateCache {
     fn run<M, D>(
         &self,
         dictionary: &Vector,
@@ -255,7 +255,7 @@ mod tests {
         let peel = Peel::default();
         let calls = AtomicUsize::new(0);
         let answers = peel
-            .answer(
+            .evaluate(
                 &column,
                 6,
                 |slot| slot,
@@ -280,7 +280,7 @@ mod tests {
         let peel = Peel::default();
         let calls = AtomicUsize::new(0);
         let count = |column: &Vector, len: usize| {
-            peel.answer(
+            peel.evaluate(
                 column,
                 len,
                 |slot| slot,
@@ -305,14 +305,14 @@ mod tests {
         let peel = Peel::default();
         let first = Vector::stable_dictionary(vec![0], Arc::new(letters(&["apple"]))).expect("one");
         let second = Vector::stable_dictionary(vec![0], Arc::new(letters(&["pear"]))).expect("one");
-        assert!(peel.answer(&first, 1, |slot| slot, holds).is_some());
-        assert!(peel.answer(&second, 1, |slot| slot, holds).is_none());
+        assert!(peel.evaluate(&first, 1, |slot| slot, holds).is_some());
+        assert!(peel.evaluate(&second, 1, |slot| slot, holds).is_none());
     }
 
     #[test]
     fn a_column_that_is_not_a_shared_dictionary_has_nothing_to_peel() {
         let flat = letters(&["apple", "pear"]);
-        assert!(Peel::default().answer(&flat, 2, |slot| slot, holds).is_none());
+        assert!(Peel::default().evaluate(&flat, 2, |slot| slot, holds).is_none());
     }
 
     /// Stands in for the values of a native column, which are reachable one at a time out of the

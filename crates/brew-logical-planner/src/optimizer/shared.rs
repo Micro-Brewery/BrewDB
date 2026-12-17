@@ -168,7 +168,7 @@ fn columns_only(plan: &Plan, call: ExprRef) -> bool {
 
 /// What one of the aggregate's calls becomes.
 #[derive(Clone, Copy)]
-enum Answer {
+enum AggregateRewrite {
     /// The call is kept, at this position among the new calls.
     Kept(usize),
     /// The call was an average, and is the sum and the count at these positions.
@@ -232,12 +232,12 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     let mut placed = Vec::with_capacity(calls.len());
     for (&call, want) in calls.iter().zip(&wants) {
         placed.push(match *want {
-            Want::Keep => Answer::Kept(kept.iter().position(|&held| held == call)?),
-            Want::Mean(arg) => Answer::Mean {
+            Want::Keep => AggregateRewrite::Kept(kept.iter().position(|&held| held == call)?),
+            Want::Mean(arg) => AggregateRewrite::Mean {
                 total: total_of(plan, &kept, &mut added, arg),
                 count: count_of(plan, &kept, &mut added, arg),
             },
-            Want::Shift(base, by) => Answer::Shifted {
+            Want::Shift(base, by) => AggregateRewrite::Shifted {
                 total: total_of(plan, &kept, &mut added, base),
                 count: count_of(plan, &kept, &mut added, base),
                 by,
@@ -260,12 +260,12 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         let ty = plan.expr_type(key).clone();
         projected.push(column(plan, at, ty));
     }
-    for (&call, answer) in calls.iter().zip(&placed) {
+    for (&call, rewrite) in calls.iter().zip(&placed) {
         let ty = plan.expr_type(call).clone();
         let span = plan.expr_span(call);
-        let expr = match *answer {
-            Answer::Kept(at) => column(plan, keys.len() + at, ty),
-            Answer::Mean { total, count } => {
+        let expr = match *rewrite {
+            AggregateRewrite::Kept(at) => column(plan, keys.len() + at, ty),
+            AggregateRewrite::Mean { total, count } => {
                 let summed = plan.expr_type(built[total]).clone();
                 let total = column(plan, keys.len() + total, summed);
                 let count = column(plan, keys.len() + count, LogicalType::BigInt);
@@ -273,7 +273,7 @@ fn split(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
                 let args = plan.add_expr_list(&[total, count]);
                 plan.add_expression_at(FunctionExpr { name, args }, ty, span)
             }
-            Answer::Shifted { total, count, by } => {
+            AggregateRewrite::Shifted { total, count, by } => {
                 let total = column(plan, keys.len() + total, LogicalType::HugeInt);
                 let count = column(plan, keys.len() + count, LogicalType::BigInt);
                 let count = fromkey::cast(plan, count, &LogicalType::HugeInt, span);

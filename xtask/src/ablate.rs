@@ -286,14 +286,14 @@ fn baseline(
     let mut found = Vec::new();
     let mut refused = Vec::new();
     for (name, sql) in queries {
-        let first = match answer(database, sql) {
+        let first = match query_rows(database, sql) {
             Ok(rows) => rows,
             Err(complaint) => {
                 refused.push((name.clone(), complaint));
                 continue;
             }
         };
-        let second = match answer(database, sql) {
+        let second = match query_rows(database, sql) {
             Ok(rows) => rows,
             Err(complaint) => {
                 refused.push((name.clone(), complaint));
@@ -353,10 +353,10 @@ fn ablate(database: &Database, rule: Rule, baseline: &[Query], repeats: usize) -
         }
         let planned = plan(database, &query.sql);
         match settle(database, &switch, query, &pair.rows) {
-            Answer::Same => {}
-            Answer::Tied => row.tied.push(query.name.clone()),
-            Answer::Cut => row.cut.push(query.name.clone()),
-            Answer::Differ => {
+            Comparison::Same => {}
+            Comparison::Tied => row.tied.push(query.name.clone()),
+            Comparison::Cut => row.cut.push(query.name.clone()),
+            Comparison::Differ => {
                 row.differ.push(query.name.clone());
                 continue;
             }
@@ -432,7 +432,7 @@ fn turn(database: &Database, switch: &str, on: bool) -> Option<()> {
 
 /// How the run with a rule off compares against the run with it on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Answer {
+enum Comparison {
     /// The same rows in the same order.
     Same,
     /// The same rows in a different order, which step two of the tie rule says is not a failure.
@@ -462,13 +462,13 @@ enum Answer {
 /// about the threads rather than about the rule, and attributing it to the rule in either column
 /// would be reading noise. Those go straight to step three, which is the only comparison that means
 /// anything for them.
-fn settle(database: &Database, switch: &str, query: &Query, rows: &[String]) -> Answer {
+fn settle(database: &Database, switch: &str, query: &Query, rows: &[String]) -> Comparison {
     if let Some(settled) = compare(query, rows) {
         return settled;
     }
     match boundary(database, switch, &query.sql) {
-        Some(true) => Answer::Cut,
-        _ => Answer::Differ,
+        Some(true) => Comparison::Cut,
+        _ => Comparison::Differ,
     }
 }
 
@@ -477,12 +477,12 @@ fn settle(database: &Database, switch: &str, query: &Query, rows: &[String]) -> 
 /// Separate from [`settle`] because these two steps are a comparison of two lists of strings and the
 /// third one is two more runs of the query, and the part that is only strings is the part that can be
 /// tested without a file to load.
-fn compare(query: &Query, rows: &[String]) -> Option<Answer> {
+fn compare(query: &Query, rows: &[String]) -> Option<Comparison> {
     if rows == query.rows.as_slice() {
-        return Some(Answer::Same);
+        return Some(Comparison::Same);
     }
     if query.compared && multiset(rows) == multiset(&query.rows) {
-        return Some(Answer::Tied);
+        return Some(Comparison::Tied);
     }
     None
 }
@@ -650,7 +650,7 @@ fn percent(delta: Option<f64>) -> String {
 /// was timed and a run that was compared had better be the same run of the same statement.
 fn once(database: &Database, sql: &str) -> Option<(Vec<String>, f64)> {
     let at = Instant::now();
-    let rows = answer(database, sql).ok()?;
+    let rows = query_rows(database, sql).ok()?;
     Some((rows, at.elapsed().as_secs_f64() * 1000.0))
 }
 
@@ -659,7 +659,7 @@ fn once(database: &Database, sql: &str) -> Option<(Vec<String>, f64)> {
 /// Rendered rather than compared as values because the point is what a reader would have seen, and
 /// not sorted because forty of the forty three have an `ORDER BY` and two runs that disagree about
 /// the order of a result somebody asked to be ordered is a difference worth failing on.
-fn answer(database: &Database, sql: &str) -> Result<Vec<String>, String> {
+fn query_rows(database: &Database, sql: &str) -> Result<Vec<String>, String> {
     let result = database.query(sql).map_err(say)?;
     let mut rendered = Vec::with_capacity(result.len());
     for row in 0..result.len() {
@@ -764,7 +764,7 @@ fn say(error: brew_common::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Answer, Query, Row, Rule, band, compare, delta, fingerprint, median, percent, suite,
+        Comparison, Query, Row, Rule, band, compare, delta, fingerprint, median, percent, suite,
         switch, unlimited,
     };
 
@@ -786,10 +786,10 @@ mod tests {
     #[test]
     fn the_same_rows_in_the_same_order_agree_and_in_another_order_are_tied() {
         let query = asked(&["a", "b", "c"], true);
-        assert_eq!(compare(&query, &got(&["a", "b", "c"])), Some(Answer::Same));
+        assert_eq!(compare(&query, &got(&["a", "b", "c"])), Some(Comparison::Same));
         // Which is what ablating a rule that sized a hash table does to a query with no total order,
         // and failing the run on it would be failing the run on the rule working.
-        assert_eq!(compare(&query, &got(&["c", "a", "b"])), Some(Answer::Tied));
+        assert_eq!(compare(&query, &got(&["c", "a", "b"])), Some(Comparison::Tied));
     }
 
     #[test]
@@ -813,7 +813,7 @@ mod tests {
         assert_eq!(compare(&query, &got(&["c", "b", "a"])), None);
         assert_eq!(compare(&query, &got(&["x", "y", "z"])), None);
         // The same rows in the same order is still the same rows in the same order.
-        assert_eq!(compare(&query, &got(&["a", "b", "c"])), Some(Answer::Same));
+        assert_eq!(compare(&query, &got(&["a", "b", "c"])), Some(Comparison::Same));
     }
 
     #[test]

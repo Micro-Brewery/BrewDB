@@ -107,13 +107,13 @@ use crate::optimizer::walk;
 ///
 /// An aggregate that reported which row arrived first would not belong here, because a count says
 /// how many rows a value stood for and not which rows they were.
-const ANSWERABLE: [&str; 6] = ["avg", "count", "count_star", "max", "min", "sum"];
+const SUPPORTED_AGGREGATES: [&str; 6] = ["avg", "count", "count_star", "max", "min", "sum"];
 
 /// Turns an aggregate that only reads its own group key into a projection over a count.
 #[derive(Debug, Clone, Copy)]
-pub struct AnswersFromTheKey;
+pub struct GroupKeyAggregateRewrite;
 
-impl Pass for AnswersFromTheKey {
+impl Pass for GroupKeyAggregateRewrite {
     fn name(&self) -> &'static str {
         "answers_from_the_key"
     }
@@ -150,7 +150,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
     for &call in &calls {
         let &AggregateExpr { name, args, distinct, filter } =
             plan.expr_as::<AggregateExpr>(call)?;
-        if distinct || filter.is_some() || !ANSWERABLE.contains(&plan.string(name)) {
+        if distinct || filter.is_some() || !SUPPORTED_AGGREGATES.contains(&plan.string(name)) {
             return None;
         }
         read.extend_from_slice(plan.expr_list(args));
@@ -187,7 +187,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
         span,
     );
 
-    let outputs = answers(plan, &keys, &calls, source, value, count)?;
+    let outputs = rewrite_aggregates(plan, &keys, &calls, source, value, count)?;
     let names: Vec<_> =
         (0..outputs.len()).map(|position| plan.intern(&format!("column{position}"))).collect();
     let exprs = plan.add_expr_list(&outputs);
@@ -200,7 +200,7 @@ pub(crate) fn collapse(plan: &mut Plan, at: NodeRef) -> Option<NodeRef> {
 /// One row per group is one row per key, so the smallest and largest value in the group are the
 /// value, `count_star` is the count, and `sum` is the value times the count. Nothing is aggregated a
 /// second time.
-fn answers(
+fn rewrite_aggregates(
     plan: &mut Plan,
     keys: &[ExprRef],
     calls: &[ExprRef],

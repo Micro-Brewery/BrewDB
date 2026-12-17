@@ -33,14 +33,17 @@ impl<'a> Building<'a, '_> {
         &mut self,
         reference: NodeRef,
         allow_terminal: bool,
-        mode: RootMode<'_>,
+        mode: RootMode<'_, 'a>,
     ) -> Result<PreparedRoot<'a>> {
         match mode {
             RootMode::Insert(physical, state) => {
                 self.insert = Some(state);
                 self.prepare_plan(physical, allow_terminal)
             }
-            RootMode::Planned(physical) => self.prepare_plan(physical, allow_terminal),
+            RootMode::Planned(physical, statistics) => {
+                self.aggregate_statistics = statistics;
+                self.prepare_plan(physical, allow_terminal)
+            }
             RootMode::Execute => self.prepare_physical(reference, allow_terminal),
             RootMode::CompiledScan(operator) => {
                 let mut scan = operator
@@ -211,6 +214,7 @@ impl<'a> Building<'a, '_> {
                     let building_child = brew_common::metrics::Span::start();
                     let (child_reads, child_done, child_drivers, source) = {
                         let mut child = Building {
+                            aggregate_statistics: Default::default(),
                             insert: None,
                             plan: self.builder.plan,
                             catalog: self.builder.catalog,
@@ -232,7 +236,6 @@ impl<'a> Building<'a, '_> {
                             above: Vec::new(),
                             armed: Vec::new(),
                             cutoff: None,
-                            top_counts: Vec::new(),
                             marking: None,
                             held: Vec::new(),
                         };
@@ -303,47 +306,7 @@ impl<'a> Building<'a, '_> {
                             pred,
                         );
                     }
-                    let below = if let Some(pred) = logical_predicate
-                        && let Some((agg_logical, call, minimum)) =
-                            count_having_aggregate(plan, input_logical, pred)
-                        && self.physical.operators()[input_idx]
-                            .node
-                            .downcast_ref::<brew_physical_planner::Aggregate>()
-                            .is_some()
-                    {
-                        debug_assert_eq!(agg_logical, input_logical);
-                        self.builder.lower_physical_aggregate(
-                            self.physical,
-                            input_idx,
-                            AggregateBound {
-                                max_groups: None,
-                                top_counts: None,
-                                having_count: Some((call, minimum)),
-                                having_total: None,
-                            },
-                        )?
-                    } else if let Some(pred) = logical_predicate
-                        && let Some((agg_logical, call, minimum)) =
-                            total_having_aggregate(plan, input_logical, pred)
-                        && self.physical.operators()[input_idx]
-                            .node
-                            .downcast_ref::<brew_physical_planner::Aggregate>()
-                            .is_some()
-                    {
-                        debug_assert_eq!(agg_logical, input_logical);
-                        self.builder.lower_physical_aggregate(
-                            self.physical,
-                            input_idx,
-                            AggregateBound {
-                                max_groups: None,
-                                top_counts: None,
-                                having_count: None,
-                                having_total: Some((call, minimum)),
-                            },
-                        )?
-                    } else {
-                        self.builder.lower_physical_node(self.physical, input_idx)?
-                    };
+                    let below = self.builder.lower_physical_node(self.physical, input_idx)?;
                     self.builder.pruning.clear();
                     self.builder.needles.clear();
                     let counters = self.builder.watch_doing(
@@ -374,20 +337,7 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
-                let top_counts =
-                    self.builder.top_counts.iter().find_map(|&(aggregate, bound, call)| {
-                        (aggregate == self.reference).then_some((bound, call))
-                    });
-                self.out = Some(self.builder.lower_physical_aggregate(
-                    self.physical,
-                    self.at,
-                    AggregateBound {
-                        max_groups: None,
-                        top_counts,
-                        having_count: None,
-                        having_total: None,
-                    },
-                ));
+                self.out = Some(self.builder.lower_physical_aggregate(self.physical, self.at));
             }
 
             fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
@@ -587,6 +537,17 @@ impl<'a> Building<'a, '_> {
         Ok(Segment::reading(brew_pipeline::watch_source(source, counters), schema, pipeline))
     }
 
+    fn watch_physical(&self, operator: &brew_physical_planner::Operator) -> Arc<Counters> {
+        self.watch_doing(
+            operator.logical,
+            operator.node.fused_predicate(),
+            self.shape.operator(operator.logical),
+            self.shape.pipeline(operator.logical),
+            operator.node.execution_name(),
+            operator.node.source_name(),
+        )
+    }
+
     fn prepare_execution(
         &mut self,
         physical: &PhysicalPlan,
@@ -595,50 +556,21 @@ impl<'a> Building<'a, '_> {
     ) -> Result<PreparedExecution<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
         let mut feedback = None;
         let below = match operator.node.inputs() {
             [] => None,
             [child] => {
-                let max_groups = operator
-                    .node
-                    .downcast_ref::<brew_physical_planner::Limit>()
-                    .and_then(brew_physical_planner::Limit::group_bound);
                 if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
                     && let Some(keys) = top.logical_keys(self.plan)
                 {
                     let input = physical.operators()[*child].logical_output();
-                    let saved = self.top_counts.len();
-                    if let Some((aggregate, call)) = count_top_aggregate(self.plan, input, keys)
-                        && let Ok(bound) = usize::try_from(top.count.saturating_add(top.offset))
-                    {
-                        self.top_counts.push((aggregate, bound, call));
-                    }
                     let cutoff = Cutoff::new();
                     self.cutoff = Some(Arc::clone(&cutoff));
                     let child = self.lower_physical_node(physical, *child);
                     self.cutoff = None;
-                    self.top_counts.truncate(saved);
                     let _ = cutoff::arm(&cutoff, self.plan, input, keys);
                     feedback = Some(cutoff);
                     Some(child?)
-                } else if let Some(max_groups) = max_groups
-                    && physical.operators()[*child]
-                        .node
-                        .downcast_ref::<brew_physical_planner::Aggregate>()
-                        .is_some()
-                {
-                    Some(self.lower_physical_aggregate(
-                        physical,
-                        *child,
-                        AggregateBound {
-                            max_groups: Some(max_groups),
-                            top_counts: None,
-                            having_count: None,
-                            having_total: None,
-                        },
-                    )?)
                 } else {
                     Some(self.lower_physical_node(physical, *child)?)
                 }
@@ -649,17 +581,8 @@ impl<'a> Building<'a, '_> {
                 ));
             }
         };
-        let fused = operator.node.fused_predicate();
-        let counters = (kind != ExecutionCapabilities::PASS_THROUGH).then(|| {
-            self.watch_doing(
-                reference,
-                fused,
-                id,
-                pipeline,
-                operator.node.execution_name(),
-                operator.node.source_name(),
-            )
-        });
+        let counters =
+            (kind != ExecutionCapabilities::PASS_THROUGH).then(|| self.watch_physical(operator));
         let input = below.as_ref().map(|s| &s.schema);
         let context = PrepareContext {
             plan: self.plan,
@@ -903,7 +826,6 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        bound: AggregateBound,
     ) -> Result<Segment<'a>> {
         self.sideways = None;
         self.above.clear();
@@ -915,134 +837,31 @@ impl<'a> Building<'a, '_> {
         };
         let child = &physical.operators()[agg_op.input];
         let input = child.logical_output();
-        // Stored answers inspect the logical predicate. A physical rewrite can
-        // change which rows reach this aggregate without editing that arena.
-        let original = child
-            .node
-            .downcast_ref::<brew_physical_planner::TableScan>()
-            .and_then(|scan| scan.predicate.as_ref())
-            .is_none_or(|p| p.is_original(self.plan));
-        let index = agg_op.index;
-        let groups = agg_op.groups;
-        let aggregates = agg_op.aggregates;
-        let stored = self.session.rules().enabled(Rule::StoredAnswers);
-        if original
-            && bound.max_groups.is_none()
-            && bound.having_count.is_none()
-            && let Some((reader, order, covered, group_type)) =
-                covering_grouped_distinct(self.plan, self.catalog, input, groups, aggregates)?
-        {
-            let schema = BoundSchema::numbered(
-                vec![
-                    Field::new("group".to_string(), group_type),
-                    Field::new("count".to_string(), LogicalType::BigInt),
-                ],
-                index,
-            );
-            let source = ProjectionDistinct::new(reader, order, covered, schema.clone());
-            let id = self.shape.operator(reference);
-            let pipeline = self.shape.pipeline(reference);
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("covering grouped distinct"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
+        let (bound, stored) = match self.aggregate_statistics.take(operator) {
+            Some(entry) => entry,
+            None => physical.resolve_aggregate(self.plan, self.catalog, self.session, at)?,
+        };
+        if let Some(stored) = stored {
+            // A frequency synopsis replaces the scan. Register its zero counters
+            // for EXPLAIN ANALYZE without preparing a cursor or reading rows.
+            use statistics::StoredAggregate;
+            if matches!(stored, StoredAggregate::Groups(..) | StoredAggregate::Records(_)) {
+                let scan = match child.node.downcast_ref::<brew_physical_planner::Filter>() {
+                    Some(filter) => &physical.operators()[filter.input],
+                    None => child,
+                };
+                self.watch_physical(scan);
+            }
+            return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
-        if original
-            && bound.max_groups.is_none()
-            && bound.having_count.is_none()
-            && let Some(values) =
-                stored_summary(self.plan, self.catalog, input, groups, aggregates)?
-        {
-            let schema = summary_schema(self.plan, index, aggregates)?;
-            let source = Summary::new(&schema, &values)?;
-            let id = self.shape.operator(reference);
-            let pipeline = self.shape.pipeline(reference);
-            let counters = self.watch(reference, id, pipeline, "Aggregate", Some("stored summary"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        self.marking = marks_through(self.plan, input, groups, aggregates).then_some(input);
+        let (groups, calls) = agg_op.effective_expressions()?;
+        self.marking = marks_through(self.plan, input, groups, calls).then_some(input);
         let below = self.lower_physical_node(physical, agg_op.input);
         self.marking = None;
         let below = below?;
         let schema = agg_op.output.clone();
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
-        if original
-            && stored
-            && bound.max_groups.is_none()
-            && let Some(records) = stored_host_groups(
-                self.plan,
-                self.catalog,
-                input,
-                groups,
-                aggregates,
-                bound.having_count,
-            )?
-        {
-            let source = Frequencies::records(schema.clone(), records)?;
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("cask host groups"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        if original
-            && let Some(wanted) = bound.max_groups
-            && bound.top_counts.is_none()
-            && bound.having_count.is_none()
-            && let Some(frequencies) =
-                stored_any_groups(self.plan, self.catalog, input, groups, aggregates, wanted)?
-        {
-            let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-            let counters =
-                self.watch(reference, id, pipeline, "Aggregate", Some("cask any groups"));
-            return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-        }
-        if original && bound.max_groups.is_none() && bound.having_count.is_none() {
-            let top = bound.top_counts.map(|(bound, _)| bound);
-            if let Some(top) = top
-                && let Some(frequencies) = stored_value_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters = self.watch(
-                    reference,
-                    id,
-                    pipeline,
-                    "Aggregate",
-                    Some("cask value frequencies"),
-                );
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-            if stored
-                && let Some(top) = top
-                && let Some(frequencies) = stored_pair_frequencies(
-                    self.plan,
-                    self.catalog,
-                    input,
-                    groups,
-                    aggregates,
-                    top,
-                )?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters =
-                    self.watch(reference, id, pipeline, "Aggregate", Some("cask pair frequencies"));
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-            if let Some(top) = top
-                && let Some(frequencies) =
-                    stored_coded_counts(self.plan, self.catalog, input, groups, aggregates, top)?
-            {
-                let source = Frequencies::grouped(schema.clone(), frequencies.entries)?;
-                let counters =
-                    self.watch(reference, id, pipeline, "Aggregate", Some("cask coded counts"));
-                return Ok(Segment::new(Arc::new(Watched::new(source, counters)), schema));
-            }
-        }
         let counters = self.watch(reference, id, pipeline, "Aggregate", None);
         let context = PrepareContext {
             plan: self.plan,
@@ -1514,6 +1333,7 @@ mod tests {
             let session = Session::new();
             let report = Report::new();
             let mut building = Building {
+                aggregate_statistics: Default::default(),
                 insert: None,
                 plan,
                 catalog,
@@ -1535,7 +1355,6 @@ mod tests {
                 above: vec![],
                 armed: vec![],
                 cutoff: None,
-                top_counts: vec![],
                 marking: None,
                 held: vec![],
             };

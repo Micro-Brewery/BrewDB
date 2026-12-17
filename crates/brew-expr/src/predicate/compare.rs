@@ -1174,7 +1174,7 @@ where
                 };
                 Ok(found)
             };
-            if let Some(answers) = held.peel().answer(column, len, map, decide) {
+            if let Some(answers) = held.peel().evaluate(column, len, map, decide) {
                 let mut answers = answers?;
                 if !same {
                     for answer in &mut answers {

@@ -61,7 +61,7 @@ impl Like {
         self.pattern.holds(text)
     }
 
-    /// Answers `rows` strings, one byte each into `out`, 1 for a match. Row `at` is
+    /// Evaluates `rows` strings, one byte each into `out`, 1 for a match. Row `at` is
     /// `arena[place(at)]` when `place` has it, and `text(at)` when it does not.
     ///
     /// A pattern with a piece to look for inside the string finds it with one search over the
@@ -74,7 +74,7 @@ impl Like {
     /// only of the strings that hold it. The arena is searched as it is when the strings in it
     /// come in row order, which is how a column is decoded, and copied into that order when they
     /// do not. Every other pattern is asked row by row.
-    pub fn answer<'t>(
+    pub fn evaluate<'t>(
         &self,
         rows: usize,
         arena: &'t [u8],
@@ -307,7 +307,7 @@ mod tests {
                     .map(|(t, place)| place.clone().map_or(t.as_bytes(), |r| &arena[r]))
                     .collect();
                 let rows = texts.len();
-                like.answer(rows, arena, |at| places[at].clone(), |at| texts[at], &mut out);
+                like.evaluate(rows, arena, |at| places[at].clone(), |at| texts[at], &mut out);
                 for (t, got) in texts.iter().zip(&out) {
                     assert_eq!(*got == 1, like.matches(t), "{t:?} LIKE {p}");
                 }

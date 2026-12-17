@@ -143,7 +143,7 @@ struct Inner<'a> {
 #[derive(Debug, Default)]
 struct Headers {
     text: Vec<Option<Flat>>,
-    likes: Vec<Option<Answered>>,
+    likes: Vec<Option<LikeCache>>,
     /// For each column of [`Body::domains`], the last dictionary it came with and the index of
     /// each of that dictionary's values, as [`indexes`] makes them.
     domains: Vec<Option<(Arc<Vector>, Vec<u16>)>>,
@@ -165,8 +165,8 @@ struct Headers {
 /// A dictionary, its values made flat, and a `str16` header per value.
 type Flat = (Arc<Vector>, Arc<Vector>, Vec<u128>);
 
-/// A dictionary and a `LIKE`'s answer for each of its values.
-type Answered = (Arc<Vector>, Vec<u8>);
+/// A dictionary and one LIKE match byte per dictionary value.
+type LikeCache = (Arc<Vector>, Vec<u8>);
 
 /// One cache line of state.
 #[repr(C, align(64))]
@@ -798,24 +798,33 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let reads = self.body.reads.len();
         headers.seen.resize(reads + self.body.likes.len(), None);
         let (read_seen, like_seen) = headers.seen.split_at_mut(reads);
-        // The answers of a `LIKE` over a coded column, one a dictionary value.
-        let mut answers: Vec<Option<*const u8>> = Vec::with_capacity(self.body.likes.len());
+        // Pointers to cached LIKE matches for dictionary columns.
+        let mut dictionary_matches: Vec<Option<*const u8>> =
+            Vec::with_capacity(self.body.likes.len());
         let likes = self.body.likes.iter().zip(headers.likes.iter_mut());
         for ((m, known), seen) in likes.zip(like_seen) {
             let v = chunk.column(m.column)?;
             let codes = !self.tiers.ablate().off(Ablate::CODES);
             let read = tally(v, rows, seen);
-            answers.push(if codes && worded(v, rows, read, known.as_ref()) {
+            dictionary_matches.push(if codes && worded(v, rows, read, known.as_ref()) {
                 Some(like_coded(rt, m.like, v, known)?)
             } else {
                 None
             });
         }
         let by_codes = |c: usize| {
-            self.body.likes.iter().zip(&answers).any(|(m, a)| m.column == c && a.is_some())
+            self.body
+                .likes
+                .iter()
+                .zip(&dictionary_matches)
+                .any(|(m, a)| m.column == c && a.is_some())
         };
         let flat = |c: usize| {
-            self.body.likes.iter().zip(&answers).any(|(m, a)| m.column == c && a.is_none())
+            self.body
+                .likes
+                .iter()
+                .zip(&dictionary_matches)
+                .any(|(m, a)| m.column == c && a.is_none())
         };
         // A text column the body reads is kept coded when its dictionary is small or its headers
         // are made already, a number column the body reads through codes when its dictionary is
@@ -868,17 +877,16 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         // Each other `LIKE` the body reads as a column is answered here for the whole morsel.
         let mut valids = Vec::new();
         let mut flats = Vec::new();
-        // Whether no row is NULL in a column the body reads only through answers, which the
-        // version for morsels with no NULL takes as said as it does for the columns it reads.
-        let mut answered_clean = true;
-        for (m, answer) in self.body.likes.iter().zip(&answers) {
-            let (values, codes) = match *answer {
+        // The null-free path also requires valid inputs for columns used only by LIKE.
+        let mut like_inputs_valid = true;
+        for (m, cached) in self.body.likes.iter().zip(&dictionary_matches) {
+            let (values, codes) = match *cached {
                 Some(values) => (values, codes_of(coded_at(m.column)?, rows)?),
                 None => {
                     let like =
                         rt.like(m.like).ok_or_else(|| Error::internal("a LIKE pattern is gone"))?;
                     let mut out = vec![0u8; rows];
-                    answer_flat(like, chunk.column(m.column)?, rows, &mut out);
+                    evaluate_flat_like(like, chunk.column(m.column)?, rows, &mut out);
                     flats.push(out);
                     (flats.last().map_or(std::ptr::null(), Vec::as_ptr), each)
                 }
@@ -889,7 +897,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                     // The body reads the column only through its answers, so only its validity
                     // is held and not its strings.
                     let (valid, clean) = validity(chunk.column(m.column)?, rows);
-                    answered_clean &= clean;
+                    like_inputs_valid &= clean;
                     valids.push(valid);
                     valids.last().map_or(std::ptr::null(), Vec::as_ptr)
                 }
@@ -955,7 +963,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let mut f = self.func;
         if let Some(v) = self.nonull
             && held.iter().all(|h| h.clean)
-            && answered_clean
+            && like_inputs_valid
             && self
                 .body
                 .ranged
@@ -1050,7 +1058,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             break;
         }
         drop(held);
-        drop(answers);
+        drop(dictionary_matches);
         if let Out::Aggregate(g) = &self.body.sink {
             // The pairs the body appended for a COUNT(DISTINCT) are taken in before anything
             // reads the sets.
@@ -1634,7 +1642,7 @@ fn coded(v: &Vector, rows: usize, read: usize, known: Option<&Flat>, numbers: bo
 /// when it is text coded into a dictionary and either the answers are there already or the
 /// dictionary is not longer than the `read` rows read through it so far, so that answering it is
 /// no more work than the rows have been.
-fn worded(v: &Vector, rows: usize, read: usize, known: Option<&Answered>) -> bool {
+fn worded(v: &Vector, rows: usize, read: usize, known: Option<&LikeCache>) -> bool {
     if v.logical_type() != &LogicalType::Varchar {
         return false;
     }
@@ -1648,7 +1656,7 @@ fn worded(v: &Vector, rows: usize, read: usize, known: Option<&Answered>) -> boo
 
 /// A `LIKE` over a coded column: the answers `known` has for each value of the dictionary, made
 /// first when it has them for another one, which the body reads through the column's codes.
-fn like_coded(rt: &Rt, like: u64, v: &Vector, known: &mut Option<Answered>) -> Result<*const u8> {
+fn like_coded(rt: &Rt, like: u64, v: &Vector, known: &mut Option<LikeCache>) -> Result<*const u8> {
     let (_, dictionary) = v
         .shared_dictionary_parts()
         .ok_or_else(|| Error::internal("a coded column that is not a dictionary"))?;
@@ -1656,11 +1664,11 @@ fn like_coded(rt: &Rt, like: u64, v: &Vector, known: &mut Option<Answered>) -> R
         let like = rt.like(like).ok_or_else(|| Error::internal("a LIKE pattern is gone"))?;
         let values = (**dictionary).clone().into_flat()?;
         let mut out = vec![0u8; values.len()];
-        answer_flat(like, &values, values.len(), &mut out);
+        evaluate_flat_like(like, &values, values.len(), &mut out);
         *known = Some((Arc::clone(dictionary), out));
     }
     let Some((_, made)) = known.as_ref() else {
-        return Err(Error::internal("answers made and then not there"));
+        return Err(Error::internal("missing LIKE cache after dictionary evaluation"));
     };
     Ok(made.as_ptr())
 }
@@ -1676,7 +1684,7 @@ fn codes_of(v: &Vector, rows: usize) -> Result<*const u32> {
 
 /// A `LIKE` over the first `rows` strings of a flat text column, one answer a row, with a row that
 /// is not a string answered false.
-fn answer_flat(like: &Like, v: &Vector, rows: usize, out: &mut [u8]) {
+fn evaluate_flat_like(like: &Like, v: &Vector, rows: usize, out: &mut [u8]) {
     if let Some(Data::Varlen(s)) = v.data() {
         let (views, arena) = (s.views(), s.arena());
         // A long string's view holds its length and its offset in the arena.
@@ -1687,7 +1695,7 @@ fn answer_flat(like: &Like, v: &Vector, rows: usize, out: &mut [u8]) {
             (n > text::INLINE).then(|| start..start.saturating_add(n))
         };
         let text = |at: usize| views[at].bytes_in(arena).unwrap_or_default();
-        like.answer(rows, arena, place, text, out);
+        like.evaluate(rows, arena, place, text, out);
     }
 }
 

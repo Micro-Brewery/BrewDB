@@ -96,6 +96,7 @@ where
 /// concrete catalog or storage implementations.
 #[derive(Debug, Clone, Copy)]
 pub struct VectorizedScanDriver<'a> {
+    physical: Option<&'a brew_physical_planner::PhysicalPlan>,
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 }
@@ -106,7 +107,16 @@ pub fn scan_driver<'a>(
     plan: &'a Plan,
     resolver: &'a dyn TableResolver<'a>,
 ) -> VectorizedScanDriver<'a> {
-    VectorizedScanDriver { plan, resolver }
+    VectorizedScanDriver { plan, resolver, physical: None }
+}
+
+impl<'a> VectorizedScanDriver<'a> {
+    /// Use actual physical consumers for summary lookups, including rewritten scans.
+    #[must_use]
+    pub fn with_physical_plan(mut self, physical: &'a brew_physical_planner::PhysicalPlan) -> Self {
+        self.physical = Some(physical);
+        self
+    }
 }
 
 impl ScanDriver for VectorizedScanDriver<'_> {
@@ -118,6 +128,10 @@ impl ScanDriver for VectorizedScanDriver<'_> {
         &self,
         scan: &brew_physical_planner::Operator,
     ) -> Result<Option<Vec<Value>>> {
+        if let Some(physical) = self.physical {
+            return physical.scalar_summary_for_scan(self.plan, self.resolver, scan);
+        }
+        // Legacy scan drivers can be constructed with just a logical plan.
         let scan_node = scan.logical;
         if let Some(predicate) = scan
             .node
@@ -335,6 +349,74 @@ mod tests {
         .expect("chunk");
         store.table_mut(&name).expect("table").append(chunk).expect("append");
         store
+    }
+
+    #[test]
+    fn aggregate_statistics_follow_the_physical_occurrence_and_reject_rewritten_calls() {
+        let store = sample_store();
+        let resolver = TestCatalog(&store);
+        let session = Session::new();
+        let plan = Plan::parse(
+            "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER, max(#0.0::INTEGER)::INTEGER]\n  \
+             TableScan memory.main.items AS items #0 [id::INTEGER, label::VARCHAR]",
+        ).unwrap();
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
+        let clone = physical.clone();
+        let rewritten = physical
+            .rewrite(&plan, &mut |node, context| {
+                let mut expressions = node.expressions().to_vec();
+                if context.logical == plan.root() {
+                    expressions.reverse();
+                }
+                node.with_new_expressions(&expressions, context)
+            })
+            .unwrap();
+        let mut statistics = physical.aggregate_statistics(&plan, &resolver, &session).unwrap();
+        assert!(statistics.is_exact());
+        let expected = Some(vec![Value::Integer(10), Value::Integer(30)]);
+        assert_eq!(
+            statistics
+                .summary_for_scan(&clone.operators()[0], || panic!("repeated probe"))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            statistics.summary_for_scan(&rewritten.operators()[0], || Ok(None)).unwrap(),
+            None
+        );
+        assert!(statistics.take(rewritten.root()).is_none());
+        assert!(statistics.take(clone.root()).unwrap().1.is_some());
+        assert!(statistics.take(physical.root()).is_none());
+
+        let driver = scan_driver(&plan, &resolver).with_physical_plan(&rewritten);
+        let scan = &rewritten.operators()[0];
+        assert!(driver.summarized_for_scan(scan).unwrap().is_none());
+        let mut miss = rewritten.aggregate_statistics(&plan, &resolver, &session).unwrap();
+        assert!(!miss.is_exact());
+        assert!(miss.summary_for_scan(scan, || panic!("repeated miss")).unwrap().is_none());
+        assert!(miss.take(rewritten.root()).unwrap().1.is_none());
+    }
+
+    #[test]
+    fn physical_scan_driver_and_statistics_agree_on_a_scalar_count() {
+        let store = sample_store();
+        let resolver = TestCatalog(&store);
+        let plan = Plan::parse(
+            "Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  \
+             TableScan memory.main.items AS items #0 [id::INTEGER, label::VARCHAR]",
+        )
+        .unwrap();
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
+        let statistics = physical.aggregate_statistics(&plan, &resolver, &Session::new()).unwrap();
+        assert!(statistics.is_exact());
+        let driver = scan_driver(&plan, &resolver).with_physical_plan(&physical);
+        let scan = &physical.operators()[0];
+        let expected = Some(vec![Value::BigInt(3)]);
+        assert_eq!(
+            statistics.summary_for_scan(scan, || panic!("unexpected miss")).unwrap(),
+            expected
+        );
+        assert_eq!(driver.summarized_for_scan(scan).unwrap(), expected);
     }
 
     #[test]

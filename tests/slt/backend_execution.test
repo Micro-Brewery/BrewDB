@@ -1,0 +1,94 @@
+# name: slt/backend_execution.test
+# description: A prepared result sees the current rows after a backend change or a refused plan
+# group: [execution]
+
+statement ok
+CREATE TABLE readings (v INTEGER);
+
+statement ok
+INSERT INTO readings VALUES (1), (2);
+
+statement ok
+SET engine = 'vectorized';
+
+statement ok
+PREPARE totals AS SELECT sum(v) FROM readings WHERE v > ?;
+
+query I
+EXECUTE totals(0);
+----
+3
+
+statement ok
+INSERT INTO readings VALUES (3);
+
+statement ok
+SET engine = 'compiled';
+
+query I
+EXECUTE totals(1);
+----
+5
+
+query II
+SELECT row_number() OVER (), total FROM (SELECT sum(v) AS total FROM readings) q;
+----
+1	6
+
+statement ok
+SET engine = 'vectorized';
+
+query I
+EXECUTE totals(3);
+----
+NULL
+
+statement ok
+SET engine = 'compiled';
+
+statement ok
+PREPARE stats AS SELECT sum(v), count(v), count(*) FROM readings;
+
+query III
+EXECUTE stats;
+----
+6	3	3
+
+statement ok
+INSERT INTO readings VALUES (3), (NULL);
+
+query III
+EXECUTE stats;
+----
+9	4	5
+
+query II
+SELECT count(DISTINCT v), sum(v) FROM readings WHERE v > 1;
+----
+2	8
+
+query I
+SELECT count(*) FROM (SELECT v FROM readings GROUP BY v) g;
+----
+4
+
+# One input has a whole-table summary. The other needs a residual filter.
+query II rowsort
+SELECT sum(v), count(*) FROM readings
+UNION ALL
+SELECT sum(v), count(*) FROM readings WHERE v + 1 > 3;
+----
+6	2
+9	5
+
+# A grouped input can count a NULL group, while COUNT(v) excludes it.
+query II
+SELECT count(*), count(v) FROM (SELECT v FROM readings GROUP BY v) g;
+----
+4	3
+
+# The leading frequency includes both copies of the same value.
+query II
+SELECT v, count(*) AS c FROM readings GROUP BY v ORDER BY c DESC LIMIT 1;
+----
+3	2

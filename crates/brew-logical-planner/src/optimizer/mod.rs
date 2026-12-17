@@ -245,7 +245,7 @@ pub static PASSES: [&(dyn Pass + Sync); 42] = [
     &distinct::DistinctAggregateRewrite,
     &distinct::DistinctRows,
     &dependent::DependentGroupKeys,
-    &fromkey::AnswersFromTheKey,
+    &fromkey::GroupKeyAggregateRewrite,
     &unique::RowsAreGroups,
     &shared::CommonAggregate,
     &total::TotalFromGroups,

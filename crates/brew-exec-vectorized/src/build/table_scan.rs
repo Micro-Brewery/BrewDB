@@ -58,7 +58,7 @@ pub(super) fn try_prepare<'a>(
             )?;
             let columns = crate::scan::source::scan_columns(table, scan.output.fields())?;
             claim_filters(&filters);
-            if table.row_access().is_some() {
+            if let Some(rows) = table.row_access() {
                 // Static tests use original column IDs. Fusion and dynamic
                 // filters use the scan output layout, including any row ID.
                 let mut filters = filters;
@@ -76,7 +76,7 @@ pub(super) fn try_prepare<'a>(
                 Box::new(
                     ColumnarScanCursor::with_projection(
                         building.plan,
-                        table,
+                        rows,
                         crate::scan::source::ProjectedScan {
                             index: scan.index,
                             columns,

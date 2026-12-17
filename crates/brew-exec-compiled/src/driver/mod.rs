@@ -41,15 +41,17 @@ use crate::plan::{Key, Kind};
 pub use crate::rt::Ablate;
 use crate::rt::Rt;
 use brew_common::bounds::Bound;
+use brew_common::metrics::{Document, Span};
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
-use brew_pipeline::Progress;
+use brew_pipeline::{MaterializedResult, Progress};
 use brew_vector::Chunk;
 
 use crate::driver::feed::Feed;
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
+use brew_physical_planner::aggregate_statistics::AggregateStatistics;
 pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
 
 /// A query the compiled engine has agreed to run.
@@ -65,9 +67,9 @@ pub struct Compiled {
     rt: Rt,
 }
 
-/// What a query produced: the column names and types and the rows.
+/// Batches produced by compiled execution, including tier switches and generation metrics.
 #[derive(Debug)]
-pub struct Answer {
+pub struct CompiledResult {
     /// The column names.
     pub names: Vec<String>,
     /// The column types.
@@ -170,6 +172,14 @@ fn compile_at(
     rt.set_ablate(options.ablate);
     let query = crate::codegen::generate_with(&graph, &mut rt, &known)?;
     let generated = started.elapsed().saturating_sub(planned);
+    // A legacy scan driver can find summaries by logical identity alone.
+    // Force row evaluation if that would use the old aggregate call order.
+    let mut options = options;
+    options.rows |= physical
+        .operators()
+        .iter()
+        .filter_map(|op| op.node.downcast_ref::<brew_physical_planner::Aggregate>())
+        .any(|agg| !agg.has_original_expressions(expressions));
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
     let use_logical_cutoffs = physical
@@ -334,7 +344,7 @@ impl Compiled {
 
     /// What the second tier did with the module so far. A pipeline's function is compiled when
     /// the pipeline starts, so before [`Compiled::run`] this has the planning and nothing else,
-    /// and [`Answer::report`] has the rest.
+    /// and [`CompiledResult::report`] has the rest.
     #[must_use]
     pub fn report(&self) -> Report {
         self.tiers.report()
@@ -346,8 +356,58 @@ impl Compiled {
     ///
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
-    pub fn run(self, under: Under<'_>) -> Result<Answer> {
-        self.drive(under, None)
+    pub fn run(self, under: Under<'_>) -> Result<CompiledResult> {
+        self.drive(under, None, &AggregateStatistics::default())
+    }
+
+    /// Consume a compiled read query and retain the flat result under its execution budget.
+    /// The caller supplies physical planning and generation time in `metrics.timing.physical_ns`.
+    /// Count completed tier switches even if retaining the result subsequently fails.
+    ///
+    /// # Errors
+    /// Execution and materialization errors are final. Only compilation can refuse a plan.
+    pub fn execute(
+        self,
+        under: Under<'_>,
+        metrics: &mut Document,
+        record_switches: impl FnOnce(Switches),
+    ) -> Result<MaterializedResult> {
+        self.execute_with_statistics(
+            under,
+            &AggregateStatistics::default(),
+            metrics,
+            record_switches,
+        )
+    }
+
+    /// Execute using the storage decisions made for this physical plan and statement.
+    ///
+    /// # Errors
+    /// Execution and materialization errors are final.
+    pub fn execute_with_statistics(
+        self,
+        under: Under<'_>,
+        statistics: &AggregateStatistics<'_>,
+        metrics: &mut Document,
+        record_switches: impl FnOnce(Switches),
+    ) -> Result<MaterializedResult> {
+        let driving = Span::start();
+        let CompiledResult { names, types, chunks, switches, report } =
+            self.drive(under, None, statistics)?;
+        let (wall, cpu) = driving.stop();
+        record_switches(switches);
+
+        // Each pipeline compiles as it starts. Move that time from execution into the
+        // physical phase, where the statement counts it exactly once.
+        report.fill(metrics);
+        let timing = &mut metrics.timing;
+        timing.physical_ns = timing.physical_ns.saturating_add(timing.backend_ns);
+        timing.codegen_ns = timing.physical_ns;
+        timing.execute_ns = wall.saturating_sub(timing.backend_ns);
+        metrics.resource.cpu_ns = cpu;
+        let mut result = MaterializedResult::new(names, types, under.execution.budget.memory);
+        result.extend_flat(chunks)?;
+        Ok(result)
     }
 
     /// Deliver the final stage in order to a single sink instance. The same codegen,
@@ -368,7 +428,7 @@ impl Compiled {
             _ => (self.graph.stages.len().saturating_sub(1), output::Limit::new(None, 0)),
         };
         let target = output::Output::prepare(sink, under.execution.cancel, limit)?;
-        let result = self.drive(under, Some((stage, &target)))?;
+        let result = self.drive(under, Some((stage, &target)), &AggregateStatistics::default())?;
         target.finish()?;
         Ok((result.switches, result.report))
     }
@@ -377,7 +437,8 @@ impl Compiled {
         mut self,
         under: Under<'_>,
         output: Option<(usize, &output::Output<'_>)>,
-    ) -> Result<Answer> {
+        statistics: &AggregateStatistics<'_>,
+    ) -> Result<CompiledResult> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
         let mut unordered = vec![false; self.graph.stages.len()];
@@ -425,8 +486,11 @@ impl Compiled {
                     // vectorized engine, reads no rows.
                     if !self.tiers.rows()
                         && let Source::Scan { physical, .. } = &p.source
-                        && let Some(values) =
-                            under.host.summarized_for_scan(&self.physical.operators()[*physical])?
+                        && let Some(values) = {
+                            let scan = &self.physical.operators()[*physical];
+                            statistics
+                                .summary_for_scan(scan, || under.host.summarized_for_scan(scan))?
+                        }
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         let mut chunks = Vec::new();
@@ -555,7 +619,7 @@ impl Compiled {
         }
         let columns = self.graph.columns();
         let chunks = outputs.pop().unwrap_or_default().unwrap_or_default();
-        Ok(Answer {
+        Ok(CompiledResult {
             names: columns.iter().map(|c| c.name.clone()).collect(),
             types: columns.iter().map(|c| c.ty.clone()).collect(),
             chunks,

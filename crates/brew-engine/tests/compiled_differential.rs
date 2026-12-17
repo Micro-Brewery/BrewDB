@@ -259,34 +259,34 @@ fn compiled(text: &str) -> Result<Vec<Vec<Value>>> {
         }
         runs.push(Options { tier, morsel: 333, ..Options::default() });
     }
-    let mut answers: Vec<(Options, Result<Vec<Vec<Value>>>)> = Vec::new();
+    let mut results: Vec<(Options, Result<Vec<Vec<Value>>>)> = Vec::new();
     for options in runs {
-        let answer = on(text, options);
-        if let Some((first, earlier)) = answers.first() {
-            let same = match (earlier, &answer) {
+        let result = on(text, options);
+        if let Some((first, earlier)) = results.first() {
+            let same = match (earlier, &result) {
                 (Ok(a), Ok(b)) => format!("{a:?}") == format!("{b:?}"),
                 (Err(a), Err(b)) => a.to_string() == b.to_string() && a.code() == b.code(),
                 _ => false,
             };
-            assert!(same, "{options:?} gave {answer:?} and {first:?} gave {earlier:?}");
+            assert!(same, "{options:?} gave {result:?} and {first:?} gave {earlier:?}");
         }
-        answers.push((options, answer));
+        results.push((options, result));
     }
-    answers.swap_remove(0).1
+    results.swap_remove(0).1
 }
 
 /// The compiled engine's rows on one tier.
 fn on(text: &str, options: Options) -> Result<Vec<Vec<Value>>> {
-    answer(text, options).map(|a| rows(&a.chunks))
+    run_compiled(text, options).map(|a| rows(&a.chunks))
 }
 
-/// The compiled engine's answer on one tier.
-fn answer(text: &str, options: Options) -> Result<Answer> {
+/// The compiled engine's result on one tier.
+fn run_compiled(text: &str, options: Options) -> Result<CompiledResult> {
     let catalog = catalog();
     let plan = Plan::parse(text).expect("a well formed plan");
     let cancel = Cancel::new();
     let pool = Pool::default();
-    // The rows are read even where the table's statistics answer, so it is the code that is tested.
+    // The rows are read even where the table's statistics suffice, so it is the code that is tested.
     let options = Options { rows: true, ..options };
     let catalog_ref = &catalog;
     let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
@@ -305,14 +305,14 @@ fn answer(text: &str, options: Options) -> Result<Answer> {
         seams: &seams,
         host: &host,
     };
-    let answer = compiled.run(under)?;
+    let result = compiled.run(under)?;
     // A named tier compiles every function that ran, and `auto` leaves the small ones on
     // `interp`. The version of a body for morsels with no NULL is compiled only when one comes.
-    let report = &answer.report;
+    let report = &result.report;
     if matches!(options.tier, Tier::Clif | Tier::Direct) {
         assert!(report.native > 0 && report.fallbacks.is_empty(), "{report}");
     }
-    Ok(answer)
+    Ok(result)
 }
 
 /// The vectorized engine's rows and then the compiled engine's.
@@ -341,9 +341,9 @@ fn same(text: &str, ordered: bool) {
 
 #[test]
 fn auto_leaves_a_pipeline_over_one_morsel_on_interp_and_compiles_nothing() {
-    let answer = answer(SCAN, Options::default()).expect("the scan runs");
-    assert_eq!(answer.chunks.iter().map(Chunk::len).sum::<usize>(), 5000);
-    let report = &answer.report;
+    let result = run_compiled(SCAN, Options::default()).expect("the scan runs");
+    assert_eq!(result.chunks.iter().map(Chunk::len).sum::<usize>(), 5000);
+    let report = &result.report;
     assert_eq!((report.small, report.native, report.bytes), (1, 0, 0), "{report}");
     assert_eq!(report.compile, std::time::Duration::ZERO, "{report}");
 }
@@ -356,8 +356,8 @@ fn a_named_tier_compiles_a_pipeline_when_it_starts_and_not_before() {
         let compiled =
             brew_engine::compile_plan(&plan, None, &Cancel::new(), options).expect("it is taken");
         assert_eq!(compiled.report().native, 0, "{tier}");
-        let answer = answer(SCAN, options).expect("the scan runs");
-        assert_eq!((answer.report.small, answer.report.native), (0, 1), "{tier}");
+        let result = run_compiled(SCAN, options).expect("the scan runs");
+        assert_eq!((result.report.small, result.report.native), (0, 1), "{tier}");
     }
 }
 
@@ -366,9 +366,9 @@ fn a_morsel_with_no_null_runs_the_version_that_checks_none_and_one_with_a_null_d
     let clean = "Aggregate #1 groups=[] aggregates=[count(#0.0::INTEGER)::BIGINT, sum(#0.0::INTEGER)::HUGEINT, min(#0.0::INTEGER)::INTEGER]\n  TableScan memory.main.big AS big #0 [x::INTEGER]";
     same(clean, true);
     let options = Options { tier: Tier::Interp, ..Options::default() };
-    let report = answer(clean, options).expect("the aggregate runs").report;
+    let report = run_compiled(clean, options).expect("the aggregate runs").report;
     assert_eq!((report.nonull, report.deopts), (1, 0), "{report}");
-    let report = answer(SCAN, options).expect("the scan runs").report;
+    let report = run_compiled(SCAN, options).expect("the scan runs").report;
     assert_eq!(report.nonull, 0, "{report}");
 }
 
@@ -409,9 +409,9 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
             format!("{}  guard false, !G{site}\n{}", &printed[..entry], &printed[entry..]);
         let parsed = ir::parse(&changed).expect("the changed module parses");
         compiled.replace_module(parsed, options);
-        let answer = compiled.run(under).expect("the projection runs");
-        assert_eq!(rows(&answer.chunks), first, "{tier}");
-        let report = &answer.report;
+        let result = compiled.run(under).expect("the projection runs");
+        assert_eq!(rows(&result.chunks), first, "{tier}");
+        let report = &result.report;
         assert_eq!((report.deopts, report.nonull), (3, 0), "{tier}: {report}");
     }
 }
@@ -443,7 +443,7 @@ fn strings_around_the_inline_length_group_and_compare_as_the_vectorized_engine_d
     same(&format!("Aggregate #1 groups=[#0.0::VARCHAR] {aggs}\n  {scan}"), false);
     same(&format!("Aggregate #1 groups=[#0.0::VARCHAR, #0.1::INTEGER] {aggs}\n  {scan}"), false);
     // Each comparison is answered for the whole morsel, and a NULL row is kept out even when the
-    // body reads the column only through those answers.
+    // body reads the column only through those results.
     for w in ["twelve bytes", "twelve bytes?", "a string that is longer than twelve bites", ""] {
         for op in ["=", "<>", "<=", ">"] {
             same(
@@ -528,7 +528,7 @@ fn a_sum_into_a_bigint_as_a_split_aggregate_makes_one_matches_the_vectorized_eng
         ),
         true,
     );
-    // The vectorized engine answers this one from the table's statistics when it builds, with the
+    // The vectorized engine computes this from the table's statistics when it builds, with the
     // error the compiled engine gives after reading the rows.
     let scan = "TableScan memory.main.huge AS huge #0 [k::INTEGER, v::BIGINT]";
     let error = compiled(&format!(
@@ -567,6 +567,51 @@ fn a_count_distinct_over_many_values_and_many_groups_matches_the_vectorized_engi
             false,
         );
     }
+}
+
+#[test]
+fn both_backends_execute_rewritten_aggregates_when_the_summary_is_inapplicable() -> Result<()> {
+    let db = &catalog();
+    let plan = Plan::parse(&format!(
+        "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER, max(#0.0::INTEGER)::INTEGER]\n  {SCAN}"
+    ))?;
+    let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+    let rewritten = original.rewrite(&plan, &mut |node, ctx| {
+        let mut roots = node.expressions().to_vec();
+        if ctx.logical == plan.root() {
+            roots.reverse();
+        }
+        node.with_new_expressions(&roots, ctx)
+    })?;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = brew_common::seam::Settings::new();
+    for (physical, first, second) in [(&rewritten, 79, -20), (&original, -20, 79)] {
+        let expected = vec![vec![Value::Integer(first), Value::Integer(second)]];
+        let report = brew_common::metrics::Report::new();
+        let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, &seams, &report);
+        let vectorized = brew_exec_vectorized::build_physical(&plan, physical, ctx)?
+            .collect(execution.cancel, execution.budget.pool)?;
+        assert_eq!(rows(&vectorized), expected);
+        let driver = brew_exec_vectorized::scan_driver(&plan, &db);
+        for host in [driver, driver.with_physical_plan(physical)] {
+            let compiled = compile_physical(
+                physical,
+                &plan,
+                Some(&host),
+                execution.cancel,
+                Options::default(),
+            )
+            .expect("compile aggregate");
+            let result = compiled.run(Under { execution, seams: &seams, host: &host })?;
+            assert_eq!(rows(&result.chunks), expected);
+        }
+    }
+    Ok(())
 }
 
 #[test]

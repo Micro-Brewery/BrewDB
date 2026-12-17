@@ -2,23 +2,31 @@
 
 use brew_logical_planner as logical;
 use std::cell::RefCell;
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use brew_catalog::{Catalog, QualifiedName};
-use brew_common::metrics::{Report, Span};
-use brew_common::{LogicalType, Memory, Origin, Result, Session, Value};
+use brew_common::metrics::{Document, Report, Span};
+use brew_common::{LogicalType, Memory, Result, Session, Value};
 use brew_logical_planner::bind::Bound;
 use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_vector::{Chunk, Vector};
 
+use crate::database::Shared;
 use crate::query_context::QueryContext;
 use crate::result::QueryResult;
 use crate::state::DatabaseState;
 
 pub(crate) use brew_pipeline::Budget;
+
+/// Requested read backend. Only compiled execution needs the database's compiler settings,
+/// refusal log and tier counters. Internal vectorized reads never consult the session setting.
+pub(crate) enum Backend<'a> {
+    Vectorized,
+    Compiled(&'a Shared),
+}
 
 /// Who the rows a query produced are for, which is what decides whether they are flattened.
 ///
@@ -402,72 +410,141 @@ pub(crate) fn run(
         under.session,
         brew_physical_planner::planner::ReadPurpose::Query,
     );
-    run_recorded(sql, plan, state, query_context, under)
+    run_recorded(sql, plan, state, query_context, under, Backend::Vectorized)
 }
 
-/// Execute after the read has been recorded, including a fallback from compilation.
+/// Assemble the selected backend after recording the read. Only an explicit refusal during
+/// compilation can select a different backend. A planning or execution error is final.
 pub(crate) fn run_recorded(
     sql: &str,
     plan: &Plan,
     state: &DatabaseState,
     query_context: &QueryContext<'_>,
     under: Under<'_>,
+    backend: Backend<'_>,
 ) -> Result<QueryResult> {
-    let first = built(plan, None, &query_context.table_resolver(state), query_context, &under)?;
-    finish(sql, plan, query_context, under, first)
+    let Under { budget, seams, session, planning, .. } = under;
+    let execution = query_context.execution(budget, session);
+    let tables = query_context.table_resolver(state);
+    let mut metrics = query_context.document(sql);
+    let report = Report::new();
+    let vectorized = || {
+        brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report).with_explain(
+            under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
+                context,
+                parse_ns: planning.parse_ns,
+                bind_ns: planning.bind_ns,
+                rewrite_ns: planning.rewrite_ns,
+                optimize_ns: planning.optimize_ns,
+            }),
+        )
+    };
+    // With concurrent statements this database-wide peak includes their reservations.
+    budget.memory.forget_peak();
+
+    let query = if let Backend::Compiled(shared) = backend {
+        let planning = Span::start();
+        let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
+        let statistics = physical.aggregate_statistics(plan, &tables, session)?;
+        let (plan_ns, plan_cpu) = planning.stop();
+        metrics.timing.physical_ns = plan_ns;
+        metrics.resource.build_cpu_ns = plan_cpu;
+
+        // No scan cursor or vectorized pipeline has been prepared.
+        if !statistics.is_exact() {
+            let compiling = Span::start();
+            let host =
+                brew_exec_vectorized::scan_driver(plan, &tables).with_physical_plan(&physical);
+            let compiled = brew_exec_compiled::compile_physical(
+                &physical,
+                plan,
+                Some(&host),
+                execution.cancel,
+                shared.qc_options(),
+            );
+            let (compile_ns, _) = compiling.stop();
+            match compiled {
+                Ok(compiled) => {
+                    metrics.timing.physical_ns = plan_ns.saturating_add(compile_ns);
+                    metrics.resource.build_cpu_ns = 0;
+                    let input = brew_exec_compiled::Under { execution, seams, host: &host };
+                    let result = compiled.execute_with_statistics(
+                        input,
+                        &statistics,
+                        &mut metrics,
+                        |switches| {
+                            shared.record_switches(switches);
+                        },
+                    )?;
+                    return Ok(under.measured(QueryResult::from_batches(result), metrics));
+                }
+                Err(refusal) => shared.refused(sql, &refusal),
+            }
+        }
+        vectorized().prepare_with_statistics(plan, &physical, statistics, &mut metrics)?
+    } else {
+        vectorized().prepare(plan, None, &mut metrics)?
+    };
+
+    let mut sink = (under.going == Rows::ForACaller
+        && should_stream(plan, under.facts, query.reads_tables(), session, query_context))
+    .then(|| query_context.output())
+    .flatten();
+    let streamed = sink.is_some();
+    let mut keep = |prefix: brew_pipeline::MaterializedResult| {
+        let result = QueryResult::from_batches(prefix)
+            .in_session(session.clone())
+            .with_origins(plan.origins());
+        BEFORE_ERROR.with(|kept| *kept.borrow_mut() = Some(result));
+    };
+    use brew_exec_vectorized::ResultTarget;
+    let target = match (under.going, sink.as_deref_mut()) {
+        (Rows::ForATable, _) => ResultTarget::Table,
+        (Rows::ForACaller, Some(sink)) => {
+            ResultTarget::Stream { sink, origins: plan.origins(), bound: STREAM_BOUND }
+        }
+        (Rows::ForACaller, None) => ResultTarget::Caller {
+            before_error: if session.postgres().is_some() { Some(&mut keep) } else { None },
+        },
+    };
+    let result = QueryResult::from_batches(query.execute(execution, target, &mut metrics)?)
+        .streaming(streamed);
+    drop(sink);
+    if is_explain(plan) {
+        return Ok(result.in_session(session.clone()));
+    }
+    report.fill(&mut metrics);
+    brew_logical_planner::explain::record_estimates(plan, under.facts, &mut metrics);
+    Ok(under.measured(result, metrics))
 }
 
-/// A query the vectorized engine built and has not run yet, with the report its operators write to and
-/// the wall and CPU time the build took.
-pub(crate) struct Built<'a> {
-    query: brew_exec_vectorized::Query<'a>,
-    report: Report,
-    pub(crate) wall: u64,
-    pub(crate) cpu: u64,
-}
-
-impl Built<'_> {
-    pub(crate) fn reads_tables(&self) -> bool {
-        self.query.reads_tables()
+impl Shared {
+    pub(crate) fn record_switches(&self, switches: brew_exec_compiled::Switches) {
+        let mut total = self.instance.switches.lock().unwrap_or_else(PoisonError::into_inner);
+        *total += switches;
     }
 }
 
-/// Builds `plan` on the vectorized engine under `under`'s budget and settings.
-pub(crate) fn built<'a>(
-    plan: &'a Plan,
-    physical: Option<&brew_physical_planner::PhysicalPlan>,
-    tables: &dyn brew_storage::TableResolver<'a>,
-    query_context: &QueryContext<'_>,
-    under: &Under<'a>,
-) -> Result<Built<'a>> {
-    let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
-    // The budget is shared by the database and its high-water mark survives a query. Reset it to
-    // what is live now before measuring this execution, otherwise a metrics document either says
-    // zero forever (when nobody copies the mark) or inherits the largest earlier query. A caller
-    // with concurrent statements cannot attribute the shared budget to one query; this field is a
-    // database-level peak in that case. The CLI benchmark path has one statement in flight.
-    memory.forget_peak();
-    let report = Report::new();
-    let building = Span::start();
-    let ctx = brew_exec_vectorized::BuildContext::new(
-        tables,
-        query_context.execution(under.budget, session),
-        seams,
-        &report,
-    )
-    .with_explain(under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
-        context,
-        parse_ns: under.planning.parse_ns,
-        bind_ns: under.planning.bind_ns,
-        rewrite_ns: under.planning.rewrite_ns,
-        optimize_ns: under.planning.optimize_ns,
-    }));
-    let query = match physical {
-        Some(physical) => brew_exec_vectorized::build_physical(plan, physical, ctx)?,
-        None => brew_exec_vectorized::build_with_context(plan, ctx)?,
-    };
-    let (wall, cpu) = building.stop();
-    Ok(Built { query, report, wall, cpu })
+impl Under<'_> {
+    /// Publish a successful execution once. Rewrite and code generation are already
+    /// included in optimization and physical preparation respectively.
+    fn measured(&self, result: QueryResult, mut metrics: Document) -> QueryResult {
+        metrics.settings.memory_limit = self.budget.memory.limit();
+        metrics.settings.threads = u32::try_from(self.budget.pool.threads()).unwrap_or(u32::MAX);
+        metrics.resource.peak_bytes = self.budget.memory.peak();
+        let timing = &mut metrics.timing;
+        timing.parse_ns = self.planning.parse_ns;
+        timing.bind_ns = self.planning.bind_ns;
+        timing.optimize_ns = self.planning.optimize_ns;
+        timing.rewrite_ns = self.planning.rewrite_ns;
+        timing.total_ns = self
+            .planning
+            .total_ns()
+            .saturating_add(timing.physical_ns)
+            .saturating_add(timing.execute_ns);
+        brew_common::metrics::remember(&metrics);
+        result.in_session(self.session.clone()).measured(metrics)
+    }
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
@@ -525,151 +602,9 @@ thread_local! {
     static BEFORE_ERROR: RefCell<Option<QueryResult>> = const { RefCell::new(None) };
 }
 
-/// Takes the rows that [`keep_before_error`] kept on this thread.
+/// Take the ordered prefix the last failed PostgreSQL query left on this thread.
 pub(crate) fn rows_before_error() -> Option<QueryResult> {
     BEFORE_ERROR.with(|kept| kept.borrow_mut().take())
-}
-
-/// Keeps the rows that a failed query queued before its error, because PostgreSQL sends the rows
-/// it made before the error, with the columns before them even when there are no rows.
-fn keep_before_error(
-    query: &brew_exec_vectorized::Query<'_>,
-    names: Vec<String>,
-    types: Vec<LogicalType>,
-    origins: &[Option<Origin>],
-    memory: &Memory,
-    session: &Session,
-) {
-    if query.failed().is_err() {
-        return;
-    }
-    let mut held = memory.reservation();
-    let mut chunks = Vec::new();
-    while let Ok(Some(chunk)) = query.next_chunk() {
-        if chunk.is_empty() {
-            continue;
-        }
-        let Ok(chunk) = chunk.into_flat() else { break };
-        if held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX)).is_err() {
-            break;
-        }
-        chunks.push(chunk);
-    }
-    // With no rows the result still has its columns, which PostgreSQL describes before the error.
-    let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
-    let result = result.with_origins(origins);
-    BEFORE_ERROR.with(|kept| *kept.borrow_mut() = Some(result));
-}
-
-/// Runs a query the vectorized engine built, and fills in the metrics document `run` returns.
-pub(crate) fn finish(
-    sql: &str,
-    plan: &Plan,
-    query_context: &QueryContext<'_>,
-    under: Under<'_>,
-    built: Built<'_>,
-) -> Result<QueryResult> {
-    let Under {
-        budget: Budget { memory, pool, .. },
-        facts,
-        seams: _,
-        session,
-        going,
-        planning,
-        ..
-    } = under;
-    let Built { query, report, wall: built_wall, cpu: built_cpu } = built;
-    if going == Rows::ForACaller {
-        query.for_a_caller();
-    }
-    let names = query.schema().names();
-    let types = query.schema().types();
-    let mut held = memory.reservation();
-    let mut chunks = Vec::new();
-    // Every pipeline the query runs is timed against its own driver inside `run`, so what is left
-    // for this span to say is how long the whole of the execution took, which is what `execute_ns`
-    // is. The loop after it is the one that turns the queued chunks into a result set, and it is
-    // inside the span because a caller waiting for rows is waiting for that too.
-    let driving = Span::start();
-    let sink = match going == Rows::ForACaller
-        && should_stream(plan, facts, query.reads_tables(), session, query_context)
-    {
-        true => query_context.output(),
-        false => None,
-    };
-    let streamed = sink.is_some();
-    if let Some(mut sink) = sink {
-        sink.start(&names, &types, plan.origins())?;
-        query.stream(&query_context.cancel, pool, STREAM_BOUND, &mut |chunk| {
-            if chunk.is_empty() {
-                return Ok(());
-            }
-            // flatten: the rows go out of the engine to the caller, as in the loop below.
-            sink.rows(chunk.into_flat()?)
-        })?;
-    } else if let Err(error) = query.run(&query_context.cancel, pool) {
-        if going == Rows::ForACaller && session.postgres().is_some() {
-            keep_before_error(&query, names, types, plan.origins(), memory, session);
-        }
-        return Err(error);
-    }
-    while let Some(chunk) = query.next_chunk()? {
-        if chunk.is_empty() {
-            continue;
-        }
-        let chunk = match going {
-            // flatten: this is the top of the query and the chunk is about to become a result set
-            // that somebody outside the engine reads. A caller holding a `Result` gets a value at a
-            // time, so a dictionary or a constant here would be a form every one of them has to
-            // understand to read a row. The decode stops at this line and nothing below it sees a
-            // flat column. The other arm is a chunk going into a table, where there is nobody
-            // outside the engine to protect: storage holds the same forms execution does.
-            //
-            // The chunk is flat already, because `for_a_caller` above asked the root to flatten as
-            // it queued and that happened on the worker that produced it. This line is what makes
-            // that an optimisation rather than a promise kept in two places: a chunk that arrives
-            // flat is moved through and a chunk that somehow does not is flattened here, the way
-            // every chunk used to be. It used to be the whole cost of a large result, because this
-            // loop is the one part of a parallel query that runs on a single thread, so the copy
-            // made here was a copy the rest of the pool sat idle through.
-            Rows::ForACaller => chunk.into_flat()?,
-            Rows::ForATable => chunk,
-        };
-        held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
-        chunks.push(chunk);
-    }
-    let (ran_wall, ran_cpu) = driving.stop();
-    if is_explain(plan) {
-        let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
-        return Ok(result.streaming(streamed));
-    }
-    let mut metrics = query_context.document(sql);
-    metrics.settings.memory_limit = memory.limit();
-    metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
-    metrics.timing.parse_ns = planning.parse_ns;
-    metrics.timing.bind_ns = planning.bind_ns;
-    metrics.timing.optimize_ns = planning.optimize_ns;
-    metrics.timing.rewrite_ns = planning.rewrite_ns;
-    metrics.timing.physical_ns = built_wall;
-    metrics.timing.execute_ns = ran_wall;
-    metrics.timing.result_ns = query.flattened_ns();
-    // Every phase and not the two this function timed itself. A total that left the planner out was
-    // the reason planning time could grow without anything going up, and the harness reads this
-    // field as the cost of the statement.
-    metrics.timing.total_ns =
-        planning.total_ns().saturating_add(built_wall).saturating_add(ran_wall);
-    // The span above reads this thread's CPU clock, which is the only clock that says which thread
-    // did the work and therefore the one clock that cannot see the workers. The query counted what
-    // they burned as they finished, so it goes on here rather than going missing.
-    let ran_cpu = ran_cpu.saturating_add(query.worker_cpu_ns());
-    metrics.resource.cpu_ns = built_cpu.saturating_add(ran_cpu);
-    metrics.resource.build_cpu_ns = built_cpu;
-    metrics.resource.peak_bytes = memory.peak();
-    report.fill(&mut metrics);
-    brew_logical_planner::explain::record_estimates(plan, facts, &mut metrics);
-    brew_common::metrics::remember(&metrics);
-    let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
-    Ok(result.measured(metrics).streaming(streamed))
 }
 
 /// How many rows of a streamed query wait for the caller before a worker waits too. The caller
@@ -714,76 +649,6 @@ pub fn compile_plan(
     brew_exec_compiled::compile_physical(&physical, plan, driver, cancel, options)
 }
 
-/// Runs a plan the compiled engine took, with the same budget and the same timing fields `run`
-/// fills, so a benchmark reads either engine the same way.
-pub(crate) fn run_compiled(
-    sql: &str,
-    host: &dyn brew_physical_planner::ScanDriver,
-    query_context: &QueryContext<'_>,
-    compiled: Codegen<'_>,
-    under: Under<'_>,
-) -> Result<QueryResult> {
-    let Codegen { compiled, codegen_ns, switches } = compiled;
-    let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
-    memory.forget_peak();
-    let driving = Span::start();
-    let qc = brew_exec_compiled::Under {
-        execution: query_context.execution(under.budget, session),
-        seams,
-        host,
-    };
-    let answer = compiled.run(qc)?;
-    // Each pipeline compiled its function as it started, so that time is in the run's.
-    let report = answer.report.clone();
-    let backend = nanos(report.compile);
-    let (ran_wall, ran_cpu) = driving.stop();
-    let (codegen_ns, ran_wall) =
-        (codegen_ns.saturating_add(backend), ran_wall.saturating_sub(backend));
-    {
-        let mut total = switches.lock().unwrap_or_else(PoisonError::into_inner);
-        total.result += answer.switches.result;
-        total.aggregate += answer.switches.aggregate;
-        total.build += answer.switches.build;
-    }
-    let mut held = memory.reservation();
-    let mut chunks = Vec::with_capacity(answer.chunks.len());
-    for chunk in answer.chunks {
-        let chunk = chunk.into_flat()?;
-        held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
-        chunks.push(chunk);
-    }
-    let mut metrics = query_context.document(sql);
-    metrics.settings.memory_limit = memory.limit();
-    metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
-    metrics.timing.parse_ns = planning.parse_ns;
-    metrics.timing.bind_ns = planning.bind_ns;
-    metrics.timing.optimize_ns = planning.optimize_ns;
-    metrics.timing.rewrite_ns = planning.rewrite_ns;
-    // The compiled engine builds no operator tree: generating and compiling its code is its
-    // physical phase, so the time goes in both fields and `total_ns` counts it once.
-    metrics.timing.physical_ns = codegen_ns;
-    metrics.timing.codegen_ns = codegen_ns;
-    metrics.timing.lower_ns = nanos(report.plan);
-    metrics.timing.qir_ns = nanos(report.generate);
-    metrics.timing.backend_ns = nanos(report.compile);
-    metrics.codegen = brew_common::metrics::Codegen {
-        tier: Some(report.tier.to_owned()),
-        functions: count(report.functions),
-        native: count(report.native),
-        qir_insts: count(report.insts),
-        code_bytes: count(report.bytes),
-    };
-    metrics.timing.execute_ns = ran_wall;
-    metrics.timing.total_ns =
-        planning.total_ns().saturating_add(codegen_ns).saturating_add(ran_wall);
-    metrics.resource.cpu_ns = ran_cpu;
-    metrics.resource.peak_bytes = memory.peak();
-    brew_common::metrics::remember(&metrics);
-    Ok(QueryResult::new(answer.names, answer.types, chunks, held)
-        .in_session(session.clone())
-        .measured(metrics))
-}
-
 /// Compiles `input` through the compiled backend for `EXPLAIN (CODEGEN)` and returns the single
 /// `("codegen", text)` row directly without detouring through the vectorized pipeline executor.
 pub(crate) fn explain_codegen(
@@ -821,21 +686,4 @@ pub(crate) fn explanation(key: &str, text: String, session: &Session) -> Result<
 /// A duration in the nanoseconds the metrics count.
 pub(crate) fn nanos(took: Duration) -> u64 {
     u64::try_from(took.as_nanos()).unwrap_or(u64::MAX)
-}
-
-/// A size as the metrics count it.
-pub(crate) fn count(n: usize) -> u64 {
-    u64::try_from(n).unwrap_or(u64::MAX)
-}
-
-/// A query the compiled engine took, with how long taking it took and where its tier switches are
-/// counted.
-pub(crate) struct Codegen<'a> {
-    /// The query.
-    pub(crate) compiled: brew_exec_compiled::Compiled,
-    /// The wall time `brew_exec_compiled::compile_with` took, which is planning and generation. The tier's
-    /// compile happens as each pipeline starts and is added once the run says how long it took.
-    pub(crate) codegen_ns: u64,
-    /// The database's count of tier switches, which the run adds to.
-    pub(crate) switches: &'a Mutex<brew_exec_compiled::Switches>,
 }

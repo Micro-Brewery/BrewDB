@@ -1,6 +1,6 @@
 //! Execution-time build context passed when lowering plans into vectorized pipelines.
 
-use brew_common::metrics::Report;
+use brew_common::metrics::{Document, Report, Span};
 use brew_common::seam::Settings;
 pub use brew_physical_planner::operators::explain::ExplainMetadata;
 use brew_storage::TableResolver;
@@ -41,5 +41,37 @@ impl<'a, 'b> BuildContext<'a, 'b> {
     pub fn with_explain(mut self, metadata: Option<ExplainMetadata<'b>>) -> Self {
         self.explain = metadata;
         self
+    }
+
+    /// Prepare a read query, reusing the physical plan when another backend already planned it.
+    /// Include any shared planning time in the cost of the selected vectorized query.
+    ///
+    /// # Errors
+    /// Planning and cursor preparation errors are final.
+    pub fn prepare(
+        self,
+        plan: &'a brew_logical_planner::Plan,
+        physical: Option<&brew_physical_planner::PhysicalPlan>,
+        metrics: &mut Document,
+    ) -> brew_common::Result<crate::Query<'a>> {
+        let mode = match physical {
+            Some(physical) => super::RootMode::Planned(physical, Default::default()),
+            None => super::RootMode::Execute,
+        };
+        self.prepare_root(plan, mode, metrics)
+    }
+
+    pub(super) fn prepare_root(
+        self,
+        plan: &'a brew_logical_planner::Plan,
+        mode: super::RootMode<'_, 'a>,
+        metrics: &mut Document,
+    ) -> brew_common::Result<crate::Query<'a>> {
+        let building = Span::start();
+        let query = super::build_root(plan, self, mode)?;
+        let (wall, cpu) = building.stop();
+        metrics.timing.physical_ns = metrics.timing.physical_ns.saturating_add(wall);
+        metrics.resource.build_cpu_ns = metrics.resource.build_cpu_ns.saturating_add(cpu);
+        Ok(query)
     }
 }

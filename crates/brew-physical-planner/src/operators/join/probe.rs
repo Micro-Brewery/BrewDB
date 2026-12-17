@@ -4629,7 +4629,7 @@ mod tests {
     /// The split is the point of the operator, so a test that put the two back together again
     /// would be checking the answer and not the thing worth checking.
     #[derive(Debug)]
-    struct Answered {
+    struct PaddingResult {
         /// The pairs, in the order the driving rows arrived.
         pairs: Vec<Vec<Value>>,
         /// The gathered rows nothing matched, padded, in the order the gathered side holds them.
@@ -4651,7 +4651,11 @@ mod tests {
     /// two of them is a test of two instances setting bits in the one shared bitmap. `kind` is
     /// this operator's own, which is the join with the gathered side on the right, and the
     /// gathered side is the plan's left, which is the way round `sides` produces.
-    fn padding(kind: JoinKind, gathered: &[Option<i32>], driving: &[&[Option<i32>]]) -> Answered {
+    fn padding(
+        kind: JoinKind,
+        gathered: &[Option<i32>],
+        driving: &[&[Option<i32>]],
+    ) -> PaddingResult {
         let mut plan = Plan::new();
         let (left, right) = (schema("b", 1), schema("a", 0));
         let conditions = {
@@ -4672,7 +4676,11 @@ mod tests {
             &memory,
         )
         .expect("one equality is enough to pair on");
-        answered(&pad, &driving.iter().map(|rows| some_chunk(rows)).collect::<Vec<Chunk>>(), 2)
+        collect_padding(
+            &pad,
+            &driving.iter().map(|rows| some_chunk(rows)).collect::<Vec<Chunk>>(),
+            2,
+        )
     }
 
     /// The gathered side, kept the way the pipeline before it would, a vector at a time.
@@ -4691,7 +4699,7 @@ mod tests {
     }
 
     /// Push a chunk per instance through a padding join and then take what it owes.
-    fn answered(pad: &Padding<'_>, driving: &[Chunk], width: usize) -> Answered {
+    fn collect_padding(pad: &Padding<'_>, driving: &[Chunk], width: usize) -> PaddingResult {
         pad.prepare(&brew_pipeline::Lease::alone()).expect("the table");
         let mut pairs = Vec::new();
         for chunk in driving {
@@ -4714,7 +4722,7 @@ mod tests {
             Ok(Progress::More)
         })
         .expect("the gathered rows nothing matched");
-        Answered { pairs, padded, chunks }
+        PaddingResult { pairs, padded, chunks }
     }
 
     /// The point of the operator. The pairs come out as the driving rows arrive and the gathered
@@ -4833,7 +4841,7 @@ mod tests {
 
         // Key 7 finds both gathered rows and the residual keeps the one whose `g` is under 5. Key
         // 8 finds the third and the residual throws it away, so two of the three are owed.
-        let answer = answered(&pad, &[pair_chunk(&[(7, 5), (8, 0)])], 4);
+        let answer = collect_padding(&pad, &[pair_chunk(&[(7, 5), (8, 0)])], 4);
         assert_eq!(
             answer.pairs,
             [vec![Value::Integer(7), Value::Integer(1), Value::Integer(7), Value::Integer(5)]]
