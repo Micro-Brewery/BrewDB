@@ -185,22 +185,22 @@ pub fn build_measured<'a>(
 /// # Errors
 /// The same errors as [`build_measured`].
 pub fn build_with_context<'a>(plan: &'a Plan, ctx: BuildContext<'a, '_>) -> Result<Query<'a>> {
-    build_measured_with_sink(
-        plan,
-        ctx.resolver,
-        BuildUnder {
-            cancel: ctx.execution.cancel,
-            memory: ctx.execution.budget.memory,
-            seams: ctx.seams,
-            session: ctx.execution.session,
-            report: ctx.report,
-            cutoff: None,
-            explain: ctx.explain,
-        },
-        None,
-        false,
-        Vec::new(),
-    )
+    build_root(plan, ctx, RootMode::Execute)
+}
+
+/// Build the already planned root, including physical rewrites, without planning it again.
+///
+/// # Errors
+/// Reject a different logical root or an operator that cannot be prepared.
+pub fn build_physical<'a>(
+    plan: &'a Plan,
+    physical: &brew_physical_planner::PhysicalPlan,
+    ctx: BuildContext<'a, '_>,
+) -> Result<Query<'a>> {
+    if physical.root().logical_output() != plan.root() {
+        return Err(Error::internal("physical plan does not produce the query root"));
+    }
+    build_root(plan, ctx, RootMode::Planned(physical))
 }
 
 /// Build using the statement inputs shared with the compiled backend.
@@ -426,6 +426,39 @@ impl<'a> Handoff<'a> {
     }
 }
 
+/// A conservative precondition for trying the exact aggregate shortcuts before
+/// compilation. A speculative build must never open a plugin or file scanner.
+///
+/// # Errors
+/// Returns catalog errors when resolving a scan in the statement view.
+pub fn is_summary_candidate(
+    physical: &brew_physical_planner::PhysicalPlan,
+    catalog: &dyn TableResolver<'_>,
+) -> Result<bool> {
+    use brew_physical_planner::{Aggregate, TableScan, TableScanSource};
+    let nodes = physical.operators();
+    if !nodes.iter().any(|op| {
+        op.node.downcast_ref::<Aggregate>().is_some_and(|agg| {
+            nodes[agg.input]
+                .node
+                .downcast_ref::<TableScan>()
+                .is_some_and(|scan| scan.predicate.is_none())
+        })
+    }) {
+        return Ok(false);
+    }
+    for scan in nodes.iter().filter_map(|op| op.node.downcast_ref::<TableScan>()) {
+        let TableScanSource::Catalog { table, .. } = &scan.source else {
+            return Ok(false);
+        };
+        let storage = catalog.resolve_table(&table.catalog, &table.schema, &table.table)?;
+        if storage.row_access().is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The values of the aggregate `node` of `plan`, when every one of them can be read from the
 /// statistics of the table under it the way the vectorized engine answers such an aggregate without
 /// reading a row, and `None` when one of them needs the rows.
@@ -516,6 +549,14 @@ pub fn build_insert<'a>(
     {
         return Err(Error::internal("invalid terminal Insert"));
     }
+    build_root(plan, ctx, RootMode::Insert(physical, state))
+}
+
+fn build_root<'a>(
+    plan: &'a Plan,
+    ctx: BuildContext<'a, '_>,
+    mode: RootMode<'_>,
+) -> Result<Query<'a>> {
     let under = BuildUnder {
         cancel: ctx.execution.cancel,
         memory: ctx.execution.budget.memory,
@@ -525,19 +566,11 @@ pub fn build_insert<'a>(
         cutoff: None,
         explain: ctx.explain,
     };
-    build_from(
-        plan,
-        ctx.resolver,
-        under,
-        None,
-        RootMode::Insert(physical, state),
-        Vec::new(),
-        plan.root(),
-        Vec::new(),
-    )
+    build_from(plan, ctx.resolver, under, None, mode, Vec::new(), plan.root(), Vec::new())
 }
 
 enum RootMode<'p> {
+    Planned(&'p brew_physical_planner::PhysicalPlan),
     Insert(&'p brew_physical_planner::PhysicalPlan, Arc<brew_physical_planner::InsertGlobalState>),
     Execute,
     PruneFilter,

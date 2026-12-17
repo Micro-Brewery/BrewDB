@@ -570,6 +570,74 @@ fn a_count_distinct_over_many_values_and_many_groups_matches_the_vectorized_engi
 }
 
 #[test]
+fn both_backends_use_the_same_rewritten_order_and_preserve_the_source_plan() -> Result<()> {
+    use brew_exec_compiled::plan::{Kind, Rel, lower_physical};
+
+    let catalog = catalog();
+    let cancel = Cancel::new();
+    let pool = Pool::default();
+    let memory = Memory::unlimited();
+    let session = Session::new();
+    let seams = brew_common::seam::Settings::new();
+    for op in ["Sort", "TopN 17 offset 2"] {
+        let original = Plan::parse(&format!(
+            "{op} [#0.0::INTEGER DESC NULLS LAST, #0.1::VARCHAR ASC NULLS FIRST]\n  {SCAN}"
+        ))?;
+        let reordered = Plan::parse(&format!(
+            "{op} [#0.1::VARCHAR DESC NULLS LAST, #0.0::INTEGER ASC NULLS FIRST]\n  {SCAN}"
+        ))?;
+        let physical = brew_physical_planner::plan_physical(&original, original.root())?;
+        let rewrite = physical.rewrite(&original, &mut |node, ctx| {
+            let mut roots = node.expressions().to_vec();
+            if ctx.logical == original.root() {
+                roots.reverse();
+            }
+            node.with_new_expressions(&roots, ctx)
+        })?;
+        let catalog_ref = &catalog;
+        let host = brew_exec_vectorized::scan_driver(&original, &catalog_ref);
+        let under = Under {
+            execution: brew_pipeline::Execution {
+                query_id: 1,
+                cancel: &cancel,
+                budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+                session: &session,
+            },
+            seams: &seams,
+            host: &host,
+        };
+        for (candidate, reference, first) in [(&rewrite, &reordered, 1), (&physical, &original, 0)]
+        {
+            let keys = match lower_physical(candidate, &original).expect("lower ordering") {
+                Rel::Sort { keys, .. } | Rel::TopN { keys, .. } => keys,
+                other => panic!("expected ordering, got {other:?}"),
+            };
+            assert_eq!(keys[0].expr.kind, Kind::Column(first));
+            assert!(keys[0].descending && !keys[0].nulls_first);
+            assert_eq!(keys[1].expr.kind, Kind::Column(1 - first));
+            assert!(!keys[1].descending && keys[1].nulls_first);
+            let expected =
+                brew_exec_vectorized::build(reference, &catalog_ref)?.collect(&cancel, &pool)?;
+            let report = brew_common::metrics::Report::new();
+            let ctx = brew_exec_vectorized::BuildContext::new(
+                &catalog_ref,
+                under.execution,
+                &seams,
+                &report,
+            );
+            let vectorized = brew_exec_vectorized::build_physical(&original, candidate, ctx)?
+                .collect(&cancel, &pool)?;
+            assert_eq!(rows(&vectorized), rows(&expected), "{op}");
+            let options = Options { tier: Tier::Interp, rows: true, ..Options::default() };
+            let compiled = compile_physical(candidate, &original, Some(&host), &cancel, options)
+                .expect("execute this exact physical plan");
+            assert_eq!(rows(&compiled.run(under)?.chunks), rows(&expected), "{op}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_top_n_over_groups_matches_the_vectorized_engine_in_order() {
     same(
         &format!(

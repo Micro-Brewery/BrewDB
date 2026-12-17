@@ -59,6 +59,33 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
 }
 
 #[test]
+fn ordering_rejects_unbound_or_mistyped_keys_before_execution() -> Result<()> {
+    for operator in ["Sort", "TopN 1 offset 0"] {
+        let mut plan = Plan::parse(&format!(
+            "{operator} [#0.0::INTEGER ASC NULLS LAST]\n  TableScan memory.main.t AS t #0 [x::INTEGER]"
+        ))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        for (table, ty, message) in [
+            (1, LogicalType::Integer, "absent from its physical input layout"),
+            (0, LogicalType::BigInt, "physical input column has a different type"),
+        ] {
+            let bad = plan.add_expression(ColumnExpr::new(ColumnBinding::new(table, 0)), ty);
+            let error = physical
+                .rewrite(&plan, &mut |node, ctx| {
+                    if ctx.logical == plan.root() {
+                        node.with_new_expressions(&[bad], ctx)
+                    } else {
+                        node.with_new_expressions(node.expressions(), ctx)
+                    }
+                })
+                .expect_err("invalid sort key");
+            assert!(error.message().contains(message), "{error}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn all_builtin_logical_operator_families_plan_without_legacy_fallback() {
     let cases = [
         ("Dummy", "Dummy", 1usize),

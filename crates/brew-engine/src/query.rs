@@ -20,9 +20,9 @@ use crate::state::DatabaseState;
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::database::*;
 use crate::execution::{
-    Budget, Codegen, Noted, Planning, Rows, Under, aggregates_a_table, asked_for_mirrors, built,
-    columns_read_twice, compile_plan, explain_codegen, finish, is_cacheable_summary_aggregate,
-    is_explain, run, run_compiled, simple_cacheable,
+    Budget, Codegen, Noted, Planning, Rows, Under, asked_for_mirrors, built, columns_read_twice,
+    explain_codegen, finish, is_cacheable_summary_aggregate, is_explain, run, run_compiled,
+    simple_cacheable,
 };
 use crate::session::*;
 
@@ -183,29 +183,61 @@ impl Shared {
         );
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
-        if self.config_snapshot().engine == COMPILED_ENGINE {
-            // A query the vectorized engine answers out of the statistics kept about its tables,
-            // without reading a row, has nothing for compiled code to make faster.
-            if aggregates_a_table(plan, plan.root()) {
-                let first = built(plan, state, cancel, &under)?;
-                if !first.query.reads_tables() {
-                    return finish(sql, plan, cancel, under, first);
-                }
+        if self.config_snapshot().engine != COMPILED_ENGINE {
+            return crate::execution::run_recorded(sql, plan, state, cancel, under);
+        }
+
+        // A planning error is final. Only a backend refusal can switch execution engines.
+        let planning = Span::start();
+        let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
+        let tables = cancel.table_resolver(state);
+        let try_summary = brew_exec_vectorized::is_summary_candidate(&physical, &tables)?;
+        let (plan_ns, plan_cpu) = planning.stop();
+        let build = || {
+            let mut first = built(plan, Some(&physical), &tables, cancel, &under)?;
+            first.wall = first.wall.saturating_add(plan_ns);
+            first.cpu = first.cpu.saturating_add(plan_cpu);
+            Ok::<_, Error>(first)
+        };
+
+        // Exact statistics can answer some queries outright. Keep an inconclusive
+        // build for fallback so a refusal never prepares a second set of cursors.
+        let fallback = if try_summary {
+            let first = build()?;
+            if !first.query.reads_tables() {
+                return finish(sql, plan, cancel, under, first);
             }
-            let compiling = Span::start();
-            let driver = brew_exec_vectorized::scan_driver(plan, &state);
-            let compiled = compile_plan(plan, Some(&driver), cancel, self.qc_options());
-            let (codegen_ns, _) = compiling.stop();
-            match compiled {
-                Ok(compiled) => {
-                    let switches = &self.instance.switches;
-                    let compiled = Codegen { compiled, codegen_ns, switches };
-                    return run_compiled(sql, plan, state, cancel, compiled, under);
-                }
-                Err(refusal) => self.refused(sql, &refusal),
+            Some(first)
+        } else {
+            None
+        };
+        let compiling = Span::start();
+        let driver = brew_exec_vectorized::scan_driver(plan, &tables);
+        let compiled = brew_exec_compiled::compile_physical(
+            &physical,
+            plan,
+            Some(&driver),
+            cancel,
+            self.qc_options(),
+        );
+        let (compile_ns, _) = compiling.stop();
+        match compiled {
+            Ok(compiled) => {
+                drop(fallback);
+                let switches = &self.instance.switches;
+                let codegen_ns = plan_ns.saturating_add(compile_ns);
+                let compiled = Codegen { compiled, codegen_ns, switches };
+                run_compiled(sql, &driver, cancel, compiled, under)
+            }
+            Err(refusal) => {
+                self.refused(sql, &refusal);
+                let first = match fallback {
+                    Some(first) => first,
+                    None => build()?,
+                };
+                finish(sql, plan, cancel, under, first)
             }
         }
-        crate::execution::run_recorded(sql, plan, state, cancel, under)
     }
 }
 

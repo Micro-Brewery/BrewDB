@@ -391,7 +391,8 @@ impl InsertOperation<'_> {
         );
         let execution = cancel.execution(shared.budget(), session);
         let mut metrics = cancel.document(self.sql);
-        let host = brew_exec_vectorized::scan_driver(plan, &state);
+        let tables = cancel.table_resolver(state);
+        let host = brew_exec_vectorized::scan_driver(plan, &tables);
         let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(
                 &physical,
@@ -424,7 +425,7 @@ impl InsertOperation<'_> {
             "compiled"
         } else {
             let report = Report::new();
-            let ctx = brew_exec_vectorized::BuildContext::new(&state, execution, seams, &report);
+            let ctx = brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report);
             let query = brew_exec_vectorized::build_insert(plan, &physical, global.clone(), ctx)?;
             metrics.timing.physical_ns = nanos(started.elapsed());
             if matches!(pending, Destination::Load(_)) {

@@ -8,7 +8,7 @@ mod source;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef, Slice, SortKey};
 
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
@@ -18,7 +18,7 @@ use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 pub struct Sort {
     /// Child physical node.
     pub input: usize,
-    /// Sort keys slice in the owning plan's sort-key pool.
+    /// Original ordering options. Use [`Self::effective_keys`] to evaluate the order.
     pub keys: Slice,
     /// Sort key expressions.
     pub exprs: Vec<ExprRef>,
@@ -26,6 +26,19 @@ pub struct Sort {
     pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
+}
+
+impl Sort {
+    /// Pair the current physical roots with the original ordering options.
+    ///
+    /// # Errors
+    /// Reject a different number of roots and ordering options.
+    pub fn effective_keys<'a>(
+        &'a self,
+        source: &'a dyn ExprAccess,
+    ) -> Result<impl ExactSizeIterator<Item = SortKey> + 'a> {
+        sort_keys(source, self.keys, &self.exprs)
+    }
 }
 
 impl PhysicalOperator for Sort {
@@ -38,7 +51,7 @@ impl PhysicalOperator for Sort {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;
+        let keys = self.effective_keys(ctx.plan)?.collect();
         let (sort, output) = sink::SortSink::new(ctx.plan, ctx.input(0)?, keys, resources.memory)?;
         Ok(crate::OperatorStates::breaker(Arc::new(sort.in_session(ctx.session)), Arc::new(output)))
     }
@@ -76,6 +89,10 @@ impl PhysicalOperator for Sort {
         if child.output() != &self.output {
             return Err(Error::internal("physical Sort schema disagrees with its input"));
         }
+        if self.keys.len as usize != self.exprs.len() {
+            return Err(Error::internal("sort expression count disagrees with key count"));
+        }
+        context.expressions.bind(&self.exprs, child.output())?;
         Ok(())
     }
 

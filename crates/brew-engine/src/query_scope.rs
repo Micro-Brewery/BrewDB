@@ -1,15 +1,51 @@
 //! A statement's explicit scope, shared by ordinary, prepared and nested execution.
 
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
 use brew_logical_planner::Plan;
 use brew_pipeline::{Budget, Execution};
+use brew_storage::SystemTableProvider;
+use brew_storage::engine::{TableResolver, TableStorage, TxnContext};
+use brew_txn::{Coordinator, ReadSet};
 
 use crate::database::Shared;
-use brew_txn::ReadSet;
+use crate::persistence::Flight;
+use crate::state::DatabaseState;
+
+/// Only the copyable view crosses the execution boundary. Recursive rounds share it
+/// with the original plan, and a fresh execution binds it again under its state guard.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StatementTableResolver<'a> {
+    state: &'a DatabaseState,
+    scan_context: TxnContext,
+}
+
+impl<'a> TableResolver<'a> for StatementTableResolver<'a> {
+    fn resolve_table(
+        &self,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+    ) -> brew_common::Result<&'a dyn TableStorage> {
+        self.state.resolve_table(catalog, schema, table)
+    }
+
+    fn scan_context(&self) -> TxnContext {
+        self.scan_context
+    }
+
+    fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
+        self.state.system_tables()
+    }
+
+    fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
+        Arc::new(*self)
+    }
+}
 
 /// No resource ownership lives here. The read set belongs to the connection; cancellation retains the
 /// caller's flag. A retry or nested statement borrows this scope rather than resetting either.
@@ -18,7 +54,7 @@ pub(crate) struct Query<'a> {
     external_output: bool,
     output_bound: bool,
     cancel: Cancel,
-    reads: &'a ReadSet,
+    txn: &'a Coordinator<DatabaseState, Flight>,
     statement: i64,
     transaction: i64,
 }
@@ -37,7 +73,7 @@ impl Shared {
             external_output: true,
             output_bound: crate::stream::bind(sql, query_id),
             cancel,
-            reads: self.conn.txn.reads(),
+            txn: &self.conn.txn,
             statement,
             transaction: if transaction == 0 { statement } else { transaction },
         }
@@ -51,7 +87,7 @@ impl Query<'_> {
             external_output: false,
             output_bound: false,
             cancel: self.cancel.clone(),
-            reads: self.reads,
+            txn: self.txn,
             statement: self.statement,
             transaction: self.transaction,
         }
@@ -100,7 +136,14 @@ impl Query<'_> {
     }
 
     pub(crate) fn reads(&self) -> &ReadSet {
-        self.reads
+        self.txn.reads()
+    }
+
+    pub(crate) fn table_resolver<'a>(
+        &self,
+        state: &'a DatabaseState,
+    ) -> StatementTableResolver<'a> {
+        StatementTableResolver { state, scan_context: self.txn.scan_context() }
     }
 
     pub(crate) fn record_reads(
@@ -110,10 +153,10 @@ impl Query<'_> {
         session: &Session,
         purpose: brew_physical_planner::planner::ReadPurpose,
     ) {
-        if self.reads.active() {
+        if self.reads().active() {
             for read in brew_physical_planner::planner::plan_reads(plan, catalog, session, purpose)
             {
-                self.reads.record(read);
+                self.reads().record(read);
             }
         }
     }

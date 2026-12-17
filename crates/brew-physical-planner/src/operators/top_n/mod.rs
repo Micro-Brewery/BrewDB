@@ -5,7 +5,7 @@ use super::common::order::sort_keys;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef, Slice, SortKey};
 use std::sync::Arc;
 
 /// Bounded heap-based fused sort + limit (`ORDER BY ... LIMIT n OFFSET m`).
@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct TopN {
     /// Child physical node.
     pub input: usize,
-    /// Sort keys slice in the owning plan's sort-key pool.
+    /// Original ordering options. Use [`Self::effective_keys`] to evaluate the order.
     pub keys: Slice,
     /// Number of rows to emit.
     pub count: u64,
@@ -27,6 +27,30 @@ pub struct TopN {
     pub provided: Properties,
 }
 
+impl TopN {
+    /// Pair the current physical roots with the original ordering options.
+    ///
+    /// # Errors
+    /// Reject a different number of roots and ordering options.
+    pub fn effective_keys<'a>(
+        &'a self,
+        source: &'a dyn ExprAccess,
+    ) -> Result<impl ExactSizeIterator<Item = SortKey> + 'a> {
+        sort_keys(source, self.keys, &self.exprs)
+    }
+
+    /// Logical cutoff and count pruning are valid only for the order they were derived from.
+    #[must_use]
+    pub fn logical_keys(&self, source: &dyn ExprAccess) -> Option<Slice> {
+        source
+            .sort_key_list(self.keys)
+            .iter()
+            .map(|key| key.expr)
+            .eq(self.exprs.iter().copied())
+            .then_some(self.keys)
+    }
+}
+
 impl PhysicalOperator for TopN {
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
         Ok(crate::ExecutionCapabilities::BREAKER)
@@ -37,7 +61,7 @@ impl PhysicalOperator for TopN {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        let keys = sort_keys(ctx.plan, self.keys, &self.exprs)?;
+        let keys = self.effective_keys(ctx.plan)?.collect();
         let (mut top, output) = sink::TopNSink::new(
             ctx.plan,
             ctx.input(0)?,
@@ -89,6 +113,10 @@ impl PhysicalOperator for TopN {
         if child.output() != &self.output {
             return Err(Error::internal("physical TopN schema disagrees with its input"));
         }
+        if self.keys.len as usize != self.exprs.len() {
+            return Err(Error::internal("sort expression count disagrees with key count"));
+        }
+        context.expressions.bind(&self.exprs, child.output())?;
         Ok(())
     }
 

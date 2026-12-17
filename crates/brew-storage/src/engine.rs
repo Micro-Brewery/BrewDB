@@ -723,6 +723,12 @@ pub trait TableResolver<'a>: Debug + Send + Sync {
         table: &str,
     ) -> Result<&'a dyn TableStorage>;
 
+    /// Snapshot shared by scanners opened through this resolver. Standalone resolvers
+    /// without a transaction keep the detached, read-only context.
+    fn scan_context(&self) -> TxnContext {
+        TxnContext::read_only(TxnId(0), 0)
+    }
+
     /// Optional [`SystemTableProvider`] serving catalog-backed virtual metadata tables.
     fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
         None

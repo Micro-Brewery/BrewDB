@@ -21,8 +21,8 @@ pub use brew_physical_planner::registries;
 pub use build::{
     BuildContext, ExplainMetadata, Handoff, TableResolver, TopCut, build, build_cut_into,
     build_execution, build_handed_into, build_insert, build_measured, build_measured_into,
-    build_pruned_into, build_with, build_with_context, physical_explain, sibling_reads, summarized,
-    walks_siblings,
+    build_physical, build_pruned_into, build_with, build_with_context, is_summary_candidate,
+    physical_explain, sibling_reads, summarized, walks_siblings,
 };
 pub use query::Query;
 pub use scan_driver::{VectorizedScanDriver, scan_driver};

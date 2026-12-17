@@ -412,7 +412,7 @@ pub(crate) fn run_recorded(
     cancel: &crate::query::Query<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    let first = built(plan, state, cancel, &under)?;
+    let first = built(plan, None, &cancel.table_resolver(state), cancel, &under)?;
     finish(sql, plan, cancel, under, first)
 }
 
@@ -428,7 +428,8 @@ pub(crate) struct Built<'a> {
 /// Builds `plan` on the vectorized engine under `under`'s budget and settings.
 pub(crate) fn built<'a>(
     plan: &'a Plan,
-    state: &'a DatabaseState,
+    physical: Option<&brew_physical_planner::PhysicalPlan>,
+    tables: &dyn brew_storage::TableResolver<'a>,
     cancel: &crate::query::Query<'_>,
     under: &Under<'a>,
 ) -> Result<Built<'a>> {
@@ -442,7 +443,7 @@ pub(crate) fn built<'a>(
     let report = Report::new();
     let building = Span::start();
     let ctx = brew_exec_vectorized::BuildContext::new(
-        &state,
+        tables,
         cancel.execution(under.budget, session),
         seams,
         &report,
@@ -454,21 +455,12 @@ pub(crate) fn built<'a>(
         rewrite_ns: under.planning.rewrite_ns,
         optimize_ns: under.planning.optimize_ns,
     }));
-    let query = brew_exec_vectorized::build_with_context(plan, ctx)?;
+    let query = match physical {
+        Some(physical) => brew_exec_vectorized::build_physical(plan, physical, ctx)?,
+        None => brew_exec_vectorized::build_with_context(plan, ctx)?,
+    };
     let (wall, cpu) = building.stop();
     Ok(Built { query, report, wall, cpu })
-}
-
-/// Whether an aggregate in the plan reads a stored table directly, which is the shape the first
-/// engine can answer out of the table's statistics.
-pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
-    if let Some(logical::Aggregate { input, .. }) =
-        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-        && { (plan.node(input)).catalog_scan().is_some() }
-    {
-        return true;
-    }
-    plan.node(node).inputs().any(|child| aggregates_a_table(plan, child))
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
@@ -718,8 +710,7 @@ pub fn compile_plan(
 /// fills, so a benchmark reads either engine the same way.
 pub(crate) fn run_compiled(
     sql: &str,
-    plan: &Plan,
-    state: &DatabaseState,
+    host: &dyn brew_physical_planner::ScanDriver,
     cancel: &crate::query::Query<'_>,
     compiled: Codegen<'_>,
     under: Under<'_>,
@@ -728,11 +719,10 @@ pub(crate) fn run_compiled(
     let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
     memory.forget_peak();
     let driving = Span::start();
-    let host = brew_exec_vectorized::scan_driver(plan, &state);
     let qc = brew_exec_compiled::Under {
         execution: cancel.execution(under.budget, session),
         seams,
-        host: &host,
+        host,
     };
     let answer = compiled.run(qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
@@ -798,7 +788,8 @@ pub(crate) fn explain_codegen(
 ) -> Result<QueryResult> {
     let mut inner = plan.clone();
     inner.set_root(input);
-    let driver = brew_exec_vectorized::scan_driver(&inner, &state);
+    let tables = cancel.table_resolver(state);
+    let driver = brew_exec_vectorized::scan_driver(&inner, &tables);
     let text = match compile_plan(&inner, Some(&driver), cancel, qc_options) {
         Ok(compiled) => compiled.explain(),
         Err(refusal) => format!("refused: {refusal}"),

@@ -1041,7 +1041,7 @@ impl Shared {
                             &session,
                             brew_physical_planner::planner::ReadPurpose::Query,
                         );
-                        let resolver: &DatabaseState = &reading;
+                        let resolver = cancel.table_resolver(&reading);
                         let query = brew_exec_vectorized::build_measured_into(
                             plan,
                             &resolver,

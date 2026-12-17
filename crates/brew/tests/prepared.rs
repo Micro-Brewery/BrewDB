@@ -247,6 +247,44 @@ fn repeated_execute_never_reuses_the_argument_query_as_the_result() {
 }
 
 #[test]
+fn all_four_query_entries_read_the_same_snapshot_and_evaluate_once() {
+    let db = seeded();
+    db.execute("CREATE SEQUENCE read_calls").unwrap();
+    let reader = db.connect();
+    let sql = "SELECT b AS label, nextval('read_calls') AS call_no FROM t WHERE a = 2";
+    let prepared = reader.prepare(sql).unwrap();
+    reader.execute(&format!("PREPARE read_once AS {sql}")).unwrap();
+
+    let mut call = 0;
+    let mut check = |expected: &str| {
+        for (entry, result) in [
+            ("query", reader.query(sql)),
+            ("execute", reader.execute(sql)),
+            ("Prepared", prepared.execute(&[])),
+            ("EXECUTE", reader.execute("EXECUTE read_once")),
+        ] {
+            let result = result.expect(entry);
+            call += 1;
+            assert_eq!(result.names(), ["label", "call_no"], "{entry}");
+            assert_eq!(result.changes(), None, "{entry}");
+            assert_eq!(
+                result.rows().collect::<Vec<_>>(),
+                [[Value::Varchar(expected.into()), Value::BigInt(call)]],
+                "{entry}"
+            );
+        }
+    };
+
+    reader.execute("BEGIN").unwrap();
+    check("two");
+    db.execute("UPDATE t SET b = 'new' WHERE a = 2").unwrap();
+    check("two");
+    reader.execute("COMMIT").unwrap();
+    check("new");
+    assert_eq!(reader.value("SELECT currval('read_calls')").unwrap(), Value::BigInt(12));
+}
+
+#[test]
 fn an_executed_insert_writes_each_time() {
     let db = Database::new();
     db.execute("CREATE TABLE t (a INTEGER)").expect("creates");

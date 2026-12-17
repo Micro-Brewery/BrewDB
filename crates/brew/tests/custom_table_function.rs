@@ -99,6 +99,7 @@ impl TableScanner for CustomSeqScanner {
 struct CustomSeqFunction {
     runtime: bool,
     names: Option<[&'static str; 2]>,
+    binds: AtomicUsize,
     opens: AtomicUsize,
     pushdown: bool,
     requests: Mutex<Vec<ScanRequest>>,
@@ -114,6 +115,10 @@ impl CustomSeqFunction {
 impl TableFunction for CustomSeqFunction {
     fn name(&self) -> &str {
         "custom_seq"
+    }
+
+    fn aliases(&self) -> &[&str] {
+        &["seq_alias"]
     }
 
     fn signature(
@@ -153,6 +158,7 @@ impl TableFunction for CustomSeqFunction {
     }
 
     fn bind(&self, args: &TableFunctionArgs) -> Result<Arc<dyn TableFunctionBindData>> {
+        self.binds.fetch_add(1, Ordering::Relaxed);
         let count = match args.positional.first() {
             Some(Value::Integer(n)) => i64::from(*n),
             Some(Value::BigInt(n)) => *n,
@@ -164,7 +170,11 @@ impl TableFunction for CustomSeqFunction {
             Some(Value::Varchar(s)) => s.clone(),
             _ => "row_".to_string(),
         };
-        Ok(Arc::new(CustomSeqBind { schema: self.fields(), count, prefix }))
+        let mut schema = self.fields();
+        if prefix == "changed_schema" {
+            schema.pop();
+        }
+        Ok(Arc::new(CustomSeqBind { schema, count, prefix }))
     }
 
     fn create_scanner(
@@ -248,6 +258,55 @@ fn custom_table_function_and_replacement_scan_execute_end_to_end() -> Result<()>
     let agg = db.query("SELECT count(*), sum(id) FROM 'seq://3'")?;
     let agg_rows: Vec<Vec<Value>> = agg.rows().map(|row| row.to_vec()).collect();
     assert_eq!(agg_rows, vec![vec![Value::BigInt(3), Value::HugeInt(6)]]);
+    Ok(())
+}
+
+#[test]
+fn alias_and_replacement_bind_independent_scan_requests_in_one_query() -> Result<()> {
+    let db = Database::new();
+    let function = Arc::new(CustomSeqFunction { pushdown: true, ..Default::default() });
+    let id = db.register_table_function(function.clone())?;
+    db.register_replacement_scan(Arc::new(CustomSchemeReplacementScan));
+    assert_eq!(db.table_functions().id("SEQ_ALIAS"), Some(id));
+    let result = db.query(
+        "SELECT l.id, r.label FROM seq_alias(2) l CROSS JOIN 'seq://3' r
+         WHERE l.id <= 1 AND r.id <= 2 ORDER BY r.label",
+    )?;
+    assert_eq!(
+        result.rows().map(|row| row.to_vec()).collect::<Vec<_>>(),
+        [
+            [Value::BigInt(1), Value::Varchar("row_1".into())],
+            [Value::BigInt(1), Value::Varchar("row_2".into())],
+        ]
+    );
+    assert_eq!(function.binds.load(Ordering::Relaxed), 2);
+    let mut requests = function.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    requests.sort_by(|a, b| a.columns.cmp(&b.columns));
+    for (i, request) in requests.iter().enumerate() {
+        assert_eq!(request.columns, [i]);
+        assert_eq!(
+            request.filters,
+            [Test { column: 0, op: Op::LessOrEqual, value: Bound::Int((i + 1) as i128) }]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_schema_mismatch_stops_before_scanning_and_does_not_poison_reuse() -> Result<()> {
+    let db = Database::new();
+    let function = Arc::new(CustomSeqFunction { runtime: true, ..Default::default() });
+    db.register_table_function(function.clone())?;
+    let prepared = db.prepare("SELECT label FROM seq_alias(1, prefix := $1)")?;
+    assert_eq!(function.binds.load(Ordering::Relaxed), 0);
+    let error = prepared.execute(&[Value::Varchar("changed_schema".into())]).unwrap_err();
+    assert!(error.message().contains("returned a different schema at execution"), "{error}");
+    assert_eq!(function.binds.load(Ordering::Relaxed), 1);
+    assert_eq!(function.opens.load(Ordering::Relaxed), 0);
+    assert_eq!(prepared.value(&[Value::Varchar("ok_".into())])?, Value::Varchar("ok_1".into()));
+    assert_eq!(function.binds.load(Ordering::Relaxed), 2);
+    assert_eq!(function.opens.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
