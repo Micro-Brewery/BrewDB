@@ -58,7 +58,7 @@ pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff}
 #[derive(Debug)]
 pub struct Compiled {
     physical: PhysicalPlan,
-    // The host still finds the parent TopN by logical scan identity. Until the stage
+    // Legacy hosts can still find TopN by logical scan identity. Until the stage
     // carries a physical feedback target, a changed order must disable that shortcut.
     use_logical_cutoffs: bool,
     graph: Graph,
@@ -635,7 +635,7 @@ impl Compiled {
 /// An inner or semi probe lets no scanned row through whose key no build row holds, and a probe
 /// that marks does nothing with one, so the scan may as well not read it. An anti probe is left
 /// out, since those are the rows it keeps. The vectorized engine arms the same handoff between a join and
-/// the scan under it, see `brew_exec_vectorized::Handoff`, and with a stored link from the column the scan
+/// the scan under it, see `brew_physical_planner::scan_driver::Handoff`, and with a stored link from the column the scan
 /// reads only the rows of the parents the build side holds. One key a probe, the first that is a
 /// scanned column, since a row has to match on every key and one is enough to leave it out.
 fn handed(

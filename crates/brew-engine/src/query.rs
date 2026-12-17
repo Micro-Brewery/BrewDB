@@ -180,7 +180,11 @@ impl Shared {
             under.session,
             brew_physical_planner::planner::ReadPurpose::Query,
         );
-        let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
+        let walked = brew_physical_planner::operators::join::bindings::sibling_reads(
+            plan,
+            &state,
+            under.session,
+        );
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
         let backend = if self.config_snapshot().engine == COMPILED_ENGINE {
             Backend::Compiled(self)

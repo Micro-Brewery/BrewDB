@@ -289,7 +289,7 @@ fn run_compiled(text: &str, options: Options) -> Result<CompiledResult> {
     // The rows are read even where the table's statistics suffice, so it is the code that is tested.
     let options = Options { rows: true, ..options };
     let catalog_ref = &catalog;
-    let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+    let host = brew_physical_planner::scan_driver(&plan, &catalog_ref);
     let compiled = brew_engine::compile_plan(&plan, Some(&host), &cancel, options)
         .expect("the compiled engine takes it");
     let memory = Memory::unlimited();
@@ -382,7 +382,7 @@ fn a_guard_that_fails_in_a_body_sends_the_morsel_back_and_is_given_up_after_thre
     let (pool, memory, seams, session) =
         (Pool::default(), Memory::unlimited(), brew_common::seam::Settings::new(), Session::new());
     let catalog_ref = &catalog;
-    let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+    let host = brew_physical_planner::scan_driver(&plan, &catalog_ref);
     let under = Under {
         execution: brew_pipeline::Execution {
             query_id: 1,
@@ -597,7 +597,7 @@ fn both_backends_execute_rewritten_aggregates_when_the_summary_is_inapplicable()
         let vectorized = brew_exec_vectorized::build_physical(&plan, physical, ctx)?
             .collect(execution.cancel, execution.budget.pool)?;
         assert_eq!(rows(&vectorized), expected);
-        let driver = brew_exec_vectorized::scan_driver(&plan, &db);
+        let driver = brew_physical_planner::scan_driver(&plan, &db);
         for host in [driver, driver.with_physical_plan(physical)] {
             let compiled = compile_physical(
                 physical,
@@ -640,7 +640,7 @@ fn both_backends_use_the_same_rewritten_order_and_preserve_the_source_plan() -> 
             node.with_new_expressions(&roots, ctx)
         })?;
         let catalog_ref = &catalog;
-        let host = brew_exec_vectorized::scan_driver(&original, &catalog_ref);
+        let driver = brew_physical_planner::scan_driver(&original, &catalog_ref);
         let under = Under {
             execution: brew_pipeline::Execution {
                 query_id: 1,
@@ -649,10 +649,12 @@ fn both_backends_use_the_same_rewritten_order_and_preserve_the_source_plan() -> 
                 session: &session,
             },
             seams: &seams,
-            host: &host,
+            host: &driver,
         };
         for (candidate, reference, first) in [(&rewrite, &reordered, 1), (&physical, &original, 0)]
         {
+            let host = driver.with_physical_plan(candidate);
+            let under = Under { host: &host, ..under };
             let keys = match lower_physical(candidate, &original).expect("lower ordering") {
                 Rel::Sort { keys, .. } | Rel::TopN { keys, .. } => keys,
                 other => panic!("expected ordering, got {other:?}"),
@@ -823,7 +825,7 @@ fn arithmetic_the_statistics_bound_has_no_overflow_check_in_the_version_with_no_
     let catalog = catalog();
     let plan = Plan::parse(&text).expect("a well formed plan");
     let catalog_ref = &catalog;
-    let driver = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+    let driver = brew_physical_planner::scan_driver(&plan, &catalog_ref);
     let compiled =
         brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), Options::default())
             .expect("it is taken");
@@ -859,7 +861,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, ..Options::default() };
         let base_ref = &catalog;
-        let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
+        let base_driver = brew_physical_planner::scan_driver(&plan, &base_ref);
         let compiled = brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options)
             .expect("it is taken");
         // A price the statistics did not see when the code was made, whose charge is past what
@@ -884,7 +886,7 @@ fn a_morsel_past_the_ranges_the_code_was_made_for_runs_the_version_that_checks()
             Session::new(),
         );
         let catalog_ref = &catalog;
-        let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+        let host = brew_physical_planner::scan_driver(&plan, &catalog_ref);
         let under = Under {
             execution: brew_pipeline::Execution {
                 query_id: 1,
@@ -937,7 +939,7 @@ fn a_grouping_by_text_with_few_values_finds_its_rows_by_the_index_of_each_value(
     let plan = Plan::parse(&text).expect("a well formed plan");
     let dense = |options: Options| {
         let catalog_ref = &catalog;
-        let driver = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+        let driver = brew_physical_planner::scan_driver(&plan, &catalog_ref);
         let compiled = brew_engine::compile_plan(&plan, Some(&driver), &Cancel::new(), options)
             .expect("it is taken");
         let body = compiled.query().bodies[0].clone().expect("a pipeline");
@@ -960,7 +962,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
     for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
         let options = Options { tier, rows: true, fresh: true, morsel: 333, ..Options::default() };
         let base_ref = &catalog;
-        let base_driver = brew_exec_vectorized::scan_driver(&plan, &base_ref);
+        let base_driver = brew_physical_planner::scan_driver(&plan, &base_ref);
         let compiled = brew_engine::compile_plan(&plan, Some(&base_driver), &cancel, options)
             .expect("it is taken");
         let mut catalog = catalog.clone();
@@ -987,7 +989,7 @@ fn a_value_the_statistics_did_not_have_when_the_code_was_made_goes_through_the_h
             Session::new(),
         );
         let catalog_ref = &catalog;
-        let host = brew_exec_vectorized::scan_driver(&plan, &catalog_ref);
+        let host = brew_physical_planner::scan_driver(&plan, &catalog_ref);
         let under = Under {
             execution: brew_pipeline::Execution {
                 query_id: 1,

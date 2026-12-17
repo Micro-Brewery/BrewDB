@@ -45,21 +45,6 @@ impl<'a> Building<'a, '_> {
                 self.prepare_plan(physical, allow_terminal)
             }
             RootMode::Execute => self.prepare_physical(reference, allow_terminal),
-            RootMode::CompiledScan(operator) => {
-                let mut scan = operator
-                    .node
-                    .downcast_ref::<brew_physical_planner::TableScan>()
-                    .ok_or_else(|| Error::internal("compiled scan requires a TableScan"))?
-                    .clone();
-                if let Some(predicate) = scan.predicate.take() {
-                    self.pruning = predicate.bounds.tests;
-                    self.needles = predicate.bounds.needles;
-                }
-                let scan =
-                    brew_physical_planner::Operator { logical: reference, node: Arc::new(scan) };
-                let physical = PhysicalPlan::new(vec![scan], self.plan)?;
-                self.prepare_plan(&physical, false)
-            }
             RootMode::PruneFilter => {
                 let Some(logical::Filter { input, predicate }) =
                     self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
@@ -560,15 +545,12 @@ impl<'a> Building<'a, '_> {
         let below = match operator.node.inputs() {
             [] => None,
             [child] => {
-                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
-                    && let Some(keys) = top.logical_keys(self.plan)
-                {
-                    let input = physical.operators()[*child].logical_output();
+                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>() {
                     let cutoff = Cutoff::new();
                     self.cutoff = Some(Arc::clone(&cutoff));
                     let child = self.lower_physical_node(physical, *child);
                     self.cutoff = None;
-                    let _ = cutoff::arm(&cutoff, self.plan, input, keys);
+                    let _ = cutoff::arm_physical(&cutoff, self.plan, physical, top);
                     feedback = Some(cutoff);
                     Some(child?)
                 } else {

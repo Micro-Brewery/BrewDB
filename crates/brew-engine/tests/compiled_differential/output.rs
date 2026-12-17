@@ -120,7 +120,7 @@ fn execute(
     let session = Session::new();
     let consumer = Arc::new(Consumer { action, cancel: cancel.clone(), record: Mutex::default() });
     let result = if compiled {
-        let host = brew_exec_vectorized::scan_driver(&plan, &db);
+        let host = brew_physical_planner::scan_driver(&plan, &db);
         let query = brew_engine::compile_plan(&plan, Some(&host), &cancel, Options::default())
             .expect("this test requires actual compiled execution");
         let under = Under {
@@ -306,7 +306,7 @@ fn compiled_scan_uses_the_rewritten_predicate_for_pruning_and_evaluation() {
     let rewritten = physical
         .rewrite(&plan, &mut |node, context| node.with_new_expressions(&[replacement], context))
         .unwrap();
-    let host = brew_exec_vectorized::scan_driver(&plan, &db);
+    let host = brew_physical_planner::scan_driver(&plan, &db);
     let cancel = Cancel::new();
     let memory = Memory::unlimited();
     let pool = Pool::new(4);

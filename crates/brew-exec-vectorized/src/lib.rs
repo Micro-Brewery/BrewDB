@@ -1,15 +1,13 @@
 //! Vectorized execution backend lowering physical plans into executable `brew-pipeline` pipelines.
 //!
 //! Organized into domain subsystems:
-//! - `scan`: storage cursors, scan pruning and metadata fast paths.
-//! - `join`: storage-aware sibling traversal.
+//! - `scan`: aggregate results and system tables.
 //! - `build`: pipeline topology, scheduling and bindings for shared physical operators.
-//! - [`mod@scan_driver`]: [`VectorizedScanDriver`] implementing `brew_physical_planner::ScanDriver`.
+//! - [`mod@scan_driver`]: compatibility exports for the shared scan driver.
 
 #![forbid(unsafe_code)]
 
 mod build;
-mod join;
 mod query;
 mod scan;
 pub mod scan_driver;

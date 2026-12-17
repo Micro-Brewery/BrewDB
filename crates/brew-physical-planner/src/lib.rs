@@ -40,4 +40,6 @@ pub use plan::{
 pub use planner::{
     PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,
 };
-pub use scan_driver::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff};
+pub use scan_driver::{
+    ColumnStats, PhysicalScanDriver, ScanDriver, ScanHandoff, TopCutoff, scan_driver,
+};

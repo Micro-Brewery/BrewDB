@@ -83,7 +83,7 @@ impl Children {
 
 /// What the builder found, handed over whole.
 #[derive(Debug)]
-pub(crate) struct Walk {
+pub struct Walk {
     pub(crate) kind: JoinKind,
     /// The parent's key map, over the column the link was built against.
     pub(crate) keys: Arc<KeyMap>,
@@ -104,7 +104,8 @@ pub(crate) struct Walk {
 impl Walk {
     /// Whether `other` walks to the same siblings as this from the same rows, and both compare a
     /// column of the sibling with the row, so that the two run as one, see [`Siblings::also`].
-    pub(crate) fn fuses_with(&self, plan: &Plan, other: &Self) -> bool {
+    #[must_use]
+    pub fn fuses_with(&self, plan: &Plan, other: &Self) -> bool {
         let same = match (&self.children, &other.children) {
             (Children::Runs(one), Children::Runs(two)) => Arc::ptr_eq(one, two),
             (Children::Listed(one), Children::Listed(two)) => Arc::ptr_eq(one, two),
@@ -119,7 +120,7 @@ impl Walk {
 }
 
 #[derive(Debug)]
-pub(crate) struct Siblings {
+pub struct Siblings {
     kind: JoinKind,
     keys: Arc<KeyMap>,
     children: Children,
@@ -184,7 +185,7 @@ struct Also {
 }
 
 #[derive(Debug)]
-pub(crate) struct Walking {
+pub struct Walking {
     scratch: Vec<ExpressionState>,
     /// The keys of a chunk, when they read as one block of integers.
     keys: Vec<i64>,
@@ -234,7 +235,7 @@ impl Siblings {
     ///
     /// If a condition does not read as an expression over the pair, or if the key or a column a
     /// condition reads is not in the rows that arrive.
-    pub(crate) fn new(
+    pub fn new(
         plan: &Plan,
         walk: Walk,
         arriving: &BoundSchema,
@@ -319,7 +320,7 @@ impl Siblings {
     ///
     /// If either walk does not compare a column of the sibling with the row, or a condition does
     /// not read as an expression over the sibling.
-    pub(crate) fn also(mut self, plan: &Plan, walk: Walk, arriving: &BoundSchema) -> Result<Self> {
+    pub fn also(mut self, plan: &Plan, walk: Walk, arriving: &BoundSchema) -> Result<Self> {
         let refused = || Error::internal("a sibling walk fused with one that compares nothing");
         if !matches!(self.tests, Tests::Compared { .. }) || walk.tests.is_empty() {
             return Err(refused());
@@ -348,7 +349,7 @@ impl Siblings {
     }
 
     #[must_use]
-    pub(crate) fn in_session(mut self, session: &Session) -> Self {
+    pub fn in_session(mut self, session: &Session) -> Self {
         let all =
             |tests: Vec<ExpressionExecutor>| tests.into_iter().map(|test| test.in_session(session));
         self.tests = match self.tests {

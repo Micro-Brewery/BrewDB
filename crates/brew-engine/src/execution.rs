@@ -454,7 +454,7 @@ pub(crate) fn run_recorded(
         if !statistics.is_exact() {
             let compiling = Span::start();
             let host =
-                brew_exec_vectorized::scan_driver(plan, &tables).with_physical_plan(&physical);
+                brew_physical_planner::scan_driver(plan, &tables).with_physical_plan(&physical);
             let compiled = brew_exec_compiled::compile_physical(
                 &physical,
                 plan,
@@ -662,7 +662,7 @@ pub(crate) fn explain_codegen(
     let mut inner = plan.clone();
     inner.set_root(input);
     let tables = query_context.table_resolver(state);
-    let driver = brew_exec_vectorized::scan_driver(&inner, &tables);
+    let driver = brew_physical_planner::scan_driver(&inner, &tables);
     let text = match compile_plan(&inner, Some(&driver), &query_context.cancel, qc_options) {
         Ok(compiled) => compiled.explain(),
         Err(refusal) => format!("refused: {refusal}"),
