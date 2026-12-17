@@ -25,7 +25,7 @@
 //!
 //! Parse, bind, optimize, execute. The optimizer is one pass, which is column pruning, so a scan
 //! reads the columns something above it asks for and the plan is otherwise the shape the binder
-//! built it. The rest of `docs/specs/09-optimizer.md`'s sequence is M1 work. There are no transactions, and `brew-txn` is in the dependency list for the same
+//! built it. The rest of `docs/specs/history/09-optimizer.md`'s sequence is M1 work. There are no transactions, and `brew-txn` is in the dependency list for the same
 //! reason: the seam is where it will be and nothing goes through it yet.
 //!
 //! [`Database::create_table`] and [`Database::append`] are how rows get in without SQL, and they
@@ -170,7 +170,7 @@ pub mod heap {
 ///
 /// What a caller does with it is turn the optimizer off: `SET disabled_optimizers` takes DuckDB's
 /// comma separated spelling, and the whole list joined by commas is every rewrite off and the bound
-/// plan running as the binder produced it. `docs/specs/09-optimizer.md` section 9.1 makes that a gate
+/// plan running as the binder produced it. `docs/specs/history/09-optimizer.md` section 9.1 makes that a gate
 /// rather than a curiosity, because the unoptimized answer is the right answer by construction and
 /// any query that answers differently with the passes on is a pass that changed an answer. The
 /// corpus in `brewdb-testing` runs both ways and compares, and it needs the names to do it.
@@ -235,7 +235,7 @@ pub mod fallback {
 /// the two should not be one word apart at a call site.
 ///
 /// It is published from the facade rather than left in `brew-parser` for the reason in
-/// `docs/specs/13-ecosystem.md`: a program embedding brew depends on this crate and on nothing else, and
+/// `docs/specs/history/13-ecosystem.md`: a program embedding brew depends on this crate and on nothing else, and
 /// the compatibility harness is the closest thing this project has to one of those. A generator it
 /// could only reach by depending on an internal crate would be a generator that teaches us nothing
 /// about the boundary.

@@ -1,5 +1,7 @@
 # The graph layer
 
+> Historical design series. For the current implementation, see [relationship storage](../storage/08-indexes-and-relationships.md) and [join execution](../engine/08-join.md).
+
 Written 18 September 2026, against brewdb 0.3.33.
 
 This directory is the design for the part of brewdb that makes a join stop being a search. It is not a graph database bolted onto a SQL engine, and it does not add a query language. The thesis is narrower and, if it holds, larger: **an equi-join between two tables in a database is a function between two sets of row identifiers, that function is fixed until the data changes, and an engine that stores it does not have to recompute it on every query.** A hash join recomputes it. A graph engine stores it. Everything in these eleven documents follows from that sentence.

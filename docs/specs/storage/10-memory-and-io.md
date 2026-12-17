@@ -4,7 +4,7 @@
 
 Operator-retained state uses the shared `Memory` reservation mechanism where wired. Native pages and decoded representations use `PagePool`. Dictionaries, mappings, metadata, allocator overhead, OS page cache and result handles have their own lifetimes.
 
-Configured memory, accounted reservations and peak RSS are not interchangeable. There is no single LeanStore-style swizzled buffer manager accounting every allocation merely because the old storage proposal specified one. [Memory accounting](../../../crates/brew-common/src/memory.rs), [native cache](../../../crates/brew-native/src/lib.rs), [engine scheduler](../engine/10-scheduler.md)
+Configured memory, accounted reservations and peak RSS are not interchangeable. There is no single LeanStore-style swizzled buffer manager accounting every allocation merely because the old storage proposal specified one. [Memory accounting](../../../crates/brew-common/src/memory.rs), [native cache](../../../crates/brew-storage-cask/src/lib.rs), [engine scheduler](../engine/10-scheduler.md)
 
 ## 10.2 Native retention
 
@@ -16,7 +16,7 @@ An Arc-backed vector can avoid copying payload while retaining its whole page or
 
 Stripe preparation bounds the rows processed per unit of work, but concurrent stripes, code remaps, global dictionaries, statistics and output buffers contribute additional memory. The dictionary cap bounds one source of growth, not the entire load's RSS.
 
-After a stripe is prepared, releasing its original rows reduces queued memory. Moving encoded dictionary blocks to the file during loading avoids retaining a second complete payload. [Writer preparation](../../../crates/brew-native/src/prepare.rs), [write path](02-writing-and-checkpoint.md)
+After a stripe is prepared, releasing its original rows reduces queued memory. Moving encoded dictionary blocks to the file during loading avoids retaining a second complete payload. [Writer preparation](../../../crates/brew-storage-cask/src/prepare.rs), [write path](02-writing-and-checkpoint.md)
 
 ## 10.4 Local I/O interfaces
 

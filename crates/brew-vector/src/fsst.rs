@@ -7,7 +7,7 @@
 //!
 //! ## Why this and not a general compressor
 //!
-//! `docs/specs/06-compression.md` section 6.2 is blunt about it. FSST compresses text about 2x, which is
+//! `docs/specs/history/06-compression.md` section 6.2 is blunt about it. FSST compresses text about 2x, which is
 //! worse than what zstd does to the same bytes, and the ratio is not why it is here. Two other
 //! properties are.
 //!

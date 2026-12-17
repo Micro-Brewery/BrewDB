@@ -1,9 +1,8 @@
-use brew_common::LogicalType;
-use brew_common::Value;
+use brew_common::{LogicalType, Value};
 use brew_functions::common::FunctionRegistry;
 use brew_functions::scalar::register_all;
-use brew_vector::Vector;
-use brew_vector::{Data, Validity};
+use brew_vector::{Data, Validity, Vector};
+
 #[test]
 fn abs_preserves_constants_flat_selection_dictionary_nulls_and_errors() {
     let mut registry = FunctionRegistry::default();
@@ -27,20 +26,16 @@ fn abs_preserves_constants_flat_selection_dictionary_nulls_and_errors() {
             )
             .unwrap()
             .unwrap();
-        for input in [flat, dictionary, selected, constant] {
-            let result = bound.evaluate(&[&input], input.len()).unwrap();
-            for row in 0..input.len() {
-                let expected = match input.value_at(row) {
-                    Value::Integer(n) => Value::Integer(n.abs()),
-                    Value::BigInt(n) => Value::BigInt(n.abs()),
-                    v => v,
-                };
-                assert_eq!(result.value_at(row), expected);
-            }
-            if input.constant_value().is_some() {
-                assert!(result.constant_value().is_some())
-            }
-        }
+        let evaluate = |input: &Vector| bound.evaluate(&[input], input.len()).unwrap();
+        let values = |input: &Vector| evaluate(input).iter().collect::<Vec<_>>();
+        assert_eq!(values(&flat), [value(7), value(3), Value::Null]);
+        assert_eq!(values(&dictionary), [Value::Null, value(7), value(3), value(7)]);
+        assert_eq!(values(&selected), [value(3), value(7), Value::Null]);
+
+        let result = evaluate(&constant);
+        assert_eq!(result.len(), constant.len());
+        assert_eq!(result.constant_value(), Some(&value(7)));
+        assert!(result.none_null());
     }
     let input = Vector::flat(LogicalType::Integer, Data::Int32(vec![i32::MIN, -7].into()))
         .unwrap()

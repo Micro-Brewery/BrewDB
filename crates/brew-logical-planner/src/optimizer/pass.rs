@@ -1,6 +1,6 @@
 //! What a rewrite is, and what it is given besides the plan.
 //!
-//! `docs/specs/09-optimizer.md` section 9.1 asks for a fixed sequence of passes, each one toggleable by
+//! `docs/specs/history/09-optimizer.md` section 9.1 asks for a fixed sequence of passes, each one toggleable by
 //! name. The sequence is [`crate::optimizer::PASSES`] and the toggle is [`Context`]. Both of those need more
 //! than one pass to mean anything, which is why neither of them existed while column pruning was
 //! the only rewrite: a trait with one implementor is a description of that implementor and a

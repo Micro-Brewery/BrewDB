@@ -99,7 +99,7 @@ impl Pass for JoinElimination {
 /// Asked for again by [`crate::optimizer::nonulls`], which runs after this and can be the thing that makes a
 /// join eliminable: a `count(x)` it turns into a `count(*)` may have been the only reader of the
 /// parent side. Without the second look, the plan that comes out of one run of the sequence is one
-/// more run away from settling, and `docs/specs/09-optimizer.md` section 9.1 asks that it not be.
+/// more run away from settling, and `docs/specs/history/09-optimizer.md` section 9.1 asks that it not be.
 pub(crate) fn sweep(plan: &mut Plan, context: &Context) {
     if context.links().is_empty() || !context.allows(Rule::JoinElimination) {
         return;

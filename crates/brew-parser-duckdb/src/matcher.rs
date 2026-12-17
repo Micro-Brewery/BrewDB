@@ -27,7 +27,7 @@
 //! is why the guard tests the nullable bit before it tests the set. Both live in the node, so the
 //! guard and the work it guards read the same twenty four bytes.
 //!
-//! `docs/specs/20-the-grammar.md` sections 3, 5 and 6.
+//! `docs/specs/sql/20-the-grammar.md` sections 3, 5 and 6.
 
 use brew_common::{Error, Result};
 

@@ -1,7 +1,7 @@
 //! Bit packing in the FastLanes unified transposed layout.
 //!
 //! Packing N values of a fixed bit width into a dense buffer is the bottom of every integer
-//! encoding in `docs/specs/06-compression.md` section 6.2. FOR subtracts a base and packs. DELTA
+//! encoding in `docs/specs/history/06-compression.md` section 6.2. FOR subtracts a base and packs. DELTA
 //! differences and packs. DICT produces codes and packs them. So this is the one kernel that runs
 //! over more bytes than anything else in the system, and the layout it uses decides whether the
 //! decoder can be data parallel or has to walk a dependency chain.
@@ -43,7 +43,7 @@
 
 use brew_common::{Error, Result};
 
-/// How many values a packed unit holds. One vector, per `docs/specs/06-compression.md` section 6.2.
+/// How many values a packed unit holds. One vector, per `docs/specs/history/06-compression.md` section 6.2.
 pub const VALUES: usize = 1024;
 
 /// The interleaving order of the eight row groups. See the module documentation.

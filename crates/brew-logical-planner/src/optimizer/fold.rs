@@ -114,7 +114,7 @@ fn rewrite(plan: &mut Plan) {
 /// Only what changed, because a pool entry is appended rather than overwritten and a pass that
 /// rebuilt every slice would grow the arena by the size of the plan every time it ran. Running it
 /// twice has to be running it once, which is what the idempotence assertion in
-/// `docs/specs/09-optimizer.md` section 9.1 asks of every pass.
+/// `docs/specs/history/09-optimizer.md` section 9.1 asks of every pass.
 fn node_expressions(plan: &mut Plan, node: NodeRef, done: &mut Done) {
     {
         let matched_relation = plan.node(node);

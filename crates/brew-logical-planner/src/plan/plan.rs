@@ -1003,7 +1003,7 @@ impl Plan {
 
     /// Checks the plan invariant.
     ///
-    /// `docs/specs/09-optimizer.md` section 9.1 says every pass preserves an invariant that is checked in
+    /// `docs/specs/history/09-optimizer.md` section 9.1 says every pass preserves an invariant that is checked in
     /// debug builds, and this is that check. It is not a type checker and it does not know what
     /// any function returns. What it knows is what this crate can get wrong on its own: an index
     /// that points at nothing, an index that points forwards and could therefore be a cycle, a
@@ -1011,7 +1011,7 @@ impl Plan {
     /// is not boolean, a one-armed conjunction, and an aggregate somewhere an aggregate cannot be.
     ///
     /// Every one of those is a bug that produces a wrong answer or a hang rather than an error, and
-    /// `docs/specs/16-testing.md` section 16.9 is specifically about not shipping the first kind.
+    /// `docs/specs/testing/16-testing.md` section 16.9 is specifically about not shipping the first kind.
     ///
     /// # Errors
     ///

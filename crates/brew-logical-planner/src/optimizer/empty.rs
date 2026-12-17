@@ -3,7 +3,7 @@
 //! `WHERE false` is the query somebody writes to ask for nothing, and a plan that still has a scan
 //! under it answers nothing after reading the whole table. On ClickBench that is a hundred million
 //! rows off disk to produce an empty result, so this is a speed matter, but it is a correctness one
-//! first: `docs/specs/09-optimizer.md` asks that a query with an unsatisfiable predicate not touch the
+//! first: `docs/specs/history/09-optimizer.md` asks that a query with an unsatisfiable predicate not touch the
 //! storage it was written against, and a scan that runs is a scan that can report an error about a
 //! file the query was never going to read from.
 //!

@@ -302,7 +302,7 @@ impl Database {
 }
 
 impl Database {
-    /// The plan for a query, in the textual form `docs/specs/07-execution.md` describes, without running
+    /// The plan for a query, in the textual form `docs/specs/history/07-execution.md` describes, without running
     /// it.
     ///
     /// The same plan `EXPLAIN` prints, without the estimates and as a `String` rather than a result

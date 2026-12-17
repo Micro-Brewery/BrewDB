@@ -41,7 +41,7 @@
 //! Logical operators live in typed contiguous pools; expressions and lists live in flat vectors.
 //! They refer to each other by `u32`
 //! index, the same shape [`brew_parser::Ast`](https://docs.rs/brew-parser) uses. A plan is rewritten
-//! many times by `docs/specs/09-optimizer.md`'s fixed pass sequence, and a rewrite of a boxed tree is a
+//! many times by `docs/specs/history/09-optimizer.md`'s fixed pass sequence, and a rewrite of a boxed tree is a
 //! traversal that allocates at every node. It also makes a plan one owned value that clones with
 //! contiguous copies per operator type, which is what lets a pass be a pure function from plan to plan without that
 //! being expensive.

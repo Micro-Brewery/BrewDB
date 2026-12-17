@@ -43,7 +43,7 @@ pub(crate) fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> 
 /// Where the part of a file worth checking stops, which is the test module.
 ///
 /// A test is allowed to do the slow thing, because that is how a test says what the answer is and
-/// `docs/specs/16-testing.md` makes the slow path the oracle the fast path is checked against. A lint
+/// `docs/specs/testing/16-testing.md` makes the slow path the oracle the fast path is checked against. A lint
 /// that made the oracle illegal would be a lint that deleted the testing strategy.
 pub(crate) fn body_ends_at(lines: &[&str]) -> usize {
     lines.iter().position(|line| line.trim() == "#[cfg(test)]").unwrap_or(lines.len())

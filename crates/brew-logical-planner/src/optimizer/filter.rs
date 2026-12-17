@@ -2,7 +2,7 @@
 //!
 //! A filter above an operator reads every row the operator produced. The same filter below it reads
 //! every row the operator was going to be given, and the operator then does its work on fewer rows.
-//! That is the whole rule, and `docs/specs/09-optimizer.md` section 9.2 puts it first by value for the
+//! That is the whole rule, and `docs/specs/history/09-optimizer.md` section 9.2 puts it first by value for the
 //! same reason column pruning is first by size: the cheapest row is the one nothing above the scan
 //! ever sees.
 //!

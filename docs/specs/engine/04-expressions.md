@@ -22,7 +22,7 @@ Prepared predicates refine a selection and combine tests over the same input. Co
 
 ## 4.5 Predicate order
 
-The optimizer orders eligible filter conjuncts using selectivity and evaluation cost. The scan can apply native tests, graph-derived restrictions and prepared predicates at different points in a read. Runtime measurements also influence selected scan algorithms. [Conjunct ordering](../../../crates/brew-optimizer/src/reorder.rs), [scan predicates](../../../crates/brew-exec/src/source.rs), [adaptivity](12-adaptivity.md)
+The optimizer orders eligible filter conjuncts using selectivity and evaluation cost. The scan can apply native tests, graph-derived restrictions and prepared predicates at different points in a read. Runtime measurements also influence selected scan algorithms. [Conjunct ordering](../../../crates/brew-logical-planner/src/optimizer/reorder.rs), [scan predicates](../../../crates/brew-exec-vectorized/src/scan/source.rs), [adaptivity](12-adaptivity.md)
 
 ## 4.6 Fused arithmetic
 
@@ -30,7 +30,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 
 ## 4.7 Query compilation
 
-`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are physical-plan selection, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew-engine/src/adapters/query.rs), [compiler driver](../../../crates/brew-qc/src/lib.rs)
+`SET engine = 'compiled'` invokes the query compiler for supported plans. Its stages are translation of the shared physical plan, pipeline construction, QIR generation, lowering and execution through a runtime ABI. A refusal at the planning boundary returns execution to the vectorized engine. Exact native summary paths can answer before compilation is needed. [Engine selection](../../../crates/brew-engine/src/query.rs), [compiler driver](../../../crates/brew-exec-compiled/src/lib.rs)
 
 | `qc_tier` | Current behavior |
 | --- | --- |
@@ -39,7 +39,7 @@ The optimizer orders eligible filter conjuncts using selectivity and evaluation 
 | `clif` | Cranelift backend when built with `qc-clif`, with interpreter fallback |
 | `auto` | Available backend and input-size policy, with eligible promotion to Cranelift |
 
-Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-qc/src/tier.rs), [settings defaults](../../../crates/brew-engine/src/settings.rs), [compiler contracts](../compiler/00-README.md)
+Compilation is deferred until a pipeline starts. Compiled and interpreted functions share runtime state, allowing test-directed switching at morsel boundaries through `qc_switch`. The vectorized engine is the default session choice. [Tier policy](../../../crates/brew-exec-compiled/src/driver/tier.rs), [settings defaults](../../../crates/brew-engine/src/settings.rs), [original compiler design](../compiler/00-README.md)
 
 ## 4.8 Verification
 

@@ -1,6 +1,6 @@
 # The development loop
 
-This note records a historical four-size development ladder. Current PR validation uses the complete suites and settings in [AGENTS.md](../../../AGENTS.md); a smaller ladder does not replace those comparisons. See [current benchmark integration](../15-brewdb-bench.md#current-runner).
+This note records a historical four-size development ladder. Current PR validation uses the complete suites and settings in [AGENTS.md](../../../AGENTS.md); a smaller ladder does not replace those comparisons. See [current benchmark integration](../bench/15-brewdb-bench.md#current-runner).
 
 ## The command
 

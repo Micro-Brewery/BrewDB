@@ -5,7 +5,7 @@
 //! reading, and a tool counting what the grammar accepts all need answers before they have anywhere
 //! to run the statement, and none of them should have to depend on `brew-parser` to get them.
 //!
-//! That last part is the whole reason this module exists. `docs/specs/13-ecosystem.md` says a program
+//! That last part is the whole reason this module exists. `docs/specs/history/13-ecosystem.md` says a program
 //! embedding brew depends on this crate and nothing else, and `brewdb-testing` reaching into
 //! `brew-parser` for a tokenizer was the counterexample. Every reach it had is answered here.
 

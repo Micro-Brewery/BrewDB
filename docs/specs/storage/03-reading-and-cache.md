@@ -2,13 +2,13 @@
 
 ## 03.1 Opening
 
-Opening reads the fixed header and valid top-level catalog. Table directories are opened when their named table is requested. Fine-grained stripe indexes, dictionaries and optional structures have their own lazy access paths. [Catalog and reader](../../../crates/brew-native/src/lib.rs)
+Opening reads the fixed header and valid top-level catalog. Table directories are opened when their named table is requested. Fine-grained stripe indexes, dictionaries and optional structures have their own lazy access paths. [Catalog and reader](../../../crates/brew-storage-cask/src/lib.rs)
 
 Lazy table metadata does not mean zero per-table setup or zero directory parsing. Record metadata bytes and opening time separately from data reads when investigating the small-query floor.
 
 ## 03.2 Projected scans
 
-The executor supplies column positions for the scan's projection. Native reading visits those columns and eligible parts, retaining encoded forms where supported. A query that does not request an unrelated string column should not decode its payload simply because it exists in the schema. [Executor source](../../../crates/brew-exec/src/source.rs), [scan contract](../engine/05-scan.md)
+The executor supplies column positions for the scan's projection. Native reading visits those columns and eligible parts, retaining encoded forms where supported. A query that does not request an unrelated string column should not decode its payload simply because it exists in the schema. [Executor source](../../../crates/brew-exec-vectorized/src/scan/source.rs), [scan contract](../engine/05-scan.md)
 
 Zone maps and part ranges can eliminate impossible row ranges. Dictionary predicate evaluation, value-row postings, text sketches and runtime join restrictions can reduce work further. Every path must preserve a superset of qualifying rows until the exact predicate runs.
 
@@ -30,7 +30,7 @@ A stable dictionary flag is a semantic promise about code identity, not a hint t
 
 Native readers share a `PagePool` with a second-chance ring and per-reader shelves. Entries include raw pages, decoded parts and whole-column representations. Retained page ownership can outlive the immediate scan through vectors or dictionary handles.
 
-The pool has per-column retention floors, so its configured ring budget is not a hard bound on all reader memory. Second-chance eviction can require later passes after use bits are cleared. Weak reader references avoid keeping dead readers alive solely through the ring. [Pool implementation](../../../crates/brew-native/src/lib.rs)
+The pool has per-column retention floors, so its configured ring budget is not a hard bound on all reader memory. Second-chance eviction can require later passes after use bits are cleared. Weak reader references avoid keeping dead readers alive solely through the ring. [Pool implementation](../../../crates/brew-storage-cask/src/lib.rs)
 
 The shell can tell the pool that a statement is the last one. Retention then accounts for columns reread within that statement rather than retaining everything for a nonexistent later query. This is a concrete lifecycle hint, not a learned query preference.
 
@@ -38,7 +38,7 @@ The shell can tell the pool that a statement is the last one. Retention then acc
 
 A dictionary index and its payload blocks have separate integrity and loading boundaries. Outputting a few codes can read only the payload blocks needed for those values. A predicate over all dictionary values has different work and caching behavior.
 
-I/O and checksum failures from externally held bytes must reach the query boundary as errors. They must not become empty strings, nulls or false predicate results. [Vector string ownership](../../../crates/brew-vector/src/string.rs), [reader](../../../crates/brew-native/src/lib.rs)
+I/O and checksum failures from externally held bytes must reach the query boundary as errors. They must not become empty strings, nulls or false predicate results. [Vector string ownership](../../../crates/brew-vector/src/string.rs), [reader](../../../crates/brew-storage-cask/src/lib.rs)
 
 ## 03.7 Read modes and measurement
 

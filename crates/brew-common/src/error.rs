@@ -110,7 +110,7 @@ pub enum ErrorCode {
 impl ErrorCode {
     /// The prefix DuckDB puts on a message with this code.
     ///
-    /// Compatibility obligation from `docs/specs/12-duckdb-compat.md` section 12.5: a great many tests
+    /// Compatibility obligation from `docs/specs/history/12-duckdb-compat.md` section 12.5: a great many tests
     /// in the wild assert on the exact text of an error, so the prefix is DuckDB's spelling
     /// including the parts that look like typos. `Not implemented Error` really is capitalised
     /// that way upstream, and `INTERNAL Error` really is shouted.
@@ -165,7 +165,7 @@ impl ErrorCode {
 
     /// Whether an error with this code says something about the query rather than about us.
     ///
-    /// Used by the fuzzing harness in `docs/specs/16-testing.md` section 16.4, which treats a rejected
+    /// Used by the fuzzing harness in `docs/specs/testing/16-testing.md` section 16.4, which treats a rejected
     /// query as a normal outcome and an internal error as a finding.
     #[must_use]
     pub const fn is_user_error(self) -> bool {

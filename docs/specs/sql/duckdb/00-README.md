@@ -1,10 +1,12 @@
 # The SQL and DuckDB compatibility folder
 
+> Historical design series. For the current implementation, see [the front end](../../planner/01-the-front-end.md) and [the compatibility harness](../../testing/14-brewdb-compat.md#current-harness-integration).
+
 Written 14 September 2026, against brewdb at `e0f32d2`, brewdb-testing at `995f0e8`, and a DuckDB v2.0 alpha built at the same commit the grammar is vendored from, historical snapshot `cc7e7bac7f`. Every count in this folder was taken off that binary or out of that tree on that day, and every one of them says where it came from.
 
 ## Why this exists
 
-`docs/specs/10-sql-and-types.md` says what the SQL surface is. `docs/specs/12-duckdb-compat.md` says what compatible means across five surfaces. `docs/specs/14-brewdb-compat.md` says how a compatibility claim is earned. All three are right and none of them is a document you can implement from, because all three were written to say what the answer will be and none of them was written to say which hundred things to do next or in what order.
+`docs/specs/history/10-sql-and-types.md` says what the SQL surface is. `docs/specs/history/12-duckdb-compat.md` says what compatible means across five surfaces. `docs/specs/testing/14-brewdb-compat.md` says how a compatibility claim is earned. All three are right and none of them is a document you can implement from, because all three were written to say what the answer will be and none of them was written to say which hundred things to do next or in what order.
 
 This folder is the implementable version, and it exists now because the way the work is currently being done does not scale.
 
@@ -20,13 +22,13 @@ So the second query language is not a thing we bolt on later at the cost of the 
 
 100 percent DuckDB compatibility, at ten times the performance and a tenth of the memory. Three numbers, not one, and the third is the one nobody publishes.
 
-The first is what documents 01 through 08 and 11 are about. The other two are the project's four axes from `docs/specs/02-the-goal.md` and they would normally live in `docs/specs/15-brewdb-bench.md` and be measured at the end. They are in this folder too, in section 1.7 and section 9.7, for one reason: this project has already ordered a year of work by how many corpus records each feature would unlock, and `docs/specs/engine/00-README.md` exists because the result was a database that parses a great deal of SQL and executes all of it through a nested loop join. Doing that again with a better checklist would not be better.
+The first is what documents 01 through 08 and 11 are about. The other two are the project's four axes from `docs/specs/history/02-the-goal.md` and they would normally live in `docs/specs/bench/15-brewdb-bench.md` and be measured at the end. They are in this folder too, in section 1.7 and section 9.7, for one reason: this project has already ordered a year of work by how many corpus records each feature would unlock, and `docs/specs/engine/00-README.md` exists because the result was a database that parses a great deal of SQL and executes all of it through a nested loop join. Doing that again with a better checklist would not be better.
 
 So the harness records time, CPU seconds and peak resident set for both engines on every record it runs, and every feature that lands carries its three ratios. The benchmark suite is still where public numbers come from. This is the early warning that tells you which change did it, on the day it lands.
 
 ## What is in here
 
-`01-what-compatible-means.md` turns the five surfaces of `docs/specs/12-duckdb-compat.md` into four countable levels with a named denominator each, and states what is deliberately not counted.
+`01-what-compatible-means.md` turns the five surfaces of `docs/specs/history/12-duckdb-compat.md` into four countable levels with a named denominator each, and states what is deliberately not counted.
 
 `02-the-surface-and-the-gap.md` is the inventory. What the pinned binary has, what brewdb has, and the arithmetic between them, per function type, per data type, per statement, per setting and per introspection table. This is the document the plan in 12 is derived from.
 
@@ -66,6 +68,6 @@ If you have time for a third, read `04-the-dialect-seam.md`, because it is the o
 
 Counts off the pinned binary were taken by running the statement on server2 against `v2.0.0-dev84237`, `cc7e7bac7f`, on 14 September 2026, and the statement is given next to the count. Counts out of the brewdb tree name the file and, where it is a single fact rather than a whole file, the line. Numbers from the upstream corpus are from the brewdb-testing README at `995f0e8` and are labelled as that rather than as a fresh run.
 
-Where a claim about another system is quoted it names the project, the file or the document, and the date it was checked. Where a claim is an inference from those sources rather than something a source states, it says so in the sentence. The rule is the one `docs/specs/01-research-2026.md` sets and it is worth repeating here because this folder cites more outside work than any other in the tree.
+Where a claim about another system is quoted it names the project, the file or the document, and the date it was checked. Where a claim is an inference from those sources rather than something a source states, it says so in the sentence. The rule is the one `docs/specs/history/01-research-2026.md` sets and it is worth repeating here because this folder cites more outside work than any other in the tree.
 
-This folder does not repeat `docs/specs/10-sql-and-types.md` or `docs/specs/12-duckdb-compat.md`. It assumes both, cites both, and where it disagrees with either it says so in the text rather than quietly.
+This folder does not repeat `docs/specs/history/10-sql-and-types.md` or `docs/specs/history/12-duckdb-compat.md`. It assumes both, cites both, and where it disagrees with either it says so in the text rather than quietly.

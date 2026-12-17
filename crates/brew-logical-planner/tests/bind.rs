@@ -13,7 +13,8 @@ use brew_parser::statement::single_statement;
 use std::time::Instant;
 
 fn statement(sql: &str, catalog: &Catalog, session: &Session) -> brew_common::Result<Bound> {
-    let bind = BindContext::new(catalog, session);
+    let dialect = brew_parser_duckdb::DuckDbDialect::new();
+    let bind = BindContext::new(catalog, session).with_dialect(&dialect);
     let batch = bind.dialect().parse_statements_with_case(
         sql,
         brew_parser::dialect::ParseMode::Strict,

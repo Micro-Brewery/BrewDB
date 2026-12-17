@@ -8,7 +8,7 @@ The current vector width is 8,192 rows. Old references to 1,024-row chunks and 1
 
 ## 17.2 Encoded forms
 
-Native and vector paths can retain packed values, dictionary-derived forms, runs and selections. Eligible comparisons, grouping and aggregate kernels can avoid full expansion. This is implemented selectively, not a claim that every SQL operator accepts every encoding. [Scan](../engine/05-scan.md), [aggregation](../engine/07-aggregate.md), [kernels](../../../crates/brew-kernels/src/aggregate.rs)
+Native and vector paths can retain packed values, dictionary-derived forms, runs and selections. Eligible comparisons, grouping and aggregate kernels can avoid full expansion. This is implemented selectively, not a claim that every SQL operator accepts every encoding. [Scan](../engine/05-scan.md), [aggregation](../engine/07-aggregate.md), [kernels](../../../crates/brew-functions/src/aggregate/aggregate.rs)
 
 A dictionary-code path requires stable identity and equality semantics across all combined inputs. Local codes need reconciliation when dictionaries differ. Ordering on codes needs an order-preserving domain or an explicit mapping; equality support alone does not establish it.
 
@@ -18,17 +18,17 @@ When a form is unsupported, decode into the general path. Compare results, nulls
 
 ## 17.3 Prepared and fused expressions
 
-Prepared expressions retain setup and recipes so lookup or comparison work is not rebuilt per row. Fused paths cover eligible shapes while general evaluation remains available. These vectorized mechanisms are distinct from the compiled engine's QIR interpreter. [Expressions](../engine/04-expressions.md), [prepared](../../../crates/brew-exec/src/prepared.rs), [fusion](../../../crates/brew-exec/src/fused.rs)
+Prepared expressions retain setup and recipes so lookup or comparison work is not rebuilt per row. Fused paths cover eligible shapes while general evaluation remains available. These vectorized mechanisms are distinct from the compiled engine's QIR interpreter. [Expressions](../engine/04-expressions.md), [prepared](../../../crates/brew-expr/src/executor/program.rs), [fusion](../../../crates/brew-expr/src/executor/fused.rs)
 
 Generalize a specialization by its semantic shape and supported types, not by a benchmark query's identity. Preserve numeric widths, rounding, overflow and volatile evaluation requirements.
 
 ## 17.4 Compiled tiers
 
-The engine setting selects `vectorized` or `compiled`. The compiled route has `qc_tier` choices `auto`, `interp`, `clif` and `direct`. Direct requires x86-64; Cranelift requires its build feature. Auto chooses among available backends. Unsupported plan lowering returns to vectorized execution; backend-specific fallback also has its own coverage. [Settings](../../../crates/brew-engine/src/settings.rs), [tier admission](../../../crates/brew-qc/src/tier.rs)
+The engine setting selects `vectorized` or `compiled`. The compiled route has `qc_tier` choices `auto`, `interp`, `clif` and `direct`. Direct requires x86-64; Cranelift requires its build feature. Auto chooses among available backends. Unsupported plan lowering returns to vectorized execution; backend-specific fallback also has its own coverage. [Settings](../../../crates/brew-engine/src/settings.rs), [tier admission](../../../crates/brew-exec-compiled/src/driver/tier.rs)
 
 This replaces the September proposal that treated the single-pass backend as speculative and Cranelift as the only planned compiler. The compiled QIR interpreter, vectorized execution and fused vector kernels are separate paths, not interchangeable tier names.
 
-Morsel-boundary switching uses the compiled engine's state ABI and controls. Do not claim an always-on asynchronous promotion policy from the existence of a switching test mode. [Tier implementation](../../../crates/brew-qc/src/tier.rs), [compiler design](../compiler/00-README.md)
+Morsel-boundary switching uses the compiled engine's state ABI and controls. Do not claim an always-on asynchronous promotion policy from the existence of a switching test mode. [Tier implementation](../../../crates/brew-exec-compiled/src/driver/tier.rs), [compiler design](../compiler/00-README.md)
 
 ## 17.5 Runtime selection
 

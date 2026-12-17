@@ -156,7 +156,7 @@ pub(crate) fn memoized(grammar: &Path) -> Result<BTreeSet<String>, String> {
 /// reference because the word is in no class and so never blocks an identifier. A generator that
 /// took the lists as the authority on what a keyword is would reserve all 15 of them, and nothing
 /// would catch it except a user with a column called `prefix`. So a mask of zero is a real state
-/// and not a missing entry. `docs/specs/20-the-grammar.md` section 5.
+/// and not a missing entry. `docs/specs/sql/20-the-grammar.md` section 5.
 pub(crate) fn keyword_table(grammar: &Path) -> Result<Vec<(String, u8)>, String> {
     let mut table: BTreeMap<String, u8> = BTreeMap::new();
 

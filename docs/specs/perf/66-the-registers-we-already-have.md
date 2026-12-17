@@ -4,7 +4,7 @@ Every note before this one is a change to the engine. This one is a compiler fla
 
 Chasing q01's profile past the fold, `Prepared::run_step` was 9.2 percent of the query and its hot loops disassembled to `paddq`, `psubq`, `pmuludq` and `movdqu`, stepping four `i64` an iteration. Those are SSE2 instructions on 128 bit `xmm` registers. server2 is an AMD EPYC with AVX2. The 14.4 percent of the query sitting on a single `pmuludq` is a 64 bit multiply emulated out of 32 bit partial products, which is how LLVM lowers an `i64` multiply when it has nothing wider to use, and that multiply is q01's `l_extendedprice * (1 - l_discount) * (1 + l_tax)`.
 
-The whole engine was compiled for baseline x86-64, which is SSE2 and nothing after it. There was no `target-cpu` or `target-feature` anywhere: not in `.cargo/config.toml`, not in the workspace manifest, not in a crate manifest. `docs/specs/07-execution.md` section 7.3 asked for the opposite, runtime dispatch through `is_x86_feature_detected!` with AVX-512, AVX2, SSE4.2 and NEON behind it, and there were zero uses of that macro in the workspace. The section was specified and never built, and in the meantime nothing was using anything.
+The whole engine was compiled for baseline x86-64, which is SSE2 and nothing after it. There was no `target-cpu` or `target-feature` anywhere: not in `.cargo/config.toml`, not in the workspace manifest, not in a crate manifest. `docs/specs/history/07-execution.md` section 7.3 asked for the opposite, runtime dispatch through `is_x86_feature_detected!` with AVX-512, AVX2, SSE4.2 and NEON behind it, and there were zero uses of that macro in the workspace. The section was specified and never built, and in the meantime nothing was using anything.
 
 ## What it is worth
 
@@ -42,7 +42,7 @@ An earlier run of the same comparison included `target-cpu=native`, which lost t
 
 ## Why the baseline and not dispatch
 
-`docs/specs/19-open-questions.md` Q7 has the long version. The short version is that dispatch was the default answer when the prize was assumed to be a few kernels, and an indirect call per kernel is cheap against that. The prize turned out to be the arithmetic the whole engine is built out of, which no dispatch table reaches, because nobody is going to write two versions of every decimal multiply and every offset calculation in the tree. A raised baseline gets all of it with no call and no lost inlining.
+`docs/specs/history/19-open-questions.md` Q7 has the long version. The short version is that dispatch was the default answer when the prize was assumed to be a few kernels, and an indirect call per kernel is cheap against that. The prize turned out to be the arithmetic the whole engine is built out of, which no dispatch table reaches, because nobody is going to write two versions of every decimal multiply and every offset calculation in the tree. A raised baseline gets all of it with no call and no lost inlining.
 
 What it costs is a floor. `x86-64-v3` is AVX2, BMI2 and FMA, so Haswell on Intel and Zen on AMD, which is hardware from 2013 and 2017, and an older host gets an illegal instruction rather than a slow query. For something people link into their own programs that floor is part of the product, so it is written down where somebody installing will read it, in `README.md`, along with the `RUSTFLAGS` that gives the portable build back.
 

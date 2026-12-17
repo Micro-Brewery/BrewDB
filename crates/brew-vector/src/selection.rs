@@ -1,6 +1,6 @@
 //! Selection vectors.
 //!
-//! `docs/specs/07-execution.md` section 7.1: a filter produces a `u32` selection vector rather than
+//! `docs/specs/history/07-execution.md` section 7.1: a filter produces a `u32` selection vector rather than
 //! compacting. Compaction happens when a measured selectivity threshold is crossed and the
 //! downstream operator is one that benefits, and the threshold is per operator and measured rather
 //! than one global constant somebody picked.

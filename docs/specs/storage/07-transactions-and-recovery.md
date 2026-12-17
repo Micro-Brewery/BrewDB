@@ -34,21 +34,21 @@ Fresh-file rename publication and in-place generation append have different cras
 
 `brew-storage` has hot stripes, frozen stripes, delete vectors, undo and horizon/graveyard structures. Mutable-row visibility is governed by transaction timestamps and state, not by whether a row's bytes are already in a native page. [Stripe directory](../../../crates/brew-storage/src/stripes.rs), [hot rows](../../../crates/brew-storage/src/hot.rs), [undo](../../../crates/brew-storage/src/undo.rs)
 
-Delete vectors combine a checkpointed base representation with later entries. Native snapshots also persist gone and patched row information through catalog extensions. Any summary or index consumer must respect current visibility. [Delete vectors](../../../crates/brew-storage/src/deletes.rs), [native row overlays](../../../crates/brew-native/src/lib.rs)
+Delete vectors combine a checkpointed base representation with later entries. Native snapshots also persist gone and patched row information through catalog extensions. Any summary or index consumer must respect current visibility. [Delete vectors](../../../crates/brew-storage/src/deletes.rs), [native row overlays](../../../crates/brew-storage-cask/src/lib.rs)
 
-Freezing, thawing and hot-image codecs have their own ownership and persistence interfaces. Their existence does not establish that every conceptual background policy in earlier designs runs automatically for every table. [Freezer](../../../crates/brew-storage/src/freezer.rs), [hot images](../../../crates/brew-native/src/images.rs)
+Freezing, thawing and hot-image codecs have their own ownership and persistence interfaces. Their existence does not establish that every conceptual background policy in earlier designs runs automatically for every table. [Freezer](../../../crates/brew-storage/src/freezer.rs), [hot images](../../../crates/brew-storage-cask/src/images.rs)
 
 ## 07.5 Free extents and readers
 
 The native free list tracks runs no longer named by a new generation. Reuse waits until the older slot can no longer name them and in-process reader holds no longer cover them. Extents freed at generation g become candidates at g+2 or later subject to those holds.
 
-Catalog holds and per-table reader holds differ. Keeping a reader for an unchanged table should not pin every other table's superseded extents. Vectors, dictionary payloads and pages can retain the relevant table hold. [Free-space implementation](../../../crates/brew-native/src/free.rs)
+Catalog holds and per-table reader holds differ. Keeping a reader for an unchanged table should not pin every other table's superseded extents. Vectors, dictionary payloads and pages can retain the relevant table hold. [Free-space implementation](../../../crates/brew-storage-cask/src/free.rs)
 
 The hold mechanism does not track readers in another process. The implemented operating boundary is one process per database file, not unrestricted concurrent independent processes.
 
 ## 07.6 Compaction and VACUUM
 
-Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew-engine/src/adapters/persistence.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
+Space reuse, rewriting live rows, and truncating a file are different operations. Database VACUUM and checkpoint paths determine which is performed, which locks/readers are involved and which derived structures are rebuilt or invalidated. [Database integration](../../../crates/brew-engine/src/persistence.rs), [vacuum tests](../../../crates/brew/tests/vacuum.rs)
 
 A rewrite can alter ordinals or physical layout. Graph links, sorted projections and statistics must be valid for the resulting generation before reuse. An unused extent is not necessarily reclaimable while an old reader remains alive.
 

@@ -2,7 +2,7 @@
 //!
 //! A bound plan reads every column of every table it names, because the binder puts a scan's whole
 //! schema in the scan and lets the projection above it throw away what nobody asked for. That is the
-//! right thing for a binder to do and the wrong thing to run. `docs/specs/09-optimizer.md` section 9.2
+//! right thing for a binder to do and the wrong thing to run. `docs/specs/history/09-optimizer.md` section 9.2
 //! calls this pass the difference between 20 GB and 200 MB on ClickBench, and it means it literally:
 //! the file is 105 columns wide and the average query in that set names three of them.
 //!

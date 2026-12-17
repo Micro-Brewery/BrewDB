@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        `docs/specs/12-duckdb-compat.md` section 12.8 splits compatibility into four levels rather than one binary claim, and each level has its own published coverage. Saying which surface a gap is on decides which level it counts against and how urgent it is.
+        `docs/specs/history/12-duckdb-compat.md` section 12.8 splits compatibility into four levels rather than one binary claim, and each level has its own published coverage. Saying which surface a gap is on decides which level it counts against and how urgent it is.
 
         A missing function that nobody calls and a missing function in the top hundred by usage are the same size of code and very different sizes of problem, so section 12.2 weights the coverage by usage. If you hit this in real code, saying so is the most useful thing in the report.
   - type: dropdown

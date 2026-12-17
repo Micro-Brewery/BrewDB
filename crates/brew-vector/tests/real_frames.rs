@@ -20,7 +20,7 @@
 //! previous block's tree, the predefined sequence tables and tables written into the block, the
 //! repeat offset codes, a frame with a checksum and one without, and two frames in a row.
 //!
-//! `docs/specs/16-testing.md` calls this the other-writers idea, and at 2d it arrives for the codec before
+//! `docs/specs/testing/16-testing.md` calls this the other-writers idea, and at 2d it arrives for the codec before
 //! it arrives for the container.
 
 use brew_vector::compress::{Codec, zstd};

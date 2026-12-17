@@ -1,4 +1,4 @@
-# The nightly tier from docs/specs/16-testing.md section 16.7.
+# The nightly tier from docs/specs/testing/16-testing.md section 16.7.
 #
 # Everything here is too slow or too noisy to gate a merge, and all of it is the kind of check
 # that finds a problem days before a user would. At M0 the list is short, because most of what
@@ -110,7 +110,7 @@ jobs:
   # "100% compatible with DuckDB" is a claim about a moving target, and the difference between a
   # maintained property and a sentence that was true once is whether something notices when the
   # target moves. This is that something. It refetches the grammar at the ref VENDOR records and
-  # opens an issue if the bytes changed. See docs/specs/20-the-grammar.md section 9 for what to do with
+  # opens an issue if the bytes changed. See docs/specs/sql/20-the-grammar.md section 9 for what to do with
   # the issue, which is mostly reading a diff.
   grammar-upstream:
     name: upstream grammar
@@ -165,12 +165,12 @@ jobs:
             --label area/parser --label kind/compat --label priority/p2 \
             --body "DuckDB's PEG grammar changed at \`$REF\`, now \`$COMMIT\`.
 
-          Run \`cargo xtask vendor-grammar\` locally and read \`git diff crates/brew-parser/grammar\`. That diff is the complete syntactic change in the release. Then \`cargo xtask gen-grammar\` and the differential parse harness, which is the procedure in \`docs/specs/20-the-grammar.md\` section 9.
+          Run \`cargo xtask vendor-grammar\` locally and read \`git diff crates/brew-parser/grammar\`. That diff is the complete syntactic change in the release. Then \`cargo xtask gen-grammar\` and the differential parse harness, which is the procedure in \`docs/specs/sql/20-the-grammar.md\` section 9.
 
           New rules with no transformer case get a refusal naming the rule and an issue each. They must never come back as a syntax error."
 
   # Named so the gap is visible rather than implicit. Each of these turns into a real job at the
-  # milestone that makes it possible, per docs/specs/16-testing.md section 16.7.
+  # milestone that makes it possible, per docs/specs/testing/16-testing.md section 16.7.
   planned:
     name: what belongs here and does not exist yet
     runs-on: ubuntu-24.04

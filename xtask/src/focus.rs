@@ -391,7 +391,8 @@ mod tests {
 
     #[test]
     fn a_handed_over_diff_of_only_prose_compiles_nothing() {
-        let focus = from_paths(&root(), "abc123".into(), vec!["docs/specs/07-execution.md".into()]);
+        let focus =
+            from_paths(&root(), "abc123".into(), vec!["docs/specs/history/07-execution.md".into()]);
         assert!(focus.no_code(), "{:?}", focus.crates);
         assert!(focus.prose);
     }

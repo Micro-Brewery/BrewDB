@@ -10,7 +10,7 @@ The pinned binary answers `SELECT * FROM duckdb_functions()` with 3245 rows carr
 
 That is one program. It answers, in one run, the question a day of hand measurement answers for one function, and it answers it for all 3245 rows including the ones nobody would think to check. The boundary sets are the only judgement in it: for `INTEGER` the minimum, the maximum, zero, one, minus one; for `VARCHAR` the empty string, one containing a null byte, one that is not valid UTF-8, a long one, one with combining characters; for `DOUBLE` zero, negative zero, infinity, negative infinity, NaN, the subnormal boundary; for `DECIMAL` the width and scale extremes; for `TIMESTAMP` the epoch, the infinities DuckDB supports, and the leap day.
 
-`docs/specs/14-brewdb-compat.md` section 14.4 already describes this. It has not been built. It is the single highest value item in this folder and document 12 puts it in the first batch.
+`docs/specs/testing/14-brewdb-compat.md` section 14.4 already describes this. It has not been built. It is the single highest value item in this folder and document 12 puts it in the first batch.
 
 It also produces the thing section 1.2 needs, which is a function level pass or fail that can go down. A function counts as implemented while its row in this run is clean, and the day a boundary value disagrees it stops counting, automatically, without anybody deciding.
 

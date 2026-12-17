@@ -12,7 +12,7 @@ The existing loops and tests move into brew-functions-common. Vectorized express
 
 No row loop adds a registry lookup, trait object, column flatten or new instance state. The private JSON extension trait uses static dispatch over the existing document representation. The unchanged-token audit covers nine migrated modules and 170 existing tests; the JSON/VARIANT audit retains all 129 function bodies. Default release builds do not enable test-counters; that feature preserves the existing thread-local counters for dependent unit tests.
 
-The implemented ownership and dependency boundary is specified in [shared function computation](../23-common-computation.md).
+The implemented ownership and dependency boundary is specified in [shared function computation](../functions/23-common-computation.md).
 
 ## Measurement
 

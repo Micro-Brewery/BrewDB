@@ -2,7 +2,7 @@
 
 ## The problem
 
-Moving execution preparation into the [physical operators](../32-physical-operator-contract.md) changes code shared by many plans. TPC-H can use graph sections for some joins and reductions. A single measurement with one setting could miss a change to the other path. In the first full comparison, ClickBench `7.sql` with graph sections off took 7.9645 ms versus 7.053 ms on main. The second comparison reversed that result.
+Moving execution preparation into the [physical operators](../operators/32-physical-operator-contract.md) changes code shared by many plans. TPC-H can use graph sections for some joins and reductions. A single measurement with one setting could miss a change to the other path. In the first full comparison, ClickBench `7.sql` with graph sections off took 7.9645 ms versus 7.053 ms on main. The second comparison reversed that result.
 
 ## Reproduction
 

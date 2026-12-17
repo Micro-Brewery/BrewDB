@@ -48,7 +48,7 @@ The rest of the field agrees on where the line goes. Calcite validates and lower
 
 **A session.** There is no `now()`, no `current_date`, no `current_timestamp`, no session time zone and no `current_setting()`. That is why the one argument form of `age` could not be shipped with the two argument form. It blocks a family rather than a function: every `current_*` name in the 62 PostgreSQL shims, the time zone half of the 84 date and time names, and the `TIMESTAMPTZ` casts.
 
-**Error recovery.** A PEG parse stops at the first failure, which `docs/specs/20-the-grammar.md` section 20.11 already says. That is fine for a database and not fine for the autocomplete extension, which is one of the six loaded by default.
+**Error recovery.** A PEG parse stops at the first failure, which `docs/specs/sql/20-the-grammar.md` section 20.11 already says. That is fine for a database and not fine for the autocomplete extension, which is one of the six loaded by default.
 
 **A statement that is more than one statement.** `crates/brew-bind/src/statement.rs` line 158 refuses a script of more than one statement. The corpus is full of them and the harness works around it today.
 

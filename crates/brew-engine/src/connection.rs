@@ -194,7 +194,7 @@ impl Connection {
         shared.execute(sql, &token).map_err(|error| shared.process_error(error))
     }
 
-    /// The plan for a query, in the textual form `docs/specs/07-execution.md` describes, without running
+    /// The plan for a query, in the textual form `docs/specs/history/07-execution.md` describes, without running
     /// it.
     ///
     /// # Errors

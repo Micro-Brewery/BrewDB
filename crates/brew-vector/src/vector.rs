@@ -1,6 +1,6 @@
 //! The vector itself.
 //!
-//! `docs/specs/07-execution.md` section 7.1 calls this the widest interface in the system, says every
+//! `docs/specs/history/07-execution.md` section 7.1 calls this the widest interface in the system, says every
 //! operator depends on it, and says changing it after twenty operators exist is expensive. So it
 //! is written before the first operator rather than after the fifth.
 //!
@@ -2065,7 +2065,7 @@ impl Vector {
     ///
     /// The table is trained on every row rather than on a sample. A vector is at most 1024 rows, so
     /// the sample would be most of the column anyway, and the systematic sampling
-    /// `docs/specs/06-compression.md` section 6.3 asks for is a decision about a page and belongs to
+    /// `docs/specs/history/06-compression.md` section 6.3 asks for is a decision about a page and belongs to
     /// whoever is holding one.
     ///
     /// It declines unless the codes are at most half the bytes the strings are. FSST gets about that
@@ -4076,7 +4076,7 @@ impl Vector {
     /// The values at the given positions, copied, in a form that does not point back at this vector.
     ///
     /// This is the copying counterpart to [`Self::dictionary`], and the two are the two halves of
-    /// the decision `docs/specs/07-execution.md` section 7.1 describes. Which half is right is measured
+    /// the decision `docs/specs/history/07-execution.md` section 7.1 describes. Which half is right is measured
     /// rather than argued, and [`Chunk::compact`](crate::Chunk::compact) is where the measurement
     /// is written down.
     ///
@@ -8897,7 +8897,7 @@ mod tests {
 
     #[test]
     fn every_form_flattens_to_the_same_values_it_reads_out() {
-        // This is the shape of the equivalence testing in docs/specs/16-testing.md section 16.2, in
+        // This is the shape of the equivalence testing in docs/specs/testing/16-testing.md section 16.2, in
         // miniature and long before there is an encoded kernel to point it at. A form that reads
         // out one way and flattens another is the exact bug that testing exists to catch.
         let mut column = StringColumn::new();

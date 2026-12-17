@@ -9,7 +9,7 @@
 //! That matters more than the word in the query suggests. An inner join may be reordered with the
 //! joins around it and an outer join may not, a predicate may be pushed into either side of an inner
 //! join and only into the kept side of an outer one, and a `WHERE` clause that names a column of the
-//! other side is a thing people write without meaning anything by it. `docs/specs/09-optimizer.md` section
+//! other side is a thing people write without meaning anything by it. `docs/specs/history/09-optimizer.md` section
 //! 9.3 asks for the rewrite and this is the analysis under it.
 //!
 //! # What a padded row looks like

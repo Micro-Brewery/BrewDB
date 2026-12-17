@@ -1,7 +1,7 @@
 # The rules whose bodies the matcher does not walk, extracted from the generated block
 # in src/parser/peg/compiled_grammar.cpp. Three tab separated fields: the rule, the
 # matcher class, and its suggestion or operator mode. See
-# docs/specs/20-the-grammar.md section 3.
+# docs/specs/sql/20-the-grammar.md section 3.
 Identifier	IdentifierMatcher	SUGGEST_VARIABLE
 ReservedIdentifier	ReservedIdentifierMatcher	SUGGEST_VARIABLE
 BareColLabel	IdentifierMatcher	SUGGEST_BARE_LABEL

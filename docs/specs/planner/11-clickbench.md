@@ -21,13 +21,13 @@ TPC-H, JOB, CEB and TPC-DS exercise different combinations of join order, correl
 | Grouped DISTINCT | Specialized sets, exchanges or rewrite | State, duplicate semantics and merge work |
 | String predicates and functions | Prepared expressions and eligible kernels | Calls, decoded bytes and actual form |
 
-The source implementation determines coverage for each shape. No table here promises that every spelling or expression gets the specialized path. [Pruning](../../../crates/brew-optimizer/src/columns.rs), [builder](../../../crates/brew-exec/src/build.rs), [aggregation](../engine/07-aggregate.md), [expressions](../engine/04-expressions.md)
+The source implementation determines coverage for each shape. No table here promises that every spelling or expression gets the specialized path. [Pruning](../../../crates/brew-logical-planner/src/optimizer/columns.rs), [builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs), [aggregation](../engine/07-aggregate.md), [expressions](../engine/04-expressions.md)
 
 ## 11.3 Reproducing a claim
 
 Use the querybrew workload files and resolved runner configuration rather than a rewritten query that removes casts, functions or ordering. Record native or external input, loaded revision, row count, schema, ordering, statistics and query settings.
 
-The current wrappers run all 43 ClickBench queries and all 22 TPC-H SF10 queries. Workload counts are runner coverage, not a claim that all data is installed or that this documentation change reran them. [Current runner](../15-brewdb-bench.md#current-runner)
+The current wrappers run all 43 ClickBench queries and all 22 TPC-H SF10 queries. Workload counts are runner coverage, not a claim that all data is installed or that this documentation change reran them. [Current runner](../bench/15-brewdb-bench.md#current-runner)
 
 Historical official-result totals, September compatibility percentages and expected per-pass speedups are not current brewdb measurements. Dated investigations keep their own revisions and artifacts under [perf](../perf/README.md).
 

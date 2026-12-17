@@ -1,6 +1,6 @@
 # What compatible means, in numbers
 
-`docs/specs/12-duckdb-compat.md` names five surfaces and four levels. `brewdb-testing levels` prints the four levels and says none of them has been measured yet, which is true and is the thing this folder is written to end. This document gives each level a denominator that a machine can count, so that the sentence "we are at 41 percent of level two" has exactly one meaning.
+`docs/specs/history/12-duckdb-compat.md` names five surfaces and four levels. `brewdb-testing levels` prints the four levels and says none of them has been measured yet, which is true and is the thing this folder is written to end. This document gives each level a denominator that a machine can count, so that the sentence "we are at 41 percent of level two" has exactly one meaning.
 
 ## 1.1 The four levels and their denominators
 
@@ -10,17 +10,17 @@
 
 The first is **statement coverage**, over the 36 alternatives of the `Statement` rule in `crates/brew-parser/grammar/statements/common.gram`. That is the cheapest number to move and the least meaningful on its own, since `SELECT` is one of the 36 and is most of the work.
 
-The second is **function coverage**, weighted. The denominator is the 1159 distinct names in `duckdb_functions()` on the pinned binary, weighted by how often each appears in the real query corpus, per the rule in `docs/specs/10-sql-and-types.md` section 10.7. The unweighted number is published next to it because the weighted one flatters us and a single number that only flatters is not a measurement.
+The second is **function coverage**, weighted. The denominator is the 1159 distinct names in `duckdb_functions()` on the pinned binary, weighted by how often each appears in the real query corpus, per the rule in `docs/specs/history/10-sql-and-types.md` section 10.7. The unweighted number is published next to it because the weighted one flatters us and a single number that only flatters is not a measurement.
 
 The third is **corpus pass rate**, over DuckDB's own `sqllogictest` files. At `995f0e8` that is 4096 files, 13868 records passed and 50925 failed, 21.4 percent of what was attempted, with 14314 skipped of which 13392 the file turned off itself. The skip count matters as much as the pass rate, because a corpus where a third of the records never ran is a corpus that can go up without anything improving.
 
-**Level three, API.** The C API, struct layouts, entry points and lifetimes. Counted against DuckDB's versioned ABI description rather than against a guess, per `docs/specs/14-brewdb-compat.md` section 14.6. Out of scope here.
+**Level three, API.** The C API, struct layouts, entry points and lifetimes. Counted against DuckDB's versioned ABI description rather than against a guess, per `docs/specs/testing/14-brewdb-compat.md` section 14.6. Out of scope here.
 
 **Level four, ecosystem.** Extensions load and their own tests pass. The pinned binary lists 31 rows in `duckdb_extensions()`, of which 6 are installed and loaded in a default build: autocomplete, core_functions, icu, json, parquet and shell. That 6 is the honest near term denominator and the 31 is the long one. Out of scope here except where an extension defines part of the SQL surface, which `core_functions` and `json` both do.
 
 ## 1.2 The rule that makes the number mean something
 
-`docs/specs/10-sql-and-types.md` section 10.7 says a function that is implemented but differs from DuckDB on any tested input counts as not implemented. Keep it, and read it strictly: `age` counts as implemented only while the differential over its generated inputs is empty, and it goes back to not implemented the day one input disagrees. The number is allowed to go down. A coverage number that can only go up is a count of pull requests wearing a percentage sign.
+`docs/specs/history/10-sql-and-types.md` section 10.7 says a function that is implemented but differs from DuckDB on any tested input counts as not implemented. Keep it, and read it strictly: `age` counts as implemented only while the differential over its generated inputs is empty, and it goes back to not implemented the day one input disagrees. The number is allowed to go down. A coverage number that can only go up is a count of pull requests wearing a percentage sign.
 
 The same rule applies per level. A statement counts as supported when every form of it in the corpus either works or fails the same way DuckDB fails, not when the parser stops refusing it.
 
@@ -40,7 +40,7 @@ A statement that errors on DuckDB must error on brewdb. brewdb-testing splits an
 
 **Performance, as a pass condition.** A statement that returns the right rows fifty times slower is still a correctness pass. It is not a milestone pass, and section 1.7 is how that distinction is kept without letting either number hide the other.
 
-**DuckDB's bugs, as bugs.** Where DuckDB is wrong, matching it is what this suite rewards, because a user migrating depends on the behaviour they have. Where we know DuckDB is wrong we record it as a known difference with a note, and we still match it. Correctness as distinct from compatibility is `docs/specs/16-testing.md`.
+**DuckDB's bugs, as bugs.** Where DuckDB is wrong, matching it is what this suite rewards, because a user migrating depends on the behaviour they have. Where we know DuckDB is wrong we record it as a known difference with a note, and we still match it. Correctness as distinct from compatibility is `docs/specs/testing/16-testing.md`.
 
 A difference that turns out to be an upstream bug is still worth the work of reproducing, because a known difference with no reproduction is a rumour in the same way an unprovenanced number is. It gets reduced by the same reducer as everything else, written up with the statement, the two answers and the pinned commit, and filed in our own fork at `the DuckDB reference implementation`. Not upstream. We are reimplementing their engine and reading their tests, and a stream of bug reports from that position is not a contribution anybody asked for. The fork is where they are recorded, and if one of them ever matters enough to report it is a deliberate decision rather than a side effect of running a harness.
 
@@ -58,13 +58,13 @@ Answering those three correctly is level two work, not a future feature, and it 
 
 ## 1.7 The resource axis, recorded here and gated per milestone
 
-The project goal is 100 percent compatibility at ten times the speed and a tenth of the memory. Two of those three numbers are not compatibility numbers, and the temptation is to leave them to `docs/specs/15-brewdb-bench.md` and find out at the end that the feature we shipped to close a corpus gap is the feature that made the engine slow. That has a name in this project already: `docs/specs/engine/00-README.md` exists because the M2 work was ordered by how many records each missing feature would unlock, and the result was a database that parses a great deal of SQL and executes all of it through a nested loop join.
+The project goal is 100 percent compatibility at ten times the speed and a tenth of the memory. Two of those three numbers are not compatibility numbers, and the temptation is to leave them to `docs/specs/bench/15-brewdb-bench.md` and find out at the end that the feature we shipped to close a corpus gap is the feature that made the engine slow. That has a name in this project already: `docs/specs/engine/00-README.md` exists because the M2 work was ordered by how many records each missing feature would unlock, and the result was a database that parses a great deal of SQL and executes all of it through a nested loop join.
 
 So the harness records the resource numbers itself, on the same run, for both engines, on every record it executes. Wall clock, CPU seconds, and peak resident set, per statement, per engine, from the same child process isolation the harness already has. That costs almost nothing because both engines are already being run on every record, which is the whole point of doing it here rather than in a second suite.
 
 What it is not: a pass condition. A record passes on the answer. A slow right answer is a pass, because the alternative is a harness where a correctness regression and a performance regression are the same red mark and neither gets diagnosed.
 
-What it is: three ratios published beside the correctness numbers, per record, per feature, and per milestone. Time ratio, CPU ratio and peak memory ratio, each as brewdb over DuckDB, each reported as a median over at least five runs with the interquartile range, never a minimum, per the ten reporting rules in `docs/specs/15-brewdb-bench.md` section 15.1. The goal is 0.1 or better on all three. The milestone gate is weaker than the goal and is stated per milestone, because a feature landing at parity is progress and a feature landing at ten times slower than DuckDB is a design that has to be looked at now rather than after five more land on top of it.
+What it is: three ratios published beside the correctness numbers, per record, per feature, and per milestone. Time ratio, CPU ratio and peak memory ratio, each as brewdb over DuckDB, each reported as a median over at least five runs with the interquartile range, never a minimum, per the ten reporting rules in `docs/specs/bench/15-brewdb-bench.md` section 15.1. The goal is 0.1 or better on all three. The milestone gate is weaker than the goal and is stated per milestone, because a feature landing at parity is progress and a feature landing at ten times slower than DuckDB is a design that has to be looked at now rather than after five more land on top of it.
 
 The per record granularity is what makes this worth doing. A benchmark suite tells you the engine got slower. A per record resource table tells you which of the 4096 files got slower and therefore which change did it, which is the same argument section 9.6 makes for the pass bisector and the same argument section 9.5 makes for the reducer. The instrument is only useful if it points at something.
 

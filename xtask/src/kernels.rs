@@ -45,7 +45,7 @@
 //!
 //! # What this is not
 //!
-//! It is not `querybrew`, and rule ten from `docs/specs/15-brewdb-bench.md` is printed under every
+//! It is not `querybrew`, and rule ten from `docs/specs/bench/15-brewdb-bench.md` is printed under every
 //! run of it for that reason. A kernel number is an explanation of a query number. On its own it is
 //! a fact about a loop.
 

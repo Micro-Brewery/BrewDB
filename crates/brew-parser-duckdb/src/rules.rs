@@ -14,7 +14,7 @@
 //! what the parser accepts, which is what makes it safe to put in front of a dialect we are
 //! copying rather than defining.
 //!
-//! `docs/specs/20-the-grammar.md` sections 3 and 5.
+//! `docs/specs/sql/20-the-grammar.md` sections 3 and 5.
 
 use crate::token::{Kind, NOT_A_KEYWORD, Token};
 

@@ -1,7 +1,7 @@
 //! Counting distinct values, and deciding whether two columns are related, without holding either
 //! column in memory.
 //!
-//! Every decision in `docs/specs/06-compression.md` section 6.4 and 6.5 starts with a question about a
+//! Every decision in `docs/specs/history/06-compression.md` section 6.4 and 6.5 starts with a question about a
 //! column that is too big to answer exactly. Is this column worth a dictionary, which is a distinct
 //! count. Do these two columns come from the same universe, which is an overlap between two value
 //! sets. Is this column determined by that one, which is whether the pairs have as many distinct

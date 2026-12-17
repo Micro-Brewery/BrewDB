@@ -24,7 +24,7 @@ The mask's fixed position allows binding more aggregate calls without moving exi
 
 The relation is a pipeline breaker, carries no row IDs, and proves no ordinary aggregate uniqueness or input order. Existing ordinary `Aggregate` rewrites do not match it. Input-column pruning reads its keys, aggregate arguments and filters; the mask reads no child column. Expression visitors and physical rewrites retain separate group and aggregate scopes. Physical execution uses the authoritative rewritten expression roots rather than stale arena-list references.
 
-Implementation: [logical operator](../../../crates/brew-logical-planner/src/operators/grouping_sets.rs), [physical operator](../../../crates/brew-physical-planner/src/operators/grouping_sets.rs), [physical planning](../../../crates/brew-physical-planner/src/planner/plan_aggregate.rs).
+Implementation: [logical operator](../../../crates/brew-logical-planner/src/operators/grouping_sets.rs), [physical operator](../../../crates/brew-physical-planner/src/operators/grouping_sets/mod.rs), [physical planning](../../../crates/brew-physical-planner/src/planner/plan_aggregate.rs).
 
 ## Vector execution
 
@@ -36,7 +36,7 @@ Cancellation is checked before evaluating a batch and between sets, combining st
 
 The compiled backend declines this physical family during preparation. `engine='compiled'` uses the existing vectorized fallback and refusal log. This is not native compiled grouping-set execution.
 
-Implementation: [grouping-set sink/source](../../../crates/brew-exec-vectorized/src/aggregate/grouping_sets.rs), [shared aggregate kernel](../../../crates/brew-exec-vectorized/src/aggregate/group.rs), [pipeline lowering](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs).
+Implementation: [grouping-set sink/source](../../../crates/brew-physical-planner/src/operators/grouping_sets/state.rs), [shared aggregate kernel](../../../crates/brew-physical-planner/src/operators/aggregate/sink.rs), [pipeline lowering](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs).
 
 For grouping sets containing both the full grouping key and subtotals, the pre-grouping optimizer can aggregate signed integer sums by the full key first. The lower aggregate exports its exact sum state. The upper grouping sets combine those states and a projection finalizes each sum. The 128-bit accumulator holds the sum of up to 2^64-1 signed 64-bit values. DISTINCT, aggregate filters and floating sums keep their original aggregation path. `SET explain_output=OPTIMIZED_ONLY` exposes the resulting logical operators and aggregate calls.
 

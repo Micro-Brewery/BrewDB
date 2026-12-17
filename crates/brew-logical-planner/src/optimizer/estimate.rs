@@ -1,6 +1,6 @@
 //! How many rows a node produces, guessed.
 //!
-//! `docs/specs/09-optimizer.md` section 9.3 puts cardinality estimation under join ordering, and join
+//! `docs/specs/history/09-optimizer.md` section 9.3 puts cardinality estimation under join ordering, and join
 //! ordering is not here yet. This arrives before it because two smaller things need it first: the
 //! build side flag on [`crate::plan::Join`], which is a choice between two numbers, and `EXPLAIN`, which
 //! has to print something next to each operator. Both of those want the same function and neither
@@ -31,7 +31,7 @@
 //! What is missing is every part of estimation that needs data rather than shape. There are no
 //! column histograms, no distinct counts, no correlation between predicates, and no sample. A
 //! filter on a primary key and a filter on a boolean get the same selectivity here. That is the
-//! part `docs/specs/09-optimizer.md` section 9.3 actually specifies and it needs the facts that
+//! part `docs/specs/history/09-optimizer.md` section 9.3 actually specifies and it needs the facts that
 //! M3's storage layer collects, so it waits for them.
 
 use crate::plan as logical;

@@ -3,7 +3,7 @@
 //! This is a parser for the meta-language, not for SQL. The dialect is small and it is fully
 //! inventoried: 1,087 rule arrows across forty files, ordered choice, sequence, the three
 //! postfix operators, grouping, two parameterized rules, one negative lookahead, two captures,
-//! nine character classes and nothing else. `docs/specs/20-the-grammar.md` section 2 has the survey
+//! nine character classes and nothing else. `docs/specs/sql/20-the-grammar.md` section 2 has the survey
 //! and the counts, and the tests at the bottom of this file are that survey turned into
 //! assertions, so a bump that introduces a construct we do not handle fails the build instead of
 //! quietly dropping a rule.
@@ -457,7 +457,7 @@ mod tests {
         }
         assert_eq!(
             lookaheads, 1,
-            "the survey in docs/specs/20-the-grammar.md says one negative lookahead"
+            "the survey in docs/specs/sql/20-the-grammar.md says one negative lookahead"
         );
         assert_eq!(captures, 2, "the survey says two captures");
         // Ten in the official release: four in `NumberLiteral`, two each in `PlainIdentifier`

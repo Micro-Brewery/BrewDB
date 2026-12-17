@@ -6,7 +6,7 @@
 //! comes from. This one answers a smaller question that comes up on a Tuesday, which is whether the
 //! change you are about to push made the parser slower.
 //!
-//! Two rules from `docs/specs/15-brewdb-bench.md` are the reason this file is longer than a loop and a
+//! Two rules from `docs/specs/bench/15-brewdb-bench.md` are the reason this file is longer than a loop and a
 //! `println!`.
 //!
 //! Rule two says the median of at least five runs with the interquartile range, never a minimum.

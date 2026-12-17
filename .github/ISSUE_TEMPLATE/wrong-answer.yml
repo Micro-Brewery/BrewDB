@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        This is the most valuable kind of bug report the project can get. `docs/specs/16-testing.md` section 16.9 says a released version has no known wrong-answer bug, and every one of these is a hole in that claim. A database that is fast and wrong is worth nothing, and the whole point of the encoded execution paths in `docs/specs/06-compression.md` section 6.7 is that they have to agree with the decoded paths exactly.
+        This is the most valuable kind of bug report the project can get. `docs/specs/testing/16-testing.md` section 16.9 says a released version has no known wrong-answer bug, and every one of these is a hole in that claim. A database that is fast and wrong is worth nothing, and the whole point of the encoded execution paths in `docs/specs/history/06-compression.md` section 6.7 is that they have to agree with the decoded paths exactly.
 
         A small reproduction is enormously more useful than a large one. If you can get it down to a `CREATE TABLE`, a few `INSERT`s and one `SELECT`, please do. If you cannot, file it anyway and we will reduce it.
   - type: textarea
@@ -28,7 +28,7 @@ body:
     id: mode
     attributes:
       label: Which mode
-      description: Native format, an attached DuckDB file and Parquet in place are three different read paths, per docs/specs/12-duckdb-compat.md section 12.1.
+      description: Native format, an attached DuckDB file and Parquet in place are three different read paths, per docs/specs/history/12-duckdb-compat.md section 12.1.
       options:
         - Native brew format
         - Attached DuckDB file

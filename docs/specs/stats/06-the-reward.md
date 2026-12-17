@@ -6,7 +6,7 @@ Execution knows things planning guessed at. This document is about what happens 
 
 `../planner/09-runtime-filters-and-adaptivity.md` section 09.5:
 
-> **What not to build:** mid-query re-planning, a feedback loop that writes observed cardinalities back into a catalog for the next query, or anything that makes the same query run differently the second time. All three make the engine's behaviour depend on history, and `docs/specs/02-the-goal.md`'s floor is a promise about every run, not about the average one. A learned-from-history optimizer is also a benchmark-scoring device, the second run of a benchmark query is not what a user experiences.
+> **What not to build:** mid-query re-planning, a feedback loop that writes observed cardinalities back into a catalog for the next query, or anything that makes the same query run differently the second time. All three make the engine's behaviour depend on history, and `docs/specs/history/02-the-goal.md`'s floor is a promise about every run, not about the average one. A learned-from-history optimizer is also a benchmark-scoring device, the second run of a benchmark query is not what a user experiences.
 
 Every clause of that is right and this document does not overrule it. In particular the last sentence is the one that matters most to a project whose entire claim is a performance claim: a system that gets faster the second time is a system whose benchmark numbers are about the benchmark.
 
