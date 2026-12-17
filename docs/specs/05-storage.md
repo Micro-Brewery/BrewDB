@@ -1,10 +1,10 @@
 # Storage: current format and interfaces
 
-The detailed current design is consolidated under [storage](storage/00-README.md), checked against `fd14a363556c3864f4e493d50b132611ba461e3e` on 18 November 2026. This parent chapter summarizes its boundaries. Earlier size projections and experimental results remain [historical evidence](perf/storage/00-README.md).
+[Storage](storage/00-README.md) covers the file format, readers, write path and durability. The [storage investigations](perf/storage/00-README.md) retain the original size projections and measurements.
 
 ## 5.1 Own format and compatibility
 
-`brew-native` implements brewdb's own columnar database snapshot format. It is not a DuckDB file-layout implementation. `brew-duckdb-format` remains a scaffold in this checkout, so full-fidelity DuckDB database import/export and in-place attach must not be described as implemented. [Native implementation](../../crates/brew-native/src/lib.rs), [compatibility module](../../crates/brew-duckdb-format/src/lib.rs)
+[Cask](../../crates/brew-storage-cask/src/lib.rs) implements BrewDB’s columnar database snapshot format. Its reader checks the BrewDB file magic and numeric format before opening a snapshot. The DuckDB import, export and attach goals in the [compatibility design](12-duckdb-compat.md) require separate support.
 
 SQL compatibility, external Parquet reading and native file compatibility are separate surfaces. A query accepted through compatible SQL does not establish binary file interoperability. The operating boundary is one process per database file, with transaction concurrency coordinated inside that process.
 

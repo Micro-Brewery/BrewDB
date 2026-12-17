@@ -2,7 +2,7 @@
 
 ## 02.1 Integration
 
-Database persistence and the eligible native load sink connect SQL-produced chunks to `brew-native::Writer`. The writer can create, extend or replace tables while carrying forward unchanged tables by directory reference. One committed catalog covers the resulting database snapshot. [Database persistence](../../../crates/brew-engine/src/adapters/persistence.rs), [NativeSink](../../../crates/brew-engine/src/adapters/native_storage.rs), [writer](../../../crates/brew-native/src/lib.rs)
+Database persistence and the eligible native load sink connect SQL-produced chunks to `brew_storage_cask::Writer`. The writer can create, extend or replace tables while carrying forward unchanged tables by directory reference. One committed catalog covers the resulting database snapshot. [Database persistence](../../../crates/brew-engine/src/persistence.rs), [Cask writer](../../../crates/brew-storage-cask/src/store.rs), [writer](../../../crates/brew-storage-cask/src/lib.rs)
 
 The current writer is beyond the first single-instance implementation. The native sink separates preparation, dictionary merging, page encoding and placement. It does not assemble the complete input table merely to call the file writer.
 
@@ -12,7 +12,7 @@ Different write shapes can take different paths, including transactional mutable
 
 `Preparer::prepare` builds a stripe outside the shared writer lock. Plain columns are encoded from the stripe; dictionary columns first receive stripe-local codes. The stripe can release its original rows after preparation.
 
-`Writer::merge` merges local dictionaries into global domains under the shared lock and returns local-to-global mappings. `Merged::pages` encodes globally mapped codes and dictionary blocks outside that lock. `Writer::write` assigns and writes the resulting buffers under the placement lock. [Four-stage implementation](../../../crates/brew-native/src/prepare.rs)
+`Writer::merge` merges local dictionaries into global domains under the shared lock and returns local-to-global mappings. `Merged::pages` encodes globally mapped codes and dictionary blocks outside that lock. `Writer::write` assigns and writes the resulting buffers under the placement lock. [Four-stage implementation](../../../crates/brew-storage-cask/src/prepare.rs)
 
 This arrangement reduces serial encoding and retained rows while preserving dictionary identity. It still has shared merge and placement work, and preparation concurrency can increase working memory. Report actual stage times and in-flight stripes.
 
@@ -24,7 +24,7 @@ Any reorder or clustering transformation must be explicit. A sorted projection i
 
 ## 02.4 Dictionary growth
 
-Stripe buffering can be bounded while a global dictionary still grows with distinct values. The writer applies sample-based admission and a shared dictionary-memory cap, currently 512 MiB by default, and can demote growing columns. Earlier parts may remain dictionary-coded while later parts use other representations. [Preparation and cap](../../../crates/brew-native/src/prepare.rs), [dictionary contract](04-encoding-and-dictionaries.md)
+Stripe buffering can be bounded while a global dictionary still grows with distinct values. The writer applies sample-based admission and a shared dictionary-memory cap, currently 512 MiB by default, and can demote growing columns. Earlier parts may remain dictionary-coded while later parts use other representations. [Preparation and cap](../../../crates/brew-storage-cask/src/prepare.rs), [dictionary contract](04-encoding-and-dictionaries.md)
 
 Demotion is not loss of data. Raw or independently encoded later values must still be read, filtered and included in counts. Any whole-column summary or postings path must know which rows its coded prefix covers.
 

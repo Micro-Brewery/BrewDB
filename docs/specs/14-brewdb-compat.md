@@ -1,17 +1,18 @@
 # brewdb-testing: how a compatibility claim is earned
 
-
-`brewdb-testing` is a separate repository containing the apparatus that turns "compatible with DuckDB" from an assertion into a number that a machine computes. It is separate because it depends on DuckDB and on `brew` simultaneously, because it should be runnable by someone who trusts neither, and because a compatibility suite that lives inside the implementation it tests is a suite whose failures are easy to explain away.
+The [compatibility harness](https://code.fineres.com/users/wenlong/repos/brewdb-testing/browse) runs upstream cases against BrewDB and a pinned DuckDB reference. BrewDB keeps its own [SQL regressions](../../tests/README.md) alongside the engine.
 
 ## Current harness integration
 
-From the brewdb repository root, cargo xtask conform uses ../brewdb-testing by default; BREW_TESTING_REPO selects another checkout. The task patches the harness's brew library dependency to this source and sets BREW_COMPAT_BREW to the shell built here. BREW_COMPAT_DUCKDB can select the real reference CLI. The current binary and vendored corpus both pin official v2.0.0 at d54cbbe3df17e8e5ce68312f483b4155836112aa, matching the engine grammar's VENDOR file.
+From the repository root run `cargo xtask conform`. The [driver](../../xtask/src/conform.rs) finds `../brewdb-testing` or the checkout selected by `BREW_TESTING_REPO`. It builds the shell, patches the harness dependency and verifies the resolved `brew` path. It runs the harness’s `corpus` test followed by this repository’s `slt` test. Both receive `BREW_COMPAT_BREW` and `BREW_COMPAT_HARNESS`. Use `BREW_COMPAT_DUCKDB` to select the reference CLI. See the [grammar pin](../../crates/brew-parser-duckdb/grammar/VENDOR) for the DuckDB source revision.
 
-Run the full local gate and required comparisons according to [AGENTS.md](../../AGENTS.md). A skipped MSRV or committed-corpus stage is not complete validation. The harness optimizes engine dependencies at level 2 with debug assertions retained and limits brew-pgparser to debug = 1; this dev-profile setting does not change release optimization.
+The [workflow](../../.github/workflows/ci.yml) checks out the harness revision pinned by [tests/Cargo.toml](../../tests/Cargo.toml). Keep engine dependencies at optimization level 2 with debug assertions enabled. The driver sets `profile.dev.package.brew-parser-pg.debug=1` for the generated PostgreSQL parser. Follow [AGENTS.md](../../AGENTS.md) for local and remote validation.
 
 Preserve reduced DuckDB differences with their actual binary identity and coordinate external bug filing with maintainers. Historical fork issue numbers do not identify current Bitbucket issues. The source is hosted in internal Bitbucket; existing GitHub workflow files require a separately configured execution environment, and remote CI is established by actual build records on the candidate, not by the presence of YAML files. Use [SECURITY.md](../../SECURITY.md) for private reports.
 
 ## 14.1 The principle
+
+The sections below describe the original compatibility goals and divergence records. The [integration guide](#current-harness-integration) above identifies the suites run by the current gate.
 
 **No compatibility claim appears anywhere without a test that produced it.** Not in the README, not in a release note, not in a talk. The four levels in document 12.8 each have a suite, each suite produces a percentage and a failure list, and both are published on every commit.
 

@@ -4,7 +4,7 @@
 
 Native database tables, direct external-format scans and cached native mirrors are different storage paths. SQL mentioning a Parquet filename can bind to either direct decoding or a valid mirror.
 
-CSV, JSON and Parquet readers retain their own type, option and projection behavior. The Parquet mirror mechanism does not establish an equivalent cache for every external format or remote source. [Parquet](../../../crates/brew-parquet/src/lib.rs), [CSV](../../../crates/brew-csv/src/lib.rs), [JSON](../../../crates/brew-json/src/lib.rs)
+CSV, JSON and Parquet readers retain their own type, option and projection behavior. The Parquet mirror mechanism does not establish an equivalent cache for every external format or remote source. [Parquet](../../../crates/brew-formats/src/parquet/mod.rs), [CSV](../../../crates/brew-formats/src/csv/mod.rs), [JSON](../../../crates/brew-formats/src/json/mod.rs)
 
 ## 09.2 Mirror lifecycle
 

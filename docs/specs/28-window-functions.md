@@ -1,6 +1,6 @@
 # Dedicated window functions
 
-brew-functions-window owns the twelve dedicated window definitions and rank_dense alias: row_number, rank, dense_rank, percent_rank, cume_dist, ntile, first_value, last_value, nth_value, lag, lead and fill. The package is rank 4 and depends only on common, vector and expr. It owns signatures, catalog spelling, null-treatment capabilities, ranking and bucket arithmetic, value selection, offset checking and interpolation. Definitions, registration and computation live in separate modules; lib.rs only declares modules and exports assembly entry points.
+[brew_functions::window](../../crates/brew-functions/src/window/mod.rs) owns dedicated window definitions and aliases, null treatment, ranking and bucket arithmetic, value selection, offset checking and interpolation. See the [signature rules](../../crates/brew-functions/src/window/signature.rs) for supported calls.
 
 ## Binding and retained implementations
 
@@ -8,7 +8,7 @@ Engine assembles the family into its instance FunctionRegistry. WindowFunctionFa
 
 The binder applies SQL literal/dialect typing, inserts casts, and attaches the selected lease to the existing Plan function arena. The prepared window call retains that registration. Plan string/display access preserves the trusted builtin lowering name. No registry lookup or trait box is introduced per output row.
 
-Ordinary aggregates under OVER continue to bind AggregateFunction and use the aggregate family's native accumulator. They do not become dedicated window implementations. The legacy brew-functions signature facade delegates window metadata and resolution to the owning package, pending the common facade removal.
+Ordinary aggregates under OVER bind `AggregateFunction` and use the aggregate family’s native accumulator.
 
 ## Computation and operator responsibilities
 
@@ -18,9 +18,9 @@ The native executor lowers a retained builtin once to the family's typed Kind an
 
 Native value selection keeps direct row traversal, with separate borrowed-value and exclusion callbacks. Ranking reads its gathered argument only for ntile. Small arithmetic helpers expose their inline bodies across the package boundary. These choices retain the original access order and avoid extra value adapters in the row loop.
 
-Calls with an internal ORDER BY use ordered.rs. The backend supplies frame bounds, ordering-prefix facts, lazy peer positions and key-comparison counts; the function package computes ranking and shift targets. Prefix shortcuts, rows outside their frames, empty frames and checked offset errors retain the existing dialect behavior. The backend alone orders rows and maps an ordered-frame target back to partition storage.
+Calls with an internal ORDER BY use ordered.rs. The backend supplies frame bounds, ordering-prefix facts, lazy peer positions and key-comparison counts; the window module computes ranking and shift targets. Prefix shortcuts, rows outside their frames, empty frames and checked offset errors retain the existing dialect behavior. The backend alone orders rows and maps an ordered-frame target back to partition storage.
 
-Sorting, stable tie handling, partition/peer discovery, ROWS/RANGE/GROUPS bounds, exclusions, buffering, memory accounting and scheduling remain in brew-exec. The new package imports no Plan, Session owner, scheduler or sort implementation. SQL modifier placement stays with the binder; fill's type/order constraints and their error order belong to the function package. PostgreSQL's per-row refusal of unsupported null treatment also belongs there; the legacy kernel forwards to that owner so empty-input and row-description timing stay unchanged.
+The [physical window operator](../../crates/brew-physical-planner/src/operators/window/sink.rs) handles sorting, partition and peer discovery, frame bounds, exclusions, buffering and memory accounting. The binder checks SQL modifier placement. The window family checks fill constraints and PostgreSQL null treatment.
 
 ## Backend admission
 

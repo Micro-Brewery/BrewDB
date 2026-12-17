@@ -2,7 +2,7 @@
 
 ## 07.1 Current search
 
-`JoinOrder` extracts eligible inner-join and cross-product regions, builds their predicate relationships and searches using cardinality estimates. It computes a greedy candidate and uses bounded DPccp enumeration for suitable smaller regions. The current limits are 14 relations and 100,000 scored pairs. [Implementation and limits](../../../crates/brew-optimizer/src/order.rs)
+`JoinOrder` extracts eligible inner-join and cross-product regions, builds their predicate relationships and searches using cardinality estimates. It computes a greedy candidate and uses bounded DPccp enumeration for suitable smaller regions. The current limits are 14 relations and 100,000 scored pairs. [Implementation and limits](../../../crates/brew-logical-planner/src/optimizer/order.rs)
 
 These are work bounds, not a configurable wall-clock deadline. The documentation must not describe DPhyp, DPconv or a random left-deep default as implemented policy.
 

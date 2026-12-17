@@ -1,5 +1,7 @@
 # Compression and encoded execution
 
+> Historical design. For the current implementation, see [Cask encodings](storage/04-encoding-and-dictionaries.md) and [vector representations](engine/03-data-plane.md).
+
 This is the document the project's thesis lives in. Document 02.2 claims the order of magnitude is in physical layout rather than in code quality, and document 03.5 sets a disk budget that requires better than 10x over DuckDB. Both claims reduce to this: what the encodings are, how they cascade, how they span columns, and above all what an operator is allowed to do with an encoded vector without decoding it.
 
 ## 6.1 What a compressed database actually buys

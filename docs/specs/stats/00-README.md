@@ -1,5 +1,7 @@
 # Statistics, metadata and feedback
 
+> Historical design series. For the current implementation, see [stored statistics](../storage/05-statistics-and-certificates.md) and [estimation](../planner/06-cardinality-and-cost.md).
+
 Written 18 September 2026, against brewdb 0.3.33.
 
 `../graph/` makes joins fast by storing the join. This directory makes **every** query fast by storing what is true about the data, and by keeping a record of what execution observed, so that the second time the engine is asked a question it does not start from nothing.

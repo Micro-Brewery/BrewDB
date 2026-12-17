@@ -1,5 +1,7 @@
 # SQL surface and type system
 
+> Historical design. For the current implementation, see [binding](planner/01-the-front-end.md) and [function registration](22-function-registry.md).
+
 This is the largest body of unglamorous work in the project and it is the one most likely to be underestimated. The performance work has a clear shape and a measurable end. The SQL surface does not: DuckDB ships hundreds of scalar functions, dozens of table functions, a type system with parametric nesting, and a set of syntax extensions that its users rely on heavily. Document 00 says the compatibility surface has no bottom, and this document is where that becomes concrete.
 
 ## 10.1 The type system

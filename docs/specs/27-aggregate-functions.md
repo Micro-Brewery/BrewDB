@@ -1,14 +1,14 @@
 # Aggregate function ownership
 
-brew-functions-aggregate owns ordinary aggregate definitions, aliases, overload rules, native state and batch computation. Engine installs the family in its `brew_functions::common::FunctionRegistry`. The brew-functions catalog delegates aggregate rows, casts and diagnostic candidates to that owner; it does not keep a second aggregate signature table.
+[brew_functions::aggregate](../../crates/brew-functions/src/aggregate/mod.rs) owns ordinary aggregate definitions, aliases, overload rules, state and batch computation. [Family registration](../../crates/brew-functions/src/common/registration.rs) installs them in the instance registry.
 
 ## Dependencies and computation
 
-The aggregate implementation is rank 4. It depends on brew-common, brew-vector, brew-expr, brew-functions-common, brew-encoding and brew-pgtypes, with no dependency on scalar/nested implementations, kernels, planner, catalog or engine. Its implementation modules own statistics, quantiles, ordered sets, arg extrema, sketches, PostgreSQL variance/regression, temporal means and string aggregation.
+The aggregate family uses `brew_expr::function` contracts and `brew_functions::common` helpers. Its modules own statistics, quantiles, ordered sets, arg extrema, sketches, PostgreSQL variance and regression, temporal means and string aggregation.
 
-State export/import implementation lives in src/export.rs, beside aggregate.rs. An explicit module path preserves its private access to accumulator state and the existing aggregate::export module identity.
+[State export and import](../../crates/brew-functions/src/aggregate/export.rs) operates on the [native accumulator](../../crates/brew-functions/src/aggregate/aggregate.rs).
 
-Interval field arithmetic, overflow diagnostics and floating digit rendering are shared algorithms in functions-common. SQL printf/format parsing, registration and wrappers remain in scalar. Temporal avg overloads, including DATE and timestamp-precision casts, belong to aggregate. The remaining kernel entry points forward aggregate and scalar state-companion computation to the new owner while compatibility removal proceeds.
+Interval arithmetic, overflow diagnostics and floating digit rendering live in the common modules. SQL printf/format parsing, registration and wrappers remain in scalar. Temporal avg overloads, including DATE and timestamp-precision casts, belong to aggregate.
 
 ## Binding and local contracts
 
@@ -32,7 +32,7 @@ The nested list_aggr definition receives a ListAggregate capability during engin
 
 Type rules document their domain, argument conversions and return typing. RepeatedState describes combine_aggr(state[, repetitions]) and its BIGINT repetition count. Catalog type spelling is independent of coercion. Parameter-order mnemonics and comments belonging to removed definitions are not part of the maintained abstraction.
 
-[Aggregate contract tests](../../crates/brew-functions-aggregate/tests/contracts.rs) cover actual state updates/merge, type checks, ordered-state isolation, aliases/snapshots, count-star and inline layout. [Engine boundary tests](../../crates/brew/tests/aggregate_functions.rs) cover group/OVER leases, partial standalone views, prepared DISTINCT/FILTER/ordering and state export in both backends. Existing aggregate, native dictionary, parallel merge, PostgreSQL and compatibility tests remain in the full gate.
+[Aggregate contract tests](../../crates/brew-functions/tests/aggregate_contracts.rs) cover actual state updates/merge, type checks, ordered-state isolation, aliases/snapshots, count-star and inline layout. [Engine boundary tests](../../crates/brew/tests/aggregate_functions.rs) cover group/OVER leases, partial standalone views, prepared DISTINCT/FILTER/ordering and state export in both backends. Existing aggregate, native dictionary, parallel merge, PostgreSQL and compatibility tests remain in the full gate.
 
 [Performance evidence](perf/194-aggregate-functions.md) records final-candidate regression, source/binary identities, complete Querybrew comparisons, slower queries and confirmation limits.
 

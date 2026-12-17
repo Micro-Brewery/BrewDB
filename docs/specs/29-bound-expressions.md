@@ -1,12 +1,12 @@
 # Bound expressions
 
-`brew-expr::bound` owns the bound expression representation, its arena and the read contract used by expression consumers. `brew-plan` embeds that arena and owns relational nodes, schemas, statistics and node validation. The existing expression names remain available through `brew-plan` re-exports.
+[brew-expr](../../crates/brew-expr/src/bound/mod.rs) owns the expression types, arena, access traits, column bindings and `BoundSchema`. The [logical plan](../../crates/brew-logical-planner/src/plan/plan.rs) embeds the arena and owns relational nodes, their output layouts, annotations and validation.
 
 ## Representation and ownership
 
-`Expr`, `ColumnBinding`, comparison and conjunction operators, `Arm` and `SortKey` are defined below the relational plan. `ExprRef`, `StrRef` and `ValueRef` retain their `u32` representation. `Slice` names a contiguous run in a pool selected by its containing field.
+Each built-in shape implements [Expression](../../crates/brew-expr/src/bound/expression.rs) and calls the appropriate `BoundExprVisitor` method. Extension expressions use `visit_extension`. An `ExprRef` identifies an expression in the [arena](../../crates/brew-expr/src/bound/arena.rs), which stores concrete types in separate pools. A `Slice` names a run in the list pool selected by its containing field.
 
-`ExprArena` owns expressions, parallel logical types and source spans, constants, interned strings, expression and name lists, ordering keys, CASE arms, bound function leases and the selected registry version. Relational nodes use these same string and list pools. There is one representation and one set of indices; embedding an arena adds no tree conversion, reference renumbering or per-expression allocation.
+The arena also retains logical types, source spans, constants, strings, expression and name lists, ordering keys, CASE arms, function leases and the selected registry version. Relational nodes share those pools.
 
 Cloning preserves pool indices and clones the existing bound function leases. Constants remain mutable through `set_value`, as required by prepared parameter rebinding. Compiled expression representations and lowering remain in their existing compiler modules.
 
@@ -20,16 +20,16 @@ The Plan adapter retains prepared parameter read tracking. Reading a parameter c
 
 ## Validation and relational boundaries
 
-`ExprArena::validate` checks parallel pool alignment, constant types, backward expression references and expression-local list/type constraints. A typed NULL may take its type from context. `Plan::validate` invokes that validation and checks relational references, schemas and aggregate/window placement. Text parsing, printing and node traversal remain in `brew-plan`.
+`ExprArena::validate` checks parallel pool alignment, constant types, backward expression references and expression-local list/type constraints. A typed NULL may take its type from context. `Plan::validate` invokes that validation and checks relational references, schemas and aggregate/window placement. Text parsing, printing and node traversal remain in the [logical plan module](../../crates/brew-logical-planner/src/plan/mod.rs).
 
 A standalone arena can therefore represent and inspect an expression without constructing a relational plan. It does not resolve column scopes or make a window function executable by itself; those decisions require the owning plan and executor.
 
 ## Physical input binding
 
-The same Expr enum includes Input(u32), an operator-scoped column position in a physical input batch. Logical ColumnBinding references and executable slots are different stages of the same representation. Plan::validate_logical_expressions rejects stored physical slots in constant time, including in release optimization entry points; ExprArena alone does not establish an input scope.
+A `ColumnExpr` names a producer and output column. An `InputExpr` names a slot in one operator’s input batch. `Plan::validate_logical_expressions` checks the arena flag in constant time and rejects any stored physical slot, including unreachable expressions.
 
-The initial physical planner resolves column leaves through InputBindings/InputExpressions views. All other reads still pass through the original ExprAccess owner, preserving types, spans, pools, selected function leases and parameter-read tracking. The logical arena stays available for prepared statements, cache validation and EXPLAIN. Backend Prepared/Step and compiler IR remain private execution representations. [Physical planning](31-physical-scan-filter-project.md) specifies layout validation and migration coverage.
+[InputBindings](../../crates/brew-expr/src/executor/expressions.rs) resolves column leaves against a [BoundSchema](../../crates/brew-expr/src/bound/schema.rs). The resulting `InputExpressions` view delegates other reads to the original owner, retaining parameter tracking and function leases. Two operators can bind the same expression to different layouts without changing the logical plan. See [physical planning](31-physical-scan-filter-project.md) for layout validation and [expression execution](engine/04-expressions.md) for worker-local state.
 
 ## Validation evidence
 
-[Ownership measurements](perf/196-bound-expression-ownership.md) record the complete regression, both requested execution modes, original-prefix controls and remaining positive performance residuals.
+[Expression tests](../../crates/brew-expr/tests/expression_contract.rs) exercise the expression contract. [Plan access tests](../../crates/brew-logical-planner/tests/plan_expression_access.rs) cover plan-owned values and parameter tracking. [Ownership measurements](perf/196-bound-expression-ownership.md) record the earlier migration and performance results.

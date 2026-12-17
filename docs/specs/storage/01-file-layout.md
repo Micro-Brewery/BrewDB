@@ -2,7 +2,7 @@
 
 ## 01.1 Format identity
 
-`brew-native` writes format 31 and accepts an explicit readable set, currently 22 through 31. The eight-byte file magic is `BREWNV10`. Directory and catalog tags are separate markers; reading the magic suffix as the version is incorrect. [Constants, type tags and reader](../../../crates/brew-native/src/lib.rs)
+`brew-storage-cask` writes format 31 and accepts an explicit readable set, currently 22 through 31. The eight-byte file magic is `BREWNV10`. Directory and catalog tags are separate markers; reading the magic suffix as the version is incorrect. [Constants, type tags and reader](../../../crates/brew-storage-cask/src/lib.rs)
 
 Backward readability is limited to layouts the reader explicitly understands. Unknown extension tags can require rejection even when the numeric format is accepted. Optional trailing records do not mean that every old reader can ignore every new record.
 

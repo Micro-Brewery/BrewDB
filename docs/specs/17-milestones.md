@@ -1,5 +1,7 @@
 # Milestones
 
+> Historical design. For current status, see [the implementation guides](00-README.md#implementation-guides) and [validation requirements](../../AGENTS.md).
+
 Twelve milestones, M0 through M11. Each has an exit criterion that is a measurement rather than a feeling, and each is a place where the project can be evaluated honestly. Three of them are places where stopping produces something useful, and those are marked, because a plan that only pays off at the end is a plan that has no evidence until it is too late to act on.
 
 The ordering is driven by one principle: **the falsifiable parts come first**. Document 02.7 names four gates and document 19 names six open questions, and the schedule is arranged so that the ones that could kill the project are answered by M5 rather than by M9. Building the easy, certain parts first and discovering at month thirty that the thesis was wrong is the failure mode this ordering exists to avoid.

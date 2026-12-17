@@ -22,7 +22,7 @@ Each run writes its resolved configuration, binary SHA-256 manifest and fresh CS
 
 With no arguments, cargo xtask bench is the separate front-end microbenchmark. Rust microbenchmarks live in xtask; querybrew's profiling entry point is perf.py. Current querybrew has no generic run, generate, sweep, ledger or attribute subcommand. Smaller datasets, other scale factors, engine variants and supported JOB workloads require explicit configurations and adapter support.
 
-The BrewDB adapter currently records shell statement timers and client elapsed time. It does not automatically parse brew-metrics per-operator JSON, enforce the former runner's cross-checks, maintain Rust planning-baseline files or produce an attribution ledger. Preserve --metrics captures separately when needed. Query registered strategies through brew_strategies() and compare supported settings through explicit system configurations; automatic seam and Pareto sweeps remain design requirements.
+The BrewDB adapter currently records shell statement timers and client elapsed time. It does not automatically parse [per-operator metrics](engine/13-measurement.md) from the shell, enforce the former runner's cross-checks, maintain Rust planning-baseline files or produce an attribution ledger. Preserve --metrics captures separately when needed. Query registered strategies through brew_strategies() and compare supported settings through explicit system configurations; automatic seam and Pareto sweeps remain design requirements.
 
 ## 15.1 Reporting rules
 
@@ -42,6 +42,8 @@ These apply to the README, release notes, the dashboard, any talk, any post, and
 **Document 02's specific claims must be restated wherever numbers appear.** The 10x is against DuckDB on aggregate ClickBench time, not against every system on every query, and document 02.5 names the queries where 10x is not physically available. A reader who sees a geometric mean without that context will infer a claim we did not make, and letting them is the same as making it.
 
 ## 15.2 The suites
+
+The following sections describe the broader measurement program and historical comparisons. For the suites, scales and repetitions actually run by the wrapper, use [Current runner](#current-runner) and each run’s resolved configuration.
 
 **ClickBench**, run to the official rules with the official script, so the number is comparable to the public board. 43 queries, `hits` at 99,997,497 rows, three runs per query, first is cold. Reported both as the official Combined metric and as the raw sum, because the sum is the diagnostic number and the Combined is the comparable one.
 

@@ -4,13 +4,13 @@
 
 `Pass::name` gives a stable control and diagnostic name. `Pass::run` rewrites a plan with a `Context`. Declining an optimization leaves the plan valid and is not a query error.
 
-`Context` supplies disabled names, shared facts, relationships, rule controls and dialect behavior. It does not add an implemented statement-wide rollback deadline or generic annotated-plan service merely because an earlier design proposed them. [Interface](../../../crates/brew-optimizer/src/pass.rs)
+`Context` supplies disabled names, shared facts, relationships, rule controls and dialect behavior. It does not add an implemented statement-wide rollback deadline or generic annotated-plan service merely because an earlier design proposed them. [Interface](../../../crates/brew-logical-planner/src/optimizer/pass.rs)
 
 `SET disabled_optimizers` accepts supported upstream spellings and local names. An accepted upstream name does not establish a corresponding local pass. Rule controls are a separate axis and can affect several consumers. [Rules](../../../crates/brew-common/src/rules.rs)
 
 ## 03.2 Mandatory lowering and ordered passes
 
-`unnest::lower` runs before the optional sequence. `PASSES` currently has 42 entries. The first 14 are counted as rewrite time by `REWRITES`; `join_order` begins the remaining optimization interval. The array replaces the obsolete 11-pass inventory and proposed stage lists. [Sequence and driver](../../../crates/brew-optimizer/src/lib.rs)
+`unnest::lower` runs before the optional sequence. `PASSES` currently has 42 entries. The first 14 are counted as rewrite time by `REWRITES`; `join_order` begins the remaining optimization interval. The array replaces the obsolete 11-pass inventory and proposed stage lists. [Sequence and driver](../../../crates/brew-logical-planner/src/optimizer/mod.rs)
 
 | Region | Work |
 | --- | --- |
@@ -30,7 +30,7 @@ Later passes must understand specialized nodes left by earlier work. Record a ne
 
 ## 03.4 Validation and settling
 
-In debug builds the driver validates the plan, checks root output width and reruns the sequence to check its printed form has settled. That second run is an idempotence assertion, not a production fixed-point algorithm. [Driver](../../../crates/brew-optimizer/src/lib.rs), [plan properties](../../../crates/brew-plan/tests/property.rs)
+In debug builds the driver validates the plan, checks root output width and reruns the sequence to check its printed form has settled. That second run is an idempotence assertion, not a production fixed-point algorithm. [Driver](../../../crates/brew-logical-planner/src/optimizer/mod.rs), [plan properties](../../../crates/brew-logical-planner/tests/plan_property.rs)
 
 The former proposal for an iterative enabling suffix is unimplemented. A future loop needs a monotone termination measure and evidence that the fixed sequence cannot express the needed work.
 

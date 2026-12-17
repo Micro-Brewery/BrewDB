@@ -1,5 +1,7 @@
 # Open questions
 
+> Historical design. For the current implementation, see [current architecture](04-architecture.md) and [remaining storage work](storage/12-remaining-work.md).
+
 Every question here is one whose answer changes the specification. They are ranked by how much damage a wrong answer does, and each has a milestone by which it gets answered, because a question with no deadline is a question that gets answered by discovering the consequences.
 
 The first six are load-bearing: a bad answer to any of them means a document gets rewritten and a published claim gets reduced. The rest are design choices where either answer is survivable.

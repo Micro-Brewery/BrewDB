@@ -1,5 +1,7 @@
 # Spec 2140 / compiler: the second engine
 
+> Historical design series. For the current implementation, see [compiled execution](../engine/04-expressions.md#47-query-compilation) and [the compiler source](../../../crates/brew-exec-compiled/src/lib.rs).
+
 Written 24 September 2026, against brewdb 0.4.12 at `97a146a2`. This folder specifies a second execution engine for brewdb that compiles every query to machine code. It shares the parser, binder and logical plan with the first engine and nothing below them. It is written from first principles on purpose. It does not start from `crates/brew-exec`, `crates/brew-pipeline` or the four-tier design in `../08-codegen.md`, and where it disagrees with those it says so and says why.
 
 The research behind it is in `research-notes/`: five source files, 3,658 lines, every number linked to where it came from. Numbers in this folder that come from a search summary rather than the source text are marked `[snippet]`, as they are there.

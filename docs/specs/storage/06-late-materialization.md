@@ -8,9 +8,9 @@ For R input rows and K selected rows, the useful target is roughly predicate/ord
 
 ## 06.2 Planner rewrite
 
-The optimizer's late-materialization pass narrows eligible scans to required early columns and an internal row position, then introduces a fetch after limiting work. It checks scan reachability, expression replay and selection limits. The implementation is the authority for thresholds, which have changed since the first 1,024-row/eight-column proposal. [Rewrite](../../../crates/brew-optimizer/src/late.rs)
+The optimizer's late-materialization pass narrows eligible scans to required early columns and an internal row position, then introduces a fetch after limiting work. It checks scan reachability, expression replay and selection limits. The implementation is the authority for thresholds, which have changed since the first 1,024-row/eight-column proposal. [Rewrite](../../../crates/brew-logical-planner/src/optimizer/late.rs)
 
-A filter, join or projection must preserve the usable row identity for this transformation. An aggregate, arbitrary reordering or row-producing function cannot be treated as preserving it by default. [Row-identity analysis](../../../crates/brew-plan/src/rid.rs)
+A filter, join or projection must preserve the usable row identity for this transformation. An aggregate, arbitrary reordering or row-producing function cannot be treated as preserving it by default. [Row-identity analysis](../../../crates/brew-logical-planner/src/plan/rid.rs)
 
 ## 06.3 Identities
 
@@ -22,7 +22,7 @@ Positions have a lifetime and generation. A compaction that renumbers rows must 
 
 ## 06.4 Fetch behavior
 
-Fetch accepts selected positions, including out-of-order requests and duplicates, and returns values in the requested order. Native selection can group reads by part while retaining the mapping back to result order. [Fetch operators](../../../crates/brew-exec/src/fetch.rs), [native reader](../../../crates/brew-native/src/lib.rs)
+Fetch accepts selected positions, including out-of-order requests and duplicates, and returns values in the requested order. Native selection can group reads by part while retaining the mapping back to result order. [Fetch operators](../../../crates/brew-physical-planner/src/operators/fetch/stream.rs), [native reader](../../../crates/brew-storage-cask/src/lib.rs)
 
 Sparse fetch may need index and checksum work before reading a payload. When many rows or parts survive, a contiguous read can be cheaper. Any cost-based switch changes work, not row selection.
 

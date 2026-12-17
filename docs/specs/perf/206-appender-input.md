@@ -6,7 +6,7 @@ The first version of the shared write path charged the memory budget for each va
 
 ## The change
 
-[Appender](../../crates/brew-engine/src/appender.rs) writes each value directly into its column. It reserves fixed storage as each column grows and separately accounts for strings and nested allocations. A completed prefix in each column lets a flush keep the unfinished row. Directly bound rows and eligible typed slices can borrow the input through the common [write operation](../../crates/brew-engine/src/insert/write.rs). Prepared rows without bound expressions avoid constructing a session snapshot for the write.
+[Appender](../../../crates/brew-engine/src/appender.rs) writes each value directly into its column. It reserves fixed storage as each column grows and separately accounts for strings and nested allocations. A completed prefix in each column lets a flush keep the unfinished row. Directly bound rows and eligible typed slices can borrow the input through the common [write operation](../../../crates/brew-engine/src/insert.rs). Prepared rows without bound expressions avoid constructing a session snapshot for the write.
 
 ## Results
 

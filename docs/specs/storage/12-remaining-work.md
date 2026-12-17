@@ -2,7 +2,7 @@
 
 ## 12.1 Implemented baseline
 
-This inventory describes revision `fd14a363556c3864f4e493d50b132611ba461e3e`. It replaces the old sequence of format milestones rather than reopening them as missing work.
+The [storage guide](00-README.md) links each capability to its implementation. The questions below concern coverage beyond those paths.
 
 | Earlier topic | Current implementation | Boundary |
 | --- | --- | --- |
@@ -49,7 +49,7 @@ Scaling tests should vary both rows and the relevant domain, group count, select
 
 **Mirror identity and lifecycle.** Which source forms/options can safely reuse mirrors, how is invalidation tested and how is derived cache space managed? Include first-use work in the chosen benchmark scenario.
 
-**Compatibility.** What concrete DuckDB file version and reader/writer subset would be supported? The existing scaffold is not evidence of interoperability.
+**Compatibility.** Which DuckDB file versions and operations would a reader or writer support? Verification would need fixtures for each supported version and an independent reader for exported files.
 
 ## 12.4 Exit evidence for extensions
 

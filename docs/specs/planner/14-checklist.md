@@ -30,19 +30,7 @@ A documentation-only consolidation does not need engine benchmarks to validate u
 
 The repository's [agent instructions](../../../AGENTS.md) govern delivery. Before creating or updating a PR, run from the repository root with the sibling `../brewdb-testing` checkout, or set `BREW_TESTING_REPO` explicitly. Install the workspace's declared MSRV.
 
-For Linux x86-64, retain the workflow's target CPU when setting RUSTFLAGS:
-
-```sh
-CARGO_INCREMENTAL=0 \
-CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" \
-RUSTDOCFLAGS="-D warnings" \
-cargo xtask ci --full
-```
-
-On other architectures, use the matching workflow flags. Confirm the run reaches and passes the compatibility corpus and actually runs MSRV. Confirm the harness links this checkout's brew library and uses its built shell through `BREW_COMPAT_BREW`. A successful command that skipped either stage is incomplete.
-
-In the testing checkout, retain opt-level 2 and debug assertions for engine dependencies, and limit parser debug information with `[profile.dev.package.brew-pgparser] debug = 1`. Do not lower optimization or disable runtime checks to bypass compilation cost.
+Use the [full local regression command](../../../AGENTS.md#local-regression-before-a-pr) for the target architecture. Confirm that MSRV and both suites in the [corpus stage](../../../xtask/src/conform.rs) ran against this checkout. The harness must resolve the local `brew` library and use its shell through `BREW_COMPAT_BREW`.
 
 Record exact candidate revision, uncommitted inputs, commands, environment, exits, test counts, existing ignored cases and artifact paths. Revalidate inputs affected by later changes. [CI environment](../../../.github/workflows/ci.yml)
 

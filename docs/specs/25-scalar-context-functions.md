@@ -1,20 +1,20 @@
 # Text, temporal, JSON and scoped scalar functions
 
-The scalar implementation package owns text/regex, temporal/time-zone, JSON and their PostgreSQL computations. It depends on brew-expr function contracts and `brew_functions::common` algorithms. Engine assembles these definitions with the numeric family. Neither the contracts nor common computation depends on engine, catalog or a concrete function package.
+The [scalar module](../../crates/brew-functions/src/scalar/mod.rs) owns text/regex, temporal/time-zone, JSON and their PostgreSQL computations. It depends on brew-expr function contracts and `brew_functions::common` algorithms. Engine assembles these definitions with the numeric family. Neither the contracts nor common computation depends on engine, catalog or a concrete function package.
 
 ## Ownership
 
-family_signature.rs supplies the 188 migrated declarations and their family rules through expr's shared FunctionDefinition/Arity mechanism, along with aliases, declared catalog shapes and mismatch candidates. The legacy brew-functions facade reads that metadata for the existing binder and duckdb_functions consumers. PostgreSQL SQL overloads still resolve through pg_proc; implementation components own prosrc computations, strictness and error behavior. Definitions derive source volatility from the pinned PostgreSQL declarations, preserving the execution-stage errors of stable builders and formatters.
+[Family signatures](../../crates/brew-functions/src/scalar/family_signature.rs) supply declarations and rules through the shared definitions in `brew_functions::common`, along with aliases, declared catalog shapes and mismatch candidates. The binder and `duckdb_functions` consume that metadata. PostgreSQL SQL overloads still resolve through pg_proc; implementation components own prosrc computations, strictness and error behavior. Definitions derive source volatility from the pinned PostgreSQL declarations, preserving the execution-stage errors of stable builders and formatters.
 
 TextDefinition, TemporalDefinition and JsonDefinition select the final cast argument/result types and their ScalarFunction implementation. PostgreSQL definitions select the component callback and its NULL rules at binding. Numeric/temporal operator assembly chooses the appropriate owner before execution. A function callback runs once per batch; it performs no registry or catalog lookup inside the row loop.
 
 | Owner | Responsibility |
 |---|---|
-| brew-expr/function | Signatures, descriptors, batch contracts and retained implementation identity |
+| `brew_expr::function` | Signatures, descriptors, batch contracts and retained implementation identity |
 | `brew_functions::common` | Factories, overload selection and immutable registry views |
 | `brew_functions::scalar` | Family signatures, computations, literal preparation and explicit service captures |
-| `brew_functions::common` | Physical validity/form helpers, value hashing and generic sequence stepping; no SQL names or runtime lookup |
-| brew-bind | SQL syntax, casts, unknown literals, literal-dependent result fields and catalog dependency capture |
+| `common::batch`, `form`, `hash`, `series` | Physical validity and form helpers, value hashing and sequence stepping |
+| `brew_logical_planner::bind` | SQL syntax, casts, unknown literals, literal-dependent result fields and catalog dependency capture |
 | brew-engine / brew-server | Existing connection/server resource ownership and lifecycle; assembly and backend admission |
 | `brew_functions::scalar::dispatch` | Scalar and nested calls over vectors and individual values |
 
@@ -48,7 +48,7 @@ Volatility, effect and retry properties travel with the selected service impleme
 
 ## Remaining boundaries
 
-Shared string/list overloads compose with the [nested implementation](26-nested-functions.md) during instance assembly. Aggregate, window and table-expansion implementations retain their scheduled owners. Common folding/catalog-property unification belongs to the public-evaluation stage; removal of legacy packages and name dispatch belongs to the final compatibility cleanup. This change adds no distributed execution, session crate or RuntimeEnv container.
+[Registration](../../crates/brew-functions/src/common/registration.rs) composes shared string and list overloads with the [nested implementation](26-nested-functions.md). See [call contracts](30-function-contracts.md) for constant evaluation and catalog properties.
 
 ## Verification
 
@@ -56,6 +56,6 @@ The runtime candidate f333b472a01a97b14ea9f88f0803d1458e69e996 passed cargo xtas
 
 The [measurement record](perf/192-scalar-context.md) contains the complete default and compiled/direct ClickBench 43-query and TPC-H SF10 22-query comparisons, repaired survivor-filter regression, original-prefix controls, paired profiles, binary/source identities and remaining positive per-query differences. Documentation-only delivery changes retain measured release byte identity. Remote CI is user-waived and unverified; performance acceptance remains separate from the passing functional gate.
 
-Interval field arithmetic, floating digit rendering and overflow diagnostics are shared functions-common algorithms. SQL formatting wrappers remain scalar; temporal aggregate signatures and states belong to [aggregate implementations](27-aggregate-functions.md).
+Interval field arithmetic, floating digit rendering and overflow diagnostics are shared `brew_functions::common` algorithms. SQL formatting wrappers remain scalar; temporal aggregate signatures and states belong to [aggregate implementations](27-aggregate-functions.md).
 
 [Shared function contracts](30-function-contracts.md) specify common declaration properties, literal-aware JSON path return typing and borrowed ScalarFunctionArgs.

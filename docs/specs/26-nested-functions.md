@@ -1,26 +1,26 @@
 # Nested-type functions
 
-brew-functions-nested owns the definitions, overload templates, semantic descriptors and batch computation for native List, Array, Map, Struct, Union, VARIANT and PostgreSQL arrays. Its dependencies are brew-expr, brew-common, brew-vector, brew-pgtypes and brew-functions-common. It has no dependency on engine, catalog, planner, kernels or another implementation family.
+[brew_functions::nested](../../crates/brew-functions/src/nested/mod.rs) owns the definitions, overload templates, semantic descriptors and batch computation for List, Array, Map, Struct, Union, VARIANT and PostgreSQL arrays.
 
 ## Contracts and assembly
 
-brew-expr/src/lib.rs declares bound expressions and the function module. Consumers import contracts through brew_expr::function; the crate root does not reexport function types or traits. Scalar, aggregate, window and higher-order batch contracts live in separate files under src/function/.
+The [function contracts](../../crates/brew-expr/src/function/mod.rs) distinguish scalar, aggregate, window and higher-order calls. The implementation families share those contracts.
 
 A ScalarFunctionFactory selects the final Signature, FunctionDescriptor and ScalarFunction together. The implementation is retained by the existing function lease and prepared executors. Definitions backed by type-only templates validate the final Signature; the binder supplies literal-dependent field names, constant field positions, aggregate names and lambda body types. signature.rs owns the migrated list/array/VARIANT rules and diagnostic metadata; map_signature.rs owns pure map templates and result types. The legacy signature facade reads these definitions instead of maintaining another copy.
 
-Engine assembles scalar and nested definitions in functions.rs. It supplies text factories for the shared length, contains, repeat and || overloads. Their concrete implementation is selected before execution, and aliases retain the selected identity. Function evaluation does not consult the registry in a row loop. The embedding function API remains under brew::functions.
+[Family registration](../../crates/brew-functions/src/common/registration.rs) supplies text factories for the shared `length`, `contains`, `repeat` and `||` overloads. Binding selects an implementation before execution. Aliases retain the selected identity.
 
 ## Native batches
 
-The existing list entries/child loops, typed folds, struct children, validity handling, gathers, constant batches and counted value fallbacks retain their behavior. Compatibility calls forward to the same nested computation. Existing native specializations run before a fallback, and fallback instrumentation remains in brew-functions-common. Compiled implementations retain the original trusted lowering tags and existing vcall capabilities; backend admission stays with the current planner/engine paths.
+The existing list entries/child loops, typed folds, struct children, validity handling, gathers, constant batches and counted value fallbacks retain their behavior. Compatibility calls forward to the same nested computation. Existing native specializations run before a fallback, and fallback instrumentation remains in `brew_expr::fallback`. Compiled implementations retain the original trusted lowering tags and existing vcall capabilities; backend admission stays with the current planner/engine paths.
 
 Map lookups still insert casts in the binder, including the existing asymmetric string-key refusal and error stage. Struct/union constructors and extraction retain literal-dependent naming and position selection there, then attach the selected implementation. ROW recognition reads the lease's canonical function name rather than its arena identity token. Quantified collection folds also capture their implementation.
 
 ## Collection aggregates and lambdas
 
-list_aggr owns the collection definition in nested and receives a narrow ListAggregate capability during instance assembly. The provider owns aggregate state, update_runs/update_scattered and finalization. One capability call processes a batch; it does not introduce virtual dispatch per child element. The capability contract lives in brew-expr/function/list_aggregate.rs. Engine supplies the brew-functions-aggregate provider; nested depends on the shared contract and has no implementation dependency on aggregate.
+`list_aggr` receives a [ListAggregate](../../crates/brew-expr/src/function/list_aggregate.rs) implementation during assembly. The [aggregate provider](../../crates/brew-functions/src/aggregate/list_aggregate.rs) owns state, batch updates and finalization.
 
-LambdaFunction receives typed argument vectors, an input Chunk and a prepared body callback. Nested owns transform/filter batching, child gathering, element positions, reduction order and invocation semantics. brew-exec retains body/schema preparation and capture bindings; binder retains SQL syntax, parameter types and error placement. Canonical higher-order names and aliases live with nested computation. This contract does not add a user-defined higher-order function registry; common bound-expression and semantic catalog consolidation remains separate work.
+`LambdaFunction` receives typed argument vectors, an input chunk and a prepared body callback. The nested family owns transform/filter batching, child gathering, element positions, reduction order and invocation semantics. [Lambda execution](../../crates/brew-expr/src/executor/lambda.rs) prepares the body and captures. The binder handles syntax, parameter types and error placement.
 
 ## PostgreSQL array resources
 
@@ -32,7 +32,7 @@ Random array callbacks retain the existing single evaluation for a constant batc
 
 JSON document functions remain in the scalar JSON modules. VARCHAR or JSON inputs are parsed as JSON documents; to_json/from_json are serialization and conversion even when a native collection participates. Native VARIANT operations belong to nested. JSON table expansion remains a table-function responsibility.
 
-Scalar/table range and generate_series share a separate temporary series module with the existing calendar-step capability. Their generator ownership moves with table functions, independently of collection operators. Dedicated window migration, common expression semantics and final removal of compatibility packages retain their scheduled stages. This change adds no distributed executor, runtime container or session crate.
+Scalar and table forms of `range` and `generate_series` share [sequence stepping](../../crates/brew-functions/src/common/series.rs). See [table functions](34-table-functions-and-scans.md) for relation binding.
 
 ## Verification
 

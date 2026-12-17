@@ -1,5 +1,7 @@
 # The SQL and DuckDB compatibility folder
 
+> Historical design series. For the current implementation, see [the front end](../../planner/01-the-front-end.md) and [the compatibility harness](../../14-brewdb-compat.md#current-harness-integration).
+
 Written 14 September 2026, against brewdb at `e0f32d2`, brewdb-testing at `995f0e8`, and a DuckDB v2.0 alpha built at the same commit the grammar is vendored from, historical snapshot `cc7e7bac7f`. Every count in this folder was taken off that binary or out of that tree on that day, and every one of them says where it came from.
 
 ## Why this exists

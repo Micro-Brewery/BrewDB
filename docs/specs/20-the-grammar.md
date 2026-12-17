@@ -1,5 +1,7 @@
 # The grammar
 
+> The [DuckDB dialect](../../crates/brew-parser-duckdb/src/lib.rs) owns the [vendored grammar](../../crates/brew-parser-duckdb/grammar/VENDOR) and generated matcher tables. The [shared parser crate](../../crates/brew-parser/src/lib.rs) defines the AST. The [PostgreSQL grammar](../../crates/brew-parser-pg/src/lib.rs) has its own implementation. Measurements below retain their original revisions.
+
 Document 04 originally said the parser is hand-written recursive descent and that we start where DuckDB ended up, minus the generator. The second half of that sentence was wrong, and this document is the correction. Where DuckDB ended up is the generator. Their v2.0 parser is driven by a declarative PEG grammar that ships in the repository as sixty one kilobytes of text under the MIT license, and that file set is the definition of the dialect this project claims to be compatible with. We vendor it.
 
 This is the cheapest document in the specification. Everything else here is work that has to happen either way. This is the one piece of leverage that exists only because of what DuckDB shipped in August 2026, and taking it changes compatibility from a chase into a property that is maintained by a script.
@@ -24,7 +26,7 @@ The three consequences for this project, in order of how much they matter.
 
 ## 20.2 The artifact, measured
 
-The current grammar source is the official `v2.0.0` release at `d54cbbe3df17e8e5ce68312f483b4155836112aa`, matching brewdb-testing. Vendoring produces 41 grammar files, 6 keyword lists, 7 memoized rules and 26 matcher overrides; generation produces 514 keyword entries and 1,127 reachable rules in 4,825 nodes. `crates/brew-parser/grammar/VENDOR` records each checksum. The original survey and counts below describe the historical `cc7e7bac7f` snapshot retrieved on 10 September 2026; they are not measurements of the current release.
+The current grammar source is the official `v2.0.0` release at `d54cbbe3df17e8e5ce68312f483b4155836112aa`, matching brewdb-testing. Vendoring produces 41 grammar files, 6 keyword lists, 7 memoized rules and 26 matcher overrides; generation produces 514 keyword entries and 1,127 reachable rules in 4,825 nodes. `crates/brew-parser-duckdb/grammar/VENDOR` records each checksum. The original survey and counts below describe the historical `cc7e7bac7f` snapshot retrieved on 10 September 2026; they are not measurements of the current release.
 
 | | |
 |---|---|
@@ -50,7 +52,7 @@ The upstream tokenizer, `src/parser/peg/tokenizer/base_tokenizer.cpp`, is 613 li
 The official release adds an orthogonal bare-label keyword class and the BareColLabel identifier suggestion. A bare alias must use that class rather than automatically accepting every unreserved word. It also constructs AnyOperatorLiteral with OperatorMatcherMode::ALL_OPERATORS, so the extracted override metadata must preserve constructor modes as well as suggestions; otherwise comparisons such as x = ANY (...) stop parsing. The generator and matcher implement both distinctions.
 
 
-**Vendored verbatim, byte for byte.** `src/parser/peg/grammar/statements/*.gram` and `src/parser/peg/grammar/keywords/*.list`, plus upstream's `LICENSE` as `LICENSE.duckdb`. These land in `crates/brew-parser/grammar/` under a `VENDOR` file recording the upstream URL, the ref, the resolved commit SHA, the retrieval date, and a SHA-256 per file.
+**Vendored verbatim, byte for byte.** `src/parser/peg/grammar/statements/*.gram` and `src/parser/peg/grammar/keywords/*.list`, plus upstream's `LICENSE` as `LICENSE.duckdb`. These land in `crates/brew-parser-duckdb/grammar/` under a `VENDOR` file recording the upstream URL, the ref, the resolved commit SHA, the retrieval date, and a SHA-256 per file.
 
 **Derived and vendored alongside**, both with their own checksums, both covered in section 20.4: `memoized_rules.list` and `matcher_overrides.list`.
 
@@ -78,7 +80,7 @@ Each override carries a third field, the suggestion state it was constructed wit
 
 ## 20.5 The generator and the rule table
 
-`cargo xtask gen-grammar` reads the vendored tree and writes `crates/brew-parser/src/generated/`, apart from the keyword table, which goes to `crates/brew-common/src/generated/` because printing a type quotes a field name that is a keyword and the type printer is below the parser. The output is checked in. CI regenerates and fails on any diff, which is what actually enforces that nobody hand edits the generated file either.
+`cargo xtask gen-grammar` reads the vendored tree and writes `crates/brew-parser-duckdb/src/generated/`, apart from the keyword table, which goes to `crates/brew-common/src/generated/` because printing a type quotes a field name that is a keyword and the type printer is below the parser. The output is checked in. CI regenerates and fails on any diff, which is what actually enforces that nobody hand edits the generated file either.
 
 Four decisions, written down because they will otherwise be relitigated.
 
@@ -161,7 +163,7 @@ The cost of memoizing successes is that a failed attempt must not truncate the n
 Written down because it will be run by somebody who has not read this document.
 
 1. `cargo xtask vendor-grammar <ref>` fetches the grammar at the ref, resolves it to a commit SHA, rewrites `VENDOR`, and refuses to write anything if the upstream layout has moved. With no argument it re-fetches the ref already recorded, which is how you find out whether upstream has moved without deciding to move with it. If every checksum comes back the same it writes nothing at all and says so, leaving the pin at the commit where the content was last actually different. DuckDB lands several commits a day and almost none of them touch these forty files, so a tool that rewrote the pin and the date on every run would put a diff in the working tree every time and train everybody to ignore the one that means something.
-2. `git diff crates/brew-parser/grammar` is the complete syntactic change in that release. Read it. For a patch release it is tens of lines.
+2. `git diff crates/brew-parser-duckdb/grammar` is the complete syntactic change in that release. Read it. For a patch release it is tens of lines.
 3. `cargo xtask gen-grammar`. The table diff should be proportionate to the grammar diff. If it is not, the generator has a bug and that is the finding.
 4. Run the differential parse harness from document 14 against the new DuckDB build. Accept and reject must agree across the whole corpus. New syntax that we now parse and cannot yet transform shows up here as a refusal by name, never as a syntax error.
 5. Every new rule with no transformer case gets a refusal naming it and an issue. That is the entire cost of falling behind on semantics and it is bounded and visible.

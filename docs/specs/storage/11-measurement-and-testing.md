@@ -52,17 +52,7 @@ Keep raw profiles, reports and benchmark samples under `target/querybrew/`. Writ
 
 The repository's [agent instructions](../../../AGENTS.md) govern PR delivery, including local full regression, MSRV, the compatibility corpus and remote CI for the final candidate.
 
-On Linux x86-64 the full local workflow is:
-
-```sh
-CARGO_INCREMENTAL=0 \
-CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-RUSTFLAGS="-D warnings -C target-cpu=x86-64-v3" \
-RUSTDOCFLAGS="-D warnings" \
-cargo xtask ci --full
-```
-
-Use the sibling testing checkout by default and confirm that corpus and MSRV actually ran. Keep its engine dependencies optimized with debug assertions and the generated parser's package debug override.
+Use the [full local regression command](../../../AGENTS.md#local-regression-before-a-pr) for the target architecture. Confirm that MSRV and both suites in the [corpus stage](../../../xtask/src/conform.rs) ran against this checkout. The harness must resolve the local `brew` library and use its shell through `BREW_COMPAT_BREW`.
 
 Before creating or updating a PR, run `cargo xtask bench clickbench` and `cargo xtask bench tpch` against merge-base and final candidate builds unless explicitly waived. They cover all 43 ClickBench queries and 22 TPC-H SF10 queries. Report blocked suites as unmeasured.
 

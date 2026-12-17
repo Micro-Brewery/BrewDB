@@ -25,7 +25,7 @@ Six kinds:
 | `BREWDP1` | one per column pair | the dependence sketch of section 3.7 |
 | `BREWFB1` | one per table | the observation log of document 06 |
 
-This historical layout proposal reused a frequency-synopsis payload through a section reference. Current native frequency tags and their accepted layouts are defined by the [native reader](../../../crates/brew-native/src/lib.rs), not by that proposed version number. The [current certificate contract](../storage/05-statistics-and-certificates.md) specifies when a consumer may use the result and when it must fall back.
+This historical layout proposal reused a frequency-synopsis payload through a section reference. Current native frequency tags and their accepted layouts are defined by the [native reader](../../../crates/brew-storage-cask/src/lib.rs), not by that proposed version number. The [current certificate contract](../storage/05-statistics-and-certificates.md) specifies when a consumer may use the result and when it must fall back.
 
 ## 3.3 `BREWCS1`, the column summary
 

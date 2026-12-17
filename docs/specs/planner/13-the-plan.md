@@ -2,7 +2,7 @@
 
 ## 13.1 Implemented baseline
 
-This inventory is checked against revision `fd14a363556c3864f4e493d50b132611ba461e3e`. It replaces the old implementation stages and churn counts; it is not a new benchmark result.
+This table summarizes the [planner contracts](00-README.md). Each row separates implemented behavior from limits and research questions.
 
 | Earlier goal | Present evidence | Remaining boundary |
 | --- | --- | --- |
@@ -11,7 +11,7 @@ This inventory is checked against revision `fd14a363556c3864f4e493d50b132611ba46
 | Facts with classes | `Stat<T>`, Use API, generation-tagged counts and plan statistics | Not every proposed statistic has a producer/consumer |
 | Join ordering | Greedy plus bounded DPccp | No general DPhyp or wall-clock rollback deadline |
 | Exact reduction | Graph paths and Consistent MIN/MAX reducer | No universal LargestRoot/SafeSubjoin transfer phase |
-| Physical plan | Compiled `Rel`; vectorized builder choices | No common explicit physical artifact for both engines |
+| Physical plan | Both backends use the [shared physical plan](10-physical-planning.md) | The compiled translator may decline unsupported shapes |
 | Pipeline representation | Vectorized graph; compiled stages and QIR | No common interpreted block program |
 | Encoded execution | Several admitted native/vector paths | No universal representation negotiation pass |
 | Compiler backends | Interpreter, direct and optional Cranelift | Coverage and platform/feature admission |

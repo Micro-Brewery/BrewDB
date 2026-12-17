@@ -1,5 +1,7 @@
 # Execution: vectors, operators, morsels, hash tables, spilling
 
+> Historical design. For the current implementation, see [execution](engine/00-README.md) and [physical operators](32-physical-operator-contract.md).
+
 Document 06 specified what an encoded vector is and what an operator is allowed to do with one. This document specifies the operators themselves, the data structures they use, and the runtime behaviour that makes them adaptive. It is the largest single body of code in the project and it is where the second and third factors of the performance target come from after the format has delivered the first.
 
 ## 7.1 The vector interface

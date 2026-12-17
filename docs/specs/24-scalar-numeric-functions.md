@@ -1,14 +1,14 @@
 # Scalar numeric functions
 
-The numeric migration keeps signature rules and executable definitions in brew-functions-scalar. The implementation package depends on brew-expr contracts and brew-functions-common computation; neither depends on the implementation package. Engine assembles the builtin set through register_all.
+[brew_functions::scalar](../../crates/brew-functions/src/scalar/mod.rs) owns numeric signatures and implementations. It uses the contracts in `brew_expr::function` and shared algorithms in `brew_functions::common`. [Registration](../../crates/brew-functions/src/common/registration.rs) assembles the builtin families.
 
 ## Function ownership
 
-The scalar package owns arithmetic, numeric math and rounding, integer and bit-string operators, encoding and digest functions, including to_base and PostgreSQL bytea bit access. signature.rs holds 81 canonical scalar definitions with their arities, aliases, declared catalog shapes, resolved cast/return rules and mismatch candidates. It retains decimal carry/product scales, integer division, floating-point width, BIGNUM and PostgreSQL numeric rules. The old brew-functions signature module exposes a temporary facade over these definitions for existing binder and catalog consumers. Shared numeric/temporal operators select their respective scalar owners during binding; aggregate declarations and state computation belong to brew-functions-aggregate.
+The scalar module owns arithmetic, numeric math and rounding, integer and bit-string operators, encoding and digest functions, including `to_base` and PostgreSQL bytea bit access. [Numeric signatures](../../crates/brew-functions/src/scalar/signature.rs) specify arities, aliases, catalog shapes, casts, return types and diagnostics. [Aggregate functions](27-aggregate-functions.md) own aggregate declarations and state.
 
 execution.rs owns the original typed arithmetic, bitwise, sign and slash loops, widened decimal addition/subtraction, physical form pairings and scalar error text. math.rs, pg_math.rs, bits.rs, bit_string.rs, codec.rs, pg_codec.rs and hashing.rs contain the family computations. PostgreSQL math and encoding select the existing prosrc implementation and retain their own NULL, range, domain, SQLSTATE and error-placement rules. Duplicate numeric signature entries and computations are removed from the old mixed modules.
 
-Text, date/time and interval arithmetic, date infinity checks, JSON and random/setseed/sleep now follow [the scalar context boundary](25-scalar-context-functions.md). Numeric/temporal operator assembly selects the final implementation during binding. Aggregate mean reconstruction, bitstring_agg state and TDigest remain with the aggregate implementation. Nested overloads retain their compatibility facade until their own migration. Legacy consumers forward to their owners without a second computation implementation.
+Text, date/time and interval arithmetic, date infinity checks, JSON and random/setseed/sleep now follow [the scalar context boundary](25-scalar-context-functions.md). Numeric/temporal operator assembly selects the final implementation during binding. Aggregate mean reconstruction, bitstring_agg state and TDigest remain with the aggregate implementation. See [nested overloads](26-nested-functions.md) for collection arguments.
 
 ## Binding and execution
 
@@ -22,7 +22,7 @@ Plan::string exposes a trusted builtin lowering tag to existing arithmetic recog
 
 Constant input batches evaluate once. Typed loops retain flat/constant/dictionary mappings, integer opening rules, validity masks, decimal storage, batch fusion and existing overflow checks. Null rows never evaluate masked operands. Unsupported forms retain the existing counted row fallback. SQL name dispatch in that fallback remains the original behavior; it is not a new row-level registry lookup.
 
-Shared validity/output helpers and the static binary form macro live in functions-common. They know neither SQL names nor the registry. Scalar adapters depend on common; common never depends on a concrete family. Kernels temporarily depends on scalar for forwarding, so its rank is 5; its downstream consumers retain strict ordering in xtask/layers.toml. The numeric rank values do not add runtime layers.
+Shared validity/output helpers and the static binary form macro live in `brew_functions::common`. They know neither SQL names nor the registry. Scalar adapters depend on common; common never depends on a concrete family. Kernels temporarily depends on scalar for forwarding, so its rank is 5; its downstream consumers retain strict ordering in xtask/layers.toml. The numeric rank values do not add runtime layers.
 
 ## Verification
 

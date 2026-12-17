@@ -2,9 +2,9 @@
 
 ## 10.1 Present boundary
 
-The vectorized engine constructs executable operators directly from the optimized plan in `brew-exec::build`. It recognizes metadata answers, aggregate forms, graph joins, sideways restrictions and pipeline breakers. Physical choices are split between optimizer passes, this builder and runtime operators. [Builder](../../../crates/brew-exec/src/build.rs)
+[PhysicalPlanner](../../../crates/brew-physical-planner/src/planner/physical_planner.rs) visits logical operators and builds a [PhysicalPlan](../../../crates/brew-physical-planner/src/plan/plan.rs) in child-before-parent order. Operators carry input indices, logical identities, schemas and properties. The same contract covers scans, joins, aggregates and terminal writes.
 
-The compiled engine already has a separate `brew-qc-plan::Rel` tree, lowerings and refusal results. Its physical and pipeline representations cover a supported subset; they are not a shared physical plan for all vectorized execution. The earlier assertion that brewdb has no physical plan anywhere is obsolete. [Compiled plan](../../../crates/brew-qc-plan/src/lib.rs)
+The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs) prepares state and connects pipelines. The [compiled translator](../../../crates/brew-exec-compiled/src/plan/mod.rs) lowers supported physical operators into its own relational tree and can decline before execution. [Operator admission](../32-physical-operator-contract.md) describes these boundaries.
 
 ## 10.2 Decision ownership
 
@@ -17,9 +17,9 @@ The compiled engine already has a separate `brew-qc-plan::Rel` tree, lowerings a
 | Exact metadata answer | Applicable optimizer and builder recognizers |
 | Parallel width and work division | Source and pipeline scheduling |
 | Actual key membership, forms and spill moment | Runtime |
-| Compiled supported path | `brew-qc-plan`, pipeline lowering and driver |
+| Compiled supported path | `brew-exec-compiled` translation, pipeline lowering and driver |
 
-Moving a choice should improve attribution and testability while preserving its working admission checks. It does not require moving every existing pass into a new crate before useful work can land. [Build sides](../../../crates/brew-optimizer/src/sides.rs), [dense](../../../crates/brew-optimizer/src/dense.rs), [cluster](../../../crates/brew-optimizer/src/cluster.rs), [link](../../../crates/brew-optimizer/src/link.rs)
+Moving a choice should improve attribution and testability while preserving its working admission checks. It does not require moving every existing pass into a new crate before useful work can land. [Build sides](../../../crates/brew-logical-planner/src/optimizer/sides.rs), [dense](../../../crates/brew-logical-planner/src/optimizer/dense.rs), [cluster](../../../crates/brew-logical-planner/src/optimizer/cluster.rs), [link](../../../crates/brew-logical-planner/src/optimizer/link.rs)
 
 ## 10.3 Facts and proof
 
@@ -37,7 +37,7 @@ Code identity includes the dictionary domain. Codes from unrelated dictionaries 
 
 ## 10.5 Aggregation and join selection
 
-Aggregation includes exact summary answers, direct addressing, dictionary-code paths, closed groups, radix-partitioned tables, shared state and distinct/mixed specializations. Selection is not one general strategy field with every alternative forceable through the seam registry. [Aggregation](../engine/07-aggregate.md), [construction](../../../crates/brew-exec/src/build.rs)
+Aggregation includes exact summary answers, direct addressing, dictionary-code paths, closed groups, radix-partitioned tables, shared state and distinct/mixed specializations. Selection is not one general strategy field with every alternative forceable through the seam registry. [Aggregation](../engine/07-aggregate.md), [construction](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs)
 
 A shared concurrent table versus per-instance partitioned state is a measured choice depending on cardinality, skew, synchronization, memory and merge work. No unconditional winner or universal fitted crossover is specified. Any new selector must retain a reference path and report the chosen implementation.
 
@@ -55,12 +55,12 @@ The old proposals for globally reserved physical states and continuous spilling 
 
 ## 10.7 Attributable physical choices
 
-A future explicit physical representation for more vectorized paths should first record the same decisions the existing builder makes. Each field should have a consumer, a reason and applicable fact/provenance. Initial lowering may wrap a current operator instead of replacing its implementation.
+A physical operator preserves its logical identity when the builder binds it to execution resources. For a fused scan, the [predicate](../../../crates/brew-physical-planner/src/operators/table_scan/predicate.rs) also retains the original logical filter for attribution.
 
-The first exit criterion is equivalent results and no unexplained regression, followed by observable coverage and fewer repeated recognizers. A second structure with unconsumed fields is not progress.
+When reviewing a shortcut, compare the accepted and declined plan shapes, the output rows and the counters for the original operator. Record which metadata or layout made the shortcut valid.
 
 ## 10.8 Pipeline lowering
 
-Pipelines need explicit sources, breakers, state ownership and dependencies. The compiled engine has these artifacts today; the vectorized engine constructs them through its operator graph. [Pipeline program](16-pipeline-program.md)
+[Vectorized pipelines](../../../crates/brew-pipeline/src/pipeline.rs) connect execution states, while [compiled stages](../../../crates/brew-exec-compiled/src/pipe/mod.rs) schedule generated work. Both lower from the shared physical contract.
 
-Compiled admission, tier behavior, generated code and ABI are owned by [compiler](../compiler/00-README.md). Changes to the optimizer or common fact contract must account for both routes without claiming identical physical coverage.
+See [pipeline representations](16-pipeline-program.md) and [compiler tiers](../engine/04-expressions.md#47-query-compilation) for the execution details.

@@ -21,7 +21,7 @@ TPC-H, JOB, CEB and TPC-DS exercise different combinations of join order, correl
 | Grouped DISTINCT | Specialized sets, exchanges or rewrite | State, duplicate semantics and merge work |
 | String predicates and functions | Prepared expressions and eligible kernels | Calls, decoded bytes and actual form |
 
-The source implementation determines coverage for each shape. No table here promises that every spelling or expression gets the specialized path. [Pruning](../../../crates/brew-optimizer/src/columns.rs), [builder](../../../crates/brew-exec/src/build.rs), [aggregation](../engine/07-aggregate.md), [expressions](../engine/04-expressions.md)
+The source implementation determines coverage for each shape. No table here promises that every spelling or expression gets the specialized path. [Pruning](../../../crates/brew-logical-planner/src/optimizer/columns.rs), [builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs), [aggregation](../engine/07-aggregate.md), [expressions](../engine/04-expressions.md)
 
 ## 11.3 Reproducing a claim
 

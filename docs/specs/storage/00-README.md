@@ -1,15 +1,15 @@
 # Storage
 
-This is the consolidated storage design for brewdb `fd14a363556c3864f4e493d50b132611ba461e3e`, workspace version `0.10.16`, checked on 18 November 2026. It replaces the earlier versioned storage proposals with a source-based description of current interfaces and separately identified remaining work.
+[Cask](../../../crates/brew-storage-cask/src/lib.rs) owns the native file format, pages and directories. [Storage](../../../crates/brew-storage/src/lib.rs) provides the engine contracts, row structures, indexes and physical log. [Transaction coordination](../../../crates/brew-txn/src/lib.rs) owns snapshots, conflict validation and the logical journal. The [engine](../../../crates/brew-engine/src/persistence.rs) connects these components to a database.
 
-The native format is brewdb's own single-file columnar snapshot format. `brew-native` owns its persistent pages, catalog and table directories. `brew-storage` supplies mutable and frozen row structures; database integration and the WAL establish transactional durability. Native storage is not DuckDB's file layout: `brew-duckdb-format` is still a scaffold in this checkout. [Native format](../../../crates/brew-native/src/lib.rs), [storage structures](../../../crates/brew-storage/src/lib.rs), [database](../../../crates/brew-engine/src/database.rs), [compatibility scaffold](../../../crates/brew-duckdb-format/src/lib.rs)
+[Table storage and scans](../34-table-functions-and-scans.md) also cover external files. The [Insert contract](../35-insert.md) explains how an execution delivers rows and when the engine can publish them.
 
 ## Reading map
 
 | Topic | Document | Implementation |
 | --- | --- | --- |
 | Versions, granularity and directory | [File layout](01-file-layout.md) | `Catalog`, `Table`, `Stripe`, `Reader` |
-| Streaming, preparation and publication | [Writing](02-writing-and-checkpoint.md) | `Writer`, `Preparer`, `NativeSink` |
+| Streaming, preparation and publication | [Writing](02-writing-and-checkpoint.md) | `Writer`, `Preparer`, `TableWriter` |
 | Projected scans, sparse reads and caching | [Reading](03-reading-and-cache.md) | `Reader`, `PagePool`, executor source |
 | Types, codecs and dictionary identities | [Encoding](04-encoding-and-dictionaries.md) | encoding chooser, global dictionaries, nested codec |
 | Bounds, summaries, ordering and proof | [Statistics](05-statistics-and-certificates.md) | `Range`, native stats, `Stat<T>` |
@@ -25,7 +25,7 @@ The native format is brewdb's own single-file columnar snapshot format. `brew-na
 
 The writer uses numeric format 31; the reader explicitly accepts formats 22 through 31. The magic remains `BREWNV10`, so its suffix is not the numeric format. The header is 80 bytes and holds two directory-generation slots. The top-level catalog names tables; table directories are opened lazily.
 
-Native stripes group up to 64 appended parts. Current execution vectors hold up to 8,192 rows; the hot/frozen stripe directory uses 524,288-row stripes, while MemoryTable retains 122,880-row groups. Native part row counts are recorded rather than inferred from a universal 1,024-row size. These units must not be confused with Parquet row groups or the old proposed fixed native blocks. [Constants and serialization](../../../crates/brew-native/src/lib.rs), [vector width](../../../crates/brew-vector/src/vector.rs), [delete-vector granularity](../../../crates/brew-storage/src/deletes.rs), [memory groups](../../../crates/brew-storage/src/memory.rs)
+Native stripes group up to 64 appended parts. Current execution vectors hold up to 8,192 rows; the hot/frozen stripe directory uses 524,288-row stripes, while MemoryTable retains 122,880-row groups. Native part row counts are recorded rather than inferred from a universal 1,024-row size. These units must not be confused with Parquet row groups or the old proposed fixed native blocks. [Constants and serialization](../../../crates/brew-storage-cask/src/lib.rs), [vector width](../../../crates/brew-vector/src/vector.rs), [delete-vector granularity](../../../crates/brew-storage/src/deletes.rs), [memory groups](../../../crates/brew-storage/src/memory.rs)
 
 ## Contract and boundaries
 

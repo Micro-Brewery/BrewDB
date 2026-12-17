@@ -1,5 +1,7 @@
 # DuckDB compatibility
 
+> Historical design. For the current implementation, see [compatibility testing](14-brewdb-compat.md#current-harness-integration) and [native storage](05-storage.md).
+
 Axis 1 says 100 percent compatible with DuckDB. That phrase means nothing until it is decomposed into surfaces, each of which is separately claimable and separately measurable. This document does the decomposition. Document 14 specifies the harness that verifies each claim; this one specifies what the claims are.
 
 The reason this is a well-posed problem now and would not have been eighteen months ago is that DuckDB v2.0 froze things that used to move: a stable C extension ABI specified in versioned YAML files, storage format v2.0, and a documented client-server wire protocol. Before that, targeting compatibility meant chasing a moving target with no written specification. It is still partly that, and section 12.7 is honest about it.

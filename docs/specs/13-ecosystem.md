@@ -1,5 +1,7 @@
 # Ecosystem: files, formats, lakehouse, clients
 
+> Historical design. For the current implementation, see [file functions and COPY](34-table-functions-and-scans.md) and [interfaces](18-package-layout.md).
+
 A database that only reads its own format is a database nobody adopts. DuckDB's success is at least as much about being the easiest way to query a Parquet file as it is about its engine. This document covers the formats we read and write, the lakehouse surface, and the language bindings.
 
 ## 13.1 Parquet

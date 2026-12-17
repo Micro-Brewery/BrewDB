@@ -1,5 +1,7 @@
 # Code generation: four tiers
 
+> Historical design. For the current implementation, see [execution tiers](engine/04-expressions.md#47-query-compilation) and [pipeline lowering](planner/16-pipeline-program.md).
+
 The compiled-versus-vectorized argument has been running since 2018 and the honest answer from the literature is that neither wins outright. Kersten's "Everything You Always Wanted to Know About Compiled and Vectorized Queries" measured both carefully and found the difference small compared to the differences caused by data layout and memory access, with compilation winning on computation-heavy queries and vectorization winning on memory-bound ones. Umbra's answer was tiers. Photon's answer was to stay vectorized and get adaptive. Both work.
 
 Our answer is tiers, for a specific reason that is not about which is faster: the interpreted tier is the correctness reference, and having a slow, simple, always-available implementation that every faster tier is differentially tested against is worth more to this project than the last 15 percent of any single approach.

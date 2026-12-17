@@ -1,5 +1,7 @@
 # Transactions, durability and the catalog
 
+> Historical design. For the current implementation, see [transaction coordination and recovery](storage/07-transactions-and-recovery.md).
+
 An analytical engine's transaction system is small compared to an OLTP system's and it is not optional. Users load, update, delete and expect the file to survive a crash. This document specifies the concurrency model, MVCC, the write-ahead log, checkpointing and DDL. None of it is novel and that is intentional: the innovation budget is spent in documents 05, 06 and 07, and here the goal is to be boring and correct.
 
 ## 11.1 The concurrency model

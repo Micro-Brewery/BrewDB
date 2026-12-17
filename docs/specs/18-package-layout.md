@@ -1,8 +1,8 @@
 # Package layout
 
-Document 00 says modular via crates so that modern research can be absorbed. That phrase is easy to write and it only means something if the boundaries are drawn where the research actually arrives. This document draws them, states the dependency rules, and sets the stability tiers.
+[Cargo.toml](../../Cargo.toml) defines the workspace and exact version pins. [xtask/layers.toml](../../xtask/layers.toml) assigns ranks and roles to database packages. Use `cargo metadata --locked --format-version 1 --no-deps` to enumerate workspace members, including the separate `xtask` tool.
 
-The failure mode being avoided is a crate tree that looks modular and is not: forty crates that all depend on each other, where changing an encoding means touching nine of them. The test of a boundary is whether a new idea from a paper can be implemented behind it without changing anything above it.
+The graph separates logical semantics, physical operators, execution backends and storage providers. [Architecture](04-architecture.md) follows a statement across those boundaries.
 
 ## 18.1 The tree
 
@@ -12,7 +12,7 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 `brew-common` (rank 0), the types, values, error types, metrics, seam machinery (`Strategy` trait, registries, provenance, session settings), arena utilities, hashing, and GUC parameters everything needs. Depends on nothing in the workspace.
 
-`brew-io` (rank 1), files, direct I/O, io_uring, the thread pool backend, object storage, and the interception shim from document 16.5. Depends on `brew-common`.
+`brew-io` (rank 1) provides positional file access, request submission, a blocking worker pool, mapping support and simulated filesystems. See [I/O and memory](storage/10-memory-and-io.md).
 
 `brew-vector` (rank 1), vectors, physical forms, validity, selection vectors, string representation, block compression codecs, and encodings (`encoding/`, `compress/`). This is the widest interface in the system per document 7.1 and the boundary behind which new encodings and codecs land without changing anything above it.
 
@@ -54,9 +54,9 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 **Logical and physical planning (Ranks 5 to 12).**
 
-`brew-logical-planner` (rank 5), logical query compilation organized into four explicit responsibility areas: `plan/` (immutable bound logical plan IR, `OperatorArena`, `PlanAnnotations` side tables, validation, `Shape`, and textual round-trip), `operators/` (`LogicalOperator` trait, `LogicalOperatorVisitor`, and all 26 concrete logical operators in dedicated modules), `bind/` (`BindContext`, `StatementContext`, `Binder`, visitor-driven statement/expression binding with `ScopedStatementDispatcher` and `ExprBinderDispatcher` extension registries, SQL name, type, overload, and subquery binding), and `optimizer/` (unified `Pass` / `OptimizerRule` trait, extensible `OptimizerPipeline`, cardinality estimation, join ordering, and predicate transfer). Language policy (`Dialect`, `Semantics`) is statically enforced by `cargo xtask layers` to stop at `bind/`.
+`brew-logical-planner` (rank 5) owns [binding](../../crates/brew-logical-planner/src/bind/mod.rs), [logical operators](33-logical-operator-contract.md), the plan arena, annotations, validation, text round trips, [optimization](planner/03-the-pass-pipeline.md) and EXPLAIN formatting. `Binder::bind` resolves a parsed statement. The optimizer rewrites the bound plan.
 
-`brew-physical-planner` (rank 12), single immutable `PhysicalPlan` IR, all 26 built-in `PhysicalOperator` implementations, preparation of serializable read sets, and visitor-driven `PhysicalPlanner` (`LogicalOperatorVisitor` dispatching into per-operator-family `plan_*.rs` builders, plus `PhysicalPlannerRule` extension/override hooks) shared by both execution backends with zero legacy fallback, organized into `plan/`, `planner/` and `operators/`.
+`brew-physical-planner` (rank 12) lowers logical nodes through `PhysicalPlanner` and its rules. It owns the [physical plan and operator contract](32-physical-operator-contract.md), input layouts, preparation of serializable read sets and the shared operator implementations used by the two backends.
 
 **Execution backends (Rank 13 equal siblings).**
 
@@ -70,7 +70,7 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 `brew` (rank 17), the composition root for file functions and Cask and the stable Rust embedding facade (`Database`, `Connection`, `Prepared`, `Appender`, `QueryResult`).
 
-`brew-ffi` (rank 19), C FFI surface (`libduckdb`-compatible and native C bindings).
+`brew-ffi` (rank 19) exposes native C bindings and a [subset of the DuckDB C API](../../crates/brew-ffi/src/lib.rs).
 
 `brew-cli` (rank 19), the interactive and batch `brew` CLI binary (the only crate permitted to configure an optional global allocator feature).
 
@@ -84,17 +84,17 @@ Crate dependencies follow the ranks enforced by `xtask/layers.toml` and `cargo x
 
 ## 18.2 Dependency rules
 
-**Dependencies point downward only, and it is checked in CI by a graph tool, not by convention.** A cycle is a build failure.
+`cargo xtask layers` checks workspace dependency ranks, role and edge restrictions, usage of production dependencies and the boundary for dialect policy. See the [checker](../../xtask/src/layers.rs) for the scope of each check.
 
-**Backend selection and query lifecycle belong in `brew-engine`.** Vectorized pipeline construction belongs in `brew-exec-vectorized`, compiled query execution belongs in `brew-exec-compiled`, and pipeline dependency driving belongs in `brew-pipeline`. Neither execution backend depends on the other. No format crate, encoding layer, or storage crate depends on an executor, keeping format readers and storage engines usable and testable standalone. The `brew` facade depends on `brew-engine` rather than directly on either backend.
+`brew-engine` owns backend selection and the query lifecycle. Vectorized pipeline construction belongs in `brew-exec-vectorized`, compiled query execution belongs in `brew-exec-compiled`, and pipeline dependency driving belongs in `brew-pipeline`. Neither execution backend depends on the other. No format crate, encoding layer, or storage crate depends on an executor, keeping format readers and storage engines usable and testable standalone. The `brew` facade delegates execution to `brew-engine`.
 
-**`brew-vector` is depended on by almost everything and depends on almost nothing.** Its interface is specified before the operators are written and changed only by RFC, per document 7.1.
+`brew-vector` defines shared vector forms, selection and validity. Check the effects of a layout change on [storage encodings](storage/04-encoding-and-dictionaries.md) and [execution](engine/03-data-plane.md).
 
-**Feature flags are for optional functionality, never for correctness variants.** No feature flag changes a query's answer. A flag that turns off the JIT changes how the answer is computed and not what it is, and document 16.3 proves that.
+Feature flags select optional functionality. Check equivalent SQL results across supported execution modes and record any compiled refusal or fallback.
 
-**Outside crates are the exception and not the default**, on the terms section 18.5 sets out. One of them is the global allocator, which no library in this workspace may set and the shell does.
+[External dependencies](#185-external-dependencies-and-allocator-selection) are declared in the workspace. The shell owns its allocator choice.
 
-**Compile time is a tracked metric with a budget.** Ten minutes for a clean release build of the whole workspace, measured in CI, and a change that pushes past it is a change that needs to justify itself. The kernel generator in document 7.3 is the main risk here and its table is the throttle.
+Clean release build time is a design budget. Record the machine, toolchain, build profile and cache state when evaluating it.
 
 ## 18.3 Stability tiers
 
@@ -102,46 +102,28 @@ Three tiers, because "we might change this" and "we will never change this" are 
 
 **Tier 1, stable and semantically versioned.** The `brew` crate's public API, the C API, the SQL surface, the storage format, and the four compatibility levels. Breaking changes require a major version and a migration path. The storage format additionally requires that an old file always opens in a new version, forever.
 
-**Tier 2, public but versioned with the workspace.** `brew-parser`, `brew-logical-planner`, `brew-physical-planner`, `brew-formats`. Useful standalone, published to crates.io, may break at a minor version with a changelog entry. These are the crates someone builds a different tool on and they are worth publishing for that reason.
+**Tier 2, public and versioned with the workspace.** `brew-parser`, `brew-logical-planner`, `brew-physical-planner` and `brew-formats` may change their interfaces at a minor version with a [changelog entry](../../CHANGELOG.md).
 
-**Tier 3, internal.** Everything else. Published to crates.io so that the workspace builds from a registry, documented as internal, no stability promise at all. Anyone depending on `brew-exec-vectorized` or `brew-exec-compiled` internals has been told what they are doing.
+**Tier 3, internal.** Other workspace crates can change with the engine. This includes the backend-specific lowering and execution APIs.
 
 ## 18.4 How research gets absorbed
 
 The claim in document 00 is that the crate structure lets modern work be adopted without a rewrite. Concretely, for the kinds of work document 01 surveys.
 
-**A new encoding.** A module in `brew-encoding`, a row in the candidate table, kernels generated. Nothing above changes. This is the case the tree is most optimized for because it is the case that recurs most often.
+**A new encoding.** Start with [vector encodings](../../crates/brew-vector/src/encoding/mod.rs). A persistent encoding also needs reader and writer support, a compatibility decision and [storage tests](storage/11-measurement-and-testing.md).
 
 **A new operator algorithm** belongs to a `PhysicalOperator` and its `PhysicalPlannerRule` inside `brew-physical-planner`. Every built-in logical operator lowers through the single `PhysicalPlan` consumed by both `brew-exec-vectorized` and `brew-exec-compiled`; extensions implement the common operator and execution roles. A separate vectorized operator tree is not introduced.
 
-**A new optimizer rewrite.** A pass implementing `Pass` (`OptimizerRule`) in `brew-logical-planner/src/optimizer/` registered in `OptimizerPipeline`, automatically getting per-pass disabling and automatic bisection.
+**A new optimizer rewrite.** Implement the [pass contract](../../crates/brew-logical-planner/src/optimizer/pass.rs) and test it in the required sequence. Add built-in passes to the [ordered list](../../crates/brew-logical-planner/src/optimizer/mod.rs).
 
-**A new execution model**, which is the hardest case and the one where a clean boundary is worth the most. A GPU backend, a different compilation strategy, a different vectorization width: this consumes a physical plan and produces results, which is why document 13.6 makes the physical plan serializable to Substrait. Sirius is the existence proof that this shape works.
+**A new execution model.** Consume the [physical plan](32-physical-operator-contract.md), define admission and refusal behavior, and integrate with engine selection, accounting and cancellation. See [the current backends](engine/00-README.md).
 
-**A new file format.** A crate alongside `brew-parquet`, depending only on `brew-vector`.
+**A new file format.** Add the reader or writer to [brew-formats](../../crates/brew-formats/src/lib.rs). [brew-storage-file](../../crates/brew-storage-file/src/lib.rs) binds SQL options, paths and storage targets. See [table functions and COPY](34-table-functions-and-scans.md).
 
 **What the tree does not make easy**, and it is worth being honest about it: changing the vector size, changing the physical form set, or changing the string representation. Those are in `brew-vector` and they touch everything. That is the price of having a wide fast interface at the bottom, it is the right price, and it is exactly why document 00 settles the vector size up front rather than leaving it to be discovered. #480 changed it anyway, from 1024 to 8192, and the blast radius was smaller than this paragraph expects: the constant itself, and eight tests across four crates that had written a length down instead of working it out from the constant. The tests were the whole of the cost, which says the thing to be careful about is not the size but whether the code that depends on it says so.
 
-## 18.5 The zero dependency rule, and the one exception
+## 18.5 External dependencies and allocator selection
 
-The rule that the rest of this document keeps referring to, written down here because it was being cited before it was stated.
+The [workspace manifest](../../Cargo.toml) lists shared external versions. Individual package manifests select dependencies and features. Examples include time zone and math support, the PostgreSQL server’s TLS providers and the optional Cranelift backend. To check a specific build, use `cargo tree -p brew-cli -e features` or `cargo tree -p brew-protocol-pg -e features`.
 
-**The engine does not depend on outside crates for anything it could write.** That is why `brew-compress` contains a Snappy and a zstd rather than a line in a manifest, why [executor hashing](engine/06-hash.md#65-hash-function) uses workspace primitives and [batched I/O](engine/05-scan.md#53-batched-io) uses the existing file and worker-pool interfaces. What it buys is a build with a small attack surface, a compile time nobody else controls, and no day where a dependency's major version decides what the engine does next.
-
-The rule is about the engine. It is not about the shell.
-
-**A global allocator is an exception because it is not a library's to choose.** In Rust exactly one crate in a program may set `#[global_allocator]`, and a library that sets one has taken the choice away from every program that embeds it. For `brew` that is the Rust API, the C API, the Arrow bridge and anything linking any of them, and none of those asked. So the attribute belongs on a binary, the workspace has one binary that ships, and `crates/brew-cli/src/main.rs` is where it goes. Nothing the engine links picks up a line of it.
-
-**What it is worth.** A bulk load is an allocator benchmark, because the chunks are produced on the worker threads and freed on the one thread draining the query, and glibc returns a block to the arena of the thread that allocated it. Measured on server2 with 20 million rows over two columns, best of five: glibc loads in 0.95 seconds, mimalloc in 0.44, jemalloc in 0.93. Peak resident memory is 336 MB, 336 MB and 344 MB. Scan queries over a table that is already in memory are a wash across all three on one thread and within noise on six, which is the shape to expect, since a scan takes and gives back a chunk's worth on the same thread and every allocator is good at that.
-
-jemalloc is in that measurement because it is what DuckDB ships on Linux and it was the obvious other answer. It recovers two percent of the load and uses the most memory of the three, so it is not the one.
-
-**An allocator has to be measured as configured and not as advertised.** The first build of this was two and a half times slower than the glibc it replaced, and finding out why took longer than wiring it up. Two settings decide it and both are in the workspace manifest. The crate defaults to mimalloc 3, which on this load is twice the time and 80 MB more than mimalloc 2, so the `v2` feature pins the series. mimalloc also asks the kernel for transparent huge pages on the memory it reserves, and on a long running machine whose free memory has fragmented, serving those faults means waiting for compaction: same fault count, four times the system time. The `no_thp` feature turns the request off. Neither of those is a thing the crate's README would have told us, and the general lesson is that a dependency taken for its performance is a dependency whose configuration is part of the engine.
-
-**The same rule applies to the wrapper, so the wrapper is ours.** The `mimalloc` crate's `GlobalAlloc` answers every allocation with `mi_malloc_aligned(size, align)` whatever the alignment is, and mimalloc only has a fast path for that when the block is small enough to come off a thread's free list of small blocks, which is a kilobyte. A column of a chunk is two thousand values and never is, so every buffer a query took went down a path marked `noinline` that checked the alignment was a power of two, checked the size against the small limit, worked out that a plain allocation would have been aligned enough after all, made one, and checked the answer. Growing had the same shape with a worse ending. `mi_realloc_aligned` passes an alignment of eight or less straight through and takes the slow path at sixteen, and the slow path allocates and copies rather than growing a block where it is, so a `Vec` of anything as aligned as an `i128`, which for the engine means a decimal or an aggregate's accumulator, copied itself every time it grew. `crates/brew-cli/src/heap.rs` is the same four calls with the alignment decided at the call, where the `Layout` is a constant and the compiler folds the question away. It is worth about a third of a percent of TPC-H at SF1 measured on instructions retired, and it is the only `unsafe` in the shell, which is why the lint there is `deny` and not `forbid` and why the file carries the argument.
-
-**The cost, stated plainly.** mimalloc is a C library behind `libmimalloc-sys`, so the default build of the shell now wants a C compiler. `cargo build --no-default-features` gives the old build back, and that is the build the numbers above are measured against, so the flag is not decoration.
-
-Since then the default has gone back to the system allocator, and mimalloc is the `mimalloc` feature of `brew-cli`. Measured again on server3 over the 43 ClickBench queries, glibc took 12 percent less CPU and 21 percent less peak memory on the native table and 10 and 17 percent less on Parquet, almost all of it page faults mimalloc took and glibc did not, and the loads above no longer favour mimalloc. `crates/brew-cli/src/main.rs` has the numbers.
-
-**This is not a substitute for the page pool.** `crates/brew-vector/src/buffer.rs` already describes the thing that would make the allocator matter less: a pool the vector sized runs are taken from and given back to, which is the buffer manager arriving from the other direction. An allocator that recycles well hides the cost of churning a few hundred thousand buffers. Not churning them is still better, and the measurement above is the reason to do it rather than a reason not to.
+The [shell manifest](../../crates/brew-cli/Cargo.toml) enables `mimalloc` by default. The [shell binary](../../crates/brew-cli/src/main.rs) selects the global allocator and [heap.rs](../../crates/brew-cli/src/heap.rs) implements the allocation calls. Embedding applications retain their own allocator choice. Build the shell with `cargo build --release -p brew-cli --no-default-features` to compare the system allocator. Record the feature set and machine with any comparison. The shell source preserves the earlier measurements and allocator settings.

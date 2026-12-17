@@ -2,7 +2,7 @@
 
 ## 05.1 Mandatory lowering
 
-The binder makes correlation explicit with `DependentJoin`. `unnest::lower` converts supported shapes into set-based operators before optional optimization. The executor does not implement a generic invocation of the inner plan once per outer row. If a dependency remains, lowering reports the unsupported shape. [Lowering](../../../crates/brew-optimizer/src/unnest.rs)
+The binder makes correlation explicit with `DependentJoin`. `unnest::lower` converts supported shapes into set-based operators before optional optimization. The executor does not implement a generic invocation of the inner plan once per outer row. If a dependency remains, lowering reports the unsupported shape. [Lowering](../../../crates/brew-logical-planner/src/optimizer/unnest.rs)
 
 This is a semantic prerequisite, not an optional pass whose absence merely makes execution slower. Disabling an optimizer name must not leave an executable plan containing unresolved dependencies.
 
@@ -10,7 +10,7 @@ This is a semantic prerequisite, not an optional pass whose absence merely makes
 
 A correlated inner relation can be evaluated for the distinct outer-key domain, carrying the domain keys through filtering and aggregation and joining the result back. This avoids repeated work without discarding duplicate outer rows or confusing an empty input with a missing key.
 
-The current implementation has specialized rules for existence, mark joins, scalar aggregates and scalar projections, including domain forms for predicates that are not simple equalities. It does not claim every possible correlated shape. [Domain helpers](../../../crates/brew-optimizer/src/domain.rs), [rules](../../../crates/brew-optimizer/src/unnest.rs)
+The current implementation has specialized rules for existence, mark joins, scalar aggregates and scalar projections, including domain forms for predicates that are not simple equalities. It does not claim every possible correlated shape. [Domain helpers](../../../crates/brew-logical-planner/src/optimizer/domain.rs), [rules](../../../crates/brew-logical-planner/src/optimizer/unnest.rs)
 
 ## 05.3 Result shapes
 
@@ -26,7 +26,7 @@ A rewrite that uses an inner join where existence or scalar semantics were requi
 
 ## 05.4 Delim and semi simplification
 
-After lowering, `Deliminator`, mark-to-semi conversion and semi pushdown remove eligible domain and marker work. Grouped-key pushdown can restrict an aggregate to keys the outer query will read. They retain the general lowered plan when their conditions are not proved. [Delim](../../../crates/brew-optimizer/src/delim.rs), [semi rewrites](../../../crates/brew-optimizer/src/semi.rs), [grouped keys](../../../crates/brew-optimizer/src/keys.rs)
+After lowering, `Deliminator`, mark-to-semi conversion and semi pushdown remove eligible domain and marker work. Grouped-key pushdown can restrict an aggregate to keys the outer query will read. They retain the general lowered plan when their conditions are not proved. [Delim](../../../crates/brew-logical-planner/src/optimizer/delim.rs), [semi rewrites](../../../crates/brew-logical-planner/src/optimizer/semi.rs), [grouped keys](../../../crates/brew-logical-planner/src/optimizer/keys.rs)
 
 ## 05.5 Scalar errors and volatility
 
@@ -36,7 +36,7 @@ The multiple-row rule for scalar subqueries is part of correctness. Neither dupl
 
 A non-matching value tested against a set containing NULL generally produces UNKNOWN, which a WHERE clause does not retain. A plain anti join tests absence of a match and cannot replace nullable NOT IN without the additional null logic.
 
-The empty-set case is separate: membership is false and NOT IN is true even when the tested value is null. A mark join or an explicitly equivalent construction must retain these distinctions, including composite keys where only some components match. [Join semantics](../../../crates/brew-exec/src/join.rs), [membership research](15-research-and-design.md)
+The empty-set case is separate: membership is false and NOT IN is true even when the tested value is null. A mark join or an explicitly equivalent construction must retain these distinctions, including composite keys where only some components match. [Join semantics](../../../crates/brew-physical-planner/src/operators/join/mod.rs), [membership research](15-research-and-design.md)
 
 ## 05.7 Verification
 

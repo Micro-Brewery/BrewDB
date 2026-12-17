@@ -10,11 +10,11 @@ Factories can refine their return field from those facts. The real SQL binder su
 
 ## Registration and identity
 
-The expr registry owns canonical/alias assembly, conflict validation, versions, immutable views and specialization caches. All three execution families use the same factory storage with a family-specific cache key. Family `registration.rs` modules supply the concrete objects and family composition. Standalone aggregate/window views share fallible cached assembly.
+The [function registry](../../crates/brew-functions/src/common/registry.rs) owns canonical/alias assembly, conflict validation, versions, immutable views and specialization caches. All three execution families use the same factory storage with a family-specific cache key. Family `registration.rs` modules supply the concrete objects and family composition. Standalone aggregate/window views share fallible cached assembly.
 
 The scalar cache distinguishes result-nullability refinements so two expressions with the same argument/return types cannot overwrite each other's result facts in the arena. Equivalent refinements reached through aliases retain the same specialization identity. Preparing an implementation keeps the selected identity/version and verifies compiled admission capabilities.
 
-Descriptors and catalog rows read properties from the same declarations. A selected descriptor retains signature/session-sensitive refinements such as time-zone dependence. The legacy spelling fallback reads the scalar family's one compatibility property source; binder and optimizer no longer maintain their own lists. Catalog `error` and `currval` rows now report `has_side_effects=false`, matching their actual descriptors; they remain volatile. Window aliases are generated from the window family's alias definitions as well.
+Descriptors and catalog rows read properties from the same declarations. A selected descriptor retains signature/session-sensitive refinements such as time-zone dependence. The spelling fallback reads the scalar family’s shared property source. Catalog `error` and `currval` rows now report `has_side_effects=false`, matching their actual descriptors; they remain volatile. Window aliases are generated from the window family's alias definitions as well.
 
 ## Execution phases
 
@@ -32,12 +32,12 @@ The compiled single-row vcall ABI and builtin lowering tags are unchanged. The r
 
 The binder retains relational traversal and PostgreSQL eager planning-error policy. The optimizer calls the shared value evaluator and may abandon a failed optional fold; binder consumers that require a value still report the error. CASE selection, TRY's caught errors, lambda scope, enum/type-aware calls, time-zone refusal and generated-column deferral keep their existing behavior. The plan adapter's value reads continue to honor prepared parameter tracking.
 
-Volatility traversal also uses `ExprAccess` and the selected descriptor. Binder and optimizer call this shared traversal. Transaction read validation already reuses the ordinary expression evaluator and retained function lease, and therefore uses the same batch contract; it does not acquire a second function interpreter. `brew-optimizer` has no production dependency on `brew-bind`; binder is only a test dependency for SQL test plans.
+Volatility traversal also uses `ExprAccess` and the selected descriptor. Binder and optimizer call this shared traversal. Transaction read validation already reuses the ordinary expression evaluator and retained function lease, and therefore uses the same batch contract; it does not acquire a second function interpreter. See [read-set preparation](../../crates/brew-physical-planner/src/planner/read_set.rs) and [commit-time checks](../../crates/brew-txn/src/serial.rs).
 
-Concrete QIR lowering and compiler runtime ABI remain compiler responsibilities. Expr still depends only on brew-common and brew-vector. Table/provider lifecycle, distributed execution, and removal of the remaining SQL compatibility facade are outside R11.
+The [compiled backend](../../crates/brew-exec-compiled/src/lib.rs) owns QIR lowering and the runtime ABI. The [expression crate](../../crates/brew-expr/Cargo.toml) depends only on `brew-common` and `brew-vector`.
 
 ## Validation evidence
 
-The full local gate passed 7,777 tests with 3 existing ignored measurements, including Rust 1.88.0 and corpus 7/7. Fresh Cargo artifact evidence identifies the tested library, shell and optimized harness dependencies with debug assertions. Source, exact commands and logs are under `target/r11-function-contracts/`.
+The R11 local gate passed 7,777 tests with 3 existing ignored measurements, including Rust 1.88.0 and corpus 7/7. Fresh Cargo artifact evidence identifies the tested library, shell and optimized harness dependencies with debug assertions. Source, exact commands and logs are under `target/r11-function-contracts/`.
 
-[Function contract measurements](perf/197-function-contracts.md) record sequential merge-base/candidate ClickBench 43 and TPC-H SF10 22 comparisons in vectorized and requested compiled/direct modes, including original-prefix controls and per-query residuals. Raw samples and medians/IQRs are under `target/querybrew/r11-function-contracts/`. These are local results; remote CI remains unverified under the user's existing waiver.
+[Function contract measurements](perf/197-function-contracts.md) record sequential merge-base/candidate ClickBench 43 and TPC-H SF10 22 comparisons in vectorized and requested compiled/direct modes, including original-prefix controls and per-query residuals. Raw samples and medians/IQRs are under `target/querybrew/r11-function-contracts/`. These measurements cover the R11 candidate. They establish no remote CI result.
