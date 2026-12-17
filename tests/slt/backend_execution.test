@@ -86,3 +86,9 @@ query II
 SELECT count(*), count(v) FROM (SELECT v FROM readings GROUP BY v) g;
 ----
 4	3
+
+# The leading frequency includes both copies of the same value.
+query II
+SELECT v, count(*) AS c FROM readings GROUP BY v ORDER BY c DESC LIMIT 1;
+----
+3	2

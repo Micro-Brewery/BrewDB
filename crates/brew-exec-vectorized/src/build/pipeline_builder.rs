@@ -537,6 +537,17 @@ impl<'a> Building<'a, '_> {
         Ok(Segment::reading(brew_pipeline::watch_source(source, counters), schema, pipeline))
     }
 
+    fn watch_physical(&self, operator: &brew_physical_planner::Operator) -> Arc<Counters> {
+        self.watch_doing(
+            operator.logical,
+            operator.node.fused_predicate(),
+            self.shape.operator(operator.logical),
+            self.shape.pipeline(operator.logical),
+            operator.node.execution_name(),
+            operator.node.source_name(),
+        )
+    }
+
     fn prepare_execution(
         &mut self,
         physical: &PhysicalPlan,
@@ -545,8 +556,6 @@ impl<'a> Building<'a, '_> {
     ) -> Result<PreparedExecution<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
         let mut feedback = None;
         let below = match operator.node.inputs() {
             [] => None,
@@ -572,17 +581,8 @@ impl<'a> Building<'a, '_> {
                 ));
             }
         };
-        let fused = operator.node.fused_predicate();
-        let counters = (kind != ExecutionCapabilities::PASS_THROUGH).then(|| {
-            self.watch_doing(
-                reference,
-                fused,
-                id,
-                pipeline,
-                operator.node.execution_name(),
-                operator.node.source_name(),
-            )
-        });
+        let counters =
+            (kind != ExecutionCapabilities::PASS_THROUGH).then(|| self.watch_physical(operator));
         let input = below.as_ref().map(|s| &s.schema);
         let context = PrepareContext {
             plan: self.plan,
@@ -842,6 +842,16 @@ impl<'a> Building<'a, '_> {
             None => physical.resolve_aggregate(self.plan, self.catalog, self.session, at)?,
         };
         if let Some(stored) = stored {
+            // A frequency synopsis replaces the scan. Register its zero counters
+            // for EXPLAIN ANALYZE without preparing a cursor or reading rows.
+            use statistics::StoredAggregate;
+            if matches!(stored, StoredAggregate::Groups(..) | StoredAggregate::Records(_)) {
+                let scan = match child.node.downcast_ref::<brew_physical_planner::Filter>() {
+                    Some(filter) => &physical.operators()[filter.input],
+                    None => child,
+                };
+                self.watch_physical(scan);
+            }
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
         let (groups, calls) = agg_op.effective_expressions()?;
