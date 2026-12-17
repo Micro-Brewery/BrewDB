@@ -262,7 +262,7 @@ enum State {
 
 /// An accumulator's answer as a number, before anything decides what type it is written as.
 #[derive(Debug, Clone, Copy)]
-enum Answer {
+enum NumericResult {
     /// No row contributed, so the answer is null whatever the column is.
     Null,
     /// A whole number, either an integer or the unscaled part of a decimal.
@@ -274,11 +274,11 @@ enum Answer {
 /// Which run at a time finish a call takes, decided once per call from the state and the column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
-    /// Every answer is an [`Answer::Whole`] narrowed to the column's own integer width.
+    /// Each value is a [`NumericResult::Whole`] narrowed to the column's own integer width.
     Whole,
-    /// Every answer is an [`Answer::Real`] written as a `DOUBLE`.
+    /// Each value is a [`NumericResult::Real`] written as a `DOUBLE`.
     Double,
-    /// Every answer is an [`Answer::Real`] written as a `FLOAT`.
+    /// Each value is a [`NumericResult::Real`] written as a `FLOAT`.
     Float,
 }
 
@@ -1086,13 +1086,13 @@ impl Accumulator {
     ///
     /// If the running total does not fit the declared return type.
     pub fn finish(&self) -> Result<Value> {
-        // The arithmetic is in `answer` so that the run at a time finish below reaches the same
+        // The arithmetic is in `numeric_result` so that the run at a time finish below reaches the same
         // number by the same route. What is left here is turning that number into a `Value`, which
         // is the part the run at a time finish exists to skip.
         if let State::General(general) = &self.state {
             return general.finish();
         }
-        let Some(answer) = self.answer() else {
+        let Some(number) = self.numeric_result() else {
             let State::Extreme { held, .. } = &self.state else {
                 return Err(Error::internal(
                     "an accumulator with no number and no extreme in it".to_string(),
@@ -1100,9 +1100,9 @@ impl Accumulator {
             };
             return held.as_ref().map_or(Ok(Value::Null), Extremum::value);
         };
-        match answer {
-            Answer::Null => Ok(Value::Null),
-            Answer::Whole(total) => match &self.state {
+        match number {
+            NumericResult::Null => Ok(Value::Null),
+            NumericResult::Whole(total) => match &self.state {
                 State::Counted { count, .. } => Ok(Value::BigInt(*count)),
                 State::Scaled { scale, .. } => {
                     let width = match self.returns() {
@@ -1118,15 +1118,15 @@ impl Accumulator {
                     })
                 }
             },
-            Answer::Real(answer) => {
+            NumericResult::Real(number) => {
                 if self.returns() == Return::Float {
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "a declared FLOAT result is a FLOAT"
                     )]
-                    return Ok(Value::Float(answer as f32));
+                    return Ok(Value::Float(number as f32));
                 }
-                Ok(Value::Double(answer))
+                Ok(Value::Double(number))
             }
         }
     }
@@ -1137,36 +1137,37 @@ impl Accumulator {
     /// every line that decides what the number is so that they cannot drift apart. `Whole` carries
     /// an answer that belongs in an integer or an unscaled decimal, `Real` one that belongs in a
     /// float, and the caller narrows either one to the column it is writing.
-    fn answer(&self) -> Option<Answer> {
+    fn numeric_result(&self) -> Option<NumericResult> {
         match &self.state {
-            State::Counted { count, .. } => Some(Answer::Whole(i128::from(*count))),
+            State::Counted { count, .. } => Some(NumericResult::Whole(i128::from(*count))),
             State::Whole { total, seen, .. } => {
-                Some(if *seen { Answer::Whole(*total) } else { Answer::Null })
+                Some(if *seen { NumericResult::Whole(*total) } else { NumericResult::Null })
             }
             State::Real { total, seen, .. } => {
                 if *seen == 0 {
-                    return Some(Answer::Null);
+                    return Some(NumericResult::Null);
                 }
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "the count of rows in one group is well inside the exact range"
                 )]
-                let answer = if self.kind() == Kind::Avg { total / *seen as f64 } else { *total };
-                Some(Answer::Real(answer))
+                let number = if self.kind() == Kind::Avg { total / *seen as f64 } else { *total };
+                Some(NumericResult::Real(number))
             }
             State::Mean { total, seen, exact, scale, .. } => {
                 if *seen == 0 {
-                    return Some(Answer::Null);
+                    return Some(NumericResult::Null);
                 }
                 let total = if *exact { exactly(*total) } else { mean_real(*total) };
-                Some(Answer::Real(divide_mean(total, *seen, *scale)))
+                Some(NumericResult::Real(divide_mean(total, *seen, *scale)))
             }
             State::Scaled { total, seen, .. } => {
-                Some(if *seen { Answer::Whole(*total) } else { Answer::Null })
+                Some(if *seen { NumericResult::Whole(*total) } else { NumericResult::Null })
             }
-            State::Spread { count, squared, measure, .. } => {
-                Some(variance(*count, *squared, *measure).map_or(Answer::Null, Answer::Real))
-            }
+            State::Spread { count, squared, measure, .. } => Some(
+                variance(*count, *squared, *measure)
+                    .map_or(NumericResult::Null, NumericResult::Real),
+            ),
             State::Extreme { .. } | State::General(_) => None,
         }
     }
@@ -1266,29 +1267,29 @@ pub fn finish_run(
     let mut valid = vec![true; at.len()];
     let data = match route {
         Route::Whole => {
-            let mut answers: Vec<i128> = Vec::with_capacity(at.len());
+            let mut numbers: Vec<i128> = Vec::with_capacity(at.len());
             for (row, &slot) in at.iter().enumerate() {
-                match reach(slot)?.answer() {
-                    Some(Answer::Whole(total)) => answers.push(total),
-                    Some(Answer::Null) => {
+                match reach(slot)?.numeric_result() {
+                    Some(NumericResult::Whole(total)) => numbers.push(total),
+                    Some(NumericResult::Null) => {
                         valid[row] = false;
-                        answers.push(0);
+                        numbers.push(0);
                     }
                     // A run whose first state took a route and whose later states cannot is a state
                     // array that holds two shapes for one call, which the operator does not build.
                     _ => return Ok(None),
                 }
             }
-            narrow(&answers, &valid, ty)?
+            narrow(&numbers, &valid, ty)?
         }
         Route::Double | Route::Float => {
-            let mut answers: Vec<f64> = Vec::with_capacity(at.len());
+            let mut numbers: Vec<f64> = Vec::with_capacity(at.len());
             for (row, &slot) in at.iter().enumerate() {
-                match reach(slot)?.answer() {
-                    Some(Answer::Real(answer)) => answers.push(answer),
-                    Some(Answer::Null) => {
+                match reach(slot)?.numeric_result() {
+                    Some(NumericResult::Real(number)) => numbers.push(number),
+                    Some(NumericResult::Null) => {
                         valid[row] = false;
-                        answers.push(0.0);
+                        numbers.push(0.0);
                     }
                     _ => return Ok(None),
                 }
@@ -1298,9 +1299,9 @@ pub fn finish_run(
                     clippy::cast_possible_truncation,
                     reason = "a declared FLOAT result is a FLOAT"
                 )]
-                Data::Float32(answers.iter().map(|&answer| answer as f32).collect())
+                Data::Float32(numbers.iter().map(|&number| number as f32).collect())
             } else {
-                Data::Float64(answers.into())
+                Data::Float64(numbers.into())
             }
         }
     };
@@ -1308,17 +1309,16 @@ pub fn finish_run(
     Ok(Some(vector.with_validity(Validity::from_run(&valid))))
 }
 
-/// A column of whole answers, one a group, as [`finish_run`] writes one for a total or a count,
-/// with a null where `valid` is false.
-///
-/// For a caller that added its groups up itself rather than keeping an accumulator for each, so
-/// that an answer that does not fit the declared type raises the error it would have raised there.
+/// Compatibility name for [`integer_result_vector`].
+pub use integer_result_vector as whole_answers;
+
+/// Write one integer aggregate per group, with a null where `valid` is false.
+/// The same range checks apply as in [`finish_run`].
 ///
 /// # Errors
-///
-/// If an answer does not fit in `ty`, or `ty` is not a whole number.
-pub fn whole_answers(answers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Vector> {
-    let data = narrow(answers, valid, ty)?;
+/// Returns an error for a non-integer target or a value outside its range.
+pub fn integer_result_vector(numbers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Vector> {
+    let data = narrow(numbers, valid, ty)?;
     Ok(Vector::flat(ty.clone(), data)?.with_validity(Validity::from_run(valid)))
 }
 
@@ -1415,11 +1415,11 @@ fn listed_numbers(numbers: &[i64], ty: &LogicalType) -> Result<Data> {
 ///
 /// A null row carries a zero in the run and is skipped by the range check, because a value that is
 /// not there cannot fail to fit and the mask is what says it is not there.
-fn narrow(answers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Data> {
+fn narrow(numbers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Data> {
     macro_rules! narrowed {
         ($variant:ident, $native:ty) => {{
-            let mut out: Vec<$native> = Vec::with_capacity(answers.len());
-            for (row, &total) in answers.iter().enumerate() {
+            let mut out: Vec<$native> = Vec::with_capacity(numbers.len());
+            for (row, &total) in numbers.iter().enumerate() {
                 if !valid[row] {
                     out.push(0);
                     continue;
@@ -1436,7 +1436,7 @@ fn narrow(answers: &[i128], valid: &[bool], ty: &LogicalType) -> Result<Data> {
         PhysicalType::Int16 => narrowed!(Int16, i16),
         PhysicalType::Int32 => narrowed!(Int32, i32),
         PhysicalType::Int64 => narrowed!(Int64, i64),
-        PhysicalType::Int128 => Data::Int128(answers.to_vec().into()),
+        PhysicalType::Int128 => Data::Int128(numbers.to_vec().into()),
         PhysicalType::UInt8 => narrowed!(UInt8, u8),
         PhysicalType::UInt16 => narrowed!(UInt16, u16),
         PhysicalType::UInt32 => narrowed!(UInt32, u32),
@@ -2183,7 +2183,7 @@ pub fn update_shared_runs(
 /// [`NOWHERE`], adds into a group past the last one that nothing reads, so the loop has no branch in
 /// it for the rows a filter dropped.
 ///
-/// Answers the same calls [`update_shared_runs`] would, and leaves the rest untouched the same way.
+/// Evaluates the same calls [`update_shared_runs`] would, and leaves the rest untouched the same way.
 ///
 /// # Errors
 ///

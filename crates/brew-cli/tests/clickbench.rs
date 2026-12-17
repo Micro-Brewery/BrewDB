@@ -33,7 +33,7 @@ const ANSWERS: &str = include_str!("../../brew/testdata/clickbench-answers.txt")
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../brew/testdata/hits.parquet");
 
 /// One query's expected answer, and how much of it duckdb settled.
-struct Answer {
+struct ExpectedResult {
     name: String,
     /// `exact`, `last` or `count`, which the module documentation explains.
     mode: String,
@@ -81,15 +81,15 @@ fn queries() -> Vec<(String, String)> {
 }
 
 /// The answers file, parsed.
-fn answers() -> Vec<Answer> {
-    let mut found: Vec<Answer> = Vec::new();
+fn expected_results() -> Vec<ExpectedResult> {
+    let mut found: Vec<ExpectedResult> = Vec::new();
     for line in ANSWERS.lines() {
         if let Some(rest) = line.strip_prefix("-- q") {
             let mut words = rest.split_whitespace();
             let number = words.next().expect("a query number");
             let mode = words.next().expect("a mode").to_string();
             let rows = words.next().expect("a row count").parse().expect("a number");
-            found.push(Answer {
+            found.push(ExpectedResult {
                 name: format!("q{number}"),
                 mode,
                 rows,
@@ -103,13 +103,13 @@ fn answers() -> Vec<Answer> {
             continue;
         }
         let cells: Vec<String> = line.split('\t').map(str::to_string).collect();
-        let answer = found.last_mut().expect("a row before any query was named");
-        if answer.names.is_empty() {
-            answer.names = cells;
-        } else if answer.types.is_empty() {
-            answer.types = cells;
+        let expected = found.last_mut().expect("a row before any query was named");
+        if expected.names.is_empty() {
+            expected.names = cells;
+        } else if expected.types.is_empty() {
+            expected.types = cells;
         } else {
-            answer.body.push(cells);
+            expected.body.push(cells);
         }
     }
     found
@@ -151,19 +151,19 @@ fn loaded() -> Database {
 #[test]
 fn the_answers_line_up_with_the_queries() {
     let queries = queries();
-    let answers = answers();
+    let results = expected_results();
     assert_eq!(queries.len(), 43, "the query file does not hold forty three queries");
     let asked: Vec<&str> = queries.iter().map(|(name, _)| name.as_str()).collect();
-    let answered: Vec<&str> = answers.iter().map(|answer| answer.name.as_str()).collect();
-    assert_eq!(asked, answered, "the answers file is not the queries file, in order");
+    let expected_names: Vec<&str> = results.iter().map(|expected| expected.name.as_str()).collect();
+    assert_eq!(asked, expected_names, "the answers file is not the queries file, in order");
 }
 
 #[test]
 fn every_query_answers_what_duckdb_answers() {
     let database = loaded();
-    let answers = answers();
+    let results = expected_results();
     let mut wrong = Vec::new();
-    for ((name, sql), answer) in queries().into_iter().zip(&answers) {
+    for ((name, sql), expected) in queries().into_iter().zip(&results) {
         let result = match database.query(&sql) {
             Ok(result) => result,
             Err(error) => {
@@ -177,40 +177,40 @@ fn every_query_answers_what_duckdb_answers() {
             wrong.push(format!("{name}: no table came out at all"));
             continue;
         }
-        if head[0] != answer.names {
+        if head[0] != expected.names {
             wrong.push(format!(
                 "{name}: columns are {:?} and duckdb calls them {:?}",
-                head[0], answer.names
+                head[0], expected.names
             ));
             continue;
         }
-        if head[1] != answer.types {
+        if head[1] != expected.types {
             wrong.push(format!(
                 "{name}: types are {:?} and duckdb says {:?}",
-                head[1], answer.types
+                head[1], expected.types
             ));
             continue;
         }
-        if body.len() != answer.rows {
-            wrong.push(format!("{name}: {} rows where duckdb has {}", body.len(), answer.rows));
+        if body.len() != expected.rows {
+            wrong.push(format!("{name}: {} rows where duckdb has {}", body.len(), expected.rows));
             continue;
         }
-        match answer.mode.as_str() {
+        match expected.mode.as_str() {
             "exact" => {
-                if body != answer.body {
+                if body != expected.body {
                     wrong.push(format!(
                         "{name}: rows are {:?} and duckdb has {:?}",
-                        body, answer.body
+                        body, expected.body
                     ));
                 }
             }
             "last" => {
                 let last: Vec<Vec<String>> =
                     body.iter().map(|row| vec![row.last().cloned().unwrap_or_default()]).collect();
-                if last != answer.body {
+                if last != expected.body {
                     wrong.push(format!(
                         "{name}: the ordered column is {:?} and duckdb has {:?}",
-                        last, answer.body
+                        last, expected.body
                     ));
                 }
             }

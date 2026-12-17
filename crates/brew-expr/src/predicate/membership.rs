@@ -411,17 +411,16 @@ pub fn in_set(input: &Vector, members: &Members, returns: &LogicalType) -> Resul
                     brew_common::Error::internal("a searched column lost its codes")
                 })?;
                 if codes.len() >= rows {
-                    return answer(rows, &base, members, returns, |index| {
+                    return membership_result(rows, &base, members, returns, |index| {
                         found.get(codes[index] as usize).copied().unwrap_or(false)
                     });
                 }
             }
-            if let Some(found) = members
-                .peel
-                .answer(input, rows, identity, |dictionary, code| members.at_code(dictionary, code))
-            {
+            if let Some(found) = members.peel.evaluate(input, rows, identity, |dictionary, code| {
+                members.at_code(dictionary, code)
+            }) {
                 let found = found?;
-                return answer(rows, &base, members, returns, |index| found[index]);
+                return membership_result(rows, &base, members, returns, |index| found[index]);
             }
             let Some((codes, values)) = input.positions() else {
                 return row_at_a_time(input, members, &base, rows, returns);
@@ -439,7 +438,7 @@ pub fn in_set(input: &Vector, members: &Members, returns: &LogicalType) -> Resul
                 let found: Vec<bool> = (0..values.len())
                     .map(|value| column.bytes(value).is_some_and(|text| set.contains(text)))
                     .collect();
-                return answer(rows, &base, members, returns, |index| {
+                return membership_result(rows, &base, members, returns, |index| {
                     found.get(codes[index] as usize).copied().unwrap_or(false)
                 });
             }
@@ -606,7 +605,7 @@ fn select_text(input: &Vector, members: &Members, live: Option<&Selection>) -> O
     }
     let flags = members
         .peel
-        .answer(
+        .evaluate(
             input,
             count,
             |slot| row(slot) as usize,
@@ -718,43 +717,61 @@ fn look<A: Fn(usize) -> usize>(
             // characters or fewer is answered from the views and no string is read.
             Some((length, mask)) => {
                 let views = column.views();
-                answer(rows, base, members, returns, |index| {
+                membership_result(rows, base, members, returns, |index| {
                     views.get(at(index)).is_some_and(|view| {
                         let held = u64::from(u32::from_le_bytes(view.prefix()) & mask);
                         view.len() >= length && set.words.iter().any(|&(word, _)| word == held)
                     })
                 })
             }
-            None => answer(rows, base, members, returns, |index| {
+            None => membership_result(rows, base, members, returns, |index| {
                 column.bytes(at(index)).is_some_and(|text| set.contains(text))
             }),
         },
         (Held::Whole(set), Data::Int8(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::Int16(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::Int32(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::Int64(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::Int128(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::UInt8(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::UInt16(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::UInt32(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         (Held::Whole(set), Data::UInt64(held)) => {
-            answer(rows, base, members, returns, |index| holds(set, held.as_slice(), at(index)))
+            membership_result(rows, base, members, returns, |index| {
+                holds(set, held.as_slice(), at(index))
+            })
         }
         // A layout the set cannot be keyed on, which means the list and the column disagree about
         // what they hold. `Members::of` refuses the lists that would get here, so this is the arm
@@ -780,13 +797,13 @@ fn packed_look<A: Fn(usize) -> usize>(
     returns: &LogicalType,
 ) -> Result<Vector> {
     match &members.held {
-        Held::Whole(set) => answer(rows, base, members, returns, |index| {
+        Held::Whole(set) => membership_result(rows, base, members, returns, |index| {
             set.contains(&(packed.base() + i128::from(packed.code(at(index)))))
         }),
         // A run of packed integers against a list of strings, which the binder does not produce
         // because it casts both sides to one type first. No row matches, which is what the row at a
         // time walk answers for the same pairing, so the two paths agree rather than one erroring.
-        Held::Text(_) => answer(rows, base, members, returns, |_| false),
+        Held::Text(_) => membership_result(rows, base, members, returns, |_| false),
     }
 }
 
@@ -799,7 +816,7 @@ where
 }
 
 /// The answer, given a lookup that says whether a row is in the list.
-fn answer(
+fn membership_result(
     rows: usize,
     base: &Validity,
     members: &Members,
@@ -850,7 +867,7 @@ fn row_at_a_time(
     fallback::record(Kernel::Membership, input.form(), input.form());
     let held: Vec<Value> =
         (0..rows).map(|index| input.try_value_at(index)).collect::<Result<_>>()?;
-    answer(rows, base, members, returns, |index| match (&members.held, &held[index]) {
+    membership_result(rows, base, members, returns, |index| match (&members.held, &held[index]) {
         (Held::Text(set), Value::Varchar(text)) => set.contains(text.as_bytes()),
         (Held::Whole(set), value) => number(value).is_some_and(|held| set.contains(&held)),
         _ => false,

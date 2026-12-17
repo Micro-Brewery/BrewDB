@@ -66,9 +66,9 @@ const INTERVAL: &str = "interval";
 const USECS_PER_MINUTE: i64 = 60 * USECS_PER_SEC;
 const USECS_PER_HOUR: i64 = 60 * USECS_PER_MINUTE;
 
-/// The type of an answer, `numeric` for `extract` and `float8` for `date_part`, with the
+/// The output type, `numeric` for `extract` and `float8` for `date_part`, with the
 /// arithmetic of the C code for each field that is not a count.
-trait Answer: Sized {
+trait DatePartResult: Sized {
     fn count(value: i64) -> Self;
     fn infinity(negative: bool) -> Self;
     /// The seconds of a clock, from its whole seconds and its microseconds.
@@ -88,7 +88,7 @@ trait Answer: Sized {
     fn interval_epoch(interval: &Interval) -> Self;
 }
 
-impl Answer for Numeric {
+impl DatePartResult for Numeric {
     fn count(value: i64) -> Self {
         Numeric::from_integer(value.into())
     }
@@ -134,7 +134,7 @@ impl Answer for Numeric {
     }
 }
 
-impl Answer for f64 {
+impl DatePartResult for f64 {
     fn count(value: i64) -> Self {
         value as f64
     }
@@ -201,7 +201,7 @@ pub fn extract_date(units: &str, date: i32) -> Result<Option<Numeric>, TypeError
             | Unit::Millennium
             | Unit::Julian
             | Unit::IsoYear
-            | Unit::Epoch => Ok(Some(Answer::infinity(date == DATE_NEGATIVE_INFINITY))),
+            | Unit::Epoch => Ok(Some(DatePartResult::infinity(date == DATE_NEGATIVE_INFINITY))),
             _ => Err(not_supported(&low, DATE)),
         };
     }
@@ -228,7 +228,7 @@ pub fn time_part(units: &str, time: i64) -> Result<f64, TypeError> {
     time_part_common(units, time)
 }
 
-fn time_part_common<A: Answer>(units: &str, time: i64) -> Result<A, TypeError> {
+fn time_part_common<A: DatePartResult>(units: &str, time: i64) -> Result<A, TypeError> {
     let (low, unit) = lower_units(units);
     match unit {
         Some(Unit::Epoch) => Ok(A::time_epoch(time)),
@@ -248,7 +248,11 @@ pub fn timetz_part(units: &str, time: i64, zone: i32) -> Result<f64, TypeError> 
     timetz_part_common(units, time, zone)
 }
 
-fn timetz_part_common<A: Answer>(units: &str, time: i64, zone: i32) -> Result<A, TypeError> {
+fn timetz_part_common<A: DatePartResult>(
+    units: &str,
+    time: i64,
+    zone: i32,
+) -> Result<A, TypeError> {
     let (low, unit) = lower_units(units);
     match unit {
         Some(Unit::Epoch) => Ok(A::timetz_epoch(time, zone)),
@@ -270,7 +274,7 @@ pub fn timestamp_part(units: &str, ts: i64) -> Result<Option<f64>, TypeError> {
     timestamp_part_common(units, ts)
 }
 
-fn timestamp_part_common<A: Answer>(units: &str, ts: i64) -> Result<Option<A>, TypeError> {
+fn timestamp_part_common<A: DatePartResult>(units: &str, ts: i64) -> Result<Option<A>, TypeError> {
     let (low, unit) = lower_units(units);
     if ts == TIMESTAMP_INFINITY || ts == TIMESTAMP_NEGATIVE_INFINITY {
         return non_finite_stamp(unit, &low, ts == TIMESTAMP_NEGATIVE_INFINITY, TIMESTAMP);
@@ -305,7 +309,7 @@ pub fn timestamptz_part(
     timestamptz_part_common(units, ts, zone)
 }
 
-fn timestamptz_part_common<A: Answer>(
+fn timestamptz_part_common<A: DatePartResult>(
     units: &str,
     ts: i64,
     zone: &(impl TimeZone + ?Sized),
@@ -346,7 +350,7 @@ pub fn interval_part(units: &str, interval: &Interval) -> Result<Option<f64>, Ty
     interval_part_common(units, interval)
 }
 
-fn interval_part_common<A: Answer>(
+fn interval_part_common<A: DatePartResult>(
     units: &str,
     interval: &Interval,
 ) -> Result<Option<A>, TypeError> {
@@ -416,7 +420,7 @@ fn lower_units(units: &str) -> (String, Option<Unit>) {
 }
 
 /// `NonFiniteTimestampTzPart`, for a timestamp that is an infinity.
-fn non_finite_stamp<A: Answer>(
+fn non_finite_stamp<A: DatePartResult>(
     unit: Option<Unit>,
     low: &str,
     negative: bool,
@@ -451,7 +455,7 @@ fn non_finite_stamp<A: Answer>(
 
 /// A field of the fields of a timestamp, with the zone in seconds west of UTC for a
 /// `timestamptz`. `None` for a unit that the type does not have.
-fn stamp_field<A: Answer>(
+fn stamp_field<A: DatePartResult>(
     unit: Unit,
     fields: &Fields,
     zone: Option<i32>,
@@ -510,7 +514,7 @@ fn date_field(unit: Unit, year: i32, month: i32, day: i32) -> Option<i64> {
 
 /// A field of a clock in microseconds, which for an interval can pass 24 hours or be negative.
 /// `None` for another unit.
-fn clock_field<A: Answer>(unit: Unit, time: i64) -> Option<A> {
+fn clock_field<A: DatePartResult>(unit: Unit, time: i64) -> Option<A> {
     let hour = time / USECS_PER_HOUR;
     let time = time - hour * USECS_PER_HOUR;
     let minute = time / USECS_PER_MINUTE;

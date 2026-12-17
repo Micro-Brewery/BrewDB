@@ -32,8 +32,8 @@ use brew_common::{
 };
 use brew_functions::aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
-    settle_extremes, update_general, update_runs, update_shared_runs, update_shared_slots,
-    update_tallied, whole_answers,
+    integer_result_vector, settle_extremes, update_general, update_runs, update_shared_runs,
+    update_shared_slots, update_tallied,
 };
 use brew_functions::common::is_true;
 use brew_logical_planner::{
@@ -5233,21 +5233,21 @@ impl<'a> AggregateSink<'a> {
                         const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
                 }
                 let groups = starts.len();
-                let answered = PASSING.with_borrow_mut(|(answers, valid)| -> Result<bool> {
-                    answers.resize(groups.max(answers.len()), 0);
+                let evaluated = PASSING.with_borrow_mut(|(sums, valid)| -> Result<bool> {
+                    sums.resize(groups.max(sums.len()), 0);
                     valid.clear();
                     valid.resize(groups, true);
-                    let answers = &mut answers[..groups];
-                    if !self.run_answers(rows, call, &starts, &ends, answers, valid)? {
+                    let sums = &mut sums[..groups];
+                    if !self.evaluate_runs(rows, call, &starts, &ends, sums, valid)? {
                         return Ok(false);
                     }
                     let mut kept = 0;
                     let mut kept_sums = Vec::new();
                     for group in 0..groups {
-                        if valid[group] && answers[group] >= minimum {
+                        if valid[group] && sums[group] >= minimum {
                             starts[kept] = starts[group];
                             ends[kept] = ends[group];
-                            kept_sums.push(answers[group]);
+                            kept_sums.push(sums[group]);
                             kept += 1;
                         }
                     }
@@ -5256,7 +5256,7 @@ impl<'a> AggregateSink<'a> {
                     precomputed_call = Some((call, kept_sums));
                     Ok(true)
                 })?;
-                if !answered {
+                if !evaluated {
                     return Ok(None);
                 }
             }
@@ -5277,41 +5277,41 @@ impl<'a> AggregateSink<'a> {
                 key += 1;
             }
         }
-        let mut answers = vec![0_i128; groups];
+        let mut totals = vec![0_i128; groups];
         let mut valid = vec![true; groups];
         for (at, ty) in types.iter().skip(width).enumerate() {
             if let Some((pre_at, ref pre_sums)) = precomputed_call
                 && pre_at == at
             {
                 valid.fill(true);
-                columns.push(whole_answers(pre_sums, &valid, ty)?);
+                columns.push(integer_result_vector(pre_sums, &valid, ty)?);
                 continue;
             }
             valid.fill(true);
-            if !self.run_answers(rows, at, &starts, &ends, &mut answers, &mut valid)? {
+            if !self.evaluate_runs(rows, at, &starts, &ends, &mut totals, &mut valid)? {
                 return Ok(None);
             }
-            columns.push(whole_answers(&answers, &valid, ty)?);
+            columns.push(integer_result_vector(&totals, &valid, ty)?);
         }
         Chunk::with_rows(columns, groups).map(Some)
     }
 
-    /// The answer of call `at` for each run from `starts[group]` up to `ends[group]`, written into
-    /// `answers` and `valid`, which come in with every group valid. False, before anything is
+    /// The result of call `at` for each run from `starts[group]` up to `ends[group]`, written into
+    /// `results` and `valid`, which come in with every group valid. False, before anything is
     /// written, when the argument is in a layout this does not read.
-    fn run_answers(
+    fn evaluate_runs(
         &self,
         rows: &Rows,
         at: usize,
         starts: &[u32],
         ends: &[u32],
-        answers: &mut [i128],
+        results: &mut [i128],
         valid: &mut [bool],
     ) -> Result<bool> {
         let runs = || starts.iter().zip(ends).map(|(&start, &end)| start as usize..end as usize);
         if self.calls[at].name == "count_star" {
-            for (answer, run) in answers.iter_mut().zip(runs()) {
-                *answer = run.len() as i128;
+            for (result, run) in results.iter_mut().zip(runs()) {
+                *result = run.len() as i128;
             }
             return Ok(true);
         }
@@ -5329,7 +5329,7 @@ impl<'a> AggregateSink<'a> {
             && least.is_none()
             && let Some(packed) = argument.packed_parts()
             && !argument.validity().has_nulls(rows.rows)
-            && packed_run_totals(&packed, starts, ends, answers)
+            && packed_run_totals(&packed, starts, ends, results)
         {
             return Ok(true);
         }
@@ -5354,12 +5354,12 @@ impl<'a> AggregateSink<'a> {
         // Its own loop, so the loop a total takes is the same code it was before extremes came
         // through here.
         if let (Some(values), None, Some(least)) = (&values, nulls, least) {
-            for (answer, run) in answers.iter_mut().zip(runs()) {
-                *answer = run_extreme(&values[run], least);
+            for (result, run) in results.iter_mut().zip(runs()) {
+                *result = run_extreme(&values[run], least);
             }
             return Ok(true);
         }
-        for ((answer, valid), run) in answers.iter_mut().zip(valid.iter_mut()).zip(runs()) {
+        for ((result, valid), run) in results.iter_mut().zip(valid.iter_mut()).zip(runs()) {
             let (total, seen) = match (&values, nulls) {
                 (None, None) => (run.len() as i128, true),
                 (None, Some(nulls)) => {
@@ -5384,7 +5384,7 @@ impl<'a> AggregateSink<'a> {
                     (total, seen)
                 }
             };
-            *answer = total;
+            *result = total;
             *valid = seen;
         }
         Ok(true)
