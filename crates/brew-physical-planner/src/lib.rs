@@ -7,7 +7,7 @@
 //!   logical operators with zero legacy fallback, plus compaction policies.
 //! - [`operators`]: shared physical operator descriptors and runtime states for all 26 operator
 //!   families (with [`TableScan`] unifying catalog tables and abstract data sources).
-//! - [`scan_driver`]: backend-agnostic [`ScanDriver`], [`ColumnStats`], [`TopCutoff`], and
+//! - [`mod@scan_driver`]: backend-agnostic [`ScanDriver`], [`ColumnStats`], [`TopCutoff`], and
 //!   [`ScanHandoff`] contracts for base scans and storage metadata fast paths.
 //! - [`direct_exec`]: direct keyed target resolution, `EXPLAIN` plan formatting, value/row
 //!   coercion helpers, and unified direct read/write execution.
