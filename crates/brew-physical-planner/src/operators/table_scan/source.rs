@@ -3393,19 +3393,15 @@ impl<'a> ScannerCursor<'a> {
     }
 
     /// Opens a generic [`TableStorage::create_scanner`] cursor for a non-Cask table.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn physical(
-        plan: &Plan,
+    pub(super) fn physical(
+        context: &crate::PrepareContext<'_, '_>,
         txn: TxnContext,
         table: &dyn TableStorage,
-        source: &crate::TableScanSource,
-        index: u32,
+        scan: &crate::TableScan,
         columns: Vec<Option<usize>>,
-        schema: &BoundSchema,
         filters: Filters<'a>,
-        seams: &Settings,
-        session: &Session,
     ) -> Result<Self> {
+        let crate::TableScan { source, index, output: schema, .. } = scan;
         let Filters { pruning, pushed: pushdown, marks, sideways, also, .. } = filters;
         let has_row_number = columns.iter().any(Option::is_none);
         let (negotiated, catalog) = match source {
@@ -3450,7 +3446,17 @@ impl<'a> ScannerCursor<'a> {
         let source = table.create_scanner(&txn, &request)?;
 
         let pushed = pushdown
-            .map(|pushdown| Pushed::new(plan, schema, &columns, pushdown, marks, seams, session))
+            .map(|pushdown| {
+                Pushed::new(
+                    context.plan,
+                    schema,
+                    &columns,
+                    pushdown,
+                    marks,
+                    context.seams,
+                    context.session,
+                )
+            })
             .transpose()?;
 
         // A projected scanner emits columns in request order. A full scan keeps
@@ -3472,7 +3478,7 @@ impl<'a> ScannerCursor<'a> {
             pushed,
             sideways,
             also: also.into_iter().map(|sideways| (sideways, Paying::default())).collect(),
-            ..Self::new(source, index, schema, output_map)
+            ..Self::new(source, *index, schema, output_map)
         })
     }
 

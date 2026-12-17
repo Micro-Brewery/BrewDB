@@ -128,6 +128,16 @@ SELECT sum(amount) FILTER (WHERE sum(amount) > 1) FROM sales;
 ----
 aggregate functions are not allowed in FILTER
 
+# The two projections and residual predicates belong to different scan occurrences.
+query TII
+SELECT a.region, sum(a.amount), sum(b.amount)
+FROM sales a JOIN sales b ON a.region = b.region
+WHERE a.amount < 20 AND b.amount > 10
+GROUP BY a.region ORDER BY a.region;
+----
+north	10	20
+south	20	30
+
 statement ok
 DROP TABLE sales;
 

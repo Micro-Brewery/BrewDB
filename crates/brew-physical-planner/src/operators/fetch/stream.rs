@@ -59,9 +59,10 @@ impl<'q> FetchStream<'q> {
                     &target.schema,
                     &target.table,
                 )?;
-                Reader::Catalog(CatalogRows::bind(
+                Reader::Catalog(CatalogRows::bind_with_access(
                     storage,
                     fields.iter().map(|f| (f.name.as_str(), &f.ty)),
+                    resources.tables.row_access(storage),
                 )?)
             }
         };

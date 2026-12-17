@@ -553,6 +553,27 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_follows_rewritten_projection_without_changing_the_original() {
+        let plan = Plan::parse("TopN 1 offset 0 [#1.0::INTEGER ASC NULLS LAST]\n  Project #1 [#0.0::INTEGER AS a, #0.1::INTEGER AS b]\n    TableScan memory.main.t AS t #0 [x::INTEGER, y::INTEGER]").unwrap();
+        let physical = crate::plan_physical(&plan, plan.root()).unwrap();
+        let rewritten = physical
+            .rewrite(&plan, &mut |node, ctx| {
+                let mut roots = node.expressions().to_vec();
+                if node.downcast_ref::<crate::Project>().is_some() {
+                    roots.reverse();
+                }
+                node.with_new_expressions(&roots, ctx)
+            })
+            .unwrap();
+        for (candidate, column) in [(&rewritten, 1), (&physical, 0)] {
+            let top = candidate.root().node.downcast_ref::<crate::TopN>().unwrap();
+            let cutoff = Cutoff::new();
+            super::arm_physical(&cutoff, &plan, candidate, top).unwrap();
+            assert_eq!(cutoff.ordered(0), Some((column, Op::LessOrEqual)));
+        }
+    }
+
+    #[test]
     fn a_cutoff_with_no_candidates_yet_excludes_nothing() {
         let cutoff = Cutoff::new();
         cutoff.about(ColumnBinding::new(0, 3), Op::LessOrEqual);

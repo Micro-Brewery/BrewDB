@@ -63,7 +63,9 @@ fn covering_grouped_distinct<'a>(
     if !matches!(group_type, LogicalType::TinyInt | LogicalType::SmallInt | LogicalType::Integer) {
         return Ok(None);
     }
-    let Some(reader) = table.row_access().and_then(RowAccess::stored) else { return Ok(None) };
+    let Some(reader) = catalog.row_access(table).and_then(RowAccess::stored) else {
+        return Ok(None);
+    };
     if !reader.has_run_projection(order_column, group_column)? {
         return Ok(None);
     }

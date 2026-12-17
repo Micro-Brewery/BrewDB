@@ -46,7 +46,7 @@ impl TableScan {
                 )?;
                 let columns = scan_columns(table, scan.output.fields())?;
                 claim_filters(&filters);
-                if let Some(rows) = table.row_access() {
+                if let Some(rows) = tables.row_access(table) {
                     // Static tests use original column IDs. Fusion and dynamic
                     // filters use the scan output layout, including any row ID.
                     let mut filters = filters;
@@ -80,16 +80,12 @@ impl TableScan {
                 } else {
                     Box::new(
                         ScannerCursor::physical(
-                            context.plan,
+                            context,
                             tables.scan_context(),
                             table,
-                            &scan.source,
-                            scan.index,
+                            &scan,
                             columns,
-                            &scan.output,
                             filters,
-                            context.seams,
-                            context.session,
                         )?
                         .watched(counters),
                     )
@@ -140,16 +136,12 @@ impl TableScan {
                     };
                     Box::new(
                         ScannerCursor::physical(
-                            context.plan,
+                            context,
                             tables.scan_context(),
                             storage,
-                            &scan.source,
-                            scan.index,
+                            &scan,
                             columns,
-                            &scan.output,
                             filters,
-                            context.seams,
-                            context.session,
                         )?
                         .watched(counters),
                     )

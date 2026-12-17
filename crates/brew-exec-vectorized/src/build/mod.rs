@@ -379,7 +379,7 @@ pub fn is_summary_candidate(
             return Ok(false);
         };
         let storage = catalog.resolve_table(&table.catalog, &table.schema, &table.table)?;
-        if storage.row_access().is_none() {
+        if catalog.row_access(storage).is_none() {
             return Ok(false);
         }
     }
@@ -1127,8 +1127,8 @@ impl<'a> Building<'a, '_> {
         Ok(Linked {
             by,
             parent: Arc::new(Parent::new(
-                parent_table
-                    .row_access()
+                catalog
+                    .row_access(parent_table)
                     .ok_or_else(|| Error::internal("link join parent has no row store"))?
                     .share(),
                 budget,
@@ -1144,7 +1144,7 @@ impl<'a> Building<'a, '_> {
     /// and the number of keys after it, for a link join that finds the parent by the child's key.
     fn by_key(
         &self,
-        parent_table: &dyn TableStorage,
+        parent_table: &'a dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -1158,8 +1158,9 @@ impl<'a> Building<'a, '_> {
         let column =
             stored_column(self.plan, parent_table, parent_index, parent_columns, parent_key)
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
-        let rows = parent_table
-            .row_access()
+        let rows = self
+            .catalog
+            .row_access(parent_table)
             .and_then(RowAccess::stored)
             .ok_or_else(|| refuse("a parent not in one file"))?;
         let map = rows.shared_key_map(column).ok_or_else(|| refuse("a parent with no key map"))?;
@@ -1178,7 +1179,7 @@ impl<'a> Building<'a, '_> {
     fn by_link(
         &self,
         child: NodeRef,
-        parent_table: &dyn TableStorage,
+        parent_table: &'a dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -1194,8 +1195,8 @@ impl<'a> Building<'a, '_> {
             return Err(refuse("a child that is not a stored table"));
         };
         let (Some(child_rows), Some(parent_rows)) = (
-            child_table.row_access().and_then(RowAccess::stored),
-            parent_table.row_access().and_then(RowAccess::stored),
+            catalog.row_access(child_table).and_then(RowAccess::stored),
+            catalog.row_access(parent_table).and_then(RowAccess::stored),
         ) else {
             return Err(refuse("a table that is not one committed file"));
         };
@@ -1281,7 +1282,7 @@ fn listing(
     binding: ColumnBinding,
 ) -> Option<Exact> {
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
-    let child_rows = child_table.row_access()?.stored_arc()?;
+    let child_rows = catalog.row_access(child_table)?.stored_arc()?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
     if child_rows.holds_key_map(child_column) {
         return Some(Exact::own(child_rows, child_column));
@@ -1292,7 +1293,7 @@ fn listing(
     let parent_table = catalog
         .resolve_table(child_table.catalog_name(), child_table.schema_name(), &parent_name)
         .ok()?;
-    let parent_rows = parent_table.row_access()?.stored_arc()?;
+    let parent_rows = catalog.row_access(parent_table)?.stored_arc()?;
     if !parent_rows.holds_key_map(parent_column) {
         return None;
     }

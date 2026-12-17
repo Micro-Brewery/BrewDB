@@ -74,7 +74,7 @@ pub fn exact(
     let keyed = parent.and_then(|(parent, key)| {
         let key = traced(plan, parent, key)?;
         let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
-        let parent_rows = parent_table.row_access()?.stored()?;
+        let parent_rows = catalog.row_access(parent_table)?.stored()?;
         let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
         parent_rows.holds_key_map(parent_column).then_some((parent_table, parent_column))
     });
@@ -83,16 +83,16 @@ pub fn exact(
     else {
         // A build side that is not a stored parent, joined to the driving table's own unique key,
         // is turned into driving rows by that key's map. See `sideways::owned`.
-        let child_rows = child_table.row_access()?.stored_arc()?;
+        let child_rows = catalog.row_access(child_table)?.stored_arc()?;
         return (parent.is_some() && child_rows.holds_key_map(child_column))
             .then(|| Exact::own(child_rows, child_column));
     };
-    let parent_rows = parent_table.row_access()?.stored_arc()?;
+    let parent_rows = catalog.row_access(parent_table)?.stored_arc()?;
     // No link is a join that still has the key map, and the key map alone is enough for an exact
     // test of the driving column's values, see `sideways::Domain`. A link over the budget is not in
     // the file, and neither is one for a child that is not one committed file. Both are read when
     // the build side first asks, see `sideways::Exact`.
-    let child = child_table.row_access().and_then(RowAccess::stored_arc).map(|child_rows| {
+    let child = catalog.row_access(child_table).and_then(RowAccess::stored_arc).map(|child_rows| {
         let edge = brew_storage::graph_model::Edge {
             child: child_table.table_name().to_owned(),
             child_column,
@@ -125,14 +125,14 @@ pub fn exact(
 /// for the year, where the adjacency lists the 63,832 rows they reach.
 fn linked_parent<'a>(
     catalog: &dyn TableResolver<'a>,
-    child: &dyn TableStorage,
+    child: &'a dyn TableStorage,
     child_column: usize,
 ) -> Option<(&'a dyn TableStorage, usize)> {
-    let rows = child.row_access()?.stored()?;
+    let rows = catalog.row_access(child)?.stored()?;
     let (name, column) =
         rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
     let parent = catalog.resolve_table(child.catalog_name(), child.schema_name(), &name).ok()?;
-    parent.row_access()?.stored()?.holds_key_map(column).then_some((parent, column))
+    catalog.row_access(parent)?.stored()?.holds_key_map(column).then_some((parent, column))
 }
 
 /// The most children one parent may have for a join to walk to its siblings.
@@ -245,7 +245,7 @@ pub fn walk(
         return None;
     }
     let (table, index, columns) = whole_table(plan, catalog, node).ok()??;
-    let rows = table.row_access()?.stored()?;
+    let rows = catalog.row_access(table)?.stored()?;
     // The equality the walk follows, which the siblings hold by construction and so is not tested.
     let (at, key, child_column) = conditions.iter().enumerate().find_map(|(at, &condition)| {
         let [first, second] = equated(plan, condition)?;
@@ -257,7 +257,7 @@ pub fn walk(
         Some((at, other, stored_column(plan, table, index, columns, child)?))
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
-    let parent_rows = parent.row_access()?.stored()?;
+    let parent_rows = catalog.row_access(parent)?.stored()?;
     let edge = brew_storage::graph_model::Edge {
         child: table.table_name().to_owned(),
         child_column,
@@ -296,7 +296,7 @@ pub fn walk(
             }
         });
     }
-    let walk_rows = table.row_access()?.share();
+    let walk_rows = catalog.row_access(table)?.share();
     stored.then(|| Walk { kind, keys, children, rows: walk_rows, index, read, key, tests })
 }
 

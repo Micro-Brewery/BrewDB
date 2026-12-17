@@ -392,8 +392,12 @@ impl ScanDriver for PhysicalScanDriver<'_, '_> {
     ) -> Result<Chunk> {
         let storage =
             self.resolver.resolve_table(&table_ref.catalog, &table_ref.schema, &table_ref.table)?;
-        crate::operators::CatalogRows::bind(storage, columns.iter().map(|(name, ty)| (*name, ty)))?
-            .read(row_ids)
+        crate::operators::CatalogRows::bind_with_access(
+            storage,
+            columns.iter().map(|(name, ty)| (*name, ty)),
+            self.resolver.row_access(storage),
+        )?
+        .read(row_ids)
     }
 
     fn run_scan<'p>(
