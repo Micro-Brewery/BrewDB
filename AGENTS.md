@@ -5,6 +5,12 @@
 - Keep development designs, refactor plans and task drafts under `docs/dev/`, which is ignored by Git.
 - Once the design is complete and validated, write a separate maintained specification under `docs/specs/`; do not publish an unfinished development draft there.
 
+## Code style and naming
+
+- When developing or refactoring code, consult implementations with matching semantics and responsibilities in mature systems such as DuckDB, DataFusion or Velox. Adapt established names and interface designs to Rust conventions.
+- Use the same BrewDB term for the same concept across crates. Avoid invented terms, ambiguous abbreviations, competing names for one concept and unnecessary abstractions.
+- Before committing, review the names and responsibilities of all new or changed modules, types, traits, methods and states. Check that responsibility boundaries are clear and update documentation and tests as needed.
+
 ## SQL regression coverage
 
 - For SQL-visible fixes, features and refactors, add or extend end-to-end cases in `tests/slt/` alongside the change. Prefer a case that reproduces the original problem and checks the resulting rows or error. For failed writes, query the affected tables afterwards to verify atomicity.
