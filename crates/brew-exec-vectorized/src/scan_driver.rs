@@ -11,7 +11,7 @@ use brew_logical_planner as logical;
 use brew_logical_planner::{NodeRef, Plan};
 use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TableReference, TopCutoff};
 use brew_pipeline::{Execution, GlobalSinkState};
-use brew_storage::engine::TableStorage;
+use brew_storage::engine::{TableStorage, TxnContext};
 use brew_storage::{RowStorage, SystemTableProvider};
 use brew_vector::Chunk;
 
@@ -49,6 +49,10 @@ where
         self.0.resolve_table(catalog, schema, table)
     }
 
+    fn scan_context(&self) -> TxnContext {
+        self.0.scan_context()
+    }
+
     fn system_tables(&self) -> Option<&dyn SystemTableProvider> {
         self.0.system_tables()
     }
@@ -72,6 +76,10 @@ where
         table: &str,
     ) -> Result<&'b dyn TableStorage> {
         self.0.resolve_table(catalog, schema, table)
+    }
+
+    fn scan_context(&self) -> TxnContext {
+        self.0.scan_context()
     }
 
     fn system_tables(&self) -> Option<&dyn SystemTableProvider> {

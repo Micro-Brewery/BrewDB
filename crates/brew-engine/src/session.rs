@@ -20,6 +20,7 @@ use brew_parser::statement::{
 use brew_storage::txn::log::CommitSync;
 
 use crate::persistence::Flight;
+use crate::query_context::QueryContext;
 use crate::result::QueryResult;
 use crate::settings::{Local, Snapshot};
 use crate::state::DatabaseState;
@@ -424,16 +425,6 @@ impl Shared {
 }
 
 impl Shared {
-    /// The token a statement of this database's runs under, when nobody holds one of their own.
-    ///
-    /// It carries the time limit and nothing can interrupt it, because there is nobody holding the
-    /// other half. [`Connection`] is where the other half lives.
-    pub(crate) fn token<'a>(&'a self, sql: &'a str) -> crate::query::Query<'a> {
-        self.scope(sql, self.restart(&Cancel::new()))
-    }
-}
-
-impl Shared {
     /// The statements this connection holds by name.
     pub(crate) fn prepared(&self) -> MutexGuard<'_, BTreeMap<String, Arc<Named>>> {
         self.conn.prepared.lock().unwrap_or_else(PoisonError::into_inner)
@@ -447,13 +438,13 @@ impl Shared {
         &self,
         stmts: &[Box<dyn SqlStatement>],
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
         let first = stmts.first()?;
         let answer = if let Some(prep) = first.downcast_ref::<PrepareStatement>() {
             self.prepare_named(&prep.name, &prep.text)
         } else if let Some(exec) = first.downcast_ref::<ExecuteStatement>() {
-            self.execute_named(exec, sql, cancel)
+            self.execute_named(exec, sql, query_context)
         } else {
             let dealloc = first.downcast_ref::<DeallocateStatement>()?;
             // The pin says nothing about a name it does not hold.
@@ -559,7 +550,7 @@ impl Shared {
         &self,
         exec: &ExecuteStatement,
         sql: &str,
-        cancel: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<QueryResult> {
         let name = exec.name.as_str();
         let values = exec.values;
@@ -576,7 +567,7 @@ impl Shared {
                 std::slice::from_ref(&asked),
                 sql,
                 &Parameters::new(),
-                &cancel.internal(),
+                &query_context.internal(),
                 0,
             )?;
             let ast::QueryBody::Select(select) = ast.query(values).body else {
@@ -609,12 +600,12 @@ impl Shared {
                 excess.join(", ")
             )));
         }
-        supply_parameters(&cancel.session(self.session()), &named.names, &mut parameters)?;
+        supply_parameters(&query_context.session(self.session()), &named.names, &mut parameters)?;
         // A private configuration must neither read nor replace the connection's bound plan.
         if !self.has_query_override() {
             parameters.keep_in(named.kept.clone());
         }
-        self.execute_statements(&named.statements, &named.sql, &parameters, cancel, 0)
+        self.execute_statements(&named.statements, &named.sql, &parameters, query_context, 0)
     }
 }
 

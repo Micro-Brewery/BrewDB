@@ -8,8 +8,8 @@ use brew_catalog::{Catalog, DEFAULT_CATALOG, QualifiedName, TableMeta};
 use brew_common::{Error, Field, LogicalType, Result, Value};
 use brew_storage::graph_model::{Edge, Relationship};
 use brew_storage::persisted::{
-    GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedPageCache,
-    SectionAttachment, ViewEntry,
+    GoneRows, KEY_RUNS_SECTION, LogAnchor, PersistedBatchWriter, PersistedDatabaseStore,
+    PersistedPageCache, SectionAttachment, ViewEntry,
 };
 use brew_storage::{RowAccess, RowStorage};
 use brew_vector::{Chunk, Data, Selection, Vector};
@@ -324,7 +324,7 @@ pub(crate) fn appended(
     stale: &BTreeSet<String>,
 ) -> Result<Option<BTreeSet<String>>> {
     let store = crate::persisted_store();
-    let Some(held) = held_rows(path)? else { return Ok(None) };
+    let Some(held) = held_rows(store.as_ref(), path)? else { return Ok(None) };
     if held.is_empty() {
         return Ok(None);
     }
@@ -642,11 +642,12 @@ pub(crate) type Split = (Vec<Chunk>, Vec<Chunk>, usize, Vec<u64>, usize);
 /// The target is counted out of both sides rather than assumed to be in the catalog, because a
 /// `CREATE TABLE AS SELECT` asks this before it has made the entry.
 pub(crate) fn appendable(
+    store: &dyn PersistedDatabaseStore,
     path: &Path,
     state: &DatabaseState,
     target: &QualifiedName,
 ) -> Result<bool> {
-    let Some(held) = held_rows(path)? else { return Ok(false) };
+    let Some(held) = held_rows(store, path)? else { return Ok(false) };
     if held.get(&target.table).is_some_and(|rows| *rows > 0) {
         return Ok(false);
     }

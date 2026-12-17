@@ -130,3 +130,16 @@ aggregate functions are not allowed in FILTER
 
 statement ok
 DROP TABLE sales;
+
+# The last run of a wide integer key spans two full input vectors and a tail.
+# Its count must survive the handoff to the grouped TopN, alongside the NULL group.
+
+query II
+SELECT k, count(*) AS n
+FROM (SELECT CASE WHEN i = 0 THEN NULL WHEN i < 3 THEN -8000000000 ELSE 8000000000 END AS k
+      FROM range(16388) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+8000000000	16385
+-8000000000	2
+NULL	1

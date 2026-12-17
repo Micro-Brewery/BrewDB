@@ -31,7 +31,7 @@ use brew_pipeline::{Compaction, Gauge, narrow};
 use brew_pipeline::{Morsel, Progress};
 use brew_storage::Probe;
 use brew_storage::RowAccess;
-use brew_storage::engine::{TableStorage, TxnContext, TxnId};
+use brew_storage::engine::{TableStorage, TxnContext};
 use brew_storage::format::FILE_ROW_NUMBER;
 use brew_storage::graph_model::{NO_PARENT, Rid, Rids};
 use brew_storage::persisted::{ColumnarSnapshot, RunProjectionScanner};
@@ -3653,6 +3653,7 @@ impl<'a> ScannerCursor<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn physical(
         plan: &Plan,
+        txn: TxnContext,
         table: &dyn TableStorage,
         negotiated: Option<&ScanRequest>,
         index: u32,
@@ -3698,7 +3699,6 @@ impl<'a> ScannerCursor<'a> {
             request.columns.clear();
             request.count_only = false;
         }
-        let txn = TxnContext::read_only(TxnId(0), 0);
         let source = table.create_scanner(&txn, &request)?;
 
         let pushed = pushdown

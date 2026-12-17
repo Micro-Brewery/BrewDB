@@ -56,6 +56,9 @@ pub use brew_physical_planner::{ColumnStats, ScanDriver, ScanHandoff, TopCutoff}
 #[derive(Debug)]
 pub struct Compiled {
     physical: PhysicalPlan,
+    // The host still finds the parent TopN by logical scan identity. Until the stage
+    // carries a physical feedback target, a changed order must disable that shortcut.
+    use_logical_cutoffs: bool,
     graph: Graph,
     query: Query,
     tiers: Tiers,
@@ -169,7 +172,12 @@ fn compile_at(
     let generated = started.elapsed().saturating_sub(planned);
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
-    Ok(Compiled { physical: physical.clone(), graph, query, tiers, rt })
+    let use_logical_cutoffs = physical
+        .operators()
+        .iter()
+        .filter_map(|op| op.node.downcast_ref::<brew_physical_planner::TopN>())
+        .all(|top| top.logical_keys(expressions).is_some());
+    Ok(Compiled { physical: physical.clone(), use_logical_cutoffs, graph, query, tiers, rt })
 }
 
 /// For each stage, what the statistics say about each column it scans, in the form
@@ -472,7 +480,7 @@ impl Compiled {
                         None => feed,
                     };
                     let feed = match (&p.source, &topped[at]) {
-                        (Source::Scan { node, .. }, Some(_)) => {
+                        (Source::Scan { node, .. }, Some(_)) if self.use_logical_cutoffs => {
                             feed.telling(under.host.top_cutoff_for_scan(*node))
                         }
                         _ => feed,

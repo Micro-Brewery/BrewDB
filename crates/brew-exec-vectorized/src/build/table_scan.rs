@@ -92,6 +92,7 @@ pub(super) fn try_prepare<'a>(
                 Box::new(
                     ScannerCursor::physical(
                         building.plan,
+                        building.catalog.scan_context(),
                         table,
                         request.as_deref(),
                         scan.index,
@@ -151,6 +152,7 @@ pub(super) fn try_prepare<'a>(
                 Box::new(
                     ScannerCursor::physical(
                         building.plan,
+                        building.catalog.scan_context(),
                         storage,
                         Some(request),
                         scan.index,

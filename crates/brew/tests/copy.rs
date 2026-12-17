@@ -94,6 +94,30 @@ fn explicit_tsv_uses_tabs_by_default_and_accepts_a_custom_separator() -> brew::R
 }
 
 #[test]
+fn copy_from_distinguishes_inferred_default_and_explicit_formats() -> brew::Result<()> {
+    let inferred = Scratch::new("inferred.JsOnL", "{\"id\":1,\"label\":\"json\"}\n");
+    let default = Scratch::new("extensionless", "2,default\n");
+    let explicit = Scratch::new("overridden.parquet", "3,explicit\n");
+    let database = Database::new();
+    database.execute("CREATE TABLE loaded (id INTEGER, label VARCHAR)")?;
+    database.execute(&format!("COPY loaded FROM '{}'", inferred.path()))?;
+    database.execute(&format!("COPY loaded FROM '{}' (HEADER false)", default.path()))?;
+    database.execute(&format!(
+        "COPY loaded FROM '{}' (FORMAT parquet, HEADER false, FORMAT 'CsV')",
+        explicit.path()
+    ))?;
+    assert_eq!(
+        rows(&database, "SELECT * FROM loaded ORDER BY id"),
+        [
+            [Value::Integer(1), text("json")],
+            [Value::Integer(2), text("default")],
+            [Value::Integer(3), text("explicit")],
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_column_list_puts_the_files_columns_in_those_columns_and_the_rest_get_their_defaults() {
     let file = Scratch::new("list.csv", "x,1\ny,2\n");
     let database = Database::new();
@@ -284,14 +308,15 @@ fn a_json_copy_refuses_what_the_pin_refuses() {
 fn copy_from_resolves_the_format_in_the_instance_and_passes_the_target_columns() -> brew::Result<()>
 {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use brew::functions::{ReadBindArgs, TableFunction, TableStorage, Vector};
     use brew::{Chunk, Field, LogicalType};
     use brew_storage::MemoryTable;
     use brew_storage::memory_engine::MemoryTableStorage;
 
-    #[derive(Debug)]
-    struct Extension;
+    #[derive(Debug, Default)]
+    struct Extension(AtomicUsize);
 
     impl TableFunction for Extension {
         fn name(&self) -> &str {
@@ -307,6 +332,7 @@ fn copy_from_resolves_the_format_in_the_instance_and_passes_the_target_columns()
             self: Arc<Self>,
             args: &ReadBindArgs<'_>,
         ) -> brew::Result<Arc<dyn TableStorage>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
             assert_eq!(args.arguments.positional, [text("ignored.csv")]);
             assert_eq!(args.arguments.named.get("tag"), Some(&text("seven")));
             let fields = args.target.expect("target column hints for COPY FROM");
@@ -325,10 +351,12 @@ fn copy_from_resolves_the_format_in_the_instance_and_passes_the_target_columns()
     }
 
     let database = Database::new();
-    database.register_table_function(Arc::new(Extension))?;
+    let reader = Arc::new(Extension::default());
+    database.register_table_function(reader.clone())?;
     database.execute("CREATE TABLE loaded (label VARCHAR DEFAULT 'kept', id INTEGER)")?;
     let copy = "COPY loaded (id) FROM 'ignored.csv' (TAG 'seven', FORMAT RANGE)";
     database.execute(copy)?;
+    assert_eq!(reader.0.load(Ordering::Relaxed), 1);
     assert_eq!(
         rows(&database, "SELECT label, id FROM loaded"),
         [[text("kept"), Value::Integer(7)]]

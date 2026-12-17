@@ -115,8 +115,8 @@ pub trait Stream: Send + Sync + fmt::Debug {
     /// padded rows, so the part that has to wait is three percent of the answer and the other
     /// ninety seven percent streams.
     ///
-    /// Called once per run of the pipeline, after every instance has finished its morsels and
-    /// before the sink is finalised, on one thread. `out` takes each chunk and pushes it through
+    /// Called once after every instance finishes and before the sink is finalised, unless a
+    /// downstream stream or sink already returned [`Progress::Done`]. `out` pushes each chunk through
     /// whatever sits below this operator and into the sink, and answers [`Progress::Done`] when
     /// nothing below wants any more, which an implementation should take as leave to stop.
     ///
@@ -135,7 +135,8 @@ pub trait Stream: Send + Sync + fmt::Debug {
     ///
     /// [`Progress::Done`] here means this operator wants no more input at all, which is how a
     /// `LIMIT` stops a scan rather than reading rows in order to discard them. The chunk it
-    /// returns `Done` with is still delivered.
+    /// returns `Done` with is still delivered, including all resumes that downstream operators
+    /// request for that chunk. Pending upstream resumes are discarded.
     ///
     /// [`Progress::Again`] means the opposite end of the same idea: there is more output in the
     /// input this operator was already given, so it should be called again once the chunk it just

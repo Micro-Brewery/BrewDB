@@ -393,6 +393,202 @@ fn a_stream_that_says_done_stops_the_whole_pipeline() {
 }
 
 #[test]
+fn done_discards_only_resumes_above_the_stream_that_stopped() {
+    for rows in [3, 2048] {
+        let stop = || Arc::new(StopAfter { limit: rows }) as Arc<dyn GlobalOperatorState>;
+        let repeat = |copies| Arc::new(Repeating { copies }) as Arc<dyn GlobalOperatorState>;
+        for (streams, copies) in [
+            (vec![stop(), repeat(3)], 3),
+            (vec![repeat(3), stop()], 1),
+            (vec![stop(), repeat(2), repeat(3)], 6),
+            (vec![repeat(4), stop(), repeat(3)], 3),
+            (vec![stop(), repeat(3), stop(), repeat(2)], 2),
+        ] {
+            let source = Arc::new(Counting::new(vec![1; rows * 2], 2 * rows as u64, rows as u64));
+            let sink = Arc::new(Total::default());
+            let mut built = pipeline(source.clone(), sink.clone());
+            for stream in streams {
+                built = built.then(stream);
+            }
+            run_serial(&built, &Cancel::new()).unwrap();
+            assert_eq!(*sink.global.lock().unwrap(), rows as i64 * copies);
+            assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.combines.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.finalizes.load(Ordering::Relaxed), 1);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Tail {
+    drains: AtomicUsize,
+    stop_on_input: bool,
+}
+
+impl Stream for Tail {
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn push(&self, _: &mut Chunk, (): &mut ()) -> brew_common::Result<Progress> {
+        Ok(if self.stop_on_input { Progress::Done } else { Progress::More })
+    }
+
+    fn stops_early(&self) -> bool {
+        self.stop_on_input
+    }
+
+    fn drains(&self) -> bool {
+        true
+    }
+
+    fn drain(
+        &self,
+        out: &mut dyn FnMut(&mut Chunk) -> brew_common::Result<Progress>,
+    ) -> brew_common::Result<()> {
+        self.drains.fetch_add(1, Ordering::Relaxed);
+        out(&mut numbers(&[10]))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn the_stopping_stream_and_its_downstream_still_drain() {
+    for instances in [1, 2] {
+        let before = Arc::new(Tail::default());
+        let stop = Arc::new(Tail { stop_on_input: true, ..Default::default() });
+        let after = Arc::new(Tail::default());
+        let sink = Arc::new(Total::default());
+        let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), sink.clone())
+            .then(before.clone())
+            .then(stop.clone())
+            .then(after.clone())
+            .then(Arc::new(Repeating { copies: 3 }));
+        let pool = Pool::new(instances);
+        run_parallel(&built, &Cancel::new(), &pool.lease(instances), instances).unwrap();
+        assert_eq!(before.drains.load(Ordering::Relaxed), 0);
+        assert_eq!(stop.drains.load(Ordering::Relaxed), 1);
+        assert_eq!(after.drains.load(Ordering::Relaxed), 1);
+        assert_eq!(*sink.global.lock().unwrap(), 63);
+        assert_eq!(sink.combines.load(Ordering::Relaxed), instances + 1);
+        assert_eq!(sink.finalizes.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn a_limit_filled_during_drain_skips_later_upstream_tails() {
+    let skipped = Arc::new(Tail::default());
+    let sink = Arc::new(Total::default());
+    let built = pipeline(Arc::new(Counting::new(vec![], 1, 1)), sink.clone())
+        .then(Arc::new(Tail::default()))
+        .then(skipped.clone())
+        .then(Arc::new(StopAfter { limit: 1 }))
+        .then(Arc::new(Repeating { copies: 2 }));
+    run_serial(&built, &Cancel::new()).unwrap();
+    assert_eq!(skipped.drains.load(Ordering::Relaxed), 0);
+    assert_eq!(*sink.global.lock().unwrap(), 20);
+}
+
+/// Like a projection that yields the prefix preceding a bad row and fails on its next call.
+#[derive(Debug)]
+struct DeferredError(Option<Cancel>);
+
+impl Stream for DeferredError {
+    type Local = bool;
+
+    fn local(&self) -> bool {
+        false
+    }
+
+    fn push(&self, _: &mut Chunk, pending: &mut bool) -> brew_common::Result<Progress> {
+        if *pending {
+            return Err(brew_common::Error::invalid_input("deferred error"));
+        }
+        *pending = true;
+        if let Some(cancel) = &self.0 {
+            cancel.cancel();
+        }
+        Ok(Progress::Again)
+    }
+}
+
+#[test]
+fn a_deferred_error_is_owed_unless_a_downstream_limit_or_cancellation_stops_it() {
+    for interrupt in [false, true] {
+        let cancel = Cancel::new();
+        let sink = Arc::new(Total::default());
+        let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), sink.clone())
+            .then(Arc::new(StopAfter { limit: 1 }))
+            .then(Arc::new(DeferredError(interrupt.then(|| cancel.clone()))));
+        let error = run_serial(&built, &cancel).unwrap_err();
+        assert_eq!(
+            error.code(),
+            if interrupt { ErrorCode::Interrupt } else { ErrorCode::InvalidInput }
+        );
+        assert_eq!(sink.combines.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.finalizes.load(Ordering::Relaxed), 0);
+    }
+
+    let sink = Arc::new(Total::default());
+    let built = pipeline(Arc::new(Counting::new(vec![1], 1, 1)), sink.clone())
+        .then(Arc::new(DeferredError(None)))
+        .then(Arc::new(StopAfter { limit: 1 }));
+    run_serial(&built, &Cancel::new()).unwrap();
+    assert_eq!(*sink.global.lock().unwrap(), 1);
+}
+
+#[derive(Debug, Default)]
+struct WaitThenStop(AtomicUsize);
+
+impl Sink for WaitThenStop {
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn stops_early(&self) -> bool {
+        true
+    }
+
+    fn sink(&self, chunk: &Chunk, (): &mut ()) -> brew_common::Result<Progress> {
+        assert_eq!(chunk.value_at(0, 0), Value::BigInt(42));
+        match self.0.fetch_add(1, Ordering::Relaxed) {
+            0 => Ok(Progress::Blocked(Blocked::Downstream(BufferId(1)))),
+            2 => Ok(Progress::Done),
+            _ => panic!("unexpected delivery"),
+        }
+    }
+
+    fn wait_ready(&self, _: Blocked, _: &Cancel) -> brew_common::Result<()> {
+        assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 1);
+        Ok(())
+    }
+
+    fn combine(&self, (): ()) -> brew_common::Result<()> {
+        assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 3);
+        Ok(())
+    }
+
+    fn finalize(&self, _: &Lease<'_>) -> brew_common::Result<()> {
+        assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 4);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_blocked_sink_retries_only_delivery_and_done_stops_all_resumes_and_drains() {
+    let source = Arc::new(Counting::new(vec![42, 99], 1, 1));
+    let sink = Arc::new(WaitThenStop::default());
+    let tail = Arc::new(Tail::default());
+    let built = pipeline(source.clone(), sink.clone())
+        .then(tail.clone())
+        .then(Arc::new(DeferredError(None)));
+    run_serial(&built, &Cancel::new()).unwrap();
+    assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    assert_eq!(tail.drains.load(Ordering::Relaxed), 0);
+    assert_eq!(sink.0.load(Ordering::Relaxed), 5);
+}
+
+#[test]
 fn an_empty_source_still_combines_and_finalizes() {
     let source = Arc::new(Counting::new(Vec::new(), 4, 4));
     let sink = Arc::new(Total::default());

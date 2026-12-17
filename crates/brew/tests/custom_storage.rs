@@ -25,6 +25,9 @@ struct ExternalTable {
     events: Arc<RwLock<Vec<&'static str>>>,
     fail: Option<&'static str>,
     requests: RwLock<Vec<ScanRequest>>,
+    scan_contexts: RwLock<Vec<TxnContext>>,
+    write_contexts: RwLock<Vec<TxnContext>>,
+    prepare_calls: Arc<AtomicUsize>,
     schema: Vec<Field>,
     chunks: Arc<RwLock<Vec<Chunk>>>,
     revision: Arc<AtomicU64>,
@@ -37,6 +40,9 @@ impl ExternalTable {
             events: Arc::default(),
             fail: None,
             requests: RwLock::default(),
+            scan_contexts: RwLock::default(),
+            write_contexts: RwLock::default(),
+            prepare_calls: Arc::default(),
             schema,
             chunks: Arc::new(RwLock::new(Vec::new())),
             revision: Arc::new(AtomicU64::new(1)),
@@ -50,6 +56,7 @@ impl TableStatistics for ExternalStats {}
 
 #[derive(Debug)]
 struct ExternalScan {
+    prepare_calls: Arc<AtomicUsize>,
     schema: Vec<Field>,
     columns: Vec<usize>,
     chunks: Vec<Chunk>,
@@ -104,6 +111,7 @@ impl TableScanner for ExternalScan {
     }
 
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
+        self.prepare_calls.fetch_add(1, Ordering::Relaxed);
         let rows: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
         Ok(MorselPlan {
             morsel_count: Some(self.chunks.len()),
@@ -255,9 +263,13 @@ impl TableStorage for ExternalTable {
 
     fn create_scanner(
         &self,
-        _txn: &TxnContext,
+        txn: &TxnContext,
         request: &ScanRequest,
     ) -> Result<Arc<dyn TableScanner>> {
+        self.scan_contexts.write().unwrap().push(*txn);
+        if self.fail == Some("scan") {
+            return Err(Error::internal("injected scanner failure"));
+        }
         self.requests.write().unwrap().push(request.clone());
         let chunks = self
             .chunks
@@ -267,6 +279,7 @@ impl TableStorage for ExternalTable {
         let columns = request.columns.clone();
         let schema = columns.iter().map(|&idx| self.schema[idx].clone()).collect();
         Ok(Arc::new(ExternalScan {
+            prepare_calls: self.prepare_calls.clone(),
             schema,
             columns,
             chunks,
@@ -278,7 +291,8 @@ impl TableStorage for ExternalTable {
         self.parallel
     }
 
-    fn create_writer(&self, _txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+    fn create_writer(&self, txn: &TxnContext) -> Result<Box<dyn TableWriter>> {
+        self.write_contexts.write().unwrap().push(*txn);
         self.events.write().unwrap().push("create");
         if self.fail == Some("create") {
             return Err(Error::internal("injected create failure"));
@@ -542,4 +556,146 @@ fn empty_input_does_not_publish_either_writer() {
             assert!(events.is_empty());
         }
     }
+}
+
+#[test]
+fn scanner_context_tracks_the_selected_view_across_prepared_executions() {
+    let (db, table) = destination(None);
+    db.execute("INSERT INTO dst VALUES (42)").unwrap();
+    db.execute("CREATE TABLE versions(i INTEGER)").unwrap();
+    let con = db.connect();
+    let statement = con.prepare("SELECT id FROM dst").unwrap();
+    assert!(table.scan_contexts.read().unwrap().is_empty());
+    let read = || {
+        let before = table.scan_contexts.read().unwrap().len();
+        assert_eq!(statement.execute(&[]).unwrap().value_at(0, 0), Value::Integer(42));
+        let seen = table.scan_contexts.read().unwrap();
+        assert_eq!(seen.len(), before + 1);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), seen.len());
+        seen[before]
+    };
+    let first = read();
+    assert_ne!(first.id.0, 0);
+    assert_ne!(first.snapshot_revision, 0);
+    assert!(first.read_only);
+    con.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO versions VALUES (1)").unwrap();
+    let held = read();
+    assert_ne!(held.id, first.id);
+    assert!(!held.read_only);
+    assert!(held.snapshot_revision > first.snapshot_revision);
+    db.execute("INSERT INTO versions VALUES (2)").unwrap();
+    assert_eq!(read(), held);
+    con.execute("ROLLBACK").unwrap();
+    let next = read();
+    assert_ne!(next.id, held.id);
+    assert!(next.snapshot_revision > held.snapshot_revision);
+    con.execute("BEGIN TRANSACTION READ ONLY").unwrap();
+    let readonly = read();
+    assert!(readonly.read_only);
+    assert_ne!(readonly.id, next.id);
+    con.execute("COMMIT").unwrap();
+}
+
+#[test]
+fn scan_occurrences_get_independent_cursors_on_one_statement_view() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = destination(None);
+        db.execute("INSERT INTO dst VALUES (1), (2)").unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        let result = db
+            .query("SELECT a.id, b.id FROM dst a JOIN dst b ON a.id = b.id ORDER BY a.id")
+            .unwrap();
+        assert_eq!(result.len(), 2);
+        let seen = table.scan_contexts.read().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(seen[0], seen[1]);
+        assert_ne!(seen[0].id.0, 0);
+    }
+}
+
+#[test]
+fn compiled_aggregates_open_each_plugin_scan_once_even_on_refusal() {
+    for (sql, expected, refused) in [
+        ("SELECT sum(id) FROM dst", Value::HugeInt(3), false),
+        ("SELECT count(*) FROM dst", Value::BigInt(2), false),
+        (
+            "SELECT row_number() OVER () FROM (SELECT sum(id) AS s FROM dst) q",
+            Value::BigInt(1),
+            true,
+        ),
+    ] {
+        let (db, table) = destination(None);
+        db.execute("INSERT INTO dst VALUES (1), (2)").unwrap();
+        db.execute("SET engine = 'compiled'").unwrap();
+        let result = db.query(sql).unwrap();
+        assert_eq!(result.value_at(0, 0), expected, "{sql}");
+        assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), !refused, "{sql}");
+        assert_eq!(db.refusals().len(), usize::from(refused), "{sql}");
+        assert_eq!(table.scan_contexts.read().unwrap().len(), 1, "{sql}");
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 1, "{sql}");
+    }
+}
+
+#[test]
+fn codegen_does_not_open_the_source_and_insert_select_uses_the_statement_view() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = destination(None);
+        db.execute("INSERT INTO dst VALUES (1), (2)").unwrap();
+        db.execute("CREATE TABLE copied(i INTEGER)").unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        db.query("EXPLAIN (CODEGEN) SELECT id FROM dst").unwrap();
+        assert!(table.scan_contexts.read().unwrap().is_empty());
+        let con = db.connect();
+        con.execute("BEGIN").unwrap();
+        con.query("SELECT id FROM dst").unwrap();
+        con.execute("INSERT INTO copied SELECT id FROM dst").unwrap();
+        assert_eq!(
+            con.query("SELECT count(*) FROM copied").unwrap().value_at(0, 0),
+            Value::BigInt(2)
+        );
+        con.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            db.query("SELECT count(*) FROM copied").unwrap().value_at(0, 0),
+            Value::BigInt(0)
+        );
+        let seen = table.scan_contexts.read().unwrap();
+        assert_eq!(seen.len(), 2, "{backend}");
+        assert_eq!(seen[0], seen[1]);
+        assert!(!seen[0].read_only);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[test]
+fn a_scanner_error_is_final_and_cannot_retry_in_the_other_engine() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = destination(Some("scan"));
+        db.execute("INSERT INTO dst VALUES (1)").unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        let error = db.query("SELECT sum(id) FROM dst").unwrap_err();
+        assert!(error.message().contains("injected scanner failure"), "{error}");
+        assert_eq!(table.scan_contexts.read().unwrap().len(), 1);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 0);
+        assert!(db.refusals().is_empty());
+    }
+}
+
+#[test]
+fn autocommit_reads_and_external_writers_use_distinct_transaction_ids() {
+    let (db, table) = destination(None);
+    for _ in 0..6 {
+        db.query("SELECT id FROM dst").unwrap();
+        db.execute("INSERT INTO dst VALUES (1)").unwrap();
+    }
+    let reads = table.scan_contexts.read().unwrap();
+    let writes = table.write_contexts.read().unwrap();
+    assert_eq!((reads.len(), writes.len()), (6, 6));
+    assert!(reads.iter().all(|view| view.read_only));
+    assert!(writes.iter().all(|view| !view.read_only));
+    let ids: std::collections::HashSet<_> =
+        reads.iter().chain(writes.iter()).map(|view| view.id.0).collect();
+    assert!(!ids.contains(&0));
+    assert_eq!(ids.len(), reads.len() + writes.len());
 }

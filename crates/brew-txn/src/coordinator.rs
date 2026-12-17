@@ -63,8 +63,9 @@ impl<S: State, F> Manager<S, F> {
         self.journal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    // SQL txid_current() and independently publishing storage writers share one ID space.
     fn next_id(&self) -> u64 {
-        self.transactions.fetch_add(1, Ordering::Relaxed) + 1
+        (self.transactions.fetch_add(1, Ordering::Relaxed) + 1) * 2
     }
 }
 
@@ -107,6 +108,20 @@ impl<S: State, F> Coordinator<S, F> {
     }
     pub fn transaction_id(&self) -> u64 {
         self.transaction.load(Ordering::Relaxed)
+    }
+
+    /// Capture the view for a scanner while the caller holds the selected state guard.
+    /// An explicit transaction already took its revision under the committed state lock.
+    /// An autocommit reader holds that lock now. Never take a new snapshot here.
+    pub fn scan_context(&self) -> TxnContext {
+        let id = TxnId(self.transaction_id());
+        if self.private.load(Ordering::Acquire)
+            && let Some(open) = self.open().as_ref()
+            && let Some(snapshot) = &open.snapshot
+        {
+            return TxnContext { id, snapshot_revision: snapshot.at, read_only: open.read_only };
+        }
+        TxnContext::read_only(id, brew_catalog::revision_now())
     }
 
     /// Read the transaction status and access mode under one lock.
@@ -163,7 +178,7 @@ impl<S: State, F> Coordinator<S, F> {
     pub fn start_statement(&self) -> Transaction {
         let status = self.block();
         if status == Transaction::Idle {
-            self.transaction.store(self.manager.next_id() * 2, Ordering::Relaxed);
+            self.transaction.store(self.manager.next_id(), Ordering::Relaxed);
         }
         status
     }

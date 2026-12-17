@@ -173,9 +173,27 @@ fn batches(chunks: &[Chunk], least: u64, cancel: &Cancel) -> Result<Vec<Vec<Chun
     Ok(out)
 }
 
-/// A partition being written: its directory, the values of its columns, the rows it takes from
-/// each chunk, and its values as text, which `RETURN_STATS` names it by.
-type Partition = (String, Vec<Value>, Vec<Vec<u32>>, Vec<Value>);
+struct Partition {
+    directory: String,
+    values: Vec<Value>,
+    /// Only chunks with rows for this partition, in input order.
+    rows_by_chunk: Vec<(usize, Vec<u32>)>,
+    /// The partition values as text for `RETURN_STATS`.
+    formatted_values: Vec<Value>,
+}
+
+impl Partition {
+    fn push_row(&mut self, chunk: usize, row: u32) {
+        // Chunks arrive in order, even when rows for other partitions intervene.
+        if let Some((last, rows)) = self.rows_by_chunk.last_mut()
+            && *last == chunk
+        {
+            rows.push(row);
+        } else {
+            self.rows_by_chunk.push((chunk, vec![row]));
+        }
+    }
+}
 
 /// Writes the rows of `result` split by the values of the partition columns, a directory a
 /// column named `column=value`, both percent encoded, with the files in each of the deepest ones.
@@ -207,7 +225,7 @@ fn write_partitioned(
         // builds its directory name and is looked up by it.
         for row in 0..chunk.len() {
             let mut directory = String::new();
-            let mut texts = Vec::with_capacity(keys.len());
+            let mut formatted_values = Vec::with_capacity(keys.len());
             for (key, &column) in keys.iter().zip(&split.columns) {
                 if !directory.is_empty() {
                     directory.push('/');
@@ -225,7 +243,7 @@ fn write_partitioned(
                         brew_formats::hive::encode_value(&mut directory, &rendered);
                     }
                 }
-                texts.push(text);
+                formatted_values.push(text);
             }
             let partition = match found.get(&directory) {
                 Some(&partition) => partition,
@@ -236,12 +254,16 @@ fn write_partitioned(
                         .map(|&column| chunk.column(column)?.try_value_at(row))
                         .collect::<Result<Vec<_>>>()?;
                     found.insert(directory.clone(), partitions.len());
-                    let picked = vec![Vec::new(); chunks.len()];
-                    partitions.push((directory, values, picked, texts));
+                    partitions.push(Partition {
+                        directory,
+                        values,
+                        rows_by_chunk: Vec::new(),
+                        formatted_values,
+                    });
                     partitions.len() - 1
                 }
             };
-            partitions[partition].2[at].push(u32::try_from(row).unwrap_or(u32::MAX));
+            partitions[partition].push_row(at, u32::try_from(row).unwrap_or(u32::MAX));
         }
     }
     let kept = (0..fields.len())
@@ -249,9 +271,10 @@ fn write_partitioned(
         .collect::<Vec<_>>();
     let kept_fields = kept.iter().map(|&column| fields[column].clone()).collect::<Vec<_>>();
     if split.flat {
-        partitions.sort_by(|(_, left, ..), (_, right, ..)| {
-            left.iter()
-                .zip(right)
+        partitions.sort_by(|left, right| {
+            left.values
+                .iter()
+                .zip(&right.values)
                 .map(|(left, right)| {
                     order_with_nulls(left, right, false).unwrap_or(Ordering::Equal)
                 })
@@ -260,16 +283,14 @@ fn write_partitioned(
         });
     }
     let (mut rows, mut next) = (0, 0);
-    for (directory, _, picked, texts) in &partitions {
-        let mut parts = Vec::new();
-        for (chunk, rows) in chunks.iter().zip(picked) {
+    for Partition { directory, rows_by_chunk, formatted_values, .. } in partitions {
+        let mut parts = Vec::with_capacity(rows_by_chunk.len());
+        for (at, rows) in rows_by_chunk {
             cancel.check()?;
-            if rows.is_empty() {
-                continue;
-            }
+            let chunk = &chunks[at];
             let columns = kept
                 .iter()
-                .map(|&column| chunk.column(column)?.gather(rows))
+                .map(|&column| chunk.column(column)?.gather(&rows))
                 .collect::<Result<Vec<_>>>()?;
             parts.push(Chunk::new(columns)?);
         }
@@ -281,7 +302,7 @@ fn write_partitioned(
         rows += write_files(copy, &place, first, part, cancel, 1, files)?;
         next += files.len() - before;
         let keys = split.columns.iter().map(|&column| fields[column].name.clone());
-        let keys = keys.zip(texts.iter().cloned()).collect::<Vec<_>>();
+        let keys = keys.zip(formatted_values).collect::<Vec<_>>();
         for wrote in &mut files[before..] {
             wrote.partition = Some(keys.clone());
         }
@@ -337,4 +358,23 @@ fn file_name(pattern: &[NamePiece], number: usize, copy: &WritePlan) -> Result<S
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Partition;
+
+    #[test]
+    fn a_partition_indexes_only_the_chunks_it_touches() {
+        let mut partition = Partition {
+            directory: String::new(),
+            values: Vec::new(),
+            rows_by_chunk: Vec::new(),
+            formatted_values: Vec::new(),
+        };
+        partition.push_row(7, 3);
+        partition.push_row(7, 19);
+        partition.push_row(50_000, 0);
+        assert_eq!(partition.rows_by_chunk, [(7, vec![3, 19]), (50_000, vec![0])]);
+    }
 }

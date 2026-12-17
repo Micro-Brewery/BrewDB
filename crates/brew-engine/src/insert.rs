@@ -7,7 +7,7 @@ use crate::{
     execution::nanos,
     foreign,
     persistence::appendable,
-    query::Query,
+    query_context::QueryContext,
     settings::COMPILED_ENGINE,
     state::{DatabaseState, key_specs},
 };
@@ -29,11 +29,11 @@ use brew_storage::{
         WriteWorkers,
     },
     key_set::Seen,
-    persisted::{Constraints, StreamWriteSpec},
+    persisted::{ColumnarSnapshot, Constraints, PersistedDatabaseStore, StreamWriteSpec},
 };
 use brew_txn::TableAppend;
 use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -122,7 +122,7 @@ impl Shared {
         &self,
         target: &LoadTarget,
         input: Input<'_>,
-        scope: &Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<()> {
         self.check_insert_access(target)?;
         let writing = (!self.conn.txn.transacting()).then(|| self.writing());
@@ -141,8 +141,8 @@ impl Shared {
                 Input::Chunks(chunks) if chunks.iter().all(Chunk::is_empty) => return Ok(()),
                 _ => {}
             }
-            scope.check()?;
-            let session = scope.session(self.session());
+            query_context.cancel.check()?;
+            let session = query_context.session(self.session());
             let seams = self.config_snapshot().seams();
             let parameters = Parameters::default().with_functions(self.function_view());
             let mut checks = bind_checks(&state.catalog, &parameters, &session, name)?;
@@ -156,29 +156,13 @@ impl Shared {
                 projected: None,
                 checks: checks.as_mut(),
                 sql: "",
-                query: scope,
+                query_context,
                 expressions: Some((&seams, &session)),
             };
             let chunks = match input {
                 Input::Chunks(chunks) => chunks,
                 Input::Rows(rows) => {
-                    let table = env.state.catalog.table(name)?;
-                    // Borrowed values cannot escape the call. Any conversion, bound
-                    // expression or non-row store needs the ordered batch consumer.
-                    if !generated
-                        && self.instance.path.is_none()
-                        && env.checks.is_none()
-                        && table.foreign().is_empty()
-                        && table.clustering().is_none()
-                        && env.state.row_storage(name).is_ok()
-                        && rows.iter().all(|row| {
-                            row.len() == target.columns().len()
-                                && row
-                                    .iter()
-                                    .zip(target.columns())
-                                    .all(|(v, f)| v.is_null() || v.is_of(&f.ty))
-                        })
-                    {
+                    if env.can_borrow_rows(target.columns(), rows)? {
                         return InsertInput::Typed(rows).write(&mut env, false).map(|_| ());
                     }
                     row_batches(target.columns(), rows)?
@@ -196,7 +180,10 @@ impl Shared {
                 env.execute(&plan, None, false, false)?;
             } else {
                 let (global, pending) = env.prepare(&target.target, false, false)?;
-                let mut delivery = brew_pipeline::OrderedDelivery::prepare(global.as_ref(), scope)?;
+                let mut delivery = brew_pipeline::OrderedDelivery::prepare(
+                    global.as_ref(),
+                    &query_context.cancel,
+                )?;
                 for chunk in chunks {
                     delivery.push(chunk)?;
                 }
@@ -222,21 +209,36 @@ pub(crate) struct ExecutedInsert {
 enum Destination {
     Ordered(Arc<Ordered>),
     External(ParallelWrite),
-    Load(ParallelWrite),
+    Load(PendingLoad),
 }
 
 impl InsertOperation<'_> {
+    /// A borrowed batch cannot outlive the call or pass through an expression,
+    /// ordering or storage writer. Report a missing target before making that choice.
+    fn can_borrow_rows(&self, fields: &[Field], rows: &[Vec<Value>]) -> Result<bool> {
+        let table = self.state.catalog.table(self.name)?;
+        Ok(!table.has_generated()
+            && self.shared.instance.path.is_none()
+            && self.checks.is_none()
+            && table.foreign().is_empty()
+            && table.clustering().is_none()
+            && self.state.table_storage(self.name)?.row_storage().is_some()
+            && rows.iter().all(|row| {
+                row.len() == fields.len()
+                    && row.iter().zip(fields).all(|(v, f)| matches_column(v, f))
+            }))
+    }
+
     fn initial_load(
         &mut self,
         target: &InsertTarget,
-    ) -> Result<Option<(ParallelWrite, Arc<InsertGlobalState>)>> {
+    ) -> Result<Option<(PendingLoad, Arc<InsertGlobalState>)>> {
         let shared = self.shared;
         let Some(path) = shared.instance.path.as_ref() else { return Ok(None) };
         if !shared.instance.writable
             || shared.conn.txn.transacting()
             || !self.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
             || self.checks.is_some()
-            || self.state.row_storage(self.name).is_err()
             || !self.state.catalog.table(self.name)?.foreign().is_empty()
         {
             return Ok(None);
@@ -246,26 +248,13 @@ impl InsertOperation<'_> {
         if !storage.rows().is_empty() || table.clustering().is_some_and(|c| c.parent().is_some()) {
             return Ok(None);
         }
-        let alone = !path.exists()
-            && self
-                .state
-                .catalog
-                .stored_tables()
-                .filter(|t| self.state.row_storage_by_oid(t.oid()).is_some())
-                .count()
-                == 1;
-        if !alone && !appendable(path, self.state, self.name)? {
+        let Some(file) =
+            LoadFile::candidate(crate::persisted_store(), path, self.state, self.name)?
+        else {
             return Ok(None);
-        }
-        ParallelWrite::load(
-            path,
-            target,
-            table.clustering().cloned(),
-            &table.guards(),
-            shared.budget().memory,
-            alone,
-        )
-        .map(Some)
+        };
+        file.start(target, table.clustering().cloned(), &table.guards(), shared.budget().memory)
+            .map(Some)
     }
 
     fn prepare(
@@ -283,7 +272,7 @@ impl InsertOperation<'_> {
             return Err(Error::invalid_input("insert target changed"));
         }
         let memory = shared.budget().memory;
-        let ordered = if self.state.row_storage(self.name).is_err() {
+        let ordered = if self.state.table_storage(self.name)?.row_storage().is_none() {
             let txn = shared.conn.txn.external_write(conflict)?;
             let storage = self.state.table_storage_arc(self.name)?;
             let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
@@ -313,8 +302,8 @@ impl InsertOperation<'_> {
         capture: bool,
     ) -> Result<InsertOutcome> {
         let shared = self.shared;
-        let cancel = self.query;
-        cancel.check()?;
+        let query_context = self.query_context;
+        query_context.cancel.check()?;
         let outcome = match pending {
             Destination::External(write) => {
                 let count = usize::try_from(global.received())
@@ -326,15 +315,9 @@ impl InsertOperation<'_> {
                 InsertOutcome { count, written: Vec::new() }
             }
             Destination::Load(load) => {
-                let path = shared
-                    .instance
-                    .path
-                    .as_ref()
-                    .ok_or_else(|| Error::internal("missing load path"))?;
-                load.publish(global, &self.write_context(global.received()))?;
+                let file = load.publish(global, &self.write_context(global.received()))?;
                 shared.conn.txn.unlogged();
-                let reader =
-                    crate::persisted_store().open_catalog(path, None)?.table(&self.name.table)?;
+                let reader = file.reopen()?;
                 let count = reader.row_count();
                 self.state.row_storage_mut(self.name)?.commit_snapshot(reader)?;
                 InsertOutcome { count, written: Vec::new() }
@@ -351,7 +334,7 @@ impl InsertOperation<'_> {
                         batch,
                     )?;
                     let oid = self.state.catalog.table(self.name)?.oid();
-                    cancel.reads().record(brew_txn::ReadSetEntry::table(oid));
+                    query_context.reads().record(brew_txn::ReadSetEntry::table(oid));
                     shared.conn.txn.opaque(oid);
                     InsertOutcome { count, written }
                 } else {
@@ -371,7 +354,7 @@ impl InsertOperation<'_> {
     ) -> Result<ExecutedInsert> {
         let started = Instant::now();
         let shared = self.shared;
-        let (cancel, seams, session) = self.place()?;
+        let (query_context, seams, session) = self.place()?;
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
         physical.admit_execution(true)?;
         let explained = analyze.then(|| physical.explain());
@@ -383,21 +366,22 @@ impl InsertOperation<'_> {
         let memory = shared.budget().memory;
         let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
-        cancel.record_reads(
+        query_context.record_reads(
             plan,
             &state.catalog,
             session,
             brew_physical_planner::planner::ReadPurpose::Query,
         );
-        let execution = cancel.execution(shared.budget(), session);
-        let mut metrics = cancel.document(self.sql);
-        let host = brew_exec_vectorized::scan_driver(plan, &state);
+        let execution = query_context.execution(shared.budget(), session);
+        let mut metrics = query_context.document(self.sql);
+        let tables = query_context.table_resolver(state);
+        let host = brew_exec_vectorized::scan_driver(plan, &tables);
         let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(
                 &physical,
                 plan,
                 Some(&host),
-                cancel,
+                &query_context.cancel,
                 shared.qc_options(),
             ) {
                 Ok(compiled) => Some(compiled),
@@ -424,13 +408,13 @@ impl InsertOperation<'_> {
             "compiled"
         } else {
             let report = Report::new();
-            let ctx = brew_exec_vectorized::BuildContext::new(&state, execution, seams, &report);
+            let ctx = brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report);
             let query = brew_exec_vectorized::build_insert(plan, &physical, global.clone(), ctx)?;
             metrics.timing.physical_ns = nanos(started.elapsed());
             if matches!(pending, Destination::Load(_)) {
-                query.run_loading(cancel, shared.budget().pool)?;
+                query.run_loading(&query_context.cancel, shared.budget().pool)?;
             } else {
-                query.run(cancel, shared.budget().pool)?;
+                query.run(&query_context.cancel, shared.budget().pool)?;
             }
             drop(query);
             report.fill(&mut metrics);
@@ -471,15 +455,15 @@ pub(crate) struct InsertOperation<'a> {
     pub projected: Option<crate::result::QueryResult>,
     pub checks: Option<&'a mut Checks>,
     pub sql: &'a str,
-    pub query: &'a Query<'a>,
+    pub query_context: &'a QueryContext<'a>,
     /// Only a statement with bound expressions needs a session snapshot.
     pub expressions: Option<(&'a Settings, &'a Session)>,
 }
 impl<'a> InsertOperation<'a> {
-    fn place(&self) -> Result<(&'a Query<'a>, &'a Settings, &'a Session)> {
+    fn place(&self) -> Result<(&'a QueryContext<'a>, &'a Settings, &'a Session)> {
         let (seams, session) =
             self.expressions.ok_or_else(|| Error::internal("Insert needs bound expressions"))?;
-        Ok((self.query, seams, session))
+        Ok((self.query_context, seams, session))
     }
 }
 impl InsertOperation<'_> {
@@ -507,7 +491,11 @@ impl InsertOperation<'_> {
         Ok(())
     }
     fn write_context(&self, rows: u64) -> WriteContext<'_> {
-        WriteContext { rows, max_threads: self.shared.budget().pool.threads(), cancel: self.query }
+        WriteContext {
+            rows,
+            max_threads: self.shared.budget().pool.threads(),
+            cancel: &self.query_context.cancel,
+        }
     }
     fn written(&mut self) -> Result<()> {
         self.state.catalog.table_appending(self.name)?;
@@ -529,8 +517,81 @@ fn key_constraints(keys: &[Key]) -> Result<Constraints> {
     Ok(stored)
 }
 
+/// The store, path and table selected under the state guard must also be
+/// used to reopen the published snapshot. CTAS has no catalog entry yet.
+pub(crate) struct LoadFile {
+    store: Arc<dyn PersistedDatabaseStore>,
+    path: PathBuf,
+    name: QualifiedName,
+    create_new_file: bool,
+}
+
+impl LoadFile {
+    pub(crate) fn candidate(
+        store: Arc<dyn PersistedDatabaseStore>,
+        path: &Path,
+        state: &DatabaseState,
+        name: &QualifiedName,
+    ) -> Result<Option<Self>> {
+        let create_new_file = !path.exists()
+            && state.catalog.stored_tables().all(|table| {
+                table.name() == name || state.row_storage_by_oid(table.oid()).is_none()
+            });
+        if !create_new_file && !appendable(store.as_ref(), path, state, name)? {
+            return Ok(None);
+        }
+        Ok(Some(Self { store, path: path.to_owned(), name: name.clone(), create_new_file }))
+    }
+
+    pub(crate) fn start(
+        self,
+        target: &InsertTarget,
+        clustering: Option<Clustering>,
+        keys: &[Key],
+        memory: &Memory,
+    ) -> Result<(PendingLoad, Arc<InsertGlobalState>)> {
+        if self.name != target.name {
+            return Err(Error::internal("load target changed"));
+        }
+        let spec = StreamWriteSpec {
+            target: self.path.clone(),
+            table_name: self.name.table.clone(),
+            fields: target.fields.to_vec(),
+            clustering,
+            constraints: key_constraints(keys)?,
+            memory_limit: memory.limit(),
+            create_new_file: self.create_new_file,
+        };
+        let writer = self.store.open_stream_writer(spec)?;
+        let (write, global) = ParallelWrite::bind(target, writer, Some((keys, memory)))?;
+        Ok((PendingLoad { write, file: self }, global))
+    }
+
+    pub(crate) fn reopen(&self) -> Result<Arc<dyn ColumnarSnapshot>> {
+        self.store.open_catalog(&self.path, None)?.table(&self.name.table)
+    }
+}
+
+pub(crate) struct PendingLoad {
+    write: ParallelWrite,
+    file: LoadFile,
+}
+
+impl PendingLoad {
+    /// Once the writer succeeds there is nothing left to abort, even when
+    /// installing the snapshot in the in-memory catalog subsequently fails.
+    pub(crate) fn publish(
+        self,
+        global: &InsertGlobalState,
+        ctx: &WriteContext<'_>,
+    ) -> Result<LoadFile> {
+        self.write.publish(global, ctx)?;
+        Ok(self.file)
+    }
+}
+
 /// Keep the abort guard until all producer borrows have ended and commit succeeds.
-pub(crate) struct ParallelWrite {
+struct ParallelWrite {
     writer: PendingWriter,
     workers: Arc<dyn WriteWorkers>,
 }
@@ -552,32 +613,7 @@ impl ParallelWrite {
         Ok((Self { writer, workers }, global))
     }
 
-    pub(crate) fn load(
-        path: &Path,
-        target: &InsertTarget,
-        clustering: Option<Clustering>,
-        keys: &[Key],
-        memory: &Memory,
-        create_new_file: bool,
-    ) -> Result<(Self, Arc<InsertGlobalState>)> {
-        let spec = StreamWriteSpec {
-            target: path.to_path_buf(),
-            table_name: target.name.table.clone(),
-            fields: target.fields.to_vec(),
-            clustering,
-            constraints: key_constraints(keys)?,
-            memory_limit: memory.limit(),
-            create_new_file,
-        };
-        let writer = crate::persisted_store().open_stream_writer(spec)?;
-        Self::bind(target, writer, Some((keys, memory)))
-    }
-
-    pub(crate) fn publish(
-        mut self,
-        global: &InsertGlobalState,
-        ctx: &WriteContext<'_>,
-    ) -> Result<()> {
+    fn publish(mut self, global: &InsertGlobalState, ctx: &WriteContext<'_>) -> Result<()> {
         global.take(&self.workers)?;
         self.writer.publish(ctx)
     }
@@ -932,6 +968,74 @@ mod tests {
     fn chunk(i: i32) -> Chunk {
         Chunk::new(vec![Vector::from_values(LogicalType::Integer, &[Value::Integer(i)]).unwrap()])
             .unwrap()
+    }
+
+    #[test]
+    fn an_initial_load_rejects_the_same_table_name_in_another_schema() {
+        let mut target = target();
+        let file = LoadFile {
+            store: Arc::new(brew_storage_cask::CaskStore::new()),
+            path: PathBuf::new(),
+            name: target.name.clone(),
+            create_new_file: true,
+        };
+        target.name.schema = "another".into();
+        let Err(error) = file.start(&target, None, &[], &Memory::unlimited()) else {
+            panic!("opened a writer for a different target");
+        };
+        assert_eq!(error.message(), "load target changed");
+    }
+
+    #[test]
+    fn a_sealed_load_can_abort_but_a_reopen_error_does_not_unpublish_it() -> Result<()> {
+        use brew_common::Cancel;
+        use brew_storage_cask::CaskStore;
+
+        let path =
+            std::env::temp_dir().join(format!("brew-load-publication-{}.brew", std::process::id()));
+        let moved = path.with_extension("unavailable");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&moved);
+        let target = target();
+        let state = DatabaseState::new();
+        let store = Arc::new(CaskStore::new());
+        let memory = Memory::unlimited();
+        let seal = || -> Result<_> {
+            let file = LoadFile::candidate(store.clone(), &path, &state, &target.name)?.unwrap();
+            let (load, global) = file.start(&target, None, &[], &memory)?;
+            let lease = Lease::alone();
+            global.prepare(&lease)?;
+            let mut local = global.local();
+            global.sink(&chunk(42), &mut local)?;
+            global.combine(local)?;
+            global.finalize(&lease)?;
+            assert_eq!(global.received(), 1);
+            assert!(!path.exists(), "sealing must not publish the target");
+            Ok((load, global))
+        };
+        let (load, global) = seal()?;
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(
+            load.publish(&global, &WriteContext { rows: 1, max_threads: 1, cancel: &cancel })
+                .is_err()
+        );
+        drop(global);
+        assert!(!path.exists());
+
+        let (load, global) = seal()?;
+        let published = load
+            .publish(&global, &WriteContext { rows: 1, max_threads: 1, cancel: &Cancel::new() })?;
+        drop(global);
+        std::fs::rename(&path, &moved).unwrap();
+        assert!(published.reopen().is_err());
+        std::fs::rename(&moved, &path).unwrap();
+        let snapshot = published.reopen()?;
+        assert_eq!(snapshot.row_count(), 1);
+        assert_eq!(snapshot.table_name(), target.name.table);
+        drop(snapshot);
+        std::fs::remove_file(path).unwrap();
+        Ok(())
     }
 
     #[test]

@@ -19,6 +19,7 @@ use brew_vector::Chunk;
 use crate::connection::single;
 use crate::database::Shared;
 use crate::query::kept;
+use crate::query_context::QueryContext;
 use crate::result::QueryResult;
 use crate::state::DatabaseState;
 
@@ -107,7 +108,7 @@ struct EngineDirectWriteEnv<'a, 'q> {
     shared: &'a Shared,
     state: &'a mut DatabaseState,
     path: &'a brew_catalog::SearchPath,
-    query: &'a crate::query::Query<'q>,
+    query_context: &'a QueryContext<'q>,
     transacting: bool,
     pending_claim: Option<brew_txn::Marks>,
 }
@@ -148,13 +149,13 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
             rows,
             fills,
             table,
-            || self.query.transaction_start(),
+            || self.query_context.transaction_start(),
             |utc| self.shared.config_snapshot().session.local_micros(utc),
         )
     }
 
     fn insert(&mut self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
-        self.query.check()?;
+        self.query_context.cancel.check()?;
         let mut env = crate::insert::InsertOperation {
             shared: self.shared,
             state: self.state,
@@ -163,7 +164,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
             projected: None,
             checks: None,
             sql: "",
-            query: self.query,
+            query_context: self.query_context,
             expressions: None,
         };
         crate::insert::InsertInput::Rows(rows).write(&mut env, false).map(|_| ())
@@ -222,7 +223,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     }
 
     fn on_read(&mut self, entry: brew_txn::ReadSetEntry) {
-        self.query.reads().record(entry);
+        self.query_context.reads().record(entry);
     }
 
     fn on_write_effect(&mut self, effect: DirectWriteEffect) {
@@ -267,23 +268,24 @@ impl Shared {
         short: &Short,
         given: Given<'_>,
         sql: &str,
-        query: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
-        if let Err(error) = query.check() {
+        if let Err(error) = query_context.cancel.check() {
             return Some(Err(error));
         }
         if let Some(lookup) = &short.lookup
-            && let Some(done) = self.run_direct_read(Shape::Lookup(lookup), given, sql, query)
+            && let Some(done) =
+                self.run_direct_read(Shape::Lookup(lookup), given, sql, query_context)
         {
             return Some(done);
         }
         if let Some(range) = &short.range
-            && let Some(done) = self.run_direct_read(Shape::Range(range), given, sql, query)
+            && let Some(done) = self.run_direct_read(Shape::Range(range), given, sql, query_context)
         {
             return Some(done);
         }
         if let Some(front) = &short.front
-            && let Some(done) = self.run_direct_read(Shape::Front(front), given, sql, query)
+            && let Some(done) = self.run_direct_read(Shape::Front(front), given, sql, query_context)
         {
             return Some(done);
         }
@@ -292,17 +294,20 @@ impl Shared {
             return None;
         }
         if let Some(direct) = &short.direct
-            && let Some(done) = self.run_direct_write(Shape::Insert(direct), given, sql, query)
+            && let Some(done) =
+                self.run_direct_write(Shape::Insert(direct), given, sql, query_context)
         {
             return Some(done);
         }
         if let Some(write) = &short.write
-            && let Some(done) = self.run_direct_write(Shape::Write(write), given, sql, query)
+            && let Some(done) =
+                self.run_direct_write(Shape::Write(write), given, sql, query_context)
         {
             return Some(done);
         }
         if let Some(upsert) = &short.upsert
-            && let Some(done) = self.run_direct_write(Shape::Upsert(upsert), given, sql, query)
+            && let Some(done) =
+                self.run_direct_write(Shape::Upsert(upsert), given, sql, query_context)
         {
             return Some(done);
         }
@@ -315,13 +320,13 @@ impl Shared {
         shape: Shape<'_>,
         given: Given<'_>,
         sql: &str,
-        query: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
         let state = self.read();
         let resolver: &DatabaseState = &state;
         let mut unanswered = false;
         let snapshot = self.config_snapshot();
-        let result = kept(sql, 0, query, |_| {
+        let result = kept(sql, 0, query_context, |_| {
             match direct_exec::run_read(
                 &state.catalog,
                 snapshot.search(),
@@ -331,7 +336,7 @@ impl Shared {
                 || snapshot.session.semantics().default_descending(),
             ) {
                 Some(Ok(outcome)) => {
-                    query.reads().record(outcome.read);
+                    query_context.reads().record(outcome.read);
                     Ok(self.direct_result(
                         outcome.names,
                         outcome.types,
@@ -357,7 +362,7 @@ impl Shared {
         shape: Shape<'_>,
         given: Given<'_>,
         sql: &str,
-        query: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
         if !self.instance.writable {
             return None;
@@ -371,13 +376,13 @@ impl Shared {
         let mut state = self.write();
         let mut unanswered = false;
         let mut mutated = false;
-        let result = kept(sql, 0, query, |_| {
+        let result = kept(sql, 0, query_context, |_| {
             let snapshot = self.config_snapshot();
             let mut env = EngineDirectWriteEnv {
                 path: snapshot.search(),
                 shared: self,
                 state: &mut state,
-                query,
+                query_context,
                 transacting,
                 pending_claim: None,
             };
@@ -641,20 +646,24 @@ impl Prepared {
     pub fn execute(&self, values: &[Value]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
         let shared = self.shared.statement();
-        let token = shared.scope(&self.sql, shared.restart(&self.cancel));
+        let query_context = shared.query_context(&self.sql, shared.restart(&self.cancel));
         let result = shared.in_transaction(&self.sql, || {
             // The short ways, which have the values they want and nothing else, read them where
             // they are rather than copying them into parameters to look them up by name again.
             if self.numbered
                 && values.len() == self.names.len()
-                && let Some(done) =
-                    shared.run_short(&self.short, Given::Positional(values), &self.sql, &token)
+                && let Some(done) = shared.run_short(
+                    &self.short,
+                    Given::Positional(values),
+                    &self.sql,
+                    &query_context,
+                )
             {
                 return done;
             }
             let mut parameters = self.typed(Parameters::positional(values.to_vec()));
             parameters.keep_in(self.kept.clone());
-            self.run(&shared, &parameters, &token)
+            self.run(&shared, &parameters, &query_context)
         });
         result.map_err(|error| self.shared.process_error(error))
     }
@@ -671,14 +680,15 @@ impl Prepared {
     pub fn execute_named(&self, values: &[(&str, Value)]) -> Result<QueryResult> {
         drop(brew_common::notice::take());
         let shared = self.shared.statement();
-        let token = shared.scope(&self.sql, shared.restart(&self.cancel));
+        let query_context = shared.query_context(&self.sql, shared.restart(&self.cancel));
         let mut parameters = Parameters::new();
         for (name, value) in values {
             parameters.set(*name, value.clone());
         }
         let mut parameters = self.typed(parameters);
         parameters.keep_in(self.kept.clone());
-        let result = shared.in_transaction(&self.sql, || self.run(&shared, &parameters, &token));
+        let result =
+            shared.in_transaction(&self.sql, || self.run(&shared, &parameters, &query_context));
         result.map_err(|error| self.shared.process_error(error))
     }
 
@@ -697,17 +707,17 @@ impl Prepared {
         &self,
         shared: &Shared,
         parameters: &Parameters,
-        token: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<QueryResult> {
         self.check(parameters)?;
         if let Some(done) =
-            shared.run_short(&self.short, Given::Named(parameters), &self.sql, token)
+            shared.run_short(&self.short, Given::Named(parameters), &self.sql, query_context)
         {
             return done;
         }
         // Zero for the parse, because this statement was parsed once at `PREPARE` and the whole
         // point of it is that this execution did not parse anything.
-        shared.execute_statements(&self.statements, &self.sql, parameters, token, 0)
+        shared.execute_statements(&self.statements, &self.sql, parameters, query_context, 0)
     }
 
     /// Both halves of the mismatch, in DuckDB's words.
@@ -764,7 +774,7 @@ mod tests {
             Shape::Insert(direct),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         let named = Parameters::positional(values);
@@ -772,7 +782,7 @@ mod tests {
             Shape::Insert(direct),
             Given::Named(&named),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         assert_eq!(db.table_len("t").expect("counts"), 2);
@@ -803,7 +813,7 @@ mod tests {
             Shape::Lookup(lookup),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(result.value_at(0, 0), Value::Varchar("b".into()));
@@ -812,7 +822,7 @@ mod tests {
             Shape::Lookup(lookup),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert!(taken.is_none(), "a value the plan would cast goes to the plan");
         let prepared = db.prepare("SELECT name FROM t WHERE name = ?").expect("prepares");
@@ -822,7 +832,7 @@ mod tests {
             Shape::Lookup(lookup),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert!(taken.is_none(), "name is no key");
 
@@ -852,7 +862,7 @@ mod tests {
             Shape::Range(range),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(result.len(), 2);
@@ -863,7 +873,7 @@ mod tests {
             Shape::Range(range),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert!(taken.is_none(), "a long range goes to the plan");
 
@@ -915,7 +925,7 @@ mod tests {
             Shape::Front(front),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         let result = taken.expect("taken").expect("runs");
         assert_eq!(
@@ -956,7 +966,7 @@ mod tests {
             Shape::Write(write),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(1));
         let values = vec![Value::Varchar("c".into()), Value::BigInt(5), Value::BigInt(-2)];
@@ -964,7 +974,7 @@ mod tests {
             Shape::Write(write),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert_eq!(taken.expect("taken").expect("runs").value_at(0, 0), Value::BigInt(0));
         let read = db.execute("SELECT name, n FROM t WHERE id = 2").expect("reads");
@@ -975,7 +985,7 @@ mod tests {
             Shape::Write(write),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert!(taken.is_none(), "a sum that overflows goes to the plan");
         let prepared = db.prepare("UPDATE t SET id = ? WHERE id = ?").expect("prepares");
@@ -985,7 +995,7 @@ mod tests {
             Shape::Write(write),
             Given::Positional(&values),
             prepared.sql(),
-            &prepared.shared.token(prepared.sql()),
+            &prepared.shared.default_query_context(prepared.sql()),
         );
         assert!(taken.is_none(), "a key written goes to the plan");
 

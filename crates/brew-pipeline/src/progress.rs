@@ -16,10 +16,9 @@ pub enum Progress {
     More,
     /// Did work, and there is more output in the input this operator already has.
     ///
-    /// Only a streaming operator says this, and only an operator whose one input chunk
-    /// becomes several output chunks: a cross product, an unnest, a window that pads its frame. The
-    /// alternative is holding the whole product, and a thousand rows against a thousand is a million
-    /// rows nobody asked to have in memory at once.
+    /// Only a streaming operator requests a resume. It may produce more chunks from
+    /// this input or report an error deferred until the preceding rows have been delivered.
+    /// A downstream stop discards that resume. An upstream stop still allows it.
     ///
     /// The driver hands the chunk it was given on, and then calls the same operator again. What is
     /// in the chunk on that second call is whatever the operators below left in it, so an operator

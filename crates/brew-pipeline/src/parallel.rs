@@ -209,7 +209,7 @@ pub fn run_parallel(
     // After every instance and before the finish. What an operator owes at the end is a fact about
     // all of them put together, which is why no instance could have said it on its way out.
     cancel.check()?;
-    drain(pipeline, cancel, alone)?;
+    drain(pipeline, cancel, stop.drain_from(), alone)?;
     cancel.check()?;
 
     let measured = Span::start();
@@ -285,7 +285,7 @@ fn one(
     };
     if let Err(error) = ran {
         failed.store(true, Ordering::Relaxed);
-        stop.ask();
+        stop.ask(pipeline.streams().len());
         return Err(error);
     }
     Ok(Some(locals.streams))

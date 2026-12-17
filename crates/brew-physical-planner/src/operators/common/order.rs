@@ -1,7 +1,6 @@
 //! Stable row positions and SQL ordering for Sort, TopN and Window.
 use brew_common::{Error, Result, Value};
-use brew_expr::{ExprRef, Slice};
-use brew_logical_planner::SortKey;
+use brew_expr::{ExprAccess, ExprRef, Slice, SortKey};
 use std::cmp::Ordering;
 
 /// Where a row arrived: the morsel it came from and its place among the rows of that morsel.
@@ -83,17 +82,16 @@ pub(crate) fn rank(left: &Value, right: &Value, key: SortKey) -> Result<Ordering
     }
 }
 
-pub(crate) fn sort_keys(
-    plan: &brew_logical_planner::Plan,
+/// A rewrite replaces the expressions, leaving direction and null placement at their
+/// original positions. Both execution backends must pair these at the same boundary.
+pub(crate) fn sort_keys<'a>(
+    source: &'a dyn ExprAccess,
     keys: Slice,
-    exprs: &[ExprRef],
-) -> Result<Vec<SortKey>> {
-    let mut keys = plan.sort_key_list(keys).to_vec();
-    if keys.len() != exprs.len() {
+    exprs: &'a [ExprRef],
+) -> Result<impl ExactSizeIterator<Item = SortKey> + 'a> {
+    let options = source.sort_key_list(keys);
+    if options.len() != exprs.len() {
         return Err(Error::internal("sort expression count disagrees with key count"));
     }
-    for (key, &expr) in keys.iter_mut().zip(exprs) {
-        key.expr = expr;
-    }
-    Ok(keys)
+    Ok(options.iter().zip(exprs).map(|(&key, &expr)| SortKey { expr, ..key }))
 }

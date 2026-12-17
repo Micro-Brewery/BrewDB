@@ -190,6 +190,7 @@ impl<'a> Pipeline<'a> {
         Locals {
             streams: self.streams.iter().map(|stream| stream.local_state()).collect(),
             sink: self.sink.local_state(),
+            drain_from: 0,
             held: (0..=self.streams.len()).map(|_| Held::default()).collect(),
             holds_from: if self.sink.may_stop() {
                 self.streams.len() + 1
@@ -208,6 +209,8 @@ pub struct Locals {
     pub streams: Vec<OperatorState>,
     /// The sink's.
     pub sink: OperatorState,
+    /// Drains above the last stream that stopped would feed it unwanted input.
+    pub(crate) drain_from: usize,
     /// The sparse chunks held back in front of each operator, and last in front of the sink.
     pub(crate) held: Vec<Held>,
     /// The first boundary anything is held at, which is below the last operator that can stop

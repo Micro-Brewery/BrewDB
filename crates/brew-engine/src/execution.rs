@@ -14,6 +14,7 @@ use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
 use brew_vector::{Chunk, Vector};
 
+use crate::query_context::QueryContext;
 use crate::result::QueryResult;
 use crate::state::DatabaseState;
 
@@ -104,7 +105,7 @@ pub(crate) struct Noted {
     pub(crate) bind_ns: u64,
 }
 
-/// Everything a query runs under that is not the plan, the catalog or the cancel flag.
+/// Planning and execution inputs for one plan within the statement context.
 ///
 /// The same reasoning as [`Budget`], one level out. These travel together because every caller of
 /// `run` has to say all of them and none is a property of the plan, and passing them as one keeps
@@ -392,16 +393,16 @@ pub(crate) fn run(
     sql: &str,
     plan: &Plan,
     state: &DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    cancel.record_reads(
+    query_context.record_reads(
         plan,
         &state.catalog,
         under.session,
         brew_physical_planner::planner::ReadPurpose::Query,
     );
-    run_recorded(sql, plan, state, cancel, under)
+    run_recorded(sql, plan, state, query_context, under)
 }
 
 /// Execute after the read has been recorded, including a fallback from compilation.
@@ -409,27 +410,34 @@ pub(crate) fn run_recorded(
     sql: &str,
     plan: &Plan,
     state: &DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    let first = built(plan, state, cancel, &under)?;
-    finish(sql, plan, cancel, under, first)
+    let first = built(plan, None, &query_context.table_resolver(state), query_context, &under)?;
+    finish(sql, plan, query_context, under, first)
 }
 
 /// A query the vectorized engine built and has not run yet, with the report its operators write to and
 /// the wall and CPU time the build took.
 pub(crate) struct Built<'a> {
-    pub(crate) query: brew_exec_vectorized::Query<'a>,
-    pub(crate) report: Report,
+    query: brew_exec_vectorized::Query<'a>,
+    report: Report,
     pub(crate) wall: u64,
     pub(crate) cpu: u64,
+}
+
+impl Built<'_> {
+    pub(crate) fn reads_tables(&self) -> bool {
+        self.query.reads_tables()
+    }
 }
 
 /// Builds `plan` on the vectorized engine under `under`'s budget and settings.
 pub(crate) fn built<'a>(
     plan: &'a Plan,
-    state: &'a DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    physical: Option<&brew_physical_planner::PhysicalPlan>,
+    tables: &dyn brew_storage::TableResolver<'a>,
+    query_context: &QueryContext<'_>,
     under: &Under<'a>,
 ) -> Result<Built<'a>> {
     let Under { budget: Budget { memory, .. }, seams, session, .. } = under;
@@ -442,8 +450,8 @@ pub(crate) fn built<'a>(
     let report = Report::new();
     let building = Span::start();
     let ctx = brew_exec_vectorized::BuildContext::new(
-        &state,
-        cancel.execution(under.budget, session),
+        tables,
+        query_context.execution(under.budget, session),
         seams,
         &report,
     )
@@ -454,21 +462,12 @@ pub(crate) fn built<'a>(
         rewrite_ns: under.planning.rewrite_ns,
         optimize_ns: under.planning.optimize_ns,
     }));
-    let query = brew_exec_vectorized::build_with_context(plan, ctx)?;
+    let query = match physical {
+        Some(physical) => brew_exec_vectorized::build_physical(plan, physical, ctx)?,
+        None => brew_exec_vectorized::build_with_context(plan, ctx)?,
+    };
     let (wall, cpu) = building.stop();
     Ok(Built { query, report, wall, cpu })
-}
-
-/// Whether an aggregate in the plan reads a stored table directly, which is the shape the first
-/// engine can answer out of the table's statistics.
-pub(crate) fn aggregates_a_table(plan: &Plan, node: NodeRef) -> bool {
-    if let Some(logical::Aggregate { input, .. }) =
-        (plan.node(node)).downcast_ref::<logical::Aggregate>().copied()
-        && { (plan.node(input)).catalog_scan().is_some() }
-    {
-        return true;
-    }
-    plan.node(node).inputs().any(|child| aggregates_a_table(plan, child))
 }
 
 /// The columns two scans in `plan` both read, as the table and the column, whose parts a read holds
@@ -533,7 +532,7 @@ pub(crate) fn rows_before_error() -> Option<QueryResult> {
 
 /// Keeps the rows that a failed query queued before its error, because PostgreSQL sends the rows
 /// it made before the error, with the columns before them even when there are no rows.
-pub(crate) fn keep_before_error(
+fn keep_before_error(
     query: &brew_exec_vectorized::Query<'_>,
     names: Vec<String>,
     types: Vec<LogicalType>,
@@ -566,7 +565,7 @@ pub(crate) fn keep_before_error(
 pub(crate) fn finish(
     sql: &str,
     plan: &Plan,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
     under: Under<'_>,
     built: Built<'_>,
 ) -> Result<QueryResult> {
@@ -592,21 +591,23 @@ pub(crate) fn finish(
     // is. The loop after it is the one that turns the queued chunks into a result set, and it is
     // inside the span because a caller waiting for rows is waiting for that too.
     let driving = Span::start();
-    let sink = match going == Rows::ForACaller && streams(plan, facts, &query, session, cancel) {
-        true => cancel.output(),
+    let sink = match going == Rows::ForACaller
+        && should_stream(plan, facts, query.reads_tables(), session, query_context)
+    {
+        true => query_context.output(),
         false => None,
     };
     let streamed = sink.is_some();
     if let Some(mut sink) = sink {
         sink.start(&names, &types, plan.origins())?;
-        query.stream(cancel, pool, STREAM_BOUND, &mut |chunk| {
+        query.stream(&query_context.cancel, pool, STREAM_BOUND, &mut |chunk| {
             if chunk.is_empty() {
                 return Ok(());
             }
             // flatten: the rows go out of the engine to the caller, as in the loop below.
             sink.rows(chunk.into_flat()?)
         })?;
-    } else if let Err(error) = query.run(cancel, pool) {
+    } else if let Err(error) = query.run(&query_context.cancel, pool) {
         if going == Rows::ForACaller && session.postgres().is_some() {
             keep_before_error(&query, names, types, plan.origins(), memory, session);
         }
@@ -642,7 +643,7 @@ pub(crate) fn finish(
         let result = QueryResult::new(names, types, chunks, held).in_session(session.clone());
         return Ok(result.streaming(streamed));
     }
-    let mut metrics = cancel.document(sql);
+    let mut metrics = query_context.document(sql);
     metrics.settings.memory_limit = memory.limit();
     metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
     metrics.timing.parse_ns = planning.parse_ns;
@@ -680,19 +681,18 @@ pub(crate) const STREAM_BOUND: usize = 16 << 10;
 /// does and is not streamed, because a thread to run the query costs more than holding the rows.
 pub(crate) const STREAM_FROM: u64 = 50_000;
 
-/// Whether the rows of `query` go to a sink that a PostgreSQL server set for the statement `sql`
-/// while the query runs. See [`crate::stream`].
-pub(crate) fn streams(
+/// Whether a PostgreSQL caller should receive rows as the statement produces them.
+fn should_stream(
     plan: &Plan,
     facts: &brew_logical_planner::optimizer::estimate::Facts,
-    query: &brew_exec_vectorized::Query<'_>,
+    reads_tables: bool,
     session: &Session,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
 ) -> bool {
     !is_explain(plan)
         && session.postgres().is_some()
-        && query.reads_tables()
-        && cancel.waits()
+        && reads_tables
+        && query_context.waits()
         && brew_logical_planner::optimizer::estimate::rows(plan, plan.root(), facts)
             .is_none_or(|rows| rows >= STREAM_FROM)
 }
@@ -718,9 +718,8 @@ pub fn compile_plan(
 /// fills, so a benchmark reads either engine the same way.
 pub(crate) fn run_compiled(
     sql: &str,
-    plan: &Plan,
-    state: &DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    host: &dyn brew_physical_planner::ScanDriver,
+    query_context: &QueryContext<'_>,
     compiled: Codegen<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
@@ -728,11 +727,10 @@ pub(crate) fn run_compiled(
     let Under { budget: Budget { memory, pool }, seams, session, planning, .. } = under;
     memory.forget_peak();
     let driving = Span::start();
-    let host = brew_exec_vectorized::scan_driver(plan, &state);
     let qc = brew_exec_compiled::Under {
-        execution: cancel.execution(under.budget, session),
+        execution: query_context.execution(under.budget, session),
         seams,
-        host: &host,
+        host,
     };
     let answer = compiled.run(qc)?;
     // Each pipeline compiled its function as it started, so that time is in the run's.
@@ -754,7 +752,7 @@ pub(crate) fn run_compiled(
         held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
         chunks.push(chunk);
     }
-    let mut metrics = cancel.document(sql);
+    let mut metrics = query_context.document(sql);
     metrics.settings.memory_limit = memory.limit();
     metrics.settings.threads = u32::try_from(pool.threads()).unwrap_or(u32::MAX);
     metrics.timing.parse_ns = planning.parse_ns;
@@ -792,14 +790,15 @@ pub(crate) fn explain_codegen(
     plan: &Plan,
     input: NodeRef,
     state: &DatabaseState,
-    cancel: &crate::query::Query<'_>,
+    query_context: &QueryContext<'_>,
     session: &Session,
     qc_options: brew_exec_compiled::Options,
 ) -> Result<QueryResult> {
     let mut inner = plan.clone();
     inner.set_root(input);
-    let driver = brew_exec_vectorized::scan_driver(&inner, &state);
-    let text = match compile_plan(&inner, Some(&driver), cancel, qc_options) {
+    let tables = query_context.table_resolver(state);
+    let driver = brew_exec_vectorized::scan_driver(&inner, &tables);
+    let text = match compile_plan(&inner, Some(&driver), &query_context.cancel, qc_options) {
         Ok(compiled) => compiled.explain(),
         Err(refusal) => format!("refused: {refusal}"),
     };

@@ -1,4 +1,5 @@
 //! SQL transaction statements and session error policy.
+use crate::query_context::QueryContext;
 use crate::{database::Shared, query::parse_statements, result::QueryResult};
 use brew_common::{Error, Result};
 use brew_logical_planner::bind::Parameters;
@@ -77,12 +78,12 @@ impl Shared {
     pub(crate) fn transaction(
         &self,
         kind: ast::Transaction,
-        query: &crate::query::Query<'_>,
+        query_context: &QueryContext<'_>,
     ) -> Result<QueryResult> {
         let txn = &self.conn.txn;
         match kind {
             ast::Transaction::Begin { read_only, serializable } => {
-                txn.begin(read_only, serializable, query.statement_start())?
+                txn.begin(read_only, serializable, query_context.statement_start())?
             }
             ast::Transaction::Commit => txn.finish(true, self.budget().pool.threads())?,
             ast::Transaction::Rollback => txn.finish(false, self.budget().pool.threads())?,

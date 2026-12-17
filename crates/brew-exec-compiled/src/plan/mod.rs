@@ -608,11 +608,11 @@ impl Lower<'_> {
             Ok((rel, bindings))
         } else if let Some(sort) = node.downcast_ref::<physical::Sort>() {
             let (input, bindings) = self.node(sort.input)?;
-            let keys = self.keys(sort.keys, &bindings)?;
+            let keys = self.keys(sort.effective_keys(expressions), &bindings)?;
             Ok((Rel::Sort { input: Box::new(input), keys }, bindings))
         } else if let Some(top) = node.downcast_ref::<physical::TopN>() {
             let (input, bindings) = self.node(top.input)?;
-            let keys = self.keys(top.keys, &bindings)?;
+            let keys = self.keys(top.effective_keys(expressions), &bindings)?;
             Ok((
                 Rel::TopN { input: Box::new(input), keys, count: top.count, offset: top.offset },
                 bindings,
@@ -696,9 +696,14 @@ impl Lower<'_> {
         }
     }
 
-    fn keys(&self, keys: Slice, bindings: &[ColumnBinding]) -> Result<Vec<Key>> {
-        let mut out = Vec::new();
-        for k in self.expressions.sort_key_list(keys) {
+    fn keys(
+        &self,
+        keys: brew_common::Result<impl ExactSizeIterator<Item = brew_expr::SortKey>>,
+        bindings: &[ColumnBinding],
+    ) -> Result<Vec<Key>> {
+        let keys = keys.map_err(|err| Refusal::new("sort keys", err.message()))?;
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
             out.push(Key {
                 expr: self.expr(k.expr, bindings)?,
                 descending: k.descending,

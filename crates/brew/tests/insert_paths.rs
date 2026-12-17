@@ -369,3 +369,33 @@ fn a_failed_parallel_load_discards_all_partitions_before_retry() {
     db.close().unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn replacing_a_table_through_the_catalog_invalidates_existing_batches() {
+    let db = Database::new();
+    let name = brew_catalog::QualifiedName::new("memory", "main", "replaced");
+    db.execute("CREATE TABLE replaced(i INTEGER)").unwrap();
+    let old = db.with_catalog(|c| c.table(&name).unwrap().oid());
+    let mut appender = db.appender("replaced").unwrap();
+    appender.append_row([Value::Integer(7)]).unwrap();
+    let fields = vec![brew::Field::new("i", brew::LogicalType::Integer)];
+    db.with_catalog_mut(|catalog| {
+        catalog.drop_table(&name).unwrap();
+        catalog.create_table(name.clone(), fields.clone()).unwrap();
+    });
+    let (oid, revision) = db.with_catalog(|catalog| {
+        let table = catalog.table(&name).unwrap();
+        (table.oid(), table.revision())
+    });
+    assert_ne!(old, oid);
+    db.with_table_storage(&name, |storage| {
+        assert_eq!(storage.schema(), fields);
+        assert_eq!(storage.revision(), revision);
+    })
+    .unwrap();
+    assert!(appender.flush().is_err());
+    drop(appender);
+    assert_eq!(db.value("SELECT count(*) FROM replaced").unwrap(), Value::BigInt(0));
+    db.execute("INSERT INTO replaced VALUES (8)").unwrap();
+    assert_eq!(db.value("SELECT i FROM replaced").unwrap(), Value::Integer(8));
+}

@@ -40,6 +40,7 @@ impl<'a> Building<'a, '_> {
                 self.insert = Some(state);
                 self.prepare_plan(physical, allow_terminal)
             }
+            RootMode::Planned(physical) => self.prepare_plan(physical, allow_terminal),
             RootMode::Execute => self.prepare_physical(reference, allow_terminal),
             RootMode::CompiledScan(operator) => {
                 let mut scan = operator
@@ -605,16 +606,11 @@ impl<'a> Building<'a, '_> {
                     .downcast_ref::<brew_physical_planner::Limit>()
                     .and_then(brew_physical_planner::Limit::group_bound);
                 if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
-                    && self
-                        .plan
-                        .sort_key_list(top.keys)
-                        .iter()
-                        .map(|key| key.expr)
-                        .eq(top.exprs.iter().copied())
+                    && let Some(keys) = top.logical_keys(self.plan)
                 {
                     let input = physical.operators()[*child].logical_output();
                     let saved = self.top_counts.len();
-                    if let Some((aggregate, call)) = count_top_aggregate(self.plan, input, top.keys)
+                    if let Some((aggregate, call)) = count_top_aggregate(self.plan, input, keys)
                         && let Ok(bound) = usize::try_from(top.count.saturating_add(top.offset))
                     {
                         self.top_counts.push((aggregate, bound, call));
@@ -624,7 +620,7 @@ impl<'a> Building<'a, '_> {
                     let child = self.lower_physical_node(physical, *child);
                     self.cutoff = None;
                     self.top_counts.truncate(saved);
-                    let _ = cutoff::arm(&cutoff, self.plan, input, top.keys);
+                    let _ = cutoff::arm(&cutoff, self.plan, input, keys);
                     feedback = Some(cutoff);
                     Some(child?)
                 } else if let Some(max_groups) = max_groups
@@ -1492,6 +1488,25 @@ mod tests {
         physical: &PhysicalPlan,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
+        run_plan_twice(plan, catalog, physical, concurrent, |physical| {
+            // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
+            // conversion (even one returning identical rows) would leave these counts at one.
+            for operator in physical.operators() {
+                assert!(
+                    Arc::strong_count(&operator.node) >= 2,
+                    "pipeline must retain the same physical operator"
+                );
+            }
+        })
+    }
+
+    fn run_plan_twice<'a>(
+        plan: &'a Plan,
+        catalog: &dyn TableResolver<'a>,
+        physical: &PhysicalPlan,
+        concurrent: bool,
+        check: impl Fn(&PhysicalPlan) + Sync,
+    ) -> Result<Vec<Vec<Value>>> {
         let execute = || -> Result<Vec<Value>> {
             let cancel = Cancel::new();
             let memory = Memory::unlimited();
@@ -1533,14 +1548,7 @@ mod tests {
                 }
                 PreparedRoot::Open(segment) => segment,
             };
-            // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
-            // conversion (even one returning identical rows) would leave these counts at one.
-            for operator in physical.operators() {
-                assert!(
-                    Arc::strong_count(&operator.node) >= 2,
-                    "pipeline must retain the same physical operator"
-                );
-            }
+            check(physical);
             if physical.root().node.execution_capabilities()? == ExecutionCapabilities::BREAKER {
                 assert_eq!(segment.after, [1]);
                 assert_eq!(building.shape.waits_for(ROOT), [1]);
@@ -1660,6 +1668,54 @@ mod tests {
         let store = TestStore::new();
         let results = run_reused_plan(&plan, &TestCatalog(&store), &physical, true).unwrap();
         assert_eq!(results, vec![rows; 2]);
+    }
+
+    #[test]
+    fn ordering_executes_rewritten_roots_with_the_original_direction_and_null_order() -> Result<()>
+    {
+        let catalog = TestStore::new();
+        let resolver = TestCatalog(&catalog);
+        let pair = |a, b| [Value::Integer(a), Value::Integer(b)];
+        let a = pair(1, 7);
+        let b = pair(2, 7);
+        let c = [Value::Integer(3), Value::Null];
+        let d = pair(4, 2);
+        for (op, original, changed) in [
+            (
+                "Sort",
+                vec![d.clone(), c.clone(), b.clone(), a.clone()],
+                vec![a.clone(), b.clone(), d.clone(), c.clone()],
+            ),
+            ("TopN 2 offset 1", vec![c, b.clone()], vec![b, d]),
+        ] {
+            let plan = Plan::parse(&format!(
+                "{op} [#0.0::INTEGER DESC NULLS LAST, #0.1::INTEGER ASC NULLS FIRST]\n  \
+                Values #0 [x::INTEGER, y::INTEGER] rows=[[1::INTEGER, 7::INTEGER], \
+                [2::INTEGER, 7::INTEGER], [3::INTEGER, NULL::INTEGER], [4::INTEGER, 2::INTEGER]]"
+            ))?;
+            let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+            let rewrite = physical.rewrite(&plan, &mut |node, ctx| {
+                let mut roots = node.expressions().to_vec();
+                if ctx.logical == plan.root() {
+                    roots.reverse();
+                }
+                node.with_new_expressions(&roots, ctx)
+            })?;
+            for (candidate, expected, unchanged) in
+                [(&rewrite, changed, false), (&physical, original, true)]
+            {
+                let expected = expected.into_iter().flatten().collect::<Vec<_>>();
+                let rows = run_plan_twice(&plan, &resolver, candidate, true, |candidate| {
+                    if let Some(top) =
+                        candidate.root().node.downcast_ref::<brew_physical_planner::TopN>()
+                    {
+                        assert_eq!(top.logical_keys(&plan).is_some(), unchanged);
+                    }
+                })?;
+                assert_eq!(rows, vec![expected; 2]);
+            }
+        }
+        Ok(())
     }
 
     #[test]
