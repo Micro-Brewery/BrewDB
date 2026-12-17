@@ -221,6 +221,42 @@ mod execution_tests {
     }
 
     #[test]
+    fn a_disconnect_on_the_second_batch_does_not_replay_the_first_or_keep_the_sink() {
+        struct Disconnect(Rc<Cell<usize>>);
+        impl RowSink for Disconnect {
+            fn start(
+                &mut self,
+                _: &[String],
+                _: &[LogicalType],
+                _: &[Option<Origin>],
+            ) -> Result<()> {
+                assert_eq!(self.0.replace(1), 0, "the stream starts once");
+                Ok(())
+            }
+            fn rows(&mut self, chunk: Chunk) -> Result<()> {
+                assert!(!chunk.is_empty());
+                let call = self.0.replace(self.0.get() + 1);
+                if call == 1 {
+                    return Ok(());
+                }
+                assert_eq!(call, 2);
+                Err(brew_common::Error::internal("client disconnected"))
+            }
+        }
+        let (_db, on) = connection();
+        let sql = "SELECT i FROM stream_scope";
+        let prepared = on.prepare(sql).unwrap();
+        let calls = Rc::new(Cell::new(0));
+        let error = streaming(sql, Box::new(Disconnect(calls.clone())), || prepared.execute(&[]))
+            .unwrap_err();
+        assert!(error.to_string().contains("client disconnected"), "{error}");
+        assert_eq!(calls.get(), 3);
+        let result = prepared.execute(&[]).unwrap();
+        assert!(!result.streamed());
+        assert_eq!(result.len(), 60000);
+    }
+
+    #[test]
     fn explain_analyze_keeps_internal_rows_and_named_execute_delivers_only_final_rows() {
         let (_db, on) = connection();
         let explain = "EXPLAIN ANALYZE SELECT i FROM stream_scope";

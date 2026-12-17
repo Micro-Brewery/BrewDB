@@ -109,8 +109,11 @@ impl Local {
         self.used
     }
 
-    fn footprint(&self) -> usize {
-        self.runs.iter().map(Run::footprint).sum()
+    /// The reservation covers exactly the capacity of the scattered runs. A pending key
+    /// can be the first record allocated for its partition, even after many input chunks.
+    fn charge_runs(&mut self) -> Result<()> {
+        let bytes = width(self.runs.iter().map(Run::footprint).sum());
+        self.memory.grow(bytes.saturating_sub(self.memory.bytes()))
     }
 
     #[inline]
@@ -135,7 +138,6 @@ impl Exchange {
             held: Mutex::new(Vec::new()),
         });
         let timing = stage::Timing::start(Stage::Scatter);
-        let before = local.footprint();
         // The buffer comes out of the instance for the length of the loop, because reading it borrows
         // it and scattering a record into the instance borrows that again.
         let mut block = std::mem::take(&mut local.block);
@@ -161,7 +163,7 @@ impl Exchange {
         }
         local.pending = pending;
         local.block = block;
-        local.memory.grow(width(local.footprint().saturating_sub(before)))?;
+        local.charge_runs()?;
         local.used = true;
         timing.stop(0);
         Ok(())
@@ -171,6 +173,7 @@ impl Exchange {
     pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
         if let Some((key, weight)) = local.pending.take() {
             local.scatter(key, weight);
+            local.charge_runs()?;
         }
         self.nulls.fetch_add(local.nulls, Ordering::Relaxed);
         for (at, run) in local.runs.iter_mut().enumerate() {
@@ -345,9 +348,76 @@ fn poisoned<T>(_: T) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{Run, count_partition, counted_chunk};
-    use brew_common::Memory;
-    use brew_common::{LogicalType, Value};
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+
+    use super::{Exchange, Local, Run, SHIFT, count_partition, counted_chunk, hash, width};
+    use brew_common::{ErrorCode, LogicalType, Memory, Result, Value};
+    use brew_vector::Vector;
+
+    #[test]
+    fn pending_key_spans_chunks_and_owns_its_capacity_until_drop() -> Result<()> {
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        let mut local = Local::new(&memory);
+        let keys = Vector::constant(LogicalType::BigInt, Value::BigInt(7), 3);
+        for _ in 0..2 {
+            Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 3, &mut local)?;
+        }
+        assert_eq!(memory.used(), 0);
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(local)?;
+        assert_eq!(exchange.records()?, 1);
+        {
+            let runs = exchange.partitions[(hash(7) >> SHIFT) as usize].lock().unwrap();
+            assert_eq!(runs[0].keys, [7]);
+            assert_eq!(runs[0].weights, [6]);
+            assert_eq!(memory.used(), width(runs[0].footprint()));
+            assert_eq!(memory.peak(), memory.used());
+        }
+        drop(exchange);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_run_cannot_publish_a_tail_that_exceeds_the_budget() -> Result<()> {
+        // Alternate two keys routed to the same partition. Fill its initial capacity
+        // exactly, leaving one more key pending and a NULL in the local count.
+        let other = (1..).find(|&k| hash(k) >> SHIFT == hash(0) >> SHIFT).unwrap();
+        let mut run = Run::default();
+        run.push(0, 1);
+        let capacity = run.keys.capacity().min(run.weights.capacity());
+        let memory = Memory::with_limit(width(run.footprint()));
+        let mut values = vec![Value::Null];
+        values.extend((0..=capacity).map(|i| Value::BigInt(if i % 2 == 0 { 0 } else { other })));
+        let keys = Vector::from_values(LogicalType::BigInt, &values)?;
+        let mut local = Local::new(&memory);
+        let slot = OnceLock::new();
+        Exchange::buffer(&slot, &LogicalType::BigInt, &keys, values.len(), &mut local)?;
+        assert_eq!(memory.used(), width(run.footprint()));
+        let exchange = slot.into_inner().unwrap();
+        assert_eq!(exchange.combine(local).unwrap_err().code(), ErrorCode::OutOfMemory);
+        assert_eq!(exchange.records()?, 0);
+        assert_eq!(exchange.nulls.load(Ordering::Relaxed), 0);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn null_only_input_needs_no_run_capacity() -> Result<()> {
+        let memory = Memory::with_limit(0);
+        let mut local = Local::new(&memory);
+        let slot = OnceLock::new();
+        let keys = Vector::constant(LogicalType::BigInt, Value::Null, 4);
+        Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 4, &mut local)?;
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(local)?;
+        assert_eq!(exchange.records()?, 0);
+        assert_eq!(exchange.nulls.load(Ordering::Relaxed), 4);
+        assert_eq!(memory.peak(), 0);
+        Ok(())
+    }
 
     #[test]
     fn counted_columns_restore_each_signed_key_width_and_extremes() {

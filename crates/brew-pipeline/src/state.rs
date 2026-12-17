@@ -167,7 +167,8 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
     /// Whether the typed operator can stop early. See [`crate::Stream::stops_early`].
     fn may_stop(&self) -> bool;
 
-    /// The chunks this operator owes, once every instance has finished reading.
+    /// The chunks this operator owes after the last instance finishes reading.
+    /// Skip this drain if a downstream operator already returned [`Progress::Done`].
     ///
     /// # Errors
     ///

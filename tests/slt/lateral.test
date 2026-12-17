@@ -204,6 +204,13 @@ SELECT lateral_outer.k, count(*) FROM lateral_outer, range(lateral_outer.n) r(i)
 2	3
 NULL	1
 
+# Keep LIMIT and UNNEST in the same pipeline. The last input expands to two chunks.
+query II
+SELECT count(*), sum(v)
+FROM (SELECT unnest([i, i + 1]) AS v FROM (SELECT i FROM range(16384) t(i) LIMIT 8192) s) a;
+----
+16384	67108864
+
 # A step of zero is an error wherever it comes from, so an outer row holding one is an error for the
 # whole query rather than an outer row that quietly makes no rows.
 statement error

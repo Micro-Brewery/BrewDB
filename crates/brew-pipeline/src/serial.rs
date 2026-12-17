@@ -6,7 +6,7 @@
 //! afterwards, so what is written here is what a thread does either way and there is no second copy
 //! of it to get wrong.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use brew_common::{Cancel, Error, Result};
 use brew_vector::Chunk;
@@ -25,17 +25,22 @@ use crate::{Blocked, Progress};
 /// already there wearing a flag, and the read is once per morsel rather than once per chunk, so it
 /// costs nothing on the path it did not use to be on.
 #[derive(Debug, Default)]
-pub(crate) struct Stop(AtomicBool);
+pub(crate) struct Stop(AtomicUsize);
 
 impl Stop {
     /// Whether somebody has said to stop.
     pub(crate) fn asked(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) != 0
     }
 
-    /// Say so.
-    pub(crate) fn ask(&self) {
-        self.0.store(true, Ordering::Relaxed);
+    /// Keep the furthest downstream stop across instances. Zero means still reading.
+    pub(crate) fn ask(&self, at: usize) {
+        self.0.fetch_max(at + 1, Ordering::Relaxed);
+    }
+
+    /// A stream that stopped accepting input can still owe output of its own.
+    pub(crate) fn drain_from(&self) -> usize {
+        self.0.load(Ordering::Relaxed).saturating_sub(1)
     }
 }
 
@@ -57,7 +62,7 @@ pub fn run_serial(pipeline: &Pipeline<'_>, cancel: &Cancel) -> Result<()> {
     instance(pipeline, cancel, &stop, &mut locals)?;
     cancel.check()?;
     pipeline.sink().combine_state(locals.sink)?;
-    drain(pipeline, cancel, Some(locals.streams))?;
+    drain(pipeline, cancel, stop.drain_from(), Some(locals.streams))?;
     cancel.check()?;
     pipeline.sink().finalize_state(&alone)
 }
@@ -79,7 +84,7 @@ pub(crate) fn instance(
     'morsels: while let Some(mut morsel) = taken(pipeline, stop) {
         // The rows held back from the morsel before, while the sink still counts them as its.
         if keeps && released(pipeline, cancel, locals)? == Progress::Done {
-            stop.ask();
+            stop.ask(locals.drain_from);
             break;
         }
         // Before the first read of it rather than after the last, because a sink that puts chunks
@@ -95,7 +100,7 @@ pub(crate) fn instance(
             };
 
             if through(pipeline, cancel, 0, &mut chunk, locals)? == Progress::Done {
-                stop.ask();
+                stop.ask(locals.drain_from);
                 break 'morsels;
             }
             if progress == Progress::Done {
@@ -107,7 +112,7 @@ pub(crate) fn instance(
     // After a stop as well, since what is held below the operator that had enough is still owed
     // to the ones there.
     if released(pipeline, cancel, locals)? == Progress::Done {
-        stop.ask();
+        stop.ask(locals.drain_from);
     }
     Ok(())
 }
@@ -149,17 +154,15 @@ fn pushed(
 ) -> Result<Progress> {
     let streams = pipeline.streams();
     let mut finished = false;
-    // The operators that have more output in the chunk they were already given, which is a cross
-    // product and nothing else today. Each one is asked again only after the chunk it produced has
-    // been all the way through the sink, so there is one chunk in flight at a time whatever any
-    // operator is in the middle of.
+    // Resumes are stacked in increasing stream order. A limit can discard the entire stack
+    // when it stops, since all those entries precede it. Later streams may still need several
+    // calls to finish the final chunk, or one more call to report a deferred error.
     let mut again: Vec<usize> = Vec::new();
     let mut from = start;
     loop {
         for at in from..=streams.len() {
             if open != Some(at) {
-                // Only with nothing above owed another look, because an operator asked again reads
-                // the chunk it produced last time and has to find it where it left it.
+                // Deliver each output of a resuming operator before asking it for the next one.
                 if again.is_empty()
                     && (locals.holds_from..locals.holds_to).contains(&at)
                     && Held::wants(chunk)
@@ -183,7 +186,8 @@ fn pushed(
                 Progress::Blocked(blocked) => return Err(parked(pipeline, blocked)),
                 Progress::Done => {
                     finished = true;
-                    forget(locals, at);
+                    again.clear();
+                    stop_at(locals, at);
                 }
                 Progress::Again => again.push(at),
                 Progress::More => {}
@@ -195,22 +199,18 @@ fn pushed(
         if deliver(pipeline.sink(), cancel, chunk, &mut locals.sink, again.is_empty())?
             == Progress::Done
         {
-            finished = true;
-            forget(locals, streams.len());
+            stop_at(locals, streams.len());
+            return Ok(Progress::Done);
         }
 
         // The last one to ask is the one nearest the sink, and it goes first because the operators
         // above it have already seen what it produced. Going the other way round would hand them a
         // second chunk built from an input they were half way through.
-        match again.pop() {
-            Some(at) if !finished => {
-                // What it is asked again with is not a chunk arriving there, so it is not held and
-                // nothing held there gets in ahead of it.
-                from = at;
-                open = Some(at);
-            }
-            _ => break,
-        }
+        let Some(at) = again.pop() else { break };
+        cancel.check()?;
+        // A resume is not a new input chunk. Never hold it or let held rows precede it.
+        from = at;
+        open = Some(at);
     }
     Ok(settled(finished))
 }
@@ -303,6 +303,7 @@ fn let_go(
     locals: &mut Locals,
 ) -> Result<Progress> {
     for mut chunk in chunks {
+        cancel.check()?;
         if pushed(pipeline, cancel, at, Some(at), &mut chunk, locals)? == Progress::Done {
             return Ok(Progress::Done);
         }
@@ -327,8 +328,9 @@ fn released(pipeline: &Pipeline<'_>, cancel: &Cancel, locals: &mut Locals) -> Re
     Ok(settled(finished))
 }
 
-/// Drop what is held for the operator at `at` or above it, which has said it wants no more.
-fn forget(locals: &mut Locals, at: usize) {
+/// Discard input up to the stopping operator and retain its own drain and all later drains.
+fn stop_at(locals: &mut Locals, at: usize) {
+    locals.drain_from = at;
     for held in &mut locals.held[..=at] {
         *held = Held::default();
     }
@@ -356,9 +358,10 @@ fn forget(locals: &mut Locals, at: usize) {
 pub(crate) fn drain(
     pipeline: &Pipeline<'_>,
     cancel: &Cancel,
+    from: usize,
     alone: Option<Vec<OperatorState>>,
 ) -> Result<()> {
-    if !pipeline.streams().iter().any(|stream| stream.drains_once()) {
+    if !pipeline.streams()[from..].iter().any(|stream| stream.drains_once()) {
         return Ok(());
     }
     let mut locals = pipeline.locals();
@@ -371,8 +374,9 @@ pub(crate) fn drain(
     // had been read. A morsel number no source will ever hand out says so, and a root that is not
     // restoring any order ignores this the way it ignores every other morsel.
     pipeline.sink().at_state(&Morsel::new(u64::MAX, 0, 0), &mut locals.sink)?;
-    for at in 0..pipeline.streams().len() {
-        if !pipeline.streams()[at].drains_once() {
+    for at in from..pipeline.streams().len() {
+        // An earlier drain can itself satisfy a downstream limit.
+        if at < locals.drain_from || !pipeline.streams()[at].drains_once() {
             continue;
         }
         let taking = &mut locals;
