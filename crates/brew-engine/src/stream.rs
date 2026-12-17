@@ -9,31 +9,7 @@
 
 use std::cell::RefCell;
 
-use brew_common::{LogicalType, Origin, Result};
-use brew_vector::Chunk;
-
-/// Takes the rows of a query while it runs.
-pub trait RowSink {
-    /// The columns of the result, before the first chunk and before the query runs. An error
-    /// stops the query before it runs.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the sink says, which becomes the error of the statement.
-    fn start(
-        &mut self,
-        names: &[String],
-        types: &[LogicalType],
-        origins: &[Option<Origin>],
-    ) -> Result<()>;
-
-    /// One chunk of rows, every column flat. An error stops the query.
-    ///
-    /// # Errors
-    ///
-    /// Whatever the sink says, which becomes the error of the statement.
-    fn rows(&mut self, chunk: Chunk) -> Result<()>;
-}
+pub use brew_pipeline::RowSink;
 
 /// The sink and the text of the statement whose rows it takes.
 struct Waiting {
@@ -116,6 +92,8 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+    use brew_common::{LogicalType, Origin, Result};
+    use brew_vector::Chunk;
 
     struct Discard;
     impl RowSink for Discard {
@@ -173,6 +151,8 @@ mod execution_tests {
 
     use super::*;
     use crate::{Connection, Database};
+    use brew_common::{LogicalType, Origin, Result};
+    use brew_vector::Chunk;
 
     struct Count(Rc<Cell<usize>>);
     impl RowSink for Count {
@@ -288,6 +268,8 @@ mod execution_tests {
 #[cfg(test)]
 mod drop_tests {
     use super::*;
+    use brew_common::{LogicalType, Origin, Result};
+    use brew_vector::Chunk;
     use std::cell::Cell;
     use std::rc::Rc;
 

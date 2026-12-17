@@ -197,6 +197,14 @@ pub struct Switches {
     pub build: u64,
 }
 
+impl std::ops::AddAssign for Switches {
+    fn add_assign(&mut self, other: Self) {
+        self.result += other.result;
+        self.aggregate += other.aggregate;
+        self.build += other.build;
+    }
+}
+
 impl Switches {
     /// All of them.
     #[must_use]
@@ -279,6 +287,24 @@ pub struct Report {
     pub nonull: u64,
     /// How many morsels a guard sent back to run again on its fallback.
     pub deopts: u64,
+}
+
+impl Report {
+    /// Copy tier-specific measurements, leaving the statement's phase boundaries to the driver.
+    pub(super) fn fill(&self, metrics: &mut brew_common::metrics::Document) {
+        let nanos = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+        metrics.timing.lower_ns = nanos(self.plan);
+        metrics.timing.qir_ns = nanos(self.generate);
+        metrics.timing.backend_ns = nanos(self.compile);
+        metrics.codegen = brew_common::metrics::Codegen {
+            tier: Some(self.tier.to_owned()),
+            functions: count(self.functions),
+            native: count(self.native),
+            qir_insts: count(self.insts),
+            code_bytes: count(self.bytes),
+        };
+    }
 }
 
 impl fmt::Display for Report {

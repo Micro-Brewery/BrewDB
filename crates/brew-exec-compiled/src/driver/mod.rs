@@ -41,10 +41,11 @@ use crate::plan::{Key, Kind};
 pub use crate::rt::Ablate;
 use crate::rt::Rt;
 use brew_common::bounds::Bound;
+use brew_common::metrics::{Document, Span};
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_expr::ExprAccess;
 use brew_physical_planner::PhysicalPlan;
-use brew_pipeline::Progress;
+use brew_pipeline::{MaterializedResult, Progress};
 use brew_vector::Chunk;
 
 use crate::driver::feed::Feed;
@@ -348,6 +349,36 @@ impl Compiled {
     /// underneath.
     pub fn run(self, under: Under<'_>) -> Result<Answer> {
         self.drive(under, None)
+    }
+
+    /// Consume a compiled read query and retain the flat result under its execution budget.
+    /// The caller supplies physical planning and generation time in `metrics.timing.physical_ns`.
+    /// Count completed tier switches even if retaining the answer subsequently fails.
+    ///
+    /// # Errors
+    /// Execution and materialization errors are final. Only compilation can refuse a plan.
+    pub fn execute(
+        self,
+        under: Under<'_>,
+        metrics: &mut Document,
+        record_switches: impl FnOnce(Switches),
+    ) -> Result<MaterializedResult> {
+        let driving = Span::start();
+        let Answer { names, types, chunks, switches, report } = self.run(under)?;
+        let (wall, cpu) = driving.stop();
+        record_switches(switches);
+
+        // Each pipeline compiles as it starts. Move that time from execution into the
+        // physical phase, where the statement counts it exactly once.
+        report.fill(metrics);
+        let timing = &mut metrics.timing;
+        timing.physical_ns = timing.physical_ns.saturating_add(timing.backend_ns);
+        timing.codegen_ns = timing.physical_ns;
+        timing.execute_ns = wall.saturating_sub(timing.backend_ns);
+        metrics.resource.cpu_ns = cpu;
+        let mut result = MaterializedResult::new(names, types, under.execution.budget.memory);
+        result.extend_flat(chunks)?;
+        Ok(result)
     }
 
     /// Deliver the final stage in order to a single sink instance. The same codegen,

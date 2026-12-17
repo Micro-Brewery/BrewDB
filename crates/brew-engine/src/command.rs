@@ -24,7 +24,8 @@ use brew_txn::Mutation;
 
 use crate::database::*;
 use crate::execution::{
-    Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain, run,
+    Backend, Budget, Noted, Planning, Rows, Under, asked_for_mirrors, explain_codegen, is_explain,
+    run,
 };
 use crate::persistence::{
     Upkeep, attach_database, holds_a_file, index, numbered_rows, persist, persist_main, replayable,
@@ -1350,6 +1351,7 @@ impl Shared {
                         &state,
                         query_context,
                         under,
+                        Backend::Vectorized,
                     )
                     .map(QueryResult::into_chunks)
                 };

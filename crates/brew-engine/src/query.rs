@@ -19,8 +19,8 @@ use crate::state::DatabaseState;
 use crate::command::{mentions_pivot, names_prepared, several, writes_in_with};
 use crate::database::*;
 use crate::execution::{
-    Budget, Codegen, Noted, Planning, Rows, Under, asked_for_mirrors, built, columns_read_twice,
-    explain_codegen, finish, is_cacheable_summary_aggregate, is_explain, run, run_compiled,
+    Backend, Budget, Noted, Planning, Rows, Under, asked_for_mirrors, columns_read_twice,
+    explain_codegen, is_cacheable_summary_aggregate, is_explain, run, run_recorded,
     simple_cacheable,
 };
 use crate::session::*;
@@ -182,61 +182,12 @@ impl Shared {
         );
         let walked = brew_exec_vectorized::sibling_reads(plan, &state, under.session);
         self.instance.pages.rereads(&columns_read_twice(plan, &walked));
-        if self.config_snapshot().engine != COMPILED_ENGINE {
-            return crate::execution::run_recorded(sql, plan, state, query_context, under);
-        }
-
-        // A planning error is final. Only a backend refusal can switch execution engines.
-        let planning = Span::start();
-        let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let tables = query_context.table_resolver(state);
-        let try_summary = brew_exec_vectorized::is_summary_candidate(&physical, &tables)?;
-        let (plan_ns, plan_cpu) = planning.stop();
-        let build = || {
-            let mut first = built(plan, Some(&physical), &tables, query_context, &under)?;
-            first.wall = first.wall.saturating_add(plan_ns);
-            first.cpu = first.cpu.saturating_add(plan_cpu);
-            Ok::<_, Error>(first)
-        };
-
-        // Exact statistics can answer some queries outright. Keep an inconclusive
-        // build for fallback so a refusal never prepares a second set of cursors.
-        let fallback = if try_summary {
-            let first = build()?;
-            if !first.reads_tables() {
-                return finish(sql, plan, query_context, under, first);
-            }
-            Some(first)
+        let backend = if self.config_snapshot().engine == COMPILED_ENGINE {
+            Backend::Compiled(self)
         } else {
-            None
+            Backend::Vectorized
         };
-        let compiling = Span::start();
-        let driver = brew_exec_vectorized::scan_driver(plan, &tables);
-        let compiled = brew_exec_compiled::compile_physical(
-            &physical,
-            plan,
-            Some(&driver),
-            &query_context.cancel,
-            self.qc_options(),
-        );
-        let (compile_ns, _) = compiling.stop();
-        match compiled {
-            Ok(compiled) => {
-                drop(fallback);
-                let switches = &self.instance.switches;
-                let codegen_ns = plan_ns.saturating_add(compile_ns);
-                let compiled = Codegen { compiled, codegen_ns, switches };
-                run_compiled(sql, &driver, query_context, compiled, under)
-            }
-            Err(refusal) => {
-                self.refused(sql, &refusal);
-                let first = match fallback {
-                    Some(first) => first,
-                    None => build()?,
-                };
-                finish(sql, plan, query_context, under, first)
-            }
-        }
+        run_recorded(sql, plan, state, query_context, under, backend)
     }
 }
 

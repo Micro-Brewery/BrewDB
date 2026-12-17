@@ -24,14 +24,46 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use brew_common::metrics::Driver;
+use brew_common::metrics::{Document, Driver, Span};
 use brew_common::{Cancel, Error, Result};
 
-use brew_pipeline::{Executor, Pipeline, RootReader};
+use brew_pipeline::{Execution, Executor, MaterializedResult, Pipeline, RootReader, RowSink};
 use brew_pipeline::{Lease, Pool};
 use brew_vector::Chunk;
 
 use brew_expr::BoundSchema;
+
+/// How the root of a read query should deliver its rows.
+pub enum ResultTarget<'a> {
+    /// Return flat batches. Some protocols also need the ordered prefix on a driver error.
+    Caller {
+        /// Receive the available prefix once, before the original error is returned.
+        before_error: Option<&'a mut dyn FnMut(MaterializedResult)>,
+    },
+    /// Preserve vector encodings for storage.
+    Table,
+    /// Deliver flat batches on the caller's thread while workers run.
+    Stream {
+        /// The receiver selected by the statement owner.
+        sink: &'a mut dyn RowSink,
+        /// Source columns to describe to the receiver.
+        origins: &'a [Option<brew_common::Origin>],
+        /// Maximum buffered rows before workers wait.
+        bound: usize,
+    },
+}
+
+impl std::fmt::Debug for ResultTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Caller { .. } => f.write_str("Caller"),
+            Self::Table => f.write_str("Table"),
+            Self::Stream { bound, .. } => {
+                f.debug_struct("Stream").field("bound", bound).finish_non_exhaustive()
+            }
+        }
+    }
+}
 
 /// A plan that has been built and is ready to run.
 ///
@@ -213,6 +245,70 @@ impl<'a> Query<'a> {
             .as_ref()
             .ok_or_else(|| Error::internal("a query built into a sink has no result reader"))?
             .failed()
+    }
+
+    /// Consume a prepared query, driving its pipelines and draining its root exactly once.
+    /// Streaming returns the output schema with no retained rows.
+    ///
+    /// # Errors
+    /// Driver, delivery and memory errors are final. A best-effort prefix never masks a driver error.
+    pub fn execute(
+        self,
+        execution: Execution<'_>,
+        target: ResultTarget<'_>,
+        metrics: &mut Document,
+    ) -> Result<MaterializedResult> {
+        let Execution { cancel, budget, .. } = execution;
+        let flat = !matches!(target, ResultTarget::Table);
+        if flat {
+            // Decode on producing workers. The final check in append_flat also covers chunks
+            // that bypassed the root's parallel decode.
+            self.for_a_caller();
+        }
+        let mut result =
+            MaterializedResult::new(self.schema.names(), self.schema.types(), budget.memory);
+        let driving = Span::start();
+        if let ResultTarget::Stream { sink, origins, bound } = target {
+            sink.start(&result.names, &result.types, origins)?;
+            self.stream(cancel, budget.pool, bound, &mut |chunk| {
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                // flatten: the receiver reads individual values on the caller's thread.
+                sink.rows(chunk.into_flat()?)
+            })?;
+        } else {
+            if let Err(error) = self.run(cancel, budget.pool) {
+                if let ResultTarget::Caller { before_error: Some(keep) } = target
+                    && self.failed().is_ok()
+                {
+                    // Include the schema even if the first row failed. Stop at the first gap.
+                    let _ = self.drain_result(&mut result, true);
+                    keep(result);
+                }
+                return Err(error);
+            }
+            self.drain_result(&mut result, flat)?;
+        }
+        let (wall, cpu) = driving.stop();
+        metrics.timing.execute_ns = wall;
+        metrics.timing.result_ns = self.flattened_ns();
+        metrics.resource.cpu_ns =
+            metrics.resource.build_cpu_ns.saturating_add(cpu).saturating_add(self.worker_cpu_ns());
+        Ok(result)
+    }
+
+    fn drain_result(&self, result: &mut MaterializedResult, flat: bool) -> Result<()> {
+        while let Some(chunk) = self.next_chunk()? {
+            if !chunk.is_empty() {
+                if flat {
+                    result.append_flat(chunk)?;
+                } else {
+                    result.append(chunk)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Runs the query and collects everything it produced.

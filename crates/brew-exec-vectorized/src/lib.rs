@@ -24,5 +24,5 @@ pub use build::{
     build_physical, build_pruned_into, build_with, build_with_context, is_summary_candidate,
     physical_explain, sibling_reads, summarized, walks_siblings,
 };
-pub use query::Query;
+pub use query::{Query, ResultTarget};
 pub use scan_driver::{VectorizedScanDriver, scan_driver};

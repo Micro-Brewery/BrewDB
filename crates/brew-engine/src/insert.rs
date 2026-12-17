@@ -34,7 +34,7 @@ use brew_storage::{
 use brew_txn::TableAppend;
 use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 #[inline]
@@ -397,10 +397,7 @@ impl InsertOperation<'_> {
             let under = brew_exec_compiled::Under { execution, seams, host: &host };
             metrics.timing.physical_ns = nanos(started.elapsed());
             let (switches, report) = compiled.run_into(under, &global)?;
-            let mut total = shared.instance.switches.lock().unwrap_or_else(PoisonError::into_inner);
-            total.result += switches.result;
-            total.aggregate += switches.aggregate;
-            total.build += switches.build;
+            shared.record_switches(switches);
             metrics.codegen.tier = Some(report.tier.to_owned());
             metrics.timing.lower_ns = nanos(report.plan);
             metrics.timing.qir_ns = nanos(report.generate);
