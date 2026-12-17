@@ -820,7 +820,7 @@ impl Shared {
                         self.qc_options(),
                     )?
                 } else if parameters.is_empty() {
-                    self.answer(sql, &plan, &state, query_context, under)?
+                    self.execute_query(sql, &plan, &state, query_context, under)?
                 } else {
                     run(sql, &plan, &state, query_context, under)?
                 };

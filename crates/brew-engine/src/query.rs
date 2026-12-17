@@ -93,17 +93,17 @@ impl Shared {
         if let Some(script) = several(sql) {
             return self.run_script(&script, &query_context.cancel, Self::query);
         }
-        // These answer through the connection rather than the catalog, and `EXECUTE` answers with
+        // These run through the connection rather than the catalog, and `EXECUTE` returns
         // whatever the statement it runs does, so they take the path that may write.
         if names_prepared(sql) || writes_in_with(sql) || mentions_pivot(sql) {
             return self.execute(sql, query_context);
         }
         self.in_transaction(sql, || {
-            if let Some(answer) = self.cached_simple(sql, query_context)? {
-                return Ok(answer);
+            if let Some(result) = self.cached_simple(sql, query_context)? {
+                return Ok(result);
             }
-            if let Some(answer) = self.cached_cask_aggregate(sql, query_context)? {
-                return Ok(answer);
+            if let Some(result) = self.cached_cask_aggregate(sql, query_context)? {
+                return Ok(result);
             }
             kept(sql, 0, query_context, |noted| self.query_mirrored(sql, query_context, noted))
         })
@@ -112,7 +112,7 @@ impl Shared {
 
 impl Shared {
     /// Reuse a simple Cask aggregate plan while the table and settings are unchanged.
-    /// Execution still runs for every call, producing a fresh answer and metrics document.
+    /// Execution still runs for every call, producing a fresh result and metrics document.
     pub(crate) fn cached_cask_aggregate(
         &self,
         sql: &str,
@@ -150,7 +150,7 @@ impl Shared {
     ///
     /// Both ways a query comes in ask here, a caller's `query` and a statement the shell runs
     /// through `execute`, so the setting means the same thing whichever one a query took.
-    pub(crate) fn answer(
+    pub(crate) fn execute_query(
         &self,
         sql: &str,
         plan: &Plan,
@@ -261,7 +261,7 @@ impl Shared {
         let seams = self.seams(sql)?;
         let context = self.optimizer(&state)?;
         let under = Under::new(self.budget(), context.facts(), &seams, &session, Rows::ForACaller);
-        let result = self.answer(sql, &plan.plan, &state, query_context, under)?;
+        let result = self.execute_query(sql, &plan.plan, &state, query_context, under)?;
         Ok(Some(result.with_origins(plan.plan.origins())))
     }
 }
@@ -424,7 +424,7 @@ impl Shared {
                         self.qc_options(),
                     )?
                 } else if parameters.is_empty() {
-                    self.answer(sql, &plan, &state, query_context, under)?
+                    self.execute_query(sql, &plan, &state, query_context, under)?
                 } else {
                     run(sql, &plan, &state, query_context, under)?
                 };
@@ -694,7 +694,7 @@ pub(crate) fn kept(
     let before = brew_common::metrics::remembered_here();
     let started = Instant::now();
     let mut noted = Noted { parse_ns, bind_ns: 0 };
-    let answer = statement(&mut noted)?;
+    let result = statement(&mut noted)?;
     if brew_common::metrics::remembered_here() == before {
         let rest = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let total_ns = parse_ns.saturating_add(rest);
@@ -706,7 +706,7 @@ pub(crate) fn kept(
             Some(query_context.query_id),
         );
     }
-    Ok(answer)
+    Ok(result)
 }
 
 /// Optimize a plan and say how long it took and how much of that was the rewrites, in that order.

@@ -538,8 +538,8 @@ fn returning(
     binder.unnumbered = !rowid;
     let (root, scope) = binder.bind_query_node(ast, query)?;
     if let Some(placeholders) = parameters.placeholders() {
-        placeholders.answer(scope.fields());
-        placeholders.answer_origins(scope.origins());
+        placeholders.set_output_fields(scope.fields());
+        placeholders.set_output_origins(scope.origins());
     }
     let mut plan = finish(binder, root)?;
     plan.set_origins(scope.origins());
@@ -639,8 +639,8 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
             let mut binder = Binder::for_query(ctx);
             let (root, scope) = binder.bind_query_node(ast, query)?;
             if let Some(placeholders) = ctx.parameters.placeholders() {
-                placeholders.answer(scope.fields());
-                placeholders.answer_origins(scope.origins());
+                placeholders.set_output_fields(scope.fields());
+                placeholders.set_output_origins(scope.origins());
             }
             let mut plan = finish(binder, root)?;
             plan.set_origins(scope.origins());
@@ -894,8 +894,8 @@ impl StatementVisitor for StatementBindVisitor<'_, '_> {
                 postgres,
             };
             if let Some(placeholders) = inner_ctx.parameters.placeholders() {
-                placeholders.answer(explain.output_fields());
-                placeholders.answer_origins(explain.output_origins());
+                placeholders.set_output_fields(explain.output_fields());
+                placeholders.set_output_origins(explain.output_origins());
             }
             let root = binder.plan_mut().add_node(explain);
             let mut plan = finish(binder, root)?;

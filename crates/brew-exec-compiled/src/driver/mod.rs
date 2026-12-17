@@ -66,9 +66,12 @@ pub struct Compiled {
     rt: Rt,
 }
 
-/// What a query produced: the column names and types and the rows.
+/// Compatibility export for callers of [`Compiled::run`].
+pub use CompiledResult as Answer;
+
+/// Batches produced by compiled execution, including tier switches and generation metrics.
 #[derive(Debug)]
-pub struct Answer {
+pub struct CompiledResult {
     /// The column names.
     pub names: Vec<String>,
     /// The column types.
@@ -335,7 +338,7 @@ impl Compiled {
 
     /// What the second tier did with the module so far. A pipeline's function is compiled when
     /// the pipeline starts, so before [`Compiled::run`] this has the planning and nothing else,
-    /// and [`Answer::report`] has the rest.
+    /// and [`CompiledResult::report`] has the rest.
     #[must_use]
     pub fn report(&self) -> Report {
         self.tiers.report()
@@ -347,13 +350,13 @@ impl Compiled {
     ///
     /// Whatever the query raises: an overflow, a failed cast, a cancel, or an error from the scan
     /// underneath.
-    pub fn run(self, under: Under<'_>) -> Result<Answer> {
+    pub fn run(self, under: Under<'_>) -> Result<CompiledResult> {
         self.drive(under, None)
     }
 
     /// Consume a compiled read query and retain the flat result under its execution budget.
     /// The caller supplies physical planning and generation time in `metrics.timing.physical_ns`.
-    /// Count completed tier switches even if retaining the answer subsequently fails.
+    /// Count completed tier switches even if retaining the result subsequently fails.
     ///
     /// # Errors
     /// Execution and materialization errors are final. Only compilation can refuse a plan.
@@ -364,7 +367,7 @@ impl Compiled {
         record_switches: impl FnOnce(Switches),
     ) -> Result<MaterializedResult> {
         let driving = Span::start();
-        let Answer { names, types, chunks, switches, report } = self.run(under)?;
+        let CompiledResult { names, types, chunks, switches, report } = self.run(under)?;
         let (wall, cpu) = driving.stop();
         record_switches(switches);
 
@@ -408,7 +411,7 @@ impl Compiled {
         mut self,
         under: Under<'_>,
         output: Option<(usize, &output::Output<'_>)>,
-    ) -> Result<Answer> {
+    ) -> Result<CompiledResult> {
         let mut outputs: Vec<Option<Vec<Chunk>>> = Vec::with_capacity(self.graph.stages.len());
         // The stages whose rows only a sort reads, which may come in any order.
         let mut unordered = vec![false; self.graph.stages.len()];
@@ -586,7 +589,7 @@ impl Compiled {
         }
         let columns = self.graph.columns();
         let chunks = outputs.pop().unwrap_or_default().unwrap_or_default();
-        Ok(Answer {
+        Ok(CompiledResult {
             names: columns.iter().map(|c| c.name.clone()).collect(),
             types: columns.iter().map(|c| c.ty.clone()).collect(),
             chunks,

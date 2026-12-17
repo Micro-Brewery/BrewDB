@@ -98,8 +98,13 @@ impl Placeholders {
         }
     }
 
-    /// Keeps the columns the statement answers.
+    /// Compatibility entry point for [`Self::set_output_fields`].
     pub fn answer(&self, fields: Vec<Field>) {
+        self.set_output_fields(fields);
+    }
+
+    /// Record the bound statement's output schema.
+    pub fn set_output_fields(&self, fields: Vec<Field>) {
         self.lock().fields = Some(fields);
     }
 
@@ -119,8 +124,13 @@ impl Placeholders {
         self.lock().declared.is_empty()
     }
 
-    /// Keeps the table column of each column the statement answers.
+    /// Compatibility entry point for [`Self::set_output_origins`].
     pub fn answer_origins(&self, origins: Vec<Option<Origin>>) {
+        self.set_output_origins(origins);
+    }
+
+    /// Record the source table column, when known, for each output field.
+    pub fn set_output_origins(&self, origins: Vec<Option<Origin>>) {
         self.lock().origins = origins;
     }
 
