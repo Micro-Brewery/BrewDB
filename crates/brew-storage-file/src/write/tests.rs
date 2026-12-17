@@ -235,3 +235,61 @@ fn directory_writer_retains_the_original_batch_allocation() -> Result<()> {
     assert_eq!(writer.chunks[0].columns().as_ptr(), columns);
     Ok(())
 }
+
+#[test]
+fn sparse_partitions_keep_row_order_file_numbers_and_keys() -> Result<()> {
+    let dir = Directory::new("sparse");
+    let target = FileWriteTarget(Arc::new(WritePlan {
+        path: dir.path(),
+        fields: vec![Field::new("k", LogicalType::Integer), Field::new("n", LogicalType::Integer)],
+        codec: &CSV,
+        format: CopyFormatOptions::Csv(CsvWriteOptions::default()),
+        partitioned: Partitioned {
+            columns: vec![0],
+            flat: true,
+            pattern: vec![partition::NamePiece::Offset],
+            extension: "csv".to_owned(),
+            returns: Returns::Stats,
+            ..Default::default()
+        },
+        zone: SessionTimeZone::default(),
+        random: None,
+    }));
+    let mut writer = target.create_writer(&txn())?;
+    use Value::{Integer, Null};
+    // Both 2 and NULL skip the middle chunk. The files sort by key, NULL last.
+    for (keys, ids) in [
+        (vec![Integer(2), Null, Integer(2)], vec![Integer(1), Integer(2), Integer(3)]),
+        (vec![Integer(1)], vec![Integer(4)]),
+        (vec![Null, Integer(2)], vec![Integer(5), Integer(6)]),
+    ] {
+        writer.append_owned(Chunk::new(vec![
+            Vector::from_values(LogicalType::Integer, &keys)?,
+            Vector::from_values(LogicalType::Integer, &ids)?,
+        ])?)?;
+    }
+    let result = writer.finish_with_result(&WriteContext {
+        rows: 6,
+        max_threads: 1,
+        cancel: &Cancel::new(),
+    })?;
+    assert_eq!(result.rows, 6);
+    let Some(WriteOutput::Stats(files)) = result.output else { panic!("missing file stats") };
+    assert_eq!(files.len(), 3);
+    for (i, (key, csv)) in [
+        (Value::Varchar("1".into()), "n\n4\n"),
+        (Value::Varchar("2".into()), "n\n1\n3\n6\n"),
+        (Null, "n\n2\n5\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(files[i].partition, Some(vec![("k".into(), key)]));
+        assert_eq!(
+            PathBuf::from(&files[i].path),
+            PathBuf::from(dir.path()).join(format!("{i}.csv"))
+        );
+        assert_eq!(fs::read_to_string(&files[i].path).unwrap(), csv);
+    }
+    Ok(())
+}
