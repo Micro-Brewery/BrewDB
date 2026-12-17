@@ -158,7 +158,16 @@ pub(super) fn aggregate_bound(plan: &Plan, nodes: &[Operator], at: usize) -> Agg
         if parent.node.inputs() != [input] {
             break;
         }
-        if parent.node.downcast_ref::<Project>().is_some() {
+        if let Some(project) = parent.node.downcast_ref::<Project>() {
+            // count_top_aggregate follows logical projections. A rewrite may
+            // have moved the count to a different column.
+            if !plan
+                .node(parent.logical)
+                .downcast_ref::<logical::Project>()
+                .is_some_and(|original| plan.expr_list(original.exprs) == project.exprs)
+            {
+                break;
+            }
             input = index;
             continue;
         }
@@ -205,6 +214,28 @@ mod tests {
              Values #0 [WatchID::BIGINT, ClientIP::INTEGER] rows=[]"
         ))
         .expect("a grouped count plan")
+    }
+
+    #[test]
+    fn a_rewritten_projection_cannot_rank_groups_by_the_previous_count_column() {
+        let plan = plan("DESC");
+        let physical = crate::plan_physical(&plan, plan.root()).unwrap();
+        let rewritten = physical
+            .rewrite(&plan, &mut |node, ctx| {
+                let mut roots = node.expressions().to_vec();
+                if node.downcast_ref::<crate::Project>().is_some() {
+                    roots.swap(0, 2);
+                }
+                node.with_new_expressions(&roots, ctx)
+            })
+            .unwrap();
+        let at = physical
+            .operators()
+            .iter()
+            .position(|op| op.node.downcast_ref::<crate::Aggregate>().is_some())
+            .unwrap();
+        assert_eq!(aggregate_bound(&plan, physical.operators(), at).top_counts, Some((10, 0)));
+        assert_eq!(aggregate_bound(&plan, rewritten.operators(), at).top_counts, None);
     }
 
     #[test]

@@ -81,21 +81,13 @@ fn eligible_input(plan: &Plan, child: &Operator) -> bool {
         if request.limit.is_some() || (scan.predicate.is_none() && !request.filters.is_empty()))
 }
 
-fn original_expressions(plan: &Plan, aggregate: &Aggregate) -> bool {
-    aggregate.exprs.iter().copied().eq(plan
-        .expr_list(aggregate.groups)
-        .iter()
-        .chain(plan.expr_list(aggregate.aggregates))
-        .copied())
-}
-
-fn eligible_aggregate(plan: &Plan, nodes: &[Operator], aggregate: &Aggregate) -> bool {
+fn eligible_aggregate_input(plan: &Plan, nodes: &[Operator], aggregate: &Aggregate) -> bool {
     let child = &nodes[aggregate.input];
-    if !eligible_input(plan, child) || !original_expressions(plan, aggregate) {
+    if !eligible_input(plan, child) {
         return false;
     }
     if let Some(grouping) = child.node.downcast_ref::<Aggregate>() {
-        return original_expressions(plan, grouping)
+        return grouping.has_original_expressions(plan)
             && eligible_input(plan, &nodes[grouping.input]);
     }
     if let Some(filter) = child.node.downcast_ref::<crate::Filter>() {
@@ -134,7 +126,7 @@ impl<'a> StoredAggregate<'a> {
         aggregate: &Aggregate,
         bound: AggregateBound,
     ) -> Result<Option<Self>> {
-        if !eligible_aggregate(plan, nodes, aggregate) {
+        if !eligible_aggregate_input(plan, nodes, aggregate) {
             return Ok(None);
         }
         let child = &nodes[aggregate.input];
@@ -280,7 +272,9 @@ impl PhysicalPlan {
             op
         };
         let Some(aggregate) = op.node.downcast_ref::<Aggregate>() else { return Ok(None) };
-        if !eligible_aggregate(plan, nodes, aggregate) {
+        if !aggregate.has_original_expressions(plan)
+            || !eligible_aggregate_input(plan, nodes, aggregate)
+        {
             return Ok(None);
         }
         stored_summary(
@@ -309,6 +303,9 @@ impl PhysicalPlan {
             .get(index)
             .and_then(|op| op.node.downcast_ref::<Aggregate>())
             .ok_or_else(|| Error::internal("expected a physical aggregate"))?;
+        if !aggregate.has_original_expressions(plan) {
+            return Ok((AggregateBound::default(), None));
+        }
         let bound = aggregate_bound(plan, nodes, index);
         let stored = StoredAggregate::lookup(plan, catalog, session, nodes, aggregate, bound)?;
         Ok((bound, stored))

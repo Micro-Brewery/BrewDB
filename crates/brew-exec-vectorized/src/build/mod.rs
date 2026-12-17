@@ -1790,12 +1790,10 @@ fn filters(plan: &Plan, node: NodeRef) -> bool {
 /// `nextval` whose answer is not decided by their arguments. An argument that raises at a dropped
 /// row is read again at the kept rows alone, see `Aggregate::read`. A `DISTINCT` call and an
 /// aggregate with no groups read their rows through paths of their own and are left as they were.
-fn marks_through(plan: &Plan, input: NodeRef, groups: Slice, aggregates: Slice) -> bool {
+fn marks_through(plan: &Plan, input: NodeRef, keys: &[ExprRef], calls: &[ExprRef]) -> bool {
     if !{ (plan.node(input)).is::<logical::Filter>() } {
         return false;
     }
-    let keys = plan.expr_list(groups);
-    let calls = plan.expr_list(aggregates);
     let plain = calls
         .iter()
         .all(|&call| plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| !agg.distinct));

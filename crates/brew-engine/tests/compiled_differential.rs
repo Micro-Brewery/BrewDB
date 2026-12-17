@@ -570,6 +570,51 @@ fn a_count_distinct_over_many_values_and_many_groups_matches_the_vectorized_engi
 }
 
 #[test]
+fn both_backends_execute_rewritten_aggregates_when_the_summary_is_inapplicable() -> Result<()> {
+    let db = &catalog();
+    let plan = Plan::parse(&format!(
+        "Aggregate #1 groups=[] aggregates=[min(#0.0::INTEGER)::INTEGER, max(#0.0::INTEGER)::INTEGER]\n  {SCAN}"
+    ))?;
+    let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+    let rewritten = original.rewrite(&plan, &mut |node, ctx| {
+        let mut roots = node.expressions().to_vec();
+        if ctx.logical == plan.root() {
+            roots.reverse();
+        }
+        node.with_new_expressions(&roots, ctx)
+    })?;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = brew_common::seam::Settings::new();
+    for (physical, first, second) in [(&rewritten, 79, -20), (&original, -20, 79)] {
+        let expected = vec![vec![Value::Integer(first), Value::Integer(second)]];
+        let report = brew_common::metrics::Report::new();
+        let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, &seams, &report);
+        let vectorized = brew_exec_vectorized::build_physical(&plan, physical, ctx)?
+            .collect(execution.cancel, execution.budget.pool)?;
+        assert_eq!(rows(&vectorized), expected);
+        let driver = brew_exec_vectorized::scan_driver(&plan, &db);
+        for host in [driver, driver.with_physical_plan(physical)] {
+            let compiled = compile_physical(
+                physical,
+                &plan,
+                Some(&host),
+                execution.cancel,
+                Options::default(),
+            )
+            .expect("compile aggregate");
+            let result = compiled.run(Under { execution, seams: &seams, host: &host })?;
+            assert_eq!(rows(&result.chunks), expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn both_backends_use_the_same_rewritten_order_and_preserve_the_source_plan() -> Result<()> {
     use brew_exec_compiled::plan::{Kind, Rel, lower_physical};
 

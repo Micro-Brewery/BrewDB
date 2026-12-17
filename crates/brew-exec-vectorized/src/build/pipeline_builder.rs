@@ -844,8 +844,8 @@ impl<'a> Building<'a, '_> {
         if let Some(stored) = stored {
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
-        self.marking =
-            marks_through(self.plan, input, agg_op.groups, agg_op.aggregates).then_some(input);
+        let (groups, calls) = agg_op.effective_expressions()?;
+        self.marking = marks_through(self.plan, input, groups, calls).then_some(input);
         let below = self.lower_physical_node(physical, agg_op.input);
         self.marking = None;
         let below = below?;

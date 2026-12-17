@@ -578,9 +578,12 @@ impl Lower<'_> {
             Ok((Rel::Project { input: Box::new(input), exprs: out, columns }, bindings))
         } else if let Some(agg) = node.downcast_ref::<physical::Aggregate>() {
             let (input, bindings) = self.node(agg.input)?;
+            let (groups, calls) = agg
+                .effective_expressions()
+                .map_err(|err| Refusal::new("Aggregate", err.message().to_owned()))?;
             let mut columns = Vec::new();
             let mut gs = Vec::new();
-            for (i, g) in expressions.expr_list(agg.groups).iter().enumerate() {
+            for (i, g) in groups.iter().enumerate() {
                 let g = self.expr(*g, &bindings)?;
                 let name = match g.kind {
                     Kind::Column(c) => input.columns()[c].name.clone(),
@@ -590,7 +593,7 @@ impl Lower<'_> {
                 gs.push(g);
             }
             let mut aggs = Vec::new();
-            for a in expressions.expr_list(agg.aggregates) {
+            for a in calls {
                 let item = self.aggregate(*a, &bindings)?;
                 columns.push(Column { name: format!("{}()", item.name), ty: item.ty.clone() });
                 aggs.push(item);

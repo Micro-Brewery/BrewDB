@@ -175,6 +175,14 @@ fn compile_at(
     rt.set_ablate(options.ablate);
     let query = crate::codegen::generate_with(&graph, &mut rt, &known)?;
     let generated = started.elapsed().saturating_sub(planned);
+    // A legacy scan driver can find summaries by logical identity alone.
+    // Force row evaluation if that would use the old aggregate call order.
+    let mut options = options;
+    options.rows |= physical
+        .operators()
+        .iter()
+        .filter_map(|op| op.node.downcast_ref::<brew_physical_planner::Aggregate>())
+        .any(|agg| !agg.has_original_expressions(expressions));
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
     let use_logical_cutoffs = physical
