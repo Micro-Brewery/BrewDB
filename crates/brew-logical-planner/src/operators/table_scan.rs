@@ -8,7 +8,7 @@ use brew_common::{Error, Result};
 /// A base table scan.
 ///
 /// The projection is in `columns`, so a scan of two columns of a 105-column table is a two
-/// column scan in the plan and not a filter over a wide one. `docs/specs/09-optimizer.md` section
+/// column scan in the plan and not a filter over a wide one. `docs/specs/history/09-optimizer.md` section
 /// 9.2 calls projection pushdown the difference between 20 GB and 200 MB on ClickBench, and
 /// this is the field it pushes into.
 #[derive(Debug, Clone, Copy, PartialEq)]

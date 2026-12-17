@@ -2,7 +2,7 @@
 
 The [embedding API](../../../crates/brew/src/lib.rs) delegates to [brew-engine](../../../crates/brew-engine/src/lib.rs). Each [database](../../../crates/brew-engine/src/database.rs) owns shared resources. A [session](../../../crates/brew-engine/src/session.rs) holds connection state. A [query scope](../../../crates/brew-engine/src/query_scope.rs) carries the execution identity, timestamps, cancellation and deadline.
 
-The [engine](../../../crates/brew-engine/src/execution.rs) selects a backend. Both consume the [physical operator contract](../32-physical-operator-contract.md). The default vectorized route binds the plan to [pipelines](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs). With `SET engine = 'compiled'`, the [compiled driver](../../../crates/brew-exec-compiled/src/driver/mod.rs) may decline a plan before execution. Check actual execution and refusal information when comparing backends.
+The [engine](../../../crates/brew-engine/src/execution.rs) selects a backend. Both consume the [physical operator contract](../operators/32-physical-operator-contract.md). The default vectorized route binds the plan to [pipelines](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs). With `SET engine = 'compiled'`, the [compiled driver](../../../crates/brew-exec-compiled/src/driver/mod.rs) may decline a plan before execution. Check actual execution and refusal information when comparing backends.
 
 | Topic | Design | Implementation entry |
 | --- | --- | --- |
@@ -27,4 +27,4 @@ Memory held by buffering operators is charged through a shared `Memory` budget. 
 
 The implemented strategy registry currently contains the chunk compaction alternatives. Other seam names remain visible in `brew_strategies()` with empty implementation fields. Automatic bandit selection returns an error when selected. [Registry assembly](../../../crates/brew-physical-planner/src/register.rs), [strategy table](../../../crates/brew-system-tables/src/strategies.rs), [policy selection](../../../crates/brew-common/src/seam/registry.rs)
 
-[Measurements](../perf/README.md) retain their original revisions and conditions. Use the [benchmark integration](../15-brewdb-bench.md#current-runner) for new runs. The [compiler series](../compiler/00-README.md) records the earlier design.
+[Measurements](../perf/README.md) retain their original revisions and conditions. Use the [benchmark integration](../bench/15-brewdb-bench.md#current-runner) for new runs. The [compiler series](../compiler/00-README.md) records the earlier design.

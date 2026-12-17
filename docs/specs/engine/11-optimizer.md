@@ -28,7 +28,7 @@ Correlation lowering produces explicit domain and join work. Delim elimination, 
 
 The [physical planner](../../../crates/brew-physical-planner/src/planner/physical_planner.rs) lowers the optimized plan into shared physical operators. The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs) connects their states to storage and pipeline dependencies. Choices that depend on completed build keys or actual vector forms belong to the relevant [runtime operator](12-adaptivity.md).
 
-The optimizer uses named passes and dedicated local algorithms. The [compiled translator](../../../crates/brew-exec-compiled/src/plan/mod.rs) accepts a subset of the shared physical plan. See [admission and execution](../32-physical-operator-contract.md).
+The optimizer uses named passes and dedicated local algorithms. The [compiled translator](../../../crates/brew-exec-compiled/src/plan/mod.rs) accepts a subset of the shared physical plan. See [admission and execution](../operators/32-physical-operator-contract.md).
 
 ## 11.7 Restrictions through joins
 

@@ -4,7 +4,7 @@
 
 [PhysicalPlanner](../../../crates/brew-physical-planner/src/planner/physical_planner.rs) visits logical operators and builds a [PhysicalPlan](../../../crates/brew-physical-planner/src/plan/plan.rs) in child-before-parent order. Operators carry input indices, logical identities, schemas and properties. The same contract covers scans, joins, aggregates and terminal writes.
 
-The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs) prepares state and connects pipelines. The [compiled translator](../../../crates/brew-exec-compiled/src/plan/mod.rs) lowers supported physical operators into its own relational tree and can decline before execution. [Operator admission](../32-physical-operator-contract.md) describes these boundaries.
+The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/pipeline_builder.rs) prepares state and connects pipelines. The [compiled translator](../../../crates/brew-exec-compiled/src/plan/mod.rs) lowers supported physical operators into its own relational tree and can decline before execution. [Operator admission](../operators/32-physical-operator-contract.md) describes these boundaries.
 
 ## 10.2 Decision ownership
 

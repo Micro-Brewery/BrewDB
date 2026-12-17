@@ -1,7 +1,7 @@
 //! The tokenizer, matched to DuckDB's by behaviour.
 //!
 //! This is the one part of the front end with no declarative artifact behind it. The grammar is
-//! vendored and generated from, per `docs/specs/20-the-grammar.md`, and it says nothing about string
+//! vendored and generated from, per `docs/specs/sql/20-the-grammar.md`, and it says nothing about string
 //! literals, dollar quoting, numeric literal forms, comments or the operator rules. All of that
 //! is 613 lines of hand written C++ upstream, in `src/parser/peg/tokenizer/base_tokenizer.cpp`
 //! and `parser_tokenizer.cpp`, and this is a port of it rather than an interpretation.
@@ -18,7 +18,7 @@
 //! upstream does not.
 //!
 //! Nothing is decoded. A string keeps its quotes and its escapes, a number keeps its underscores,
-//! an identifier keeps its case. `docs/specs/20-the-grammar.md` section 7 for why case in particular:
+//! an identifier keeps its case. `docs/specs/sql/20-the-grammar.md` section 7 for why case in particular:
 //! DuckDB is case insensitive and case preserving, including for quoted identifiers, which is not
 //! what PostgreSQL does and not what folding here would give.
 
@@ -452,7 +452,7 @@ impl<'a> Tokenizer<'a> {
     /// exactly as `PEGKeywordHelper::IsKeyword` has it, because their lists are the five class
     /// lists and a soft word is in none of them. They still keep their index, so `ORDER BY x
     /// ASCENDING` can match the literal without `SELECT ascending FROM t` becoming a syntax error.
-    /// `docs/specs/20-the-grammar.md` section 5.
+    /// `docs/specs/sql/20-the-grammar.md` section 5.
     fn push_word(&mut self, start: usize, end: usize) {
         if start >= end {
             return;

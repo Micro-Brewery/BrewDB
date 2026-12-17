@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        The reporting rules in `docs/specs/15-brewdb-bench.md` section 15.1 apply to bug reports as well as to anything we publish. In short: state the comparison exactly, report the median of at least five runs with the interquartile range rather than the best one, report cold and hot separately, and describe the machine. A number without a machine attached cannot be acted on.
+        The reporting rules in `docs/specs/bench/15-brewdb-bench.md` section 15.1 apply to bug reports as well as to anything we publish. In short: state the comparison exactly, report the median of at least five runs with the interquartile range rather than the best one, report cold and hot separately, and describe the machine. A number without a machine attached cannot be acted on.
 
         Four different things get called database performance and this project keeps them apart, because they trade against each other. Please say which one this is.
   - type: dropdown

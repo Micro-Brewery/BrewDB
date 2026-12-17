@@ -1,6 +1,6 @@
 //! The exit criterion of M0, as a command.
 //!
-//! `docs/specs/17-milestones.md` ends M0 with a trivial query executing end to end on all three hosts, so
+//! `docs/specs/history/17-milestones.md` ends M0 with a trivial query executing end to end on all three hosts, so
 //! there has to be one command that runs that query and says whether it got the right answer. It is
 //! here rather than in a test because the point is to run it on a machine that is not the one the
 //! code was written on, and `cargo test` on a fresh checkout builds and runs the whole workspace,

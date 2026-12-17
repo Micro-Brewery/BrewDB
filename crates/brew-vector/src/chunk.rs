@@ -244,7 +244,7 @@ impl Chunk {
     /// The rows a selection kept, without moving any of the values.
     ///
     /// Every column becomes a dictionary vector whose codes are the selection, which is the form
-    /// `docs/specs/07-execution.md` section 7.1 asks a filter to produce rather than compacting. It takes
+    /// `docs/specs/history/07-execution.md` section 7.1 asks a filter to produce rather than compacting. It takes
     /// the chunk by value because that is what makes it free: the payload is moved into the new
     /// vector rather than copied, so a filter that keeps one row in a thousand still costs the
     /// selection and nothing else.

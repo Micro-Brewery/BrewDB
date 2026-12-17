@@ -3,7 +3,7 @@
 //!
 //! ClickBench `hits` is a string dataset before it is anything else. `URL`, `Referer`, `Title` and
 //! the referer derived columns are most of the 20.46 GB DuckDB writes for it, so most of what
-//! `docs/specs/02-the-goal.md` promises on the resource axis has to come out of this file.
+//! `docs/specs/history/02-the-goal.md` promises on the resource axis has to come out of this file.
 //!
 //! ## The five shapes
 //!

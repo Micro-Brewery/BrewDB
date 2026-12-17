@@ -1,4 +1,4 @@
-//! The type system, per `docs/specs/10-sql-and-types.md` section 10.1.
+//! The type system, per `docs/specs/history/10-sql-and-types.md` section 10.1.
 //!
 //! A logical type is what SQL talks about. A physical type is how it is laid out. Keeping the two
 //! apart is what lets `DECIMAL(9, 2)` be stored in an `i32` without the planner having to know,
@@ -6,7 +6,7 @@
 //! dictionary codes.
 //!
 //! Type names are spelled the way DuckDB spells them, including the aliases, because
-//! `docs/specs/12-duckdb-compat.md` makes the dialect a compatibility surface and `CREATE TABLE t (a
+//! `docs/specs/history/12-duckdb-compat.md` makes the dialect a compatibility surface and `CREATE TABLE t (a
 //! INT4)` is a thing people write.
 
 use std::fmt;
@@ -100,7 +100,7 @@ impl Field {
 
 /// What SQL thinks a value is.
 ///
-/// Nulls are not in here. `docs/specs/10-sql-and-types.md` says null is a per-value property at every
+/// Nulls are not in here. `docs/specs/history/10-sql-and-types.md` says null is a per-value property at every
 /// nesting level, which makes it a property of a vector's validity mask rather than of a type.
 /// The one exception is [`LogicalType::Null`], which is the type of a literal `NULL` before
 /// anything has told it what it is, and which every other type absorbs during resolution.
@@ -305,7 +305,7 @@ pub enum PhysicalType {
     Float64,
     /// The months, days and microseconds triple.
     Interval,
-    /// The 16 byte string representation from `docs/specs/07-execution.md` section 7.1.
+    /// The 16 byte string representation from `docs/specs/history/07-execution.md` section 7.1.
     Varlen,
     /// Offsets plus one child column.
     List,

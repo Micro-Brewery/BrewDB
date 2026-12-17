@@ -1,6 +1,6 @@
 //! The single column integer encodings and the cascade over them.
 //!
-//! `docs/specs/06-compression.md` section 6.2 lists the encoding set and section 6.3 says the ratios are
+//! `docs/specs/history/06-compression.md` section 6.2 lists the encoding set and section 6.3 says the ratios are
 //! in the cascade rather than in any one encoding. This module is both: the seven candidate shapes
 //! for an integer column, each of which encodes its own output by calling back into the chooser, so
 //! that RLE over a dictionary over a bit packed code array is a thing that happens by construction

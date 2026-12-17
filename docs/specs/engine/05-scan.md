@@ -2,7 +2,7 @@
 
 ## 5.1 Sources
 
-A physical [TableScan](../../../crates/brew-physical-planner/src/operators/table_scan/mod.rs) describes the selected source. The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/table_scan.rs) binds query resources. A [catalog scan](../../../crates/brew-exec-vectorized/src/scan/source.rs) can exploit storage metadata. [File scans](../../../crates/brew-storage-file/src/scan.rs) implement the [scanner contract](../../../crates/brew-storage/src/table_scanner.rs) over format readers. Each execution opens fresh cursors. See [table functions and scans](../34-table-functions-and-scans.md).
+A physical [TableScan](../../../crates/brew-physical-planner/src/operators/table_scan/mod.rs) describes the selected source. The [vectorized builder](../../../crates/brew-exec-vectorized/src/build/table_scan.rs) binds query resources. A [catalog scan](../../../crates/brew-exec-vectorized/src/scan/source.rs) can exploit storage metadata. [File scans](../../../crates/brew-storage-file/src/scan.rs) implement the [scanner contract](../../../crates/brew-storage/src/table_scanner.rs) over format readers. Each execution opens fresh cursors. See [table functions and scans](../functions/34-table-functions-and-scans.md).
 
 ## 5.2 Storage boundary
 

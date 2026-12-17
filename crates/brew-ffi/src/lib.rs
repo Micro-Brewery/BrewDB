@@ -2,7 +2,7 @@
 //!
 //! Rank 19 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! This crate is allowed `unsafe`, per `docs/specs/16-testing.md` section 16.7. Every block carries
+//! This crate is allowed `unsafe`, per `docs/specs/testing/16-testing.md` section 16.7. Every block carries
 //! the invariant that makes it sound, and the lint in the workspace manifest is what turns that
 //! into a build failure rather than a habit.
 //!

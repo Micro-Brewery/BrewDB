@@ -2,7 +2,7 @@
 //!
 //! Rank 1 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! This is the interface `docs/specs/07-execution.md` section 7.1 calls the widest one in the system.
+//! This is the interface `docs/specs/history/07-execution.md` section 7.1 calls the widest one in the system.
 //! Every operator in every later crate is written against it, which is why it is specified before
 //! the first operator exists and changed by RFC afterwards rather than by whoever needs it changed.
 //!
@@ -30,7 +30,7 @@
 //!
 //! # Unsafe
 //!
-//! This crate is on the list in `docs/specs/16-testing.md` section 16.7 that is allowed `unsafe`, and the
+//! This crate is on the list in `docs/specs/testing/16-testing.md` section 16.7 that is allowed `unsafe`, and the
 //! places it uses any are [`bytes`], for SSE2's `movemask`, [`members`], for AVX2's gather, and `lanes`, for AVX2's shuffle of packed codes into lanes. The safe version is the baseline every unsafe version has to beat on a
 //! benchmark before it lands, so writing it first is not a detour.
 //!

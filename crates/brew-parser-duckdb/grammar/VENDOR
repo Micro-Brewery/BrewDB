@@ -6,13 +6,13 @@
 # scripts/parser/grammar_types.yml and matcher_overrides.list from
 # src/parser/peg/compiled_grammar.cpp, in the same repository at the same commit.
 #
-# Why this exists at all: docs/specs/20-the-grammar.md.
+# Why this exists at all: docs/specs/sql/20-the-grammar.md.
 
 upstream: https://github.com/duckdb/duckdb.git
 ref: v2.0.0
 commit: d54cbbe3df17e8e5ce68312f483b4155836112aa
 binary: built from source at this commit, see scripts/oracle
-retrieved: 2026-11-06
+retrieved: 2026-12-17
 
 # sha256 of every vendored file, relative to this directory.
 075c33400ffcb0c586dd106a029d3e733e9da3693f8fcb9cebfc651c8a2f14e3  LICENSE.duckdb
@@ -22,8 +22,8 @@ retrieved: 2026-11-06
 0e66c73b69c650f44d542840de6936fd6adc72bd6d8f80703209bc93aa7f4c41  keywords/reserved_keyword.list
 f999e346c982a548c8ede53d8a9022e4c366a1c54fb6380b7d97afedcf5ccad3  keywords/type_name_keyword.list
 263deeb44f9d9785e61b3752a7bfe15e3f7ec16866c1d9a4fb09c1a3ed583a9d  keywords/unreserved_keyword.list
-8b9279c9eade73cc3389aeeab0bd1b7cbb154aeb21e89212ea81e23b05458fd1  matcher_overrides.list
-eb238c80c5a4e66aa441bd253a9edc5c35091fb33b7249eaba2b58392c2064ba  memoized_rules.list
+222670f875b9b27c7a85828369b3d41199aa49ef63c4e54a0014144311543095  matcher_overrides.list
+bf91a02f78353222115bc8325830db7bb9b2654a54f3b103fcf7c2f70ab87448  memoized_rules.list
 d6a4de42cffd26db45a76460102ab4be7efeced1c401613f9604ed76e5ad55e7  statements/alter.gram
 4bd5c409bb84e7b0fa189de1cf73c145ace1498138d2bc0d7c5fdea470815fd0  statements/analyze.gram
 fb98930e1a251fec3a44a5443ab98ea02d9426fc96477aeb356654f2c55075fa  statements/attach.gram

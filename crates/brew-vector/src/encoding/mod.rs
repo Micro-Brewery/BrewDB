@@ -2,7 +2,7 @@
 //!
 //! Rank 2 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! [`bitpack`] is the bottom of every integer encoding in `docs/specs/06-compression.md` section 6.2 and
+//! [`bitpack`] is the bottom of every integer encoding in `docs/specs/history/06-compression.md` section 6.2 and
 //! the thing FOR, DELTA and DICT all end in. [`integer`] is those encodings and the cascade over
 //! them from section 6.3, which is where the ratios actually are. [`fsst`] is one string against
 //! one symbol table and [`string`] is a column of them, which is where most of ClickBench `hits`

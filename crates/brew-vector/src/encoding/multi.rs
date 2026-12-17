@@ -1,6 +1,6 @@
 //! Columns encoded together instead of one at a time.
 //!
-//! `docs/specs/06-compression.md` section 6.4 calls this multi-column compression and says it is the
+//! `docs/specs/history/06-compression.md` section 6.4 calls this multi-column compression and says it is the
 //! mechanism that has no equivalent in DuckDB. The idea is that columns are not independent, so
 //! encoding them independently throws away real redundancy. On ClickBench `hits` the obvious case
 //! is `URL` and `Referer`, which are both URLs drawn from the same universe, and the less obvious

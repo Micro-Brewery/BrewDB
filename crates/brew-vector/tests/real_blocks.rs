@@ -15,7 +15,7 @@
 //! generators are short enough to read and they are transcriptions of the ones that fed the
 //! compressor, so a divergence between them fails the test loudly, which is the point.
 //!
-//! `docs/specs/16-testing.md` calls this the other-writers idea, and at 2d it arrives for the codec
+//! `docs/specs/testing/16-testing.md` calls this the other-writers idea, and at 2d it arrives for the codec
 //! before it arrives for the container. The Parquet corpus from DuckDB, pyarrow, parquet-java and
 //! parquet-cpp is the same argument one layer up and it lands with the reader.
 

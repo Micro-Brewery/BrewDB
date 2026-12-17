@@ -8,7 +8,7 @@ xtask = "run --quiet --package xtask --"
 # percent of q01's, because a chunk of `i64` moves four at a time instead of two and an `i64`
 # multiply is one instruction rather than a sequence of 32 bit partial products.
 # docs/specs/perf/66-the-registers-we-already-have.md has the per query table and
-# docs/specs/07-execution.md section 7.3 has why this rather than runtime dispatch.
+# docs/specs/history/07-execution.md section 7.3 has why this rather than runtime dispatch.
 #
 # The `cfg` form rather than three triples, so an x86-64 target nobody has added yet is covered and
 # the two arm targets in the release matrix are not, since `-C target-cpu=x86-64-v3` is not a thing

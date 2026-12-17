@@ -27,7 +27,7 @@ The source implementation determines coverage for each shape. No table here prom
 
 Use the querybrew workload files and resolved runner configuration rather than a rewritten query that removes casts, functions or ordering. Record native or external input, loaded revision, row count, schema, ordering, statistics and query settings.
 
-The current wrappers run all 43 ClickBench queries and all 22 TPC-H SF10 queries. Workload counts are runner coverage, not a claim that all data is installed or that this documentation change reran them. [Current runner](../15-brewdb-bench.md#current-runner)
+The current wrappers run all 43 ClickBench queries and all 22 TPC-H SF10 queries. Workload counts are runner coverage, not a claim that all data is installed or that this documentation change reran them. [Current runner](../bench/15-brewdb-bench.md#current-runner)
 
 Historical official-result totals, September compatibility percentages and expected per-pass speedups are not current brewdb measurements. Dated investigations keep their own revisions and artifacts under [perf](../perf/README.md).
 

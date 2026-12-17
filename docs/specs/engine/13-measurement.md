@@ -23,9 +23,9 @@ The shell appends one metrics document per measured execution. `EXPLAIN` prints 
 
 ## 13.3 End-to-end timing
 
-Querybrew is the sibling Python repository used by `cargo xtask bench clickbench` and `cargo xtask bench tpch`. The wrapper builds the release shell and resolves its configured binary into a fresh run directory under `target/querybrew`. The defaults select all 43 ClickBench queries and all 22 TPC-H SF10 queries. [Runner wrapper](../../../xtask/src/benchmark.rs), [current runner contract](../15-brewdb-bench.md#current-runner)
+Querybrew is the sibling Python repository used by `cargo xtask bench clickbench` and `cargo xtask bench tpch`. The wrapper builds the release shell and resolves its configured binary into a fresh run directory under `target/querybrew`. The defaults select all 43 ClickBench queries and all 22 TPC-H SF10 queries. [Runner wrapper](../../../xtask/src/benchmark.rs), [current runner contract](../bench/15-brewdb-bench.md#current-runner)
 
-The adapters report client elapsed time and any supported engine timers. Querybrew does not automatically consume the per-operator metrics document, enforce historical cross-checks or generate the proposed attribution ledger. Preserve `--metrics` captures separately when investigating operators. [Integration limits](../15-brewdb-bench.md#current-runner)
+The adapters report client elapsed time and any supported engine timers. Querybrew does not automatically consume the per-operator metrics document, enforce historical cross-checks or generate the proposed attribution ledger. Preserve `--metrics` captures separately when investigating operators. [Integration limits](../bench/15-brewdb-bench.md#current-runner)
 
 ## 13.4 Resources
 
@@ -53,7 +53,7 @@ Target tests at the changed crates and affected normal entry points. The exact f
 
 ## 13.7 Performance investigations
 
-Use querybrew's `benchmark.py` for the workload and `perf.py doctor`, `perf.py record` and `perf.py report` to establish available events and inspect supported query profiles. Retain resolved settings, actual SQL variants, binary hashes, revisions and per-query samples under `target/querybrew`. Profiling repeats warm queries and can change the execution conditions from the original symptom. [Investigation requirements](../../../AGENTS.md), [benchmark integration](../15-brewdb-bench.md)
+Use querybrew's `benchmark.py` for the workload and `perf.py doctor`, `perf.py record` and `perf.py report` to establish available events and inspect supported query profiles. Retain resolved settings, actual SQL variants, binary hashes, revisions and per-query samples under `target/querybrew`. Profiling repeats warm queries and can change the execution conditions from the original symptom. [Investigation requirements](../../../AGENTS.md), [benchmark integration](../bench/15-brewdb-bench.md)
 
 A report includes the whole affected suite, per-query medians and IQRs, failures, slower queries and measured limitations. Existing dated evidence remains under [perf](../perf/README.md). Targets in an old milestone or a paper do not establish a current result.
 
@@ -65,6 +65,6 @@ For a requested PR, run `cargo xtask ci --full` with the workflow environment an
 
 ## 13.9 Compatibility
 
-`brewdb-testing` is a sibling checkout and supplies differential compatibility tests against the pinned official DuckDB. The full local gate must link this checkout's `brew` and run this checkout's shell through `BREW_COMPAT_BREW`. Engine settings and disabled rewrites used by a test are part of the input. [Harness integration](../14-brewdb-compat.md), [gate requirements](../../../AGENTS.md)
+`brewdb-testing` is a sibling checkout and supplies differential compatibility tests against the pinned official DuckDB. The full local gate must link this checkout's `brew` and run this checkout's shell through `BREW_COMPAT_BREW`. Engine settings and disabled rewrites used by a test are part of the input. [Harness integration](../testing/14-brewdb-compat.md), [gate requirements](../../../AGENTS.md)
 
 Encoded/general, serial/parallel and compiler-tier comparisons also have in-repository tests. A run validates the combinations it actually executes. Results from other revisions or skipped configurations retain their recorded status. [Pipeline tests](../../../crates/brew-pipeline/tests/pipeline.rs), [compiler tests](../../../crates/brew-exec-compiled/tests/driver.rs), [summary tests](../../../crates/brew/tests/summary.rs)

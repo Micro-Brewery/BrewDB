@@ -6,7 +6,7 @@
 //! are the reason the numbers can be compared at all and a second copy of them is a second set of
 //! rules that drifts from the first one quietly.
 //!
-//! The rules come from `docs/specs/15-brewdb-bench.md`.
+//! The rules come from `docs/specs/bench/15-brewdb-bench.md`.
 //!
 //! Rule two says the median of at least five runs with the interquartile range, never a minimum. A
 //! minimum is the run where the scheduler happened to leave you alone, and optimizing against it

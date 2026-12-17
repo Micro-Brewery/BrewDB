@@ -1,6 +1,6 @@
 //! The string representation.
 //!
-//! `docs/specs/07-execution.md` section 7.1: a string is a 16 byte structure, 4 bytes of length, 4 bytes
+//! `docs/specs/history/07-execution.md` section 7.1: a string is a 16 byte structure, 4 bytes of length, 4 bytes
 //! of prefix, and 8 bytes that are either the rest of a short string or a way to find a long one.
 //! Strings of 12 bytes or fewer live entirely inside the structure. The prefix means most
 //! comparisons and most equality tests answer without dereferencing anything, which on the string
@@ -1305,7 +1305,7 @@ mod tests {
     #[test]
     fn a_view_is_sixteen_bytes_and_stays_sixteen_bytes() {
         // The number the whole design is built around. A vector of 1024 strings is 16 KiB of
-        // views, which is the budget docs/specs/07-execution.md section 7.1 spends on purpose.
+        // views, which is the budget docs/specs/history/07-execution.md section 7.1 spends on purpose.
         assert_eq!(size_of::<StringView>(), 16);
         assert_eq!(align_of::<StringView>(), 4);
     }

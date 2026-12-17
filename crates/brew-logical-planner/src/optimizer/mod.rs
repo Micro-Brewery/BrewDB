@@ -2,7 +2,7 @@
 //!
 //! Rank 11 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! Forty one passes so far. `docs/specs/09-optimizer.md` section 9.1 describes a sequence and [`PASSES`]
+//! Forty one passes so far. `docs/specs/history/09-optimizer.md` section 9.1 describes a sequence and [`PASSES`]
 //! is the start of it. Column pruning came first, because it is the pass whose absence is measured
 //! in gigabytes: a scan that reads 105 columns to answer a question about three is the whole of the
 //! difference on ClickBench, and the Parquet reader has been able to read a subset since M1 with
@@ -72,7 +72,7 @@ pub const RANK: u8 = 5;
 
 /// The passes, in the order they run.
 ///
-/// A fixed sequence rather than a loop to a fixed point, which is what `docs/specs/09-optimizer.md`
+/// A fixed sequence rather than a loop to a fixed point, which is what `docs/specs/history/09-optimizer.md`
 /// section 9.1 asks for and what DuckDB does. A fixed point is easy to write and hard to bound: a
 /// pair of passes that undo each other runs forever, and the version that stops after a few rounds
 /// has a plan that depends on how many rounds it was given.

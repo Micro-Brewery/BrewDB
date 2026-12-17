@@ -292,7 +292,7 @@ impl Schema {
 ///
 /// # Errors it produces
 ///
-/// The messages are DuckDB's, per `docs/specs/12-duckdb-compat.md` section 12.5, because a great many
+/// The messages are DuckDB's, per `docs/specs/history/12-duckdb-compat.md` section 12.5, because a great many
 /// tests in the wild assert on the text. What is missing is the `Did you mean "hits"?` line that
 /// upstream appends to a missing entry, which needs a similarity search over the catalog and a
 /// tie break rule that matches theirs. That is compatibility work rather than catalog work and it

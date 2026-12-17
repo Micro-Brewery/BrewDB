@@ -94,7 +94,7 @@ impl Pass for NoNulls {
             // that work sit elsewhere in the sequence, one later and one earlier, so both are asked
             // for by hand here rather than waiting for the next run of the sequence to reach them.
             // Running the sequence twice has to be running it once, which is what the idempotence
-            // assertion in `docs/specs/09-optimizer.md` section 9.1 checks.
+            // assertion in `docs/specs/history/09-optimizer.md` section 9.1 checks.
             columns::prune(plan);
             eliminate::sweep(plan, context);
         }

@@ -25,7 +25,7 @@
 //! is the case a developer runs into.
 //!
 //! Before every sample and not once before the row, which is the difference between a cold table
-//! and a table with one cold sample in it. Rule two from `docs/specs/15-brewdb-bench.md` wants a median and
+//! and a table with one cold sample in it. Rule two from `docs/specs/bench/15-brewdb-bench.md` wants a median and
 //! a spread, and on a device whose cold latency varies by a factor of three between runs the spread
 //! is not decoration: without it two rows that do identical work look like a result.
 

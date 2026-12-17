@@ -1,6 +1,6 @@
 //! The interception shim.
 //!
-//! `docs/specs/16-testing.md` section 16.5 specifies this: every write, fsync, rename and truncate goes
+//! `docs/specs/testing/16-testing.md` section 16.5 specifies this: every write, fsync, rename and truncate goes
 //! through a shim that records it and can be told to fail at a chosen point, and to reorder writes
 //! that were not separated by an fsync. The crash consistency tests that drive it are M6 work. The
 //! shim is M0 work because retrofitting it into a codebase that has spent two years calling

@@ -3,7 +3,7 @@
 //! Rank 1 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
 //! Everything that touches a file in this project goes through [`Filesystem`] and [`File`]. Not
-//! most things, everything. `docs/specs/16-testing.md` section 16.5 is explicit about why the shim is
+//! most things, everything. `docs/specs/testing/16-testing.md` section 16.5 is explicit about why the shim is
 //! scheduled at M0 and not at M6, where the crash tests that use it live: retrofitting an
 //! interception layer into a codebase that has been calling `File::write` directly for two years is
 //! a much larger job than building against it from the start. So the shim goes in before there is
@@ -191,7 +191,7 @@ pub trait File: Debug + Send + Sync {
     /// # Errors
     ///
     /// If the underlying sync fails. An error here is not recoverable by retrying, per the write
-    /// handling discussion in `docs/specs/11-transactions.md`: a failed `fsync` on Linux can drop the
+    /// handling discussion in `docs/specs/history/11-transactions.md`: a failed `fsync` on Linux can drop the
     /// dirty pages, so a second call may return success while the data is gone.
     fn sync(&self) -> Result<()>;
 

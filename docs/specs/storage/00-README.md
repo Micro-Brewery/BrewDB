@@ -2,7 +2,7 @@
 
 [Cask](../../../crates/brew-storage-cask/src/lib.rs) owns the native file format, pages and directories. [Storage](../../../crates/brew-storage/src/lib.rs) provides the engine contracts, row structures, indexes and physical log. [Transaction coordination](../../../crates/brew-txn/src/lib.rs) owns snapshots, conflict validation and the logical journal. The [engine](../../../crates/brew-engine/src/persistence.rs) connects these components to a database.
 
-[Table storage and scans](../34-table-functions-and-scans.md) also cover external files. The [Insert contract](../35-insert.md) explains how an execution delivers rows and when the engine can publish them.
+[Table storage and scans](../functions/34-table-functions-and-scans.md) also cover external files. The [Insert contract](../operators/35-insert.md) explains how an execution delivers rows and when the engine can publish them.
 
 ## Reading map
 
@@ -37,6 +37,6 @@ A file can commit all table-directory changes through one catalog slot while tra
 
 ## Evidence and ownership
 
-The earlier full-scale investigations, counterexamples and corrections are retained under [historical storage evidence](../perf/storage/00-README.md), with their original measurement conditions. Their timings and file versions are not current baselines. New measurements use [the current runner](../15-brewdb-bench.md#current-runner).
+The earlier full-scale investigations, counterexamples and corrections are retained under [historical storage evidence](../perf/storage/00-README.md), with their original measurement conditions. Their timings and file versions are not current baselines. New measurements use [the current runner](../bench/15-brewdb-bench.md#current-runner).
 
 [Engine](../engine/00-README.md) owns execution, [planner](../planner/00-README.md) owns rewrite and fact consumption, and [stats](../stats/00-README.md) and [graph](../graph/00-README.md) elaborate optional structures. This storage account links those interfaces without promoting dated proposals into implementation claims.

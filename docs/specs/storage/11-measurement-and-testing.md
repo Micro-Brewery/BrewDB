@@ -34,7 +34,7 @@ Development ladders help find bugs but do not establish full-scale ratios. A pro
 
 ## 11.4 Timing and resources
 
-Use the current querybrew benchmark runner and retain its resolved configuration, warmups, repetitions and raw samples. Baseline and candidate release builds run sequentially on the same machine, data and settings. Old per-document harness settings are historical conditions, not replacements for this workflow. [Runner](../15-brewdb-bench.md#current-runner)
+Use the current querybrew benchmark runner and retain its resolved configuration, warmups, repetitions and raw samples. Baseline and candidate release builds run sequentially on the same machine, data and settings. Old per-document harness settings are historical conditions, not replacements for this workflow. [Runner](../bench/15-brewdb-bench.md#current-runner)
 
 Report per-query medians and IQRs, failures and regressions. Load wall time, CPU, peak RSS, accounted memory, file size, bytes read/written and query time answer different questions. Do not average an incomplete query into a suite result or hide regressions in a suite mean.
 

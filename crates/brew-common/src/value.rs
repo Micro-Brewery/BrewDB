@@ -2,7 +2,7 @@
 //!
 //! A `Value` is one SQL value, boxed up on its own. It is what a literal parses into, what a
 //! constant folds to, and what a result set is read out as one cell at a time. It is deliberately
-//! not what execution runs on: `docs/specs/07-execution.md` says the unit of data is a vector of 1024,
+//! not what execution runs on: `docs/specs/history/07-execution.md` says the unit of data is a vector of 1024,
 //! and an operator that touches a `Value` per row is an operator that has already lost.
 //!
 //! The formatting here is DuckDB's, because a shell that prints `2024-01-15` where DuckDB prints

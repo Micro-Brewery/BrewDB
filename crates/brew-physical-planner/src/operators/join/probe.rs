@@ -5,7 +5,7 @@
 //! A condition that is an equality with one side's columns on its left and the other side's on its
 //! right is answered by looking the value up. The gathered side goes into a hash table once and each
 //! driving row reads one entry out of it, so the work is the two sides added rather than multiplied.
-//! That is the asymptotic half of `docs/specs/07-execution.md` section 7.4 and it is where every join in a
+//! That is the asymptotic half of `docs/specs/history/07-execution.md` section 7.4 and it is where every join in a
 //! query past the simplest one ends up.
 //!
 //! What goes into the table is the value of an expression rather than the contents of a column. The

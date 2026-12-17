@@ -5,7 +5,7 @@
 //! keeps its underscores, an identifier keeps its case. Decoding is the transformer's job, and
 //! leaving it there is what keeps the whole token vector in cache for a query of any sane size.
 //!
-//! `docs/specs/20-the-grammar.md` section 7 is the behaviour this has to match and why matching it is
+//! `docs/specs/sql/20-the-grammar.md` section 7 is the behaviour this has to match and why matching it is
 //! the largest single compatibility risk in the front end.
 
 use brew_common::Span;

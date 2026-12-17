@@ -44,7 +44,7 @@ deny = [
   # They hold the compiler's values while a function is lowered and never a row, so the copies
   # cannot build a table the database probes.
   { name = "hashbrown", wrappers = ["cranelift-codegen", "regalloc2", "indexmap"] },
-  # docs/specs/13-ecosystem.md: we read Parquet ourselves rather than shelling out to a reader whose
+  # docs/specs/history/13-ecosystem.md: we read Parquet ourselves rather than shelling out to a reader whose
   # data structures we would then have to convert out of on the scan path.
   { name = "parquet2" },
   # TLS and the cryptography under it belong to brew-server alone, per

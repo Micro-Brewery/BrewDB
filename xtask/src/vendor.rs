@@ -1,6 +1,6 @@
 //! Fetching DuckDB's PEG grammar and writing it into the tree.
 //!
-//! `docs/specs/20-the-grammar.md` is the argument for why the grammar is vendored rather than
+//! `docs/specs/sql/20-the-grammar.md` is the argument for why the grammar is vendored rather than
 //! transcribed. This is the only thing allowed to write into `crates/brew-parser-duckdb/grammar/`, and
 //! [`verify`] is the check that says nobody wrote there by hand.
 //!
@@ -85,7 +85,7 @@ pub(crate) fn vendor(reference: Option<&str>) -> Result<(), String> {
         if !required.exists() {
             return Err(format!(
                 "upstream layout changed, {} is missing at {reference}\n  \
-                 read docs/specs/20-the-grammar.md section 6 before changing anything here",
+                 read docs/specs/sql/20-the-grammar.md section 6 before changing anything here",
                 required.display()
             ));
         }
@@ -223,7 +223,7 @@ fn read_manifest(vendor: &Path) -> BTreeMap<String, String> {
 /// The twenty two rules DuckDB memoizes, out of `scripts/parser/grammar_types.yml`.
 ///
 /// Not derivable from the grammar. It is a decision somebody made with a profiler over the
-/// expression precedence chain, and `docs/specs/20-the-grammar.md` section 4 is explicit that we copy it
+/// expression precedence chain, and `docs/specs/sql/20-the-grammar.md` section 4 is explicit that we copy it
 /// rather than choosing our own, because the memoized set is observable in what the matcher
 /// accepts and not only in how fast it accepts it.
 fn memoized_rules(path: &Path) -> Result<String, String> {
@@ -231,7 +231,7 @@ fn memoized_rules(path: &Path) -> Result<String, String> {
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
     let mut out = String::from(
         "# packrat_memoized_rules, extracted from scripts/parser/grammar_types.yml.\n\
-         # One rule name per line. See docs/specs/20-the-grammar.md section 4.\n",
+         # One rule name per line. See docs/specs/sql/20-the-grammar.md section 4.\n",
     );
     let mut found = false;
     let mut count = 0usize;
@@ -284,7 +284,7 @@ fn matcher_overrides(path: &Path) -> Result<String, String> {
     let (Some(from), Some(to)) = (text.find(start), text.find(end)) else {
         return Err(format!(
             "no generated rule override block in {}\n  \
-             read docs/specs/20-the-grammar.md section 3 before working around this",
+             read docs/specs/sql/20-the-grammar.md section 3 before working around this",
             path.display()
         ));
     };
@@ -297,7 +297,7 @@ fn matcher_overrides(path: &Path) -> Result<String, String> {
         "# The rules whose bodies the matcher does not walk, extracted from the generated block\n\
          # in src/parser/peg/compiled_grammar.cpp. Three tab separated fields: the rule, the\n\
          # matcher class, and its suggestion or operator mode. See\n\
-         # docs/specs/20-the-grammar.md section 3.\n",
+         # docs/specs/sql/20-the-grammar.md section 3.\n",
     );
     let mut count = 0usize;
     for call in block.split("AddTerminalRuleOverride(").skip(1) {
@@ -411,7 +411,7 @@ fn vendor_file(reference: &str, commit: &str, manifest: &BTreeMap<String, String
          # scripts/parser/grammar_types.yml and matcher_overrides.list from\n\
          # src/parser/peg/compiled_grammar.cpp, in the same repository at the same commit.\n\
          #\n\
-         # Why this exists at all: docs/specs/20-the-grammar.md.\n\n",
+         # Why this exists at all: docs/specs/sql/20-the-grammar.md.\n\n",
     );
     out.push_str(&format!("upstream: {UPSTREAM}\n"));
     out.push_str(&format!("ref: {reference}\n"));

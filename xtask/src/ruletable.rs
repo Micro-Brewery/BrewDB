@@ -19,7 +19,7 @@
 //! 5. Refuse to emit anything we cannot run: a reachable capture, character class or negative
 //!    lookahead, or a nullable body under `+`, which upstream would loop on forever.
 //!
-//! `docs/specs/20-the-grammar.md` sections 3 and 5 are the design and the reasoning.
+//! `docs/specs/sql/20-the-grammar.md` sections 3 and 5 are the design and the reasoning.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 

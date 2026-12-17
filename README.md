@@ -27,4 +27,4 @@ Totals sum per-query hot medians from the 2026-11-16 comparison; ClickBench Q28 
 
 [Bespoke OLAP](https://arxiv.org/abs/2603.02001) showed how jointly specializing storage layouts and query execution can remove substantial analytical overhead. It inspired brewdb's focus on data representation: compact encodings, stored join relationships, and operators that work directly on encoded data to read fewer bytes and do less work. brewdb aims to bring these benefits to an embedded database with a broad SQL surface.
 
-[Build and contribute](CONTRIBUTING.md) · [Architecture and compatibility status](docs/specs/00-README.md#current-project) · [Benchmark runner](docs/specs/15-brewdb-bench.md#current-runner) · [Apache-2.0](LICENSE-APACHE)
+[Build and contribute](CONTRIBUTING.md) · [Architecture and compatibility status](docs/specs/00-README.md#current-project) · [Benchmark runner](docs/specs/bench/15-brewdb-bench.md#current-runner) · [Apache-2.0](LICENSE-APACHE)

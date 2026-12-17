@@ -8,7 +8,7 @@
 
 [Appender](../../../crates/brew-engine/src/appender.rs) borrows each matching value and uses the shared conversion function only for a mismatch. [Builder](../../../crates/brew-vector/src/vector.rs) writes flat values to native buffers as they arrive. Up to 12 bytes of text fit in a view. Larger values use the column arena. New capacity, null words and nested payloads are charged to the connection. A full flat prefix shares its pages with the chunk until the reservation succeeds and the builder drops. Nested columns still materialize from values. A mid-row flush can copy a partial column's completed prefix and carry the final value into a fresh builder.
 
-Rust and C use the same cursor, end_row, flush and [physical Insert](../35-insert.md). The C ABI still constructs a scalar Value. The change removes the per-cell staging array for flat types. It keeps immediate cast errors, the ability to retry the same column, and the original transaction boundary.
+Rust and C use the same cursor, end_row, flush and [physical Insert](../operators/35-insert.md). The C ABI still constructs a scalar Value. The change removes the per-cell staging array for flat types. It keeps immediate cast errors, the ability to retry the same column, and the original transaction boundary.
 
 ## Measured effect
 

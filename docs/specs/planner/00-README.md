@@ -2,7 +2,7 @@
 
 The [logical planner](../../../crates/brew-logical-planner/src/planner.rs) produces a bound plan. Mandatory correlation lowering precedes the [ordered passes](03-the-pass-pipeline.md). The [physical planner](../../../crates/brew-physical-planner/src/planner/physical_planner.rs) lowers the optimized plan for both execution backends.
 
-For an example, follow a projected scan from [column pruning](04-pushdown.md) through [input binding and filter placement](../31-physical-scan-filter-project.md) to [pipeline preparation](16-pipeline-program.md). For writes, see [Insert](../35-insert.md).
+For an example, follow a projected scan from [column pruning](04-pushdown.md) through [input binding and filter placement](../operators/31-physical-scan-filter-project.md) to [pipeline preparation](16-pipeline-program.md). For writes, see [Insert](../operators/35-insert.md).
 
 ## Reading map
 
@@ -32,4 +32,4 @@ Correctness-changing rewrites require proof. Exact statistics must apply to the 
 
 [Execution](../engine/00-README.md) covers scheduling and backend admission. [Storage](../storage/00-README.md) describes persisted statistics and relationships. The [compiler](../compiler/00-README.md), [statistics](../stats/00-README.md) and [graph](../graph/00-README.md) series preserve the earlier proposals.
 
-Use [dated measurements](../perf/README.md) for the evidence behind individual changes and [the current runner](../15-brewdb-bench.md#current-runner) to collect new results.
+Use [dated measurements](../perf/README.md) for the evidence behind individual changes and [the current runner](../bench/15-brewdb-bench.md#current-runner) to collect new results.

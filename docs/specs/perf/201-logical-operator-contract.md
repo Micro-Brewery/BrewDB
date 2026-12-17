@@ -4,7 +4,7 @@
 
 The former 26-variant logical Node enum is replaced by concrete types implementing LogicalOperator. Shared input and expression traversal, replacement, validation, output bindings and EXPLAIN consume that contract. Binder construction, semantic optimizer rules and backend handlers inspect concrete types. Typed contiguous pools retain u32 identities and source spans; replacement reuses freed slots. A plan clone copies pools, and temporary owned snapshots move their values back into pools. There is no permanent Box or Arc allocation for each stored node.
 
-An external test relation passes through the full optimizer and both ordinary and PostgreSQL-format EXPLAIN. Unknown relations retain opaque input layouts and filter boundaries; unproved cardinality, uniqueness and row identity do not become optimization evidence. Execution still requires a physical-planning/backend implementation. The maintained interface is documented in [the logical contract](../33-logical-operator-contract.md).
+An external test relation passes through the full optimizer and both ordinary and PostgreSQL-format EXPLAIN. Unknown relations retain opaque input layouts and filter boundaries; unproved cardinality, uniqueness and row identity do not become optimization evidence. Execution still requires a physical-planning/backend implementation. The maintained interface is documented in [the logical contract](../operators/33-logical-operator-contract.md).
 
 ## Reproduction and identities
 

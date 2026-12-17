@@ -1,6 +1,6 @@
 # The harness
 
-`docs/specs/14-brewdb-compat.md` says what the harness is for. This says what it is, measured at `995f0e8`, and what has to be added before the numbers in documents 01, 08 and 11 can be computed at all.
+`docs/specs/testing/14-brewdb-compat.md` says what the harness is for. This says what it is, measured at `995f0e8`, and what has to be added before the numbers in documents 01, 08 and 11 can be computed at all.
 
 ## 9.1 What exists
 
@@ -86,13 +86,13 @@ Section 1.7 puts the resource axis in this harness rather than only in the bench
 
 Every record already runs on both engines in a child process with a deadline and a memory cap. That child is where the numbers come from: wall clock around the statement, CPU seconds for the process, and peak resident set, on both sides, recorded per record. On Linux that is `getrusage` with `ru_maxrss` and `ru_utime` plus `ru_stime`, which the harness can read for a child it already waits on, so no profiler and no instrumentation inside either engine is involved.
 
-Three ratios come out, brewdb over DuckDB: time, CPU and peak memory. Each is a median of at least five runs with the interquartile range beside it, never a minimum, following the reporting rules in `docs/specs/15-brewdb-bench.md` section 15.1. The five runs only happen for records that are candidates, which is the ones that pass on both sides and are above the noise floor, so the cost of this is bounded by the interesting fraction of the corpus rather than by all of it.
+Three ratios come out, brewdb over DuckDB: time, CPU and peak memory. Each is a median of at least five runs with the interquartile range beside it, never a minimum, following the reporting rules in `docs/specs/bench/15-brewdb-bench.md` section 15.1. The five runs only happen for records that are candidates, which is the ones that pass on both sides and are above the noise floor, so the cost of this is bounded by the interesting fraction of the corpus rather than by all of it.
 
 The exclusions are written down rather than applied by feel. A record that fails on either side is not timed, because timing an error path measures the error path. A record under a few milliseconds on both engines is not timed, because process startup dominates and the ratio is noise. Setup records, `PRAGMA` and the error message cases, are not timed because they are not work.
 
 Two things make this worth more than a benchmark run. It is per record, so a regression names the file that regressed and therefore the feature that caused it, which is the same argument as the reducer and the pass bisector. And it runs on the corpus rather than on a chosen suite, so it covers the shapes nobody chose, which is where a feature that is fast on the benchmark and quadratic on the long tail shows up.
 
-The numbers go on the report page as their own block, per record, rolled up per feature and per milestone. `docs/specs/15-brewdb-bench.md` stays the place whole query suites against whole engines are run and is still where any number anybody quotes in public comes from. This is the early warning, not the benchmark.
+The numbers go on the report page as their own block, per record, rolled up per feature and per milestone. `docs/specs/bench/15-brewdb-bench.md` stays the place whole query suites against whole engines are run and is still where any number anybody quotes in public comes from. This is the early warning, not the benchmark.
 
 ## 9.7.1 Which corpus the ratios are measured over
 

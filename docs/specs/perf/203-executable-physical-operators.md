@@ -4,7 +4,7 @@
 
 PhysicalOperator previously described Scan/Filter/Project, while concrete-type preparation handlers constructed separate runtime operators. Query also owned the pipeline execution and worker-lease loop. R20A3 makes the existing physical types executable and moves the original dependency/driver loop into brew-pipeline::Executor. SourceBinding/StreamBinding pair the same operator Arc with fresh per-execution state, without another relation tree. Scan state uses a narrow provider cursor; native/catalog decoding, stripe selection and fused storage fast paths stay in the temporary native adapter. Filter/Project batch algorithms and the single Prepared/Step implementation move into brew-physical-plan. The preparation registry and separate runtime Filter/Project classes are removed. Legacy families use named adapters until R20B-R20E; compiled consumption of the common plan remains R22.
 
-The risks are preparation overhead, worker-state isolation, lost scan fast paths, instrumentation/state erasure, lease behavior and release code placement. Tests and measurements cover those boundaries. No new harness, thread pool, resource root or public PhysicalExpr hierarchy is introduced. [The maintained contract](../32-physical-operator-contract.md) describes the implemented scope.
+The risks are preparation overhead, worker-state isolation, lost scan fast paths, instrumentation/state erasure, lease behavior and release code placement. Tests and measurements cover those boundaries. No new harness, thread pool, resource root or public PhysicalExpr hierarchy is introduced. [The maintained contract](../operators/32-physical-operator-contract.md) describes the implemented scope.
 
 ## Reproduction and identities
 

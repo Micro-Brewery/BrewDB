@@ -45,7 +45,7 @@ cargo xtask bench tpch
 
 They use all 43 ClickBench queries and all 22 TPC-H SF10 queries. Compare target merge-base and final candidate release builds sequentially on the same machine, data and settings, preserving warmups and repetitions.
 
-Record revision and binary identities, resolved configuration, per-query medians and IQRs, regressions and failures. Keep raw results under `target/querybrew/`. A blocked suite is unmeasured, not passed. [Runner contract](../15-brewdb-bench.md#current-runner)
+Record revision and binary identities, resolved configuration, per-query medians and IQRs, regressions and failures. Keep raw results under `target/querybrew/`. A blocked suite is unmeasured, not passed. [Runner contract](../bench/15-brewdb-bench.md#current-runner)
 
 For a performance investigation, use querybrew's `perf.py doctor`, `record` and `report`, then verify with a separate benchmark run. Keep profiles and reports under target and write a dated investigation note under [perf](../perf/README.md).
 

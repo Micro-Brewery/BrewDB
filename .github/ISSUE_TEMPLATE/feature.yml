@@ -8,7 +8,7 @@ body:
       value: |
         If DuckDB already does it, the compatibility template is the right one, because the answer there is decided by the coverage tables rather than by a discussion.
 
-        The schedule in `docs/specs/17-milestones.md` is deliberately ordered so that the parts that could kill the project come first. A good feature request that lands in the wrong milestone still waits, so it is worth saying which milestone you think it belongs to and why.
+        The schedule in `docs/specs/history/17-milestones.md` is deliberately ordered so that the parts that could kill the project come first. A good feature request that lands in the wrong milestone still waits, so it is worth saying which milestone you think it belongs to and why.
   - type: textarea
     id: problem
     attributes:

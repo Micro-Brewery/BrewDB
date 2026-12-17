@@ -37,4 +37,4 @@ The vectorized query builder fixes the pipeline graph before `Query::run`. Runti
 
 A comparison pins only supported settings and retains the selected strategies in the metrics. Registry tests check reference precedence, bad pins and applicability. Compaction tests compare the selected rows across all registered alternatives. Timing evidence uses the same binary, workload and settings except for the intended control. [Registry tests](../../../crates/brew-common/tests/seam.rs), [compaction tests](../../../crates/brew-pipeline/tests/compact.rs), [measurement](13-measurement.md)
 
-The current querybrew runner compares explicitly configured systems. Automated seam sweeps, a Pareto command and an attribution ledger from the old roadmap remain unimplemented. [Runner integration](../15-brewdb-bench.md#current-runner)
+The current querybrew runner compares explicitly configured systems. Automated seam sweeps, a Pareto command and an attribution ledger from the old roadmap remain unimplemented. [Runner integration](../bench/15-brewdb-bench.md#current-runner)

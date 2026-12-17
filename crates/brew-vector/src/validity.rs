@@ -1,6 +1,6 @@
 //! Which values in a vector are not null.
 //!
-//! `docs/specs/07-execution.md` section 7.1: validity has three representations and the distinction is
+//! `docs/specs/history/07-execution.md` section 7.1: validity has three representations and the distinction is
 //! load-bearing. All valid is the absence of a mask and gets the fastest kernels. All invalid is a
 //! flag and short circuits entirely. Anything else is a bitmap.
 //!

@@ -4,11 +4,11 @@
 
 SQL passes through parsing, binding, mandatory correlation lowering, optimization and execution construction. `Database` also handles transaction state, settings, non-relational statements and result formatting. Syntax acceptance does not establish support for every bound or executable shape. [Database](../../../crates/brew-engine/src/embedding.rs), [parser](../../../crates/brew-parser/src/lib.rs)
 
-The selected dialect affects parsing, names and functions. Reproductions include dialect and session settings. Record the [grammar pin](../../../crates/brew-parser-duckdb/grammar/VENDOR) and [compatibility harness configuration](../14-brewdb-compat.md#current-harness-integration).
+The selected dialect affects parsing, names and functions. Reproductions include dialect and session settings. Record the [grammar pin](../../../crates/brew-parser-duckdb/grammar/VENDOR) and [compatibility harness configuration](../testing/14-brewdb-compat.md#current-harness-integration).
 
 ## 01.2 Binding
 
-[Binder::bind](../../../crates/brew-logical-planner/src/bind/statement.rs) accepts a `StatementContext` and a parsed statement. The context borrows a [binding environment](../../../crates/brew-logical-planner/src/bind/host.rs) and statement parameters. The binder resolves names, types, [overloads](../22-function-registry.md) and casts. It constructs [expressions](../../../crates/brew-logical-planner/src/bind/expr.rs) and [logical operators](../33-logical-operator-contract.md).
+[Binder::bind](../../../crates/brew-logical-planner/src/bind/statement.rs) accepts a `StatementContext` and a parsed statement. The context borrows a [binding environment](../../../crates/brew-logical-planner/src/bind/host.rs) and statement parameters. The binder resolves names, types, [overloads](../functions/22-function-registry.md) and casts. It constructs [expressions](../../../crates/brew-logical-planner/src/bind/expr.rs) and [logical operators](../operators/33-logical-operator-contract.md).
 
 A correlated subquery can introduce `DependentJoin`. Mandatory lowering must eliminate supported dependencies before execution. [Subquery lowering](05-subquery-unnesting.md)
 

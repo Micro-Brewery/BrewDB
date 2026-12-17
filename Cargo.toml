@@ -11,7 +11,7 @@ edition = "2024"
 # The floor was 1.85.0, which is only where edition 2024 starts, so it was never a support
 # commitment anybody made on purpose. 1.88.0 is the oldest toolchain that has the two things the
 # performance work needs. `#[target_feature(enable = ...)]` on a safe function landed in 1.86, and
-# without it the AVX-512 and `VBMI2` dispatch that docs/specs/07-execution.md section 7.3 still wants
+# without it the AVX-512 and `VBMI2` dispatch that docs/specs/history/07-execution.md section 7.3 still wants
 # cannot be written in brew-kernels at all, because that crate is `#![forbid(unsafe_code)]` and
 # before 1.86 the attribute only went on an `unsafe fn`. `core::hint::select_unpredictable` landed
 # in 1.88, and docs/specs/perf/57 is the note about a branch mispredict that cost 6 percent of q01's
@@ -101,7 +101,7 @@ unused_qualifications = "warn"
 
 [workspace.lints.clippy]
 # The buffer manager, the encoding kernels and the FFI boundary are where our unsafe lives, and
-# docs/specs/16-testing.md section 16.7 requires every block of it to carry the invariant that makes it
+# docs/specs/testing/16-testing.md section 16.7 requires every block of it to carry the invariant that makes it
 # sound. The lint is what turns that requirement into a build failure rather than a habit.
 undocumented_unsafe_blocks = "warn"
 doc_markdown = "allow"

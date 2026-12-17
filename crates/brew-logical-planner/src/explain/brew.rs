@@ -2,7 +2,7 @@
 //!
 //! The logical plan with an estimate beside each operator, the pipeline each operator runs in, the
 //! edges between those pipelines, and what is running at every seam. That is what
-//! `docs/specs/09-optimizer.md` section 9.5 asks of `EXPLAIN` at this milestone. The physical plan is the
+//! `docs/specs/history/09-optimizer.md` section 9.5 asks of `EXPLAIN` at this milestone. The physical plan is the
 //! other half and it waits for there to be a physical plan: today the executor is built straight
 //! off the logical one by `crates/brew-exec/src/build.rs`, so a physical section would be the same
 //! tree with different words on it.
@@ -46,7 +46,7 @@
 //!
 //! # This output is not a compatibility surface
 //!
-//! `docs/specs/12-duckdb-compat.md` section 12.5 excludes `EXPLAIN` text from the guarantee, and section
+//! `docs/specs/history/12-duckdb-compat.md` section 12.5 excludes `EXPLAIN` text from the guarantee, and section
 //! 9.5 says why: matching DuckDB's explain text would pin our optimizer to their operator
 //! vocabulary, and their vocabulary is a physical one with a `HASH_JOIN` in it. So the shape is
 //! DuckDB's, two `VARCHAR` columns called `explain_key` and `explain_value`, because that is what a
