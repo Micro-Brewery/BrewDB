@@ -78,14 +78,12 @@ use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
 
 use crate::join::siblings::{Children, Siblings, Walk};
 use crate::query::Query;
-use crate::scan::source::{
-    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, ScannerCursor,
-    Series, Summary,
-};
+use crate::scan::aggregate::{Frequencies, ProjectionDistinct, Summary};
 use crate::scan::system::Metadata;
 use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_physical_planner::operators::Buffered;
 use brew_physical_planner::operators::join::sideways::{self, Exact, Keyed, Sideways, Stored};
+use brew_physical_planner::operators::table_scan::Filters;
 use brew_physical_planner::operators::top_n::cutoff::{self, Cutoff};
 use brew_physical_planner::operators::{
     common::BinaryStates,

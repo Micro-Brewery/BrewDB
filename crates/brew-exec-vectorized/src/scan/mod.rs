@@ -1,4 +1,4 @@
-//! Storage cursors and system table scans for the vectorized driver.
+//! Stored aggregate sources and system table scans for the vectorized driver.
 
-pub(crate) mod source;
+pub(crate) mod aggregate;
 pub(crate) mod system;

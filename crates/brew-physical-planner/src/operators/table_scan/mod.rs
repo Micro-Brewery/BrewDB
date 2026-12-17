@@ -1,10 +1,13 @@
 //! Unified physical table scan covering both catalog tables and abstract [`TableScanner`]s.
 
 mod arguments;
+mod prepare;
+mod source;
+pub use source::{Filters, Handout, position};
 pub(crate) mod chunks;
 pub use arguments::TableFunction;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+
+use std::sync::Arc;
 
 mod predicate;
 use brew_common::{Error, LogicalType, Result};
@@ -12,9 +15,7 @@ use brew_expr::{BoundSchema, ColumnBinding, ExprRef};
 use brew_logical_planner::{self as logical, NodeRef, Plan, Slice};
 use brew_storage::TableResolver;
 use brew_storage::engine::TableStorage;
-use brew_storage::table_scanner::{
-    LocalScanCursor, ScanHints, ScanRequest, ScanStatus, TableScanner,
-};
+use brew_storage::table_scanner::{ScanRequest, TableScanner};
 pub use predicate::ScanPredicate;
 
 use crate::{
@@ -191,7 +192,7 @@ impl PhysicalOperator for TableScan {
     ) -> Result<OperatorStates<'a>> {
         match &self.source {
             TableScanSource::Scanner(source) => {
-                let cursor = ScannerCursor::new(Arc::clone(source), self.output.types())?;
+                let cursor = source::ScannerCursor::standalone(Arc::clone(source), &self)?;
                 Ok(OperatorStates::source(self.prepare_source_state(Box::new(cursor))))
             }
             TableScanSource::Catalog { .. }
@@ -395,66 +396,5 @@ impl brew_pipeline::GlobalSourceState for ScanState<'_> {
     }
     fn weight(&self) -> usize {
         self.cursor.weight()
-    }
-}
-
-/// Thin [`ScanCursor`] adapter driving any storage-level [`TableScanner`] through [`ScanState`].
-#[derive(Debug)]
-struct ScannerCursor {
-    source: Arc<dyn TableScanner>,
-    types: Vec<LogicalType>,
-    next: AtomicU64,
-    workers: usize,
-    cursors: Vec<Mutex<Option<Box<dyn LocalScanCursor>>>>,
-}
-
-impl ScannerCursor {
-    fn new(source: Arc<dyn TableScanner>, types: Vec<LogicalType>) -> Result<Self> {
-        let plan = source.prepare(&ScanHints::default())?;
-        let workers = plan.max_threads.max(1);
-        let cursors = (0..workers).map(|_| Mutex::new(None)).collect();
-        Ok(Self { source, types, next: AtomicU64::new(0), workers, cursors })
-    }
-}
-
-impl ScanCursor for ScannerCursor {
-    fn morsel(&self) -> Option<brew_pipeline::Morsel> {
-        let at = self.next.fetch_add(1, Ordering::Relaxed);
-        (at < self.workers as u64).then(|| brew_pipeline::Morsel::new(at, at, at + 1))
-    }
-
-    fn morsels(&self, _threads: usize, _weight: usize) -> Option<usize> {
-        Some(self.workers)
-    }
-
-    fn read(
-        &self,
-        morsel: &mut brew_pipeline::Morsel,
-        out: &mut brew_vector::Chunk,
-    ) -> Result<brew_pipeline::Progress> {
-        let slot = usize::try_from(morsel.index()).unwrap_or(0);
-        let Some(mutex) = self.cursors.get(slot) else {
-            return Ok(brew_pipeline::Progress::Done);
-        };
-        let mut guard = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(self.source.init_local()?);
-        }
-        let Some(cursor) = guard.as_mut() else {
-            return Ok(brew_pipeline::Progress::Done);
-        };
-        match cursor.next_chunk(out)? {
-            ScanStatus::HaveMore | ScanStatus::Blocked => Ok(brew_pipeline::Progress::More),
-            ScanStatus::Finished => {
-                *guard = None;
-                *out = brew_vector::Chunk::empty(&self.types);
-                morsel.advance(1);
-                Ok(brew_pipeline::Progress::Done)
-            }
-        }
-    }
-
-    fn weight(&self) -> usize {
-        1
     }
 }

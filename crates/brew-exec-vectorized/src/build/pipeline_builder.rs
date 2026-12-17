@@ -592,7 +592,7 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role = match table_scan::try_prepare(self, operator, counters.clone())? {
+        let role = match table_scan::try_prepare(self, operator, &context, counters.clone())? {
             Some(state) => state,
             None => operator.node.clone().prepare_state_for_query(
                 &context,
