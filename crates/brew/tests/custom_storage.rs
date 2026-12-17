@@ -699,3 +699,39 @@ fn autocommit_reads_and_external_writers_use_distinct_transaction_ids() {
     assert!(!ids.contains(&0));
     assert_eq!(ids.len(), reads.len() + writes.len());
 }
+
+#[test]
+fn prepared_results_keep_their_rows_and_metrics_across_backend_changes() {
+    let (db, table) = destination(None);
+    let connection = db.connect();
+    let statement = connection.prepare("SELECT sum(id) AS total FROM dst").unwrap();
+    let mut results = Vec::new();
+    for (index, engine) in ["vectorized", "compiled", "vectorized"].into_iter().enumerate() {
+        db.execute("INSERT INTO dst VALUES (1)").unwrap();
+        db.execute(&format!("SET engine = '{engine}'")).unwrap();
+        let result = statement.execute(&[]).unwrap();
+        assert_eq!(result.names(), &["total"]);
+        assert_eq!(result.types(), &[LogicalType::HugeInt]);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), index + 1);
+        let metrics = result.metrics().unwrap();
+        assert_eq!(metrics.codegen.tier.is_some(), engine == "compiled");
+        let timing = &metrics.timing;
+        assert_eq!(timing.parse_ns, 0);
+        assert_eq!(
+            timing.total_ns,
+            timing.bind_ns + timing.optimize_ns + timing.physical_ns + timing.execute_ns
+        );
+        if engine == "compiled" {
+            assert_eq!(timing.physical_ns, timing.codegen_ns);
+        } else {
+            assert_eq!(timing.codegen_ns, 0);
+        }
+        results.push(result);
+    }
+    assert!(db.refusals().is_empty());
+    let mut ids = std::collections::HashSet::new();
+    for (result, total) in results.iter().zip(1..=3) {
+        assert_eq!(result.value_at(0, 0), Value::HugeInt(total));
+        assert!(ids.insert(result.metrics().unwrap().query.query_id.unwrap()));
+    }
+}

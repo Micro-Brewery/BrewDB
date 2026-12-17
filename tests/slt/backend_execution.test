@@ -1,0 +1,44 @@
+# name: slt/backend_execution.test
+# description: A prepared result sees the current rows after a backend change or a refused plan
+# group: [execution]
+
+statement ok
+CREATE TABLE readings (v INTEGER);
+
+statement ok
+INSERT INTO readings VALUES (1), (2);
+
+statement ok
+SET engine = 'vectorized';
+
+statement ok
+PREPARE totals AS SELECT sum(v) FROM readings WHERE v > ?;
+
+query I
+EXECUTE totals(0);
+----
+3
+
+statement ok
+INSERT INTO readings VALUES (3);
+
+statement ok
+SET engine = 'compiled';
+
+query I
+EXECUTE totals(1);
+----
+5
+
+query II
+SELECT row_number() OVER (), total FROM (SELECT sum(v) AS total FROM readings) q;
+----
+1	6
+
+statement ok
+SET engine = 'vectorized';
+
+query I
+EXECUTE totals(3);
+----
+NULL

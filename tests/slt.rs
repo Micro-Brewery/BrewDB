@@ -61,8 +61,8 @@ fn every_file_in_the_committed_corpus_passes_body() {
     assert_eq!(summary.skipped.total(), 0, "nothing here should need a directive we do not have");
     // A corpus that silently stopped being read would pass every assertion above it, so the count
     // is pinned. Raise it when a file is added, which is the point at which somebody is looking.
-    assert_eq!(summary.files, 63, "the corpus gained or lost a file");
-    assert_eq!(summary.passed, 1399, "the corpus gained or lost a record");
+    assert_eq!(summary.files, 64, "the corpus gained or lost a file");
+    assert_eq!(summary.passed, 1410, "the corpus gained or lost a record");
 }
 
 /// The same corpus with every optimizer pass turned off, which has to answer the same.
