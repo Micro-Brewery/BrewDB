@@ -7,9 +7,14 @@
 //! the errors and the rows each connection sees.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use brew::{Connection, Database};
+use brew_catalog::QualifiedName;
 use brew_common::Value;
+use brew_storage::memory_engine::MemoryTableStorage;
 
 const SETUP: &[&str] = &[
     "CREATE TABLE t (id BIGINT PRIMARY KEY, f0 VARCHAR, n BIGINT, i INTEGER NOT NULL, d DOUBLE)",
@@ -275,6 +280,76 @@ fn a_write_by_key_inside_a_transaction_does_what_the_plan_does() {
 fn a_delete_by_key_does_what_the_plan_does() {
     let pair = Pair::new(Database::new(), Database::new());
     deleted_rows(&pair);
+}
+
+#[test]
+fn a_first_delete_by_key_can_retry_after_the_holder_finishes() {
+    for (sql, plan) in
+        [(DELETE, "DeleteOne t(id)"), ("DELETE FROM t WHERE id = ? AND true", "PIPELINE")]
+    {
+        let Side { db, a, b } = Side::new(Database::new());
+        // Each snapshot pins every storage in the catalog. An unrelated table lets us see
+        // when the DELETE has taken its snapshot without reading anything on b beforehand.
+        let probe = Arc::new(MemoryTableStorage::new(vec![brew::Field::new(
+            "x",
+            brew::LogicalType::Integer,
+        )]));
+        db.register_table_storage(QualifiedName::new("memory", "main", "probe"), probe.clone())
+            .unwrap();
+        b.execute("SET lock_timeout = '10s'").unwrap();
+        let delete = b.prepare(sql).unwrap();
+        assert_eq!(delete.explain(), plan);
+        for (release, expected) in [("ROLLBACK", "v400"), ("COMMIT", "held")] {
+            a.execute("BEGIN").unwrap();
+            a.execute("UPDATE t SET f0 = 'held' WHERE id IN (400, 401)").unwrap();
+            b.execute("BEGIN").unwrap();
+            let pins = Arc::strong_count(&probe);
+            let result = thread::scope(|scope| {
+                let waiter = scope.spawn(|| delete.execute(&[Value::BigInt(400)]));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Arc::strong_count(&probe) == pins
+                    && !waiter.is_finished()
+                    && Instant::now() < deadline
+                {
+                    thread::yield_now();
+                }
+                let pinned = Arc::strong_count(&probe) > pins && !waiter.is_finished();
+                a.execute(release).unwrap();
+                let result = waiter.join().unwrap();
+                assert!(pinned, "{sql} did not pin a snapshot before {release}: {result:?}");
+                result.unwrap()
+            });
+            assert_eq!(result.changes(), Some(1));
+            assert_eq!(b.value("SELECT count(*) FROM t WHERE id = 400").unwrap(), Value::BigInt(0));
+            // Seeing the holder's second change proves that the first statement took a
+            // fresh snapshot after COMMIT, rather than deleting against the original one.
+            assert_eq!(
+                b.value("SELECT f0 FROM t WHERE id = 401").unwrap(),
+                text(if release == "COMMIT" { "held" } else { "v401" })
+            );
+            assert_eq!(a.value("SELECT f0 FROM t WHERE id = 400").unwrap(), text(expected));
+            b.execute("ROLLBACK").unwrap();
+            assert_eq!(b.value("SELECT f0 FROM t WHERE id = 400").unwrap(), text(expected));
+        }
+    }
+}
+
+#[test]
+fn a_delete_by_key_cannot_retry_past_an_already_observed_snapshot() {
+    for sql in [DELETE, "DELETE FROM t WHERE id = ? AND true"] {
+        let Side { a, b, .. } = Side::new(Database::new());
+        b.execute("SET lock_timeout = '10s'").unwrap();
+        let delete = b.prepare(sql).unwrap();
+        b.execute("BEGIN").unwrap();
+        let read = "SELECT f0 FROM t WHERE id = 400";
+        assert_eq!(b.value(read).unwrap(), text("v400"));
+        a.execute("UPDATE t SET f0 = 'committed' WHERE id = 400").unwrap();
+        let error = delete.execute(&[Value::BigInt(400)]).unwrap_err();
+        assert!(error.to_string().contains("Conflict on tuple deletion!"), "{sql}: {error}");
+        assert_eq!(b.transaction(), brew::Transaction::Aborted);
+        b.execute("ROLLBACK").unwrap();
+        assert_eq!(b.value(read).unwrap(), text("committed"));
+    }
 }
 
 #[test]
