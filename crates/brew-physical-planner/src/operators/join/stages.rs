@@ -42,6 +42,11 @@ impl std::fmt::Debug for JoinFilters<'_, '_> {
 }
 
 impl crate::Join {
+    pub(super) fn marks_build(&self) -> bool {
+        self.build == logical::BuildSide::Left
+            && matches!(self.kind, JoinKind::Semi | JoinKind::Anti)
+    }
+
     /// Prepare the build sink before binding scans on the driving side.
     #[must_use]
     pub fn prepare_build<'q>(&self, memory: &Memory) -> JoinBuild<'q> {
@@ -80,7 +85,7 @@ impl crate::Join {
         let marker = mark_binding(plan, logical_inputs[1], kind);
         let sideways = built.filter;
         let gathered = built.chunks;
-        let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
+        let marking = self.marks_build();
         let kind = if swapped && !marking {
             kind.mirrored().ok_or_else(|| {
                 Error::internal(format!(
@@ -95,7 +100,7 @@ impl crate::Join {
         let zone = ctx.session.session_time_zone();
         let preserve_columns = dependencies.preserve_columns();
         let read_above = || {
-            if preserve_columns {
+            if kind != JoinKind::Inner || preserve_columns {
                 return None;
             }
             brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent)
@@ -121,29 +126,6 @@ impl crate::Join {
             sideways.keying(Keyed::new(plan, key, held_schema.clone(), zone));
             sideways.about(binding);
         };
-        if marking {
-            let made =
-                Marking::new(plan, driving, &side, kind, conditions, resources.cancel, memory);
-            let Some((mark, out)) = made else {
-                return Err(Error::internal(format!(
-                    "a {} join was given a build side no lookup can answer it from",
-                    kind.keyword()
-                )));
-            };
-            let mark = mark.in_session(ctx.session).with_sideways(Arc::clone(&sideways));
-            let mark = match read_above() {
-                Some(read) => {
-                    let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
-                    mark.read_above(flags)
-                }
-                None => mark,
-            };
-            arm(mark.sideways());
-            let schema = mark.schema().clone();
-            let counters = watch("Mark");
-            let mark = mark.watched(Arc::clone(&counters));
-            return Ok((OperatorStates::breaker(Arc::new(mark), Arc::new(out)), schema, counters));
-        }
         if let Some(pad) =
             Padding::new(plan, driving, &side, kind, conditions, resources.cancel, memory)
         {
@@ -183,6 +165,20 @@ impl crate::Join {
         } else {
             Probe::new(plan, driving, &side, kind, conditions, resources.cancel, memory)
         };
+        if marking {
+            let Some((mark, out)) = probe.and_then(|probe| Marking::new(probe, memory)) else {
+                return Err(Error::internal(format!(
+                    "a {} join was given a build side no lookup can answer it from",
+                    kind.keyword()
+                )));
+            };
+            let mark = mark.in_session(ctx.session).with_sideways(Arc::clone(&sideways));
+            arm(mark.sideways());
+            let schema = mark.schema().clone();
+            let counters = watch("Mark");
+            let mark = mark.watched(Arc::clone(&counters));
+            return Ok((OperatorStates::breaker(Arc::new(mark), Arc::new(out)), schema, counters));
+        }
         if let Some(probe) = probe {
             let probe = probe.in_session(ctx.session).with_sideways(Arc::clone(&sideways));
             arm(probe.sideways());

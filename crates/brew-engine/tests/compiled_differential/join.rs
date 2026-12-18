@@ -179,6 +179,165 @@ fn nested_hash_join_preserves_both_ports_after_a_physical_build_swap() -> Result
 }
 
 #[test]
+fn semi_anti_rebind_both_sides_and_keep_only_subject_rows() -> Result<()> {
+    use brew_physical_planner::{BuildSide, Join, PhysicalPlan};
+
+    let mut db = tables()?;
+    for table in ["l", "r"] {
+        let name = QualifiedName::new("memory", "main", table);
+        db.row_storage_mut(&name).unwrap().rows_mut().append_rows(&[
+            vec![Value::Null, Value::Integer(40)],
+            vec![Value::Integer(1), Value::Integer(50)],
+        ])?;
+    }
+    let db = &db;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = &brew_common::seam::Settings::new();
+    for (filter, expected) in [
+        ("", &[20, 50][..]),
+        ("Filter (#2.0::INTEGER > 9::INTEGER)::BOOLEAN\n      ", &[10, 20, 50]),
+    ] {
+        let plan = Plan::parse(&format!(
+            concat!(
+                "Project #3 [#0.1::INTEGER AS v]\n",
+                "  Join ANTI on=[(#2.0::INTEGER = #0.0::INTEGER)::BOOLEAN, (#0.1::INTEGER < #2.1::INTEGER)::BOOLEAN] build=left\n",
+                "    Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+                "      TableScan memory.main.l AS a #0 [id::INTEGER, v::INTEGER]\n",
+                "      TableScan memory.main.r AS b #1 [id::INTEGER, v::INTEGER]\n",
+                "    {}TableScan memory.main.l AS c #2 [id::INTEGER, v::INTEGER]"
+            ),
+            filter
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        for op in &mut ops {
+            if let Some(join) = op.node.downcast_ref::<Join>() {
+                let mut swapped = join.clone();
+                swapped.build =
+                    if join.build == BuildSide::Left { BuildSide::Right } else { BuildSide::Left };
+                op.node = std::sync::Arc::new(swapped);
+            }
+        }
+        ops[3].logical = ops[0].logical;
+        let changed = PhysicalPlan::new(ops, &plan)?;
+        let check = |chunks: &[Chunk]| {
+            let mut result = rows(chunks);
+            result.sort_by_key(|row| row[0].as_i64());
+            assert_eq!(
+                result,
+                expected.iter().map(|&v| vec![Value::Integer(v)]).collect::<Vec<_>>()
+            );
+        };
+        for physical in [&original, &changed, &original] {
+            let report = brew_common::metrics::Report::new();
+            let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, seams, &report);
+            let query = brew_exec_vectorized::build_physical(&plan, physical, ctx)?;
+            assert_eq!(query.pipelines(), 4);
+            check(&query.collect(execution.cancel, execution.budget.pool)?);
+            let host = brew_physical_planner::scan_driver(&plan, &db).with_physical_plan(physical);
+            for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
+                let options = Options { tier, ..Options::default() };
+                let compiled =
+                    compile_physical(physical, &plan, Some(&host), execution.cancel, options)
+                        .expect("compile nested semi and anti joins");
+                let result = compiled.run(Under { execution, seams, host: &host })?;
+                if tier != Tier::Interp {
+                    assert!(
+                        result.report.native > 0 && result.report.fallbacks.is_empty(),
+                        "{}",
+                        result.report
+                    );
+                }
+                check(&result.chunks);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn semi_anti_report_the_physical_build_error_before_the_probe_error() -> Result<()> {
+    use brew_physical_planner::{BuildSide, Join, PhysicalPlan};
+
+    let db = &tables()?;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = &brew_common::seam::Settings::new();
+    for kind in ["SEMI", "ANTI"] {
+        let plan = Plan::parse(&format!(
+            concat!(
+                "Join {} on=[(#2.0::INTEGER = #3.0::INTEGER)::BOOLEAN] build=right\n",
+                "  Project #2 [\"+\"(#0.0::INTEGER, 2147483647::INTEGER)::INTEGER AS x]\n",
+                "    TableScan memory.main.l AS a #0 [id::INTEGER, v::INTEGER]\n",
+                "  Project #3 [\"//\"(#1.0::INTEGER, 0::INTEGER)::INTEGER AS x]\n",
+                "    TableScan memory.main.r AS b #1 [id::INTEGER, v::INTEGER]"
+            ),
+            kind
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        let root = ops.last_mut().unwrap();
+        let mut join = root.node.downcast_ref::<Join>().unwrap().clone();
+        join.build = BuildSide::Left;
+        root.node = std::sync::Arc::new(join);
+        let swapped = PhysicalPlan::new(ops, &plan)?;
+        for (physical, expected) in
+            [(&original, ErrorCode::InvalidInput), (&swapped, ErrorCode::OutOfRange)]
+        {
+            let report = brew_common::metrics::Report::new();
+            let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, seams, &report);
+            let error = brew_exec_vectorized::build_physical(&plan, physical, ctx)?
+                .collect(execution.cancel, execution.budget.pool)
+                .unwrap_err();
+            assert_eq!(error.code(), expected, "{error}");
+            let host = brew_physical_planner::scan_driver(&plan, &db).with_physical_plan(physical);
+            for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
+                let options = Options { tier, ..Options::default() };
+                let compiled =
+                    compile_physical(physical, &plan, Some(&host), execution.cancel, options)
+                        .expect("compile both failing projections");
+                let other = compiled
+                    .run(Under { execution, seams, host: &host })
+                    .expect_err("the build expression fails");
+                assert_eq!(other.code(), expected, "{other}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn marking_above_a_range_semi_join_uses_legacy_binding_and_declines_compilation() -> Result<()> {
+    let db = &tables()?;
+    let plan = Plan::parse(concat!(
+        "Join ANTI on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN] build=left\n",
+        "  Join SEMI on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN] build=right\n",
+        "    TableScan memory.main.l AS a #0 [id::INTEGER, v::INTEGER]\n",
+        "    TableScan memory.main.r AS b #1 [id::INTEGER, v::INTEGER]\n",
+        "  TableScan memory.main.r AS c #2 [id::INTEGER, v::INTEGER]"
+    ))?;
+    let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+    assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none());
+    let chunks = brew_exec_vectorized::build(&plan, &db)?.collect(&Cancel::new(), &Pool::new(1))?;
+    assert_eq!(rows(&chunks), [vec![Value::Integer(3), Value::Integer(30)]]);
+    let host = brew_physical_planner::scan_driver(&plan, &db).with_physical_plan(&physical);
+    let refusal =
+        compile_physical(&physical, &plan, Some(&host), &Cancel::new(), Options::default())
+            .expect_err("a range join has no hash key");
+    assert_eq!(refusal.what, "Join");
+    Ok(())
+}
+
+#[test]
 fn a_rewritten_join_keeps_the_build_column_it_now_reads_below() -> Result<()> {
     let db = &tables()?;
     let mut plan = Plan::parse(concat!(

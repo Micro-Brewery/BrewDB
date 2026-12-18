@@ -2162,32 +2162,17 @@ pub(crate) struct Marks {
 }
 
 impl<'a> Marking<'a> {
-    /// The marking join for this join, or nothing when this is not one a lookup answers.
-    ///
-    /// `left` is the schema of the side whose rows arrive here and `right` is the side the
-    /// pipeline before this one gathered, exactly as [`Probe::new`] takes them. Unlike there,
-    /// `kind` is the plan's own: turning a semi join around does not make it another kind, it
-    /// makes it the same kind answered from the other end, which is why no new
-    /// [`JoinKind`] had to be invented for this.
-    pub(crate) fn new(
-        plan: &'a Plan,
-        left: &BoundSchema,
-        right: &Gathered<'_>,
-        kind: JoinKind,
-        conditions: &[ExprRef],
-        cancel: &Cancel,
-        memory: &Memory,
-    ) -> Option<(Self, Buffered)> {
-        if !matches!(kind, JoinKind::Semi | JoinKind::Anti) || !right.swapped {
+    /// A swapped semi or anti probe records matches on the gathered subject.
+    pub(super) fn new(probe: Probe<'a>, memory: &Memory) -> Option<(Self, Buffered)> {
+        if !matches!(probe.kind, JoinKind::Semi | JoinKind::Anti) || !probe.swapped {
             return None;
         }
-        let probe = Probe::new(plan, left, right, kind, conditions, cancel, memory)?;
         let spread =
-            Spread::of(plan, &probe.equalities.residual, &probe.combined, probe.left_width);
+            Spread::of(probe.plan, &probe.equalities.residual, &probe.combined, probe.left_width);
         let out = Buffered::new();
         let marking = Self {
+            schema: probe.right_schema.clone(),
             probe,
-            schema: right.schema.clone(),
             marked: Mutex::new(Vec::new()),
             spread,
             extents: OnceLock::new(),
@@ -2214,12 +2199,6 @@ impl<'a> Marking<'a> {
     #[must_use]
     pub(crate) fn with_sideways(mut self, sideways: Arc<Sideways<'a>>) -> Self {
         self.probe = self.probe.with_sideways(sideways);
-        self
-    }
-
-    #[must_use]
-    pub(crate) fn read_above(mut self, read: Vec<bool>) -> Self {
-        self.probe = self.probe.read_above(read);
         self
     }
 
@@ -4433,7 +4412,7 @@ mod tests {
         };
         let memory = Memory::unlimited();
         let kept = subject(subject_rows, &memory);
-        let (mark, out) = Marking::new(
+        let (mark, out) = Probe::new(
             &plan,
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
@@ -4442,6 +4421,7 @@ mod tests {
             &Cancel::new(),
             &memory,
         )
+        .and_then(|probe| Marking::new(probe, &memory))
         .expect("one equality is enough to mark on");
         for rows in driving {
             let mut local = mark.local();
@@ -4558,7 +4538,7 @@ mod tests {
         keep.sink(&pair_chunk(&[(7, 1), (7, 9), (8, 1)]), &mut local).expect("the gathered rows");
         keep.combine(local).expect("the one instance");
         keep.finalize(&brew_pipeline::Lease::alone()).expect("the chunks");
-        let (mark, out) = Marking::new(
+        let (mark, out) = Probe::new(
             &plan,
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
@@ -4567,6 +4547,7 @@ mod tests {
             &Cancel::new(),
             &memory,
         )
+        .and_then(|probe| Marking::new(probe, &memory))
         .expect("an equality beside a residual is still a lookup");
         let mut instance = mark.local();
         // Key 7 finds both subject rows and the residual keeps the one whose `g` is under 5. Key
@@ -4594,7 +4575,7 @@ mod tests {
             };
             let memory = Memory::unlimited();
             let kept = subject(&[Some(1)], &memory);
-            let (mark, _out) = Marking::new(
+            let (mark, _out) = Probe::new(
                 &plan,
                 &left,
                 &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
@@ -4603,6 +4584,7 @@ mod tests {
                 &Cancel::new(),
                 &memory,
             )
+            .and_then(|probe| Marking::new(probe, &memory))
             .expect("one equality is enough to mark on");
             assert!(!mark.sideways().is_empty(), "a {} join has a key to offer", kind.keyword());
         }
@@ -4625,7 +4607,7 @@ mod tests {
         let memory = Memory::unlimited();
         for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Single, JoinKind::Mark] {
             let kept = subject(&[Some(1)], &memory);
-            let made = Marking::new(
+            let made = Probe::new(
                 &plan,
                 &left,
                 &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
@@ -4633,7 +4615,8 @@ mod tests {
                 &conditions,
                 &Cancel::new(),
                 &memory,
-            );
+            )
+            .and_then(|probe| Marking::new(probe, &memory));
             assert!(made.is_none(), "a {} join is not a marking join", kind.keyword());
         }
     }

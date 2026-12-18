@@ -96,7 +96,8 @@ impl PhysicalPlan {
         self.topology(allow_terminal, None)
     }
 
-    /// Resolve ordinary inner probes against the statement's expression owner.
+    /// Resolve ordinary hash probes against the statement's expression owner.
+    /// A binder using sibling walks must rule them out before installing this graph.
     /// Keep their key splits even when a different node requires legacy binding.
     ///
     /// # Errors
@@ -139,16 +140,16 @@ impl PhysicalPlan {
                     let probe = if let Some(join) = operator.downcast_ref::<crate::Join>() {
                         let Some((plan, facts)) = &mut joins else { return Ok(None) };
                         let schema = |port: usize| self.operators()[join.inputs[port]].output();
-                        if !facts[at].plan_inner_probe(
+                        let Some(role) = facts[at].plan_probe(
                             plan,
                             node,
                             join,
                             schema(build),
                             schema(probe_port),
-                        ) {
+                        ) else {
                             return Ok(None);
-                        }
-                        ExecutionCapabilities::STREAM
+                        };
+                        role
                     } else if operator.downcast_ref::<crate::CrossProduct>().is_some() {
                         ExecutionCapabilities::STREAM
                     } else if operator.downcast_ref::<crate::SetOp>().is_some() {
