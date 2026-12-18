@@ -120,7 +120,7 @@ pub(super) fn stored_host_groups(
     let table =
         catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(column) = table.column_index(&field.name) else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     let Some(entries) = table_rows.host_groups(column, minimum)? else { return Ok(None) };
     let mut records = Vec::with_capacity(entries.len());
     for entry in entries {
@@ -181,7 +181,7 @@ pub(super) fn stored_value_frequencies(
     if table.schema().get(column).map(|stored| &stored.ty) != Some(plan.expr_type(*group)) {
         return Ok(None);
     }
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let mut counts = prefix.entries.iter().map(|(_, count)| *count).collect::<Vec<_>>();
     if counts.len() < top {
@@ -250,7 +250,7 @@ pub(super) fn stored_pair_frequencies(
         catalog.resolve_table(plan.string(database), plan.string(schema), plan.string(table))?;
     let Some(first_column) = table.column_index(&first_field.name) else { return Ok(None) };
     let Some(second_column) = table.column_index(&second_field.name) else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     if let Some(entries) = table_rows.top_pair_frequencies(first_column, second_column, top)? {
         return Ok(Some(entries));
     }
@@ -456,8 +456,8 @@ pub(super) fn stored_coded_counts(
             && binding.table == index
             && plan.expr_type(key) == &LogicalType::Varchar
             && let Some(&column) = stored.get(binding.column as usize)
-            && let Some(codes) = table
-                .row_access()
+            && let Some(codes) = catalog
+                .row_access(table)
                 .and_then(|r| r.frequency_codes(column).transpose())
                 .transpose()?
         {
@@ -466,7 +466,7 @@ pub(super) fn stored_coded_counts(
         }
     }
     let Some((binding, column, codes)) = found else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     if prefix.entries.len() != codes.entries.len() {
         return Ok(None);
@@ -562,8 +562,8 @@ pub(super) fn stored_coded_counts(
         _ => None,
     };
     let Some((other, ty, first)) = signed else { return Ok(None) };
-    let Some(found) = table
-        .row_access()
+    let Some(found) = catalog
+        .row_access(table)
         .and_then(|r| r.coded_rows(column, other, &wanted).transpose())
         .transpose()?
     else {
@@ -683,7 +683,7 @@ impl<'a> Anchored<'a> {
             let Some(column) = table.column_index(&field.name) else { return Ok(None) };
             stored.push(column);
         }
-        let Some(rows) = table.row_access() else { return Ok(None) };
+        let Some(rows) = catalog.row_access(table) else { return Ok(None) };
         let mut anchored = None;
         for &key in keys {
             if let Some(&ColumnExpr { binding: column }) = plan.expr_as::<ColumnExpr>(key)

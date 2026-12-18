@@ -24,9 +24,7 @@ brew-system-tables.workspace = true
 brew-vector.workspace = true
 
 [dev-dependencies]
-brew-storage-file.workspace = true
 brew-catalog.workspace = true
-brew-formats.workspace = true
 brew-storage-cask.workspace = true
 
 [lints]

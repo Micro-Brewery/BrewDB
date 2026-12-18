@@ -175,7 +175,7 @@ fn certain_filter(
     let Some(column) = stored_column(plan, table, index, columns, binding) else {
         return Ok(None);
     };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     let Some(prefix) = table_rows.frequency_prefix(column)? else { return Ok(None) };
     let (entries, omitted_max) = (prefix.entries, prefix.omitted_max);
     let rows = table_rows.len() as u64;
@@ -231,13 +231,13 @@ pub fn count_scan_bound(
 /// `None` means go and count them.
 fn known_rows(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> Result<Option<u64>> {
     if let Some((table, _, _)) = whole_table(plan, catalog, node)? {
-        return Ok(table.row_access().map(|r| r.len() as u64));
+        return Ok(catalog.row_access(table).map(|r| r.len() as u64));
     }
     if let Some(filter) = certain_filter(plan, catalog, node)? {
         return Ok(filter.rows());
     }
     let Some((table, _, column)) = grouped_column(plan, catalog, node)? else { return Ok(None) };
-    let Some(table_rows) = table.row_access() else { return Ok(None) };
+    let Some(table_rows) = catalog.row_access(table) else { return Ok(None) };
     let Some(distinct) = table_rows.distinct_values(column)? else { return Ok(None) };
     // A grouping puts every null in a group of its own and a distinct count does not count it, so a
     // column with a null in it has one group more than it has distinct values. Both numbers are
@@ -275,7 +275,7 @@ pub(super) fn stored_summary(
         return Ok(None);
     }
     let below = whole_table(plan, catalog, input)?;
-    let access = below.and_then(|(table, _, _)| table.row_access());
+    let access = below.and_then(|(table, _, _)| catalog.row_access(table));
     let calls = plan.expr_list(aggregates);
     let mut values = Vec::with_capacity(calls.len());
     // The storage API returns a pair for MIN/MAX and a total with its count
@@ -339,8 +339,8 @@ pub(super) fn stored_summary(
             && binding.table == produced
             && binding.column == 0
         {
-            let Some(distinct) = table
-                .row_access()
+            let Some(distinct) = catalog
+                .row_access(table)
                 .and_then(|r| r.distinct_values(column).transpose())
                 .transpose()?
             else {

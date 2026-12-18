@@ -24,8 +24,8 @@ use brew_physical_planner::ScanCursor;
 use brew_pipeline::{Morsel, Progress};
 use brew_vector::Chunk;
 
-use crate::scan::source::{Handout, position};
 use brew_expr::BoundSchema;
+use brew_physical_planner::operators::table_scan::{Handout, position};
 
 /// The rows of one metadata or virtual system table, in the columns the plan asked for.
 #[derive(Debug)]

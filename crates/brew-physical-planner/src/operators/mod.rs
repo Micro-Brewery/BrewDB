@@ -27,7 +27,7 @@ pub(crate) mod project;
 pub(crate) mod recursive_cte;
 pub(crate) mod set_op;
 pub(crate) mod sort;
-pub(crate) mod table_scan;
+pub mod table_scan;
 pub mod top_n;
 pub(crate) mod values;
 pub(crate) mod window;

@@ -22,6 +22,8 @@ use brew_vector::{Chunk, Vector};
 
 #[derive(Debug)]
 struct ExternalTable {
+    cursors: Arc<CursorCounts>,
+    accesses: AtomicUsize,
     columnar: Option<Columns>,
     parallel: bool,
     events: Arc<RwLock<Vec<&'static str>>>,
@@ -38,6 +40,8 @@ struct ExternalTable {
 impl ExternalTable {
     fn new(schema: Vec<Field>) -> Self {
         Self {
+            accesses: AtomicUsize::default(),
+            cursors: Arc::default(),
             columnar: None,
             parallel: false,
             events: Arc::default(),
@@ -59,6 +63,8 @@ impl TableStatistics for ExternalStats {}
 
 #[derive(Debug)]
 struct ExternalScan {
+    fail: Option<&'static str>,
+    cursors: Arc<CursorCounts>,
     prepare_calls: Arc<AtomicUsize>,
     schema: Vec<Field>,
     columns: Vec<usize>,
@@ -68,13 +74,37 @@ struct ExternalScan {
 
 #[derive(Debug)]
 struct ExternalCursor {
+    fail: Option<&'static str>,
+    counts: Arc<CursorCounts>,
     columns: Vec<usize>,
     chunks: Vec<Chunk>,
     cursor: Arc<AtomicUsize>,
 }
 
+#[derive(Default, Debug)]
+struct CursorCounts {
+    opened: AtomicUsize,
+    dropped: AtomicUsize,
+    reads: AtomicUsize,
+    interrupt: RwLock<Option<brew::Connection>>,
+}
+
+impl Drop for ExternalCursor {
+    fn drop(&mut self) {
+        self.counts.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl LocalScanCursor for ExternalCursor {
     fn next_chunk(&mut self, out: &mut Chunk) -> Result<ScanStatus> {
+        self.counts.reads.fetch_add(1, Ordering::Relaxed);
+        if self.fail == Some("read") {
+            return Err(Error::internal("injected read failure"));
+        }
+        if let Some(connection) = self.counts.interrupt.write().unwrap().take() {
+            connection.interrupt();
+            return Ok(ScanStatus::HaveMore);
+        }
         let idx = self.cursor.fetch_add(1, Ordering::Relaxed);
         let Some(chunk) = self.chunks.get(idx) else {
             return Ok(ScanStatus::Finished);
@@ -115,6 +145,9 @@ impl TableScanner for ExternalScan {
 
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
         self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail == Some("prepare") {
+            return Err(Error::internal("injected prepare failure"));
+        }
         let rows: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
         Ok(MorselPlan {
             morsel_count: Some(self.chunks.len()),
@@ -124,7 +157,10 @@ impl TableScanner for ExternalScan {
     }
 
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>> {
+        self.cursors.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(ExternalCursor {
+            fail: self.fail,
+            counts: self.cursors.clone(),
             columns: self.columns.clone(),
             chunks: self.chunks.clone(),
             cursor: Arc::clone(&self.cursor),
@@ -230,6 +266,7 @@ impl TableWriter for ExternalWriter {
 
 impl TableStorage for ExternalTable {
     fn row_access(&self) -> Option<&dyn RowAccess> {
+        self.accesses.fetch_add(1, Ordering::Relaxed);
         self.columnar.as_ref().map(|columns| columns as &dyn RowAccess)
     }
 
@@ -286,6 +323,8 @@ impl TableStorage for ExternalTable {
         let columns = request.columns.clone();
         let schema = columns.iter().map(|&idx| self.schema[idx].clone()).collect();
         Ok(Arc::new(ExternalScan {
+            cursors: self.cursors.clone(),
+            fail: self.fail,
             prepare_calls: self.prepare_calls.clone(),
             schema,
             columns,
@@ -616,6 +655,7 @@ fn scan_occurrences_get_independent_cursors_on_one_statement_view() {
         assert_eq!(result.len(), 2);
         let seen = table.scan_contexts.read().unwrap();
         assert_eq!(seen.len(), 2);
+        assert_eq!(table.accesses.load(Ordering::Relaxed), 1);
         assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 2);
         assert_eq!(seen[0], seen[1]);
         assert_ne!(seen[0].id.0, 0);
@@ -839,6 +879,7 @@ fn a_summary_miss_prepares_only_the_selected_scan() {
         assert_eq!(result.value_at(0, usize::from(refused)), Value::HugeInt(3));
         assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), !refused, "{sql}");
         assert_eq!(db.refusals().len(), usize::from(refused));
+        assert_eq!(table.accesses.load(Ordering::Relaxed), 1, "{sql}");
         assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 1, "{sql}");
         assert_eq!(columns.lengths.load(Ordering::Relaxed), 1, "{sql}");
         assert_eq!(columns.probes.load(Ordering::Relaxed), 1, "{sql}");
@@ -856,6 +897,7 @@ fn prepared_aggregates_check_statistics_again_without_opening_a_cursor_on_a_hit(
         let result = statement.execute(&[]).unwrap();
         assert_eq!(result.value_at(0, 0), Value::HugeInt(3));
         assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), sum.is_none());
+        assert_eq!(table.accesses.load(Ordering::Relaxed), attempt);
         assert_eq!(columns.probes.load(Ordering::Relaxed), attempt);
         assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), scans);
         assert_eq!(columns.lengths.load(Ordering::Relaxed), scans);
@@ -933,5 +975,74 @@ fn paired_aggregates_share_the_same_column_statistics() {
         assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 0);
         assert_eq!(columns.lengths.load(Ordering::Relaxed), 0);
         assert_eq!(columns.reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn column_access_is_shared_within_one_execution_but_scan_state_is_per_occurrence() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table, columns) = columnar_table(false);
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        let sum = db.query("SELECT sum(id) FROM dst").unwrap();
+        assert_eq!(sum.value_at(0, 0), Value::HugeInt(3));
+        assert_eq!(table.accesses.load(Ordering::Relaxed), 1);
+        assert_eq!(columns.probes.load(Ordering::Relaxed), 1);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), 1);
+        let joined =
+            db.query("SELECT a.id FROM dst a JOIN dst b ON a.id=b.id ORDER BY a.id").unwrap();
+        assert_eq!(joined.metrics().unwrap().codegen.tier.is_some(), backend == "compiled");
+        assert_eq!(joined.len(), 2);
+        assert_eq!(joined.value_at(0, 0), Value::Integer(1));
+        assert_eq!(joined.value_at(1, 0), Value::Integer(2));
+        assert_eq!(table.accesses.load(Ordering::Relaxed), 2);
+        assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), 3);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), 3);
+        assert!(table.scan_contexts.read().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn plugin_failure_or_interrupt_releases_each_cursor_without_replaying() {
+    for backend in ["compiled", "vectorized"] {
+        for phase in ["prepare", "read", "interrupt"] {
+            let (db, table) = destination(Some(phase));
+            let connection = db.connect();
+            connection.execute("SET threads = 1").unwrap();
+            connection.execute(&format!("SET engine = '{backend}'")).unwrap();
+            let counts = &table.cursors;
+            if phase == "interrupt" {
+                *counts.interrupt.write().unwrap() = Some(connection.clone());
+            }
+            let err = connection.query("SELECT id FROM dst").unwrap_err();
+            if phase == "interrupt" {
+                assert_eq!(err.message(), "Interrupted!");
+            } else {
+                assert!(err.message().contains(&format!("injected {phase} failure")), "{err}");
+            }
+            assert!(db.refusals().is_empty());
+            assert_eq!(table.scan_contexts.read().unwrap().len(), 1);
+            assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 1);
+            let opened = usize::from(phase != "prepare");
+            assert_eq!(counts.opened.load(Ordering::Relaxed), opened);
+            assert_eq!(counts.reads.load(Ordering::Relaxed), opened);
+            assert_eq!(counts.dropped.load(Ordering::Relaxed), opened);
+            assert_eq!(connection.value("SELECT 1").unwrap(), Value::Integer(1));
+        }
+    }
+}
+
+#[test]
+fn sibling_read_estimation_shares_table_access_with_execution() {
+    for backend in ["vectorized", "compiled"] {
+        for (kind, expected) in [("SEMI", 2), ("ANTI", 0)] {
+            let (db, table, columns) = columnar_table(false);
+            db.execute(&format!("SET engine = '{backend}'")).unwrap();
+            let sql = format!("SELECT a.id FROM dst a {kind} JOIN dst b ON a.id=b.id");
+            let result = db.query(&sql).unwrap();
+            assert_eq!(result.len(), expected);
+            assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), backend == "compiled");
+            assert_eq!(table.accesses.load(Ordering::Relaxed), 1);
+            assert_eq!(columns.reads.load(Ordering::Relaxed), 2);
+        }
     }
 }

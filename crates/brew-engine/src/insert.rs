@@ -375,7 +375,7 @@ impl InsertOperation<'_> {
         let execution = query_context.execution(shared.budget(), session);
         let mut metrics = query_context.document(self.sql);
         let tables = query_context.table_resolver(state);
-        let host = brew_exec_vectorized::scan_driver(plan, &tables);
+        let host = brew_physical_planner::scan_driver(plan, &tables).with_physical_plan(&physical);
         let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(
                 &physical,

@@ -43,7 +43,8 @@ pub use brew_catalog::{
     ViewCatalogEntry,
 };
 pub use brew_exec_compiled::Switches;
-pub use brew_exec_vectorized::{VectorizedScanDriver, scan_driver};
+pub use brew_exec_vectorized::VectorizedScanDriver;
+pub use brew_physical_planner::scan_driver;
 pub use execution::compile_plan;
 #[doc(hidden)]
 pub use state::DatabaseState;

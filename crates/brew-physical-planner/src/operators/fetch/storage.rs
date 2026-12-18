@@ -35,6 +35,14 @@ impl<'q> CatalogRows<'q> {
         table: &'q dyn TableStorage,
         columns: impl IntoIterator<Item = (&'a str, &'a LogicalType)>,
     ) -> Result<Self> {
+        Self::bind_with_access(table, columns, table.row_access())
+    }
+
+    pub(crate) fn bind_with_access<'a>(
+        table: &'q dyn TableStorage,
+        columns: impl IntoIterator<Item = (&'a str, &'a LogicalType)>,
+        rows: Option<&'q dyn RowAccess>,
+    ) -> Result<Self> {
         let mut positions = Vec::new();
         let mut types = Vec::new();
         for (name, ty) in columns {
@@ -47,7 +55,7 @@ impl<'q> CatalogRows<'q> {
             })?);
             types.push(ty.clone());
         }
-        let access = if let Some(rows) = table.row_access() {
+        let access = if let Some(rows) = rows {
             Access::Rows(rows)
         } else if let Some(lookup) = table.row_lookup() {
             Access::Lookup(lookup)

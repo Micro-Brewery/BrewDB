@@ -723,6 +723,12 @@ pub trait TableResolver<'a>: Debug + Send + Sync {
         table: &str,
     ) -> Result<&'a dyn TableStorage>;
 
+    /// Borrow the column access capability for a table resolved in this view.
+    /// Statement resolvers may reuse this borrow across statistics, scans and Fetch.
+    fn row_access(&self, table: &'a dyn TableStorage) -> Option<&'a dyn RowAccess> {
+        table.row_access()
+    }
+
     /// Snapshot shared by scanners opened through this resolver. Standalone resolvers
     /// without a transaction keep the detached, read-only context.
     fn scan_context(&self) -> TxnContext {

@@ -410,26 +410,32 @@ pub(crate) fn run(
         under.session,
         brew_physical_planner::planner::ReadPurpose::Query,
     );
-    run_recorded(sql, plan, state, query_context, under, Backend::Vectorized)
+    run_recorded(
+        sql,
+        plan,
+        &query_context.table_resolver(state),
+        query_context,
+        under,
+        Backend::Vectorized,
+    )
 }
 
 /// Assemble the selected backend after recording the read. Only an explicit refusal during
 /// compilation can select a different backend. A planning or execution error is final.
-pub(crate) fn run_recorded(
+pub(crate) fn run_recorded<'q>(
     sql: &str,
-    plan: &Plan,
-    state: &DatabaseState,
+    plan: &'q Plan,
+    tables: &dyn brew_storage::TableResolver<'q>,
     query_context: &QueryContext<'_>,
     under: Under<'_>,
     backend: Backend<'_>,
 ) -> Result<QueryResult> {
     let Under { budget, seams, session, planning, .. } = under;
     let execution = query_context.execution(budget, session);
-    let tables = query_context.table_resolver(state);
     let mut metrics = query_context.document(sql);
     let report = Report::new();
     let vectorized = || {
-        brew_exec_vectorized::BuildContext::new(&tables, execution, seams, &report).with_explain(
+        brew_exec_vectorized::BuildContext::new(tables, execution, seams, &report).with_explain(
             under.optimizer.map(|context| brew_exec_vectorized::ExplainMetadata {
                 context,
                 parse_ns: planning.parse_ns,
@@ -445,7 +451,7 @@ pub(crate) fn run_recorded(
     let query = if let Backend::Compiled(shared) = backend {
         let planning = Span::start();
         let physical = brew_physical_planner::plan_physical(plan, plan.root())?;
-        let statistics = physical.aggregate_statistics(plan, &tables, session)?;
+        let statistics = physical.aggregate_statistics(plan, tables, session)?;
         let (plan_ns, plan_cpu) = planning.stop();
         metrics.timing.physical_ns = plan_ns;
         metrics.resource.build_cpu_ns = plan_cpu;
@@ -454,7 +460,7 @@ pub(crate) fn run_recorded(
         if !statistics.is_exact() {
             let compiling = Span::start();
             let host =
-                brew_exec_vectorized::scan_driver(plan, &tables).with_physical_plan(&physical);
+                brew_physical_planner::scan_driver(plan, tables).with_physical_plan(&physical);
             let compiled = brew_exec_compiled::compile_physical(
                 &physical,
                 plan,
@@ -662,7 +668,7 @@ pub(crate) fn explain_codegen(
     let mut inner = plan.clone();
     inner.set_root(input);
     let tables = query_context.table_resolver(state);
-    let driver = brew_exec_vectorized::scan_driver(&inner, &tables);
+    let driver = brew_physical_planner::scan_driver(&inner, &tables);
     let text = match compile_plan(&inner, Some(&driver), &query_context.cancel, qc_options) {
         Ok(compiled) => compiled.explain(),
         Err(refusal) => format!("refused: {refusal}"),

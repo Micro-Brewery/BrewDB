@@ -66,26 +66,30 @@ use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
 use brew_functions::table::{SystemInput, TableExecution};
 use brew_logical_planner::{
-    AggregateExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ConstantExpr, ExprRef,
-    JoinKind, NodeRef, PipelineRef, Plan, ROOT, Shape, Slice, seams_of,
+    AggregateExpr, ColumnBinding, ConstantExpr, ExprRef, JoinKind, NodeRef, PipelineRef, Plan,
+    ROOT, Shape, Slice, seams_of,
 };
 use brew_pipeline::{BufferId, PipelineId};
 use brew_pipeline::{GlobalOperatorState, GlobalSinkState, GlobalSourceState};
 use brew_pipeline::{Pipeline, Watched, root, root_in_order};
 use brew_storage::engine::TableStorage;
 use brew_storage::{Parent, RowAccess, SystemTableContext};
-use brew_vector::{Chunk, Data, NO_ROW, VECTOR_SIZE, Vector};
+#[cfg(test)]
+use brew_vector::Chunk;
+use brew_vector::NO_ROW;
 
-use crate::join::siblings::{Children, Siblings, Walk};
 use crate::query::Query;
-use crate::scan::source::{
-    ColumnarScanCursor, FileScanCursor, Filters, Frequencies, ProjectionDistinct, ScannerCursor,
-    Series, Summary,
-};
+use crate::scan::aggregate::{Frequencies, ProjectionDistinct, Summary};
 use crate::scan::system::Metadata;
 use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_physical_planner::operators::Buffered;
-use brew_physical_planner::operators::join::sideways::{self, Exact, Keyed, Sideways, Stored};
+pub use brew_physical_planner::operators::join::bindings::{sibling_reads, walks_siblings};
+use brew_physical_planner::operators::join::sideways::{self, Exact, Sideways, Stored};
+use brew_physical_planner::operators::join::{
+    bindings::{equated, exact, scanned, walk},
+    siblings::Siblings,
+};
+use brew_physical_planner::operators::table_scan::Filters;
 use brew_physical_planner::operators::top_n::cutoff::{self, Cutoff};
 use brew_physical_planner::operators::{
     common::BinaryStates,
@@ -93,6 +97,7 @@ use brew_physical_planner::operators::{
     link_join::{Linked, Resolve, Tested},
 };
 use brew_physical_planner::registries;
+pub use brew_physical_planner::scan_driver::{Handoff, TopCut};
 
 /// Builds the pipelines for a plan's root, for a query nothing will stop.
 ///
@@ -298,7 +303,7 @@ pub fn build_cut_into<'a>(
         return Err(Error::internal("a pruned scan whose root is not a filter"));
     }
     let report = Report::new();
-    let cutoff = Some(Arc::clone(&cut.0));
+    let cutoff = Some(cut.cutoff());
     build_measured_with_sink(
         plan,
         catalog,
@@ -337,88 +342,15 @@ pub fn build_handed_into<'a>(
         return Err(Error::internal("a pruned scan whose root is not a filter"));
     }
     let report = Report::new();
-    let cutoff = cut.map(|cut| Arc::clone(&cut.0));
+    let cutoff = cut.map(|cut| cut.cutoff());
     build_measured_with_sink(
         plan,
         catalog,
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned,
-        handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
+        handoffs.iter().map(Handoff::filter).collect(),
     )
-}
-
-/// What a join's build side holds, for a scan on its driving side to read only the rows that can
-/// match, when the caller runs the build side itself.
-///
-/// The same edge the vectorized engine arms between a join and the scan under it, see
-/// `crate::join::sideways`. It is armed from the scan's column alone: the column's stored link says
-/// which parent its values name, and that parent's key map turns the keys into parents and the
-/// link turns those into the scan's rows. A key the map does not hold sends it back to the filter
-/// over the key values, as it does in the vectorized engine.
-#[derive(Debug)]
-pub struct Handoff<'a>(Arc<Sideways<'a>>);
-
-impl<'a> Handoff<'a> {
-    /// A handoff about column `column` of the `TableScan` at `get` in `plan`, one of several below the
-    /// scan's own when `aside`. See [`build_handed_into`].
-    #[must_use]
-    pub fn for_scan(
-        plan: &'a Plan,
-        catalog: &dyn TableResolver<'a>,
-        session: &Session,
-        get: NodeRef,
-        column: u32,
-        aside: bool,
-    ) -> Self {
-        let sideways = Sideways::new();
-        if let Some(logical::CatalogScan { index, .. }) = (plan.node(get)).catalog_scan().copied() {
-            let binding = ColumnBinding { table: index, column };
-            if session.rules().enabled(Rule::GraphReduction)
-                && let Some(exact) = exact(plan, catalog, None, get, binding)
-            {
-                sideways.exactly(exact);
-            }
-            sideways.keying(Keyed::Made);
-            sideways.about(binding);
-        }
-        if aside {
-            sideways.set_aside();
-        }
-        Self(sideways)
-    }
-
-    /// Fills this from the keys the build side holds, read as `ty`, which is the type of the
-    /// scan's column. Left empty for a type that is not a signed integer, which the scan reads as
-    /// a join that could not hand anything over.
-    ///
-    /// # Errors
-    ///
-    /// When the link or the key map fails to read.
-    // Each key was read out of a column of `ty`, so it fits it and the casts are exact.
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn fill(&self, ty: &LogicalType, keys: &[i64]) -> Result<()> {
-        let mut chunks = Vec::with_capacity(keys.len().div_ceil(VECTOR_SIZE));
-        for keys in keys.chunks(VECTOR_SIZE) {
-            let data = match ty {
-                LogicalType::TinyInt => Data::Int8(keys.iter().map(|&key| key as i8).collect()),
-                LogicalType::SmallInt => Data::Int16(keys.iter().map(|&key| key as i16).collect()),
-                LogicalType::Integer => Data::Int32(keys.iter().map(|&key| key as i32).collect()),
-                LogicalType::BigInt => Data::Int64(keys.to_vec().into()),
-                _ => return Ok(()),
-            };
-            chunks.push(Chunk::new(vec![Vector::flat(ty.clone(), data)?])?);
-        }
-        let sideways = &self.0;
-        sideways.found(sideways::found_for(
-            &Keyed::Made,
-            sideways.exact(),
-            &chunks,
-            false,
-            sideways.placed(),
-        )?);
-        Ok(())
-    }
 }
 
 /// Check for an aggregate over column-accessible storage. This does not prove an
@@ -447,38 +379,11 @@ pub fn is_summary_candidate(
             return Ok(false);
         };
         let storage = catalog.resolve_table(&table.catalog, &table.schema, &table.table)?;
-        if storage.row_access().is_none() {
+        if catalog.row_access(storage).is_none() {
             return Ok(false);
         }
     }
     Ok(true)
-}
-
-/// The cutoff of a top N that runs outside the vectorized engine, over the rows of a scan the first
-/// engine builds with [`build_cut_into`]. See `brew_physical_planner::operators::top_n::cutoff` for why a scan may skip the parts
-/// it rules out.
-#[derive(Debug)]
-pub struct TopCut(Arc<Cutoff>);
-
-impl TopCut {
-    /// The cutoff for the top N `top` of `plan`, when its first key reads a column of a scan
-    /// below it and puts nulls last, and `None` otherwise.
-    #[must_use]
-    pub fn of(plan: &Plan, top: NodeRef) -> Option<TopCut> {
-        let logical::TopN { input, keys, .. } =
-            (plan.node(top)).downcast_ref::<logical::TopN>().copied()?;
-        let cutoff = Cutoff::new();
-        cutoff::arm(&cutoff, plan, input, keys)?;
-        Some(TopCut(cutoff))
-    }
-
-    /// Says that the caller holds a full set of candidates whose worst first key is `value`. A
-    /// value no bound compares with says nothing.
-    pub fn reached(&self, value: &Value) {
-        if let Some(bound) = Bound::of_value(value) {
-            self.0.reached(bound);
-        }
-    }
 }
 
 struct BuildUnder<'b> {
@@ -554,42 +459,6 @@ enum RootMode<'p, 'a> {
     Insert(&'p brew_physical_planner::PhysicalPlan, Arc<brew_physical_planner::InsertGlobalState>),
     Execute,
     PruneFilter,
-    CompiledScan(&'p brew_physical_planner::Operator),
-}
-
-/// The caller runs the row predicate in generated code. Use its planned scan occurrence
-/// directly so a physical rewrite cannot revive old logical storage filters.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_compiled_scan<'a>(
-    plan: &'a Plan,
-    catalog: &dyn TableResolver<'a>,
-    execution: brew_pipeline::Execution<'_>,
-    seams: &Settings,
-    sink: Arc<dyn GlobalSinkState + 'a>,
-    scan: &brew_physical_planner::Operator,
-    cut: Option<&TopCut>,
-    handoffs: &[Handoff<'a>],
-) -> Result<Query<'a>> {
-    let report = Report::new();
-    let under = BuildUnder {
-        cancel: execution.cancel,
-        memory: execution.budget.memory,
-        seams,
-        session: execution.session,
-        report: &report,
-        cutoff: cut.map(|cut| Arc::clone(&cut.0)),
-        explain: None,
-    };
-    build_from(
-        plan,
-        catalog,
-        under,
-        Some(sink),
-        RootMode::CompiledScan(scan),
-        handoffs.iter().map(|handoff| Arc::clone(&handoff.0)).collect(),
-        scan.logical,
-        Vec::new(),
-    )
 }
 
 /// One round of a recursive definition: the part of `plan` under `root`, built as a query of its
@@ -780,340 +649,6 @@ fn ordered(plan: &Plan, node: NodeRef) -> bool {
         } else {
             false
         }
-    }
-}
-
-/// The stored table one node under `node` reads, found by the table index its columns are bound to.
-///
-/// A link join's child is a scan and may be a scan under a filter, because a row id survives a
-/// filter as the selection is applied to the sequence that carries it. So the search is down the
-/// tree rather than at the top of it, and what it matches on is the index the join's own condition
-/// named, which is the only thing that says which scan is the one the link is indexed by.
-fn scanned<'a>(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'a>,
-    node: NodeRef,
-    index: u32,
-) -> Result<Option<(&'a dyn TableStorage, Slice)>> {
-    if let Some((table, found, columns)) = whole_table(plan, catalog, node)?
-        && found == index
-    {
-        return Ok(Some((table, columns)));
-    }
-    for child in plan.node(node).inputs() {
-        if let Some(found) = scanned(plan, catalog, child, index)? {
-            return Ok(Some(found));
-        }
-    }
-    Ok(None)
-}
-
-/// What turns a join's build side into exact driving rows, when the join is over a stored link, or
-/// into an exact test of the driving column when the parent has a key map and there is no link.
-///
-/// docs/specs/graph/05-execution.md section 5.4, and the conditions that make it exact rather than
-/// approximately right. The build side's key has to be the parent's stored key column, read as it
-/// is, so that every key on that side is a key the parent's key map holds. It can come up through
-/// joins as well as filters and projections, which is the shape of Q3 and Q5 where `orders` is
-/// joined to a filtered `customer` before `lineitem` is joined to it, because a key the map does not
-/// hold sends the join back to the filter and so the walk only has to find which table the values
-/// were read from, not prove that every one of them is still a row of it. The driving column has
-/// to be the child's stored column the link was built over, so that the link says which parent
-/// every driving row's value names. And both tables have to be one committed file each, so that a
-/// row's position in the scan is its `rid`. The join kind and the null rule were settled by the
-/// operator before this was asked, the same as for the filter.
-///
-/// `None` on anything else, which is a join that gets the Bloom filter it always got. A catalog
-/// error is `None` as well rather than a failed query, because the only thing lost is a faster path.
-fn exact(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    parent: Option<(NodeRef, ExprRef)>,
-    driving: NodeRef,
-    binding: ColumnBinding,
-) -> Option<Exact> {
-    let parent = match parent {
-        Some((parent, key)) => {
-            let &ColumnExpr { binding: key } = plan.expr_as::<ColumnExpr>(key)?;
-            Some((parent, key))
-        }
-        None => None,
-    };
-    let (child_table, child_columns) = scanned(plan, catalog, driving, binding.table).ok()??;
-    let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
-    let keyed = parent.and_then(|(parent, key)| {
-        let key = traced(plan, parent, key)?;
-        let (parent_table, parent_columns) = scanned(plan, catalog, parent, key.table).ok()??;
-        let parent_rows = parent_table.row_access()?.stored()?;
-        let parent_column = stored_column(plan, parent_table, key.table, parent_columns, key)?;
-        parent_rows.holds_key_map(parent_column).then_some((parent_table, parent_column))
-    });
-    let Some((parent_table, parent_column)) =
-        keyed.or_else(|| linked_parent(catalog, child_table, child_column))
-    else {
-        // A build side that is not a stored parent, joined to the driving table's own unique key,
-        // is turned into driving rows by that key's map. See `sideways::owned`.
-        let child_rows = child_table.row_access()?.stored_arc()?;
-        return (parent.is_some() && child_rows.holds_key_map(child_column))
-            .then(|| Exact::own(child_rows, child_column));
-    };
-    let parent_rows = parent_table.row_access()?.stored_arc()?;
-    // No link is a join that still has the key map, and the key map alone is enough for an exact
-    // test of the driving column's values, see `sideways::Domain`. A link over the budget is not in
-    // the file, and neither is one for a child that is not one committed file. Both are read when
-    // the build side first asks, see `sideways::Exact`.
-    let child = child_table.row_access().and_then(RowAccess::stored_arc).map(|child_rows| {
-        let edge = brew_storage::graph_model::Edge {
-            child: child_table.table_name().to_owned(),
-            child_column,
-            parent: parent_table.table_name().to_owned(),
-            parent_column,
-        };
-        (child_rows, edge)
-    });
-    Some(Exact::stored(Stored { parent: parent_rows, column: parent_column, child }))
-}
-
-/// The parent the driving column's stored link points into, when that parent has a key map over
-/// the column the link was built against.
-///
-/// This is how a build side whose key is not a parent's key column gets an exact set all the same.
-/// On TPC-H q21 the build side is lines of `lineitem` and the driving side is `lineitem` again,
-/// joined on `l_orderkey`. Neither side is `orders`, but every value either side holds is an order
-/// key, and the driving column's link says which order each driving row names. So the build side's
-/// keys go through the key map of `orders` to a set of orders and that set goes through the link to
-/// the driving rows, the same as when the build side is `orders` itself. A build key that is not a
-/// key of the parent is not in the key map, and the lookup that finds that out sends the join back
-/// to the filter, see `sideways::held_parents`, so nothing here has to prove that the build side's
-/// values are parent keys.
-///
-/// A column whose forward link did not fit the budget can still have its backward adjacency, and
-/// that names the parent the same way. TPC-H q20 is the case: the semi join of `lineitem` to the
-/// pairs of `partsupp` has `partsupp` on its build side, whose key map is over no single column, and
-/// the link from `l_partkey` to `part` was over the budget. The adjacency was in the file, and
-/// without it the 2,127 parts the build side holds tested about a million rows of `lineitem` read
-/// for the year, where the adjacency lists the 63,832 rows they reach.
-fn linked_parent<'a>(
-    catalog: &dyn TableResolver<'a>,
-    child: &dyn TableStorage,
-    child_column: usize,
-) -> Option<(&'a dyn TableStorage, usize)> {
-    let rows = child.row_access()?.stored()?;
-    let (name, column) =
-        rows.link_parent(child_column).or_else(|| rows.adjacency_parent(child_column))?;
-    let parent = catalog.resolve_table(child.catalog_name(), child.schema_name(), &name).ok()?;
-    parent.row_access()?.stored()?.holds_key_map(column).then_some((parent, column))
-}
-
-/// The most children one parent may have for a join to walk to its siblings.
-///
-/// Every row of the chunk becomes a pair per sibling, so a parent with thousands of children turns
-/// one chunk into millions of pairs, which a hash join would have matched up without making. The
-/// bound is on the parent with the most, as the file measured it, because one of those in a chunk
-/// is enough.
-const MOST_SIBLINGS: u64 = 64;
-
-/// Whether a semi or an anti join of `plan` is one the vectorized engine answers by walking each row
-/// to its siblings through a link, with `GRAPH_REDUCTION` on. The compiled engine has no walk yet,
-/// and the hash join it would run instead reads the whole child table a second time.
-#[must_use]
-pub fn walks_siblings(plan: &Plan, catalog: &dyn TableResolver<'_>) -> bool {
-    fn walks(plan: &Plan, catalog: &dyn TableResolver<'_>, node: NodeRef) -> bool {
-        if let Some(logical::Join { right, kind, conditions, .. }) =
-            (plan.node(node)).downcast_ref::<logical::Join>().copied()
-            && walk(plan, catalog, kind, right, conditions).is_some()
-        {
-            return true;
-        }
-        plan.node(node).inputs().any(|child| walks(plan, catalog, child))
-    }
-    walks(plan, catalog, plan.root())
-}
-
-/// The scans of `plan` that the vectorized engine answers by walking each row to its siblings, each as
-/// its table index and the names of the columns the walk reads in its place.
-///
-/// The walk reads the columns its tests read and never the key it follows, which the link and the
-/// key map answer. A page pool told the columns a statement reads twice holds a decoded part for
-/// the second read, and counted off the plan alone the order key of TPC-H q21 is read three times
-/// when it is read once. See `brew_storage_cask::PagePool::rereads`.
-#[must_use]
-pub fn sibling_reads(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    session: &Session,
-) -> Vec<(u32, Vec<String>)> {
-    fn reads(
-        plan: &Plan,
-        catalog: &dyn TableResolver<'_>,
-        node: NodeRef,
-        out: &mut Vec<(u32, Vec<String>)>,
-    ) {
-        if let Some(logical::Join { right, kind, conditions, .. }) =
-            (plan.node(node)).downcast_ref::<logical::Join>().copied()
-            && let Some(walk) = walk(plan, catalog, kind, right, conditions)
-        {
-            out.push((walk.index, walk.read.into_iter().map(|(_, _, field)| field.name).collect()));
-        }
-        for child in plan.node(node).inputs() {
-            reads(plan, catalog, child, out);
-        }
-    }
-    let mut out = Vec::new();
-    if session.rules().enabled(Rule::GraphReduction) {
-        reads(plan, catalog, plan.root(), &mut out);
-    }
-    out
-}
-
-/// A semi or an anti join that can be answered by walking each row to its siblings, when it is one.
-///
-/// The other side has to be a scan of a stored child table under nothing but filters, and one of
-/// the equalities has to hold that table's linked column equal to a column of the rows the join
-/// keeps or drops. That link has to reach every child, since a child with no parent is one the
-/// walk cannot find, and the parent has to have a key map over the column the link was built
-/// against. The rest of the conditions and the filters over the child have to be more than that one
-/// equality, because a join of equalities alone is a link join already and costs less, with one
-/// exception: the one equality over the child table read whole, which only asks whether the row's
-/// parent has a child at all.
-/// See `crate::join::siblings`.
-///
-/// `None` on anything else, including a catalog error, because the join it falls back to is the
-/// same hash join it always was.
-fn walk(
-    plan: &Plan,
-    catalog: &dyn TableResolver<'_>,
-    kind: JoinKind,
-    right: NodeRef,
-    conditions: Slice,
-) -> Option<Walk> {
-    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
-        return None;
-    }
-    let conditions = plan.expr_list(conditions);
-    let mut tests = Vec::new();
-    let mut node = right;
-    while let Some(logical::Filter { input, predicate }) =
-        (plan.node(node)).downcast_ref::<logical::Filter>().copied()
-    {
-        tests.push(predicate);
-        node = input;
-    }
-    // The one equality over the child read whole is a test of whether the row's parent has a child
-    // at all, which the link or the adjacency answers without the child table being read. TPC-H q22
-    // asks for customers with no orders this way, and the hash join read all of `orders` for it.
-    let bare = conditions.len() == 1 && tests.is_empty();
-    // A filter on the child is a test the link cannot answer, the same as a condition of the join's
-    // own. TPC-H q04 keeps an order when one of its lines came in after it was committed, and the
-    // hash join gathered the orders of a quarter, read their lines through the reduction, took each
-    // line's order key back from the link and the key map, and looked it up to mark the order.
-    if !bare
-        && tests.is_empty()
-        && conditions.iter().all(|&condition| equated(plan, condition).is_some())
-    {
-        return None;
-    }
-    let (table, index, columns) = whole_table(plan, catalog, node).ok()??;
-    let rows = table.row_access()?.stored()?;
-    // The equality the walk follows, which the siblings hold by construction and so is not tested.
-    let (at, key, child_column) = conditions.iter().enumerate().find_map(|(at, &condition)| {
-        let [first, second] = equated(plan, condition)?;
-        let (child, other) = match (first.table == index, second.table == index) {
-            (true, false) => (first, second),
-            (false, true) => (second, first),
-            _ => return None,
-        };
-        Some((at, other, stored_column(plan, table, index, columns, child)?))
-    })?;
-    let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
-    let parent_rows = parent.row_access()?.stored()?;
-    let edge = brew_storage::graph_model::Edge {
-        child: table.table_name().to_owned(),
-        child_column,
-        parent: parent.table_name().to_owned(),
-        parent_column,
-    };
-    let link = rows.shared_link(parent_rows, &edge)?;
-    if link.linked() != link.children() {
-        return None;
-    }
-    // No pair is made when there is nothing to test, so a parent with many children costs nothing.
-    if !bare && rows.stored_degrees(child_column)?.highest() > MOST_SIBLINGS {
-        return None;
-    }
-    let children = if link.form() == brew_storage::graph_model::link::Form::Monotone {
-        Children::Runs(link)
-    } else {
-        Children::Listed(rows.shared_adjacency(parent_rows, &edge)?)
-    };
-    let keys = parent_rows.shared_key_map(parent_column)?;
-    tests.extend(conditions.iter().enumerate().filter(|&(other, _)| other != at).map(|(_, &c)| c));
-    // The columns of the table the tests read, each once, in the order they are first read.
-    let fields = plan.field_list(columns);
-    let mut read: Vec<(u32, usize, Field)> = Vec::new();
-    let mut stored = true;
-    for &test in &tests {
-        plan.read_columns(test, &mut |_, binding| {
-            if binding.table != index || read.iter().any(|&(column, ..)| column == binding.column) {
-                return;
-            }
-            let found = stored_column(plan, table, index, columns, binding)
-                .zip(fields.get(binding.column as usize));
-            match found {
-                Some((at, field)) => read.push((binding.column, at, field.clone())),
-                None => stored = false,
-            }
-        });
-    }
-    let walk_rows = table.row_access()?.share();
-    stored.then(|| Walk { kind, keys, children, rows: walk_rows, index, read, key, tests })
-}
-
-/// The stored column under `node` that `binding` reads, through anything that passes it along.
-///
-/// A projection renames, so the binding becomes the column in its position, and an expression there
-/// ends the walk because the values it makes are not a column's. Every other node either passes its
-/// children's bindings through unchanged or makes a table of its own, and a binding into a table a
-/// node made is found under none of its children, since a table index names one node in a plan. So
-/// the walk goes into whichever child the binding turns up in and stops at the scan that made it.
-fn traced(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<ColumnBinding> {
-    {
-        let matched_relation = plan.node(node);
-
-        if let Some(logical::CatalogScan { index, .. }) = matched_relation.catalog_scan().copied() {
-            (binding.table == index).then_some(binding)
-        } else if let Some(logical::Project { input, index, exprs, .. }) =
-            matched_relation.downcast_ref::<logical::Project>().copied()
-        {
-            {
-                let binding = if binding.table == index {
-                    let at = *plan.expr_list(exprs).get(binding.column as usize)?;
-                    let &ColumnExpr { binding: inner } = plan.expr_as::<ColumnExpr>(at)?;
-                    inner
-                } else {
-                    binding
-                };
-                traced(plan, input, binding)
-            }
-        } else {
-            plan.node(node).inputs().find_map(|child| traced(plan, child, binding))
-        }
-    }
-}
-
-/// The two columns one condition holds equal, when it is an equality between two columns.
-///
-/// Anything else is `None`, including one equality between a column and something computed, because
-/// a link is indexed by a column and an expression over one is not that column.
-fn equated(plan: &Plan, condition: ExprRef) -> Option<[ColumnBinding; 2]> {
-    let Some(&CompareExpr { op: CompareOp::Equal, left, right }) =
-        plan.expr_as::<CompareExpr>(condition)
-    else {
-        return None;
-    };
-    match (plan.expr_as::<ColumnExpr>(left), plan.expr_as::<ColumnExpr>(right)) {
-        (Some(left), Some(right)) => Some([left.binding, right.binding]),
-        _ => None,
     }
 }
 
@@ -1592,8 +1127,8 @@ impl<'a> Building<'a, '_> {
         Ok(Linked {
             by,
             parent: Arc::new(Parent::new(
-                parent_table
-                    .row_access()
+                catalog
+                    .row_access(parent_table)
                     .ok_or_else(|| Error::internal("link join parent has no row store"))?
                     .share(),
                 budget,
@@ -1609,7 +1144,7 @@ impl<'a> Building<'a, '_> {
     /// and the number of keys after it, for a link join that finds the parent by the child's key.
     fn by_key(
         &self,
-        parent_table: &dyn TableStorage,
+        parent_table: &'a dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -1623,8 +1158,9 @@ impl<'a> Building<'a, '_> {
         let column =
             stored_column(self.plan, parent_table, parent_index, parent_columns, parent_key)
                 .ok_or_else(|| refuse("a parent key that is not a stored column"))?;
-        let rows = parent_table
-            .row_access()
+        let rows = self
+            .catalog
+            .row_access(parent_table)
             .and_then(RowAccess::stored)
             .ok_or_else(|| refuse("a parent not in one file"))?;
         let map = rows.shared_key_map(column).ok_or_else(|| refuse("a parent with no key map"))?;
@@ -1643,7 +1179,7 @@ impl<'a> Building<'a, '_> {
     fn by_link(
         &self,
         child: NodeRef,
-        parent_table: &dyn TableStorage,
+        parent_table: &'a dyn TableStorage,
         parent_index: u32,
         parent_columns: Slice,
         oriented: &[(ColumnBinding, ColumnBinding)],
@@ -1659,8 +1195,8 @@ impl<'a> Building<'a, '_> {
             return Err(refuse("a child that is not a stored table"));
         };
         let (Some(child_rows), Some(parent_rows)) = (
-            child_table.row_access().and_then(RowAccess::stored),
-            parent_table.row_access().and_then(RowAccess::stored),
+            catalog.row_access(child_table).and_then(RowAccess::stored),
+            catalog.row_access(parent_table).and_then(RowAccess::stored),
         ) else {
             return Err(refuse("a table that is not one committed file"));
         };
@@ -1746,7 +1282,7 @@ fn listing(
     binding: ColumnBinding,
 ) -> Option<Exact> {
     let (child_table, child_columns) = scanned(plan, catalog, input, binding.table).ok()??;
-    let child_rows = child_table.row_access()?.stored_arc()?;
+    let child_rows = catalog.row_access(child_table)?.stored_arc()?;
     let child_column = stored_column(plan, child_table, binding.table, child_columns, binding)?;
     if child_rows.holds_key_map(child_column) {
         return Some(Exact::own(child_rows, child_column));
@@ -1757,7 +1293,7 @@ fn listing(
     let parent_table = catalog
         .resolve_table(child_table.catalog_name(), child_table.schema_name(), &parent_name)
         .ok()?;
-    let parent_rows = parent_table.row_access()?.stored_arc()?;
+    let parent_rows = catalog.row_access(parent_table)?.stored_arc()?;
     if !parent_rows.holds_key_map(parent_column) {
         return None;
     }

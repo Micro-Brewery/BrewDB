@@ -1,7 +1,9 @@
 //! Hash, broadcast, mark and nested-loop joins.
+pub mod bindings;
 mod extents;
 mod lookup;
 mod probe;
+pub mod siblings;
 mod side;
 pub mod sideways;
 mod stages;

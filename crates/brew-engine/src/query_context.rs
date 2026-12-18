@@ -1,26 +1,33 @@
 //! Statement context for ordinary, prepared and nested execution.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
 use brew_logical_planner::Plan;
 use brew_pipeline::{Budget, Execution};
-use brew_storage::SystemTableProvider;
 use brew_storage::engine::{TableResolver, TableStorage, TxnContext};
+use brew_storage::{RowAccess, SystemTableProvider};
 use brew_txn::{Coordinator, ReadSet};
 
 use crate::database::Shared;
 use crate::persistence::Flight;
 use crate::state::DatabaseState;
 
-/// Only the copyable view crosses the execution boundary. Recursive rounds share it
-/// with the original plan, and a fresh execution binds it again under its state guard.
-#[derive(Clone, Copy, Debug)]
+/// One borrowed capability per resolved storage object, including negative lookups.
+/// Each occurrence still owns its own projection, filters, scanner and cursor.
+#[derive(Debug)]
+struct TableAccess<'a> {
+    table: &'a dyn TableStorage,
+    rows: Option<&'a dyn RowAccess>,
+}
+
+#[derive(Debug)]
 pub(crate) struct StatementTableResolver<'a> {
     state: &'a DatabaseState,
     scan_context: TxnContext,
+    access: Mutex<Vec<TableAccess<'a>>>,
 }
 
 impl<'a> TableResolver<'a> for StatementTableResolver<'a> {
@@ -33,6 +40,16 @@ impl<'a> TableResolver<'a> for StatementTableResolver<'a> {
         self.state.resolve_table(catalog, schema, table)
     }
 
+    fn row_access(&self, table: &'a dyn TableStorage) -> Option<&'a dyn RowAccess> {
+        let mut access = self.access.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = access.iter().find(|entry| std::ptr::eq(entry.table, table)) {
+            return found.rows;
+        }
+        let rows = table.row_access();
+        access.push(TableAccess { table, rows });
+        rows
+    }
+
     fn scan_context(&self) -> TxnContext {
         self.scan_context
     }
@@ -42,7 +59,11 @@ impl<'a> TableResolver<'a> for StatementTableResolver<'a> {
     }
 
     fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
-        Arc::new(*self)
+        Arc::new(Self {
+            state: self.state,
+            scan_context: self.scan_context,
+            access: Mutex::default(),
+        })
     }
 }
 
@@ -148,7 +169,11 @@ impl QueryContext<'_> {
         &self,
         state: &'a DatabaseState,
     ) -> StatementTableResolver<'a> {
-        StatementTableResolver { state, scan_context: self.txn.scan_context() }
+        StatementTableResolver {
+            state,
+            scan_context: self.txn.scan_context(),
+            access: Mutex::default(),
+        }
     }
 
     pub(crate) fn record_reads(

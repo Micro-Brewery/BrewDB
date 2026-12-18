@@ -24,6 +24,9 @@ brew-catalog.workspace = true
 brew-logical-planner.workspace = true
 
 [dev-dependencies]
+brew-storage-file.workspace = true
+brew-storage-cask.workspace = true
+brew-formats.workspace = true
 brew-expr = { workspace = true, features = ["test-inspect"] }
 
 [lints]

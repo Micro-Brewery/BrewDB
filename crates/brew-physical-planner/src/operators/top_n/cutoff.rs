@@ -21,7 +21,7 @@
 //! allowed to do what nothing above it is.
 //!
 //! It is also why the cutoff cannot travel the way a pushed down filter travels.
-//! `brew_exec_vectorized::scan::source::ColumnarScanCursor::testing` settles its tests on the first call and keeps them, because a
+//! `crate::operators::table_scan::source::ColumnarScanCursor::testing` settles its tests on the first call and keeps them, because a
 //! filter that answered one thing while the morsels were cut and another while they were read would
 //! be a scan whose work was divided by one set of rows and done over a different one. A cutoff is
 //! the opposite: it is worth nothing until rows have been read and it only tightens afterwards. So
@@ -264,77 +264,100 @@ impl Through {
 /// the driving side of a join, except that one projection on the way may compute the key rather
 /// than pass a column on.
 pub fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> Option<()> {
-    let &SortKey { expr, descending, nulls_first } = plan.sort_key_list(keys).first()?;
+    let key = *plan.sort_key_list(keys).first()?;
+    arm_key(cutoff, plan, key, |mut binding, through| {
+        let mut at = input;
+        loop {
+            let node = plan.node(at);
+            if let Some(project) = node.downcast_ref::<logical::Project>() {
+                if binding.table == project.index {
+                    let expr = *plan.expr_list(project.exprs).get(binding.column as usize)?;
+                    binding = trace_key(plan, expr, through)?;
+                }
+                at = project.input;
+            } else if let Some(filter) = node.downcast_ref::<logical::Filter>() {
+                at = filter.input;
+            } else if let Some(child) = self::through(node) {
+                at = child;
+            } else {
+                let index = node
+                    .catalog_scan()
+                    .map(|s| s.index)
+                    .or_else(|| node.function_scan().map(|s| s.index))?;
+                return (binding.table == index).then_some(binding);
+            }
+        }
+    })
+}
+
+/// Trace the effective sort key through the actual projection roots to the
+/// driving scan. Rewrites can change these roots independently of the order.
+#[must_use]
+pub fn arm_physical(
+    cutoff: &Cutoff,
+    plan: &Plan,
+    physical: &crate::PhysicalPlan,
+    top: &crate::TopN,
+) -> Option<()> {
+    let key = top.effective_keys(plan).ok()?.next()?;
+    arm_key(cutoff, plan, key, |mut binding, through| {
+        let mut at = top.input;
+        loop {
+            let op = &physical.operators().get(at)?.node;
+            if let Some(project) = op.downcast_ref::<crate::Project>() {
+                let expr = *project.exprs.get(project.output.position_of(binding)?)?;
+                binding = trace_key(plan, expr, through)?;
+                at = project.input;
+            } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
+                at = filter.input;
+            } else if let Some(join) = op.downcast_ref::<crate::Join>() {
+                at = match (join.kind, join.build) {
+                    (JoinKind::Inner, BuildSide::Left) => join.inputs[1],
+                    (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => join.inputs[0],
+                    _ => return None,
+                };
+            } else if let Some(join) = op.downcast_ref::<crate::LinkJoin>()
+                && matches!(join.kind, JoinKind::Inner | JoinKind::Semi)
+            {
+                at = join.inputs[0];
+            } else {
+                let scan = op.downcast_ref::<crate::TableScan>()?;
+                let column = u32::try_from(scan.output.position_of(binding)?).ok()?;
+                return Some(ColumnBinding { table: scan.index, column });
+            }
+        }
+    })
+}
+
+fn trace_key(
+    plan: &Plan,
+    expr: ExprRef,
+    through: &mut Option<(ExprRef, ExprRef)>,
+) -> Option<ColumnBinding> {
+    if let Some(column) = plan.expr_as::<ColumnExpr>(expr) {
+        return Some(column.binding);
+    }
+    if through.is_some() {
+        return None;
+    }
+    let leaf = rising(plan, expr)?;
+    *through = Some((expr, leaf));
+    Some(plan.expr_as::<ColumnExpr>(leaf)?.binding)
+}
+
+fn arm_key(
+    cutoff: &Cutoff,
+    plan: &Plan,
+    key: SortKey,
+    resolve: impl FnOnce(ColumnBinding, &mut Option<(ExprRef, ExprRef)>) -> Option<ColumnBinding>,
+) -> Option<()> {
+    let SortKey { expr, descending, nulls_first } = key;
     if nulls_first {
         return None;
     }
     let mut through = None;
-    let mut binding = if let Some(&ColumnExpr { binding }) = plan.expr_as::<ColumnExpr>(expr) {
-        binding
-    } else {
-        let leaf = rising(plan, expr)?;
-        through = Some((expr, leaf));
-        let &ColumnExpr { binding } = plan.expr_as::<ColumnExpr>(leaf)?;
-        binding
-    };
-    let mut at = input;
-    'arm_loop: loop {
-        {
-            let matched_relation = plan.node(at);
-
-            if let Some((index,)) = matched_relation
-                .catalog_scan()
-                .copied()
-                .map(|logical::CatalogScan { index, .. }| (index,))
-                .or_else(|| {
-                    matched_relation
-                        .function_scan()
-                        .copied()
-                        .map(|logical::TableFunction { index, .. }| (index,))
-                })
-            {
-                {
-                    if binding.table != index {
-                        return None;
-                    }
-                    break 'arm_loop;
-                };
-            } else if let Some(logical::Filter { input, .. }) =
-                matched_relation.downcast_ref::<logical::Filter>().copied()
-            {
-                at = input
-            } else if let Some(logical::Project { input, index, exprs, .. }) =
-                matched_relation.downcast_ref::<logical::Project>().copied()
-            {
-                {
-                    if binding.table == index {
-                        let expr = *plan.expr_list(exprs).get(binding.column as usize)?;
-                        binding = if let Some(&ColumnExpr { binding: inner }) =
-                            plan.expr_as::<ColumnExpr>(expr)
-                        {
-                            inner
-                        } else if through.is_none() {
-                            let leaf = rising(plan, expr)?;
-                            through = Some((expr, leaf));
-                            let &ColumnExpr { binding: inner } =
-                                plan.expr_as::<ColumnExpr>(leaf)?;
-                            inner
-                        } else {
-                            return None;
-                        };
-                    }
-                    at = input;
-                }
-            } else if matched_relation.downcast_ref::<logical::Join>().is_some()
-                || matched_relation.downcast_ref::<logical::LinkJoin>().is_some()
-            {
-                let node = matched_relation;
-                at = self::through(node)?
-            } else {
-                return None;
-            }
-        }
-    }
+    let key_binding = trace_key(plan, expr, &mut through)?;
+    let binding = resolve(key_binding, &mut through)?;
     if let Some((key, leaf)) = through {
         cutoff.through.set(Through::of(plan, key, leaf)?).ok()?;
     }
@@ -527,6 +550,27 @@ mod tests {
         assert!(!cutoff.armed());
         cutoff.reached(Bound::Int(7));
         assert!(cutoff.probe(0).is_none(), "nothing was ever said about a column");
+    }
+
+    #[test]
+    fn cutoff_follows_rewritten_projection_without_changing_the_original() {
+        let plan = Plan::parse("TopN 1 offset 0 [#1.0::INTEGER ASC NULLS LAST]\n  Project #1 [#0.0::INTEGER AS a, #0.1::INTEGER AS b]\n    TableScan memory.main.t AS t #0 [x::INTEGER, y::INTEGER]").unwrap();
+        let physical = crate::plan_physical(&plan, plan.root()).unwrap();
+        let rewritten = physical
+            .rewrite(&plan, &mut |node, ctx| {
+                let mut roots = node.expressions().to_vec();
+                if node.downcast_ref::<crate::Project>().is_some() {
+                    roots.reverse();
+                }
+                node.with_new_expressions(&roots, ctx)
+            })
+            .unwrap();
+        for (candidate, column) in [(&rewritten, 1), (&physical, 0)] {
+            let top = candidate.root().node.downcast_ref::<crate::TopN>().unwrap();
+            let cutoff = Cutoff::new();
+            super::arm_physical(&cutoff, &plan, candidate, top).unwrap();
+            assert_eq!(cutoff.ordered(0), Some((column, Op::LessOrEqual)));
+        }
     }
 
     #[test]
