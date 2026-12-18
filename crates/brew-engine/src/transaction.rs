@@ -25,14 +25,16 @@ impl Shared {
         sql: &str,
         run: impl Fn() -> Result<QueryResult>,
     ) -> Result<QueryResult> {
+        self.check_catalog_available()?;
         let aborted = self.conn.txn.start_statement() == Transaction::Aborted;
         if aborted && crate::syntax::statement_kind(sql) != Some("TransactionStatement") {
             // The pin binds before it looks at the transaction, so a statement that would not bind
             // anyway says why rather than that the transaction is aborted.
             let session = self.session();
             let stmts = parse_statements(&session, sql)?;
+            let state = self.checked_read()?;
             let bound = single_statement(&stmts).and_then(|stmt| {
-                self.bind_sql_statement(stmt, &self.read(), &Parameters::default(), &session)
+                self.bind_sql_statement(stmt, &state, &Parameters::default(), &session)
             });
             if let Err(error) = bound
                 && matches!(

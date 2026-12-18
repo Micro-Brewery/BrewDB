@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use brew_catalog::{Alteration, Catalog, DEFAULT_CATALOG, Entry, QualifiedName, View, same_name};
-use brew_common::{Error, Field, LogicalType, Result, Session, SqlState, Value};
+use brew_common::{Error, LogicalType, Result, Session, SqlState, Value};
 use brew_logical_planner::bind::{Bound, Parameters, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
@@ -16,11 +16,11 @@ use brew_parser::statement::{
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
 
+use crate::foreign;
 use crate::query_context::QueryContext;
 use crate::result::{Notice, QueryResult};
 use crate::state::DatabaseState;
-use crate::{foreign, upsert};
-use brew_txn::{Mutation, TableDelete};
+use brew_txn::{TableDelete, TableUpdate};
 
 use crate::database::*;
 use crate::execution::{
@@ -178,7 +178,7 @@ impl Shared {
             && let Some(s) = stmt.downcast_ref::<InsertStatement>()
             && s.ast.insert(s.insert).explain == Some(false)
         {
-            let state = self.read();
+            let state = self.checked_read()?;
             let session = query_context.session(self.session());
             let Bound::Insert(mut insert) =
                 self.bind_sql_statement(stmt.as_ref(), &state, parameters, &session)?
@@ -208,15 +208,6 @@ impl Shared {
                 self.run_triggered(stmts, sql, parameters, query_context, parse_ns, fired)
             });
         }
-        if let [stmt] = stmts
-            && let Some(s) = stmt.downcast_ref::<InsertStatement>()
-            && s.has_returning()
-            && s.ast.insert(s.insert).conflict.is_some()
-        {
-            return self.atomically(|| {
-                self.execute_unfired(stmts, sql, parameters, query_context, parse_ns)
-            });
-        }
         self.execute_unfired(stmts, sql, parameters, query_context, parse_ns)
     }
 }
@@ -242,7 +233,7 @@ impl Shared {
         let mut tables: Vec<QualifiedName> = Vec::new();
         let mut notices = Vec::new();
         {
-            let state = self.read();
+            let state = self.checked_read()?;
             let snapshot = self.config_snapshot();
             let catalog = &state.catalog;
             for statement in stmts {
@@ -315,7 +306,7 @@ impl Shared {
                 last = Some(self.execute_statements(&step, sql, parameters, query_context, 0)?);
             }
             if options.restart {
-                let state = self.read();
+                let state = self.checked_read()?;
                 for held in state.catalog.sequences() {
                     if held.owner().is_some_and(|owner| tables.contains(owner)) {
                         let counter = held.counter();
@@ -399,6 +390,9 @@ impl Shared {
         txn.begin(false, false, 0)?;
         let result = run();
         let writing = self.writing();
+        // Publication could have invalidated the catalog while this private
+        // transaction was waiting to commit. Discard it before settlement.
+        let result = self.check_catalog_available().and(result);
         let closed = txn.finish(result.is_ok(), self.budget().pool.threads());
         let settled = self.settle(writing);
         let result = result?;
@@ -431,7 +425,7 @@ impl Shared {
         };
         let written = &ast.inserts[at as usize];
         let parts: Vec<&str> = ast.name(written.name).collect();
-        let state = self.read();
+        let state = self.checked_read()?;
         let snapshot = self.config_snapshot();
         let catalog = &state.catalog;
         // A table that is not there is the statement's own error to make.
@@ -521,7 +515,7 @@ impl Shared {
         caught: &brew_logical_planner::bind::Caught,
         query_context: &QueryContext<'_>,
     ) -> Result<()> {
-        let fields = self.read().catalog.table(&trigger.table)?.columns().to_vec();
+        let fields = self.checked_read()?.catalog.table(&trigger.table)?.columns().to_vec();
         let rows = |values: &[Vec<Value>]| brew_logical_planner::bind::Written {
             names: fields.iter().map(|field| field.name.clone()).collect(),
             types: fields.iter().map(|field| field.ty.clone()).collect(),
@@ -649,7 +643,7 @@ impl Shared {
             let result = kept(sql, parse_ns, query_context, |noted| {
                 self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
             });
-            let moved = self.read().catalog.sequences().any(|held| held.counter().moved());
+            let moved = self.checked_read()?.catalog.sequences().any(|held| held.counter().moved());
             let settled = if moved { self.settle(self.writing()) } else { Ok(()) };
             let result = result?;
             settled?;
@@ -780,9 +774,8 @@ impl Shared {
             && replayable(&bound, search_path);
         let logged = ddl
             || matches!(&bound, Bound::Insert(insert)
-            if insert.conflict.is_none()
-                && (insert.write == Write::Append
-                    || insert.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)));
+            if (insert.write == Write::Append && insert.conflict.is_none())
+                || insert.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG));
         if writes && !logged {
             self.conn.txn.unlogged();
         }
@@ -1031,74 +1024,46 @@ impl Shared {
                         stored(&field.name, &field.ty)?;
                     }
                 }
-                let writable = self.instance.writable
-                    && create.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-                    && !self.conn.txn.transacting();
-                if let Some(path) = self.instance.path.as_ref().filter(|_| writable) {
-                    // The sink writes the file, so a checkpoint writing it on a thread lands first.
-                    self.land_flight(&mut state)?;
-                    let fresh =
-                        create.source.is_some() && state.catalog.table(&create.name).is_err();
-                    if fresh
-                        && let Some(file) = crate::insert::LoadFile::candidate(
-                            crate::persisted_store(),
-                            path,
-                            &state,
-                            &create.name,
-                        )?
-                    {
-                        let plan = create.source.as_mut().expect("a source, asked for above");
-                        brew_logical_planner::optimizer::optimize_with(plan, &context)?;
-                        let pending = brew_catalog::TableMeta::new(
-                            create.name.clone(),
-                            create.columns.clone(),
-                        )?;
-                        let target = brew_logical_planner::InsertTarget {
-                            name: create.name.clone(),
-                            oid: pending.oid(),
-                            fields: create.columns.as_slice().into(),
-                        };
-                        let (load, sink) = file.start(&target, None, &[], self.budget().memory)?;
-                        drop(state);
-                        let reading = self.read();
-                        #[cfg(test)]
-                        if let Some(told) = self.instance.loading.lock().unwrap().take() {
-                            let _ = told.send(());
-                        }
-                        query_context.record_reads(
-                            plan,
-                            &reading.catalog,
-                            &session,
-                            brew_physical_planner::planner::ReadPurpose::Query,
-                        );
-                        let resolver = query_context.table_resolver(&reading);
-                        let query = brew_exec_vectorized::build_measured_into(
-                            plan,
-                            &resolver,
-                            &query_context.cancel,
-                            self.budget().memory,
-                            &seams,
-                            &session,
-                            sink.clone(),
-                        )?;
-                        query.run_loading(&query_context.cancel, self.budget().pool)?;
-                        drop(query);
-                        drop(reading);
-                        let file = load.publish(
-                            &sink,
-                            &brew_storage::engine::WriteContext {
-                                rows: sink.received(),
-                                max_threads: self.budget().pool.threads(),
-                                cancel: &query_context.cancel,
-                            },
-                        )?;
-                        let reader = file.reopen()?;
-                        let mut state = self.write();
-                        state.create_table(create.name.clone(), create.columns)?;
-                        state.row_storage_mut(&create.name)?.commit_snapshot(reader)?;
-                        let written = state.row_storage(&create.name)?.rows().len();
-                        return QueryResult::created(Some(written));
+                if let Some(plan) = create.source.as_mut()
+                    && let Some(file) = self.load_file(&mut state, &create.name, None)?
+                {
+                    brew_logical_planner::optimizer::optimize_with(plan, &context)?;
+                    let pending =
+                        brew_catalog::TableMeta::new(create.name.clone(), create.columns.clone())?;
+                    let target = brew_logical_planner::InsertTarget {
+                        name: create.name.clone(),
+                        oid: pending.oid(),
+                        fields: create.columns.as_slice().into(),
+                    };
+                    let (load, sink) = file.start(&target, &pending, self.budget().memory)?;
+                    drop(state);
+                    let reading = self.read();
+                    #[cfg(test)]
+                    if let Some(told) = self.instance.loading.lock().unwrap().take() {
+                        let _ = told.send(());
                     }
+                    query_context.record_reads(
+                        plan,
+                        &reading.catalog,
+                        &session,
+                        brew_physical_planner::planner::ReadPurpose::Query,
+                    );
+                    let resolver = query_context.table_resolver(&reading);
+                    let query = brew_exec_vectorized::build_measured_into(
+                        plan,
+                        &resolver,
+                        &query_context.cancel,
+                        self.budget().memory,
+                        &seams,
+                        &session,
+                        sink.clone(),
+                    )?;
+                    query.run_loading(&query_context.cancel, self.budget().pool)?;
+                    drop(query);
+                    drop(reading);
+                    let mut state = self.write();
+                    let written = load.publish(self, &mut state, &sink, &query_context.cancel)?;
+                    return QueryResult::created(Some(written));
                 }
                 let name = create.name.clone();
                 let skipped = create.if_not_exists && state.catalog.entry(&name).is_ok();
@@ -1364,11 +1329,7 @@ impl Shared {
                             shared: self,
                             state: &mut state,
                             name: &insert.name,
-                            returning: if insert.conflict.is_none() {
-                                insert.returning.as_deref_mut()
-                            } else {
-                                None
-                            },
+                            returning: insert.returning.as_deref_mut(),
                             projected: None,
                             checks: checks.as_mut(),
                             sql,
@@ -1387,50 +1348,6 @@ impl Shared {
                         measured = Some(done.metrics);
                         explained = done.explained;
                         (done.outcome.count, done.outcome.written)
-                    }
-                    Write::Update if insert.patched.is_some() => {
-                        let chunks = changes()?;
-                        let targets = insert.patched.clone().unwrap_or_default();
-                        let name = &insert.name;
-                        let txn = &self.conn.txn;
-                        let watched = txn.transacting() || txn.watched();
-                        let (_, values, count, flagged, scanned) =
-                            split(chunks, false, true, false)?;
-                        let (_, storage) = state.table_and_storage(name)?;
-                        if scanned != storage.rows().len() || !state.takes_rows(name) {
-                            return Err(Error::internal(
-                                "an update read only the columns it sets and cannot write the \
-                                 table again",
-                            ));
-                        }
-                        let changed = storage.patched_rows(&flagged, &targets, &values)?;
-                        if let Some(checks) = checks.as_mut() {
-                            self.check(sql, &mut state, place, name, checks, &changed)?;
-                        }
-                        foreign::missing(&state, name, &changed)?;
-                        let (table, storage) = state.table_and_storage(name)?;
-                        let claim = if watched {
-                            txn.claim(
-                                table,
-                                storage,
-                                false,
-                                (&flagged, scanned),
-                                None,
-                                !self.config_snapshot().lock_timeout().is_zero(),
-                            )?
-                        } else {
-                            None
-                        };
-                        let (table, storage) = state.table_mut(name)?;
-                        storage.patch_rows(&flagged, &targets, &changed)?;
-                        txn.record_change(
-                            table.oid(),
-                            name,
-                            claim,
-                            &flagged,
-                            Mutation::Update { fields: Some(table.columns()), images: &changed },
-                        );
-                        (count, changed)
                     }
                     Write::Delete => {
                         let chunks = changes()?;
@@ -1486,49 +1403,77 @@ impl Shared {
                     Write::Update => {
                         let chunks = changes()?;
                         let name = &insert.name;
-                        let (meta, _) = state.table_and_storage(name)?;
-                        if chunks.first().is_some_and(|chunk| chunk.width() <= meta.columns().len())
+                        let (meta, storage) = state.table_and_storage(name)?;
+                        let len = storage.rows().len();
+                        let txn = &self.conn.txn;
+                        let targets = insert.patched.as_deref();
+                        if targets.is_none()
+                            && chunks
+                                .first()
+                                .is_some_and(|chunk| chunk.width() <= meta.columns().len())
                         {
                             return Err(Error::internal(
                                 "an update cannot write an incomplete row",
                             ));
                         }
-                        let plain = meta.foreign().is_empty();
-                        let txn = &self.conn.txn;
-                        let watched = txn.transacting() || txn.watched();
-                        let needed = wanted || checks.is_some() || !plain || txn.logs() || watched;
-                        let (kept, changed, count, flagged, scanned) =
-                            split(chunks, false, needed, true)?;
+                        let needed = targets.is_some()
+                            || wanted
+                            || checks.is_some()
+                            || !meta.foreign().is_empty()
+                            || txn.logs()
+                            || txn.transacting()
+                            || txn.watched();
+                        let (kept, mut changed, count, flagged, scanned) =
+                            split(chunks, false, needed, targets.is_none())?;
+                        if let Some(targets) = targets {
+                            if scanned != len || !state.takes_rows(name) {
+                                return Err(Error::internal(
+                                    "an update read only the columns it sets and cannot write the table again",
+                                ));
+                            }
+                            changed = storage.patched_rows(&flagged, targets, &changed)?;
+                        }
                         if let Some(checks) = checks.as_mut() {
                             self.check(sql, &mut state, place, name, checks, &changed)?;
                         }
                         foreign::missing(&state, name, &changed)?;
-                        foreign::lost(&state, name, &kept)?;
-                        let (table, storage) = state.table_and_storage(name)?;
-                        let claim = if watched {
-                            txn.claim(
-                                table,
-                                storage,
-                                false,
-                                (&flagged, scanned),
-                                None,
-                                !self.config_snapshot().lock_timeout().is_zero(),
-                            )?
+                        let input = if let Some(targets) = targets {
+                            TableUpdate::Patch { rows: &flagged, targets, images: &changed }
                         } else {
-                            None
+                            foreign::lost(&state, name, &kept)?;
+                            TableUpdate::All {
+                                rows: &flagged,
+                                scanned,
+                                kept,
+                                images: &changed,
+                                appended: &[],
+                            }
                         };
-                        let len = storage.rows().len();
-                        if capture.is_some() && scanned == len {
-                            before = numbered_rows(storage, &flagged)?;
-                        }
-                        let (table, storage) = state.table_mut(name)?;
-                        storage.update_all(kept, workers)?;
-                        let mutation = if scanned != len {
-                            Mutation::Opaque
-                        } else {
-                            Mutation::Update { fields: Some(table.columns()), images: &changed }
-                        };
-                        txn.record_change(table.oid(), name, claim, &flagged, mutation);
+                        txn.update(
+                            &mut state,
+                            name,
+                            input,
+                            !self.config_snapshot().lock_timeout().is_zero()
+                                && retry_safe(&insert.source)
+                                && checks.as_ref().is_none_or(|checks| retry_safe(&checks.plan)),
+                            workers,
+                            |state| {
+                                if capture.is_some() && scanned == len {
+                                    before = numbered_rows(state.row_storage(name)?, &flagged)?;
+                                }
+                                if let Some(plan) = insert.returning.as_deref_mut() {
+                                    projected = Some(self.project_returning(
+                                        sql,
+                                        state,
+                                        place,
+                                        name,
+                                        changed.clone(),
+                                        plan,
+                                    )?);
+                                }
+                                query_context.cancel.check()
+                            },
+                        )?;
                         (count, changed)
                     }
                 };
@@ -1548,14 +1493,7 @@ impl Shared {
                 }
                 let mut result = match (projected, insert.returning) {
                     (Some(result), _) => result,
-                    (None, Some(mut plan)) => self.project_returning(
-                        sql,
-                        &state,
-                        place,
-                        &insert.name,
-                        written,
-                        &mut plan,
-                    )?,
+                    (None, Some(_)) => return Err(Error::internal("missing RETURNING preview")),
                     (None, None) => QueryResult::changed(count)?,
                 };
                 if let Some(plan) = explained {
@@ -1573,6 +1511,21 @@ impl Shared {
             }
         }
     }
+}
+
+/// A holder wait reruns the source, constraints and conflict expressions.
+/// RETURNING is evaluated only after admission. Inspect each bound function
+/// once, including defaults expanded by the binder.
+pub(crate) fn retry_safe(plan: &brew_logical_planner::Plan) -> bool {
+    (0..plan.expr_count() as u32).all(|at| {
+        let Some(call) = plan.expr_as::<brew_expr::FunctionExpr>(at) else { return true };
+        match plan.function(call.name) {
+            Some(function) => {
+                function.descriptor().retry_safe && !function.descriptor().side_effects
+            }
+            None => brew_functions::scalar::properties::named(plan.string(call.name)).retry_safe,
+        }
+    })
 }
 
 impl Shared {
@@ -1598,7 +1551,7 @@ impl Shared {
 
     // Restrict scans of the target to this statement's candidate rows. The catalog
     // and all other tables remain visible, including for extension-backed targets.
-    fn preview(
+    pub(crate) fn preview(
         &self,
         state: &DatabaseState,
         name: &QualifiedName,
@@ -1654,143 +1607,6 @@ impl Shared {
             }
         }
         Ok(())
-    }
-}
-
-impl Shared {
-    pub(crate) fn upsert(
-        &self,
-        sql: &str,
-        state: &mut DatabaseState,
-        (query_context, seams, session): (
-            &QueryContext<'_>,
-            &brew_common::seam::Settings,
-            &Session,
-        ),
-        name: &QualifiedName,
-        (conflict, checks): (
-            brew_logical_planner::bind::Conflict,
-            Option<&mut brew_logical_planner::bind::Checks>,
-        ),
-        mut batch: crate::insert::InsertBatch,
-    ) -> Result<(usize, Vec<Chunk>)> {
-        let workers = self.budget().pool.threads();
-        let (table, storage) = state.table_and_storage(name)?;
-        let types = table.types();
-        let fields = table.columns().to_vec();
-        let keys = table.guards();
-        let all: Vec<usize> = (0..fields.len()).collect();
-        let mut stored = Vec::with_capacity(storage.rows().chunk_count());
-        for at in 0..storage.rows().chunk_count() {
-            stored.push(storage.rows().read(at, &all)?);
-        }
-        let mut held = upsert::rows_of(&stored);
-        let new = upsert::rows_of(&batch.chunks);
-        let arrivals = upsert::arrivals(&keys, conflict.key, &held, &new);
-        let mut added = Vec::new();
-        let mut clashes = Vec::new();
-        for (row, arrival) in new.into_iter().zip(&arrivals) {
-            match arrival {
-                upsert::Arrival::New => added.push(row),
-                upsert::Arrival::Held(at) => clashes.push((*at, row)),
-                upsert::Arrival::Dropped => {}
-            }
-        }
-        let mut updated = Vec::new();
-        match conflict.action {
-            brew_logical_planner::bind::ConflictAction::Nothing => {}
-            brew_logical_planner::bind::ConflictAction::Replace(columns) => {
-                for (at, row) in clashes {
-                    for &column in &columns {
-                        held[at][column] = row[column].clone();
-                    }
-                    updated.push(at);
-                }
-            }
-            brew_logical_planner::bind::ConflictAction::Update { columns, mut plan, generate }
-                if !clashes.is_empty() =>
-            {
-                let matched: Vec<Vec<Value>> =
-                    clashes.iter().map(|(at, _)| held[*at].clone()).collect();
-                let incoming: Vec<Vec<Value>> =
-                    clashes.iter().map(|(_, row)| row.clone()).collect();
-                let excluded = QualifiedName::excluded();
-                let loose =
-                    fields.iter().map(|field| Field { not_null: false, ..field.clone() }).collect();
-                let mut preview =
-                    self.preview(state, name, upsert::chunks_of(&types, &matched)?)?;
-                preview.create_table(excluded.clone(), loose)?;
-                preview
-                    .row_storage_mut(&excluded)?
-                    .append_all(upsert::chunks_of(&types, &incoming)?, workers)?;
-                let context = self.optimizer(&preview)?;
-                brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
-                let under =
-                    Under::new(self.budget(), context.facts(), seams, session, Rows::ForACaller);
-                let values = upsert::rows_of(
-                    &run(sql, &plan, &preview, &query_context.internal(), under)?.into_chunks(),
-                );
-                for ((at, _), row) in clashes.iter().zip(&values) {
-                    if row.last() != Some(&Value::Boolean(true)) {
-                        continue;
-                    }
-                    for (&column, value) in columns.iter().zip(row) {
-                        held[*at][column] = value.clone();
-                    }
-                    updated.push(*at);
-                }
-                if let Some(mut generate) = generate.filter(|_| !updated.is_empty()) {
-                    let changed: Vec<Vec<Value>> =
-                        updated.iter().map(|&at| held[at].clone()).collect();
-                    let rows = upsert::chunks_of(&types, &changed)?;
-                    let preview = self.preview(state, name, rows)?;
-                    let context = self.optimizer(&preview)?;
-                    brew_logical_planner::optimizer::optimize_with(&mut generate, &context)?;
-                    let under = Under::new(
-                        self.budget(),
-                        context.facts(),
-                        seams,
-                        session,
-                        Rows::ForACaller,
-                    );
-                    let rows = upsert::rows_of(
-                        &run(sql, &generate, &preview, &query_context.internal(), under)?
-                            .into_chunks(),
-                    );
-                    for (&at, row) in updated.iter().zip(rows) {
-                        held[at] = row;
-                    }
-                }
-            }
-            brew_logical_planner::bind::ConflictAction::Update { .. } => {}
-        }
-        let count = updated.len() + added.len();
-        let mut written: Vec<Vec<Value>> = updated.iter().map(|&at| held[at].clone()).collect();
-        written.extend(added.iter().cloned());
-        let rows = upsert::chunks_of(&types, &written)?;
-        if updated.is_empty() {
-            let mut env = crate::insert::InsertOperation {
-                shared: self,
-                state,
-                name,
-                returning: None,
-                projected: None,
-                checks,
-                sql,
-                query_context,
-                expressions: Some((seams, session)),
-            };
-            batch.select(rows)?;
-            let outcome = crate::insert::InsertInput::Selected(batch).write(&mut env, true)?;
-            return Ok((outcome.count, outcome.written));
-        }
-        if let Some(checks) = checks {
-            self.check(sql, state, (query_context, seams, session), name, checks, &rows)?;
-        }
-        foreign::missing(state, name, &rows)?;
-        held.extend(added);
-        state.table_mut(name)?.1.replace_all(upsert::chunks_of(&types, &held)?, workers)?;
-        Ok((count, rows))
     }
 }
 

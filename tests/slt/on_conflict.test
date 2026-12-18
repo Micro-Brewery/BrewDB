@@ -154,3 +154,163 @@ query I
 SELECT count(*) FROM kv WHERE k = 1;
 ----
 1
+
+# RETURNING is evaluated on the proposed rows before any change is installed.
+statement ok
+CREATE TABLE totals (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+
+statement ok
+INSERT INTO totals VALUES (1, 10), (2, 20);
+
+statement error
+UPDATE totals SET v = v * 10 RETURNING v::TINYINT;
+----
+Type INT32 with value 200 can't be cast because the value is out of range for the destination type INT8
+
+query II
+SELECT * FROM totals ORDER BY id;
+----
+1	10
+2	20
+
+statement error
+INSERT INTO totals VALUES (3, 30), (2, 200) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING v::TINYINT;
+----
+Type INT32 with value 200 can't be cast because the value is out of range for the destination type INT8
+
+query II
+SELECT * FROM totals ORDER BY id;
+----
+1	10
+2	20
+
+statement ok
+PREPARE put_total AS INSERT INTO totals VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET v = v + excluded.v;
+
+statement ok
+BEGIN;
+
+statement ok
+EXECUTE put_total(2, 2);
+
+statement ok
+UPDATE totals SET v = v + 1 WHERE id = 2;
+
+statement ok
+UPDATE totals SET v = v + 1 WHERE id = 2 AND true;
+
+query II
+INSERT INTO totals VALUES (2, 5), (3, 30), (1, 4), (2, 9) ON CONFLICT (id) DO UPDATE SET v = v + excluded.v RETURNING id, v;
+----
+2	29
+1	14
+3	30
+
+statement ok
+ROLLBACK;
+
+query II
+SELECT * FROM totals ORDER BY id;
+----
+1	10
+2	20
+
+# An index on an updated column must move to the new value.
+statement ok
+CREATE INDEX v_index ON totals(v);
+
+statement ok
+EXECUTE put_total(1, 2);
+
+query I
+SELECT id FROM totals WHERE v = 12;
+----
+1
+
+query I
+SELECT count(*) FROM totals WHERE v = 10;
+----
+0
+
+statement ok
+CREATE UNIQUE INDEX unique_v ON totals(v);
+
+statement error
+INSERT INTO totals VALUES (3, 30), (2, 12) ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+----
+Duplicate key "v: 12" violates unique constraint.
+
+query II
+SELECT * FROM totals ORDER BY id;
+----
+1	12
+2	20
+
+statement ok
+CREATE TABLE child_totals (parent INTEGER REFERENCES totals(id));
+
+statement ok
+INSERT INTO child_totals VALUES (1);
+
+statement error
+INSERT INTO totals VALUES (1, 99) ON CONFLICT (id) DO UPDATE SET id = 4;
+----
+Violates foreign key constraint because key "parent: 1" is still referenced by a foreign key in a different table
+
+query II
+SELECT * FROM totals ORDER BY id;
+----
+1	12
+2	20
+
+query I
+SELECT * FROM child_totals;
+----
+1
+
+# The held key conflicts on either path. A skipped conflict action does not claim it.
+statement ok
+CREATE TABLE locked_items (id INTEGER PRIMARY KEY, qty INTEGER);
+
+statement ok
+INSERT INTO locked_items VALUES (1, 10);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE locked_items SET qty = 50 WHERE id = 1;
+
+statement ok con2
+SET lock_timeout = '0';
+
+statement error con2
+INSERT OR REPLACE INTO locked_items VALUES (1, 30);
+----
+Conflict on update!
+
+query II con2
+SELECT * FROM locked_items;
+----
+1	10
+
+statement error con2
+INSERT INTO locked_items VALUES (2, 20), (1, 30) ON CONFLICT (id) DO UPDATE SET qty = excluded.qty;
+----
+Conflict on update!
+
+query II con2
+SELECT * FROM locked_items;
+----
+1	10
+
+statement ok con2
+INSERT INTO locked_items VALUES (1, 30) ON CONFLICT (id) DO UPDATE SET qty = excluded.qty WHERE false;
+
+statement ok con1
+ROLLBACK;
+
+query II
+SELECT * FROM locked_items;
+----
+1	10

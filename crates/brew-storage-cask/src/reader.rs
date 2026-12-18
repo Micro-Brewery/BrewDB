@@ -2512,7 +2512,33 @@ impl Catalog {
     pub fn open_in(path: impl AsRef<Path>, pool: &PagePool) -> Result<Self> {
         let path = path.as_ref();
         let (file, size, slot, bytes, opening) = slot_bytes(path)?;
-        let (entries, views, card, anchor, _) = decode_catalog(&bytes, size)?;
+        Self::from_slot(path, pool, file, size, slot, &bytes, opening)
+    }
+
+    /// Read the private generation through its file handle. Register the hold
+    /// under the final path even when the inode still has a scratch name.
+    pub(super) fn staged(path: &Path, target: &Path, slot: Slot, bytes: &[u8]) -> Result<Self> {
+        let file = File::open(path).map_err(io)?;
+        let size = file.metadata().map_err(io)?.len();
+        let target = if path == target {
+            target.to_owned()
+        } else {
+            free::key(path)
+                .with_file_name(target.file_name().ok_or_else(|| invalid("missing file name"))?)
+        };
+        Self::from_slot(&target, &PagePool::default(), file, size, slot, bytes, Opening::default())
+    }
+
+    fn from_slot(
+        path: &Path,
+        pool: &PagePool,
+        file: File,
+        size: u64,
+        slot: Slot,
+        bytes: &[u8],
+        opening: Opening,
+    ) -> Result<Self> {
+        let (entries, views, card, anchor, _) = decode_catalog(bytes, size)?;
         remember_card(path, card.as_ref());
         let map = Mapped::open_until(&file, size, Arc::clone(&pool.told)).map(Arc::new);
         // Until this and the last reader of this generation are gone, no commit writes into a run

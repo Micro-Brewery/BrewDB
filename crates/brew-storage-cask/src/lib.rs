@@ -744,7 +744,7 @@ fn walk_checksummed(
     Ok(finish_checksum(lanes, &buffer[whole..filled], length as u64))
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slot {
     offset: u64,
     length: u32,

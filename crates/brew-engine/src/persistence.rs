@@ -1376,6 +1376,7 @@ impl Shared {
     }
 
     pub(crate) fn settle(&self, writing: MutexGuard<'_, ()>) -> Result<()> {
+        self.check_catalog_available()?;
         if self.conn.txn.transacting() {
             return Ok(());
         }
@@ -1409,6 +1410,7 @@ impl Shared {
                             return Ok(());
                         }
                         let _writing = self.writing();
+                        self.check_catalog_available()?;
                         let mut state = self.committed();
                         let mut journal = self.committed_journal();
                         // Another commit may have checkpointed while this one waited.

@@ -14,7 +14,7 @@ use brew_logical_planner::direct::{
 };
 use brew_logical_planner::{NodeRef, Plan};
 use brew_storage::engine::TableStorage;
-use brew_storage::{Point, PointLookup, Reach, RowStorage, RowStorageMut, Spot, TableResolver};
+use brew_storage::{Point, PointLookup, Reach, Spot, TableResolver};
 use brew_vector::{Chunk, Vector};
 
 // ---------------------------------------------------------------------------
@@ -561,10 +561,9 @@ pub fn lookup_target(
 }
 
 /// Shared implementation for [`direct_targets`] and `DirectWriteEnv`-based target resolution.
-fn direct_targets_with(
+fn insert_columns(
     catalog: &Catalog,
     path: &brew_catalog::SearchPath,
-    has_row_storage: impl FnOnce(&QualifiedName) -> bool,
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
     let parts: Vec<&str> = direct.name.iter().map(String::as_str).collect();
@@ -575,10 +574,6 @@ fn direct_targets_with(
         return None;
     }
     let table = catalog.table(&name).ok()?;
-    // External (non-RowStorage) storages route through the statement writer path (`create_writer`).
-    if !has_row_storage(&name) {
-        return None;
-    }
     if !table.checks().is_empty()
         || !table.foreign().is_empty()
         || table.clustering().is_some()
@@ -640,18 +635,9 @@ pub fn direct_targets(
     resolver: &dyn TableResolver<'_>,
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
-    direct_targets_with(
-        catalog,
-        path,
-        |name| {
-            resolver
-                .resolve_table(&name.catalog, &name.schema, &name.table)
-                .ok()
-                .and_then(TableStorage::row_storage)
-                .is_some()
-        },
-        direct,
-    )
+    let (name, targets) = insert_columns(catalog, path, direct)?;
+    resolver.resolve_table(&name.catalog, &name.schema, &name.table).ok()?.row_storage()?;
+    Some((name, targets))
 }
 
 /// Resolves the target table, key columns, and `SET` column indices for a [`PointWrite`], returning
@@ -698,24 +684,17 @@ pub fn writes_in_place(catalog: &Catalog, target: &Target) -> bool {
 }
 
 /// Shared implementation for [`upsert_target`] and `DirectWriteEnv`-based upsert resolution.
-fn upsert_target_with<'s>(
+fn upsert_columns(
     catalog: &Catalog,
     path: &brew_catalog::SearchPath,
-    row_storage: impl Fn(&QualifiedName) -> Option<&'s dyn RowStorage>,
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
-    let (name, targets) = direct_targets_with(
-        catalog,
-        path,
-        |resolved| row_storage(resolved).is_some(),
-        &upsert.insert,
-    )?;
+    let (name, targets) = insert_columns(catalog, path, &upsert.insert)?;
     if !targets.fills.is_empty() {
         return None;
     }
     let targets = targets.at;
     let table = catalog.table(&name).ok()?;
-    let storage = row_storage(&name)?;
     let guards = table.guards();
     let [guard] = guards.as_slice() else { return None };
     if !upsert.key.is_empty() {
@@ -768,7 +747,16 @@ fn upsert_target_with<'s>(
         }),
         _ => false,
     };
-    if pointed || rekeys || !storage.finds_by(&guard.columns) {
+    let touches_index = table.indexes().iter().any(|index| {
+        index.columns.iter().any(|&at| match &upsert.action {
+            Action::Nothing => false,
+            Action::Replace => targets.contains(&at) && !guard.columns.contains(&at),
+            Action::Update(changes) => changes
+                .iter()
+                .any(|(column, _)| upsert.insert.compare.same(&table.columns()[at].name, column)),
+        })
+    });
+    if pointed || rekeys || touches_index {
         return None;
     }
     Some((name, targets, guard.columns.clone()))
@@ -783,17 +771,10 @@ pub fn upsert_target(
     resolver: &dyn TableResolver<'_>,
     upsert: &Upsert,
 ) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
-    upsert_target_with(
-        catalog,
-        path,
-        |name| {
-            resolver
-                .resolve_table(&name.catalog, &name.schema, &name.table)
-                .ok()
-                .and_then(TableStorage::row_storage)
-        },
-        upsert,
-    )
+    let (name, targets, key) = upsert_columns(catalog, path, upsert)?;
+    let storage =
+        resolver.resolve_table(&name.catalog, &name.schema, &name.table).ok()?.row_storage()?;
+    storage.finds_by(&key).then_some((name, targets, key))
 }
 
 /// Computes the stable prepared-statement result column types (`duckdb_prepared_statements()`) by
@@ -1056,7 +1037,28 @@ pub fn direct_plan(
 // Unified Direct Read Execution
 // ---------------------------------------------------------------------------
 
-use brew_txn::ReadSetEntry;
+/// What a direct lookup observed, including a key that was absent.
+#[derive(Debug)]
+pub enum DirectRead {
+    /// Range and index-front lookups cover the table conservatively.
+    Table(i64),
+    /// The exact key used for a point lookup.
+    Key {
+        /// Resolved table identity.
+        oid: i64,
+        /// Columns in key order.
+        fields: Vec<Field>,
+        /// Search values in the same order.
+        values: Vec<Value>,
+    },
+}
+
+impl DirectRead {
+    fn key(table: &TableMeta, key: &[usize], values: Vec<Value>) -> Self {
+        let fields = key.iter().map(|&at| table.columns()[at].clone()).collect();
+        Self::Key { oid: table.oid(), fields, values }
+    }
+}
 
 /// Result payload produced by [`run_read`].
 #[derive(Debug)]
@@ -1072,7 +1074,7 @@ pub struct DirectReadOutcome {
     /// Whether any output column may carry a `TIMESTAMPTZ` requiring session formatting.
     pub zoned: bool,
     /// SSI read footprint to record for serializable transactions.
-    pub read: ReadSetEntry,
+    pub read: DirectRead,
 }
 
 /// Runs a direct keyed read (`Shape::Lookup`, `Shape::Range`, or `Shape::Front`) against `catalog`
@@ -1145,7 +1147,7 @@ fn run_lookup<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        read: ReadSetEntry::key(table, &target.key, values),
+        read: DirectRead::key(table, &target.key, values),
     }))
 }
 
@@ -1191,7 +1193,7 @@ fn run_range<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        read: ReadSetEntry::table(table.oid()),
+        read: DirectRead::Table(table.oid()),
     }))
 }
 
@@ -1245,7 +1247,7 @@ fn run_front<'a>(
         types: Arc::clone(&target.types),
         origins: Arc::clone(&target.origins),
         zoned: target.zoned,
-        read: ReadSetEntry::table(table.oid()),
+        read: DirectRead::Table(table.oid()),
     }))
 }
 
@@ -1294,25 +1296,6 @@ impl DirectWriteOutcome {
     }
 }
 
-/// WAL and transaction write-set effects emitted after a direct storage mutation succeeds.
-#[derive(Debug)]
-pub enum DirectWriteEffect {
-    /// An existing row at `row_number` was updated in place (direct `UPDATE` or `UPSERT` conflict
-    /// update/replace).
-    UpdatedRow {
-        /// Catalog table OID.
-        table_oid: i64,
-        /// Resolved table name.
-        table_name: QualifiedName,
-        /// Table column schema, populated when [`DirectWriteEnv::journals`] returned `true`.
-        fields: Option<Vec<Field>>,
-        /// Physical row number updated in place.
-        row_number: u64,
-        /// Full post-update single-row chunk image.
-        image: Chunk,
-    },
-}
-
 /// Runtime hooks provided by the coordinating database engine (`brew-engine`) for [`run_write`].
 pub trait DirectWriteEnv {
     /// Deliver typed rows to the shared physical Insert once direct binding succeeds.
@@ -1333,16 +1316,27 @@ pub trait DirectWriteEnv {
     /// Returns a catalog error if the table does not exist or has no storage entry.
     fn table_storage(&self, name: &QualifiedName) -> Result<&dyn TableStorage>;
 
-    /// Borrows the [`PointLookup`] capability for `name`, if supported by its storage.
-    fn point_lookup(&self, name: &QualifiedName) -> Option<&dyn PointLookup> {
-        self.table_storage(name).ok()?.point_lookup()
-    }
+    /// Insert the row selected by a key miss under ON CONFLICT.
+    ///
+    /// # Errors
+    /// Constraint and storage failures are terminal.
+    fn insert_selected(&mut self, name: &QualifiedName, row: &[Value]) -> Result<()>;
 
-    /// Whether the connection currently has an active read-write transaction open.
-    fn transacting(&self) -> bool;
-
-    /// Whether writes to `name` are staged into the write-ahead journal.
-    fn journals(&self, name: &QualifiedName) -> bool;
+    /// Apply one located update. An ordinary UPDATE reports whether all
+    /// assignments are additive. A conflict action passes None for a whole row.
+    /// Only a storage decline without a write may return Ok(false).
+    ///
+    /// # Errors
+    /// Propagates conflicts and storage errors to the engine.
+    fn update(
+        &mut self,
+        name: &QualifiedName,
+        spot: Spot,
+        targets: &[usize],
+        values: &[Value],
+        image: &Chunk,
+        additive: Option<bool>,
+    ) -> Result<bool>;
 
     /// Apply a located DELETE through the same transaction protocol as a scan.
     ///
@@ -1362,53 +1356,8 @@ pub trait DirectWriteEnv {
         fills: &[(usize, Fill)],
     ) -> Result<()>;
 
-    /// Rejects rows whose uniqueness keys were committed to `name` by another transaction since
-    /// the current transaction's snapshot.
-    ///
-    /// # Errors
-    /// Returns a duplicate-key constraint error or storage read error if a conflict exists.
-    fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()>;
-
-    /// Checks whether the row at `row_number` (out of `table_rows` rows in `name`) can be claimed
-    /// for an in-place update without conflicting with concurrent transactions, staging
-    /// any resulting claim marks internally for commitment in [`Self::on_write_effect`].
-    ///
-    /// `updated_columns` is `Some((columns, all_additive))` for direct keyed `UPDATE`s and `None`
-    /// for `UPSERT` conflict updates.
-    ///
-    /// Returning `false` signals a conflict so [`run_write`] returns `None` and falls back to the
-    /// general statement path (which handles wait-die lock waiting and conflict reporting).
-    fn prepare_row_claim(
-        &mut self,
-        name: &QualifiedName,
-        row_number: u64,
-        table_rows: usize,
-        updated_columns: Option<(&[usize], bool)>,
-    ) -> bool {
-        let _ = (name, row_number, table_rows, updated_columns);
-        true
-    }
-
-    /// Borrows `name`'s [`TableMeta`] and mutable [`RowStorageMut`] for appending, in-place
-    /// patching, or removing rows while advancing catalog generation and preserving cached key
-    /// placings.
-    ///
-    /// # Errors
-    /// Returns any catalog, storage, or callback error.
-    fn with_table_appending<T>(
-        &mut self,
-        name: &QualifiedName,
-        f: impl FnOnce(&TableMeta, &mut dyn RowStorageMut) -> Result<T>,
-    ) -> Result<T>;
-
-    /// Records an serializable read emitted by a direct spot lookup before mutation.
-    fn on_read(&mut self, entry: ReadSetEntry) {
-        let _ = entry;
-    }
-
-    /// Records WAL, transaction write-set, and row-claim effects produced by a direct write that
-    /// succeeded against storage.
-    fn on_write_effect(&mut self, effect: DirectWriteEffect);
+    /// Record a completed lookup, including a key miss.
+    fn on_read(&mut self, read: DirectRead);
 }
 
 /// Runs a direct keyed write (`Shape::Insert`, `Shape::Write`, or `Shape::Upsert`) through `env`.
@@ -1417,7 +1366,7 @@ pub trait DirectWriteEnv {
 /// trigger absence before invoking this function.
 ///
 /// Returns `None` whenever the fast path declines (non-write shape, unresolved or ineligible
-/// target, coercion outside direct rules, update conflict requiring wait-die, or storage
+/// target, coercion outside direct rules, or storage
 /// unable to apply an in-place update), leaving the statement to fall back cleanly to full
 /// bind/plan/execute.
 pub fn run_write<E: DirectWriteEnv>(
@@ -1428,8 +1377,8 @@ pub fn run_write<E: DirectWriteEnv>(
     match shape {
         Shape::Insert(direct) => run_insert(env, direct, given),
         Shape::Write(write) if write.delete => run_delete(env, write, given).transpose(),
-        Shape::Write(write) => run_update(env, write, given),
-        Shape::Upsert(upsert) => run_upsert(env, upsert, given),
+        Shape::Write(write) => run_update(env, write, given).transpose(),
+        Shape::Upsert(upsert) => run_upsert(env, upsert, given).transpose(),
         Shape::Lookup(_) | Shape::Range(_) | Shape::Front(_) => None,
     }
 }
@@ -1438,24 +1387,9 @@ fn direct_targets_env<E: DirectWriteEnv>(
     env: &E,
     direct: &Direct,
 ) -> Option<(QualifiedName, Targets)> {
-    direct_targets_with(
-        env.catalog(),
-        env.search_path(),
-        |name| env.table_storage(name).ok().and_then(TableStorage::row_storage).is_some(),
-        direct,
-    )
-}
-
-fn upsert_target_env<E: DirectWriteEnv>(
-    env: &E,
-    upsert: &Upsert,
-) -> Option<(QualifiedName, Vec<usize>, Vec<usize>)> {
-    upsert_target_with(
-        env.catalog(),
-        env.search_path(),
-        |name| env.table_storage(name).ok().and_then(TableStorage::row_storage),
-        upsert,
-    )
+    let (name, targets) = insert_columns(env.catalog(), env.search_path(), direct)?;
+    env.table_storage(&name).ok()?.row_storage()?;
+    Some((name, targets))
 }
 
 fn cached_point_write_target(
@@ -1540,194 +1474,154 @@ fn run_upsert<E: DirectWriteEnv>(
     env: &mut E,
     upsert: &Upsert,
     given: Given<'_>,
-) -> Option<Result<DirectWriteOutcome>> {
-    let transacting = env.transacting();
-    let (name, targets, key) = upsert_target_env(env, upsert)?;
-    let [items] = upsert.insert.rows.as_slice() else { return None };
-    let (row, read, spotted, oid, table_rows) = {
-        let table = env.catalog().table(&name).ok()?;
-        let storage = env.table_storage(&name).ok()?.row_storage()?;
-        let fields = table.columns();
-        let row = typed_row(items, given, &targets, table)?;
-        if row.iter().zip(fields).any(|(value, field)| value.is_null() && field.not_null) {
-            return None;
-        }
-        let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
-        let all: Vec<usize> = (0..fields.len()).collect();
-        let spotted = execute_spot(storage, &key, &values, &all).ok()??;
-        (row, ReadSetEntry::key(table, &key, values), spotted, table.oid(), storage.rows().len())
+) -> Result<Option<DirectWriteOutcome>> {
+    let Some((name, targets, key)) = upsert_columns(env.catalog(), env.search_path(), upsert)
+    else {
+        return Ok(None);
     };
-    env.on_read(read);
+    let [items] = upsert.insert.rows.as_slice() else { return Ok(None) };
+    let table = env.catalog().table(&name)?;
+    let Some(storage) = env.table_storage(&name)?.row_storage() else { return Ok(None) };
+    if !storage.finds_by(&key) {
+        return Ok(None);
+    }
+    let fields = table.columns();
+    let Some(row) = typed_row(items, given, &targets, table) else { return Ok(None) };
+    if row.iter().zip(fields).any(|(value, field)| value.is_null() && field.not_null) {
+        return Ok(None);
+    }
+    let values: Vec<Value> = key.iter().map(|&at| row[at].clone()).collect();
+    let all: Vec<usize> = (0..fields.len()).collect();
+    let Some(spotted) = execute_spot(storage, &key, &values, &all)? else { return Ok(None) };
+    let read = DirectRead::key(table, &key, values);
     let Some((spot, held)) = spotted else {
-        // Nobody holds the key, so the row goes in.
-        if transacting {
-            env.refuse_row_keys_since(&name, &[row.as_slice()]).ok()?;
-        }
-        return Some(
-            env.insert(&name, &[&row])
-                .map(|()| DirectWriteOutcome::Changed { rows: 1, mutated: true }),
-        );
+        env.insert_selected(&name, &row)?;
+        env.on_read(read);
+        return Ok(Some(DirectWriteOutcome::Changed { rows: 1, mutated: true }));
     };
     if matches!(upsert.action, Action::Nothing) {
-        return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
+        env.on_read(read);
+        return Ok(Some(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
     }
-    let (sets, written, image, journal_fields) = {
-        let table = env.catalog().table(&name).ok()?;
-        let fields = table.columns();
-        let column = |written: &str| {
-            upsert.insert.compare.find(fields.iter().map(|field| field.name.as_str()), written)
-        };
-        let typed =
-            |value: Value, at: usize| coerce_value(&value, &fields[at].ty, table.declared_type(at));
-        let mut sets = Vec::new();
-        let mut written = Vec::new();
-        match &upsert.action {
-            Action::Nothing => unreachable!("handled above"),
-            Action::Replace => {
-                for &at in &targets {
-                    if key.contains(&at) {
-                        // The key the row was found by, which the new row has to hold as it is.
-                        let was = held.column(at).ok()?.try_value_at(0).ok()?;
-                        if was != row[at] {
-                            return None;
-                        }
-                        continue;
+    let mut sets = Vec::new();
+    let mut written = Vec::new();
+    match &upsert.action {
+        Action::Nothing => unreachable!("handled above"),
+        Action::Replace => {
+            for &at in &targets {
+                if key.contains(&at) {
+                    if held.try_value_at(0, at)? != row[at] {
+                        return Ok(None);
                     }
-                    sets.push(at);
-                    written.push(row[at].clone());
+                    continue;
                 }
-            }
-            Action::Update(changes) => {
-                for (named, change) in changes {
-                    let at = column(named)?;
-                    let source = |source: &Source| match source {
-                        Source::Given(item) => given.value(item),
-                        Source::Excluded(named) => Some(row[column(named)?].clone()),
-                    };
-                    let value = match change {
-                        Change::To(from) => typed(source(from)?, at)?,
-                        Change::Add(by, minus) => {
-                            let was = held.column(at).ok()?.try_value_at(0).ok()?;
-                            shifted(&was, &source(by)?, *minus, &fields[at].ty)?
-                        }
-                    };
-                    sets.push(at);
-                    written.push(value);
-                }
+                sets.push(at);
+                written.push(row[at].clone());
             }
         }
-        if sets.iter().any(|at| key.contains(at))
-            || sets.iter().zip(&written).any(|(&at, value)| value.is_null() && fields[at].not_null)
-        {
-            return None;
+        Action::Update(changes) => {
+            let column = |written: &str| {
+                upsert.insert.compare.find(fields.iter().map(|field| field.name.as_str()), written)
+            };
+            for (named, change) in changes {
+                let Some(at) = column(named) else { return Ok(None) };
+                let (Change::To(source) | Change::Add(source, _)) = change;
+                let Some(value) = (match source {
+                    Source::Given(item) => given.value(item),
+                    Source::Excluded(named) => column(named).map(|at| row[at].clone()),
+                }) else {
+                    return Ok(None);
+                };
+                let Some(value) = (match change {
+                    Change::To(_) => coerce_value(&value, &fields[at].ty, table.declared_type(at)),
+                    Change::Add(_, minus) => {
+                        shifted(&held.try_value_at(0, at)?, &value, *minus, &fields[at].ty)
+                    }
+                }) else {
+                    return Ok(None);
+                };
+                if value.is_null() && fields[at].not_null {
+                    return Ok(None);
+                }
+                sets.push(at);
+                written.push(value);
+            }
         }
-        let mut columns = held.loosened().into_columns();
-        for (&at, value) in sets.iter().zip(&written) {
-            let ty = fields[at].ty.clone();
-            columns[at] = Vector::from_values(ty, std::slice::from_ref(value)).ok()?;
-        }
-        let image = Chunk::with_rows(columns, 1).ok()?;
-        let journal_fields = env.journals(&name).then(|| fields.to_vec());
-        (sets, written, image, journal_fields)
-    };
-    if !env.prepare_row_claim(&name, spot.number, table_rows, None) {
-        return None;
     }
-    let applied = match env
-        .with_table_appending(&name, |_, storage| storage.put_row(spot, &sets, &written, &image))
-    {
-        Ok(applied) => applied,
-        Err(err) => return Some(Err(err)),
-    };
-    if !applied {
-        return None;
+    let image = updated_row(held, fields, &sets, &written)?;
+    if !env.update(&name, spot, &sets, &written, &image, None)? {
+        return Ok(None);
     }
-    env.on_write_effect(DirectWriteEffect::UpdatedRow {
-        table_oid: oid,
-        table_name: name,
-        fields: journal_fields,
-        row_number: spot.number,
-        image,
-    });
-    Some(Ok(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
+    env.on_read(read);
+    Ok(Some(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
 }
 
 fn run_update<E: DirectWriteEnv>(
     env: &mut E,
     write: &PointWrite,
     given: Given<'_>,
-) -> Option<Result<DirectWriteOutcome>> {
-    let keys =
-        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
-    let target = cached_point_write_target(env.catalog(), env.search_path(), write)?;
+) -> Result<Option<DirectWriteOutcome>> {
+    let Some(keys) =
+        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(target) = cached_point_write_target(env.catalog(), env.search_path(), write) else {
+        return Ok(None);
+    };
     let name = &target.name;
     let sets = target.sets.as_slice();
-    let (spotted, oid, table_rows, read) = {
-        let table = env.catalog().table(name).ok()?;
-        let storage = env.table_storage(name).ok()?.row_storage()?;
-        if !writes_in_place(env.catalog(), &target)
-            || !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &keys)
-        {
-            return None;
-        }
-        let spotted = execute_spot(storage, &target.key, &keys, &target.columns).ok()??;
-        (spotted, table.oid(), storage.rows().len(), ReadSetEntry::key(table, &target.key, keys))
+    let table = env.catalog().table(name)?;
+    let fields = table.columns();
+    if !writes_in_place(env.catalog(), &target)
+        || !keys_fit(fields, |at| table.declared_type(at), &target.key, &keys)
+    {
+        return Ok(None);
+    }
+    let Some(storage) = env.table_storage(name)?.row_storage() else { return Ok(None) };
+    let Some(spotted) = execute_spot(storage, &target.key, &keys, &target.columns)? else {
+        return Ok(None);
     };
-    env.on_read(read);
+    let read = DirectRead::key(table, &target.key, keys);
     let Some((spot, row)) = spotted else {
-        // No row holds the key, so nothing changes and there is nothing to commit.
-        return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
+        env.on_read(read);
+        return Ok(Some(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
     };
     let all_additive = write.sets.iter().all(|(_, set)| matches!(set, Set::Add(..)));
-    if !env.prepare_row_claim(name, spot.number, table_rows, Some((sets, all_additive))) {
-        return None;
-    }
-    let (values, image, journal_fields) = {
-        let table = env.catalog().table(name).ok()?;
-        let fields = table.columns();
-        let mut values = Vec::with_capacity(sets.len());
-        for ((_, set), &column) in write.sets.iter().zip(sets) {
-            let ty = &fields[column].ty;
-            let value = match set {
-                Set::To(item) => {
-                    coerce_value(&given.value(item)?, ty, table.declared_type(column))?
-                }
-                Set::Add(item, minus) => {
-                    let was = row.column(column).ok()?.try_value_at(0).ok()?;
-                    shifted(&was, &given.value(item)?, *minus, ty)?
-                }
-            };
-            if value.is_null() && fields[column].not_null {
-                return None;
-            }
-            values.push(value);
+    let mut values = Vec::with_capacity(sets.len());
+    for ((_, set), &column) in write.sets.iter().zip(sets) {
+        let ty = &fields[column].ty;
+        let (Set::To(item) | Set::Add(item, _)) = set;
+        let Some(value) = given.value(item) else { return Ok(None) };
+        let Some(value) = (match set {
+            Set::To(_) => coerce_value(&value, ty, table.declared_type(column)),
+            Set::Add(_, minus) => shifted(&row.try_value_at(0, column)?, &value, *minus, ty),
+        }) else {
+            return Ok(None);
+        };
+        if value.is_null() && fields[column].not_null {
+            return Ok(None);
         }
-        let mut columns = row.loosened().into_columns();
-        for (&column, value) in sets.iter().zip(&values) {
-            let ty = fields[column].ty.clone();
-            columns[column] = Vector::from_values(ty, std::slice::from_ref(value)).ok()?;
-        }
-        let image = Chunk::with_rows(columns, 1).ok()?;
-        let journal_fields = env.journals(name).then(|| fields.to_vec());
-        (values, image, journal_fields)
-    };
-    let applied = match env
-        .with_table_appending(name, |_, storage| storage.put_row(spot, sets, &values, &image))
-    {
-        Ok(applied) => applied,
-        Err(err) => return Some(Err(err)),
-    };
-    if !applied {
-        return None;
+        values.push(value);
     }
-    env.on_write_effect(DirectWriteEffect::UpdatedRow {
-        table_oid: oid,
-        table_name: name.clone(),
-        fields: journal_fields,
-        row_number: spot.number,
-        image,
-    });
-    Some(Ok(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
+    let image = updated_row(row, fields, sets, &values)?;
+    if !env.update(name, spot, sets, &values, &image, Some(all_additive))? {
+        return Ok(None);
+    }
+    env.on_read(read);
+    Ok(Some(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
+}
+
+fn updated_row(row: Chunk, fields: &[Field], sets: &[usize], values: &[Value]) -> Result<Chunk> {
+    if row.width() != fields.len() || row.len() != 1 {
+        return Err(brew_common::Error::internal("point update needs a single complete row"));
+    }
+    let mut columns = row.loosened().into_columns();
+    for (&column, value) in sets.iter().zip(values) {
+        columns[column] =
+            Vector::from_values(fields[column].ty.clone(), std::slice::from_ref(value))?;
+    }
+    Chunk::with_rows(columns, 1)
 }
 
 // None means the key or storage cannot answer. Once a lookup answers, even
@@ -1757,7 +1651,7 @@ fn run_delete<E: DirectWriteEnv>(
     let Some(spotted) = execute_spot(storage, &target.key, &keys, &target.key)? else {
         return Ok(None);
     };
-    let read = ReadSetEntry::key(table, &target.key, keys);
+    let read = DirectRead::key(table, &target.key, keys);
     let mutated = spotted.is_some();
     if let Some((spot, _)) = spotted {
         env.delete(name, spot.number)?;
@@ -1783,6 +1677,7 @@ mod tests {
     use brew_storage::table_scanner::{
         ScanCapabilities, ScanRequest, TableScanner, TableStatistics,
     };
+    use brew_storage::{RowStorage, RowStorageMut};
 
     use super::*;
 
@@ -2394,13 +2289,11 @@ mod tests {
     struct MockEnv {
         catalog: Catalog,
         tables: BTreeMap<i64, MockRowStorage>,
-        transacting: bool,
-        journals: bool,
         allow_claim: bool,
         refuse_keys: bool,
         txn_start_utc: i64,
-        reads: Vec<ReadSetEntry>,
-        effects: Vec<DirectWriteEffect>,
+        reads: Vec<DirectRead>,
+        updates: Vec<u64>,
         last_claim_delta: Option<bool>,
     }
 
@@ -2409,13 +2302,11 @@ mod tests {
             Self {
                 catalog: Catalog::new(),
                 tables: BTreeMap::new(),
-                transacting: false,
-                journals: false,
                 allow_claim: true,
                 refuse_keys: false,
                 txn_start_utc: 1_700_000_000_000_000,
                 reads: Vec::new(),
-                effects: Vec::new(),
+                updates: Vec::new(),
                 last_claim_delta: None,
             }
         }
@@ -2497,14 +2388,6 @@ mod tests {
                 .ok_or_else(|| Error::catalog("missing"))
         }
 
-        fn transacting(&self) -> bool {
-            self.transacting
-        }
-
-        fn journals(&self, _name: &QualifiedName) -> bool {
-            self.journals
-        }
-
         fn fill_defaults(
             &mut self,
             name: &QualifiedName,
@@ -2516,25 +2399,41 @@ mod tests {
             apply_fill_defaults(rows, fills, table, || start, |utc| utc + 3_600_000_000)
         }
 
-        fn refuse_row_keys_since(&self, _name: &QualifiedName, _rows: &[&[Value]]) -> Result<()> {
+        fn insert_selected(&mut self, name: &QualifiedName, row: &[Value]) -> Result<()> {
             if self.refuse_keys {
-                Err(Error::constraint("duplicate key committed concurrently"))
-            } else {
-                Ok(())
+                return Err(Error::constraint("duplicate key"));
             }
+            self.insert(name, &[row])
         }
 
-        fn prepare_row_claim(
+        fn update(
             &mut self,
-            _name: &QualifiedName,
-            _row_number: u64,
-            _table_rows: usize,
-            updated_columns: Option<(&[usize], bool)>,
-        ) -> bool {
-            self.last_claim_delta = updated_columns.map(|(_, delta)| delta);
-            self.allow_claim
+            name: &QualifiedName,
+            spot: Spot,
+            targets: &[usize],
+            values: &[Value],
+            image: &Chunk,
+            additive: Option<bool>,
+        ) -> Result<bool> {
+            if !self.allow_claim {
+                return Err(Error::transaction("update conflict"));
+            }
+            self.last_claim_delta = additive;
+            let applied = self.with_table_appending(name, |_, storage| {
+                storage.put_row(spot, targets, values, image)
+            })?;
+            if applied {
+                self.updates.push(spot.number);
+            }
+            Ok(applied)
         }
 
+        fn on_read(&mut self, read: DirectRead) {
+            self.reads.push(read);
+        }
+    }
+
+    impl MockEnv {
         fn with_table_appending<T>(
             &mut self,
             name: &QualifiedName,
@@ -2544,14 +2443,6 @@ mod tests {
             let oid = meta.oid();
             let storage = self.tables.get_mut(&oid).ok_or_else(|| Error::catalog("missing"))?;
             f(meta, storage)
-        }
-
-        fn on_read(&mut self, entry: ReadSetEntry) {
-            self.reads.push(entry);
-        }
-
-        fn on_write_effect(&mut self, effect: DirectWriteEffect) {
-            self.effects.push(effect);
         }
     }
 
@@ -2948,7 +2839,7 @@ mod tests {
         assert_eq!(outcome.chunks[0].column(0).unwrap().value_at(0), Value::Varchar("b".into()));
         assert!(matches!(
             outcome.read,
-            ReadSetEntry { oid:table_oid, scope:brew_txn::ReadScope::Key { ref fields,ref values } }
+            DirectRead::Key { oid:table_oid, ref fields,ref values }
                 if table_oid == oid && fields == &env.catalog.table(&qname).unwrap().columns()[..1] && values == &[Value::BigInt(2)]
         ));
         // Second execution reuses cached Resolved target.
@@ -2987,9 +2878,7 @@ mod tests {
         let vals: Vec<Value> =
             outcome.chunks.iter().map(|c| c.column(0).unwrap().value_at(0)).collect();
         assert_eq!(vals, vec![Value::Varchar("c".into()), Value::Varchar("b".into())]);
-        assert!(
-            matches!(outcome.read, ReadSetEntry{oid:table_oid,scope:brew_txn::ReadScope::Table} if table_oid == oid)
-        );
+        assert!(matches!(outcome.read, DirectRead::Table(table_oid) if table_oid == oid));
 
         // Limit above RANGE_ROWS declines to fallback.
         let too_many = [Value::BigInt(1), Value::BigInt((RANGE_ROWS + 1) as i64)];
@@ -3071,7 +2960,6 @@ mod tests {
                 Some("now()".into()),
             ]);
         }
-        env.journals = true;
 
         // 1. Direct INSERT omitting id (nextval) and ts (now()) with RETURNING id, qty.
         let insert = Direct {
@@ -3148,10 +3036,7 @@ mod tests {
             .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
         assert_eq!(env.last_claim_delta, Some(true));
-        assert!(matches!(
-            env.effects.last(),
-            Some(DirectWriteEffect::UpdatedRow { row_number: 0, .. })
-        ));
+        assert_eq!(env.updates, [0]);
 
         // Absent key update returns Changed { rows: 0, mutated: false }.
         let missing = [Value::Integer(5), Value::BigInt(999)];
@@ -3160,9 +3045,13 @@ mod tests {
             .expect("ok");
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 0, mutated: false }));
 
-        // Claim conflict returns None (fallback to wait-die plan).
+        // Claim conflicts are terminal for this attempt.
         env.allow_claim = false;
-        assert!(run_write(&mut env, Shape::Write(&update), Given::Positional(&upd_vals)).is_none());
+        assert!(
+            run_write(&mut env, Shape::Write(&update), Given::Positional(&upd_vals))
+                .unwrap()
+                .is_err()
+        );
         env.allow_claim = true;
 
         // 3. Direct UPSERT (DO UPDATE SET qty = qty + excluded.qty).
@@ -3204,11 +3093,14 @@ mod tests {
         let oid = env.catalog.table(&qname).unwrap().oid();
         assert_eq!(env.tables[&oid].rows[0][1], Value::Integer(15));
 
-        // New key 2 -> inserts row; if refuse_row_keys_since errors in txn, falls back (None).
+        // A failed append of a new key is terminal.
         let ups_new = [Value::BigInt(2), Value::Integer(42)];
-        env.transacting = true;
         env.refuse_keys = true;
-        assert!(run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new)).is_none());
+        assert!(
+            run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new))
+                .unwrap()
+                .is_err()
+        );
         env.refuse_keys = false;
         let outcome = run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_new))
             .expect("taken")
@@ -3243,8 +3135,15 @@ mod tests {
         let delete =
             |env: &mut MockEnv| run_write(env, Shape::Write(&delete), Given::Positional(&del_vals));
         let reads = env.reads.len();
-        let effects = env.effects.len();
+        let updates = env.updates.len();
         env.tables.get_mut(&oid).unwrap().fail_spot = true;
+        for result in [
+            run_write(&mut env, Shape::Write(&update), Given::Positional(&upd_vals)),
+            run_write(&mut env, Shape::Upsert(&upsert), Given::Positional(&ups_existing)),
+        ] {
+            let error = result.expect("lookup errors are terminal").unwrap_err();
+            assert!(error.to_string().contains("failed spot"));
+        }
         let error = delete(&mut env).expect("lookup errors are terminal").unwrap_err();
         assert!(error.to_string().contains("failed spot"));
         env.tables.get_mut(&oid).unwrap().fail_spot = false;
@@ -3262,7 +3161,7 @@ mod tests {
         env.tables.get_mut(&oid).unwrap().guards.clear();
         assert!(delete(&mut env).is_none(), "unsupported lookup goes to the plan");
         assert_eq!(env.reads.len(), reads + 2);
-        assert_eq!(env.effects.len(), effects, "the engine already recorded the delete");
+        assert_eq!(env.updates.len(), updates, "the engine already recorded the delete");
     }
 
     #[test]

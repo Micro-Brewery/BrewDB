@@ -125,7 +125,7 @@ pub(crate) fn options<'a>(
         if let Some(one) = crate::settings::search_setting(key)
             && let Some(connection) = connection
         {
-            let state = connection.read();
+            let state = connection.checked_read()?;
             let path = inherited.get(brew_catalog::search::SEARCH_PATH)?;
             crate::settings::write_search(&state.catalog, path, &mut layer, one, Some(&value))?;
         } else {

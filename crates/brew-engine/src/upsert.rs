@@ -8,14 +8,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use brew_catalog::Key;
-use brew_common::{LogicalType, Result, Value};
+use crate::command::retry_safe;
+use crate::execution::{Rows, Under, run};
+use crate::foreign;
+use crate::insert::{InsertBatch, InsertInput, InsertOperation, InsertOutcome};
+use brew_catalog::{Key, QualifiedName};
+use brew_common::{Error, Field, LogicalType, Result, Value};
+use brew_logical_planner::bind::{Conflict, ConflictAction};
 use brew_storage::encode_key_row;
+use brew_txn::TableUpdate;
 use brew_vector::{Chunk, VECTOR_SIZE, Vector};
 
 /// What becomes of one row the statement brings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Arrival {
+enum Arrival {
     /// Appended.
     New,
     /// An earlier row of the statement had its key, or it clashes and the action is to do nothing.
@@ -26,7 +32,7 @@ pub(crate) enum Arrival {
 
 /// The arrival of each new row, checked against the one key the conflict names or, with no key
 /// named, against all of them.
-pub(crate) fn arrivals(
+fn arrivals(
     keys: &[Key],
     target: Option<usize>,
     held: &[Vec<Value>],
@@ -78,18 +84,20 @@ pub(crate) fn arrivals(
 }
 
 /// Every row of these chunks as its values.
-pub(crate) fn rows_of(chunks: &[Chunk]) -> Vec<Vec<Value>> {
+fn rows_of(chunks: &[Chunk]) -> Result<Vec<Vec<Value>>> {
     let mut rows = Vec::with_capacity(chunks.iter().map(Chunk::len).sum());
     for chunk in chunks {
         for row in 0..chunk.len() {
-            rows.push(chunk.row(row).collect());
+            rows.push(
+                (0..chunk.width()).map(|at| chunk.try_value_at(row, at)).collect::<Result<_>>()?,
+            );
         }
     }
-    rows
+    Ok(rows)
 }
 
 /// Rows of these types as chunks a table can hold.
-pub(crate) fn chunks_of(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
+fn chunks_of(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Vec<Chunk>> {
     let mut chunks = Vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE));
     for part in rows.chunks(VECTOR_SIZE) {
         let mut columns = Vec::with_capacity(types.len());
@@ -100,6 +108,175 @@ pub(crate) fn chunks_of(types: &[LogicalType], rows: &[Vec<Value>]) -> Result<Ve
         chunks.push(Chunk::with_rows(columns, part.len())?);
     }
     Ok(chunks)
+}
+
+impl InsertOperation<'_> {
+    pub(crate) fn upsert(
+        &mut self,
+        source: &brew_logical_planner::Plan,
+        conflict: Conflict,
+        mut batch: InsertBatch,
+    ) -> Result<InsertOutcome> {
+        let shared = self.shared;
+        let (query_context, seams, session) = self.place()?;
+        let workers = shared.budget().pool.threads();
+        let name = self.name;
+        let sql = self.sql;
+        let state = &mut *self.state;
+        let (table, storage) = state.table_and_storage(name)?;
+        let types = table.types();
+        let fields = table.columns().to_vec();
+        let keys = table.guards();
+        let all: Vec<usize> = (0..fields.len()).collect();
+        let mut stored = Vec::with_capacity(storage.rows().chunk_count());
+        for at in 0..storage.rows().chunk_count() {
+            stored.push(storage.rows().read(at, &all)?);
+        }
+        let mut held = rows_of(&stored)?;
+        let new = rows_of(&batch.chunks)?;
+        let arrivals = arrivals(&keys, conflict.key, &held, &new);
+        let mut added = Vec::new();
+        let mut clashes = Vec::new();
+        for (row, arrival) in new.into_iter().zip(&arrivals) {
+            match arrival {
+                Arrival::New => added.push(row),
+                Arrival::Held(at) => clashes.push((*at, row)),
+                Arrival::Dropped => {}
+            }
+        }
+        let mut updated = Vec::new();
+        let mut may_wait = !shared.config_snapshot().lock_timeout().is_zero()
+            && retry_safe(source)
+            && self.checks.as_ref().is_none_or(|checks| retry_safe(&checks.plan));
+        match conflict.action {
+            ConflictAction::Nothing => {}
+            ConflictAction::Replace(columns) => {
+                for (at, row) in clashes {
+                    for &column in &columns {
+                        held[at][column] = row[column].clone();
+                    }
+                    updated.push(at);
+                }
+            }
+            ConflictAction::Update { columns, mut plan, generate } if !clashes.is_empty() => {
+                may_wait &= retry_safe(&plan) && generate.as_deref().is_none_or(retry_safe);
+                let matched: Vec<Vec<Value>> =
+                    clashes.iter().map(|(at, _)| held[*at].clone()).collect();
+                let incoming: Vec<Vec<Value>> =
+                    clashes.iter().map(|(_, row)| row.clone()).collect();
+                let excluded = QualifiedName::excluded();
+                let loose =
+                    fields.iter().map(|field| Field { not_null: false, ..field.clone() }).collect();
+                let mut preview = shared.preview(state, name, chunks_of(&types, &matched)?)?;
+                preview.create_table(excluded.clone(), loose)?;
+                preview
+                    .row_storage_mut(&excluded)?
+                    .append_all(chunks_of(&types, &incoming)?, workers)?;
+                let context = shared.optimizer(&preview)?;
+                brew_logical_planner::optimizer::optimize_with(&mut plan, &context)?;
+                let under =
+                    Under::new(shared.budget(), context.facts(), seams, session, Rows::ForACaller);
+                let values = rows_of(
+                    &run(sql, &plan, &preview, &query_context.internal(), under)?.into_chunks(),
+                )?;
+                if values.len() != clashes.len()
+                    || values.iter().any(|row| row.len() != columns.len() + 1)
+                {
+                    return Err(Error::internal("ON CONFLICT projection changed the row mapping"));
+                }
+                for ((at, _), row) in clashes.iter().zip(&values) {
+                    if row.last() != Some(&Value::Boolean(true)) {
+                        continue;
+                    }
+                    for (&column, value) in columns.iter().zip(row) {
+                        held[*at][column] = value.clone();
+                    }
+                    updated.push(*at);
+                }
+                if let Some(mut generate) = generate.filter(|_| !updated.is_empty()) {
+                    let changed: Vec<Vec<Value>> =
+                        updated.iter().map(|&at| held[at].clone()).collect();
+                    let rows = chunks_of(&types, &changed)?;
+                    let preview = shared.preview(state, name, rows)?;
+                    let context = shared.optimizer(&preview)?;
+                    brew_logical_planner::optimizer::optimize_with(&mut generate, &context)?;
+                    let under = Under::new(
+                        shared.budget(),
+                        context.facts(),
+                        seams,
+                        session,
+                        Rows::ForACaller,
+                    );
+                    let rows = rows_of(
+                        &run(sql, &generate, &preview, &query_context.internal(), under)?
+                            .into_chunks(),
+                    )?;
+                    if rows.len() != updated.len()
+                        || rows.iter().any(|row| row.len() != fields.len())
+                    {
+                        return Err(Error::internal(
+                            "generated columns changed the ON CONFLICT row mapping",
+                        ));
+                    }
+                    for (&at, row) in updated.iter().zip(rows) {
+                        held[at] = row;
+                    }
+                }
+            }
+            ConflictAction::Update { .. } => {}
+        }
+        let count = updated.len() + added.len();
+        let mut written: Vec<Vec<Value>> = updated.iter().map(|&at| held[at].clone()).collect();
+        written.extend(added.iter().cloned());
+        let rows = chunks_of(&types, &written)?;
+        if updated.is_empty() {
+            batch.select(rows)?;
+            return InsertInput::Selected(batch).write(self, true);
+        }
+        let place = (query_context, seams, session);
+        if let Some(checks) = self.checks.as_deref_mut() {
+            shared.check(sql, state, place, name, checks, &rows)?;
+        }
+        foreign::missing(state, name, &rows)?;
+        let scanned = held.len();
+        let mut kept = chunks_of(&types, &held)?;
+        kept.extend(chunks_of(&types, &added)?);
+        foreign::lost(state, name, &kept)?;
+
+        // The action emits rows in input order. Only the storage and log
+        // mapping is sorted. Keep RETURNING and trigger rows in action order.
+        updated.sort_unstable();
+        let numbers = updated.iter().map(|&at| at as u64).collect::<Vec<_>>();
+        let txn = &shared.conn.txn;
+        let images = if txn.transacting() || txn.logs() {
+            let changed =
+                updated.iter().map(|&at| std::mem::take(&mut held[at])).collect::<Vec<_>>();
+            chunks_of(&types, &changed)?
+        } else {
+            Vec::new()
+        };
+        txn.update(
+            state,
+            name,
+            TableUpdate::All { rows: &numbers, scanned, kept, images: &images, appended: &added },
+            may_wait,
+            workers,
+            |state| {
+                if let Some(plan) = self.returning.take() {
+                    self.projected = Some(shared.project_returning(
+                        sql,
+                        state,
+                        place,
+                        name,
+                        rows.clone(),
+                        plan,
+                    )?);
+                }
+                query_context.cancel.check()
+            },
+        )?;
+        Ok(InsertOutcome { count, written: rows })
+    }
 }
 
 #[cfg(test)]

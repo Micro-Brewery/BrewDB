@@ -238,7 +238,7 @@ impl Shared {
     pub(crate) fn entry_snapshot(&self) -> Arc<Snapshot> {
         let snapshot = self.config_snapshot();
         if self.bound.is_none() && !snapshot.search().entries().is_empty() {
-            let state = self.state().read();
+            let Ok(state) = self.checked_read() else { return snapshot };
             if self.reconcile_search(&state.catalog, &snapshot).expect("registered search settings")
             {
                 return self.config_snapshot();
@@ -323,6 +323,7 @@ impl Shared {
         &self,
         config: &crate::SessionConfig,
     ) -> Result<crate::Connection> {
+        self.check_catalog_available()?;
         let shared = self.another();
         let base = shared.instance.settings.current();
         let layer = crate::runtime::options(
@@ -473,8 +474,9 @@ impl Shared {
         for parameter in &names {
             trial.set(parameter.clone(), Value::Null);
         }
+        let state = self.checked_read()?;
         let bound = single_statement(&statements)
-            .and_then(|stmt| self.bind_sql_statement(stmt, &self.read(), &trial, &session));
+            .and_then(|stmt| self.bind_sql_statement(stmt, &state, &trial, &session));
         if let Err(error) = bound
             && (error.code() == brew_common::ErrorCode::Catalog
                 || error.message().starts_with("Referenced column"))
@@ -489,8 +491,9 @@ impl Shared {
             name: name.to_string(),
             statement: deparsed,
             parameters: names.len(),
-            results: self.result_types(&statements, &names, &session),
+            results: self.result_types(&statements, &names, &session, &state),
         };
+        drop(state);
         let kept = brew_logical_planner::bind::Kept::default();
         let named = Arc::new(Named { sql: text.to_string(), statements, names, listed, kept });
         let mut prepared = self.prepared();
@@ -537,7 +540,8 @@ impl Shared {
                     parameters.declare(name.clone(), *ty);
                 }
             }
-            self.bind_sql_statement(stmt.as_ref(), &self.read(), &parameters, &self.session())?;
+            let state = self.checked_read()?;
+            self.bind_sql_statement(stmt.as_ref(), &state, &parameters, &self.session())?;
         }
         Ok(placeholders.described())
     }
