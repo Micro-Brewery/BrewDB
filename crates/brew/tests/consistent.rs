@@ -113,6 +113,19 @@ const FIRING: &[&str] = &[
 ];
 
 #[test]
+fn compiled_refusal_executes_the_same_reduction_on_the_vectorized_engine() {
+    let database = database();
+    let sql = "SELECT min(x.score), max(y.score) FROM a AS x, a AS y WHERE x.id = y.id";
+    assert!(fires(&database, sql));
+    let expected = both(&database, sql);
+    database.execute("SET engine = 'compiled'").unwrap();
+    assert_eq!(rows(&database, sql), expected);
+    let log = database.refusals();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("Consistent:") && log[0].ends_with(sql), "{log:?}");
+}
+
+#[test]
 fn every_query_it_fires_on_answers_as_the_join_does() {
     let database = database();
     for sql in FIRING {

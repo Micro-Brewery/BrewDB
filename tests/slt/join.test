@@ -14,6 +14,18 @@ CREATE TABLE pets (owner INTEGER, pet VARCHAR);
 statement ok
 INSERT INTO pets VALUES (1, 'dog'), (1, 'fish'), (2, 'cat');
 
+# Separate reductions sharing a key class must keep their own scan filters.
+query II
+SELECT min(p.id), max(b.owner) FROM people p
+JOIN pets a ON p.id = a.owner JOIN pets b ON a.owner = b.owner WHERE a.pet = 'dog'
+UNION ALL
+SELECT min(p.id), max(b.owner) FROM people p
+JOIN pets a ON p.id = a.owner JOIN pets b ON a.owner = b.owner WHERE a.pet = 'cat'
+ORDER BY 1;
+----
+1	1
+2	2
+
 query TT
 SELECT name, pet FROM people JOIN pets ON people.id = pets.owner ORDER BY name, pet;
 ----

@@ -119,13 +119,7 @@ impl<'a> Building<'a, '_> {
         dependencies: Vec<JoinDependencies>,
     ) -> Result<PreparedRoot<'a>> {
         let root_idx = physical.operators().len() - 1;
-        for (_, op) in physical.nodes() {
-            if self.shape.operator_of(op.logical).is_none()
-                || self.shape.operator_of(op.logical_output()).is_none()
-            {
-                return Err(Error::internal("physical origin outside the logical subtree"));
-            }
-        }
+        topology::check_origins(&self.shape, physical)?;
         let terminal = if let Some(graph) = graph {
             let terminal = graph.stage(physical.root_id())?.output_pipeline.is_none();
             self.topology = Some(topology::BoundTopology::new(physical, graph, &self.shape)?);
@@ -143,6 +137,7 @@ impl<'a> Building<'a, '_> {
                     &extra_breakers,
                 );
             }
+            self.check_reduction_scope(physical)?;
             for id in self.shape.all() {
                 self.report.pipeline(id);
                 for &before in self.shape.waits_for(id) {
@@ -196,7 +191,7 @@ impl<'a> Building<'a, '_> {
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
-        let (id, pipeline) = self.position(at, reference);
+        let (id, pipeline) = self.position(physical, at)?;
 
         // A runtime filter reaches a scan through a filter, projection, or table function and
         // through nothing else; a join that passes a driving row through unchanged passes its
@@ -501,7 +496,8 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_consistent(&mut self, cons_op: &brew_physical_planner::Consistent) {
-                self.out = Some(self.builder.lower_physical_consistent(self.reference, cons_op));
+                self.out =
+                    Some(self.builder.lower_physical_consistent(self.physical, self.at, cons_op));
             }
 
             fn visit_cte_scan(&mut self, cte_op: &brew_physical_planner::CteScan) {
@@ -553,14 +549,15 @@ impl<'a> Building<'a, '_> {
         marking: bool,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
-        let reference = operator.logical;
         let kind = match &self.topology {
-            Some(bound) => bound.graph.stages()[at].capabilities,
-            None => operator.node.execution_capabilities()?,
+            Some(bound) if bound.root == physical.root_id() => {
+                bound.graph.stages()[at].capabilities
+            }
+            _ => operator.node.execution_capabilities()?,
         };
         let PreparedExecution { below, role, counters } =
             self.prepare_execution(physical, at, kind, marking)?;
-        let (_, pipeline) = self.position(at, reference);
+        let (_, pipeline) = self.position(physical, at)?;
         match (kind, role, below) {
             (ExecutionCapabilities::BREAKER, state, Some(below)) => {
                 let counters =
@@ -618,20 +615,17 @@ impl<'a> Building<'a, '_> {
         Ok(Segment::reading(brew_pipeline::watch_source(source, counters), schema, pipeline))
     }
 
-    fn watch_physical(
-        &self,
-        at: usize,
-        operator: &brew_physical_planner::Operator,
-    ) -> Arc<Counters> {
-        let (id, pipeline) = self.position(at, operator.logical);
-        self.watch_doing(
+    fn watch_physical(&self, physical: &PhysicalPlan, at: usize) -> Result<Arc<Counters>> {
+        let operator = &physical.operators()[at];
+        let (id, pipeline) = self.position(physical, at)?;
+        Ok(self.watch_doing(
             operator.logical,
             operator.node.fused_predicate(),
             id,
             pipeline,
             operator.node.execution_name(),
             operator.node.source_name(),
-        )
+        ))
     }
 
     fn prepare_execution(
@@ -671,7 +665,8 @@ impl<'a> Building<'a, '_> {
             }
         };
         let counters = (kind != ExecutionCapabilities::PASS_THROUGH)
-            .then(|| self.watch_physical(at, operator));
+            .then(|| self.watch_physical(physical, at))
+            .transpose()?;
         let input = below.as_ref().map(|s| &s.schema);
         let context = PrepareContext {
             plan: self.plan,
@@ -781,7 +776,7 @@ impl<'a> Building<'a, '_> {
     fn lower_pair(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
         let op = &physical.operators()[at];
         let reference = op.logical;
-        let (id, pipeline) = self.position(at, reference);
+        let (id, pipeline) = self.position(physical, at)?;
         let (build_id, gathering, [held, driving]) = self.build_probe_inputs(physical, at)?;
         let held_input = self.lower_physical_node(physical, held)?;
         let mut driving_input = self.lower_physical_node(physical, driving)?;
@@ -841,7 +836,7 @@ impl<'a> Building<'a, '_> {
         };
         let plan = self.plan;
         let memory = self.memory;
-        let (id, pipeline) = self.position(at, reference);
+        let (id, pipeline) = self.position(physical, at)?;
         let left_idx = join_op.inputs[0];
         let graph = self.session.rules().enabled(Rule::GraphReduction);
         let facts = std::mem::take(&mut self.join_dependencies[at]);
@@ -962,15 +957,15 @@ impl<'a> Building<'a, '_> {
                     Some(filter) => filter.input,
                     None => child_at,
                 };
-                self.watch_physical(scan, &physical.operators()[scan]);
+                self.watch_physical(physical, scan)?;
             }
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
         let marking = can_mark_input(self.plan, physical, agg_op)?;
         let below = self.lower_with_marking(physical, child_at, marking)?;
         let schema = agg_op.output.clone();
-        let (_, pipeline) = self.position(at, reference);
-        let counters = self.watch_physical(at, operator);
+        let (_, pipeline) = self.position(physical, at)?;
+        let counters = self.watch_physical(physical, at)?;
         let context = PrepareContext {
             plan: self.plan,
             logical: reference,
@@ -1031,13 +1026,19 @@ impl<'a> Building<'a, '_> {
 
     fn lower_physical_consistent(
         &mut self,
-        reference: NodeRef,
+        physical: &PhysicalPlan,
+        at: usize,
         cons_op: &brew_physical_planner::Consistent,
     ) -> Result<Segment<'a>> {
         let plan = self.plan;
         let memory = self.memory;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
+        let reference = physical.operators()[at].logical;
+        let (id, pipeline) = self.position(physical, at)?;
+        // A reducer does not pass through rows of any one scan. In particular,
+        // a reused logical origin must not route outer filters into its leaves.
+        self.above.clear();
+        self.pruning.clear();
+        self.needles.clear();
         let tree = plan.reducer(cons_op.reducer);
         let fetches = tree
             .extremes
@@ -1059,8 +1060,20 @@ impl<'a> Building<'a, '_> {
         let counters = self.watch(reference, id, pipeline, "Consistent", None);
         let stages = cons_op.prepare_reduction(plan, memory, fetches, Arc::clone(&counters))?;
         let mut filled = Vec::with_capacity(stages.inputs.len());
-        for stage in stages.inputs {
-            let own = self.shape.pipeline(stage.logical);
+        for (position, stage) in stages.inputs.into_iter().enumerate() {
+            let planned = if let Some(bound) = &self.topology {
+                let node = bound.graph.stages()[at].node;
+                Some(
+                    bound
+                        .graph
+                        .reduction_inputs(node)?
+                        .get(position)
+                        .ok_or_else(|| Error::internal("missing physical reduction input"))?
+                        .clone(),
+                )
+            } else {
+                None
+            };
             for (column, feed) in stage.filters {
                 if let Some(binding) = relation_column(plan, stage.logical, column) {
                     if reducing
@@ -1072,16 +1085,27 @@ impl<'a> Building<'a, '_> {
                     self.above.push(feed);
                 }
             }
-            // Hidden leaves belong to the reducer's enclosing Shape. They cannot
-            // start another ROOT pipeline namespace inside this query.
-            let leaf = brew_physical_planner::plan_physical(self.plan, stage.logical)?;
-            let below = self.bind_plan(&leaf, false, None, leaf.join_dependencies(self.plan));
+            let (own, mut below) = if let Some(leaf) = planned {
+                // No recursive bind_plan: a hidden scan has its own operator
+                // indices, but closes in the enclosing execution topology.
+                let outer = std::mem::replace(
+                    &mut self.join_dependencies,
+                    leaf.input.join_dependencies(plan),
+                );
+                let below = self.lower_physical_node(&leaf.input, leaf.input.operators().len() - 1);
+                self.join_dependencies = outer;
+                (leaf.pipeline, below?)
+            } else {
+                let own = self.shape.pipeline(stage.logical);
+                let leaf = brew_physical_planner::plan_physical(plan, stage.logical)?;
+                let below = self.bind_plan(&leaf, false, None, leaf.join_dependencies(plan))?;
+                (own, below.into_segment()?)
+            };
             #[cfg(test)]
             tests::record_prepared_plan(stage.logical);
             self.above.clear();
-            let mut below = below?.into_segment()?;
             below.after.extend(stage.after.iter().map(|&at| filled[at]));
-            self.close(below, own, stage.sink)?;
+            self.close(below, own, brew_pipeline::watch_sink(stage.sink, Arc::clone(&counters)))?;
             filled.push(own);
         }
         Ok(Segment {
@@ -1444,6 +1468,222 @@ mod tests {
             *chunk = chunk.clone().select(&brew_vector::Selection::identity(chunk.len().min(1)))?;
             Ok(brew_pipeline::Progress::Done)
         }
+    }
+
+    fn reduction_catalog() -> Result<TestStore> {
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[1, 2, 3].map(|x| vec![Value::Integer(x)]))?;
+        Ok(catalog)
+    }
+
+    // Two children in one class. The second waits for the first's filter
+    // even though neither is the other's parent. The fourth trails the root.
+    fn reduction(plan: &mut Plan, inputs: [NodeRef; 4], max: bool) -> NodeRef {
+        use logical::{Edge, Extreme, Key, Leaf, Reducer};
+        let leaves = inputs
+            .into_iter()
+            .enumerate()
+            .map(|(i, input)| Leaf {
+                input,
+                keys: vec![Key { class: 0, column: 0 }],
+                parent: (i != 2).then_some(Edge { leaf: 2, class: 0 }),
+            })
+            .collect();
+        let reducer = plan.add_reducer(Reducer {
+            leaves,
+            classes: 1,
+            extremes: vec![Extreme { leaf: 3, column: 0, max, fetch: None }],
+        });
+        let columns = plan.add_fields(&[Field::new("x", LogicalType::Integer)]);
+        plan.add_node(logical::Consistent { index: 1, columns, reducer })
+    }
+
+    #[test]
+    fn repeated_reduction_leaves_have_distinct_pipelines_and_filter_waits() -> Result<()> {
+        let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+        let inputs = [plan.root(); 4];
+        let root = reduction(&mut plan, inputs, false);
+        plan.set_root(root);
+        let physical = brew_physical_planner::plan_physical(&plan, root)?;
+        assert!(physical.root().node.inputs().is_empty());
+        let catalog = reduction_catalog()?;
+        let (rows, doc) = run_measured(&plan, &physical, &TestCatalog(&catalog), 4)?;
+        assert_eq!(rows, [vec![Value::Integer(1)]]);
+        assert_eq!(doc.operators.len(), 5);
+        let source = doc.operators.iter().find(|op| op.kind == "Consistent").unwrap();
+        assert_eq!((source.rows_in, source.rows_out), (12, 1));
+        let waits: Vec<_> = doc.pipelines.iter().map(|p| p.depends_on.clone()).collect();
+        assert_eq!(waits, [vec![1, 2, 3, 4], vec![], vec![1], vec![1, 2], vec![3]]);
+        let shape = Shape::of(&plan);
+        for pipeline in shape.all() {
+            assert_eq!(waits[pipeline as usize], shape.waits_for(pipeline));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nested_reductions_rebind_only_the_rewritten_side_and_reuse_concurrently() -> Result<()> {
+        let mut plan = Plan::parse(
+            "Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [x::INTEGER]",
+        )?;
+        let filtered = plan.root();
+        let scan = plan.node(filtered).inputs().next().unwrap();
+        let left = reduction(&mut plan, [filtered, scan, scan, scan], false);
+        let right = reduction(&mut plan, [scan; 4], true);
+        let root = plan.add_node(logical::SetOp {
+            left,
+            right,
+            kind: logical::SetOpKind::Union,
+            all: true,
+            index: 2,
+        });
+        plan.set_root(root);
+        let original = brew_physical_planner::plan_physical(&plan, root)?;
+        let right_id = original.input_id(original.root_id(), 1)?;
+        let left_id = original.input_id(original.root_id(), 0)?;
+        let rebuilt = original.rebuild(&plan, &mut |step| {
+            if step.id() == right_id {
+                return step.push(original.operator(left_id)?.node.as_ref(), &[]);
+            }
+            step.keep()
+        })?;
+        // The two sources now share an origin as well as the same reducer.
+        let mut operators = rebuilt.operators().to_vec();
+        operators[1].logical = left;
+        let shared = PhysicalPlan::new(operators, &plan)?;
+        let catalog = reduction_catalog()?;
+        let resolver = TestCatalog(&catalog);
+        let check = |physical: &PhysicalPlan, high: i32| -> Result<()> {
+            PREPARED_PLANS.with_borrow_mut(Vec::clear);
+            let (mut rows, doc) = run_measured(&plan, physical, &resolver, 8)?;
+            rows.sort_by_key(|row| row[0].as_i64());
+            assert_eq!(rows, [vec![Value::Integer(2)], vec![Value::Integer(high)]]);
+            let prepared = PREPARED_PLANS.with_borrow_mut(std::mem::take);
+            assert_eq!(prepared.len(), 8);
+            assert_eq!(
+                prepared.iter().filter(|&&leaf| leaf == filtered).count(),
+                if high == 3 { 1 } else { 2 }
+            );
+            let sources: Vec<_> =
+                doc.operators.iter().filter(|op| op.kind == "Consistent").collect();
+            assert_eq!(sources.len(), 2);
+            assert_ne!(sources[0].pipeline, sources[1].pipeline);
+            for source in sources {
+                let children: Vec<_> =
+                    doc.operators.iter().filter(|op| op.parent == Some(source.id)).collect();
+                assert_eq!(children.len(), 4);
+                assert_eq!(source.rows_out, 1);
+                assert_eq!(source.rows_in, children.iter().map(|op| op.rows_out).sum::<u64>());
+            }
+            Ok(())
+        };
+        check(&original, 3)?;
+        check(&rebuilt, 2)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| check(&shared, 2));
+            check(&shared, 2)?;
+            other.join().unwrap()
+        })?;
+        check(&original, 3)
+    }
+
+    #[test]
+    fn nested_reduction_input_falls_back_as_a_whole() -> Result<()> {
+        let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+        let scan = *plan.node(plan.root()).catalog_scan().unwrap();
+        let leaves = std::array::from_fn(|_| plan.add_node(logical::TableScan::Catalog(scan)));
+        let input = reduction(&mut plan, leaves, true);
+        let reducer = plan.add_reducer(logical::Reducer {
+            leaves: vec![logical::Leaf { input, keys: vec![], parent: None }],
+            classes: 0,
+            extremes: vec![logical::Extreme { leaf: 0, column: 0, max: false, fetch: None }],
+        });
+        let root = plan.add_node(logical::Consistent { index: 2, columns: scan.columns, reducer });
+        plan.set_root(root);
+        let physical = brew_physical_planner::plan_physical(&plan, root)?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none());
+        let catalog = reduction_catalog()?;
+        SCAN_PREPARATIONS.set(0);
+        let query = build(&plan, &TestCatalog(&catalog))?;
+        assert_eq!(query.pipelines(), 6);
+        let rows = query.collect(&Cancel::new(), &brew_pipeline::Pool::default())?;
+        assert_eq!(rows[0].row(0).collect::<Vec<_>>(), [Value::Integer(3)]);
+        assert_eq!(SCAN_PREPARATIONS.get(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn reduction_explain_only_opens_analyzed_leaves() -> Result<()> {
+        let catalog = reduction_catalog()?;
+        for analyze in [false, true] {
+            let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+            let scan = *plan.node(plan.root()).catalog_scan().unwrap();
+            let inputs = std::array::from_fn(|_| plan.add_node(logical::TableScan::Catalog(scan)));
+            let input = reduction(&mut plan, inputs, false);
+            let root = plan.add_node(logical::Explain {
+                input,
+                index: 2,
+                analyze,
+                statistics: false,
+                codegen: false,
+                postgres: None,
+            });
+            plan.set_root(root);
+            SCAN_PREPARATIONS.set(0);
+            let query = build(&plan, &TestCatalog(&catalog))?;
+            let rows = query.collect(&Cancel::new(), &brew_pipeline::Pool::default())?;
+            assert_eq!(rows.iter().map(Chunk::len).sum::<usize>(), 1);
+            assert_eq!(SCAN_PREPARATIONS.get(), if analyze { 4 } else { 0 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replacement_reducer_cannot_open_scans_outside_the_query() -> Result<()> {
+        let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+        let scan = *plan.node(plan.root()).catalog_scan().unwrap();
+        let original = [plan.root(); 4];
+        let other = plan.add_node(logical::TableScan::Catalog(scan));
+        let unused = reduction(&mut plan, [other; 4], true);
+        let root = reduction(&mut plan, original, false);
+        plan.set_root(root);
+        let template = brew_physical_planner::plan_physical(&plan, unused)?;
+        let physical = brew_physical_planner::plan_physical(&plan, root)?
+            .rebuild(&plan, &mut |step| step.push(template.root().node.as_ref(), &[]))?;
+        let catalog = reduction_catalog()?;
+        SCAN_PREPARATIONS.set(0);
+        let error =
+            run_plan_twice(&plan, &TestCatalog(&catalog), &physical, false, |_| {}).unwrap_err();
+        assert!(error.message().contains("physical origin"), "{error}");
+        assert_eq!(SCAN_PREPARATIONS.get(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn reduction_fallback_rejects_ambiguous_leaves_before_opening_a_cursor() -> Result<()> {
+        let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+        let inputs = [plan.root(); 4];
+        let input = reduction(&mut plan, inputs, false);
+        let root = plan.add_node(logical::Explain {
+            input,
+            index: 2,
+            analyze: true,
+            statistics: false,
+            codegen: false,
+            postgres: None,
+        });
+        plan.set_root(root);
+        let catalog = reduction_catalog()?;
+        SCAN_PREPARATIONS.set(0);
+        let Err(error) = build(&plan, &TestCatalog(&catalog)) else { panic!("ambiguous fallback") };
+        assert!(error.message().contains("shared reduction input"), "{error}");
+        assert_eq!(SCAN_PREPARATIONS.get(), 0);
+        Ok(())
     }
 
     #[test]
