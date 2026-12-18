@@ -76,3 +76,38 @@ query I
 SELECT xs[1] FROM batches;
 ----
 7
+
+# A failed text-key batch must leave both the rows and the lookup index usable.
+statement ok
+CREATE TABLE labels (label VARCHAR PRIMARY KEY, payload VARCHAR);
+
+statement ok
+INSERT INTO labels VALUES ('seed', 'original');
+
+query T
+SELECT payload FROM labels WHERE label = 'seed';
+----
+original
+
+statement error
+INSERT INTO labels SELECT CASE WHEN i = 9000 THEN 'seed' ELSE 'key' || i::VARCHAR END, 'new' FROM range(9001) r(i);
+----
+Duplicate key "label: seed" violates primary key constraint
+
+query TT
+SELECT label, payload FROM labels;
+----
+seed	original
+
+statement ok
+INSERT INTO labels SELECT 'key' || i::VARCHAR, 'new' FROM range(9001) r(i);
+
+query IITT
+SELECT count(*), count(DISTINCT label), min(payload), max(payload) FROM labels;
+----
+9002	9002	new	original
+
+query T
+SELECT payload FROM labels WHERE label = 'key9000';
+----
+new

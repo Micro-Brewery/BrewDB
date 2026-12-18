@@ -360,7 +360,7 @@ impl MemoryTable {
     ///
     /// If the columns do not match or a storage-backed value cannot be read.
     pub fn append(&mut self, chunk: Chunk) -> Result<()> {
-        self.check(&chunk)?;
+        let chunk = self.prepare_append(chunk)?;
         self.append_checked(chunk)
     }
 
@@ -556,12 +556,13 @@ impl MemoryTable {
     ///
     /// # Errors
     ///
-    /// Checks column types and storage-backed inputs for the entire batch
-    /// before appending any rows.
+    /// Checks column types and materializes storage-backed text for the entire
+    /// batch before appending any rows. Read errors leave the table unchanged.
     pub fn append_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()> {
-        for chunk in &chunks {
-            self.check(chunk)?;
-        }
+        let chunks = chunks
+            .into_iter()
+            .map(|chunk| self.prepare_append(chunk))
+            .collect::<Result<Vec<_>>>()?;
         // An append of a few rows, which an `INSERT ... VALUES` of one row is, goes on the tail as
         // a prepared insert's row does. As an open chunk of its own each was a slot and a zone, and
         // a table written a statement at a time was thousands of one-row chunks to scan and to copy
@@ -655,7 +656,7 @@ impl MemoryTable {
         if !chunks.is_empty() {
             self.close_tail()?;
         }
-        // The runs this fills are laid together, a column of a run a task, rather than as each
+        // With multiple workers, lay runs together, a column of a run a task, rather than as each
         // one fills. Laid as they filled, each took a thread per column, and the string column
         // was most of it, so a replay that put tens of millions of rows back spent seconds laying
         // strings on one thread with the other cores idle.
@@ -664,7 +665,13 @@ impl MemoryTable {
             let zone = Zone::from_ranges(ranges.iter_mut().filter_map(Iterator::next).collect());
             self.open_chunk(chunk, zone);
             if self.open_rows >= ROWS_PER_GROUP {
-                full.push(self.take_open());
+                if workers <= 1 {
+                    // No parallel work to save up. Release the input pages of
+                    // each group before allocating the next group's output.
+                    self.seal_open(1);
+                } else {
+                    full.push(self.take_open());
+                }
             }
         }
         let runs = full.iter().map(|run| run.chunks.as_slice()).collect::<Vec<_>>();
@@ -675,9 +682,13 @@ impl MemoryTable {
         Ok(())
     }
 
-    /// Check input before counting it or extending the tail. A storage-backed
-    /// column might otherwise first report a read error during tail compaction.
-    fn check(&self, chunk: &Chunk) -> Result<()> {
+    /// Validate and take ownership of all fallible input before publishing any rows.
+    fn prepare_append(&self, chunk: Chunk) -> Result<Chunk> {
+        self.check_types(&chunk)?;
+        crate::external_text::materialize(chunk)
+    }
+
+    fn check_types(&self, chunk: &Chunk) -> Result<()> {
         if chunk.width() != self.types.len() {
             return Err(Error::internal(format!(
                 "a chunk of {} columns appended to a table of {}",
@@ -695,7 +706,7 @@ impl MemoryTable {
                 )));
             }
         }
-        chunk.validate_external()
+        Ok(())
     }
 
     /// Puts a chunk whose statistics have been taken into the group that is filling.
@@ -748,11 +759,15 @@ impl MemoryTable {
         } else {
             1
         };
+        self.seal_open(threads);
+        Ok(())
+    }
+
+    fn seal_open(&mut self, threads: usize) {
         // flatten: an `Option` of an `Option`, the one run asked for, and no column is copied.
         let laid = lay_runs(&self.types, &[self.open.as_slice()], threads).pop().flatten();
         let run = self.take_open();
         self.settle(run, laid);
-        Ok(())
     }
 
     /// The open run, taken away to be sealed, which leaves no run open.
@@ -1356,7 +1371,7 @@ impl MemoryTable {
             columns.push(Vector::from_values(ty.clone(), std::slice::from_ref(value))?);
         }
         let chunk = Chunk::with_rows(columns, 1)?;
-        self.check(&chunk)?;
+        self.check_types(&chunk)?;
         self.build(row)?;
         let zone = self.take_stats(&chunk);
         self.trail(zone, 1)

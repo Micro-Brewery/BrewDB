@@ -701,7 +701,8 @@ impl Located {
                     values.clear();
                     // row at a time: the values of one row, for its key.
                     for column in 0..self.columns.len() {
-                        values.push(chunk.column(column)?.value_at(row));
+                        values
+                            .push(crate::external_text::try_value_at(chunk.column(column)?, row)?);
                     }
                     key.clear();
                     if !normalize(&values, &mut key) {
@@ -1027,7 +1028,7 @@ fn normalized(chunks: &[Chunk], columns: &[usize]) -> Result<Option<Vec<Box<[u8]
         for row in 0..chunk.len() {
             values.clear();
             for &column in columns {
-                values.push(chunk.column(column)?.value_at(row));
+                values.push(crate::external_text::try_value_at(chunk.column(column)?, row)?);
             }
             key.clear();
             if !normalize(&values, &mut key) {
