@@ -191,19 +191,16 @@ impl QueryContext<'_> {
         self.table_resolver(state)
     }
 
-    /// EXPLAIN (CODEGEN) needs table metadata only. Keep its unrecorded resolver local.
-    pub(crate) fn codegen_text(
+    /// Lend the driver for EXPLAIN metadata lookups only. Execution requires
+    /// `tables_for_read` because this resolver has no registered reads.
+    pub(crate) fn with_explain_driver<T>(
         &self,
         state: &DatabaseState,
         plan: &Plan,
-        options: brew_exec_compiled::Options,
-    ) -> String {
+        explain: impl FnOnce(&dyn brew_physical_planner::ScanDriver) -> T,
+    ) -> T {
         let tables = self.table_resolver(state);
-        let driver = brew_physical_planner::scan_driver(plan, &tables);
-        match crate::execution::compile_plan(plan, Some(&driver), &self.cancel, options) {
-            Ok(compiled) => compiled.explain(),
-            Err(refusal) => format!("refused: {refusal}"),
-        }
+        explain(&brew_physical_planner::scan_driver(plan, &tables))
     }
 }
 

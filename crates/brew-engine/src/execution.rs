@@ -656,7 +656,12 @@ pub(crate) fn explain_codegen(
 ) -> Result<QueryResult> {
     let mut inner = plan.clone();
     inner.set_root(input);
-    let text = query_context.codegen_text(state, &inner, qc_options);
+    let text = query_context.with_explain_driver(state, &inner, |driver| {
+        match compile_plan(&inner, Some(driver), &query_context.cancel, qc_options) {
+            Ok(compiled) => compiled.explain(),
+            Err(refusal) => format!("refused: {refusal}"),
+        }
+    });
     explanation("codegen", text, session)
 }
 
