@@ -215,12 +215,39 @@ impl<'a> PhysicalRewrite<'a> {
         node.validate(&context)?;
         self.changed |= inserted
             || node.as_ref().type_id() != template.type_id()
-            || node.expressions() != template.expressions()
-            || ordering_changed(self.expressions.source()?, template, node.as_ref())?
+            || expressions_changed(self.expressions.source()?, template, node.as_ref())?
             || node.schema() != template.schema()
             || node.properties() != template.properties()
             || node.fused_predicate() != template.fused_predicate();
         self.operators.push(Operator { logical, node });
         Ok(self.scope.node(at))
     }
+}
+
+// For ordering and direct projections a new reference to the same input
+// column has the same meaning. Keep identity checks for computed expressions
+// and for other operators whose proofs can depend on the original roots.
+fn expressions_changed(
+    source: &dyn ExprAccess,
+    before: &dyn PhysicalOperator,
+    after: &dyn PhysicalOperator,
+) -> Result<bool> {
+    let old = before.expressions();
+    let new = after.expressions();
+    if old != new {
+        let columns = before.downcast_ref::<crate::Project>().is_some()
+            || before.downcast_ref::<crate::Sort>().is_some()
+            || before.downcast_ref::<crate::TopN>().is_some()
+            || before.downcast_ref::<crate::LimitTies>().is_some();
+        if !columns
+            || old.len() != new.len()
+            || old
+                .iter()
+                .zip(new)
+                .any(|(&a, &b)| a != b && !(source.is_column(a) && source.same_expr(a, b)))
+        {
+            return Ok(true);
+        }
+    }
+    ordering_changed(source, before, after)
 }

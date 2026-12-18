@@ -3,7 +3,7 @@
 use crate::plan::validation::single_input;
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExprRef};
+use brew_expr::{BoundSchema, ColumnBinding, ExprRef};
 use std::sync::Arc;
 
 /// A selected projection; expressions and logical output identities retain their original owners.
@@ -131,6 +131,11 @@ pub struct Projecting {
 }
 
 impl Project {
+    /// Current input expression for an output binding, using the same slot as execution.
+    pub(crate) fn expression_for(&self, binding: ColumnBinding) -> Option<ExprRef> {
+        self.exprs.get(self.output.position_of(binding)?).copied()
+    }
+
     /// Create shared state for one execution of this physical projection.
     #[must_use]
     pub fn prepare_state(

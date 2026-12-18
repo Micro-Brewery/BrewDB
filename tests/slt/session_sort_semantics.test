@@ -224,3 +224,19 @@ ORDER BY a ASC, b DESC NULLS FIRST LIMIT 2 OFFSET 1;
 ----
 1	9
 1	5
+
+# The bounded sort cuts through the two NULL keys. The full sort keeps both.
+
+query II
+SELECT k, k AS copy FROM (VALUES (1, NULL), (2, 7), (3, NULL)) t(id, k)
+ORDER BY k DESC NULLS FIRST LIMIT 1;
+----
+NULL	NULL
+
+query II
+SELECT k, k AS copy FROM (VALUES (1, NULL), (2, 7), (3, NULL)) t(id, k)
+ORDER BY copy DESC NULLS FIRST;
+----
+NULL	NULL
+NULL	NULL
+7	7
