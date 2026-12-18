@@ -20,9 +20,11 @@
 pub(crate) use crate::operators::common::parallel::{in_parallel, together};
 
 use brew_common::{Error, Memory, Reservation, Result, Stage, stage};
+use brew_pipeline::Lease;
 
 use super::buffer;
 use crate::operators::common::key::{mix, spread};
+use crate::operators::common::partition::SealedPartitions;
 
 /// How many radix partitions the pairs are spread over.
 pub(crate) const PARTITIONS: usize = 64;
@@ -217,8 +219,12 @@ impl Run {
         }
     }
 
-    pub(super) fn partitions(memory: &Memory) -> Vec<Self> {
-        (0..PARTITIONS).map(|_| Self::new(memory)).collect()
+    /// The local array dies at combine. Each run carries its own payload
+    /// reservation into the shared partition until the final probe.
+    pub(super) fn partitions(memory: &Memory, scratch: &mut Reservation) -> Result<Vec<Self>> {
+        let mut runs = buffer::with_capacity(PARTITIONS, scratch)?;
+        runs.resize_with(PARTITIONS, || Self::new(memory));
+        Ok(runs)
     }
 
     #[inline]
@@ -286,7 +292,8 @@ impl Run {
         self.full.len() * CHUNK + self.tail.len()
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
@@ -675,6 +682,23 @@ pub(crate) fn split_of(group_hash: u32, splits: usize) -> usize {
 #[inline]
 pub(crate) fn null_split(splits: usize) -> usize {
     split_of(group_hash(0, false), splits)
+}
+
+/// Claim adjacent pair partitions once, in radix order within each task.
+/// The caller chooses group splits independently of pair task coalescing.
+/// Consuming the directory here releases any unread runs on error.
+pub(super) fn deduplicate(
+    partitions: SealedPartitions<Run>,
+    threads: &Lease<'_>,
+    degree: usize,
+    splits: usize,
+    memory: &Memory,
+) -> Result<Vec<Counted>> {
+    let count = used(partitions.records(), degree);
+    in_parallel(threads, count, degree, "deduplicated the pairs of radix partition", |at| {
+        let partition = partitions.take_range(merged(at, count))?;
+        distinct_pairs(partition, splits, memory)
+    })
 }
 
 /// Deduplicates one pair partition and hands over the group of each pair that survived.

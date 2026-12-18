@@ -39,6 +39,7 @@ struct Directory<T> {
     // Only a successful claim leaves a vacant slot.
     slots: Vec<Option<Partition<T>>>,
     held: Reservation,
+    records: usize,
 }
 
 /// Keep descriptor capacity charged through the consumer's last read.
@@ -64,7 +65,7 @@ impl<T> AsRef<[T]> for Partition<T> {
 
 impl<T> PartitionedRuns<T> {
     pub(crate) fn new(count: usize, len: fn(&T) -> usize, memory: &Memory) -> Self {
-        let directory = Directory { slots: Vec::new(), held: memory.reservation() };
+        let directory = Directory { slots: Vec::new(), held: memory.reservation(), records: 0 };
         Self { state: Mutex::new(State::Open(directory)), count, len, memory: memory.clone() }
     }
 
@@ -88,9 +89,14 @@ impl<T> PartitionedRuns<T> {
         }
         let result = self.initialize(directory).and_then(|()| {
             for (slot, run) in directory.slots.iter_mut().zip(runs) {
-                if (self.len)(&run) == 0 {
+                let records = (self.len)(&run);
+                if records == 0 {
                     continue;
                 }
+                directory.records = directory
+                    .records
+                    .checked_add(records)
+                    .ok_or_else(|| Error::out_of_memory("too many partition records"))?;
                 let partition = slot.as_mut().expect("open partition");
                 // A descriptor contains the run's vectors and its reservation.
                 // Start with one slot for single-worker queries.
@@ -113,7 +119,7 @@ impl<T> PartitionedRuns<T> {
 
     pub(crate) fn records(&self) -> Result<usize> {
         let mut guard = self.state.lock().map_err(poisoned)?;
-        Ok(guard.open()?.slots.iter().flatten().flat_map(|p| &p.runs).map(self.len).sum())
+        Ok(guard.open()?.records)
     }
 
     /// A peer may still be combining when a worker fails. Keep the original
@@ -123,11 +129,11 @@ impl<T> PartitionedRuns<T> {
         if let State::Failed(first) = &*guard {
             return first.clone();
         }
-        if matches!(*guard, State::Open(_)) {
-            let runs = std::mem::replace(&mut *guard, State::Failed(error.clone()));
-            drop(guard);
-            drop(runs);
-        }
+        // After seal the consumer owns both claimed and unread runs. Only
+        // the terminal error remains here for subsequent producer calls.
+        let old = std::mem::replace(&mut *guard, State::Failed(error.clone()));
+        drop(guard);
+        drop(old);
         error
     }
 
@@ -141,14 +147,29 @@ impl<T> PartitionedRuns<T> {
         let State::Open(directory) = std::mem::replace(&mut *guard, State::Sealed) else {
             unreachable!("checked open above")
         };
-        Ok(SealedPartitions(Mutex::new(directory)))
+        Ok(SealedPartitions {
+            slots: Mutex::new(directory.slots),
+            records: directory.records,
+            _held: directory.held,
+        })
     }
 }
 
+/// The consumer owns the directory from seal until its last claim or early
+/// exit. Dropping it releases unclaimed runs. Claimed runs live independently.
 #[derive(Debug)]
-pub(crate) struct SealedPartitions<T>(Mutex<Directory<T>>);
+pub(crate) struct SealedPartitions<T> {
+    slots: Mutex<Vec<Option<Partition<T>>>>,
+    records: usize,
+    _held: Reservation,
+}
 
 impl<T> SealedPartitions<T> {
+    /// Total at seal, including partitions that have since been claimed.
+    pub(crate) fn records(&self) -> usize {
+        self.records
+    }
+
     pub(crate) fn take(&self, index: usize) -> Result<Partition<T>> {
         self.take_range(index..index.saturating_add(1))
     }
@@ -156,9 +177,8 @@ impl<T> SealedPartitions<T> {
     /// Claim adjacent radix partitions as a unit. Validate and reserve before
     /// removing any slots, including empty ones. Only descriptors move here.
     pub(crate) fn take_range(&self, range: Range<usize>) -> Result<Partition<T>> {
-        let mut directory = self.0.lock().map_err(poisoned)?;
+        let mut directory = self.slots.lock().map_err(poisoned)?;
         let slots = directory
-            .slots
             .get_mut(range)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::internal("partition index out of range"))?;
@@ -210,6 +230,7 @@ mod tests {
         assert!(partitions.combine(vec![vec![], vec![], vec![]]).is_err());
         assert!(sealed.take(usize::MAX).is_err());
         assert_eq!(sealed.take(2).unwrap().runs, [vec![2, 3]]);
+        assert_eq!(sealed.records(), 4);
         assert!(sealed.take(2).is_err());
         assert!(sealed.take_range(0..3).is_err());
         assert!(sealed.take(1).unwrap().runs.is_empty());
@@ -271,7 +292,7 @@ mod tests {
         assert_eq!(memory.peak(), 3 * SLOT + (4 + 8) * RUN);
         assert_eq!(memory.used(), 3 * SLOT + 8 * RUN);
         let sealed = partitions.seal().unwrap();
-        let input = sealed.0.lock().unwrap().slots[1].as_ref().unwrap().runs.as_ptr();
+        let input = sealed.slots.lock().unwrap()[1].as_ref().unwrap().runs.as_ptr();
         let claimed = sealed.take_range(0..3).unwrap();
         assert_eq!(claimed.runs.as_ptr(), input);
         assert_eq!(claimed.runs, [1, 2, 3, 4, 5]);
@@ -301,6 +322,35 @@ mod tests {
         assert_eq!(memory.used(), before);
         drop(sealed);
         assert_eq!(memory.used(), 2 * RUN);
+        drop(claimed);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn early_exit_releases_unclaimed_runs_and_keeps_the_claimed_payload_live() {
+        let memory = Memory::unlimited();
+        let partitions = PartitionedRuns::new(4, |r: &Reservation| r.bytes() as usize, &memory);
+        for bytes in [1, 2] {
+            partitions
+                .combine(vec![
+                    memory.reservation(),
+                    memory.reserve(bytes).unwrap(),
+                    memory.reserve(bytes + 2).unwrap(),
+                    memory.reserve(9).unwrap(),
+                ])
+                .unwrap();
+        }
+        let sealed = partitions.seal().unwrap();
+        let claimed = sealed.take_range(0..3).unwrap();
+        assert_eq!(sealed.records(), 28);
+        let before = memory.used();
+        let first = partitions.abort(Error::interrupt("cancelled after claim"));
+        assert_eq!(partitions.abort(Error::internal("later error")), first);
+        assert_eq!(partitions.seal().unwrap_err(), first);
+        assert_eq!(memory.used(), before);
+        assert_eq!(claimed.runs.iter().map(Reservation::bytes).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        drop(sealed);
+        assert_eq!(memory.used(), 10 + 4 * size_of::<Reservation>() as u64);
         drop(claimed);
         assert_eq!(memory.used(), 0);
     }

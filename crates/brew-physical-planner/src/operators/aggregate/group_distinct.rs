@@ -30,7 +30,7 @@ use brew_vector::{Builder, Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use super::buffer;
 use crate::operators::aggregate::pairs::{
-    self, Counted, Grouped, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
+    self, Counted, Grouped, PARTITIONS, Repeat, Run, in_parallel, scatter,
 };
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::signed_value;
@@ -384,8 +384,7 @@ impl Exchange {
             Shape::Many(_) => None,
         };
         if local.partitions.is_empty() {
-            local.partitions = buffer::with_capacity(PARTITIONS, &mut local.scratch)?;
-            local.partitions.resize_with(PARTITIONS, || Run::new(&local.memory));
+            local.partitions = Run::partitions(&local.memory, &mut local.scratch)?;
         }
         let shift = pairs::shift();
         let mut repeat = Repeat::default();
@@ -500,7 +499,6 @@ impl Exchange {
         bound: usize,
         memory: &Memory,
     ) -> Result<Vec<Chunk>> {
-        let input = self.partitions.records()?;
         let partitions = self.partitions.seal()?;
         // The same rule a plain aggregate finishes on, for the same reason and rather more so. A row
         // costs more on this path: it probes a table that holds a slot per distinct pair, which is
@@ -508,27 +506,11 @@ impl Exchange {
         // probe into a table of groups usually does not. That is what makes the second half of
         // [`pairs::finish_degree`] matter here, since a pass that is waiting on memory is the one a
         // thread past the machine's memory level parallelism does nothing for.
-        let degree = pairs::finish_degree(input, PARTITIONS.min(threads.degree()));
-        // How many of the scattered partitions are worth keeping apart, which the scatter itself
-        // could not know. See [`pairs::used`].
-        let used = pairs::used(input, degree);
-        // Either every split or one of it. A split is a vector per pair partition, so there are as
-        // many of them as the two counts multiplied, and a query that is going to finish on one
-        // thread should not be paying for a hundred vectors to hand itself its own rows. Anything
-        // that is worth a second thread is worth the full spread, because the counting pass is
-        // skewed by the grouping column in a way the deduplicating pass no longer is.
-        let splits = if degree > 1 { used } else { 1 };
-        let counted = in_parallel(
-            threads,
-            used,
-            degree,
-            "deduplicated the pairs of radix partition",
-            |at| {
-                let partition = partitions.take_range(pairs::merged(at, used))?;
-                distinct_pairs(partition, splits, memory)
-            },
-        )?;
-        drop(partitions);
+        let degree = pairs::finish_degree(partitions.records(), PARTITIONS.min(threads.degree()));
+        // A single worker needs only one group split. Otherwise retain the
+        // full spread of the pair pass so skewed groups can be counted in parallel.
+        let splits = if degree > 1 { pairs::used(partitions.records(), degree) } else { 1 };
+        let counted = pairs::deduplicate(partitions, threads, degree, splits, memory)?;
         let pieces = counting_pieces(&sizes_of(&counted, splits), counted.len(), degree);
         let tallied = in_parallel(threads, pieces.len(), degree, "counted the groups of", |at| {
             let piece = &pieces[at];
@@ -1766,7 +1748,8 @@ mod tests {
         let _other = parent.reserve(173).unwrap();
         let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
         let make_runs = || {
-            let mut local = Run::partitions(&memory);
+            // Build only the payload against this deliberately tight limit.
+            let mut local: Vec<_> = (0..super::PARTITIONS).map(|_| Run::new(&memory)).collect();
             for (i, run) in local.iter_mut().take(8).enumerate() {
                 run.push(Record { group: 3, user: i as i64 }, true).unwrap();
             }
