@@ -23,6 +23,11 @@ impl PhysicalPlan {
         let nodes = self.operators();
         let mut facts = vec![JoinDependencies::default(); nodes.len()];
         for (at, (id, op)) in self.nodes().enumerate() {
+            if !op.has_origin(plan) {
+                facts[at].preserve = true;
+                preserve_inputs(plan, nodes, op, &mut facts);
+                continue;
+            }
             let source = plan.node(op.logical);
             let input = |i: usize| nodes[i].logical_output();
             let same = if let Some(join) = op.node.downcast_ref::<Join>() {
@@ -142,7 +147,7 @@ fn carries_row_id(
     rid: ColumnBinding,
 ) -> bool {
     let op = &nodes[at];
-    if op.output().position_of(rid).is_none() {
+    if !op.has_origin(plan) || op.output().position_of(rid).is_none() {
         return false;
     }
     if let Some(scan) = op.node.downcast_ref::<TableScan>() {
@@ -205,6 +210,9 @@ fn preserve_inputs(
 }
 
 pub(crate) fn original_scan(plan: &Plan, op: &Operator, scan: &TableScan) -> bool {
+    if !op.has_origin(plan) {
+        return false;
+    }
     let Some(old) = plan.node(op.logical).catalog_scan() else { return false };
     let TableScanSource::Catalog { table, request } = &scan.source else { return false };
     scan.index == old.index

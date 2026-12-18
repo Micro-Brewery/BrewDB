@@ -75,6 +75,9 @@ fn covering_grouped_distinct<'a>(
 // A physical rewrite can change the predicate or aggregate expressions without
 // changing the logical arena from which stored proofs are derived.
 fn eligible_input(plan: &Plan, child: &Operator) -> bool {
+    if !child.has_origin(plan) {
+        return false;
+    }
     let Some(scan) = child.node.downcast_ref::<TableScan>() else { return true };
     if scan.predicate.as_ref().is_some_and(|p| !p.is_original(plan)) {
         return false;
@@ -275,6 +278,9 @@ impl PhysicalPlan {
         } else {
             op
         };
+        if !op.has_origin(plan) {
+            return Ok(None);
+        }
         let Some(aggregate) = op.node.downcast_ref::<Aggregate>() else { return Ok(None) };
         if !aggregate.can_use_logical_statistics(plan)
             || !eligible_aggregate_input(plan, nodes, aggregate)
@@ -303,12 +309,12 @@ impl PhysicalPlan {
         id: PhysicalNodeId,
     ) -> Result<(AggregateBound, Option<StoredAggregate<'a>>)> {
         let nodes = self.operators();
-        let aggregate = self
-            .operator(id)?
+        let op = self.operator(id)?;
+        let aggregate = op
             .node
             .downcast_ref::<Aggregate>()
             .ok_or_else(|| Error::internal("expected a physical aggregate"))?;
-        if !aggregate.can_use_logical_statistics(plan) {
+        if !op.has_origin(plan) || !aggregate.can_use_logical_statistics(plan) {
             return Ok((AggregateBound::default(), None));
         }
         let bound = aggregate_bound(plan, nodes, id.index);

@@ -155,7 +155,7 @@ pub(super) fn aggregate_bound(plan: &Plan, nodes: &[Operator], at: usize) -> Agg
     let reference = nodes[at].logical;
     let mut input = at;
     while let Some((index, parent)) = consumer(nodes, input) {
-        if parent.node.inputs() != [input] {
+        if !parent.has_origin(plan) || parent.node.inputs() != [input] {
             break;
         }
         if let Some(project) = parent.node.downcast_ref::<Project>() {

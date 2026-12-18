@@ -234,3 +234,23 @@ fn recursive_terms_do_not_reuse_outer_ids_or_silently_lose_rewrites() -> Result<
     assert!(result.unwrap_err().message().contains("recursive term"));
     Ok(())
 }
+
+#[test]
+fn missing_join_origins_disable_shortcuts_only_on_the_affected_path() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+        "  TableScan memory.main.t AS l #0 [a::INTEGER]\n",
+        "  TableScan memory.main.t AS r #1 [a::INTEGER]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let mut ops = original.operators().to_vec();
+    ops[1].logical = brew_physical_planner::NodeRef::MAX;
+    let changed = PhysicalPlan::new(ops, &plan)?;
+    let facts = changed.join_dependencies(&plan);
+    assert!(facts[0].original_relation());
+    assert!(facts[0].preserve_columns()); // Both sides still supply the join key.
+    assert!(!facts[1].original_relation() && facts[1].preserve_columns());
+    assert!(!facts[2].original_relation());
+    assert!(original.join_dependencies(&plan)[2].original_relation());
+    Ok(())
+}
