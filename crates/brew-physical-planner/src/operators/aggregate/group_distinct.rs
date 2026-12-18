@@ -1467,6 +1467,61 @@ mod tests {
     }
 
     #[test]
+    fn parallel_finish_returns_runs_and_workspace_on_success_or_budget_failure() {
+        let pool = brew_pipeline::Pool::new(4);
+        let rows = brew_vector::VECTOR_SIZE;
+        let groups = Vector::constant(LogicalType::Integer, Value::Integer(3), rows);
+        let key = super::Key {
+            vector: &groups,
+            kind: &LogicalType::Integer,
+            codes: super::Codes::Signed,
+        };
+        for degree in [1, 4] {
+            let threads = pool.lease_all(degree);
+            assert_eq!(threads.degree(), degree);
+            for fail in [false, true] {
+                let parent = Memory::unlimited();
+                let _other = parent.reserve(173).unwrap();
+                let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+                let exchange = super::Exchange::new(signed());
+                for worker in 0..4 {
+                    let mut local = super::Local::new(&memory);
+                    for offset in [0, 1] {
+                        let users = Vector::sequence(((worker + offset) * rows) as i64, 1, rows);
+                        exchange
+                            .scatter_blocks(std::slice::from_ref(&key), &users, rows, &mut local)
+                            .unwrap();
+                    }
+                    exchange.combine(local).unwrap();
+                }
+                assert_eq!(exchange.partitions.records().unwrap(), rows * 8);
+                let runs = memory.used();
+                memory.forget_peak();
+                if fail {
+                    // Admit the runs, then deny the first pair table after seal.
+                    memory.set_limit(Some(runs));
+                }
+                let result = exchange.finish(&threads, 1, &memory);
+                if fail {
+                    assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                    assert_eq!(memory.used(), 0);
+                    assert!(exchange.held.lock().unwrap().is_empty());
+                } else {
+                    let chunks = result.unwrap();
+                    assert_eq!(chunks.len(), 1);
+                    assert_eq!(chunks[0].value_at(0, 0), Value::Integer(3));
+                    assert_eq!(chunks[0].value_at(0, 1), Value::BigInt((rows * 5) as i64));
+                    assert!(memory.peak() > runs);
+                    assert_eq!(memory.used(), chunks[0].footprint() as u64);
+                }
+                drop(exchange);
+                assert_eq!(memory.used(), 0);
+                assert_eq!(parent.used(), 173);
+            }
+        }
+    }
+
+    #[test]
     fn composite_scratch_reuses_capacity_and_drops_at_combine() {
         let memory = Memory::unlimited();
         let mut local = super::Local::new(&memory);

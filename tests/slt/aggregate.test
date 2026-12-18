@@ -165,3 +165,17 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 0	7
 1	5
 NULL	2
+
+# Thousands of groups force DISTINCT buckets to grow. Repeated pairs straddle
+# morsels and the final row repeats a pair from the first input batch.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT CASE WHEN i % 8 = 0 THEN -1 WHEN i % 16 = 1 THEN -2
+                  WHEN i % 32 = 2 THEN -3 ELSE (i % 4096)::INTEGER END AS k,
+             (i % 65536)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-1	8192
+-2	4096
+-3	2048
