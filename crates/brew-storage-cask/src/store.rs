@@ -828,6 +828,40 @@ mod tests {
     }
 
     #[test]
+    fn initial_load_checks_the_whole_slot_after_an_ambiguous_write() -> Result<()> {
+        use brew_io::{Crash, OpenMode, SimFilesystem};
+        let path = Path::new("/data.brew");
+        for exact in [true, false] {
+            let fs = SimFilesystem::new();
+            let fields = vec![Field::new("id", LogicalType::Integer)];
+            Writer::create_in(&fs, path, "old", fields.clone())?.finish()?;
+            fs.sync_dir(Path::new("/"))?;
+            let file = fs.open(path, OpenMode::ReadWrite)?;
+            let (old, _, _) = crate::committed_slot(&*file, file.len()?)?;
+            let writer = Writer::open_in(&fs, path, "d", fields)?;
+            let (_, outcome) = writer.finish_with(|slot, _| {
+                // Make the bytes visible before the failed write. A valid
+                // directory with the expected generation alone is insufficient.
+                let visible =
+                    if exact { slot } else { crate::Slot { generation: slot.generation, ..old } };
+                file.write_at(crate::slot_offset(slot.generation), &visible.bytes())?;
+                fs.fail_at(fs.op_count());
+                Ok(())
+            })?;
+            if exact {
+                assert!(matches!(outcome, LoadPublication::SyncFailed(_)));
+            } else {
+                assert!(matches!(outcome, LoadPublication::Unknown(_)));
+            }
+            let crashed = fs.crash(&Crash::LosingUnsynced);
+            let after = crashed.open(path, OpenMode::Read)?;
+            let (durable, _, _) = crate::committed_slot(&*after, after.len()?)?;
+            assert_eq!(durable.bytes(), old.bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_failed_load_removes_only_its_scratch_file() -> Result<()> {
         let path =
             std::env::temp_dir().join(format!("brew-load-rename-{}.brew", std::process::id()));

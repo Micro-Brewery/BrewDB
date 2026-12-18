@@ -36,6 +36,8 @@ pub struct Writer {
     pub(crate) wide: bool,
     pub(crate) table: Table,
     pub(crate) generation: u64,
+    /// Only this exact slot establishes that a failed switch left the file unchanged.
+    previous_slot: Option<Slot>,
     /// The first and the last source position in every stripe, in the order the stripes were
     /// written.
     pub(crate) order: Vec<((u64, u64), (u64, u64))>,
@@ -450,6 +452,7 @@ impl Writer {
                 owned: Vec::new(),
             },
             generation,
+            previous_slot: Some(slot),
             order: Vec::new(),
             next_order: 0,
             carried: None,
@@ -541,6 +544,7 @@ impl Writer {
                 owned: Vec::new(),
             },
             generation: 1,
+            previous_slot: None,
             order: Vec::new(),
             next_order: 0,
             carried: None,
@@ -668,6 +672,7 @@ impl Writer {
             written_back,
             wide,
             generation,
+            previous_slot,
             mut closed,
             views,
             card,
@@ -685,6 +690,7 @@ impl Writer {
             wrote,
             owned: Vec::new(),
             generation,
+            previous_slot,
             closed,
             views,
             card,
@@ -2375,10 +2381,16 @@ impl Writer {
             // A failed positional write can still have transferred the slot.
             let visible = self.file.len().and_then(|size| committed_slot(&*self.file, size));
             return match visible {
-                Ok((held, _, _)) if held.bytes() == slot.bytes() => {
+                Ok((held, _, _)) if held == slot => {
                     Ok((self.table, LoadPublication::SyncFailed(error)))
                 }
-                Ok(_) => Err(error),
+                Ok((held, _, _)) if self.previous_slot == Some(held) => Err(error),
+                Ok((held, _, _)) => Ok((
+                    self.table,
+                    LoadPublication::Unknown(Error::io(format!(
+                        "Cask slot write failed ({error}), unexpected visible slot {held:?}"
+                    ))),
+                )),
                 Err(check) => Ok((
                     self.table,
                     LoadPublication::Unknown(Error::io(format!(
