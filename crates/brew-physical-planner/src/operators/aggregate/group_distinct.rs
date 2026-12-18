@@ -80,13 +80,23 @@ impl Column {
     }
 
     /// One code put back into the value it stood for, where the code has had its low taken off.
-    fn value(&self, code: i64) -> Result<Value> {
+    fn value(&self, code: i64, held: &mut Reservation) -> Result<Value> {
         match self {
             Self::Signed(kind) => signed_value(kind, code),
             Self::Dictionary(dictionary) => {
                 let at = usize::try_from(code)
                     .map_err(|_| Error::internal("a group code is not a dictionary position"))?;
-                dictionary.try_value_at(at)
+                // The dictionary itself is borrowed. Only the result row owns a copy.
+                let bytes = width(dictionary.try_bytes_len_at(at)?.unwrap_or_default());
+                held.grow(bytes)?;
+                let value = dictionary.try_value_at(at)?;
+                let actual = rows::owned(&value);
+                if actual > bytes {
+                    held.grow(actual - bytes)?;
+                } else if actual < bytes {
+                    held.shrink(bytes - actual);
+                }
+                Ok(value)
             }
         }
     }
@@ -125,17 +135,21 @@ impl Composite {
     }
 
     /// One composite code taken apart into the values its columns held.
-    fn values(&self, code: i32) -> Result<Vec<Value>> {
+    fn append_values(
+        &self,
+        code: i32,
+        out: &mut Vec<Value>,
+        scratch: &mut Reservation,
+    ) -> Result<()> {
         let code = i64::from(code);
-        let mut out = Vec::with_capacity(self.columns.len());
         for (at, column) in self.columns.iter().enumerate() {
             let here = code / self.strides[at] % self.spans[at];
             out.push(match here {
                 0 => Value::Null,
-                held => column.value(held - 1 + self.lows[at])?,
+                held => column.value(held - 1 + self.lows[at], scratch)?,
             });
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -177,13 +191,27 @@ impl Shape {
     }
 
     /// One group's code put back into the values its columns held, with `None` the null group.
-    fn values(&self, group: Option<Grouped>) -> Result<Vec<Value>> {
+    fn row(
+        &self,
+        group: Option<Grouped>,
+        count: i64,
+        scratch: &mut Reservation,
+    ) -> Result<Vec<Value>> {
+        let mut row = buffer::with_capacity(self.columns().len() + 1, scratch)?;
         match (self, group) {
-            (Self::Alone(_), None) => Ok(vec![Value::Null]),
-            (Self::Alone(column), Some(group)) => Ok(vec![column.value(i64::from(group.group))?]),
-            (Self::Many(composite), Some(group)) => composite.values(group.group),
-            (Self::Many(_), None) => Err(Error::internal("a composite group key came out null")),
+            (Self::Alone(_), None) => row.push(Value::Null),
+            (Self::Alone(column), Some(group)) => {
+                row.push(column.value(i64::from(group.group), scratch)?)
+            }
+            (Self::Many(composite), Some(group)) => {
+                composite.append_values(group.group, &mut row, scratch)?
+            }
+            (Self::Many(_), None) => {
+                return Err(Error::internal("a composite group key came out null"));
+            }
         }
+        row.push(Value::BigInt(count));
+        Ok(row)
     }
 }
 
@@ -632,16 +660,21 @@ fn count_groups(
             table.add_null(nulls)?;
         }
     }
-    let Counts { groups, counts, null, held, .. } = table;
     drop(table.buckets);
     drop(table.working);
     timing.stop(0);
 
     if !piece.whole {
         // Move the reservation with the vectors. Only the buckets were temporary.
-        return Ok(Tallied::Part(Partial { split, groups, counts, null, _held: held }));
+        return Ok(Tallied::Part(Partial {
+            split,
+            groups: table.groups,
+            counts: table.counts,
+            null: table.null,
+            _held: table.held,
+        }));
     }
-    emit(&groups, &counts, null, shape, bound, memory).map(Tallied::Whole)
+    emit(&table.groups, &table.counts, table.null, shape, bound, memory).map(Tallied::Whole)
 }
 
 /// The table [`count_groups`] counts a split's groups into.
@@ -745,16 +778,18 @@ fn emit(
     memory: &Memory,
 ) -> Result<Output> {
     let timing = stage::Timing::start(Stage::Emit);
-    let mut best =
-        crate::operators::aggregate::sink::largest(groups.len(), bound, |slot| counts[slot]);
-    best.sort_unstable();
-    let mut output = Vec::with_capacity(best.len());
-    for slot in best {
-        // The code goes back to being the values it stood for here and nowhere earlier, so what is
-        // copied is one row per group that reached the bound rather than one per row of input.
-        let mut row = shape.values((null != Some(slot)).then_some(groups[slot]))?;
-        row.push(Value::BigInt(counts[slot]));
-        output.push(row);
+    let mut scratch = memory.reservation();
+    let mut output = buffer::with_capacity(bound.min(groups.len()), &mut scratch)?;
+    {
+        // Selection slots expire before the result chunks are packed.
+        let mut slots = memory.reservation();
+        let mut best = buffer::with_capacity(bound.min(groups.len()), &mut slots)?;
+        super::sink::select_largest(&mut best, groups.len(), bound, |slot| counts[slot]);
+        best.sort_unstable();
+        for slot in best {
+            let group = (null != Some(slot)).then_some(groups[slot]);
+            output.push(shape.row(group, counts[slot], &mut scratch)?);
+        }
     }
     let mut kinds = shape.kinds();
     kinds.push(LogicalType::BigInt);
@@ -1425,6 +1460,25 @@ mod tests {
     use crate::operators::aggregate::pairs::{Held, Record, Run, distinct_pairs};
 
     use super::{Column, Composite, Shape, count_groups, counting_pieces, gathered, sizes_of};
+
+    #[test]
+    fn emitting_dictionary_groups_budgets_the_owned_row_through_chunk_packing() {
+        let shape = Shape::Alone(Column::Dictionary(words()));
+        let groups = [super::Grouped { group: 1 }];
+        let emit = |memory: &Memory| super::emit(&groups, &[7], None, &shape, 1, memory);
+        let memory = Memory::unlimited();
+        let output = emit(&memory).unwrap();
+        let bytes = output.chunks[0].footprint() as u64;
+        let staging = (size_of::<Vec<Value>>() + 2 * size_of::<Value>() + "one".len()) as u64;
+        assert_eq!(memory.peak(), bytes + staging);
+        assert_eq!(memory.used(), bytes);
+        drop(output);
+        assert_eq!(memory.used(), 0);
+
+        let denied = Memory::with_limit(bytes + staging - 1);
+        assert!(matches!(emit(&denied), Err(e) if e.code() == brew_common::ErrorCode::OutOfMemory));
+        assert_eq!(denied.used(), 0);
+    }
 
     #[test]
     fn partial_counts_move_without_charging_the_same_vectors_twice() {

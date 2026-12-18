@@ -611,9 +611,21 @@ pub(crate) fn largest<T: Ord>(
     bound: usize,
     count: impl Fn(usize) -> T,
 ) -> Vec<usize> {
-    let mut best: Vec<usize> = Vec::with_capacity(bound.min(groups));
+    let mut best = Vec::with_capacity(bound.min(groups));
+    select_largest(&mut best, groups, bound, count);
+    best
+}
+
+/// Fill a preallocated list so the caller can reserve its capacity up front.
+pub(super) fn select_largest<T: Ord>(
+    best: &mut Vec<usize>,
+    groups: usize,
+    bound: usize,
+    count: impl Fn(usize) -> T,
+) {
+    debug_assert!(best.is_empty() && best.capacity() >= bound.min(groups));
     if bound == 0 {
-        return best;
+        return;
     }
     for slot in 0..groups {
         let value = count(slot);
@@ -627,7 +639,6 @@ pub(crate) fn largest<T: Ord>(
         let at = best.partition_point(|&kept| count(kept) >= value);
         best.insert(at, slot);
     }
-    best
 }
 
 /// How many of a bucket's bits hold the slot its group sits at, the rest being the tag.
