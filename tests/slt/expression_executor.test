@@ -14,6 +14,15 @@ SET engine = 'vectorized';
 statement ok
 SET graph_sections = 'on';
 
+query ITI
+SELECT id, upper('中文' || v), length(upper('中文' || v)) FROM inputs ORDER BY id;
+----
+1	中文12	4
+2	中文BAD	5
+3	NULL	NULL
+4	中文12	4
+5	中文21	4
+
 query II
 SELECT id, CASE WHEN v LIKE '1%' THEN CAST(v AS INTEGER) ELSE 0 END FROM inputs ORDER BY id;
 ----

@@ -99,6 +99,12 @@ impl ScalarFunction for PgFunction {
         }
         let constant = args.iter().all(|a| a.form() == Form::Constant);
         if !constant {
+            if self.strict
+                && self.returns == LogicalType::Varchar
+                && let Some(result) = super::pg_unicode::evaluate(self.source, args, rows)?
+            {
+                return Ok(result);
+            }
             let left = args.first().map_or(Form::Flat, |a| a.form());
             crate::common::fallback::record(
                 crate::common::fallback::Kernel::Scalar,
