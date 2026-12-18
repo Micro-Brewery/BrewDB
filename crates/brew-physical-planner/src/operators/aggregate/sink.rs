@@ -617,12 +617,15 @@ pub(crate) fn largest<T: Ord>(
     }
     for slot in 0..groups {
         let value = count(slot);
-        if best.len() == bound && best.last().is_some_and(|&last| count(last) >= value) {
-            continue;
+        if best.len() == bound {
+            if count(best[bound - 1]) >= value {
+                continue;
+            }
+            // Displace the last slot before insertion so the bounded list never reallocates.
+            best.pop();
         }
         let at = best.partition_point(|&kept| count(kept) >= value);
         best.insert(at, slot);
-        best.truncate(bound);
     }
     best
 }
@@ -11074,7 +11077,9 @@ mod tests {
         assert_eq!(super::largest(counts.len(), 0, |slot| counts[slot]), [0_usize; 0]);
         assert_eq!(super::largest(counts.len(), 20, |slot| counts[slot]), [2, 4, 0, 3, 7, 6, 1, 5]);
         // Every slot against a bound of one, which only a strictly larger count displaces.
-        assert_eq!(super::largest(counts.len(), 1, |slot| counts[slot]), [2]);
+        let first = super::largest(counts.len(), 1, |slot| counts[slot]);
+        assert_eq!(first, [2]);
+        assert_eq!(first.capacity(), 1);
     }
 
     #[test]
