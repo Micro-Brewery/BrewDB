@@ -185,7 +185,7 @@ impl InsertOperation<'_> {
                     return Err(Error::internal("ON CONFLICT projection changed the row mapping"));
                 }
                 for ((at, _), row) in clashes.iter().zip(&values) {
-                    if row.last() != Some(&Value::Boolean(true)) {
+                    if row.last().and_then(Value::as_bool) != Some(true) {
                         continue;
                     }
                     for (&column, value) in columns.iter().zip(row) {

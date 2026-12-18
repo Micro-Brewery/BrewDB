@@ -48,13 +48,15 @@ SELECT k, v, n FROM kv ORDER BY k;
 2	TWO	22
 3	three	3
 
-# A WHERE on DO UPDATE leaves the row alone when it is false.
+# Both a false and a NULL predicate leave the conflicting row alone.
 statement ok
-INSERT INTO kv VALUES (3, 'skip', 30) ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE n > 100;
+INSERT INTO kv VALUES (3, 'skip', 30), (2, 'skip null', NULL)
+ON CONFLICT (k) DO UPDATE SET v = excluded.v WHERE n > 100 OR excluded.n > 100;
 
 query T
-SELECT v FROM kv WHERE k = 3;
+SELECT v FROM kv WHERE k IN (2, 3) ORDER BY k;
 ----
+TWO
 three
 
 # An upsert that is an insert for one row and an update for another.
