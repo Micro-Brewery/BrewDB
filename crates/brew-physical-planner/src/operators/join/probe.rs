@@ -337,7 +337,9 @@ impl<'a> JoinSink<'a> {
             JoinKind::Mark => self.marks(left_rows, right_chunks, &mut scratch)?,
             _ => None,
         };
-        let equalities = if self.kind == JoinKind::Mark {
+        // An inner join reaches this sink only after probe selection found no
+        // usable key. Mark joins already handled their own keys above.
+        let equalities = if matches!(self.kind, JoinKind::Inner | JoinKind::Mark) {
             None
         } else {
             equalities(self.plan, &self.conditions, &self.left_schema, &self.right_schema)
@@ -1199,9 +1201,21 @@ impl<'a> Probe<'a> {
         if !streamed(kind) {
             return None;
         }
+        let keys = equalities(plan, conditions, left, right.schema)?;
+        Self::with_equalities(plan, left, right, kind, keys, cancel, memory)
+    }
+
+    pub(super) fn with_equalities(
+        plan: &'a Plan,
+        left: &BoundSchema,
+        right: &Gathered<'_>,
+        kind: JoinKind,
+        equalities: Equalities,
+        cancel: &Cancel,
+        memory: &Memory,
+    ) -> Option<Self> {
         let swapped = right.swapped;
         let right_schema = right.schema;
-        let equalities = equalities(plan, conditions, left, right_schema)?;
         // The narrower rule a mark join is answered by. Nothing left over, which is what makes a
         // miss decidable from the side alone. [`JoinSink::marks`] is the argument for one equality,
         // and more than one is answered with [`Built::refine`] when they all treat a null the
@@ -2686,8 +2700,8 @@ fn too_many_rows() -> Error {
 /// Two lists rather than a list of pairs because each of them is read whole: one builds the key of
 /// a gathered row and the other builds the key of a driving row, and they are in the same order so
 /// that the two keys are the same key.
-#[derive(Debug)]
-struct Equalities {
+#[derive(Debug, Clone)]
+pub(super) struct Equalities {
     /// Key expressions over a row of the driving side.
     left: Vec<ExprRef>,
     /// Key expressions over a row of the gathered side, in the order the driving side's are in.
@@ -3104,7 +3118,7 @@ pub fn columns(plan: &Plan, expr: ExprRef, found: &mut impl FnMut(ColumnBinding)
 /// already holds a row under a key that may contain a null, because [`crate::operators::common::key::Key`] compares
 /// column by column the way grouping does, so what the two spellings differ in is whether a null
 /// goes into the table at all. That is one flag per column and not a second kind of table.
-fn equalities(
+pub(super) fn equalities(
     plan: &Plan,
     conditions: &[ExprRef],
     left_schema: &BoundSchema,

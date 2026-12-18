@@ -34,6 +34,25 @@ SELECT count(*) FROM people, pets;
 ----
 9
 
+# The build side can change without changing the order of the two aliases.
+query TTT
+SELECT p.name, a.pet, b.pet
+FROM people p JOIN pets a ON p.id = a.owner
+JOIN pets b ON b.owner = a.owner AND b.pet > a.pet
+ORDER BY 1, 2, 3;
+----
+ann	dog	fish
+
+# Mixing a range join and a hash join still consumes each input once.
+query TTT
+SELECT p.name, a.pet, b.pet
+FROM pets a JOIN pets b ON a.owner < b.owner
+JOIN people p ON a.owner = p.id
+ORDER BY 1, 2, 3;
+----
+ann	dog	cat
+ann	fish	cat
+
 # Compare equality plus residual with the two inputs in different roles.
 query T
 SELECT name FROM people SEMI JOIN pets ON people.id = pets.owner AND name < pet ORDER BY name;

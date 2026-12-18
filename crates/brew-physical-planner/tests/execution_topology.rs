@@ -94,6 +94,61 @@ fn fixed_roles_match_logical_dependency_closure_by_port() -> Result<()> {
 }
 
 #[test]
+fn inner_hash_probe_streams_after_the_physical_build_port() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Join INNER on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN] build=right\n",
+        "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n",
+        "  Values #1 [y::INTEGER] rows=[[1::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let mut operators = original.operators().to_vec();
+    let root = operators.last_mut().unwrap();
+    let mut swapped = root.node.downcast_ref::<brew_physical_planner::Join>().unwrap().clone();
+    swapped.build = brew_physical_planner::BuildSide::Left;
+    root.node = Arc::new(swapped);
+    let changed = PhysicalPlan::new(operators, &plan)?;
+    for (physical, held) in [(&original, 1), (&changed, 0), (&original, 1)] {
+        let graph = physical.execution_topology_with_joins(&plan, false)?.0.unwrap();
+        let root = graph.stage(physical.root_id())?;
+        assert_eq!(root.capabilities, ExecutionCapabilities::STREAM);
+        assert_eq!((root.pipeline, root.output_pipeline), (0, Some(0)));
+        let build = root.build.unwrap();
+        assert_eq!(build.pipeline, 1);
+        for (input, port, pipeline) in [(build.input, held, 1), (root.input.unwrap(), 1 - held, 0)]
+        {
+            assert_eq!(input.port, port);
+            assert_eq!(input.source, physical.input_id(root.node, port)?);
+            assert_eq!(graph.stage(input.source)?.output_pipeline, Some(pipeline));
+        }
+        if held == 0 {
+            assert_eq!(graph.dependencies(), &[vec![1], vec![2], vec![]]);
+            assert!(graph.stage(original.root_id()).is_err());
+        } else {
+            assert_eq!(graph.dependencies(), &[vec![1, 2], vec![], vec![]]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_inner_probes_with_usable_keys_enter_the_graph() -> Result<()> {
+    for (kind, condition) in [
+        ("INNER", "(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN"),
+        ("INNER", "(#0.0::INTEGER = #0.0::INTEGER)::BOOLEAN"),
+        ("SEMI", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
+        ("LEFT", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
+    ] {
+        let plan = Plan::parse(&format!(
+            "Join {kind} on=[{condition}]\n  Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n  Values #1 [y::INTEGER] rows=[[2::INTEGER]]"
+        ))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
     let plan = Plan::parse(concat!(
         "TopN 1 offset 0 [#0.0::INTEGER ASC NULLS FIRST]\n",

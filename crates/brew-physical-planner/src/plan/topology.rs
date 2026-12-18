@@ -1,9 +1,10 @@
 //! Static pipeline boundaries for plans whose execution roles are known before binding.
 //! The validated tree supplies data edges. Only completion edges enter the pipeline DAG.
 
+use crate::operators::join::JoinDependencies;
 use crate::{ExecutionCapabilities, InputOrder, PhysicalNodeId, PhysicalPlan};
 use brew_common::{Error, Result};
-use brew_logical_planner::{PipelineRef, ROOT};
+use brew_logical_planner::{PipelineRef, Plan, ROOT};
 
 /// A data edge. Ports retain semantic order even when execution starts on the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,29 @@ impl PhysicalPlan {
     /// # Errors
     /// Reject invalid execution capabilities, ports or terminal placement.
     pub fn execution_topology(&self, allow_terminal: bool) -> Result<Option<ExecutionTopology>> {
+        self.topology(allow_terminal, None)
+    }
+
+    /// Resolve ordinary inner probes against the statement's expression owner.
+    /// Keep their key splits even when a different node requires legacy binding.
+    ///
+    /// # Errors
+    /// Reject invalid execution capabilities, ports or terminal placement.
+    pub fn execution_topology_with_joins(
+        &self,
+        plan: &Plan,
+        allow_terminal: bool,
+    ) -> Result<(Option<ExecutionTopology>, Vec<JoinDependencies>)> {
+        let mut joins = self.join_dependencies(plan);
+        let graph = self.topology(allow_terminal, Some((plan, &mut joins)))?;
+        Ok((graph, joins))
+    }
+
+    fn topology(
+        &self,
+        allow_terminal: bool,
+        mut joins: Option<(&Plan, &mut [JoinDependencies])>,
+    ) -> Result<Option<ExecutionTopology>> {
         let len = self.operators().len();
         let mut graph = ExecutionTopology { stages: Vec::with_capacity(len), waits: vec![vec![]] };
         // PhysicalPlan validates single consumption and child-before-parent order.
@@ -111,14 +135,27 @@ impl PhysicalPlan {
             let input = |port| self.input_id(node, port).map(|source| StageInput { port, source });
             let (capabilities, driving, held) = match operator.input_order() {
                 Some(order @ InputOrder::BuildProbe(_)) => {
-                    let probe = if operator.downcast_ref::<crate::CrossProduct>().is_some() {
+                    let [build, probe_port] = order.ports();
+                    let probe = if let Some(join) = operator.downcast_ref::<crate::Join>() {
+                        let Some((plan, facts)) = &mut joins else { return Ok(None) };
+                        let schema = |port: usize| self.operators()[join.inputs[port]].output();
+                        if !facts[at].plan_inner_probe(
+                            plan,
+                            node,
+                            join,
+                            schema(build),
+                            schema(probe_port),
+                        ) {
+                            return Ok(None);
+                        }
+                        ExecutionCapabilities::STREAM
+                    } else if operator.downcast_ref::<crate::CrossProduct>().is_some() {
                         ExecutionCapabilities::STREAM
                     } else if operator.downcast_ref::<crate::SetOp>().is_some() {
                         ExecutionCapabilities::BREAKER
                     } else {
                         return Ok(None);
                     };
-                    let [build, probe_port] = order.ports();
                     (probe, Some(input(probe_port)?), Some(input(build)?))
                 }
                 Some(_) => return Ok(None),

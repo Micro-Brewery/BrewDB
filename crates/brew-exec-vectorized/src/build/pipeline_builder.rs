@@ -78,8 +78,8 @@ impl<'a> Building<'a, '_> {
         allow_terminal: bool,
     ) -> Result<PreparedRoot<'a>> {
         // Admit the complete graph before a cursor opens or any expression runs.
-        let graph = physical.execution_topology(allow_terminal)?;
-        self.bind_plan(physical, allow_terminal, graph)
+        let (graph, joins) = physical.execution_topology_with_joins(self.plan, allow_terminal)?;
+        self.bind_plan(physical, allow_terminal, graph, joins)
     }
 
     fn bind_plan(
@@ -87,6 +87,7 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         allow_terminal: bool,
         graph: Option<brew_physical_planner::plan::topology::ExecutionTopology>,
+        dependencies: Vec<JoinDependencies>,
     ) -> Result<PreparedRoot<'a>> {
         let root_idx = physical.operators().len() - 1;
         for (_, op) in physical.nodes() {
@@ -121,7 +122,6 @@ impl<'a> Building<'a, '_> {
             }
             terminal
         };
-        let dependencies = physical.join_dependencies(self.plan);
         for (op, facts) in physical.operators().iter().zip(&dependencies) {
             if op.node.downcast_ref::<brew_physical_planner::LinkJoin>().is_some()
                 && !facts.can_lookup_link()
@@ -679,7 +679,7 @@ impl<'a> Building<'a, '_> {
         let counters = self.watch(reference, id, pipeline, "LinkJoin", None);
         let (state, schema) =
             link_op.prepare_lookup(&context, &self.resources(Some(&counters)), found)?;
-        self.connect_probe(below, pipeline, state, schema, counters)
+        self.connect_probe(at, below, pipeline, state, schema, counters)
     }
 
     fn resources<'s>(
@@ -697,17 +697,20 @@ impl<'a> Building<'a, '_> {
         }
     }
 
-    fn lower_pair(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
+    fn build_probe_inputs(
+        &self,
+        physical: &PhysicalPlan,
+        at: usize,
+    ) -> Result<(u32, PipelineRef, [usize; 2])> {
         let op = &physical.operators()[at];
         let reference = op.logical;
-        let (id, pipeline) = self.position(at, reference);
-        let (build_id, gathering, held, driving) = if let Some(bound) = &self.topology {
+        if let Some(bound) = &self.topology {
             let (build_id, build) = bound.build(at)?;
             let probe = bound.graph.stages()[at]
                 .input
                 .ok_or_else(|| Error::internal("missing physical probe input"))?;
             let inputs = op.node.inputs();
-            (build_id, build.pipeline, inputs[build.input.port], inputs[probe.port])
+            Ok((build_id, build.pipeline, [inputs[build.input.port], inputs[probe.port]]))
         } else {
             let order =
                 op.node.input_order().ok_or_else(|| Error::internal("missing build phase"))?;
@@ -716,8 +719,15 @@ impl<'a> Building<'a, '_> {
                 .shape
                 .build_pipeline(reference)
                 .ok_or_else(|| Error::internal("missing build pipeline"))?;
-            (self.gathered(reference), gathering, held, driving)
-        };
+            Ok((self.gathered(reference), gathering, [held, driving]))
+        }
+    }
+
+    fn lower_pair(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
+        let op = &physical.operators()[at];
+        let reference = op.logical;
+        let (id, pipeline) = self.position(at, reference);
+        let (build_id, gathering, [held, driving]) = self.build_probe_inputs(physical, at)?;
         let held_input = self.lower_physical_node(physical, held)?;
         let mut driving_input = self.lower_physical_node(physical, driving)?;
         let inputs = if held == op.node.inputs()[0] {
@@ -735,26 +745,27 @@ impl<'a> Building<'a, '_> {
         };
         let BinaryStates { build, build_name, schema, probe } =
             op.node.prepare_pair(&ctx, self.memory)?;
-        if let Some(bound) = &self.topology
-            && probe.capabilities() != bound.graph.stages()[at].capabilities
-        {
-            return Err(Error::internal("physical probe role changed during binding"));
-        }
         let build_counters = self.watch(reference, build_id, gathering, build_name, None);
         self.close(held_input, gathering, brew_pipeline::watch_sink(build, build_counters))?;
         driving_input.after.push(gathering);
         let counters = self.watch(reference, id, pipeline, op.node.name(), None);
-        self.connect_probe(driving_input, pipeline, probe, schema, counters)
+        self.connect_probe(at, driving_input, pipeline, probe, schema, counters)
     }
 
     fn connect_probe(
         &mut self,
+        at: usize,
         below: Segment<'a>,
         pipeline: PipelineRef,
         state: OperatorStates<'a>,
         schema: BoundSchema,
         counters: Arc<Counters>,
     ) -> Result<Segment<'a>> {
+        if let Some(bound) = &self.topology
+            && state.capabilities() != bound.graph.stages()[at].capabilities
+        {
+            return Err(Error::internal("physical probe role changed during binding"));
+        }
         if let OperatorStates {
             stream: Some(stream),
             sink: None,
@@ -775,11 +786,10 @@ impl<'a> Building<'a, '_> {
         };
         let plan = self.plan;
         let memory = self.memory;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
+        let (id, pipeline) = self.position(at, reference);
         let left_idx = join_op.inputs[0];
         let graph = self.session.rules().enabled(Rule::GraphReduction);
-        let facts = self.join_dependencies[at];
+        let facts = std::mem::take(&mut self.join_dependencies[at]);
         if graph && let Some(found) = facts.sibling_walk(plan, self.catalog, physical) {
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
@@ -805,21 +815,16 @@ impl<'a> Building<'a, '_> {
             return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
         }
 
-        let order =
-            join_op.input_order().ok_or_else(|| Error::internal("missing join input order"))?;
-        let [held_idx, driving_idx] = order.ordered(&join_op.inputs)?;
+        let (build_id, gathering, [held_idx, driving_idx]) =
+            self.build_probe_inputs(physical, at)?;
         let parent = physical.operators()[held_idx].logical_output();
         let driving_logical = physical.operators()[driving_idx].logical_output();
-        let gathering = self
-            .shape
-            .build_pipeline(reference)
-            .ok_or_else(|| Error::internal("missing join build pipeline"))?;
         let above = std::mem::take(&mut self.above);
         let held = self.lower_physical_node(physical, held_idx)?;
         self.above = above;
         let held_schema = held.schema.clone();
         let built = join_op.prepare_build(memory);
-        let watched = self.watch(reference, self.gathered(reference), gathering, "Gather", None);
+        let watched = self.watch(reference, build_id, gathering, "Gather", None);
         self.close(held, gathering, brew_pipeline::watch_sink(Arc::clone(&built.sink), watched))?;
         self.sideways = Some(Arc::clone(&built.filter));
         let from = self.armed.len();
@@ -839,27 +844,23 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: false,
         };
+        let original = facts.original_relation();
         let lookup = |key, binding| {
-            if graph && facts.original_relation() {
+            if graph && original {
                 exact(plan, self.catalog, Some((parent, key)), driving_logical, binding)
             } else {
                 None
             }
         };
-        let filters = JoinFilters {
-            physical,
-            preserve_columns: facts.preserve_columns(),
-            below: &self.armed[from..],
-            exact: &lookup,
-        };
+        let filters = JoinFilters { physical, below: &self.armed[from..], exact: &lookup };
         let filter = Arc::clone(&built.filter);
         let (state, schema, counters) =
-            join_op.prepare_probe(&ctx, &self.resources(None), built, filters, |name| {
+            join_op.prepare_probe(&ctx, &self.resources(None), built, facts, filters, |name| {
                 self.watch(reference, id, pipeline, name, None)
             })?;
         self.armed.push(filter);
         driving.after.push(gathering);
-        self.connect_probe(driving, pipeline, state, schema, counters)
+        self.connect_probe(at, driving, pipeline, state, schema, counters)
     }
 
     fn lower_physical_aggregate(
@@ -1010,7 +1011,7 @@ impl<'a> Building<'a, '_> {
             // Hidden leaves belong to the reducer's enclosing Shape. They cannot
             // start another ROOT pipeline namespace inside this query.
             let leaf = brew_physical_planner::plan_physical(self.plan, stage.logical)?;
-            let below = self.bind_plan(&leaf, false, None);
+            let below = self.bind_plan(&leaf, false, None, leaf.join_dependencies(self.plan));
             #[cfg(test)]
             tests::record_prepared_plan(stage.logical);
             self.above.clear();
@@ -1337,7 +1338,7 @@ mod tests {
         let report = Report::new();
         let pool = brew_pipeline::Pool::default();
         let cancel = Cancel::new();
-        let graph = physical.execution_topology(false)?.unwrap();
+        let graph = physical.execution_topology_with_joins(plan, false)?.0.unwrap();
         SCAN_PREPARATIONS.set(0);
         let query = build_physical(
             plan,
@@ -1379,6 +1380,169 @@ mod tests {
             }
         }
         Ok((rows, metrics))
+    }
+
+    #[test]
+    fn nested_self_join_binds_build_and_probe_per_occurrence() -> Result<()> {
+        use brew_physical_planner::{BuildSide, Join};
+
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(
+            name.clone(),
+            vec![Field::new("k", LogicalType::Integer), Field::new("v", LogicalType::Integer)],
+        )?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[[1, 10], [1, 20], [2, 30]].map(|r| r.map(Value::Integer).to_vec()))?;
+        let resolver = TestCatalog(&catalog);
+        let plan = Plan::parse(concat!(
+            "Join INNER on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN] build=right\n",
+            "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN, (#0.1::INTEGER < #1.1::INTEGER)::BOOLEAN] build=left\n",
+            "    TableScan memory.main.t AS a #0 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS b #1 [k::INTEGER, v::INTEGER]\n",
+            "  TableScan memory.main.t AS c #2 [k::INTEGER, v::INTEGER]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        let scan_origin = ops[0].logical;
+        for op in &mut ops {
+            if let Some(join) = op.node.downcast_ref::<Join>() {
+                if op.logical == plan.root() {
+                    let mut swapped = join.clone();
+                    swapped.build = BuildSide::Left;
+                    op.node = Arc::new(swapped);
+                }
+                op.logical = plan.root();
+            } else {
+                op.logical = scan_origin;
+            }
+        }
+        let swapped = PhysicalPlan::new(ops, &plan)?;
+        let check = |physical: &PhysicalPlan, left: bool| -> Result<()> {
+            let (mut rows, doc) = run_measured(&plan, physical, &resolver, 3)?;
+            rows.sort_by_key(|row| row[5].as_i64());
+            assert_eq!(
+                rows,
+                [[1, 10, 1, 20, 1, 10], [1, 10, 1, 20, 1, 20]]
+                    .map(|r| r.map(Value::Integer).to_vec())
+            );
+            // Shape reports two separate probe pipelines here. A streaming probe
+            // executes on its consumer's pipeline, including a parent's build.
+            assert_eq!(Shape::of(&plan).pipelines(), 5);
+            assert_eq!(doc.pipelines.len(), 3);
+            assert_eq!(doc.operators.len(), 7);
+            let outer = doc.operators.iter().find(|op| op.parent.is_none()).unwrap();
+            let inner =
+                doc.operators.iter().find(|op| op.kind == "Probe" && op.parent.is_some()).unwrap();
+            assert_eq!(outer.kind, "Probe");
+            assert_eq!((outer.pipeline, outer.rows_out), (0, 2));
+            assert_eq!((inner.pipeline, inner.rows_out), (u32::from(left), 1));
+            let gather = |pipeline| {
+                doc.operators
+                    .iter()
+                    .find(|op| op.kind == "Gather" && op.pipeline == pipeline)
+                    .unwrap()
+            };
+            assert_eq!((gather(2).parent, gather(2).rows_in), (Some(inner.id), 3));
+            for (probe, build) in [(outer, gather(1)), (inner, gather(2))] {
+                let joined = probe.joined.as_ref().unwrap();
+                assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Hash);
+                assert_eq!(joined.build_rows, build.rows_in);
+            }
+            assert_eq!(gather(1).parent, Some(outer.id));
+            assert_eq!(gather(1).rows_in, if left { 1 } else { 3 });
+            assert_eq!(inner.parent, Some(if left { gather(1).id } else { outer.id }));
+            for parent in [gather(2), inner, if left { outer } else { gather(1) }] {
+                let scan = doc
+                    .operators
+                    .iter()
+                    .find(|op| op.parent == Some(parent.id) && op.kind == "Scan")
+                    .unwrap();
+                assert_eq!(scan.pipeline, parent.pipeline);
+                assert_eq!(scan.rows_out, parent.rows_in);
+            }
+            Ok(())
+        };
+        check(&original, false)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| check(&swapped, true));
+            check(&swapped, true)?;
+            other.join().unwrap()
+        })?;
+        check(&original, false)
+    }
+
+    #[test]
+    fn projected_self_join_reads_the_build_alias_after_reusing_a_scan_origin() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Project #2 [#1.1::INTEGER AS value]\n",
+            "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+            "    TableScan memory.main.t AS a #0 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS b #1 [k::INTEGER, v::INTEGER]"
+        ))?;
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(
+            name.clone(),
+            vec![Field::new("k", LogicalType::Integer), Field::new("v", LogicalType::Integer)],
+        )?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(1), Value::Integer(42)]])?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        ops[1].logical = ops[0].logical;
+        let changed = PhysicalPlan::new(ops, &plan)?;
+        for physical in [&original, &changed, &original] {
+            let (rows, _) = run_measured(&plan, physical, &TestCatalog(&catalog), 2)?;
+            assert_eq!(rows, [vec![Value::Integer(42)]]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_hash_and_range_joins_fall_back_before_scans_open() -> Result<()> {
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(1)], vec![Value::Integer(2)]])?;
+        let plan = Plan::parse(concat!(
+            "Join INNER on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN] build=right\n",
+            "  Join INNER on=[(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN]\n",
+            "    TableScan memory.main.t AS a #0 [x::INTEGER]\n",
+            "    TableScan memory.main.t AS b #1 [x::INTEGER]\n",
+            "  TableScan memory.main.t AS c #2 [x::INTEGER]"
+        ))?;
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none());
+        SCAN_PREPARATIONS.set(0);
+        let report = Report::new();
+        let query = build_measured(
+            &plan,
+            &TestCatalog(&catalog),
+            &Cancel::new(),
+            &Memory::unlimited(),
+            &Settings::new(),
+            &Session::new(),
+            &report,
+        )?;
+        let chunks = query.collect(&Cancel::new(), &brew_pipeline::Pool::default())?;
+        assert_eq!(SCAN_PREPARATIONS.get(), 3);
+        assert_eq!(chunks.iter().map(Chunk::len).sum::<usize>(), 1);
+        assert_eq!(chunks[0].row(0).collect::<Vec<_>>(), [1, 2, 1].map(Value::Integer));
+        let mut doc = brew_common::metrics::Document::new("");
+        report.fill(&mut doc);
+        assert_eq!(doc.pipelines.len(), Shape::of(&plan).pipelines());
+        for kind in ["Probe", "Join"] {
+            assert_eq!(doc.operators.iter().filter(|op| op.kind == kind).count(), 1);
+        }
+        Ok(())
     }
 
     #[test]
