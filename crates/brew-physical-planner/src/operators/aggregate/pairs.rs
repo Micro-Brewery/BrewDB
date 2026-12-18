@@ -179,19 +179,23 @@ pub(crate) fn group_hash(group: i32, valid: bool) -> u32 {
 /// runs themselves: 71MB live and 131MB resident. A chunk is one size for every run, so the one a
 /// compaction frees is the next one any run of that instance asks for, and what a run holds past its
 /// rows is at most one chunk rather than up to its whole length.
+// Keep the two vectors consulted by every push together at the front. The
+// reservation follows the colder compaction state, including in mixed groups
+// where the reservation is empty. See performance note 214.
+#[repr(C)]
 #[derive(Debug, Default)]
 pub(crate) struct Run {
-    /// The chunks already filled, every one of them [`CHUNK`] rows.
-    full: Vec<Vec<Record>>,
     /// The chunk being filled. The first grows the way a vector does, so that a run of a query with
     /// a handful of rows does not take a whole chunk for them, and every one after it is asked for
     /// whole.
     tail: Vec<Record>,
+    /// Empty while every group key in this run is valid.
+    pub(crate) validity: Vec<bool>,
+    /// The chunks already filled, every one of them [`CHUNK`] rows.
+    full: Vec<Vec<Record>>,
     /// How many rows the run takes before it is deduplicated. Zero until the first compaction, which
     /// reads as [`COMPACT_FROM`].
     limit: usize,
-    /// Empty while every group key in this run is valid.
-    pub(crate) validity: Vec<bool>,
     // Grouped DISTINCT moves its charge with this run. Mixed aggregates
     // continue to account for their numeric and pair state together.
     held: Option<Reservation>,
