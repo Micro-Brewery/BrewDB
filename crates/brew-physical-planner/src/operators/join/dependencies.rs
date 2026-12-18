@@ -1,6 +1,6 @@
 //! Which physical inputs still justify a shortcut based on the logical plan.
 use super::{bindings::walk_conditions, siblings::Walk};
-use crate::{Join, Operator, PhysicalPlan, TableScan, TableScanSource};
+use crate::{Join, Operator, PhysicalNodeId, PhysicalPlan, TableScan, TableScanSource};
 use brew_logical_planner::{
     self as logical, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan,
 };
@@ -10,7 +10,7 @@ use brew_storage::TableResolver;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JoinDependencies {
     original: bool,
-    walk: Option<usize>,
+    walk: Option<PhysicalNodeId>,
     link_lookup: bool,
     preserve: bool,
 }
@@ -22,7 +22,7 @@ impl PhysicalPlan {
     pub fn join_dependencies(&self, plan: &Plan) -> Vec<JoinDependencies> {
         let nodes = self.operators();
         let mut facts = vec![JoinDependencies::default(); nodes.len()];
-        for (at, op) in nodes.iter().enumerate() {
+        for (at, (id, op)) in self.nodes().enumerate() {
             let source = plan.node(op.logical);
             let input = |i: usize| nodes[i].logical_output();
             let same = if let Some(join) = op.node.downcast_ref::<Join>() {
@@ -40,7 +40,7 @@ impl PhysicalPlan {
                     && facts[right].original
                     && matches!(join.kind, logical::JoinKind::Semi | logical::JoinKind::Anti)
                 {
-                    facts[at].walk = Some(at);
+                    facts[at].walk = Some(id);
                 }
                 matched
             } else if let Some(scan) = op.node.downcast_ref::<TableScan>() {
@@ -125,9 +125,8 @@ impl JoinDependencies {
         catalog: &dyn TableResolver<'_>,
         physical: &PhysicalPlan,
     ) -> Option<Walk> {
-        let at = self.walk?;
         let nodes = physical.operators();
-        let join = nodes.get(at)?.node.downcast_ref::<Join>()?;
+        let join = physical.operator(self.walk?).ok()?.node.downcast_ref::<Join>()?;
         let right = nodes[join.inputs[1]].logical_output();
         walk_conditions(plan, catalog, join.kind, right, &join.exprs)
     }

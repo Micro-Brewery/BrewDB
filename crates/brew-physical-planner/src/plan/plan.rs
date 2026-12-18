@@ -1,15 +1,40 @@
 //! Topologically ordered plans over the open physical operator contract.
 
 use super::validation::Expressions;
-use crate::{Operator, OperatorContext, PhysicalOperator};
+use crate::{Operator, OperatorContext};
 use brew_common::{Error, Result};
 use brew_expr::ExprAccess;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// A position in one immutable physical plan. Clones share the same identity.
+/// Independently planned subtrees and rewrites always have distinct IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PhysicalNodeId {
+    pub(super) scope: PlanId,
+    pub(super) index: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct PlanId(u64);
+
+impl PlanId {
+    pub(super) fn new() -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .map(Self)
+            .map_err(|_| Error::internal("exhausted physical plan IDs"))
+    }
+
+    pub(super) fn node(self, index: usize) -> PhysicalNodeId {
+        PhysicalNodeId { scope: self, index }
+    }
+}
 
 /// Shared physical descriptions in child-before-parent order; the last node is the root.
 #[derive(Debug, Clone)]
 pub struct PhysicalPlan {
+    scope: PlanId,
     operators: Vec<Operator>,
     rewritten_joins: bool,
     rewritten_aggregates: bool,
@@ -21,6 +46,14 @@ impl PhysicalPlan {
     /// # Errors
     /// If the plan is empty, has unreachable/forward inputs, or any node fails validation.
     pub fn new(operators: Vec<Operator>, expressions: &impl ExprAccess) -> Result<Self> {
+        Self::from_parts(PlanId::new()?, operators, expressions)
+    }
+
+    pub(super) fn from_parts(
+        scope: PlanId,
+        operators: Vec<Operator>,
+        expressions: &impl ExprAccess,
+    ) -> Result<Self> {
         let rewritten_joins = operators.iter().any(|op| {
             op.node
                 .downcast_ref::<crate::Join>()
@@ -31,7 +64,7 @@ impl PhysicalPlan {
                 .downcast_ref::<crate::Aggregate>()
                 .is_some_and(|agg| !agg.can_use_logical_statistics(expressions))
         });
-        let plan = Self { operators, rewritten_joins, rewritten_aggregates };
+        let plan = Self { scope, operators, rewritten_joins, rewritten_aggregates };
         plan.validate(expressions)?;
         Ok(plan)
     }
@@ -54,6 +87,41 @@ impl PhysicalPlan {
         self.rewritten_joins || self.rewritten_aggregates
     }
 
+    /// Physical occurrences in preparation order, including fused and synthetic nodes.
+    pub fn nodes(&self) -> impl ExactSizeIterator<Item = (PhysicalNodeId, &Operator)> {
+        self.operators.iter().enumerate().map(|(index, op)| (self.scope.node(index), op))
+    }
+
+    /// The final output of this plan.
+    #[must_use]
+    pub fn root_id(&self) -> PhysicalNodeId {
+        self.scope.node(self.operators.len() - 1)
+    }
+
+    /// Resolve a physical occurrence in its owning plan.
+    ///
+    /// # Errors
+    /// The ID belongs to another plan or is outside the operator array.
+    pub fn operator(&self, id: PhysicalNodeId) -> Result<&Operator> {
+        if id.scope != self.scope {
+            return Err(Error::internal("physical node belongs to a different plan"));
+        }
+        self.operators.get(id.index).ok_or_else(|| Error::internal("absent physical node"))
+    }
+
+    /// Resolve a semantic input port, independent of build or execution order.
+    ///
+    /// # Errors
+    /// The node or port does not belong to this plan.
+    pub fn input_id(&self, id: PhysicalNodeId, port: usize) -> Result<PhysicalNodeId> {
+        self.operator(id)?
+            .node
+            .inputs()
+            .get(port)
+            .map(|&input| self.scope.node(input))
+            .ok_or_else(|| Error::internal("absent physical input port"))
+    }
+
     /// Nodes in preparation order, accessed through PhysicalOperator.
     #[must_use]
     pub fn operators(&self) -> &[Operator] {
@@ -69,17 +137,16 @@ impl PhysicalPlan {
         self.operators.last().expect("validated physical plan is non-empty")
     }
     /// Check the whole graph before opening sources or evaluating expressions.
-    /// Returns whether the root consumes its input, and any extra boundaries declared
-    /// by executable extensions on logical streaming nodes.
+    /// Returns whether the root consumes its input and any extra breaker occurrences
+    /// declared by executable extensions on streaming operators.
     ///
     /// # Errors
-    /// Reject unresolved joins, illegal role combinations and implicit fan-out.
-    pub fn admit_execution(&self, allow_terminal: bool) -> Result<(bool, Vec<crate::NodeRef>)> {
-        let root_idx = self.operators().len() - 1;
+    /// Reject unresolved joins and illegal role combinations.
+    pub fn admit_execution(&self, allow_terminal: bool) -> Result<(bool, Vec<PhysicalNodeId>)> {
+        let root = self.root_id();
         let mut terminal = false;
-        let mut extra_breakers = Vec::new();
-        let mut consumers = vec![0_usize; self.operators().len()];
-        for (at, operator) in self.operators().iter().enumerate() {
+        let mut breakers = Vec::new();
+        for (id, operator) in self.nodes() {
             let node = operator.node.as_ref();
             if node.downcast_ref::<crate::DependentJoin>().is_some() {
                 return Err(Error::internal(
@@ -90,24 +157,16 @@ impl PhysicalPlan {
                 order.ordered(node.inputs())?;
             } else {
                 let kind = node.execution_capabilities()?;
-                kind.validate_inputs(node.inputs().len(), at == root_idx && allow_terminal)?;
+                kind.validate_inputs(node.inputs().len(), id == root && allow_terminal)?;
                 terminal |= kind == crate::ExecutionCapabilities::SINK;
                 if kind == crate::ExecutionCapabilities::BREAKER
                     && node.role() != crate::PhysicalRole::Breaker
                 {
-                    extra_breakers.push(operator.logical);
-                }
-            }
-            for &input in operator.node.inputs() {
-                consumers[input] += 1;
-                if consumers[input] > 1 {
-                    return Err(Error::not_implemented(
-                        "shared physical inputs require a materialization operator",
-                    ));
+                    breakers.push(id);
                 }
             }
         }
-        Ok((terminal, extra_breakers))
+        Ok((terminal, breakers))
     }
 
     /// Validate generic topology and dispatch semantic checks to every node implementation.
@@ -125,6 +184,14 @@ impl PhysicalPlan {
                     return Err(Error::internal("physical input is absent or points forwards"));
                 }
             }
+            if operator.node.role() == crate::PhysicalRole::Terminal
+                && at + 1 != self.operators.len()
+            {
+                return Err(Error::internal("a terminal sink cannot feed another operator"));
+            }
+            if let Some(order) = operator.node.input_order() {
+                order.ordered(operator.node.inputs())?;
+            }
             operator.node.validate(&OperatorContext::new(
                 operator.logical,
                 &expressions,
@@ -136,6 +203,11 @@ impl PhysicalPlan {
         for at in (0..self.operators.len()).rev() {
             if reached[at] {
                 for &input in self.operators[at].node.inputs() {
+                    if reached[input] {
+                        return Err(Error::not_implemented(
+                            "shared physical inputs require a materialization operator",
+                        ));
+                    }
                     reached[input] = true;
                 }
             }
@@ -144,38 +216,6 @@ impl PhysicalPlan {
             return Err(Error::internal("physical plan has an unreachable operator"));
         }
         Ok(())
-    }
-    /// Rebuild children before their parents, rebinding inputs before invoking the node rewrite.
-    ///
-    /// # Errors
-    /// If a rewrite introduces an invalid layout, type, topology or stale executable binding.
-    pub fn rewrite(
-        &self,
-        source: &impl ExprAccess,
-        rewrite: &mut impl FnMut(
-            &dyn PhysicalOperator,
-            &OperatorContext<'_>,
-        ) -> Result<Arc<dyn PhysicalOperator>>,
-    ) -> Result<Self> {
-        let expressions = Expressions(source);
-        let mut operators = Vec::with_capacity(self.operators.len());
-        let mut changed = Vec::with_capacity(self.operators.len());
-        for operator in &self.operators {
-            let context = OperatorContext::new(operator.logical, &expressions, &operators)
-                .for_rewrite(operator.node.inputs(), &changed);
-            let rebound = operator.node.with_new_inputs(operator.node.inputs(), &context)?;
-            let node = rewrite(rebound.as_ref(), &context)?;
-            node.validate(&context)?;
-            // A parent can retain every root but see a different key distribution
-            // or ordering after a replacement below it. Track physical occurrences.
-            let rewritten = context.inputs_changed(node.inputs())
-                || node.as_ref().type_id() != operator.node.as_ref().type_id()
-                || node.expressions() != operator.node.expressions()
-                || node.schema() != operator.output();
-            changed.push(rewritten);
-            operators.push(Operator { logical: operator.logical, node });
-        }
-        Self::new(operators, source)
     }
     /// Explain each node from `0..=root` using the common contract and stable physical/logical
     /// source mapping, treating `self.operators[root]` as the logical root.

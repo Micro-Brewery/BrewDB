@@ -29,7 +29,7 @@ use std::fmt;
 
 use crate::plan::{Aggregate, BuildSide, Column, Expr, JoinType, Key, Kind, Rel, Runs};
 use brew_common::Value;
-use brew_physical_planner::{NodeRef, TableReference};
+use brew_physical_planner::{NodeRef, PhysicalNodeId, TableReference};
 
 pub use crate::ir::status::Status;
 pub use crate::rt::abi::StateHeader;
@@ -40,7 +40,7 @@ pub enum Source {
     /// A base table, by its `TableScan` node.
     Scan {
         /// Physical occurrence retained for the scan driver, including rewritten predicates.
-        physical: usize,
+        physical: PhysicalNodeId,
         /// The node in the original plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.

@@ -221,3 +221,110 @@ fn distinct_uses_the_replacement_key() -> Result<()> {
     assert_eq!(run(&plan, &original, Some("Distinct"))?.len(), 2);
     Ok(())
 }
+
+#[test]
+fn nested_physical_limits_rebind_by_occurrence_in_both_engines() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Project #1 [#0.0::INTEGER AS x]\n",
+        "  Limit 3 offset 1\n",
+        "    Values #0 [x::INTEGER] rows=[[1::INTEGER],[2::INTEGER],[3::INTEGER],[4::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let limit = original.input_id(original.root_id(), 0)?;
+    let expanded = original.rebuild(&plan, &mut |step| {
+        let mut out = step.keep()?;
+        if step.id() == limit {
+            for _ in 0..2 {
+                out = step.push(step.original().node.as_ref(), &[out])?;
+            }
+        }
+        Ok(out)
+    })?;
+    let outer = expanded.input_id(expanded.root_id(), 0)?;
+    let middle = expanded.input_id(outer, 0)?;
+    let shortened = expanded.rebuild(&plan, &mut |step| {
+        if step.id() == middle {
+            return Ok(step.inputs()[0]);
+        }
+        step.keep()
+    })?;
+    std::thread::scope(|scope| -> Result<()> {
+        let tasks = [(&original, 2), (&expanded, 4), (&shortened, 3), (&original, 2)].map(
+            |(physical, first)| {
+                let plan = &plan;
+                scope.spawn(move || -> Result<()> {
+                    let expected: Vec<_> = (first..=4).map(|x| vec![Value::Integer(x)]).collect();
+                    assert_eq!(run(plan, physical, None)?, expected);
+                    Ok(())
+                })
+            },
+        );
+        for task in tasks {
+            task.join().unwrap()?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn standalone_json_walk_keeps_its_dummy_and_refuses_compilation() -> Result<()> {
+    let mut plan = Plan::parse(
+        "TableFunction json_each args=['[3,4]'::VARCHAR] #0 [key::VARCHAR,value::JSON,type::VARCHAR,atom::JSON,id::UBIGINT,parent::UBIGINT,fullkey::VARCHAR,path::VARCHAR]",
+    )?;
+    let original = plan_physical(&plan, plan.root())?;
+    let dummy = original.input_id(original.root_id(), 0)?;
+    assert_eq!(original.operator(dummy)?.logical, original.root().logical);
+    assert_eq!(original.operator(dummy)?.node.name(), "Dummy");
+    let doc = plan.add_constant(Value::Varchar("[5]".into()));
+    let changed = original.rebuild(&plan, &mut |step| {
+        if step.id() == original.root_id() {
+            return step.with_new_expressions(&[doc]);
+        }
+        step.keep()
+    })?;
+    for (physical, count) in [(&original, 2), (&changed, 1), (&original, 2)] {
+        assert_eq!(physical.nodes().len(), 2);
+        assert_eq!(run(&plan, physical, Some("LateralFunction"))?.len(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn independent_sort_breakers_run_and_can_be_removed_in_both_engines() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Limit 2 offset 0\n",
+        "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #0 [x::INTEGER,y::INTEGER] rows=[[3::INTEGER,1::INTEGER],[1::INTEGER,3::INTEGER],[2::INTEGER,2::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let sort = original.input_id(original.root_id(), 0)?;
+    let mut plan = plan;
+    let y = plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::Integer);
+    let expanded = original.rebuild(&plan, &mut |step| {
+        let mut out = step.keep()?;
+        if step.id() == sort {
+            let template =
+                step.original().node.downcast_ref::<brew_physical_planner::Sort>().unwrap();
+            let mut next = template.clone();
+            next.exprs = vec![y];
+            out = step.push(template, &[out])?;
+            out = step.push(&next, &[out])?;
+        }
+        Ok(out)
+    })?;
+    let outer = expanded.input_id(expanded.root_id(), 0)?;
+    let inner = expanded.input_id(outer, 0)?;
+    let restored = expanded.rebuild(&plan, &mut |step| {
+        if [outer, inner].contains(&step.id()) {
+            return Ok(step.inputs()[0]);
+        }
+        step.keep()
+    })?;
+    for (physical, first) in [(&expanded, 3), (&original, 1), (&restored, 1), (&expanded, 3)] {
+        let rows = run(&plan, physical, None)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0][0], Value::Integer(first));
+        assert_eq!(rows[1][0], Value::Integer(2));
+    }
+    Ok(())
+}

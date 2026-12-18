@@ -242,3 +242,13 @@ statement error
 SELECT lateral_outer.k, v.w FROM LATERAL (SELECT lateral_outer.k AS w) v, lateral_outer;
 ----
 Referenced table "lateral_outer" not found
+
+# Each standalone expansion starts with one empty input row.
+query II
+SELECT l.x, r.y FROM unnest([1, 2]) l(x) CROSS JOIN unnest([3, 4]) r(y)
+ORDER BY l.x, r.y;
+----
+1	3
+1	4
+2	3
+2	4

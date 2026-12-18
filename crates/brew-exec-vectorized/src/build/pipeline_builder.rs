@@ -79,8 +79,19 @@ impl<'a> Building<'a, '_> {
     ) -> Result<PreparedRoot<'a>> {
         // Admit the complete graph before a cursor opens or any expression runs.
         let root_idx = physical.operators().len() - 1;
-        let (terminal, extra_breakers) = physical.admit_execution(allow_terminal)?;
-        if !extra_breakers.is_empty() {
+        let (terminal, breakers) = physical.admit_execution(allow_terminal)?;
+        for (_, op) in physical.nodes() {
+            if self.shape.operator_of(op.logical).is_none()
+                || self.shape.operator_of(op.logical_output()).is_none()
+            {
+                return Err(Error::internal("physical origin outside the logical subtree"));
+            }
+        }
+        if !breakers.is_empty() {
+            let extra_breakers = breakers
+                .into_iter()
+                .map(|id| physical.operator(id).map(|op| op.logical))
+                .collect::<Result<Vec<_>>>()?;
             self.shape = Shape::under_with_breakers(
                 self.plan,
                 physical.root().logical_output(),
@@ -93,8 +104,15 @@ impl<'a> Building<'a, '_> {
                 }
             }
         }
-        let outer =
-            std::mem::replace(&mut self.join_dependencies, physical.join_dependencies(self.plan));
+        let dependencies = physical.join_dependencies(self.plan);
+        for (op, facts) in physical.operators().iter().zip(&dependencies) {
+            if op.node.downcast_ref::<brew_physical_planner::LinkJoin>().is_some()
+                && !facts.can_lookup_link()
+            {
+                return Err(Error::not_implemented("physical LinkJoin lookup requires replanning"));
+            }
+        }
+        let outer = std::mem::replace(&mut self.join_dependencies, dependencies);
         let segment = if terminal {
             let PreparedExecution { below, role: state, counters } =
                 self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK)?;
@@ -618,9 +636,6 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let child_logical = physical.operators()[link_op.inputs[0]].logical_output();
         let parent_logical = physical.operators()[link_op.inputs[1]].logical_output();
-        if !self.join_dependencies[at].can_lookup_link() {
-            return Err(Error::not_implemented("physical LinkJoin lookup requires replanning"));
-        }
         let found = self.linked(child_logical, parent_logical, link_op)?;
         let below = self.lower_physical_node(physical, link_op.inputs[0])?;
         let context = PrepareContext {
@@ -1573,6 +1588,24 @@ mod tests {
                 vec![vec![Value::Integer(10)], vec![Value::Integer(10)]]
             );
         }
+    }
+
+    #[test]
+    fn invalid_origin_fails_before_opening_a_scan() -> Result<()> {
+        SCAN_PREPARATIONS.with(|count| count.set(0));
+        let plan = Plan::parse(
+            "Sort [#0.0::INTEGER ASC NULLS LAST]\n  TableScan memory.main.t AS t #0 [x::INTEGER]",
+        )?;
+        let mut operators =
+            brew_physical_planner::plan_physical(&plan, plan.root())?.operators().to_vec();
+        operators[0].logical = NodeRef::MAX;
+        let physical = PhysicalPlan::new(operators, &plan)?;
+        let catalog = TestStore::new();
+        let error =
+            run_plan_twice(&plan, &TestCatalog(&catalog), &physical, false, |_| {}).unwrap_err();
+        assert!(error.message().contains("physical origin"), "{error}");
+        assert_eq!(SCAN_PREPARATIONS.with(std::cell::Cell::get), 0);
+        Ok(())
     }
 
     #[test]

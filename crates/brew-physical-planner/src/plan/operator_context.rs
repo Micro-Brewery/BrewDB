@@ -55,7 +55,7 @@ pub struct OperatorContext<'a> {
     /// Binding service backed by the original expression owner.
     pub expressions: &'a dyn ExpressionBinder,
     predecessors: &'a [Operator],
-    rewrite: Option<(&'a [usize], &'a [bool])>,
+    rewrite: Option<(&'a [usize], bool)>,
 }
 
 impl<'a> OperatorContext<'a> {
@@ -69,7 +69,7 @@ impl<'a> OperatorContext<'a> {
         Self { logical, expressions, predecessors, rewrite: None }
     }
 
-    pub(crate) fn for_rewrite(mut self, inputs: &'a [usize], changed: &'a [bool]) -> Self {
+    pub(crate) fn for_rewrite(mut self, inputs: &'a [usize], changed: bool) -> Self {
         self.rewrite = Some((inputs, changed));
         self
     }
@@ -78,9 +78,12 @@ impl<'a> OperatorContext<'a> {
     /// Operators use this to discard proofs tied to the original input.
     #[must_use]
     pub fn inputs_changed(&self, inputs: &[usize]) -> bool {
-        self.rewrite.is_some_and(|(previous, changed)| {
-            previous != inputs || inputs.iter().any(|&i| changed.get(i).copied().unwrap_or(true))
-        })
+        self.rewrite.is_some_and(|(expected, changed)| changed || expected != inputs)
+    }
+
+    /// Outside a rebuild even a position change must invalidate cached proofs.
+    pub(crate) fn replaced_input(&self, previous: usize, input: usize) -> bool {
+        self.rewrite.map_or(previous != input, |_| self.inputs_changed(&[input]))
     }
 
     /// Resolve a preceding physical input.

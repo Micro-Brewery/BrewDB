@@ -121,7 +121,7 @@ impl PhysicalOperator for Aggregate {
         let input = single_input(inputs)?;
         let child = context.input(input)?;
         let mut updated = self.clone();
-        if self.input != input || context.inputs_changed(inputs) {
+        if context.replaced_input(self.input, input) {
             updated.invalidate_input();
         }
         updated.input = input;
