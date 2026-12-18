@@ -351,8 +351,9 @@ fn parallel_statistics_and_sealing_use_owned_text() -> Result<()> {
     assert_eq!(table.group_count(), 1);
     assert_eq!(table.distinct_values(0), Some(1));
     assert_eq!(table.null_count(0)?, 0);
+    let expected = Value::Varchar("new".into());
     for at in 0..count {
-        assert_eq!(table.read(at, &[0])?.try_value_at(0, 0)?, Value::Varchar("new".into()));
+        assert_eq!(table.read(at, &[0])?.try_value_at(0, 0)?, expected);
     }
     assert_eq!(source.reads.load(Ordering::Relaxed), VECTOR_SIZE * count);
     Ok(())
