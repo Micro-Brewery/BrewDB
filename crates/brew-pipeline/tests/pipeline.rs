@@ -777,6 +777,17 @@ fn a_sink_that_wants_sparse_chunks_gets_them_as_they_came() {
     assert_eq!(*sink.global.lock().unwrap(), vec![750; 4]);
 }
 
+#[test]
+fn watching_a_collector_preserves_sparse_chunks() {
+    let source = Arc::new(Counting::new((1..=6000).collect(), 6000, 1500));
+    let sink = Arc::new(Sizes::default());
+    let counters = Arc::new(Counters::new(0, 0, "Collector"));
+    let watched = brew_pipeline::watch_sink(sink.clone(), counters);
+    let built = Pipeline::new(PipelineId(0), source, watched).then(Arc::new(Evens));
+    run_serial(&built, &Cancel::new()).unwrap();
+    assert_eq!(*sink.global.lock().unwrap(), vec![750; 4]);
+}
+
 /// Who flattens a chunk on its way out of the engine, which is the sink and not the caller.
 ///
 /// A caller outside the engine reads a value at a time and cannot be handed a dictionary, so

@@ -269,6 +269,14 @@ fn hidden_and_dynamic_inputs_require_whole_plan_legacy_binding() -> Result<()> {
     plan.set_root(root);
     let hidden = plan_physical(&plan, root)?;
     assert!(hidden.execution_topology(false)?.is_none());
+    let graph = hidden.execution_topology_with_joins(&plan, false)?.0.unwrap();
+    let stage = graph.stage(hidden.root_id())?;
+    assert!(stage.input.is_none() && stage.build.is_none());
+    let [leaf] = graph.reduction_inputs(stage.node)? else { panic!("one collector") };
+    assert_eq!(graph.dependencies(), &[vec![leaf.pipeline], vec![]]);
+    assert!(graph.stage(leaf.input.root_id()).is_err());
+    let rebuilt = hidden.rebuild(&plan, &mut |step| step.keep())?;
+    assert!(graph.reduction_inputs(rebuilt.root_id()).is_err());
     assert_eq!(hidden.root().node.properties().boundedness, Boundedness::Unknown);
     let mut stale = hidden.root().node.downcast_ref::<Consistent>().unwrap().clone();
     stale.provided.boundedness = Boundedness::Finite;
