@@ -75,6 +75,20 @@ impl<S: State, F> PendingAppend<'_, S, F> {
     }
 }
 
+/// Row numbers in the current table, in ascending order. A replacement can also
+/// come from a scan whose numbering differs from the table's.
+#[derive(Debug)]
+pub enum TableDelete<'a> {
+    /// Preserve cached key positions while removing a single located row.
+    Point(u64),
+    /// Mark rows gone beside a persisted file.
+    Take(&'a [u64]),
+    /// Remove rows without materializing the survivors.
+    Remove(&'a [u64]),
+    /// Install the survivors checked by the statement.
+    Replace { rows: &'a [u64], scanned: usize, kept: Vec<Chunk> },
+}
+
 /// A successful mutation of existing rows. Opaque changes require checkpointing.
 #[derive(Debug)]
 pub enum Mutation<'a> {
@@ -84,6 +98,60 @@ pub enum Mutation<'a> {
 }
 
 impl<S: State, F> Coordinator<S, F> {
+    /// Check conflicts in the original frame before evaluating RETURNING. The
+    /// caller holds the same state guard from row selection through installation.
+    /// Neither a failed preview nor a failed storage call publishes marks or WAL.
+    pub fn delete<T>(
+        &self,
+        state: &mut S,
+        name: &QualifiedName,
+        input: TableDelete<'_>,
+        may_wait: bool,
+        workers: usize,
+        preview: impl FnOnce(&S) -> Result<T>,
+    ) -> Result<T> {
+        let storage = state.row_storage(name)?;
+        let previous_len = storage.rows().len();
+        let (rows, scanned) = match input {
+            TableDelete::Point(ref row) => (std::slice::from_ref(row), previous_len),
+            TableDelete::Take(rows) | TableDelete::Remove(rows) => (rows, previous_len),
+            TableDelete::Replace { rows, scanned, .. } => (rows, scanned),
+        };
+        if rows.is_empty() && scanned == previous_len {
+            return preview(state);
+        }
+        let marks = if self.transacting() || self.watched() {
+            self.claim(
+                state.catalog().table(name)?,
+                storage,
+                true,
+                (rows, scanned),
+                None,
+                may_wait,
+            )?
+        } else {
+            None
+        };
+        let result = preview(state)?;
+        let (table, storage) = if matches!(input, TableDelete::Point(_)) {
+            state.table_appending(name)?
+        } else {
+            state.table_mut(name)?
+        };
+        match input {
+            TableDelete::Take(_) => storage.take_rows(rows)?,
+            TableDelete::Point(_) | TableDelete::Remove(_) => storage.remove_rows(rows, workers)?,
+            TableDelete::Replace { kept, .. } => storage.replace_all(kept, workers)?,
+        }
+        let change = if scanned == previous_len {
+            Mutation::Delete { previous_len }
+        } else {
+            Mutation::Opaque
+        };
+        self.record_change(table.oid(), name, marks, rows, change);
+        Ok(result)
+    }
+
     fn record_rows<'a>(
         &self,
         meta: &brew_catalog::TableMeta,

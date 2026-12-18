@@ -134,8 +134,15 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         self.shared.conn.txn.journals(name)
     }
 
-    fn workers(&self) -> usize {
-        self.shared.budget().pool.threads()
+    fn delete(&mut self, name: &QualifiedName, row_number: u64) -> Result<()> {
+        self.shared.conn.txn.delete(
+            self.state,
+            name,
+            brew_txn::TableDelete::Point(row_number),
+            !self.shared.config_snapshot().lock_timeout().is_zero(),
+            self.shared.budget().pool.threads(),
+            |_| self.query_context.cancel.check(),
+        )
     }
 
     fn fill_defaults(
@@ -179,7 +186,6 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         name: &QualifiedName,
         row_number: u64,
         table_rows: usize,
-        delete: bool,
         updated_columns: Option<(&[usize], bool)>,
     ) -> bool {
         let watched = self.transacting || self.shared.conn.txn.watched();
@@ -200,7 +206,7 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         match self.shared.conn.txn.claim(
             table,
             storage,
-            delete,
+            false,
             (&[row_number], table_rows),
             columns,
             wait,
@@ -229,34 +235,18 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
     fn on_write_effect(&mut self, effect: DirectWriteEffect) {
         let txn = &self.shared.conn.txn;
         let marks = self.pending_claim.take();
-        match effect {
-            DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } => {
-                txn.record_change(
-                    table_oid,
-                    &table_name,
-                    marks,
-                    &[row_number],
-                    brew_txn::Mutation::Update {
-                        fields: fields.as_deref(),
-                        images: std::slice::from_ref(&image),
-                    },
-                );
-            }
-            DirectWriteEffect::DeletedRow {
-                table_oid,
-                table_name,
-                row_number,
-                previous_table_len,
-            } => {
-                txn.record_change(
-                    table_oid,
-                    &table_name,
-                    marks,
-                    &[row_number],
-                    brew_txn::Mutation::Delete { previous_len: previous_table_len },
-                );
-            }
-        }
+        let DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } =
+            effect;
+        txn.record_change(
+            table_oid,
+            &table_name,
+            marks,
+            &[row_number],
+            brew_txn::Mutation::Update {
+                fields: fields.as_deref(),
+                images: std::slice::from_ref(&image),
+            },
+        );
     }
 }
 
@@ -364,6 +354,31 @@ impl Shared {
         sql: &str,
         query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
+        if matches!(shape, Shape::Write(write) if write.delete) {
+            // Reacquire the state and resolve the key on every attempt. The
+            // coordinator waits only for a holder named by a failed claim.
+            return self
+                .conn
+                .txn
+                .wait_for_holder(
+                    || self.config_snapshot().lock_timeout(),
+                    || {
+                        query_context.cancel.check()?;
+                        self.run_direct_write_once(shape, given, sql, query_context).transpose()
+                    },
+                )
+                .transpose();
+        }
+        self.run_direct_write_once(shape, given, sql, query_context)
+    }
+
+    fn run_direct_write_once(
+        &self,
+        shape: Shape<'_>,
+        given: Given<'_>,
+        sql: &str,
+        query_context: &QueryContext<'_>,
+    ) -> Option<Result<QueryResult>> {
         if !self.instance.writable {
             return None;
         }
@@ -374,6 +389,9 @@ impl Shared {
         };
         let writing = (!transacting).then(|| self.writing());
         let mut state = self.write();
+        if self.triggered() {
+            return None;
+        }
         let mut unanswered = false;
         let mut mutated = false;
         let result = kept(sql, 0, query_context, |_| {
@@ -1012,6 +1030,39 @@ mod tests {
         }
         let delete = db.prepare("DELETE FROM t WHERE id = ?").expect("prepares");
         assert!(delete.short.write.as_ref().is_some_and(|write| write.delete));
+    }
+
+    #[test]
+    fn a_direct_delete_does_not_decline_a_miss_or_a_conflict() {
+        let db = Database::new();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        db.execute("SET lock_timeout = '0'").unwrap();
+        let holder = db.connect();
+        holder.execute("BEGIN").unwrap();
+        holder.execute("DELETE FROM t WHERE id = 1").unwrap();
+
+        let attempt = |delete: &super::Prepared, values: &[Value]| {
+            delete
+                .shared
+                .run_direct_write(
+                    delete.short.shape().unwrap(),
+                    Given::Positional(values),
+                    delete.sql(),
+                    &delete.shared.default_query_context(delete.sql()),
+                )
+                .expect("must not fall back to the scan")
+        };
+        let literal = db.prepare("DELETE FROM t WHERE id = 1").unwrap();
+        let parameter = db.prepare("DELETE FROM t WHERE id = ?").unwrap();
+        let values = [Value::Integer(1)];
+        for result in [attempt(&literal, &[]), attempt(&parameter, &values)] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("Conflict on tuple deletion!"), "{error}");
+        }
+        holder.execute("ROLLBACK").unwrap();
+        assert_eq!(attempt(&parameter, &values).unwrap().changes(), Some(1));
+        assert_eq!(attempt(&literal, &[]).unwrap().changes(), Some(0));
     }
 
     /// A plan bound once runs again with the values of each execution and the facts the tables

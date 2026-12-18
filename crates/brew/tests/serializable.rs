@@ -192,6 +192,22 @@ fn a_key_read_and_found_missing_fails_the_commit_when_another_adds_it() {
 }
 
 #[test]
+fn a_delete_that_misses_still_reads_the_key() {
+    for sql in ["DELETE FROM accounts WHERE id = ?", "DELETE FROM accounts WHERE id = ? AND true"] {
+        let (_db, one, two) = keyed();
+        let delete = one.prepare(sql).unwrap();
+        assert_eq!(delete.execute(&[Value::BigInt(3)]).unwrap().changes(), Some(0));
+        add(&one, 1, 1);
+        two.execute("INSERT INTO accounts VALUES (3, 30)").unwrap();
+        two.execute("COMMIT").unwrap();
+        let error = one.execute("COMMIT").unwrap_err();
+        assert!(error.to_string().contains("could not serialize access"), "{sql}: {error}");
+        assert_eq!(balance(&two, 1), Some(10));
+        assert_eq!(balance(&two, 3), Some(30));
+    }
+}
+
+#[test]
 fn a_serializable_transaction_that_wrote_nothing_always_commits() {
     let (_database, one, two) = keyed();
     assert_eq!(balance(&one, 1), Some(10));
