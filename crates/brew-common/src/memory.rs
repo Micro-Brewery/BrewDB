@@ -307,6 +307,20 @@ impl Reservation {
         self.bytes
     }
 
+    /// Transfer part of this charge to an independently owned reservation
+    /// on the same budget. Neither the budget nor its parents change.
+    ///
+    /// # Errors
+    ///
+    /// A request larger than the held charge leaves this reservation intact.
+    pub fn split(&mut self, bytes: u64) -> Result<Self> {
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| Error::internal("cannot split more bytes than reserved"))?;
+        Ok(Self { memory: self.memory.clone(), bytes })
+    }
+
     /// Takes another `bytes` out of the same budget.
     ///
     /// # Errors
@@ -447,6 +461,26 @@ const SIZE_CEILING: f64 = 18_446_744_073_709_551_616.0;
 #[cfg(test)]
 mod tests {
     use super::{Memory, human};
+
+    #[test]
+    fn split_transfers_charge_without_taking_more_from_either_budget() {
+        let parent = Memory::with_limit(100);
+        let _other = parent.reserve(10).unwrap();
+        let child = parent.child(Some(90));
+        let mut held = child.reserve(90).unwrap();
+        let mut part = held.split(40).unwrap();
+        assert_eq!(part.bytes(), 40);
+        assert!(held.split(51).is_err());
+        assert_eq!(held.bytes(), 50);
+        assert_eq!((parent.used(), child.used()), (100, 90));
+        assert!(part.grow(1).is_err());
+        drop(held);
+        assert_eq!((parent.used(), child.used()), (50, 40));
+        let rest = part.split(40).unwrap();
+        assert_eq!(part.bytes(), 0);
+        drop(rest);
+        assert_eq!((parent.used(), child.used()), (10, 0));
+    }
 
     #[test]
     fn statement_requests_share_accounting_and_respect_the_runtime_cap() {

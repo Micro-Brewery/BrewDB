@@ -1235,6 +1235,27 @@ struct WideRun {
 }
 
 impl WideRun {
+    fn pair_bytes(capacity: usize) -> Result<u64> {
+        capacity
+            .checked_mul(size_of::<(u64, i64)>())
+            .map(|bytes| bytes as u64)
+            .ok_or_else(|| Error::out_of_memory("wide distinct run too large"))
+    }
+
+    fn with_capacity(capacity: usize, batch: &mut Reservation) -> Result<Self> {
+        let requested = Self::pair_bytes(capacity)?;
+        let mut held = batch.split(requested)?;
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::out_of_memory("could not allocate wide distinct run"))?;
+        let extra = buffer::bytes(&pairs) - requested;
+        if extra != 0 {
+            held.grow(extra)?;
+        }
+        Ok(Self { pairs, null_groups: Vec::new(), held })
+    }
+
     fn len(&self) -> usize {
         self.pairs.len() + self.null_groups.len()
     }
@@ -1389,16 +1410,42 @@ impl WideExchange {
 
         // The local array and decode buffers die at combine. Each nonempty
         // run carries both payloads and their charge through the last read.
-        let first = partitions.is_empty();
-        if first {
-            *partitions = buffer::with_capacity(PARTITIONS, scratch)?;
-            partitions.resize_with(PARTITIONS, || WideRun {
-                pairs: Vec::new(),
-                null_groups: Vec::new(),
-                held: memory.reservation(),
-            });
-        }
         let dense_width = self.dense_part_width();
+        let shift = u64::BITS - PARTITIONS.ilog2();
+        let partition = |g| (spread(mix(0, g)) >> shift) as usize;
+        if partitions.is_empty() {
+            *partitions = buffer::with_capacity(PARTITIONS, scratch)?;
+            if dense_width.is_none() && !user_nulled && rows > 4 {
+                // Skip intermediate doublings without paying for empty partitions.
+                // Reserve once per worker, then give each run its own charge.
+                let mut capacities = [0usize; PARTITIONS];
+                for &g in codes.iter() {
+                    capacities[partition(g)] += 1;
+                }
+                let mut bytes = 0u64;
+                for count in &mut capacities {
+                    if *count != 0 {
+                        *count = count.next_power_of_two().max(4);
+                        bytes = bytes
+                            .checked_add(WideRun::pair_bytes(*count)?)
+                            .ok_or_else(|| Error::out_of_memory("wide distinct batch too large"))?;
+                    }
+                }
+                let mut batch = memory.reserve(bytes)?;
+                for capacity in capacities {
+                    // Only a complete directory may mark the local as used.
+                    let run = WideRun::with_capacity(capacity, &mut batch)
+                        .inspect_err(|_| partitions.clear())?;
+                    partitions.push(run);
+                }
+            } else {
+                partitions.resize_with(PARTITIONS, || WideRun {
+                    pairs: Vec::new(),
+                    null_groups: Vec::new(),
+                    held: memory.reservation(),
+                });
+            }
+        }
         if let Some(part_w) = dense_width {
             if !user_nulled {
                 for (&g, &u) in codes.iter().zip(user_vals) {
@@ -1415,36 +1462,18 @@ impl WideExchange {
                     }
                 }
             }
+        } else if !user_nulled {
+            for (&g, &u) in codes.iter().zip(user_vals) {
+                let p = partition(g);
+                partitions[p].push_pair(g, u)?;
+            }
         } else {
-            let shift = u64::BITS - PARTITIONS.ilog2();
-            let partition = |g| (spread(mix(0, g)) >> shift) as usize;
-            if !user_nulled {
-                // Skip intermediate doublings on the first batch only. Count actual
-                // destinations so a skewed batch pays for no empty partitions.
-                if first && rows > 4 {
-                    let mut counts = [0usize; PARTITIONS];
-                    for &g in codes.iter() {
-                        counts[partition(g)] += 1;
-                    }
-                    for (run, count) in partitions.iter_mut().zip(counts) {
-                        if count != 0 {
-                            let capacity = count.next_power_of_two().max(4);
-                            run.pairs = buffer::with_capacity(capacity, &mut run.held)?;
-                        }
-                    }
-                }
-                for (&g, &u) in codes.iter().zip(user_vals) {
-                    let p = partition(g);
+            for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
+                let p = partition(g);
+                if user.is_null_at(row) {
+                    partitions[p].push_null(g)?;
+                } else {
                     partitions[p].push_pair(g, u)?;
-                }
-            } else {
-                for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
-                    let p = partition(g);
-                    if user.is_null_at(row) {
-                        partitions[p].push_null(g)?;
-                    } else {
-                        partitions[p].push_pair(g, u)?;
-                    }
                 }
             }
         }
@@ -2167,18 +2196,34 @@ mod tests {
         exchange.combine(done).unwrap();
         assert_eq!(exchange.partitions.records().unwrap(), 8);
 
-        // Stop one byte short of allocating the second partition.
+        // Both partitions must fit before allocating the first pair buffer.
         let pressure = memory.reserve(limit - memory.used() - (batch - 1)).unwrap();
         let mut local = WideLocal::new(&memory);
         let error = buffer(&mut local).unwrap_err();
         assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
         drop(pressure);
-        assert!(local.partitions.iter().all(|run| run.len() == 0));
-        let payload = 4 * size_of::<(u64, i64)>() as u64;
-        assert_eq!(local.partitions.iter().filter(|run| run.held.bytes() == payload).count(), 1);
-        assert_eq!(memory.used(), local.scratch.bytes() + payload);
+        assert!(local.partitions.is_empty());
+        assert_eq!(memory.used(), local.scratch.bytes());
         assert_eq!(exchange.combine(local).unwrap_err(), error);
         assert_eq!(exchange.finish(&brew_pipeline::Lease::alone(), &memory).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_failed_allocation_refunds_only_the_failed_split() {
+        use super::WideRun;
+        let memory = Memory::unlimited();
+        let pair = size_of::<(u64, i64)>();
+        // The byte count fits usize but exceeds Vec's isize limit.
+        let too_many = isize::MAX as usize / pair + 1;
+        let mut batch = memory.reserve(((too_many + 8) * pair) as u64).unwrap();
+        let first = WideRun::with_capacity(4, &mut batch).unwrap();
+        let error = WideRun::with_capacity(too_many, &mut batch).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(memory.used(), (8 * pair) as u64);
+        drop(batch);
+        assert_eq!(memory.used(), (4 * pair) as u64);
+        drop(first);
         assert_eq!(memory.used(), 0);
     }
 
