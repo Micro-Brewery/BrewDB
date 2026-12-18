@@ -68,6 +68,86 @@ fn load_constraints() {
 }
 
 #[test]
+fn a_bad_list_element_in_the_last_vector_does_not_publish_earlier_rows() -> brew::Result<()> {
+    use brew::LogicalType;
+    use brew_vector::VECTOR_SIZE;
+
+    let db = Database::new();
+    db.execute("CREATE TABLE dst(xs INTEGER[])")?;
+    db.execute("INSERT INTO dst VALUES ([7])")?;
+    let reader = db.connect();
+    reader.execute("BEGIN")?;
+    assert_eq!(reader.value("SELECT count(*) FROM dst")?, Value::BigInt(1));
+    // A typed list can carry a value that fails conversion only when its child is built.
+    let list = |element| Value::List { element: LogicalType::Integer, values: vec![element] };
+    let mut rows = vec![vec![list(Value::Integer(2))]; VECTOR_SIZE];
+    rows.push(vec![list(Value::Varchar("bad".into()))]);
+    let error = db.append("dst", &rows).unwrap_err();
+    assert_eq!(db.table_len("dst")?, 1, "{error}");
+    assert_eq!(db.value("SELECT xs FROM dst")?, list(Value::Integer(7)));
+    rows.pop();
+    db.append("dst", &rows)?;
+    assert_eq!(db.table_len("dst")?, VECTOR_SIZE + 1);
+    assert_eq!(reader.value("SELECT count(*) FROM dst")?, Value::BigInt(1));
+    reader.execute("ROLLBACK")?;
+    assert_eq!(
+        reader.value("SELECT count(*) FROM dst")?,
+        Value::BigInt(i64::try_from(VECTOR_SIZE + 1).unwrap())
+    );
+    Ok(())
+}
+
+#[test]
+fn registered_memory_storage_only_publishes_complete_inserts_and_flushes() -> brew::Result<()> {
+    use brew::{Field, LogicalType};
+    use brew_catalog::QualifiedName;
+    use brew_storage::engine::TableStorage;
+    use brew_storage::memory_engine::MemoryTableStorage;
+    use brew_vector::VECTOR_SIZE;
+    use std::sync::Arc;
+
+    let db = Database::new();
+    let table = Arc::new(MemoryTableStorage::new(vec![Field::new(
+        "xs",
+        LogicalType::list(LogicalType::Integer),
+    )]));
+    db.register_table_storage(QualifiedName::new("memory", "main", "dst"), table.clone())?;
+    db.execute("INSERT INTO dst SELECT [i::INTEGER] FROM range(10000) r(i)")?;
+    assert_eq!(table.revision(), 1);
+    let error = db.execute(
+        "INSERT INTO dst SELECT [(CASE WHEN i = 9999 THEN 300 ELSE i % 10 END)::TINYINT::INTEGER] \
+         FROM range(10000) r(i)",
+    ).unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
+    assert_eq!(db.table_len("dst")?, 10000);
+    assert_eq!(table.revision(), 1);
+
+    let list = |element| Value::List { element: LogicalType::Integer, values: vec![element] };
+    let before = db.memory().used();
+    let mut app = db.appender("dst")?;
+    for _ in 0..VECTOR_SIZE {
+        app.append_row([list(Value::Integer(1))])?;
+    }
+    app.append_row([list(Value::Varchar("bad".into()))])?;
+    assert!(db.memory().used() > before);
+    let error = app.close().unwrap_err();
+    assert!(error.to_string().contains("bad"), "{error}");
+    assert_eq!(db.memory().used(), before);
+    assert_eq!(db.table_len("dst")?, 10000);
+    assert_eq!(table.revision(), 1);
+
+    let mut app = db.appender("dst")?;
+    for _ in 0..=VECTOR_SIZE {
+        app.append_row([list(Value::Integer(2))])?;
+    }
+    app.close()?;
+    assert_eq!(db.memory().used(), before);
+    assert_eq!(db.table_len("dst")?, 10000 + VECTOR_SIZE + 1);
+    assert_eq!(table.revision(), 2);
+    Ok(())
+}
+
+#[test]
 fn flush_does_not_retarget_a_recreated_table() {
     let db = Database::new();
     db.execute("CREATE TABLE t(i INT)").unwrap();

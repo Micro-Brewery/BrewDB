@@ -349,6 +349,43 @@ fn a_copy_reads_a_range_of_the_keys_it_appends_beside_the_original() {
 }
 
 #[test]
+fn failed_batch_keeps_point_lookups_and_releases_new_keys() -> brew_common::Result<()> {
+    let mut table = hits();
+    table.set_guards(
+        table.columns().to_vec(),
+        vec![KeySpec { columns: vec![0], primary: true }],
+        Vec::new(),
+    )?;
+    let row = |id| vec![Value::BigInt(id), Value::Varchar(format!("value{id}"))];
+    let point = |table: &CaskTable, id| table.point(&[0], &[Value::BigInt(id)], &[1]);
+    table.append_row(&row(1))?;
+    assert!(matches!(point(&table, 1)?, Some(Point::Found(_))));
+    let old = table.clone();
+    // Both keys are new. The second payload has the wrong type, so storage
+    // rejects the batch after the key and point lookup checks.
+    let valid = Chunk::new(vec![
+        Vector::sequence(2, 1, 1),
+        Vector::constant(LogicalType::Varchar, Value::Varchar("value2".into()), 1),
+    ])?;
+    let invalid = Chunk::new(vec![Vector::sequence(3, 1, 1), Vector::sequence(4, 1, 1)])?;
+    let error = table.append_all(vec![valid, invalid], 1).unwrap_err();
+    assert!(error.message().contains("column 1"), "{error}");
+    assert_eq!(table.rows().len(), 1);
+    assert_eq!(table.revision(), old.revision());
+    assert!(matches!(point(&table, 1)?, Some(Point::Found(_))));
+    assert!(matches!(point(&table, 2)?, Some(Point::Absent)));
+    table.append_rows(&[row(2), row(3)])?;
+    assert!(table.append_row(&row(2)).is_err());
+    assert_eq!(table.rows().len(), 3);
+    for id in 2..=3 {
+        let Some(Point::Found(chunk)) = point(&table, id)? else { panic!("missing {id}") };
+        assert_eq!(chunk.value_at(0, 0), row(id)[1]);
+        assert!(matches!(point(&old, id)?, Some(Point::Absent)));
+    }
+    Ok(())
+}
+
+#[test]
 fn cask_table_exposes_table_storage_as_any_and_point_lookup() {
     let mut table = CaskTable::new(
         "memory",

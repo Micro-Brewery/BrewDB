@@ -358,13 +358,17 @@ impl MemoryTable {
     ///
     /// # Errors
     ///
-    /// If the chunk's columns are not the table's columns.
+    /// If the columns do not match or a storage-backed value cannot be read.
     pub fn append(&mut self, chunk: Chunk) -> Result<()> {
         self.check(&chunk)?;
-        self.forget_grams();
+        self.append_checked(chunk)
+    }
+
+    fn append_checked(&mut self, chunk: Chunk) -> Result<()> {
         if chunk.is_empty() {
             return Ok(());
         }
+        self.forget_grams();
         let zone = self.take_stats(&chunk);
         let len = chunk.len();
         if len <= TAIL_TAKES {
@@ -552,7 +556,8 @@ impl MemoryTable {
     ///
     /// # Errors
     ///
-    /// If any chunk's columns are not the table's, in which case nothing is appended.
+    /// Checks column types and storage-backed inputs for the entire batch
+    /// before appending any rows.
     pub fn append_all(&mut self, chunks: Vec<Chunk>, workers: usize) -> Result<()> {
         for chunk in &chunks {
             self.check(chunk)?;
@@ -563,7 +568,7 @@ impl MemoryTable {
         // with every snapshot a transaction took.
         if chunks.iter().map(Chunk::len).sum::<usize>() <= TAIL_TAKES {
             for chunk in chunks {
-                self.append(chunk)?;
+                self.append_checked(chunk)?;
             }
             return Ok(());
         }
@@ -670,7 +675,8 @@ impl MemoryTable {
         Ok(())
     }
 
-    /// Refuses a chunk whose columns are not the table's.
+    /// Check input before counting it or extending the tail. A storage-backed
+    /// column might otherwise first report a read error during tail compaction.
     fn check(&self, chunk: &Chunk) -> Result<()> {
         if chunk.width() != self.types.len() {
             return Err(Error::internal(format!(
@@ -679,7 +685,8 @@ impl MemoryTable {
                 self.types.len()
             )));
         }
-        for (index, (held, wanted)) in chunk.types().iter().zip(&self.types).enumerate() {
+        for (index, (column, wanted)) in chunk.columns().iter().zip(&self.types).enumerate() {
+            let held = column.logical_type();
             // A column of aggregate states is stored as the layout its states are written in, and
             // a vector of them is typed that way.
             if held != wanted.storage() {
@@ -688,7 +695,7 @@ impl MemoryTable {
                 )));
             }
         }
-        Ok(())
+        chunk.validate_external()
     }
 
     /// Puts a chunk whose statistics have been taken into the group that is filling.
@@ -1279,7 +1286,9 @@ impl MemoryTable {
     ///
     /// If a row is not as wide as the table, or if a value is not one its column can hold.
     pub fn append_rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
-        self.forget_grams();
+        if let [row] = rows {
+            return self.append_row(row);
+        }
         for (index, row) in rows.iter().enumerate() {
             if row.len() != self.types.len() {
                 return Err(Error::internal(format!(
@@ -1289,18 +1298,18 @@ impl MemoryTable {
                 )));
             }
         }
-        if let [row] = rows {
-            return self.push_row(row);
-        }
+        // A nested value can have the right declared type and still fail
+        // conversion in the last vector. Finish every column before publication.
+        let mut chunks = Vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE));
         for batch in rows.chunks(VECTOR_SIZE) {
             let mut columns = Vec::with_capacity(self.types.len());
             for (position, ty) in self.types.iter().enumerate() {
                 let down: Vec<Value> = batch.iter().map(|row| row[position].clone()).collect();
                 columns.push(Vector::from_values(ty.clone(), &down)?);
             }
-            self.append(Chunk::with_rows(columns, batch.len())?)?;
+            chunks.push(Chunk::with_rows(columns, batch.len())?);
         }
-        Ok(())
+        self.append_all(chunks, 1)
     }
 
     /// Appends one row, the same as [`Self::append_rows`] with that one row.
