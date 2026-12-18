@@ -45,6 +45,7 @@ use brew_vector::{Chunk, Data, Form, Selection, VECTOR_SIZE, Validity, Vector};
 
 use crate::operators::Buffered;
 use crate::operators::aggregate::blocks::{self, Blocks};
+use crate::operators::aggregate::buffer;
 use crate::operators::aggregate::group_count;
 use crate::operators::aggregate::group_distinct;
 use crate::operators::aggregate::group_mixed;
@@ -56,6 +57,7 @@ use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::spill::{Reader, Spill};
 use crate::operators::common::hash::{Origin, Probe, Table, Walk, held_at, slot_at};
 use crate::operators::common::key::{BigIntSet, Key, RowSet, fill, mix, set, spread};
+use crate::operators::common::partition::{self, PartitionedRuns};
 use crate::operators::common::rows;
 use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
@@ -486,8 +488,7 @@ struct FixedExchange {
     /// were, because one width is what lets a radix partition be one type. These are what the
     /// widths came from and what they go back to.
     keys: [LogicalType; 2],
-    partitions: Vec<Mutex<FixedRuns>>,
-    held: Mutex<Vec<Reservation>>,
+    partitions: PartitionedRuns<FixedRun>,
 }
 
 #[derive(Debug)]
@@ -590,13 +591,6 @@ impl<S: Second> EncodedCountExchange<S> {
 #[derive(Debug, Default)]
 struct EncodedCountRuns<S = i64> {
     runs: Vec<EncodedCountRun<S>>,
-}
-
-/// One radix partition's records for the fixed exchange, one run per instance. See
-/// [`EncodedCountRuns`], which this is the same thing as for a different record.
-#[derive(Debug, Default)]
-struct FixedRuns {
-    runs: Vec<FixedRun>,
 }
 
 /// The slots of the `bound` largest of `groups` counts, largest first and, among equal counts, in
@@ -1297,28 +1291,33 @@ impl FixedPartition {
 
 /// What one instance scatters into one fixed radix partition, read back once and in order by the
 /// fold, so its records are kept in [`Blocks`] rather than grown and copied as one vector.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FixedRun {
     rows: Blocks<FixedRecord>,
     /// Empty while every field is valid, as in [`FixedPartition`].
     validity: Vec<u8>,
+    held: Reservation,
 }
 
 impl FixedRun {
-    /// Takes one record, the way [`FixedPartition::push`] does.
-    fn push(&mut self, row: FixedRecord, valid: u8) {
-        let keeping = !self.validity.is_empty() || valid != FixedRecord::ALL;
-        if keeping {
-            self.validity.resize(self.rows.len(), FixedRecord::ALL);
-        }
-        self.rows.push(row);
-        if keeping {
-            self.validity.push(valid);
-        }
+    fn new(memory: &Memory) -> Self {
+        Self { rows: Blocks::default(), validity: Vec::new(), held: memory.reservation() }
     }
 
-    fn footprint(&self) -> usize {
-        self.rows.footprint() + self.validity.capacity() * size_of::<u8>()
+    #[inline]
+    fn push(&mut self, row: FixedRecord, valid: u8) -> Result<()> {
+        let previous = self.rows.len();
+        let keeping = !self.validity.is_empty() || valid != FixedRecord::ALL;
+        if keeping && self.validity.capacity() <= previous {
+            let capacity = (previous + 1).max(self.validity.len().saturating_mul(2)).max(8);
+            buffer::set_capacity(&mut self.validity, capacity, &mut self.held)?;
+        }
+        self.rows.try_push(row, &mut self.held)?;
+        if keeping {
+            self.validity.resize(previous, FixedRecord::ALL);
+            self.validity.push(valid);
+        }
+        Ok(())
     }
 }
 
@@ -2397,8 +2396,8 @@ impl<'a> AggregateSink<'a> {
     fn buffer_fixed(
         &self,
         rows: &Rows,
-        partitions: &mut [FixedRun],
-        memory: &mut Reservation,
+        partitions: &mut Vec<FixedRun>,
+        scratch: &mut Reservation,
         blocks: &mut FixedBlocks,
     ) -> Result<()> {
         self.fixed.get_or_init(|| FixedExchange {
@@ -2406,19 +2405,21 @@ impl<'a> AggregateSink<'a> {
                 self.plan.expr_type(self.keys[0]).clone(),
                 self.plan.expr_type(self.keys[1]).clone(),
             ],
-            partitions: (0..RADIX_PARTITIONS).map(|_| Mutex::new(FixedRuns::default())).collect(),
-            held: Mutex::new(Vec::new()),
+            partitions: PartitionedRuns::new(RADIX_PARTITIONS, |run| run.rows.len(), &self.memory),
         });
         let [first, second] = rows.keys.as_slice() else {
             return Err(Error::internal("a fixed radix exchange received the wrong key width"));
         };
         let sum = rows.arguments[1].first().expect("SUM has one argument");
         let mean = rows.arguments[2].first().expect("AVG has one argument");
-        let before = partitions.iter().map(FixedRun::footprint).sum::<usize>();
+        if partitions.is_empty() {
+            *partitions = buffer::with_capacity(RADIX_PARTITIONS, scratch)?;
+            partitions.resize_with(RADIX_PARTITIONS, || FixedRun::new(&self.memory));
+        }
         let shift = u64::BITS - RADIX_PARTITIONS.ilog2();
         // The four columns read once for the chunk rather than four times per row. See
         // [`FixedBlocks`] for what that was costing.
-        blocks.read(rows.rows, [first, second, sum, mean])?;
+        blocks.read(rows.rows, [first, second, sum, mean], scratch)?;
         let [held_first, held_second, held_sum, held_mean] = blocks.cut(rows.rows)?;
         let [null_first, null_second, null_sum, null_mean] = blocks.nulled();
         for row in 0..rows.rows {
@@ -2457,10 +2458,9 @@ impl<'a> AggregateSink<'a> {
                 mean: mean_value,
             };
             let hash = fixed_hash(record, valid);
-            partitions[(hash >> shift) as usize].push(record, valid);
+            partitions[(hash >> shift) as usize].push(record, valid)?;
         }
-        let after = partitions.iter().map(FixedRun::footprint).sum::<usize>();
-        memory.grow(width_of(after.saturating_sub(before)))
+        Ok(())
     }
 
     fn buffer_encoded_count(
@@ -5812,8 +5812,8 @@ pub(crate) struct Partitioned {
     radix_distinct_memory: Reservation,
     fixed: bool,
     fixed_records: Vec<FixedRun>,
-    fixed_memory: Reservation,
     fixed_blocks: FixedBlocks,
+    fixed_scratch: Reservation,
     dense: bool,
     dense_codes: Vec<Blocks<u32>>,
     dense_nulls: i64,
@@ -5880,10 +5880,15 @@ impl FixedBlocks {
     /// # Errors
     ///
     /// A column that is not an integer in any form, which is a plan that should not have reached the
-    /// fixed width exchange at all.
-    fn read(&mut self, rows: usize, columns: [&Vector; 4]) -> Result<()> {
+    /// fixed width exchange at all, or insufficient memory for the decoded columns.
+    fn read(
+        &mut self,
+        rows: usize,
+        columns: [&Vector; 4],
+        scratch: &mut Reservation,
+    ) -> Result<()> {
         for (held, column) in self.held.iter_mut().zip(columns) {
-            held.read(rows, column)?;
+            held.read_reserved(rows, column, scratch)?;
         }
         Ok(())
     }
@@ -7050,7 +7055,7 @@ impl AggregateSink<'_> {
             radix_distinct_memory,
             fixed,
             fixed_records,
-            fixed_memory,
+            fixed_scratch,
             fixed_blocks,
             dense,
             dense_codes,
@@ -7193,7 +7198,7 @@ impl AggregateSink<'_> {
         }
         if self.fixed_top_count() {
             let timing = stage::Timing::start(Stage::Scatter);
-            let buffered = self.buffer_fixed(&rows, fixed_records, fixed_memory, fixed_blocks);
+            let buffered = self.buffer_fixed(&rows, fixed_records, fixed_scratch, fixed_blocks);
             timing.stop(0);
             buffered?;
             *fixed = true;
@@ -7298,6 +7303,9 @@ impl Sink for AggregateSink<'_> {
     type Local = Partitioned;
 
     fn abort(&self, error: &Error) {
+        if let Some(fixed) = self.fixed.get() {
+            fixed.partitions.abort(error.clone());
+        }
         if let Some(counted) = self.counted.get() {
             counted.abort(error);
         }
@@ -7375,9 +7383,9 @@ impl Sink for AggregateSink<'_> {
                 .collect(),
             radix_distinct_memory: self.memory.reservation(),
             fixed: false,
-            fixed_records: (0..RADIX_PARTITIONS).map(|_| FixedRun::default()).collect(),
+            fixed_records: Vec::new(),
             fixed_blocks: FixedBlocks::default(),
-            fixed_memory: self.memory.reservation(),
+            fixed_scratch: self.memory.reservation(),
             dense: false,
             dense_codes: (0..DENSE_PARTITIONS).map(|_| Blocks::default()).collect(),
             dense_nulls: 0,
@@ -7497,8 +7505,7 @@ impl Sink for AggregateSink<'_> {
             mut radix_distinct_records,
             radix_distinct_memory,
             fixed,
-            mut fixed_records,
-            fixed_memory,
+            fixed_records,
             dense,
             mut dense_codes,
             dense_nulls,
@@ -7611,14 +7618,7 @@ impl Sink for AggregateSink<'_> {
         }
         if fixed {
             let state = self.fixed.get().expect("fixed exchange exists after a fixed sink");
-            for (partition, rows) in fixed_records.iter_mut().enumerate() {
-                if rows.rows.is_empty() {
-                    continue;
-                }
-                let run = std::mem::take(rows);
-                state.partitions[partition].lock().map_err(poisoned)?.runs.push(run);
-            }
-            state.held.lock().map_err(poisoned)?.push(fixed_memory);
+            state.partitions.combine(fixed_records)?;
             self.built.lock().map_err(poisoned)?.instances += 1;
             return Ok(());
         }
@@ -7812,37 +7812,28 @@ impl Sink for AggregateSink<'_> {
         }
         if let Some(fixed) = self.fixed.get() {
             let bound = self.top_counts.expect("a fixed exchange has a TopN bound").0;
-            let next = AtomicUsize::new(0);
-            let slots: Vec<Mutex<Option<Result<Part>>>> =
-                (0..RADIX_PARTITIONS).map(|_| Mutex::new(None)).collect();
-            let input = fixed
-                .partitions
-                .iter()
-                .map(|partition| {
-                    partition
-                        .lock()
-                        .map(|runs| runs.runs.iter().map(|run| run.rows.len()).sum::<usize>())
-                        .map_err(poisoned)
-                })
-                .sum::<Result<usize>>()?;
-            let degree = fixed_degree(input, threads);
-            together(threads, degree, &|| {
-                finish_fixed(&next, &slots, fixed, bound, &self.calls, &self.memory);
-            })?;
-            let mut parts = Vec::with_capacity(slots.len());
-            for (at, slot) in slots.iter().enumerate() {
-                parts.push(slot.lock().map_err(poisoned)?.take().unwrap_or_else(|| {
-                    Err(Error::internal(format!("nothing finished fixed radix partition {at}")))
-                })?);
-            }
+            let partitions = fixed.partitions.seal()?;
+            let degree = fixed_degree(partitions.records(), threads);
+            let parts = pairs::in_parallel(
+                threads,
+                RADIX_PARTITIONS,
+                degree,
+                "fixed radix partition",
+                |at| {
+                    let runs = partitions.take(at)?;
+                    fixed_partition(runs, &fixed.keys, bound, &self.calls, &self.memory)
+                },
+            )?;
+            drop(partitions);
             let mut chunks = Vec::new();
-            let mut held = fixed.held.lock().map_err(poisoned)?;
-            held.clear();
+            let mut held = Vec::new();
             for Part { chunks: mut part, held: charge } in parts {
-                chunks.append(&mut part);
-                held.push(charge);
+                if !part.is_empty() {
+                    chunks.append(&mut part);
+                    held.push(charge);
+                }
             }
-            drop(held);
+            self.out.charge(held)?;
             return self.out.fill(chunks);
         }
         if let Some(dense) = self.dense.get() {
@@ -8267,29 +8258,6 @@ fn bigint_distinct_partition(partition: &mut BigIntDistinctRuns, memory: &Memory
     i64::try_from(unique).map_err(|_| Error::out_of_range("COUNT(DISTINCT BIGINT) overflowed"))
 }
 
-fn finish_fixed(
-    next: &AtomicUsize,
-    slots: &[Mutex<Option<Result<Part>>>],
-    fixed: &FixedExchange,
-    bound: usize,
-    calls: &[Call],
-    memory: &Memory,
-) {
-    loop {
-        let at = next.fetch_add(1, Ordering::Relaxed);
-        let Some(partition) = fixed.partitions.get(at) else {
-            return;
-        };
-        let done = partition
-            .lock()
-            .map_err(poisoned)
-            .and_then(|mut rows| fixed_partition(&mut rows, &fixed.keys, bound, calls, memory));
-        if let Ok(mut slot) = slots[at].lock() {
-            *slot = Some(done);
-        }
-    }
-}
-
 /// Where `row` sits in the group table, as the slot holding it or the free bucket to open for it.
 /// The same split [`encoded_slot`] is, for the fixed record's two keys.
 #[inline]
@@ -8345,14 +8313,17 @@ fn fixed_split(hash: u64, splits: usize) -> usize {
 }
 
 fn fixed_partition(
-    runs: &mut FixedRuns,
+    mut runs: partition::Partition<FixedRun>,
     keys: &[LogicalType; 2],
     bound: usize,
     calls: &[Call],
     memory: &Memory,
 ) -> Result<Part> {
+    if runs.as_ref().is_empty() {
+        return Ok(Part { chunks: Vec::new(), held: memory.reservation() });
+    }
     let reserving = stage::Timing::start(Stage::Reserve);
-    let total: usize = runs.runs.iter().map(|run| run.rows.len()).sum();
+    let total: usize = runs.as_ref().iter().map(|run| run.rows.len()).sum();
     let splits = (total / FIXED_SPLIT_ROWS).max(1).next_power_of_two();
     let share = total.div_ceil(splits);
     let share = (share + share.isqrt() * 4).min(total);
@@ -8368,7 +8339,7 @@ fn fixed_partition(
         .collect();
     reserving.stop(0);
     let timing = stage::Timing::start(Stage::Merge);
-    for run in std::mem::take(&mut runs.runs) {
+    for run in runs.drain() {
         let all_valid = run.validity.is_empty();
         let mut source = 0;
         for block in run.rows.slices() {
@@ -8379,6 +8350,7 @@ fn fixed_partition(
             }
         }
     }
+    drop(runs);
     timing.stop(0);
     let timing = stage::Timing::start(Stage::Fold);
     let mut buckets: Vec<u32> = Vec::with_capacity(capacity);
@@ -9191,11 +9163,11 @@ mod tests {
     use super::{
         AggregateSink, BigIntDistinct, BigIntDistinctRuns, COMPACT_FROM, Call, CompactNumeric,
         DistinctSet, EncodedCountGroup, EncodedCountRecord, EncodedCountRun, EncodedCountRuns,
-        EncodedValid, FixedPartition, FixedRecord, FixedRun, FixedRuns, HeldDistinct,
-        PARTITION_FROM, RADIX_PARTITIONS, RUN_BLOCK, Second, Share, Signed, Tucked, WINDOW_RATE,
+        EncodedValid, FixedPartition, FixedRecord, FixedRun, HeldDistinct, PARTITION_FROM,
+        PartitionedRuns, RADIX_PARTITIONS, RUN_BLOCK, Second, Share, Signed, Tucked, WINDOW_RATE,
         WINDOW_SLACK, bigint_distinct_partition, by_set, closed_runs, code_bits, cut_runs,
         drop_unkept, encoded_count_partition, encoded_hash, first_kept, fixed_partition, interior,
-        packed_run_totals, run_total, slot_runs_of, spread_runs, spread_slots,
+        packed_run_totals, partition, run_total, slot_runs_of, spread_runs, spread_slots,
     };
     use crate::operators::Buffered;
     use brew_expr::BoundSchema;
@@ -11029,15 +11001,258 @@ mod tests {
         );
     }
 
+    fn fixed_plan() -> Plan {
+        Plan::parse(concat!(
+            "Aggregate #1 groups=[#0.0::BIGINT, #0.1::INTEGER] ",
+            "aggregates=[count_star()::BIGINT, sum(#0.2::SMALLINT)::HUGEINT, ",
+            "avg(#0.3::SMALLINT)::DOUBLE]\n",
+            "  TableScan memory.main.t AS t #0 [k::BIGINT, j::INTEGER, s::SMALLINT, a::SMALLINT]",
+        ))
+        .unwrap()
+    }
+
+    fn fixed_sink<'a>(plan: &'a Plan, memory: &Memory) -> (AggregateSink<'a>, Buffered) {
+        let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
+        let schema = BoundSchema::numbered(
+            vec![
+                Field::new("k", LogicalType::BigInt),
+                Field::new("j", LogicalType::Integer),
+                Field::new("s", LogicalType::SmallInt),
+                Field::new("a", LogicalType::SmallInt),
+            ],
+            0,
+        );
+        let (sink, out) =
+            AggregateSink::new(plan, &schema, 1, logical.groups, logical.aggregates, memory)
+                .unwrap();
+        (sink.top_counts(3, 0), out)
+    }
+
+    fn fixed_input(key: Value, rows: usize) -> Chunk {
+        Chunk::new(vec![
+            Vector::constant(LogicalType::BigInt, key, rows),
+            Vector::constant(LogicalType::Integer, Value::Integer(-1), rows),
+            Vector::constant(LogicalType::SmallInt, Value::SmallInt(-2), rows),
+            Vector::constant(LogicalType::SmallInt, Value::SmallInt(3), rows),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn fixed_exchange_preserves_partition_order_across_finish_degrees() {
+        let plan = fixed_plan();
+        let memory = Memory::unlimited();
+        let pool = brew_pipeline::Pool::new(4);
+        let mut expected = None;
+        for degree in [1, 4] {
+            let (sink, out) = fixed_sink(&plan, &memory);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        let mut local = sink.local();
+                        sink.sink(&fixed_input(Value::BigInt(7), 8192), &mut local).unwrap();
+                        sink.sink(&fixed_input(Value::Null, 1), &mut local).unwrap();
+                        assert!(local.fixed);
+                        sink.combine(local).unwrap();
+                    });
+                }
+            });
+            sink.finalize(&pool.lease_all(degree)).unwrap();
+            let rows = answer(&out);
+            assert_eq!(rows.len(), 2);
+            for (key, count) in [(Value::BigInt(7), 32768), (Value::Null, 4)] {
+                assert!(rows.contains(&vec![
+                    key,
+                    Value::Integer(-1),
+                    Value::BigInt(count),
+                    Value::HugeInt(-2 * i128::from(count)),
+                    Value::Double(3.0)
+                ]));
+            }
+            assert_eq!(&rows, expected.get_or_insert_with(|| rows.clone()));
+            drop(sink);
+            let (chunks, held) = out.take().unwrap();
+            assert!(!held.is_empty());
+            assert_eq!(memory.used(), held.iter().map(|r| r.bytes()).sum::<u64>());
+            drop((chunks, held));
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn fixed_exchange_ties_follow_run_order_within_a_partition() {
+        let plan = fixed_plan();
+        let bucket = |first| {
+            let row = FixedRecord { first, second: -1, sum: -2, mean: 3 };
+            super::fixed_hash(row, FixedRecord::ALL) >> (u64::BITS - RADIX_PARTITIONS.ilog2())
+        };
+        let other = (1..).find(|&k| bucket(k) == bucket(0)).unwrap();
+        for keys in [[0, other], [other, 0]] {
+            let (sink, out) = fixed_sink(&plan, &Memory::unlimited());
+            let sink = sink.top_counts(1, 0);
+            for key in keys {
+                let mut local = sink.local();
+                sink.sink(&fixed_input(Value::BigInt(key), 1), &mut local).unwrap();
+                sink.combine(local).unwrap();
+            }
+            sink.finalize(&brew_pipeline::Lease::alone()).unwrap();
+            let rows = answer(&out);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0][0], Value::BigInt(keys[0]));
+        }
+    }
+
+    #[test]
+    fn fixed_exchange_abort_releases_runs_and_rejects_late_combine() {
+        let plan = fixed_plan();
+        let memory = Memory::unlimited();
+        let (sink, _) = fixed_sink(&plan, &memory);
+        let input = fixed_input(Value::Null, 129);
+        let mut done = sink.local();
+        sink.sink(&input, &mut done).unwrap();
+        sink.combine(done).unwrap();
+        let combined = memory.used();
+        assert!(combined > 0);
+        let mut late = sink.local();
+        sink.sink(&input, &mut late).unwrap();
+        let before = memory.used();
+        let cancel = brew_common::Cancel::new();
+        let mut delivery = brew_pipeline::OrderedDelivery::prepare(&sink, &cancel).unwrap();
+        delivery.push(input).unwrap();
+        assert!(memory.used() > before);
+        cancel.cancel();
+        let error = delivery.finish().unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::Interrupt);
+        assert_eq!(memory.used(), before);
+        sink.abort(&error);
+        sink.abort(&brew_common::Error::internal("later"));
+        assert_eq!(memory.used(), before - combined);
+        assert_eq!(sink.combine(late).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn fixed_exchange_failed_fold_releases_input_without_publishing() {
+        let plan = fixed_plan();
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let (sink, out) = fixed_sink(&plan, &memory);
+        let mut local = sink.local();
+        sink.sink(&fixed_input(Value::BigInt(7), 129), &mut local).unwrap();
+        sink.sink(&fixed_input(Value::Null, 1), &mut local).unwrap();
+        sink.combine(local).unwrap();
+        memory.set_limit(Some(memory.used()));
+        let error = sink.finalize(&brew_pipeline::Lease::alone()).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert!(out.is_empty().unwrap());
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn fixed_exchange_transfers_blocks_and_validity_to_one_reader() {
+        let plan = fixed_plan();
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let (sink, _) = fixed_sink(&plan, &memory);
+        let mut local = sink.local();
+        sink.sink(&fixed_input(Value::Null, 129), &mut local).unwrap();
+        let index = local.fixed_records.iter().position(|run| !run.rows.is_empty()).unwrap();
+        let run = &local.fixed_records[index];
+        let blocks =
+            |run: &FixedRun| run.rows.slices().map(|block| block.as_ptr()).collect::<Vec<_>>();
+        let original = blocks(run);
+        let validity = run.validity.as_ptr();
+        let bytes = run.held.bytes();
+        assert_eq!(original.len(), 2);
+        assert_eq!(bytes as usize, run.rows.footprint() + run.validity.capacity());
+        sink.combine(local).unwrap();
+
+        // No headroom for another reservation during seal or either claim.
+        let combined = memory.used();
+        memory.set_limit(Some(combined));
+        let partitions = sink.fixed.get().unwrap().partitions.seal().unwrap();
+        assert_eq!(partitions.records(), 129);
+        let empty = (index + 1) % RADIX_PARTITIONS;
+        assert!(partitions.take(empty).unwrap().as_ref().is_empty());
+        assert!(partitions.take(empty).is_err());
+        let start = std::sync::Barrier::new(2);
+        let claim = || {
+            start.wait();
+            partitions.take(index)
+        };
+        let winner = std::thread::scope(|scope| {
+            let peer = scope.spawn(claim);
+            let ours = claim();
+            let theirs = peer.join().unwrap();
+            assert_ne!(ours.is_ok(), theirs.is_ok());
+            ours.or(theirs).unwrap()
+        });
+        assert_eq!(memory.used(), combined);
+        drop(partitions);
+        let [run] = winner.as_ref() else { panic!("expected one run") };
+        assert_eq!(blocks(run), original);
+        assert_eq!(run.validity.as_ptr(), validity);
+        assert_eq!(memory.used(), bytes + size_of::<FixedRun>() as u64);
+        drop(winner);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn fixed_exchange_rejects_unfunded_block_and_run_growth() {
+        let plan = fixed_plan();
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+        for scatter in [true, false] {
+            memory.set_limit(None);
+            let (sink, out) = fixed_sink(&plan, &memory);
+            let mut done = sink.local();
+            let input = fixed_input(Value::BigInt(7), 128);
+            sink.sink(&input, &mut done).unwrap();
+            sink.combine(done).unwrap();
+            let mut local = sink.local();
+            sink.sink(&input, &mut local).unwrap();
+            let error = if scatter {
+                // The next row requires a block header array and a new tail.
+                memory.set_limit(Some(memory.used()));
+                let error = sink.sink(&input, &mut local).unwrap_err();
+                drop(local);
+                sink.abort(&error);
+                error
+            } else {
+                // Replacing one descriptor by two requires room for both new slots.
+                memory.set_limit(Some(memory.used() + 2 * size_of::<FixedRun>() as u64 - 1));
+                sink.combine(local).unwrap_err()
+            };
+            assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+            assert_eq!(sink.finalize(&brew_pipeline::Lease::alone()).unwrap_err(), error);
+            assert!(out.is_empty().unwrap());
+            assert_eq!(memory.used(), 0);
+            assert_eq!(parent.used(), 173);
+        }
+    }
+
+    fn fixed_runs(runs: Vec<FixedRun>) -> partition::Partition<FixedRun> {
+        let partitions =
+            PartitionedRuns::new(1, |run: &FixedRun| run.rows.len(), &Memory::unlimited());
+        for run in runs {
+            partitions.combine(vec![run]).unwrap();
+        }
+        partitions.seal().unwrap().take(0).unwrap()
+    }
+
     #[test]
     fn fixed_radix_partition_aggregates_collisions_and_nulls_exactly() {
-        let mut partition = FixedRun::default();
+        let mut partition = FixedRun::new(&Memory::unlimited());
         let row = |first, second, sum, mean| FixedRecord { first, second, sum, mean };
-        partition.push(row(1, 2, 3, 4), FixedRecord::ALL);
+        partition.push(row(1, 2, 3, 4), FixedRecord::ALL).unwrap();
         partition
-            .push(row(1, 2, 5, 0), FixedRecord::FIRST | FixedRecord::SECOND | FixedRecord::SUM);
-        partition.push(row(0, 2, 0, 6), FixedRecord::SECOND | FixedRecord::MEAN);
-        partition.push(row(0, 2, 7, 8), FixedRecord::SECOND | FixedRecord::SUM | FixedRecord::MEAN);
+            .push(row(1, 2, 5, 0), FixedRecord::FIRST | FixedRecord::SECOND | FixedRecord::SUM)
+            .unwrap();
+        partition.push(row(0, 2, 0, 6), FixedRecord::SECOND | FixedRecord::MEAN).unwrap();
+        partition
+            .push(row(0, 2, 7, 8), FixedRecord::SECOND | FixedRecord::SUM | FixedRecord::MEAN)
+            .unwrap();
         let calls = [
             Call {
                 name: "count_star".into(),
@@ -11074,14 +11289,9 @@ mod tests {
         // q30's key shape. The record held the first key as eight bytes and the emit has to hand it
         // back two bytes wide, or the answer has the wrong column type in it.
         let keys = [LogicalType::SmallInt, LogicalType::Integer];
-        let part = fixed_partition(
-            &mut FixedRuns { runs: vec![partition] },
-            &keys,
-            10,
-            &calls,
-            &Memory::unlimited(),
-        )
-        .expect("the fixed partition");
+        let part =
+            fixed_partition(fixed_runs(vec![partition]), &keys, 10, &calls, &Memory::unlimited())
+                .expect("the fixed partition");
         let mut rows: Vec<Vec<Value>> = Vec::new();
         for chunk in part.chunks {
             for row in 0..chunk.len() {
@@ -11117,12 +11327,13 @@ mod tests {
         // largest groups land in different splits and a group's rows come from both runs.
         let groups = super::FIXED_SPLIT_ROWS as i64 * 8;
         let row = |first: i64| FixedRecord { first, second: (first % 7) as i32, sum: 1, mean: 2 };
-        let (mut early, mut late) = (FixedRun::default(), FixedRun::default());
+        let (mut early, mut late) =
+            (FixedRun::new(&Memory::unlimited()), FixedRun::new(&Memory::unlimited()));
         for first in 0..groups {
             let times = if first % 5_000 == 0 { 3 + first / 5_000 } else { 1 };
             for time in 0..times {
                 let into = if time % 2 == 0 { &mut early } else { &mut late };
-                into.push(row(first), FixedRecord::ALL);
+                into.push(row(first), FixedRecord::ALL).unwrap();
             }
         }
         let call = |name: &str, returns| Call {
@@ -11141,7 +11352,7 @@ mod tests {
             call("avg", LogicalType::Double),
         ];
         let part = fixed_partition(
-            &mut FixedRuns { runs: vec![early, late] },
+            fixed_runs(vec![early, late]),
             &[LogicalType::BigInt, LogicalType::Integer],
             4,
             &calls,

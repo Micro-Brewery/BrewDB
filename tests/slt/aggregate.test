@@ -293,3 +293,17 @@ FROM (SELECT (i % 2)::INTEGER AS k,
 GROUP BY k ORDER BY n DESC LIMIT 1;
 ----
 0	32769
+
+# One hot key spans many blocks. The NULL key and all-NULL measures
+# must survive the two-key COUNT, SUM and AVG TopN.
+query IIIIR
+SELECT k, j, count(*) AS n, sum(s), avg(a)
+FROM (SELECT (CASE WHEN i % 4 = 3 THEN NULL ELSE 0 END)::BIGINT AS k,
+             (CASE WHEN i % 4 = 3 THEN 0 ELSE -1 END)::INTEGER AS j,
+             (CASE WHEN i % 4 = 0 THEN -2 WHEN i % 4 = 1 THEN 3 END)::SMALLINT AS s,
+             (CASE WHEN i % 4 = 1 THEN 2 WHEN i % 4 = 2 THEN 5 END)::SMALLINT AS a
+      FROM range(131072) t(i))
+GROUP BY k, j ORDER BY n DESC LIMIT 2;
+----
+0	-1	98304	32768	3.5
+NULL	0	32768	NULL	NULL
