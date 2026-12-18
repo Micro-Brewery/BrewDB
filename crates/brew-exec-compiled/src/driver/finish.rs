@@ -511,7 +511,9 @@ pub(crate) fn sort(
             .ok_or_else(|| Error::out_of_memory("too many rows for compiled sort indices"))
     })?;
     let mut indices = execution.budget.memory.reservation();
-    let mut place = reserved_vec(rows, &mut indices)?;
+    // A local TopN cuts a single chunk. Its indices already address that
+    // chunk directly, so only a multi-chunk sort needs a position map.
+    let mut place = if chunks.len() > 1 { Some(reserved_vec(rows, &mut indices)?) } else { None };
     let mut flat: Vec<Vec<Vector>> = vec![Vec::new(); keys.len()];
     for (at, chunk) in chunks.iter().enumerate() {
         execution.cancel.check()?;
@@ -521,7 +523,9 @@ pub(crate) fn sort(
             // vector that is not flat already.
             column.push(if vector.data().is_some() { vector.clone() } else { vector.flatten()? });
         }
-        place.extend((0..chunk.len()).map(|i| (at as u32, i as u32)));
+        if let Some(place) = &mut place {
+            place.extend((0..chunk.len()).map(|i| (at as u32, i as u32)));
+        }
     }
     let mut workspace = execution.budget.memory.reservation();
     let mut columns = Vec::with_capacity(keys.len());
@@ -570,13 +574,13 @@ pub(crate) fn sort(
     let mut kept: Vec<u32>;
     if wanted == 0 {
         kept = Vec::new();
-    } else if wanted.saturating_mul(8) < place.len() {
+    } else if wanted.saturating_mul(8) < rows {
         // A few rows out of many: the best ones so far are kept, and a row that is not better than
         // the worst of those is passed over after one comparison, which is most of them.
         let room = wanted.saturating_mul(4).max(1024).min(rows);
         kept = reserved_vec(room, &mut indices)?;
         let mut worst = None;
-        for n in 0..place.len() as u32 {
+        for n in 0..rows as u32 {
             if let Some(w) = worst
                 && compare(&n, &w) != Ordering::Less
             {
@@ -617,7 +621,7 @@ pub(crate) fn sort(
             let column: Vec<Value> = part
                 .iter()
                 .map(|&n| {
-                    let (at, i) = place[n as usize];
+                    let (at, i) = place.as_ref().map_or((0, n), |place| place[n as usize]);
                     chunks[at as usize].value_at(i as usize, c)
                 })
                 .collect();
