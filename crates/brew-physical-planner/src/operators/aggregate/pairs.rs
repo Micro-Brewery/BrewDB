@@ -18,7 +18,6 @@
 //! in the one it took.
 
 pub(crate) use crate::operators::common::parallel::{in_parallel, together};
-use std::mem::size_of;
 
 use brew_common::{Error, Memory, Reservation, Result, Stage, stage};
 
@@ -482,7 +481,7 @@ pub(crate) struct Counted {
     /// hash picks, which is [`null_split`].
     pub(crate) nulls: u32,
     /// What the splits cost, given back when the counting pass has read the last of them.
-    pub(crate) held: Reservation,
+    pub(super) _held: Reservation,
 }
 
 /// The group of one distinct pair, on its way from the partition that found it to its split.
@@ -529,6 +528,7 @@ struct Tally {
     /// Pairs counted so far, which is what the group count is weighed against.
     pairs: usize,
     open: bool,
+    held: Reservation,
 }
 
 /// The slots a [`Tally`] starts with.
@@ -541,20 +541,24 @@ const TALLY_MOST: usize = 16_384;
 const TALLY_FOLD: usize = 2;
 
 impl Tally {
-    fn new() -> Self {
-        Self {
-            buckets: vec![EMPTY; TALLY_SEED],
+    fn new(memory: &Memory) -> Result<Self> {
+        let mut held = memory.reservation();
+        let mut buckets = buffer::with_capacity(TALLY_SEED, &mut held)?;
+        buckets.resize(TALLY_SEED, EMPTY);
+        Ok(Self {
+            held,
+            buckets,
             groups: Vec::new(),
             hashes: Vec::new(),
             counts: Vec::new(),
             pairs: 0,
             open: true,
-        }
+        })
     }
 
     /// Counts one pair for `group`, or says the table has given up and the pair is the caller's.
     #[inline]
-    fn add(&mut self, group: Grouped, hash: u32) -> bool {
+    fn add(&mut self, group: Grouped, hash: u32) -> Result<bool> {
         let mask = self.buckets.len() - 1;
         let mut at = hash as usize & mask;
         loop {
@@ -567,7 +571,7 @@ impl Tally {
                 // A partition holds fewer than `u32::MAX` rows, checked before this runs.
                 self.counts[slot] += 1;
                 self.pairs += 1;
-                return true;
+                return Ok(true);
             }
             at = (at + 1) & mask;
         }
@@ -576,14 +580,18 @@ impl Tally {
     /// Opens a group the table has not seen, growing the table or giving up when it is full.
     #[cold]
     #[inline(never)]
-    fn open_group(&mut self, at: usize, group: Grouped, hash: u32) -> bool {
+    fn open_group(&mut self, at: usize, group: Grouped, hash: u32) -> Result<bool> {
         if (self.groups.len() + 1) * 2 > self.buckets.len() {
             let grown = self.buckets.len() * 2;
             if grown > TALLY_MOST || self.groups.len() * TALLY_FOLD > self.pairs {
                 self.open = false;
-                return false;
+                return Ok(false);
             }
-            self.buckets = vec![EMPTY; grown];
+            let mut buckets = buffer::with_capacity(grown, &mut self.held)?;
+            let old = buffer::bytes(&self.buckets);
+            buckets.resize(grown, EMPTY);
+            self.buckets = buckets;
+            self.held.shrink(old);
             let mask = grown - 1;
             for (slot, &held) in self.hashes.iter().enumerate() {
                 let mut at = held as usize & mask;
@@ -595,20 +603,28 @@ impl Tally {
             return self.add(group, hash);
         }
         self.buckets[at] = self.groups.len() as u32;
-        self.groups.push(group);
-        self.hashes.push(hash);
-        self.counts.push(1);
+        buffer::push(&mut self.groups, group, &mut self.held)?;
+        buffer::push(&mut self.hashes, hash, &mut self.held)?;
+        buffer::push(&mut self.counts, 1, &mut self.held)?;
         self.pairs += 1;
-        true
+        Ok(true)
     }
 
     /// Every group counted, each into the split its hash picks.
-    fn into_splits(self, splits: usize) -> Vec<Vec<(Grouped, u32)>> {
-        let mut out: Vec<Vec<(Grouped, u32)>> = vec![Vec::new(); splits];
+    fn into_splits(
+        mut self,
+        splits: usize,
+        held: &mut Reservation,
+    ) -> Result<Vec<Vec<(Grouped, u32)>>> {
+        let bytes = buffer::bytes(&self.buckets);
+        drop(self.buckets);
+        self.held.shrink(bytes);
+        let mut out = buffer::with_capacity(splits, held)?;
+        out.resize_with(splits, Vec::new);
         for ((group, hash), count) in self.groups.into_iter().zip(self.hashes).zip(self.counts) {
-            out[split_of(hash, splits)].push((group, count));
+            buffer::push(&mut out[split_of(hash, splits)], (group, count), held)?;
         }
-        out
+        Ok(out)
     }
 }
 
@@ -645,8 +661,6 @@ pub(crate) fn distinct_pairs(
     // which is smaller than the rest of the partition's working set and cheaper to probe.
     let pair_capacity = held_rows.saturating_add(held_rows.div_ceil(3)).max(64).next_power_of_two();
     let mut working = memory.reservation();
-    working.grow(width(pair_capacity * size_of::<u32>()))?;
-    let mut pair_buckets = vec![EMPTY; pair_capacity];
     let pair_mask = pair_capacity - 1;
     // The low bits of a bucket name an ordinal into the input runs and the high bits hold a hash
     // tag. The runs already own every record, so a second copy of nearly every distinct pair is
@@ -655,7 +669,9 @@ pub(crate) fn distinct_pairs(
     let index_mask = u32::try_from(pair_mask)
         .map_err(|_| Error::out_of_memory("a radix pair partition is too large"))?;
     let tag_mask = !index_mask;
-    let mut run_ends = Vec::with_capacity(partition.runs.len());
+    let mut pair_buckets = buffer::with_capacity(pair_capacity, &mut working)?;
+    pair_buckets.resize(pair_capacity, EMPTY);
+    let mut run_ends = buffer::with_capacity(partition.runs.len(), &mut working)?;
     let mut end = 0_usize;
     for run in &partition.runs {
         end += run.len();
@@ -688,8 +704,10 @@ pub(crate) fn distinct_pairs(
     //
     // The splits are only asked for once the tally has given up, since until then nothing goes
     // into them, and what is asked for then is a share of the rows still to come.
-    let mut parts: Vec<Vec<Grouped>> = vec![Vec::new(); splits];
-    let mut tally = Tally::new();
+    let mut held = memory.reservation();
+    let mut parts = buffer::with_capacity(splits, &mut held)?;
+    parts.resize_with(splits, Vec::new);
+    let mut tally = Tally::new(memory)?;
     // The held rows were checked against `u32::MAX` above, so this cannot overflow.
     let mut nulls = 0_u32;
     reserving.stop(0);
@@ -714,15 +732,15 @@ pub(crate) fn distinct_pairs(
                     }
                     let group_hash = folded(seed);
                     let grouped = Grouped { group: row.group };
-                    if !(tally.open && tally.add(grouped, group_hash)) {
+                    if !(tally.open && tally.add(grouped, group_hash)?) {
                         if parts[0].capacity() == 0 {
                             let even = (held_rows - start - source).div_ceil(splits);
                             let share = even + even.isqrt() * 4;
                             for split in &mut parts {
-                                split.reserve(share);
+                                *split = buffer::with_capacity(share, &mut held)?;
                             }
                         }
-                        parts[split_of(group_hash, splits)].push(grouped);
+                        buffer::push(&mut parts[split_of(group_hash, splits)], grouped, &mut held)?;
                     }
                     break;
                 }
@@ -747,6 +765,9 @@ pub(crate) fn distinct_pairs(
     // The rows themselves are not read again, only the distinct pairs, so give the memory back
     // before the group pass rather than at the end of the query.
     let reserving = stage::Timing::start(Stage::Reserve);
+    drop(pair_buckets);
+    drop(run_ends);
+    drop(working);
     partition.runs.clear();
 
     // What the share above guessed too high, given back. A partition whose rows are nearly all new
@@ -756,24 +777,12 @@ pub(crate) fn distinct_pairs(
     // rather than over the many rows there were.
     for split in &mut parts {
         if split.capacity() > split.len().saturating_mul(2) {
-            split.shrink_to_fit();
+            buffer::set_capacity(split, split.len(), &mut held)?;
         }
     }
-    let tallied = tally.into_splits(splits);
-    let mut held = memory.reservation();
-    held.grow(width(
-        parts.iter().map(|split| split.capacity() * size_of::<Grouped>()).sum::<usize>()
-            + tallied
-                .iter()
-                .map(|split| split.capacity() * size_of::<(Grouped, u32)>())
-                .sum::<usize>(),
-    ))?;
+    let tallied = tally.into_splits(splits, &mut held)?;
     reserving.stop(0);
-    Ok(Counted { splits: parts, tallied, nulls, held })
-}
-
-fn width(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
+    Ok(Counted { splits: parts, tallied, nulls, _held: held })
 }
 
 #[cfg(test)]
@@ -823,6 +832,53 @@ mod tests {
                 assert_eq!(covered, (0..PARTITIONS).collect::<Vec<_>>(), "{rows} rows, {degree}");
             }
         }
+    }
+
+    #[test]
+    fn tally_releases_replaced_buckets_and_its_hashes_before_handoff() {
+        let memory = Memory::unlimited();
+        let mut tally = super::Tally::new(&memory).unwrap();
+        for group in 0..128 {
+            let key = Grouped { group };
+            for _ in 0..2 {
+                assert!(tally.add(key, key.hash()).unwrap());
+            }
+        }
+        let key = Grouped { group: 128 };
+        assert!(tally.add(key, key.hash()).unwrap());
+        // 512 buckets plus three 256-entry vectors. The last vector
+        // replacement also held the previous 128-entry count vector.
+        assert_eq!(memory.used(), 512 * 4 + 256 * 12);
+        assert_eq!(memory.peak(), memory.used() + 128 * 4);
+        let mut held = memory.reservation();
+        let result = tally.into_splits(1, &mut held).unwrap();
+        assert_eq!(result[0].len(), 129);
+        assert_eq!(memory.used(), super::buffer::bytes(&result) + super::buffer::bytes(&result[0]));
+        drop(result);
+        drop(held);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn skewed_splits_own_only_their_final_capacity() {
+        let memory = Memory::unlimited();
+        let mut run = Run::new(&memory);
+        for user in 0..2048 {
+            // The tally closes on group 129. All later pairs target one split.
+            run.push(Record { group: user.min(128) as i32, user }, true).unwrap();
+        }
+        let mut partition = Held { runs: vec![run] };
+        let counted = distinct_pairs(&mut partition, 4, &memory).unwrap();
+        assert!(partition.runs.is_empty());
+        assert_eq!(counted.splits.iter().filter(|v| v.capacity() != 0).count(), 1);
+        assert_eq!(counted.splits.iter().map(Vec::len).sum::<usize>(), 1920);
+        let bytes = super::buffer::bytes(&counted.splits)
+            + super::buffer::bytes(&counted.tallied)
+            + counted.splits.iter().map(super::buffer::bytes).sum::<u64>()
+            + counted.tallied.iter().map(super::buffer::bytes).sum::<u64>();
+        assert_eq!(memory.used(), bytes);
+        drop(counted);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]

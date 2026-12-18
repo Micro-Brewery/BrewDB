@@ -529,9 +529,7 @@ impl Exchange {
         // thread and in 0.114 ms on sixteen, because the allocator sends a block freed by a thread
         // that did not allocate it down a slower path and because a pass this short is most of one
         // scatter and join.
-        for part in counted {
-            drop(part.held);
-        }
+        drop(counted);
         let mut chunks = Vec::new();
         let mut held = self.held.lock().map_err(poisoned)?;
         for Output { chunks: mut part, held: charge } in
@@ -1446,7 +1444,7 @@ mod tests {
             splits: vec![vec![super::Grouped { group: 1 }]],
             tallied: vec![vec![]],
             nulls: 0,
-            held: memory.reservation(),
+            _held: memory.reservation(),
         };
         let piece = super::Piece { split: 0, parts: 0..1, whole: false };
         let part = count_groups(&[counted], &piece, &signed(), 1, &memory).unwrap();

@@ -491,9 +491,7 @@ impl Exchange {
             })?;
         // The distinct pairs are read for the last time by the pass above, so the room they took goes
         // back here rather than at the end of the query.
-        for part in counted {
-            drop(part.held);
-        }
+        drop(counted);
         let mut chunks = Vec::new();
         let mut held = self.held.lock().map_err(poisoned)?;
         held.clear();
