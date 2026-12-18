@@ -2,11 +2,18 @@
 
 use crate::{InputBindings, Operator};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::{BoundSchema, ExprRef};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef};
 use brew_logical_planner::NodeRef;
 
 /// Object-safe expression binding over the original bound expression owner.
 pub trait ExpressionBinder {
+    /// Borrow call operands and original argument lists without copying the expression arena.
+    ///
+    /// # Errors
+    /// If this binder only supports scalar input resolution.
+    fn source(&self) -> Result<&dyn ExprAccess> {
+        Err(Error::not_implemented("this binder cannot inspect expression lists"))
+    }
     /// The existing bound expression's type.
     fn expr_type(&self, expr: ExprRef) -> &LogicalType;
     /// Resolve expression roots against a particular input layout.

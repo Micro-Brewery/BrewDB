@@ -76,10 +76,11 @@ impl PhysicalOperator for GroupingSets {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if self.sets.is_empty()
+        if self.provided != child.node.properties()
+            || self.sets.is_empty()
             || self.groups.len > 63
-            || self.output.width() != (self.groups.len + self.aggregates.len + 1) as usize
-            || self.exprs.len() != (self.groups.len + self.aggregates.len) as usize
+            || self.output.width() != self.groups.len as usize + self.aggregates.len as usize + 1
+            || self.exprs.len() != self.groups.len as usize + self.aggregates.len as usize
         {
             return Err(Error::internal(
                 "physical GroupingSets has an invalid expression/output layout",
@@ -104,9 +105,8 @@ impl PhysicalOperator for GroupingSets {
                 ));
             }
         }
-        // Aggregate roots carry relational scope and cannot be passed to the scalar binder.
-        // Their arguments are prepared by the aggregate kernel; grouping keys are scalar roots.
-        let _ = context.expressions.bind(&self.exprs[..mask], child.node.schema())?;
+        let (groups, calls) = self.exprs.split_at(mask);
+        context.expressions.bind_aggregate(groups, calls, child.output())?;
         for set in self.sets.iter() {
             let mut seen = 0u64;
             for &key in set.iter() {
@@ -137,13 +137,14 @@ impl PhysicalOperator for GroupingSets {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical GroupingSets expression rewrite changed arity"));
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

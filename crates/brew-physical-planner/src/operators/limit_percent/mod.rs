@@ -77,10 +77,21 @@ impl PhysicalOperator for LimitPercent {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if child.output() != &self.output {
+        if child.output() != &self.output || self.provided != child.node.properties() {
             return Err(Error::internal("physical LimitPercent schema disagrees with its input"));
         }
-        Ok(())
+        if let Share::Percent(percent) = self.percent
+            && !(0.0..=100.0).contains(&percent)
+        {
+            return Err(Error::internal("invalid physical limit percentage"));
+        }
+        super::limit::validate_bounds(
+            context,
+            child.output(),
+            &self.exprs,
+            self.percent.read(),
+            self.offset,
+        )
     }
 
     fn with_new_inputs(
@@ -100,12 +111,13 @@ impl PhysicalOperator for LimitPercent {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical LimitPercent expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        super::limit::check_bound_types(context, &self.exprs, roots)?;
         let mut bounds = roots.iter().rev();
         if self.offset.read().is_some() {
             updated.offset =
@@ -116,6 +128,7 @@ impl PhysicalOperator for LimitPercent {
                 Share::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
         }
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

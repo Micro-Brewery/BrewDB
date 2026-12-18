@@ -74,10 +74,10 @@ impl PhysicalOperator for Limit {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if child.output() != &self.output {
+        if child.output() != &self.output || self.provided != child.node.properties() {
             return Err(Error::internal("physical Limit schema disagrees with its input"));
         }
-        Ok(())
+        validate_bounds(context, child.output(), &self.exprs, self.count.read(), self.offset)
     }
 
     fn with_new_inputs(
@@ -97,12 +97,13 @@ impl PhysicalOperator for Limit {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Limit expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        check_bound_types(context, &self.exprs, roots)?;
         let mut bounds = roots.iter().rev();
         if self.offset.read().is_some() {
             updated.offset =
@@ -113,6 +114,7 @@ impl PhysicalOperator for Limit {
                 Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
         }
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }
@@ -137,4 +139,36 @@ impl Limit {
         let rows = self.count.rows()?.checked_add(self.offset.rows()?)?;
         usize::try_from(rows).ok()
     }
+}
+
+/// The binder accepts castable expressions (including strings and volatile calls).
+/// Preserve the bound types and leave conversion and range checks to the existing executor.
+pub(super) fn validate_bounds(
+    context: &OperatorContext<'_>,
+    input: &BoundSchema,
+    roots: &[ExprRef],
+    count: Option<ExprRef>,
+    offset: Bound,
+) -> Result<()> {
+    if offset == Bound::All || !count.into_iter().chain(offset.read()).eq(roots.iter().copied()) {
+        return Err(Error::internal("physical limit expressions disagree with its bounds"));
+    }
+    context.expressions.bind(roots, input)?;
+    Ok(())
+}
+
+pub(super) fn check_bound_types(
+    context: &OperatorContext<'_>,
+    old: &[ExprRef],
+    new: &[ExprRef],
+) -> Result<()> {
+    if old.len() != new.len()
+        || old
+            .iter()
+            .zip(new)
+            .any(|(&a, &b)| context.expressions.expr_type(a) != context.expressions.expr_type(b))
+    {
+        return Err(Error::internal("physical limit rewrite changed bound types"));
+    }
+    Ok(())
 }

@@ -828,8 +828,8 @@ fn profiling(session: &Session) -> bool {
 /// binder gives the other two and for the same missing piece: there is no constant folding in front
 /// of this, so `pragma_storage_info('l' || 'ineitem')` is an expression at this point and not a
 /// name.
-fn pragma_name(plan: &Plan, args: Slice) -> Result<String> {
-    let [argument] = plan.expr_list(args) else {
+fn pragma_name(plan: &Plan, args: &[ExprRef]) -> Result<String> {
+    let [argument] = args else {
         return Err(Error::internal("a pragma that resolved to more than one name"));
     };
     let Some(&ConstantExpr { value: reference }) = plan.expr_as::<ConstantExpr>(*argument) else {
@@ -956,7 +956,8 @@ impl<'a> Building<'a, '_> {
     /// Materialize session-dependent metadata once per execution.
     fn metadata_cursor(&self, op: &brew_physical_planner::TableFunction) -> Result<Metadata> {
         let plan = self.plan;
-        let brew_physical_planner::TableFunction { index, args, columns, execution, .. } = *op;
+        let brew_physical_planner::TableFunction { index, columns, execution, .. } = *op;
+        let args = op.arguments()?;
         let TableExecution::System(input) = execution else {
             return Err(Error::internal("non-metadata function planned as a metadata scan"));
         };
@@ -965,8 +966,7 @@ impl<'a> Building<'a, '_> {
             (input == SystemInput::TableName).then(|| pragma_name(plan, args)).transpose()?;
         let arg = argument.as_deref();
         let values = if input == SystemInput::Constants {
-            plan.expr_list(args)
-                .iter()
+            args.iter()
                 .map(|argument| match plan.expr_as::<ConstantExpr>(*argument) {
                     Some(constant) => Ok(plan.value(constant.value)),
                     None => Err(Error::not_implemented(format!(

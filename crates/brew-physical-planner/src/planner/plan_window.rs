@@ -18,9 +18,7 @@ pub(super) fn plan_window(
     let logical::Window { index, partition, order, frame, expressions, .. } = *op;
     let input = *inputs.first().ok_or_else(|| Error::internal("window missing input"))?;
     let mut exprs = Vec::new();
-    exprs.extend_from_slice(plan.expr_list(partition));
-    exprs.extend(plan.sort_key_list(order).iter().map(|k| k.expr));
-    exprs.extend_from_slice(plan.expr_list(expressions));
+    logical::LogicalOperator::visit_expressions(op, plan, &mut |expr, _| exprs.push(expr));
     let added_fields: Vec<Field> = plan
         .expr_list(expressions)
         .iter()
