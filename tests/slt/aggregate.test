@@ -282,3 +282,14 @@ GROUP BY k;
 ----
 0	1
 NULL	0
+
+# Two passes tie the groups. Only the last row breaks the tie, after
+# merging counts from all pair partitions and before applying LIMIT.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT (i % 2)::INTEGER AS k,
+             (CASE WHEN i = 131072 THEN -1 ELSE i % 65536 END)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 1;
+----
+0	32769
