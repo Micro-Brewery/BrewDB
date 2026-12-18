@@ -298,7 +298,7 @@ impl InsertOperation<'_> {
         &mut self,
         global: &InsertGlobalState,
         pending: Destination,
-        conflict: Option<brew_logical_planner::bind::Conflict>,
+        conflict: Option<(brew_logical_planner::bind::Conflict, &Plan)>,
         capture: bool,
     ) -> Result<InsertOutcome> {
         let shared = self.shared;
@@ -324,19 +324,11 @@ impl InsertOperation<'_> {
             }
             Destination::Ordered(ordered) => {
                 let batch = ordered.take(global)?;
-                if let Some(conflict) = conflict {
-                    let (count, written) = shared.upsert(
-                        self.sql,
-                        self.state,
-                        self.place()?,
-                        self.name,
-                        (conflict, self.checks.as_deref_mut()),
-                        batch,
-                    )?;
+                if let Some((conflict, source)) = conflict {
+                    let outcome = self.upsert(source, conflict, batch)?;
                     let oid = self.state.catalog.table(self.name)?.oid();
                     query_context.reads().record(brew_txn::ReadSetEntry::table(oid));
-                    shared.conn.txn.opaque(oid);
-                    InsertOutcome { count, written }
+                    outcome
                 } else {
                     InsertInput::Batches(batch).write(self, capture)?
                 }
@@ -417,7 +409,8 @@ impl InsertOperation<'_> {
             report.fill(&mut metrics);
             "vectorized"
         };
-        let outcome = self.complete(&global, pending, conflict, capture)?;
+        let outcome =
+            self.complete(&global, pending, conflict.map(|action| (action, plan)), capture)?;
         metrics.timing.total_ns = nanos(started.elapsed());
         metrics.timing.execute_ns =
             metrics.timing.total_ns.saturating_sub(metrics.timing.physical_ns);
@@ -457,7 +450,7 @@ pub(crate) struct InsertOperation<'a> {
     pub expressions: Option<(&'a Settings, &'a Session)>,
 }
 impl<'a> InsertOperation<'a> {
-    fn place(&self) -> Result<(&'a QueryContext<'a>, &'a Settings, &'a Session)> {
+    pub(crate) fn place(&self) -> Result<(&'a QueryContext<'a>, &'a Settings, &'a Session)> {
         let (seams, session) =
             self.expressions.ok_or_else(|| Error::internal("Insert needs bound expressions"))?;
         Ok((self.query_context, seams, session))

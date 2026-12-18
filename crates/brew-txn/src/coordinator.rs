@@ -612,7 +612,9 @@ impl<S: State, F> Coordinator<S, F> {
         may_wait: bool,
         delete: bool,
     ) -> Result<()> {
-        if clash.is_some() {
+        // A caller that cannot replay its input must not discard its snapshot
+        // in run_statement either, even on the first statement.
+        if clash.is_some() && may_wait {
             self.met.store(true, Ordering::Release);
         }
         match clash {
