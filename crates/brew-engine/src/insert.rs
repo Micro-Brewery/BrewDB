@@ -584,7 +584,7 @@ impl LoadFile {
         if self.name != target.name
             || table.name() != &target.name
             || table.columns() != target.fields.as_ref()
-            || self.existing_oid.is_some_and(|oid| oid != table.oid())
+            || self.existing_oid.is_some_and(|oid| oid != table.oid() || oid != target.oid)
         {
             return Err(Error::internal("load target changed"));
         }
@@ -630,20 +630,110 @@ impl Drop for PendingLoad {
     }
 }
 
-/// A caller can catch an unwind and reuse another connection. Mark the
-/// instance before releasing the state lock if publication was interrupted.
-struct LoadInstallation<'a>(&'a Shared);
+/// Prepare a private catalog before handing the writer to storage. Only the
+/// snapshot selected by that writer may be installed in the live catalog.
+struct LoadInstallation<'a> {
+    shared: &'a Shared,
+    target: &'a InsertTarget,
+    file: &'a LoadFile,
+    oid: i64,
+    count: usize,
+    next: DatabaseState,
+    staged: bool,
+}
 
-impl LoadInstallation<'_> {
+impl<'a> LoadInstallation<'a> {
+    fn prepare(
+        shared: &'a Shared,
+        state: &DatabaseState,
+        file: &'a LoadFile,
+        target: &'a InsertTarget,
+        count: usize,
+    ) -> Result<Self> {
+        let name = &file.name;
+        let mut next = state.clone();
+        if let Some(oid) = file.existing_oid {
+            let (table, storage) = state.table_and_storage(name)?;
+            if table.oid() != oid
+                || table.columns() != target.fields.as_ref()
+                || !storage.rows().is_empty()
+            {
+                return Err(Error::invalid_input("insert target changed"));
+            }
+        } else {
+            shared.conn.txn.creating(name)?;
+            next.create_table_with(file.store.as_ref(), name.clone(), target.fields.to_vec())?;
+        }
+        // Resolve mutable storage while the writer can still abort. CTAS gets
+        // its actual OID here, after the private catalog has stamped the table.
+        let oid = next.table_mut(name)?.0.oid();
+        Ok(Self { shared, target, file, oid, count, next, staged: false })
+    }
+
+    fn stage(&mut self, reader: Arc<dyn ColumnarSnapshot>) -> Result<()> {
+        if self.staged {
+            return Err(Error::internal("load staged more than one snapshot"));
+        }
+        if reader.table_name() != self.target.name.table
+            || reader.row_count() != self.count
+            || reader.fields() != self.target.fields.as_ref()
+        {
+            return Err(Error::internal("load snapshot differs from Insert input"));
+        }
+        self.next.row_storage_mut_by_oid(self.oid)?.commit_snapshot(reader)?;
+        self.staged = true;
+        Ok(())
+    }
+
+    /// Storage has consumed the writer. Never replay the source or abort a
+    /// visible generation, even if its last durability barrier failed.
+    fn install(mut self, state: &mut DatabaseState, publication: LoadPublication) -> Result<usize> {
+        let sync = match publication {
+            LoadPublication::Published => Ok(()),
+            LoadPublication::SyncFailed(error) => {
+                Err(Error::io(format!("load published but durability is uncertain ({error})")))
+            }
+            LoadPublication::Unknown(error) => {
+                return Err(
+                    self.require_reopen(format!("load publication outcome unknown ({error})"))
+                );
+            }
+            LoadPublication::Reopen => {
+                // Legacy writers have no staged snapshot. Retry only the lookup
+                // through the original store while still holding the writer lock.
+                let reader =
+                    self.file.reopen().or_else(|_| self.file.reopen()).map_err(|error| {
+                        self.require_reopen(format!(
+                            "load published but reopening the snapshot failed ({error})"
+                        ))
+                    })?;
+                self.stage(reader).map_err(|error| {
+                    self.require_reopen(format!(
+                        "load published but installing the snapshot failed ({error})"
+                    ))
+                })?;
+                Ok(())
+            }
+        };
+        if !self.staged {
+            return Err(self.require_reopen("load published without staging a snapshot"));
+        }
+        std::mem::swap(state, &mut self.next);
+        self.shared.conn.txn.unlogged();
+        sync.map(|()| self.count)
+    }
+
     fn require_reopen(&self, message: impl std::fmt::Display) -> Error {
         let error = Error::io(format!("{message}. Reopen the database before continuing"));
-        let _ = self.0.instance.load_error.set(error.clone());
+        let _ = self.shared.instance.load_error.set(error.clone());
         error
     }
 }
 
 impl Drop for LoadInstallation<'_> {
     fn drop(&mut self) {
+        // Another connection may run after the caller catches an unwind.
+        // Invalidate the instance before the state guard can be released.
         if std::thread::panicking() {
             self.require_reopen("load publication outcome unknown (installation interrupted)");
         }
@@ -651,9 +741,6 @@ impl Drop for LoadInstallation<'_> {
 }
 
 impl PendingLoad {
-    /// Only the private state may be modified by fallible installation. Cask
-    /// calls stage before its slot switch or rename. Once visible, installation
-    /// is a single infallible swap under the database state guard.
     pub(crate) fn publish(
         mut self,
         shared: &Shared,
@@ -670,71 +757,14 @@ impl PendingLoad {
         };
         let count =
             usize::try_from(ctx.rows).map_err(|_| Error::internal("Insert count overflow"))?;
-        let file = &self.file;
-        let name = &file.name;
-        let target = global.target();
-        let mut next = state.clone();
-        if let Some(oid) = file.existing_oid {
-            let (table, storage) = state.table_and_storage(name)?;
-            if table.oid() != oid
-                || table.columns() != target.fields.as_ref()
-                || !storage.rows().is_empty()
-            {
-                return Err(Error::invalid_input("insert target changed"));
-            }
-        } else {
-            shared.conn.txn.creating(name)?;
-            next.create_table_with(file.store.as_ref(), name.clone(), target.fields.to_vec())?;
-        }
-        let storage = next.row_storage_mut(name)?;
-        let mut staged = false;
-        let mut stage = |reader: Arc<dyn ColumnarSnapshot>| {
-            if reader.table_name() != name.table
-                || reader.row_count() != count
-                || reader.fields() != target.fields.as_ref()
-            {
-                return Err(Error::internal("load snapshot differs from Insert input"));
-            }
-            storage.commit_snapshot(reader)?;
-            staged = true;
-            Ok(())
-        };
+        let views = crate::persistence::views(&state.catalog, DEFAULT_CATALOG);
+        let mut installation =
+            LoadInstallation::prepare(shared, state, &self.file, global.target(), count)?;
         let writer = self.writer.take().ok_or_else(|| Error::internal("load already published"))?;
         #[cfg(test)]
         let writer = tests::inject(shared, writer);
-        let views = crate::persistence::views(&state.catalog, DEFAULT_CATALOG);
-        let installation = LoadInstallation(shared);
-        let publication = writer.finish(&ctx, views, &mut stage)?;
-        match publication {
-            LoadPublication::Unknown(error) => {
-                return Err(installation
-                    .require_reopen(format!("load publication outcome unknown ({error})")));
-            }
-            LoadPublication::Reopen => {
-                // Retry only the lookup, under the same writer lock and through the same store.
-                let reader = file.reopen().or_else(|_| file.reopen()).map_err(|error| {
-                    installation.require_reopen(format!(
-                        "load published but reopening the snapshot failed ({error})"
-                    ))
-                })?;
-                stage(reader).map_err(|error| {
-                    installation.require_reopen(format!(
-                        "load published but installing the snapshot failed ({error})"
-                    ))
-                })?;
-            }
-            _ => {}
-        }
-        if !staged {
-            return Err(installation.require_reopen("load published without staging a snapshot"));
-        }
-        *state = next;
-        drop(installation);
-        shared.conn.txn.unlogged();
-        if let LoadPublication::SyncFailed(error) = publication {
-            return Err(Error::io(format!("load published but durability is uncertain ({error})")));
-        }
-        Ok(count)
+        let publication = writer.finish(&ctx, views, &mut |reader| installation.stage(reader))?;
+        installation.install(state, publication)
     }
 }
 
@@ -1103,6 +1133,9 @@ pub(crate) mod tests {
     pub(crate) enum Fault {
         Install,
         Sync,
+        Legacy,
+        DuplicateSnapshot,
+        MissingSnapshot,
         Reopen,
         Unknown,
         UnknownBeforeSwitch,
@@ -1139,7 +1172,10 @@ pub(crate) mod tests {
         ) -> Result<LoadPublication> {
             let fault = self.fault;
             let published = self.inner.finish(ctx, views, &mut |reader| {
-                if fault != Fault::Reopen {
+                if fault == Fault::DuplicateSnapshot {
+                    stage(reader.clone())?;
+                }
+                if !matches!(fault, Fault::Reopen | Fault::Legacy | Fault::MissingSnapshot) {
                     stage(reader)?;
                 }
                 if matches!(fault, Fault::Install | Fault::UnknownBeforeSwitch) {
@@ -1153,8 +1189,12 @@ pub(crate) mod tests {
             let published = published?;
             assert!(matches!(published, LoadPublication::Published));
             match fault {
-                Fault::Install => panic!("a refused installation was published"),
+                Fault::Install | Fault::DuplicateSnapshot => {
+                    panic!("a refused installation was published")
+                }
                 Fault::Sync => Ok(LoadPublication::SyncFailed(Error::io("injected sync failure"))),
+                Fault::Legacy => Ok(LoadPublication::Reopen),
+                Fault::MissingSnapshot => Ok(LoadPublication::Published),
                 Fault::Unknown => Ok(LoadPublication::Unknown(Error::io("injected read failure"))),
                 Fault::Reopen => {
                     std::fs::rename(&self.path, self.path.with_extension("away"))?;
@@ -1220,12 +1260,15 @@ pub(crate) mod tests {
     #[test]
     fn initial_load_publication_failures_never_replay_the_source() -> Result<()> {
         for insert in [true, false] {
-            for fault in [
-                None,
-                Some(Fault::Install),
-                Some(Fault::Sync),
-                Some(Fault::Reopen),
-                Some(Fault::Unknown),
+            for (fault, expected) in [
+                (None, None),
+                (Some(Fault::Legacy), None),
+                (Some(Fault::Install), Some("injected installation")),
+                (Some(Fault::DuplicateSnapshot), Some("staged more than one snapshot")),
+                (Some(Fault::Sync), Some("durability is uncertain")),
+                (Some(Fault::MissingSnapshot), Some("published without staging a snapshot")),
+                (Some(Fault::Reopen), Some("reopening the snapshot failed")),
+                (Some(Fault::Unknown), Some("outcome unknown")),
             ] {
                 let path = load_path(&format!("fault-{insert}-{fault:?}"));
                 let db = database(&path)?;
@@ -1233,16 +1276,9 @@ pub(crate) mod tests {
                 *db.shared.instance.load_fault.lock().unwrap() = fault;
                 let result = db.execute(sql);
                 assert!(db.shared.instance.load_fault.lock().unwrap().is_none(), "{sql}");
-                let published = fault != Some(Fault::Install);
-                if let Some(fault) = fault {
+                let published = !matches!(fault, Some(Fault::Install | Fault::DuplicateSnapshot));
+                if let Some(expected) = expected {
                     let error = result.unwrap_err();
-                    let expected = match fault {
-                        Fault::Install => "injected installation",
-                        Fault::Sync => "durability is uncertain",
-                        Fault::Reopen => "reopening the snapshot failed",
-                        Fault::Unknown => "outcome unknown",
-                        Fault::Exit | Fault::UnknownBeforeSwitch | Fault::Unwind => unreachable!(),
-                    };
                     assert!(error.message().contains(expected), "{sql} {error}");
                 } else {
                     result?;
@@ -1250,7 +1286,7 @@ pub(crate) mod tests {
                 let state = db.shared.read();
                 assert_eq!(state.catalog.sequences().next().unwrap().counter().uses(), 3);
                 drop(state);
-                if matches!(fault, Some(Fault::Reopen | Fault::Unknown)) {
+                if matches!(fault, Some(Fault::Reopen | Fault::Unknown | Fault::MissingSnapshot)) {
                     if fault == Some(Fault::Reopen) {
                         std::fs::rename(path.with_extension("away"), &path)?;
                     }
@@ -1520,6 +1556,29 @@ pub(crate) mod tests {
     fn chunk(i: i32) -> Chunk {
         Chunk::new(vec![Vector::from_values(LogicalType::Integer, &[Value::Integer(i)]).unwrap()])
             .unwrap()
+    }
+
+    #[test]
+    fn an_initial_load_rejects_a_stale_target_oid_before_opening_the_writer() -> Result<()> {
+        let path = load_path("stale");
+        let db = database(&path)?;
+        db.execute("CREATE TABLE d(i INTEGER)")?;
+        let writer = db.shared.writing();
+        let mut state = db.shared.write();
+        let mut target = target();
+        target.oid = state.catalog.table(&target.name)?.oid();
+        let file = db.shared.load_file(&mut state, &target.name, Some(&target))?.unwrap();
+        target.oid += 1;
+        let table = state.catalog.table(&target.name)?;
+        let Err(error) = file.start(&target, table, &Memory::unlimited()) else {
+            panic!("opened a writer for a stale target");
+        };
+        assert_eq!(error.message(), "load target changed");
+        drop(state);
+        drop(writer);
+        db.close()?;
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 
     #[test]

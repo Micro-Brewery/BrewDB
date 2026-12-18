@@ -226,7 +226,6 @@ impl DatabaseState {
     }
 
     /// Borrows [`RowStorageMut`] mutably via COW by `oid`, without touching catalog generation.
-    #[allow(dead_code)]
     pub(crate) fn row_storage_mut_by_oid(&mut self, oid: i64) -> Result<&mut dyn RowStorageMut> {
         row_storage_mut_in(&mut self.tables, oid, "")
     }

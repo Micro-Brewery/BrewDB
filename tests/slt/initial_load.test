@@ -41,3 +41,50 @@ query II con1
 SELECT count(*), sum(i) FROM dst JOIN copied USING (i);
 ----
 3	6
+
+# The new table and the append remain private. An aborted transaction
+# discards both changes, while its sequence values stay consumed.
+statement ok con1
+CREATE SEQUENCE load_ids START 4;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE staged AS SELECT nextval('load_ids') AS i FROM range(2);
+
+statement ok con1
+INSERT INTO dst SELECT i FROM staged;
+
+query II con1
+SELECT count(*), sum(i) FROM dst;
+----
+5	15
+
+query II con2
+SELECT count(*), sum(i) FROM dst;
+----
+3	6
+
+statement error con1
+INSERT INTO dst SELECT i FROM staged WHERE i = 4;
+----
+Duplicate key "i: 4" violates primary key constraint.
+
+statement ok con1
+ROLLBACK;
+
+query II con1
+SELECT count(*), sum(i) FROM dst;
+----
+3	6
+
+statement error con2
+SELECT * FROM staged;
+----
+does not exist
+
+query I con2
+SELECT nextval('load_ids');
+----
+6
