@@ -300,33 +300,43 @@ pub fn arm_physical(
     top: &crate::TopN,
 ) -> Option<()> {
     let key = top.effective_keys(plan).ok()?.next()?;
-    arm_key(cutoff, plan, key, |mut binding, through| {
-        let mut at = top.input;
-        loop {
-            let op = &physical.operators().get(at)?.node;
-            if let Some(project) = op.downcast_ref::<crate::Project>() {
-                let expr = *project.exprs.get(project.output.position_of(binding)?)?;
-                binding = trace_key(plan, expr, through)?;
-                at = project.input;
-            } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
-                at = filter.input;
-            } else if let Some(join) = op.downcast_ref::<crate::Join>() {
-                at = match (join.kind, join.build) {
-                    (JoinKind::Inner, BuildSide::Left) => join.inputs[1],
-                    (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => join.inputs[0],
-                    _ => return None,
-                };
-            } else if let Some(join) = op.downcast_ref::<crate::LinkJoin>()
-                && matches!(join.kind, JoinKind::Inner | JoinKind::Semi)
-            {
-                at = join.inputs[0];
-            } else {
-                let scan = op.downcast_ref::<crate::TableScan>()?;
-                let column = u32::try_from(scan.output.position_of(binding)?).ok()?;
-                return Some(ColumnBinding { table: scan.index, column });
-            }
-        }
+    arm_key(cutoff, plan, key, |binding, through| {
+        driving_column(physical, top.input, binding, |expr| trace_key(plan, expr, through))
     })
+}
+
+/// Follow the physical driving input. Each consumer decides which projection
+/// expressions preserve its feedback (plain columns only for join keys).
+pub(crate) fn driving_column(
+    physical: &crate::PhysicalPlan,
+    mut at: usize,
+    mut binding: ColumnBinding,
+    mut projected: impl FnMut(ExprRef) -> Option<ColumnBinding>,
+) -> Option<ColumnBinding> {
+    loop {
+        let op = &physical.operators().get(at)?.node;
+        if let Some(project) = op.downcast_ref::<crate::Project>() {
+            let expr = *project.exprs.get(project.output.position_of(binding)?)?;
+            binding = projected(expr)?;
+            at = project.input;
+        } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
+            at = filter.input;
+        } else if let Some(join) = op.downcast_ref::<crate::Join>() {
+            at = match (join.kind, join.build) {
+                (JoinKind::Inner, BuildSide::Left) => join.inputs[1],
+                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => join.inputs[0],
+                _ => return None,
+            };
+        } else if let Some(join) = op.downcast_ref::<crate::LinkJoin>()
+            && matches!(join.kind, JoinKind::Inner | JoinKind::Semi)
+        {
+            at = join.inputs[0];
+        } else {
+            let scan = op.downcast_ref::<crate::TableScan>()?;
+            let column = u32::try_from(scan.output.position_of(binding)?).ok()?;
+            return Some(ColumnBinding { table: scan.index, column });
+        }
+    }
 }
 
 fn trace_key(

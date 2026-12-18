@@ -10,8 +10,12 @@ use brew_logical_planner::Plan;
 use brew_pipeline::Pool;
 use brew_vector::Chunk;
 
+#[path = "compiled_differential/aggregate.rs"]
+mod aggregate;
 #[path = "compiled_differential/join.rs"]
 mod join;
+#[path = "compiled_differential/join_graph.rs"]
+mod join_graph;
 #[path = "compiled_differential/output.rs"]
 mod output;
 

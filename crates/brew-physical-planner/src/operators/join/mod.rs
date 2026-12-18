@@ -1,5 +1,8 @@
 //! Hash, broadcast, mark and nested-loop joins.
 pub mod bindings;
+mod dependencies;
+pub use dependencies::JoinDependencies;
+pub(crate) use dependencies::original_scan;
 mod extents;
 mod lookup;
 mod probe;

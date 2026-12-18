@@ -1,0 +1,133 @@
+use super::*;
+use brew_exec_compiled::plan::{Rel, lower_physical};
+use brew_logical_planner::{AggregateExpr, ColumnBinding, ColumnExpr};
+use brew_physical_planner::{Aggregate, PhysicalPlan, plan_physical, scan_driver};
+use std::sync::Arc;
+
+fn data() -> Result<DatabaseState> {
+    brew_storage::persisted::register_default_persisted_store(Arc::new(
+        brew_storage_cask::CaskStore::new(),
+    ));
+    let mut db = DatabaseState::new();
+    let name = QualifiedName::new("memory", "main", "pairs");
+    db.create_table(
+        name.clone(),
+        vec![Field::new("id", LogicalType::Integer), Field::new("v", LogicalType::Integer)],
+    )?;
+    let values = [(1, 10), (2, 20), (3, 10), (4, 20)]
+        .map(|(id, v)| vec![Value::Integer(id), Value::Integer(v)]);
+    db.row_storage_mut(&name).unwrap().rows_mut().append_rows(&values)?;
+    Ok(db)
+}
+
+fn check(plan: &Plan, physical: &PhysicalPlan, expected: &[(i32, i32)]) -> Result<()> {
+    let db = &data()?;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = &brew_common::seam::Settings::new();
+    let check_rows = |chunks: &[Chunk]| {
+        let mut actual = rows(chunks);
+        actual.sort_by_key(|row| format!("{row:?}"));
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(key, value)| vec![Value::Integer(key), Value::Integer(value)])
+            .collect();
+        assert_eq!(actual, expected);
+    };
+    let report = brew_common::metrics::Report::new();
+    let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, seams, &report);
+    let result = brew_exec_vectorized::build_physical(plan, physical, ctx)?
+        .collect(execution.cancel, execution.budget.pool)?;
+    check_rows(&result);
+    let host = scan_driver(plan, &db).with_physical_plan(physical);
+    for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
+        let compiled = compile_physical(
+            physical,
+            plan,
+            Some(&host),
+            execution.cancel,
+            Options { tier, ..Options::default() },
+        )
+        .expect("compile aggregate");
+        let result = compiled.run(Under { execution, seams, host: &host })?;
+        if tier != Tier::Interp {
+            assert!(result.report.native > 0 && result.report.fallbacks.is_empty());
+        }
+        check_rows(&result.chunks);
+    }
+    Ok(())
+}
+
+#[test]
+fn rewritten_aggregate_keeps_the_join_build_column_for_its_new_argument() -> Result<()> {
+    let mut plan = Plan::parse(concat!(
+        "Aggregate #2 groups=[#0.0::INTEGER] aggregates=[min(#0.0::INTEGER)::INTEGER]\n",
+        "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+        "    TableScan memory.main.pairs AS l #0 [id::INTEGER, v::INTEGER]\n",
+        "    TableScan memory.main.pairs AS r #1 [id::INTEGER, v::INTEGER]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let roots = original.root().node.expressions();
+    let min = *plan.expr_as::<AggregateExpr>(roots[1]).unwrap();
+    let column =
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(1, 1)), LogicalType::Integer);
+    let args = plan.add_expr_list(&[column]);
+    let replacement = plan.add_expression(AggregateExpr { args, ..min }, LogicalType::Integer);
+    let changed = original.rewrite(&plan, &mut |node, ctx| {
+        if ctx.logical == plan.root() {
+            node.with_new_expressions(&[roots[0], replacement], ctx)
+        } else {
+            node.with_new_expressions(node.expressions(), ctx)
+        }
+    })?;
+    check(&plan, &changed, &[(1, 10), (2, 20), (3, 10), (4, 20)])?;
+    check(&plan, &original, &[(1, 1), (2, 2), (3, 3), (4, 4)])
+}
+
+#[test]
+fn rewritten_aggregate_drops_logical_key_ranges_and_run_order() -> Result<()> {
+    for grouped in [false, true] {
+        let mut plan = Plan::parse(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.0::INTEGER)::INTEGER]\n  TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]",
+        )?;
+        if grouped {
+            plan.cluster_grouped(1);
+        } else {
+            plan.cluster(1);
+        }
+        plan.presize(1, 4);
+        plan.densify(1, 1, 4);
+        plan.bound_key(1, 1, 4);
+        let key =
+            plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::Integer);
+        let original = plan_physical(&plan, plan.root())?;
+        for direct in [false, true] {
+            let changed = original.rewrite(&plan, &mut |node, ctx| {
+                if let Some(aggregate) = node.downcast_ref::<Aggregate>() {
+                    if direct {
+                        let mut replacement = aggregate.clone();
+                        replacement.exprs[0] = key;
+                        return Ok(Arc::new(replacement));
+                    }
+                    return node.with_new_expressions(&[key, node.expressions()[1]], ctx);
+                }
+                node.with_new_expressions(node.expressions(), ctx)
+            })?;
+            let Rel::Aggregate { runs, .. } = lower_physical(&changed, &plan).unwrap() else {
+                panic!("aggregate")
+            };
+            assert!(runs.is_none());
+            check(&plan, &changed, &[(10, 1), (20, 2)])?;
+        }
+        let Rel::Aggregate { runs, .. } = lower_physical(&original, &plan).unwrap() else {
+            panic!("aggregate")
+        };
+        assert!(runs.is_some());
+        check(&plan, &original, &[(1, 1), (2, 2), (3, 3), (4, 4)])?;
+    }
+    Ok(())
+}

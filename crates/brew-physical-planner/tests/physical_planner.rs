@@ -59,6 +59,57 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
 }
 
 #[test]
+fn aggregate_rewrites_check_groups_calls_filters_and_output_slots() -> Result<()> {
+    use brew_expr::{AggregateExpr, BoundSchema};
+    let mut plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.1::INTEGER)::INTEGER, count_star()::BIGINT]\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]",
+    )?;
+    let physical = plan_physical(&plan, plan.root())?;
+    let [key, min, count] = *physical.root().node.expressions() else { unreachable!() };
+    let call = *plan.expr_as::<AggregateExpr>(min).unwrap();
+    let missing =
+        plan.add_expression(ColumnExpr::new(ColumnBinding::new(2, 0)), LogicalType::Integer);
+    let flag = plan.add_expression(ColumnExpr::new(ColumnBinding::new(2, 1)), LogicalType::Boolean);
+    let mut invalid = vec![
+        vec![key, min],
+        vec![min, key, count],
+        vec![min, min, count],
+        vec![key, key, count],
+        vec![key, count, min],
+        vec![missing, min, count],
+    ];
+    for arg in [missing, min] {
+        let args = plan.add_expr_list(&[arg]);
+        let bad = plan.add_expression(AggregateExpr { args, ..call }, LogicalType::Integer);
+        invalid.push(vec![key, bad, count]);
+    }
+    for filter in [flag, key] {
+        let bad = plan
+            .add_expression(AggregateExpr { filter: Some(filter), ..call }, LogicalType::Integer);
+        invalid.push(vec![key, bad, count]);
+    }
+    for roots in invalid {
+        let changed = physical.rewrite(&plan, &mut |node, ctx| {
+            let roots = if ctx.logical == plan.root() { &roots } else { node.expressions() };
+            node.with_new_expressions(roots, ctx)
+        });
+        assert!(changed.is_err(), "accepted {roots:?}");
+    }
+    let changed = physical.rewrite(&plan, &mut |node, ctx| {
+        if let Some(aggregate) = node.downcast_ref::<Aggregate>() {
+            let mut replacement = aggregate.clone();
+            let mut bindings = replacement.output.bindings().to_vec();
+            bindings.swap(0, 1);
+            replacement.output = BoundSchema::new(replacement.output.fields().to_vec(), bindings)?;
+            return Ok(std::sync::Arc::new(replacement));
+        }
+        node.with_new_expressions(node.expressions(), ctx)
+    });
+    assert!(changed.is_err());
+    physical.validate(&plan)
+}
+
+#[test]
 fn join_conditions_must_bind_as_booleans_over_both_inputs() -> Result<()> {
     let mut plan = Plan::parse(
         "Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::INTEGER]\n  TableScan memory.main.r AS r #1 [b::INTEGER]",

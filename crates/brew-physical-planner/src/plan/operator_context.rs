@@ -14,6 +14,21 @@ pub trait ExpressionBinder {
     /// # Errors
     /// If a reference has the wrong scope or type.
     fn bind(&self, roots: &[ExprRef], input: &BoundSchema) -> Result<InputBindings>;
+    /// Resolve grouping keys and the scalar inputs of aggregate calls in one scope.
+    ///
+    /// # Errors
+    /// If a call is not an aggregate, its filter is not Boolean or an input cannot bind.
+    fn bind_aggregate(
+        &self,
+        groups: &[ExprRef],
+        calls: &[ExprRef],
+        input: &BoundSchema,
+    ) -> Result<InputBindings> {
+        if !calls.is_empty() {
+            return Err(Error::not_implemented("this binder cannot inspect aggregate calls"));
+        }
+        self.bind(groups, input)
+    }
     /// Check recorded input slots against their current layout.
     ///
     /// # Errors

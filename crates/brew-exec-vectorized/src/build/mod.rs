@@ -86,7 +86,8 @@ use brew_physical_planner::operators::Buffered;
 pub use brew_physical_planner::operators::join::bindings::{sibling_reads, walks_siblings};
 use brew_physical_planner::operators::join::sideways::{self, Exact, Sideways, Stored};
 use brew_physical_planner::operators::join::{
-    bindings::{equated, exact, scanned, walk},
+    JoinDependencies,
+    bindings::{equated, exact, scanned},
     siblings::Siblings,
 };
 use brew_physical_planner::operators::table_scan::Filters;
@@ -538,6 +539,7 @@ fn build_from<'a>(
     }
     let mut handoffs = handoffs.into_iter();
     let mut building = Building {
+        join_dependencies: Vec::new(),
         aggregate_statistics: statistics::AggregateStatistics::default(),
         insert: None,
         plan,
@@ -717,6 +719,7 @@ impl<'a> Segment<'a> {
 
 /// What the walk down the plan carries with it.
 struct Building<'a, 'b> {
+    join_dependencies: Vec<JoinDependencies>,
     aggregate_statistics: statistics::AggregateStatistics<'a>,
     insert: Option<Arc<brew_physical_planner::InsertGlobalState>>,
     plan: &'a Plan,
@@ -1021,7 +1024,6 @@ impl<'a> Building<'a, '_> {
     /// the time.
     fn linked(
         &self,
-        reference: NodeRef,
         child: NodeRef,
         parent: NodeRef,
         join: &brew_physical_planner::LinkJoin,
@@ -1029,22 +1031,10 @@ impl<'a> Building<'a, '_> {
         let (plan, catalog) = (self.plan, self.catalog);
         let refuse =
             |why: &str| Error::internal(format!("a link join over {why}, which cannot be read"));
-        // A replacement operator can bypass with_new_expressions. Only the original
-        // equality columns and child lookup expression have a proven stored edge.
-        let Some((&rid, conditions)) = join.exprs.split_last() else {
+        // Physical join dependencies validated the lookup and its skipped parent.
+        let Some((_, conditions)) = join.exprs.split_last() else {
             return Err(refuse("no lookup expression"));
         };
-        let original = plan.node(reference).downcast_ref::<logical::LinkJoin>();
-        if !original.is_some_and(|source| {
-            source.child == child
-                && source.parent == parent
-                && source.kind == join.kind
-                && source.keyed == join.keyed
-                && source.rid == rid
-                && plan.expr_list(source.conditions) == conditions
-        }) {
-            return Err(Error::not_implemented("physical LinkJoin lookup requires replanning"));
-        }
         // The filters over the parent's scan are run on the parent of each child row, see
         // `crate::join::linkjoin` on what that means for each kind.
         let mut tests = Vec::new();

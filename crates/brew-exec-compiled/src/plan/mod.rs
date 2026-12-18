@@ -599,8 +599,11 @@ impl Lower<'_> {
                 aggs.push(item);
             }
             let bindings = numbered(agg.index, columns.len());
-            let runs =
-                agg.clustered.then_some(if agg.grouped { Runs::Grouped } else { Runs::Ascending });
+            let runs = agg.has_clustered_input(expressions).then_some(if agg.grouped {
+                Runs::Grouped
+            } else {
+                Runs::Ascending
+            });
             let rel = Rel::Aggregate {
                 input: Box::new(input),
                 groups: gs,

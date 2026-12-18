@@ -153,11 +153,7 @@ fn compile_at(
     input: Option<usize>,
 ) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
-    // A logical-only host cannot prove that a rewritten join still admits the walk.
-    if options.walks
-        && !physical.has_rewritten_joins()
-        && host.is_some_and(ScanDriver::walks_siblings)
-    {
+    if options.walks && host.is_some_and(|host| host.walks_siblings_for(physical)) {
         return Err(Refusal::new(
             "Siblings",
             "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
@@ -179,11 +175,7 @@ fn compile_at(
     // A legacy scan driver can find summaries by logical identity alone.
     // Force row evaluation if that would use the old aggregate call order.
     let mut options = options;
-    options.rows |= physical
-        .operators()
-        .iter()
-        .filter_map(|op| op.node.downcast_ref::<brew_physical_planner::Aggregate>())
-        .any(|agg| !agg.has_original_expressions(expressions));
+    options.rows |= physical.has_rewritten_aggregates();
     let tiers = Tiers::new(&query.module, options);
     tiers.generated_in(planned, generated);
     let use_logical_cutoffs = physical
@@ -519,8 +511,7 @@ impl Compiled {
                     // runtime, for the scan to read only the rows that can match.
                     let handed = match &p.source {
                         Source::Scan { columns, .. }
-                            if !self.physical.has_rewritten_joins()
-                                && !self.tiers.ablate().off(Ablate::HANDOFF) =>
+                            if !self.tiers.ablate().off(Ablate::HANDOFF) =>
                         {
                             handed(p, body, columns, &self.rt)
                         }
