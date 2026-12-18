@@ -254,7 +254,16 @@ impl PhysicalOperator for TableScan {
     }
 
     fn properties(&self) -> Properties {
-        Properties { boundedness: Boundedness::Finite }
+        let boundedness = match &self.source {
+            // Series schedules a fixed range and metadata is materialized before scanning.
+            TableScanSource::Series(_) | TableScanSource::Metadata(_) => Boundedness::Finite,
+            // Catalog resolution is per execution. Neither storage nor a scanner
+            // guarantees eventual exhaustion, even with a pushed limit or known morsel count.
+            TableScanSource::Catalog { .. }
+            | TableScanSource::Bound { .. }
+            | TableScanSource::Scanner(_) => Boundedness::Unknown,
+        };
+        Properties { boundedness }
     }
 
     fn expressions(&self) -> &[ExprRef] {

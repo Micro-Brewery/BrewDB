@@ -4,7 +4,7 @@ use std::sync::Arc;
 use brew_common::Result;
 use brew_logical_planner::{Plan, Shape};
 use brew_physical_planner::{
-    Consistent, ExecutionCapabilities, Operator, PhysicalPlan, Values, plan_physical,
+    Boundedness, Consistent, ExecutionCapabilities, PhysicalPlan, plan_physical,
 };
 
 fn closure(waits: &[Vec<u32>], root: u32) -> HashSet<u32> {
@@ -219,22 +219,21 @@ fn hidden_and_dynamic_inputs_require_whole_plan_legacy_binding() -> Result<()> {
         physical.admit_execution(false)?;
     }
     // Consistent looks like a source to ordinary inputs(), but the reducer owns hidden leaves.
-    let plan = Plan::parse("Values #0 [x::INTEGER] rows=[[1::INTEGER]]")?;
-    let physical = plan_physical(&plan, plan.root())?;
-    let values = physical.root().node.downcast_ref::<Values>().unwrap();
-    let hidden = PhysicalPlan::new(
-        vec![Operator {
-            logical: plan.root(),
-            node: Arc::new(Consistent {
-                index: values.index,
-                columns: values.columns,
-                reducer: 0,
-                output: values.output.clone(),
-                provided: values.provided,
-            }),
-        }],
-        &plan,
-    )?;
+    use brew_logical_planner::{Extreme, Leaf, Reducer};
+    let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+    let columns = plan.node(plan.root()).catalog_scan().unwrap().columns;
+    let reducer = plan.add_reducer(Reducer {
+        leaves: vec![Leaf { input: plan.root(), keys: vec![], parent: None }],
+        classes: 0,
+        extremes: vec![Extreme { leaf: 0, column: 0, max: false, fetch: None }],
+    });
+    let root = plan.add_node(brew_logical_planner::Consistent { index: 1, columns, reducer });
+    plan.set_root(root);
+    let hidden = plan_physical(&plan, root)?;
     assert!(hidden.execution_topology(false)?.is_none());
+    assert_eq!(hidden.root().node.properties().boundedness, Boundedness::Unknown);
+    let mut stale = hidden.root().node.downcast_ref::<Consistent>().unwrap().clone();
+    stale.provided.boundedness = Boundedness::Finite;
+    assert!(hidden.rewrite(&plan, &mut |_, _| Ok(Arc::new(stale.clone()))).is_err());
     Ok(())
 }

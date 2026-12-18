@@ -20,7 +20,7 @@ pub struct Consistent {
     pub reducer: u32,
     /// Output layout.
     pub output: BoundSchema,
-    /// Finite-output proof.
+    /// Output properties of the reduction over its hidden inputs.
     pub provided: Properties,
 }
 
@@ -58,6 +58,9 @@ impl PhysicalOperator for Consistent {
     }
 
     fn validate(&self, _context: &OperatorContext<'_>) -> Result<()> {
+        if self.provided.boundedness != crate::Boundedness::Unknown {
+            return Err(Error::internal("physical Consistent input termination is unproven"));
+        }
         if self.output.width() != self.columns.len as usize {
             return Err(Error::internal("physical Consistent schema width disagrees with columns"));
         }

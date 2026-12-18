@@ -32,7 +32,7 @@ pub struct Explain {
     pub postgres: Option<PostgresOptions>,
     /// Output layout (`(explain_key, explain_value)` or `("QUERY PLAN")`).
     pub output: BoundSchema,
-    /// Physical properties (`Boundedness::Finite`).
+    /// Static output is finite. ANALYZE waits for the measured input.
     pub provided: Properties,
 }
 
@@ -85,7 +85,10 @@ impl PhysicalOperator for Explain {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let _child = context.input(self.input)?;
+        let child = context.input(self.input)?;
+        if self.measures_input() && self.provided != child.node.properties() {
+            return Err(Error::internal("physical Explain properties disagree with its input"));
+        }
         let expected_width = if self.postgres.is_some() { 1 } else { 2 };
         if self.output.width() != expected_width {
             return Err(Error::internal("physical Explain output schema width is invalid"));
@@ -103,6 +106,9 @@ impl PhysicalOperator for Explain {
         let mut updated = self.clone();
         updated.input = input;
         updated.logical_input = child.logical_output();
+        if updated.measures_input() {
+            updated.provided = child.node.properties();
+        }
         Ok(Arc::new(updated))
     }
 
