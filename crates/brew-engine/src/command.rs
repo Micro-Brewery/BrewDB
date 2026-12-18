@@ -13,6 +13,7 @@ use brew_parser::statement::{
     DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind,
     TransactionStatement, TypeStatement, UpdateStatement, single_statement,
 };
+use brew_physical_planner::planner::ReadPurpose;
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
 
@@ -1056,13 +1057,8 @@ impl Shared {
                     if let Some(told) = self.instance.loading.lock().unwrap().take() {
                         let _ = told.send(());
                     }
-                    query_context.record_reads(
-                        plan,
-                        &reading.catalog,
-                        &session,
-                        brew_physical_planner::planner::ReadPurpose::Query,
-                    );
-                    let resolver = query_context.table_resolver(&reading);
+                    let resolver =
+                        query_context.tables_for_read(&reading, plan, &session, ReadPurpose::Query);
                     let query = brew_exec_vectorized::build_measured_into(
                         plan,
                         &resolver,
@@ -1305,11 +1301,11 @@ impl Shared {
                 let place = (query_context, &seams, &session);
                 let mut checks = insert.checks.take();
                 let changes = || {
-                    query_context.record_reads(
+                    let tables = query_context.tables_for_read(
+                        &state,
                         &insert.source,
-                        &state.catalog,
                         &session,
-                        brew_physical_planner::planner::ReadPurpose::Change,
+                        ReadPurpose::Change,
                     );
                     let under = Under::new(
                         self.budget(),
@@ -1327,7 +1323,7 @@ impl Shared {
                     crate::execution::run_recorded(
                         sql,
                         &insert.source,
-                        &query_context.table_resolver(&state),
+                        &tables,
                         query_context,
                         under,
                         Backend::Vectorized,

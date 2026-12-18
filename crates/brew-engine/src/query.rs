@@ -10,6 +10,7 @@ use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_logical_planner::Plan;
 use brew_logical_planner::bind::{Bound, Parameters};
 use brew_parser::statement::{SqlStatement, single_statement};
+use brew_physical_planner::planner::ReadPurpose;
 
 use crate::query_context::QueryContext;
 use crate::result::QueryResult;
@@ -174,13 +175,7 @@ impl Shared {
         if is_explain(plan) {
             return run(sql, plan, state, query_context, under);
         }
-        query_context.record_reads(
-            plan,
-            &state.catalog,
-            under.session,
-            brew_physical_planner::planner::ReadPurpose::Query,
-        );
-        let tables = query_context.table_resolver(state);
+        let tables = query_context.tables_for_read(state, plan, under.session, ReadPurpose::Query);
         let walked = brew_physical_planner::operators::join::bindings::sibling_reads(
             plan,
             &tables,
