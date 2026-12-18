@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
 use brew_pipeline::Lease;
-use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
+use brew_vector::{Chunk, Data, Form, VECTOR_SIZE, Vector};
 
 use super::buffer;
 use crate::operators::aggregate::pairs::{PARTITIONS, in_parallel};
@@ -163,24 +163,56 @@ impl Exchange {
             local.runs.resize_with(PARTITIONS, Run::default);
         }
         let timing = stage::Timing::start(Stage::Scatter);
-        local.block.read_reserved(rows, key, &mut local.scratch)?;
-        let nulled = local.block.nulled();
-        let values = local.block.cut(rows)?;
+        // A complete run already has the weight we'd recover by expanding it and
+        // comparing consecutive rows. A prefix or an outer validity mask can cut
+        // through a run, so leave those to the ordinary row reader.
+        let (key, ends) = match key.run_parts() {
+            Some((ends, values)) if rows == key.len() && !key.validity().has_nulls(rows) => {
+                (values, Some(ends))
+            }
+            _ => (key, None),
+        };
+        let len = ends.map_or(rows, <[u32]>::len);
+        let (values, nulled) = if key.form() == Form::Flat
+            && let Some(Data::Int64(data)) = key.data()
+            && len <= key.len()
+            && let Some(values) = data.as_slice().get(..len)
+        {
+            (values, !key.none_null())
+        } else {
+            local.block.read_reserved(len, key, &mut local.scratch)?;
+            (local.block.cut(len)?, local.block.nulled())
+        };
         let mut pending = local.pending.take();
+        let mut previous = 0;
         for (row, &value) in values.iter().enumerate() {
+            let weight = if let Some(ends) = ends {
+                let end = ends[row];
+                let weight = end - previous;
+                previous = end;
+                weight
+            } else {
+                1
+            };
             if nulled && key.is_null_at(row) {
-                local.nulls += 1;
+                local.nulls += i64::from(weight);
                 continue;
             }
             pending = match pending {
-                Some((held, weight)) if held == value && weight < u32::MAX => {
-                    Some((held, weight + 1))
+                Some((held, count)) if held == value => {
+                    if let Some(total) = count.checked_add(weight) {
+                        Some((held, total))
+                    } else {
+                        // Split at exactly the same row as the expanded input.
+                        scatter(&mut local.runs, held, u32::MAX, &local.memory)?;
+                        Some((held, weight - (u32::MAX - count)))
+                    }
                 }
-                Some((held, weight)) => {
-                    scatter(&mut local.runs, held, weight, &local.memory)?;
-                    Some((value, 1))
+                Some((held, count)) => {
+                    scatter(&mut local.runs, held, count, &local.memory)?;
+                    Some((value, weight))
                 }
-                None => Some((value, 1)),
+                None => Some((value, weight)),
             };
         }
         local.pending = pending;
@@ -296,7 +328,7 @@ fn count_partition(
     let total: usize = runs.as_ref().iter().map(Run::len).sum();
     let splits = (total / SPLIT_ROWS).max(1).next_power_of_two();
     if splits == 1 {
-        count_split(runs, bound, memory, &mut output)?;
+        count_split(runs, total, bound, memory, &mut output)?;
         return Ok(output);
     }
 
@@ -327,7 +359,8 @@ fn count_partition(
     drop(runs);
     timing.stop(0);
     for part in parts {
-        count_split([part], bound, memory, &mut output)?;
+        let rows = part.len();
+        count_split([part], rows, bound, memory, &mut output)?;
     }
     Ok(output)
 }
@@ -335,11 +368,12 @@ fn count_partition(
 /// All the original runs together, or a single repartitioned run.
 fn count_split(
     batch: impl AsRef<[Run]>,
+    rows: usize,
     bound: usize,
     memory: &Memory,
     output: &mut SelectedGroups,
 ) -> Result<()> {
-    let rows: usize = batch.as_ref().iter().map(Run::len).sum();
+    debug_assert_eq!(rows, batch.as_ref().iter().map(Run::len).sum::<usize>());
     if rows == 0 {
         return Ok(());
     }
@@ -410,6 +444,86 @@ mod tests {
     use brew_vector::Vector;
 
     #[test]
+    fn flat_keys_and_run_values_share_the_input_without_expanding_nulls() -> Result<()> {
+        let memory = Memory::with_limit(width(super::PARTITIONS * size_of::<Run>()));
+        let slot = OnceLock::new();
+        let mut local = Local::new(&memory);
+        let ty = LogicalType::BigInt;
+        let values =
+            Vector::from_values(ty.clone(), &[Value::BigInt(-7), Value::Null, Value::BigInt(-7)])?;
+        let runs = Vector::runs(vec![2, 5, 9], values.clone())?;
+        Exchange::buffer(&slot, &ty, &values, 3, &mut local)?;
+        Exchange::buffer(&slot, &ty, &runs, 9, &mut local)?;
+        assert_eq!(local.pending, Some((-7, 8)));
+        assert_eq!(local.nulls, 4);
+        assert_eq!(memory.used(), width(super::PARTITIONS * size_of::<Run>()));
+        drop(local);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_cut_by_a_prefix_or_outer_nulls_counts_only_visible_rows() -> Result<()> {
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        let mut local = Local::new(&memory);
+        let ty = LogicalType::Integer;
+        let values = Vector::from_values(ty.clone(), &[Value::Integer(9), Value::Integer(-3)])?;
+        let runs = Vector::runs(vec![3, 8], values)?;
+        Exchange::buffer(&slot, &ty, &runs, 5, &mut local)?;
+        assert_eq!(local.pending, Some((-3, 2)));
+        let masked = runs.clone().with_validity(brew_vector::Validity::AllInvalid);
+        Exchange::buffer(&slot, &ty, &masked, 8, &mut local)?;
+        Exchange::buffer(&slot, &ty, &runs.slice(4, 4)?, 4, &mut local)?;
+        assert_eq!(local.pending, Some((-3, 6)));
+        assert_eq!(local.nulls, 8);
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(local)?;
+        assert_eq!(exchange.records()?, 2);
+        let out = exchange.finish(&brew_pipeline::Lease::alone(), 1, 2, &memory)?;
+        let mut counts: Vec<_> = out
+            .iter()
+            .flat_map(|chunk| {
+                (0..chunk.len()).map(|row| chunk.column(1).unwrap().signed_at(row).unwrap())
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [3, 6, 8]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_run_crossing_the_weight_limit_keeps_the_full_count() -> Result<()> {
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        let mut local = Local::new(&memory);
+        let ty = LogicalType::BigInt;
+        let values = Vector::from_values(ty.clone(), &[Value::BigInt(42)])?;
+        let runs = Vector::runs(vec![5], values)?;
+        local.pending = Some((42, u32::MAX - 1));
+        Exchange::buffer(&slot, &ty, &runs, 5, &mut local)?;
+        assert_eq!(local.pending, Some((42, 4)));
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(local)?;
+        assert_eq!(exchange.records()?, 2);
+        let out = exchange.finish(&brew_pipeline::Lease::alone(), 1, 1, &memory)?;
+        assert_eq!(out[0].value_at(0, 1), Value::BigInt(i64::from(u32::MAX) + 4));
+        Ok(())
+    }
+
+    #[test]
+    fn empty_count_partition_needs_no_split_budget() -> Result<()> {
+        let memory = Memory::unlimited();
+        let partitions = super::PartitionedRuns::new(1, Run::len, &memory);
+        let runs = partitions.seal()?.take(0)?;
+        let workspace = memory.child(Some(0));
+        let out = count_partition(runs, 10, &workspace)?;
+        assert!(out.groups.is_empty());
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn pending_key_spans_chunks_and_owns_its_capacity_until_drop() -> Result<()> {
         let memory = Memory::unlimited();
         let slot = OnceLock::new();
@@ -441,8 +555,7 @@ mod tests {
         // exactly, leaving one more key pending and a NULL in the local count.
         let other = (1..).find(|&k| hash(k) >> SHIFT == hash(0) >> SHIFT).unwrap();
         let capacity = 4;
-        let limit =
-            width(capacity * 12 + super::PARTITIONS * size_of::<Run>() + (capacity + 2) * 8);
+        let limit = width(capacity * 12 + super::PARTITIONS * size_of::<Run>());
         let memory = Memory::with_limit(limit);
         let mut values = vec![Value::Null];
         values.extend((0..=capacity).map(|i| Value::BigInt(if i % 2 == 0 { 0 } else { other })));
@@ -554,7 +667,7 @@ mod tests {
                 run.push(key, 1);
             }
             let mut out = super::SelectedGroups { groups: Vec::new(), held: memory.reservation() };
-            let result = super::count_split([run], 9, &memory, &mut out);
+            let result = super::count_split([run], 9, 9, &memory, &mut out);
             if limit < peak {
                 assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
                 assert_eq!(out.groups.len(), 8);
