@@ -215,3 +215,12 @@ query TTT
 SELECT description, input_type, scope FROM duckdb_settings() WHERE name = 'order_by_non_integer_literal';
 ----
 Allow ordering by non-integer literals - ordering by such literals has no effect.	BOOLEAN	GLOBAL
+
+# The second key decides which rows survive the offset and limit.
+
+query II
+SELECT a, b FROM (VALUES (1, 5), (1, NULL), (1, 9), (2, 3)) AS t(a, b)
+ORDER BY a ASC, b DESC NULLS FIRST LIMIT 2 OFFSET 1;
+----
+1	9
+1	5
