@@ -1,7 +1,7 @@
 //! Atomic transactional database state coordinating pure SQL catalog metadata
 //! ([`brew_catalog::Catalog`]) with abstract table storage ([`Arc<dyn TableStorage>`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::sync::Arc;
 
 use brew_catalog::{
@@ -521,7 +521,6 @@ impl DatabaseState {
     }
 
     /// Restores a previously saved state on rollback.
-    #[allow(dead_code)]
     pub(crate) fn restore(&mut self, before: Self) {
         self.catalog.restore(before.catalog);
         self.tables = before.tables;
@@ -703,68 +702,57 @@ impl DatabaseState {
     /// - Creates empty row-storage entries for tables added directly to `self.catalog`.
     /// - Synchronizes metadata changes (clustering, columns, name, guards, revision) onto existing
     ///   row-storage entries.
-    pub(crate) fn reconcile_after_catalog_mut(&mut self) {
-        let live: BTreeSet<i64> = self
-            .catalog
-            .tables()
-            .chain(self.catalog.mirrored_tables())
-            .map(TableMeta::oid)
-            .collect();
-        self.tables.retain(|oid, _| live.contains(oid));
-
-        let metas: Vec<TableMeta> =
-            self.catalog.tables().chain(self.catalog.mirrored_tables()).cloned().collect();
-        for meta in metas {
+    pub(crate) fn reconcile_after_catalog_mut(&mut self) -> Result<()> {
+        let mut live = BTreeSet::new();
+        for meta in self.catalog.tables().chain(self.catalog.mirrored_tables()) {
             let oid = meta.oid();
+            live.insert(oid);
+            let name = meta.name();
             let guards = key_specs(&meta.guards());
             let non_unique = meta.non_unique_plain_indexes();
-            if let std::collections::btree_map::Entry::Vacant(e) = self.tables.entry(oid) {
-                let name = meta.name();
-                if let Ok(mut storage) = crate::persisted_store().create_table(
-                    &name.catalog,
-                    &name.schema,
-                    &name.table,
-                    meta.columns().to_vec(),
-                ) {
-                    if let Some(rs) =
-                        Arc::get_mut(&mut storage).and_then(TableStorage::row_storage_mut)
+            match self.tables.entry(oid) {
+                Entry::Vacant(entry) => {
+                    let columns = meta.columns().to_vec();
+                    #[cfg(test)]
+                    let columns = tests::storage_columns(columns);
+                    entry.insert(crate::persisted_store().create_table(
+                        &name.catalog,
+                        &name.schema,
+                        &name.table,
+                        columns,
+                    )?);
+                }
+                Entry::Occupied(entry) => {
+                    // External table storage has no row metadata to synchronize.
+                    let Some(rs) = entry.get().row_storage() else { continue };
+                    if rs.clustering() == meta.clustering()
+                        && rs.columns() == meta.columns()
+                        && rs.table_name() == name.table
+                        && rs.guards() == guards
+                        && rs.non_unique_indexes() == non_unique
+                        && rs.revision() == meta.revision()
                     {
-                        rs.set_clustering(meta.clustering().cloned());
-                        rs.sync_indexes(guards, non_unique);
-                        rs.set_revision(meta.revision());
+                        continue;
                     }
-                    e.insert(storage);
-                }
-                continue;
-            }
-            let needs_sync =
-                self.tables.get(&oid).and_then(|s| s.row_storage()).is_some_and(|rs| {
-                    rs.clustering() != meta.clustering()
-                        || rs.columns() != meta.columns()
-                        || rs.table_name() != meta.name().table
-                        || rs.guards() != guards.as_slice()
-                        || rs.revision() != meta.revision()
-                });
-            if needs_sync
-                && let Ok(rs) = row_storage_mut_in(&mut self.tables, oid, &meta.name().table)
-            {
-                if rs.table_name() != meta.name().table {
-                    rs.set_name(meta.name().table.clone());
-                }
-                if rs.columns() != meta.columns() {
-                    rs.set_columns(meta.columns().to_vec());
-                }
-                if rs.clustering() != meta.clustering() {
-                    rs.set_clustering(meta.clustering().cloned());
-                }
-                if rs.guards() != guards.as_slice() {
-                    rs.sync_indexes(guards, non_unique);
-                }
-                if rs.revision() != meta.revision() {
-                    rs.set_revision(meta.revision());
                 }
             }
+            let rs = row_storage_mut_in(&mut self.tables, oid, &name.table)?;
+            if rs.table_name() != name.table {
+                rs.set_name(name.table.clone());
+            }
+            if rs.columns() != meta.columns() {
+                rs.set_columns(meta.columns().to_vec());
+            }
+            if rs.clustering() != meta.clustering() {
+                rs.set_clustering(meta.clustering().cloned());
+            }
+            if rs.guards() != guards || rs.non_unique_indexes() != non_unique {
+                rs.sync_indexes(guards, non_unique);
+            }
+            rs.set_revision(meta.revision());
         }
+        self.tables.retain(|oid, _| live.contains(oid));
+        Ok(())
     }
 }
 
@@ -859,5 +847,149 @@ impl brew_txn::State for DatabaseState {
     fn install(&mut self, next: Self) {
         self.catalog.install(next.catalog);
         self.tables = next.tables;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brew_catalog::SearchPath;
+    use brew_common::LogicalType;
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_CREATE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Pass valid metadata through the catalog, then have Cask reject the requested creation.
+    pub(super) fn storage_columns(mut columns: Vec<Field>) -> Vec<Field> {
+        let remaining = FAIL_CREATE.get();
+        if remaining != 0 {
+            FAIL_CREATE.set(remaining - 1);
+            if remaining == 1 {
+                columns.push(columns[0].clone());
+            }
+        }
+        columns
+    }
+
+    #[test]
+    fn rejected_catalog_storage_preserves_the_old_table_and_view() -> Result<()> {
+        #[derive(Debug)]
+        struct CallbackResult<'a>(&'a crate::Database, &'a Cell<bool>);
+
+        impl Drop for CallbackResult<'_> {
+            fn drop(&mut self) {
+                assert!(self.0.shared.instance.writer.try_lock().is_ok());
+                self.1.set(true);
+            }
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("brew-catalog-edit-{}.brew", std::process::id()));
+        let db = crate::Database::open(path.to_str().unwrap())?;
+        db.execute("CREATE TABLE t AS SELECT 42 AS i")?;
+        db.execute("CREATE VIEW v AS SELECT i FROM t")?;
+        db.execute("CHECKPOINT")?;
+        let reader = db.connect();
+        let target = reader.load_target(&["t"])?;
+        let table = db.try_with_catalog(|c| c.resolve(&SearchPath::EMPTY, &["t"]))??;
+        let view = db.try_with_catalog(|c| c.resolve(&SearchPath::EMPTY, &["v"]))??;
+        let oid = db.shared.read().catalog.table(&table)?.oid();
+        let old = db.shared.read().tables[&oid].clone();
+        let mut calls = 0;
+        let mut last_oid = 0;
+        let dropped = Cell::new(false);
+        FAIL_CREATE.set(2);
+        let result = db.try_with_catalog_mut(|catalog| {
+            calls += 1;
+            catalog.drop_view(&view).unwrap();
+            catalog.drop_table(&table).unwrap();
+            let columns = vec![Field::new("i", LogicalType::Integer)];
+            catalog.create_table(table.clone(), columns.clone()).unwrap();
+            catalog.create_table(view.clone(), columns).unwrap();
+            last_oid = catalog.table(&view).unwrap().oid();
+            CallbackResult(&db, &dropped)
+        });
+        assert_eq!(calls, 1);
+        assert!(dropped.get());
+        assert_eq!(FAIL_CREATE.get(), 0);
+        assert_eq!(result.unwrap_err().message(), "Column with name i already exists!");
+        {
+            let state = db.shared.read();
+            assert_eq!(state.catalog.table(&table)?.oid(), oid);
+            assert_eq!(state.tables.len(), 1);
+            assert!(Arc::ptr_eq(&old, &state.tables[&oid]));
+        }
+        drop(old);
+        assert_eq!(reader.value("SELECT i FROM v")?, Value::Integer(42));
+        reader.load(&target, &[0], vec![vec![Value::Integer(7)]], 1)?;
+        drop(reader);
+        db.execute("CREATE TABLE after_edit (i INTEGER)")?;
+        let state = db.shared.read();
+        let next = state.catalog.resolve(&SearchPath::EMPTY, &["after_edit"])?;
+        assert!(state.catalog.table(&next)?.oid() > last_oid);
+        drop(state);
+        db.close()?;
+        let reopened = crate::Database::open(path.to_str().unwrap())?;
+        assert_eq!(reopened.value("SELECT sum(i) FROM v")?, Value::HugeInt(49));
+        reopened.close()?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_edits_restore_indexes_on_failure_and_sync_them_on_success() -> Result<()> {
+        let db = crate::Database::new();
+        db.execute("CREATE TABLE t (i INTEGER)")?;
+        db.execute("CREATE INDEX idx ON t (i)")?;
+        let table = QualifiedName::new("memory", "main", "t");
+        let index = QualifiedName::new("memory", "main", "idx");
+        let other = QualifiedName::new("memory", "main", "other");
+        let before = db.shared.read().clone();
+        FAIL_CREATE.set(1);
+        let error = db
+            .try_with_catalog_mut(|catalog| {
+                catalog.drop_index(&index, false).unwrap();
+                catalog.create_table(other, vec![Field::new("i", LogicalType::Integer)]).unwrap();
+            })
+            .unwrap_err();
+        assert_eq!(error.message(), "Column with name i already exists!");
+        assert_eq!(db.shared.read().row_storage(&table)?.non_unique_indexes(), &[vec![0]]);
+        assert!(db.try_with_catalog_mut(|catalog| catalog.drop_index(&index, false))??);
+        assert!(db.shared.read().row_storage(&table)?.non_unique_indexes().is_empty());
+        assert_eq!(before.row_storage(&table)?.non_unique_indexes(), &[vec![0]]);
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_edit_unwind_and_legacy_error_release_the_writer() -> Result<()> {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let db = crate::Database::new();
+        db.execute("CREATE TABLE t AS SELECT 42 AS i")?;
+        let table = QualifiedName::new("memory", "main", "t");
+        for fail_storage in [true, false] {
+            let mut calls = 0;
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                db.with_catalog_mut(|catalog| {
+                    calls += 1;
+                    catalog.drop_table(&table).unwrap();
+                    if !fail_storage {
+                        panic!("interrupted catalog edit");
+                    }
+                    FAIL_CREATE.set(1);
+                    catalog
+                        .create_table(table.clone(), vec![Field::new("i", LogicalType::Integer)])
+                        .unwrap();
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+            assert_eq!(db.value("SELECT i FROM t")?, Value::Integer(42));
+        }
+        db.execute("INSERT INTO t VALUES (1)")?;
+        assert_eq!(db.value("SELECT sum(i) FROM t")?, Value::HugeInt(43));
+        Ok(())
     }
 }
