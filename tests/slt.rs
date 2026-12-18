@@ -181,6 +181,22 @@ fn the_shell_matches_the_library_on_single_connection_records_body() {
                 }
             ),
             (
+                "initial_load.test".to_owned(),
+                Skipped::Changes {
+                    what: "a record on connection con1".to_owned(),
+                    gap: Gap::Harness,
+                    records: 10,
+                }
+            ),
+            (
+                "on_conflict.test".to_owned(),
+                Skipped::Changes {
+                    what: "a record on connection con1".to_owned(),
+                    gap: Gap::Harness,
+                    records: 10,
+                }
+            ),
+            (
                 "serializable_read_set.test".to_owned(),
                 Skipped::Changes {
                     what: "a record on connection con1".to_owned(),
