@@ -3,6 +3,7 @@
 pub(crate) mod execution;
 pub(crate) mod operator;
 pub(crate) mod operator_context;
+pub(crate) mod ordering;
 pub(crate) mod properties;
 mod rewrite;
 pub mod topology;

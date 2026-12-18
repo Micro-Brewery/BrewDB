@@ -1,6 +1,6 @@
 //! LIMIT with ties on the ordering keys.
 use super::limit::{edge, state::LimitStream};
-use crate::plan::validation::single_input;
+use crate::plan::{ordering::satisfies_ties, validation::single_input};
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
 use brew_expr::{BoundSchema, ExpressionExecutor};
@@ -97,36 +97,24 @@ impl PhysicalOperator for LimitTies {
         // key with an already materialized column or literal. Computed keys
         // may be volatile and need a projection below both operators.
         let original = source.sort_key_list(self.keys);
-        if original.iter().zip(keys).any(|(key, &root)| {
-            root != key.expr
+        let previous = context.original().and_then(|node| node.downcast_ref::<Self>());
+        // A replacement can supply a new options slice as well as new roots.
+        // Its arena expressions alone cannot establish that a key is unchanged.
+        if original.iter().zip(keys).enumerate().any(|(i, (key, &root))| {
+            (root != key.expr || previous.is_some_and(|old| old.exprs.get(i) != Some(&root)))
                 && !source.is_column(root)
                 && !source.expression(root).is::<brew_expr::ConstantExpr>()
         }) {
             return Err(Error::not_implemented("computed LimitTies keys require replanning"));
         }
-        let ordered = if let Some(distinct) = child.node.downcast_ref::<crate::Distinct>() {
-            context.input(distinct.input)?
-        } else {
-            child
-        };
-        let matches = if let Some(sort) = ordered.node.downcast_ref::<crate::Sort>() {
-            // The options determine which rows reach the boundary, even when
-            // the equality test for adjacent rows stays the same.
-            let actual = sort.effective_keys(source)?;
-            let required = super::common::order::sort_keys(source, self.keys, keys)?;
-            actual.len() == required.len()
-                && actual.zip(required).all(|(a, b)| {
-                    a.descending == b.descending
-                        && a.nulls_first == b.nulls_first
-                        && source.same_expr(a.expr, b.expr)
-                })
-        } else {
-            // The binder can insert a subquery between the ordering and limit.
-            // Without an ordering proof retain only the unchanged input and keys.
-            (keys.is_empty() || !context.inputs_changed(self.inputs()))
-                && original.iter().map(|key| key.expr).eq(keys.iter().copied())
-        };
-        if !matches {
+        let required = super::common::order::sort_keys(source, self.keys, keys)?;
+        // A bound subquery can hide the sort. Keep the binder's guarantee
+        // only for the same input and requirement, including ordering options.
+        let unchanged = (keys.is_empty() || !context.inputs_changed(self.inputs()))
+            && original.iter().map(|key| key.expr).eq(keys.iter().copied())
+            && (context.original().is_none()
+                || previous.is_some_and(|old| source.sort_key_list(old.keys) == original));
+        if !satisfies_ties(context, self.input, required, unchanged)? {
             return Err(Error::not_implemented(
                 "physical LimitTies keys require a matching sort or replanning",
             ));

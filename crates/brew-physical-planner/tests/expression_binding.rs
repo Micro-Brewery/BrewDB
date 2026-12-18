@@ -215,6 +215,7 @@ fn ties_require_replanning_when_a_rewritten_order_is_hidden_by_another_input() -
 
 #[test]
 fn separately_evaluated_tie_keys_cannot_be_replaced_with_random_calls() -> Result<()> {
+    use brew_physical_planner::{LimitTies, Sort};
     let mut plan = Plan::parse(concat!(
         "LimitTies [#0.0::DOUBLE ASC NULLS LAST] count 1 offset 0\n",
         "  Sort [#0.0::DOUBLE ASC NULLS LAST]\n",
@@ -231,5 +232,22 @@ fn separately_evaluated_tie_keys_cannot_be_replaced_with_random_calls() -> Resul
         node.with_new_expressions(node.expressions(), ctx)
     });
     assert!(changed.unwrap_err().message().contains("replanning"));
+    // Supplying a new options slice with the volatile root can't make that
+    // root part of the binder's original requirement.
+    let keys = plan.add_sort_keys(&[brew_expr::SortKey {
+        expr: random,
+        descending: false,
+        nulls_first: false,
+    }]);
+    let changed = original.rewrite(&plan, &mut |node, ctx| {
+        if let Some(sort) = node.downcast_ref::<Sort>() {
+            return Ok(Arc::new(Sort { keys, exprs: vec![random], ..sort.clone() }));
+        }
+        if let Some(ties) = node.downcast_ref::<LimitTies>() {
+            return Ok(Arc::new(LimitTies { keys, exprs: vec![random], ..ties.clone() }));
+        }
+        node.with_new_expressions(node.expressions(), ctx)
+    });
+    assert!(changed.unwrap_err().message().contains("computed LimitTies keys"));
     Ok(())
 }

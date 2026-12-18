@@ -164,8 +164,15 @@ fn ties_follow_the_rewritten_sort_or_require_replanning() -> Result<()> {
             node.with_new_expressions(node.expressions(), ctx)
         }
     })?;
-    assert_eq!(run(&plan, &changed, Some("LimitTies"))?.len(), 2);
-    assert_eq!(run(&plan, &original, Some("LimitTies"))?.len(), 1);
+    let reused = changed.rebuild(&plan, &mut |step| step.keep())?;
+    for (physical, count) in [(&changed, 2), (&original, 1), (&reused, 2)] {
+        let rows = run(&plan, physical, Some("LimitTies"))?;
+        assert_eq!(rows.len(), count);
+        assert_eq!(rows[0], [Value::Integer(1), Value::Integer(8)]);
+        if count == 2 {
+            assert_eq!(rows[1], [Value::Integer(2), Value::Integer(8)]);
+        }
+    }
     Ok(())
 }
 
@@ -325,6 +332,31 @@ fn independent_sort_breakers_run_and_can_be_removed_in_both_engines() -> Result<
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0][0], Value::Integer(first));
         assert_eq!(rows[1][0], Value::Integer(2));
+    }
+    Ok(())
+}
+
+#[test]
+fn physical_sort_keys_keep_their_options_across_rebuilds() -> Result<()> {
+    for order in ["Sort", "TopN 3 offset 0"] {
+        let mut plan = Plan::parse(&format!(
+            "{order} [#0.0::INTEGER DESC NULLS FIRST]\n  Values #0 [a::INTEGER, b::INTEGER] rows=[[1::INTEGER, 8::INTEGER], [2::INTEGER, NULL::INTEGER], [3::INTEGER, 5::INTEGER], [4::INTEGER, 9::INTEGER]]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        let b =
+            plan.add_expression(ColumnExpr::new(ColumnBinding::new(0, 1)), LogicalType::Integer);
+        let changed = replace(&plan, &original, original.root().node.name(), &[b])?;
+        let reused = changed.rebuild(&plan, &mut |step| step.keep())?;
+        for (physical, ids) in
+            [(&changed, [2, 4, 1, 3]), (&original, [4, 3, 2, 1]), (&reused, [2, 4, 1, 3])]
+        {
+            let rows = run(&plan, physical, None)?;
+            let count = if order == "Sort" { 4 } else { 3 };
+            assert_eq!(
+                rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+                &ids.map(Value::Integer)[..count]
+            );
+        }
     }
     Ok(())
 }

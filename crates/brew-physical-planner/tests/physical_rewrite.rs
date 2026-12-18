@@ -301,3 +301,92 @@ fn missing_join_origins_disable_shortcuts_only_on_the_affected_path() -> Result<
     assert!(original.join_dependencies(&plan)[2].original_relation());
     Ok(())
 }
+
+#[test]
+fn top_n_can_cut_off_ties_even_with_matching_keys() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "LimitTies [#0.0::INTEGER ASC NULLS LAST] count 1 offset 0\n",
+        "  TopN 1 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #0 [a::INTEGER] rows=[[1::INTEGER], [1::INTEGER]]"
+    ))?;
+    let result = plan_physical(&plan, plan.root());
+    assert!(result.unwrap_err().message().contains("matching sort"));
+    Ok(())
+}
+
+#[test]
+fn plain_distinct_cannot_prove_order_after_a_rewrite() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "LimitTies [#0.0::INTEGER ASC NULLS LAST] count 1 offset 0\n",
+        "  Distinct on=[#0.0::INTEGER]\n",
+        "    Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+        "      Values #0 [a::INTEGER] rows=[[2::INTEGER], [1::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let result = original.rewrite(&plan, &mut |node, ctx| {
+        if let Some(distinct) = node.downcast_ref::<brew_physical_planner::Distinct>() {
+            let mut plain = distinct.clone();
+            plain.on = Default::default();
+            plain.exprs.clear();
+            return Ok(Arc::new(plain));
+        }
+        node.with_new_expressions(node.expressions(), ctx)
+    });
+    assert!(result.unwrap_err().message().contains("matching sort"));
+    original.validate(&plan)
+}
+
+#[test]
+fn hidden_order_cannot_meet_a_new_tie_requirement() -> Result<()> {
+    use brew_physical_planner::LimitTies;
+    let mut plan = Plan::parse(concat!(
+        "LimitTies [#0.0::INTEGER ASC NULLS LAST] count 1 offset 0\n",
+        "  CrossProduct\n",
+        "    Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+        "      Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]\n",
+        "    Dummy"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let ties = original.root().node.downcast_ref::<LimitTies>().unwrap();
+    let mut key = plan.sort_key_list(ties.keys)[0];
+    for (descending, nulls_first) in [(false, false), (true, false), (false, true)] {
+        key.descending = descending;
+        key.nulls_first = nulls_first;
+        let keys = plan.add_sort_keys(&[key]);
+        let result = original.rewrite(&plan, &mut |node, ctx| {
+            if let Some(ties) = node.downcast_ref::<LimitTies>() {
+                return Ok(Arc::new(LimitTies { keys, ..ties.clone() }));
+            }
+            node.with_new_expressions(node.expressions(), ctx)
+        });
+        if descending || nulls_first {
+            assert!(result.unwrap_err().message().contains("matching sort"));
+        } else {
+            result?.rebuild(&plan, &mut |step| step.keep())?;
+        }
+    }
+    original.validate(&plan)
+}
+
+#[test]
+fn changing_top_n_bounds_invalidates_ancestor_statistics() -> Result<()> {
+    use brew_physical_planner::TopN;
+    let plan = Plan::parse(concat!(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n",
+        "  TopN 1 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #0 [a::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    for (count, offset) in [(2, 0), (1, 1)] {
+        let changed = original.rewrite(&plan, &mut |node, ctx| {
+            if let Some(top) = node.downcast_ref::<TopN>() {
+                return Ok(Arc::new(TopN { count, offset, ..top.clone() }));
+            }
+            node.with_new_expressions(node.expressions(), ctx)
+        })?;
+        assert!(changed.has_rewritten_aggregates());
+        assert!(changed.rebuild(&plan, &mut |step| step.keep())?.has_rewritten_aggregates());
+    }
+    assert!(!original.has_rewritten_aggregates());
+    Ok(())
+}
