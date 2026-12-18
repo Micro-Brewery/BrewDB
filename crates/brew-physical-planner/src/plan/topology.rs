@@ -1,0 +1,189 @@
+//! Static pipeline boundaries for plans whose execution roles are known before binding.
+//! The validated tree supplies data edges. Only completion edges enter the pipeline DAG.
+
+use crate::{ExecutionCapabilities, InputOrder, PhysicalNodeId, PhysicalPlan};
+use brew_common::{Error, Result};
+use brew_logical_planner::{PipelineRef, ROOT};
+
+/// A data edge. Ports retain semantic order even when execution starts on the right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StageInput {
+    /// Position in the operator's inputs.
+    pub port: usize,
+    /// Physical occurrence providing the rows.
+    pub source: PhysicalNodeId,
+}
+
+/// The sink that prepares shared state before a binary operator probes it.
+#[derive(Debug, Clone, Copy)]
+pub struct BuildStage {
+    /// Held input.
+    pub input: StageInput,
+    /// Pipeline ending at this sink.
+    pub pipeline: PipelineRef,
+}
+
+/// Binding of one physical occurrence, including the optional build before its probe.
+/// A breaker has one state shared by its sink and the source reading its finalized output.
+#[derive(Debug, Clone, Copy)]
+pub struct ExecutionStage {
+    /// State owner. Its operator carries the logical origin and any fused predicate.
+    pub node: PhysicalNodeId,
+    /// Unary role, or the role of the probe for a binary operator.
+    pub capabilities: ExecutionCapabilities,
+    /// Unary or driving input. Absent for a leaf source.
+    pub input: Option<StageInput>,
+    /// Build state consumed by this probe.
+    pub build: Option<BuildStage>,
+    /// Pipeline running this operator (the sink for a breaker).
+    pub pipeline: PipelineRef,
+    /// Same pipeline for streams, dependent reader for breakers, none for a terminal sink.
+    pub output_pipeline: Option<PipelineRef>,
+    /// Optional TopN feedback destination. Never a completion dependency.
+    pub cutoff_scan: Option<PhysicalNodeId>,
+}
+
+/// Pure statement-local dependencies. No cursors, buffers or runtime counters.
+#[derive(Debug)]
+pub struct ExecutionTopology {
+    stages: Vec<ExecutionStage>,
+    waits: Vec<Vec<PipelineRef>>,
+}
+
+impl ExecutionTopology {
+    /// One entry per operator in physical storage order.
+    #[must_use]
+    pub fn stages(&self) -> &[ExecutionStage] {
+        &self.stages
+    }
+
+    /// Look up a binding in its original plan scope.
+    ///
+    /// # Errors
+    /// Reject an occurrence from another plan, including a rebuild.
+    pub fn stage(&self, node: PhysicalNodeId) -> Result<&ExecutionStage> {
+        self.stages
+            .get(node.index)
+            .filter(|s| s.node == node)
+            .ok_or_else(|| Error::internal("stage belongs to a different physical plan"))
+    }
+
+    /// Direct prerequisites in pipeline ID order, beginning with the root.
+    #[must_use]
+    pub fn dependencies(&self) -> &[Vec<PipelineRef>] {
+        &self.waits
+    }
+
+    // Only a fresh pipeline can be added as a prerequisite. Thus every edge points
+    // to a larger ID and every pipeline is reachable from ROOT.
+    fn prerequisite(&mut self, reader: PipelineRef) -> Result<PipelineRef> {
+        let id = PipelineRef::try_from(self.waits.len())
+            .map_err(|_| Error::internal("too many physical pipelines"))?;
+        self.waits.push(Vec::new());
+        self.waits[reader as usize].push(id);
+        Ok(id)
+    }
+}
+
+impl PhysicalPlan {
+    /// Describe fixed execution roles before opening resources. A plan with any dynamic,
+    /// hidden or separately scoped inputs returns None for whole-plan legacy admission.
+    ///
+    /// # Errors
+    /// Reject invalid execution capabilities, ports or terminal placement.
+    pub fn execution_topology(&self, allow_terminal: bool) -> Result<Option<ExecutionTopology>> {
+        let len = self.operators().len();
+        let mut graph = ExecutionTopology { stages: Vec::with_capacity(len), waits: vec![vec![]] };
+        // PhysicalPlan validates single consumption and child-before-parent order.
+        // Walking backwards assigns each output pipeline before visiting its producer.
+        let mut outputs = vec![ROOT; len];
+        for (at, op) in self.operators().iter().enumerate().rev() {
+            let node = self.node_id(at);
+            let operator = &op.node;
+            if operator.downcast_ref::<crate::Consistent>().is_some()
+                || operator.downcast_ref::<crate::CteScan>().is_some()
+                || operator.downcast_ref::<crate::Aggregate>().is_some()
+                || operator.downcast_ref::<crate::Explain>().is_some()
+                || operator.downcast_ref::<crate::DependentJoin>().is_some()
+            {
+                return Ok(None);
+            }
+            let input = |port| self.input_id(node, port).map(|source| StageInput { port, source });
+            let (capabilities, driving, held) = match operator.input_order() {
+                Some(order @ InputOrder::BuildProbe(_)) => {
+                    let probe = if operator.downcast_ref::<crate::CrossProduct>().is_some() {
+                        ExecutionCapabilities::STREAM
+                    } else if operator.downcast_ref::<crate::SetOp>().is_some() {
+                        ExecutionCapabilities::BREAKER
+                    } else {
+                        return Ok(None);
+                    };
+                    let [build, probe_port] = order.ports();
+                    (probe, Some(input(probe_port)?), Some(input(build)?))
+                }
+                Some(_) => return Ok(None),
+                None => {
+                    let kind = operator.execution_capabilities()?;
+                    kind.validate_inputs(
+                        operator.inputs().len(),
+                        allow_terminal && node == self.root_id(),
+                    )?;
+                    if matches!(
+                        kind,
+                        ExecutionCapabilities::STATIC | ExecutionCapabilities::PASS_THROUGH
+                    ) {
+                        return Ok(None);
+                    }
+                    (
+                        kind,
+                        (kind != ExecutionCapabilities::SOURCE).then(|| input(0)).transpose()?,
+                        None,
+                    )
+                }
+            };
+            let output = outputs[at];
+            let pipeline = if capabilities == ExecutionCapabilities::BREAKER {
+                graph.prerequisite(output)?
+            } else {
+                output
+            };
+            if let Some(edge) = driving {
+                outputs[edge.source.index] = pipeline;
+            }
+            let build = if let Some(edge) = held {
+                let pipeline = graph.prerequisite(pipeline)?;
+                outputs[edge.source.index] = pipeline;
+                Some(BuildStage { input: edge, pipeline })
+            } else {
+                None
+            };
+            graph.stages.push(ExecutionStage {
+                node,
+                capabilities,
+                input: driving,
+                build,
+                pipeline,
+                output_pipeline: (capabilities != ExecutionCapabilities::SINK).then_some(output),
+                cutoff_scan: operator
+                    .downcast_ref::<crate::TopN>()
+                    .and_then(|top| self.cutoff_scan(top.input)),
+            });
+        }
+        graph.stages.reverse();
+        Ok(Some(graph))
+    }
+
+    // Only a routing candidate. arm_physical still has to prove the key mapping.
+    fn cutoff_scan(&self, mut at: usize) -> Option<PhysicalNodeId> {
+        loop {
+            let op = &self.operators()[at].node;
+            if let Some(project) = op.downcast_ref::<crate::Project>() {
+                at = project.input;
+            } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
+                at = filter.input;
+            } else {
+                return op.downcast_ref::<crate::TableScan>().map(|_| self.node_id(at));
+            }
+        }
+    }
+}

@@ -5,6 +5,7 @@ pub(crate) mod operator;
 pub(crate) mod operator_context;
 pub(crate) mod properties;
 mod rewrite;
+pub mod topology;
 
 pub(crate) mod source;
 #[path = "plan.rs"]

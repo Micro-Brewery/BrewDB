@@ -24,6 +24,11 @@ fn repeated_origin_expands_and_contracts_without_reusing_ids() -> Result<()> {
         }
         Ok(out)
     })?;
+    let graph = expanded.execution_topology(false)?.unwrap();
+    assert_eq!(graph.dependencies(), &[vec![1], vec![2], vec![3], vec![]]);
+    assert_eq!(graph.stage(added[1])?.pipeline, 1);
+    assert_eq!(graph.stage(added[0])?.pipeline, 2);
+    assert!(graph.stage(sort).is_err());
     assert_eq!(expanded.nodes().len(), 5);
     assert_eq!(expanded.input_id(expanded.root_id(), 0)?, added[1]);
     assert_eq!(expanded.input_id(added[1], 0)?, added[0]);
@@ -41,6 +46,9 @@ fn repeated_origin_expands_and_contracts_without_reusing_ids() -> Result<()> {
         }
         step.keep()
     })?;
+    let rebuilt = restored.execution_topology(false)?.unwrap();
+    assert!(rebuilt.stage(added[1]).is_err());
+    assert_eq!(rebuilt.dependencies(), original.execution_topology(false)?.unwrap().dependencies());
     assert_eq!(restored.explain(), original.explain());
     assert_eq!(restored.root().node.inputs(), [1]);
     assert!(restored.operator(sort).is_err());
@@ -210,6 +218,7 @@ fn recursive_terms_do_not_reuse_outer_ids_or_silently_lose_rewrites() -> Result<
         "    CteScan c @0 #1 [x::INTEGER]"
     ))?;
     let original = plan_physical(&plan, plan.root())?;
+    assert!(original.execution_topology(false)?.is_none());
     let term = original.input_id(original.root_id(), 1)?;
     let round = plan_physical(&plan, original.operator(term)?.logical)?;
     assert!(round.operator(term).is_err());
