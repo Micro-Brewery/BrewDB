@@ -1,5 +1,5 @@
 # name: slt/cte.test
-# description: non-recursive CTEs inline through the existing subquery path
+# description: inline, materialized and recursive CTEs
 # group: [smoke]
 
 query I
@@ -39,3 +39,68 @@ query I
 WITH named_like_cte AS (SELECT 5 AS x) SELECT x FROM named_like_cte;
 ----
 5
+
+# NULL and equal rows collapse in the anchor and again when a cycle closes.
+query I
+WITH RECURSIVE t(n) AS (
+    VALUES (2), (NULL::INTEGER), (2), (NULL::INTEGER), (0)
+    UNION SELECT (n + 1) % 5 FROM t
+) SELECT n FROM t;
+----
+2
+NULL
+0
+3
+1
+4
+
+# The cap cuts through a round and preserves both copies of each earlier row.
+query I
+WITH RECURSIVE t(n) AS (
+    VALUES (1), (1)
+    UNION ALL SELECT n + 1 FROM t WHERE n < 6
+) SELECT n FROM t LIMIT 4 OFFSET 1;
+----
+1
+2
+2
+3
+
+query I
+WITH RECURSIVE t(n) AS (
+    SELECT 1 WHERE false
+    UNION ALL SELECT n + 1 FROM t
+) SELECT count(*) FROM t;
+----
+0
+
+# Each delta joins against the snapshot taken before this round starts.
+query II
+WITH RECURSIVE t(n) AS (
+    SELECT 1
+    UNION ALL SELECT d.n + 1 FROM t d, recurring.t r WHERE d.n < 4
+) SELECT n, count(*) FROM t GROUP BY n ORDER BY n;
+----
+1	1
+2	1
+3	2
+4	8
+
+# Both readers start at the first row again. The outer definition remains visible.
+query I
+WITH RECURSIVE step(k) AS MATERIALIZED (SELECT 1), t(n) AS (
+    SELECT 1
+    UNION SELECT a.n + k FROM t a, t b, step WHERE a.n = b.n AND a.n < 3
+) SELECT n FROM t;
+----
+1
+2
+3
+
+query III
+WITH RECURSIVE t(n, s) AS (
+    VALUES (0, repeat('a', 4096)), (0, repeat('a', 4096))
+    UNION SELECT n + 1, s || 'x' FROM t WHERE n < 8
+) SELECT count(*), min(length(s)), max(length(s)) FROM t;
+----
+9	4096	4104

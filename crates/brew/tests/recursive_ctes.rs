@@ -302,3 +302,23 @@ fn only_a_limit_that_reads_the_recursion_alone_bounds_it() {
         ["20", "19", "18"]
     );
 }
+
+#[test]
+fn a_recursive_query_releases_its_budget_on_error_and_can_run_again() {
+    let database = Database::new();
+    database.execute("SET threads = 1").unwrap();
+    for union in ["UNION ALL", "UNION"] {
+        let sql = format!(
+            "WITH RECURSIVE t(n, s) AS (SELECT 1, repeat('x', 4096) {union} \
+             SELECT n + 1, s FROM t WHERE n < 16) SELECT sum(length(s)) FROM t"
+        );
+        database.execute("SET memory_limit = '32KiB'").unwrap();
+        let before = database.memory().used();
+        let error = database.query(&sql).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(database.memory().used(), before);
+        database.execute("RESET memory_limit").unwrap();
+        assert_eq!(rows(&database, &sql), ["65536"]);
+        assert_eq!(database.memory().used(), before);
+    }
+}
