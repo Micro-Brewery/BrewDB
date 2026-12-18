@@ -192,6 +192,9 @@ pub(crate) struct Run {
     limit: usize,
     /// Empty while every group key in this run is valid.
     pub(crate) validity: Vec<bool>,
+    // Grouped DISTINCT moves its charge with this run. Mixed aggregates
+    // continue to account for their numeric and pair state together.
+    held: Option<Reservation>,
 }
 
 /// How long a run gets before a full one is deduplicated rather than grown.
@@ -338,6 +341,22 @@ impl Run {
 
     fn valid_at(&self, row: usize) -> bool {
         self.validity.is_empty() || self.validity[row]
+    }
+
+    /// Reconcile the retained capacity after scattering a batch. Compaction
+    /// can return whole chunks while other partitions are still growing.
+    pub(crate) fn charge(&mut self, memory: &Memory) -> Result<()> {
+        let bytes = width(self.footprint());
+        if bytes == 0 && self.held.is_none() {
+            return Ok(());
+        }
+        let held = self.held.get_or_insert_with(|| memory.reservation());
+        if bytes > held.bytes() {
+            held.grow(bytes - held.bytes())?;
+        } else if bytes < held.bytes() {
+            held.shrink(held.bytes() - bytes);
+        }
+        Ok(())
     }
 
     pub(crate) fn footprint(&self) -> usize {
