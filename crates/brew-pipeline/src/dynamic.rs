@@ -39,6 +39,10 @@ impl<S: Stream> GlobalOperatorState for S {
 }
 
 impl<S: Sink> GlobalSinkState for S {
+    fn ordered_root(&self) -> Option<&crate::RootSink> {
+        Sink::ordered_root(self)
+    }
+
     fn abort_state(&self, error: &brew_common::Error) {
         self.abort(error);
     }

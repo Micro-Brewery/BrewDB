@@ -82,6 +82,7 @@ pub(crate) fn instance(
 ) -> Result<()> {
     let mut chunk = Chunk::empty(&[]);
     let keeps = pipeline.sink().keeps_order();
+    let ordered = pipeline.ordered_errors();
 
     'morsels: while let Some(mut morsel) = taken(pipeline, stop) {
         // The rows held back from the morsel before, while the sink still counts them as its.
@@ -95,16 +96,27 @@ pub(crate) fn instance(
         pipeline.sink().at_state(&morsel, &mut locals.sink)?;
         loop {
             cancel.check()?;
-            if stop.asked() {
+            if stop.asked() || ordered.is_some_and(|root| root.past_failure(morsel.index())) {
                 break 'morsels;
             }
 
-            let progress = match pipeline.source().read(&mut morsel, &mut chunk)? {
-                Progress::Blocked(blocked) => return Err(parked(pipeline, blocked)),
-                progress => progress,
+            let result = pipeline.source().read(&mut morsel, &mut chunk).and_then(|progress| {
+                if let Progress::Blocked(blocked) = progress {
+                    return Err(parked(pipeline, blocked));
+                }
+                Ok((progress, through(pipeline, cancel, 0, &mut chunk, locals)?))
+            });
+            let (progress, pushed) = match result {
+                Ok(pair) => pair,
+                Err(error) => {
+                    return match ordered {
+                        Some(root) => root.fail_at(morsel.index(), error, cancel),
+                        None => Err(error),
+                    };
+                }
             };
 
-            if through(pipeline, cancel, 0, &mut chunk, locals)? == Progress::Done {
+            if pushed == Progress::Done {
                 stop.ask(locals.drain_from);
                 break 'morsels;
             }

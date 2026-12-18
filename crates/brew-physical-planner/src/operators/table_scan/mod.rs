@@ -396,6 +396,9 @@ pub struct ScanState<'a> {
 }
 
 impl brew_pipeline::GlobalSourceState for ScanState<'_> {
+    fn ordered_morsels(&self) -> bool {
+        self.cursor.ordered_morsels()
+    }
     fn morsel(&self) -> Option<brew_pipeline::Morsel> {
         self.cursor.morsel()
     }

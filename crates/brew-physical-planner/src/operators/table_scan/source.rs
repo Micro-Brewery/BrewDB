@@ -3169,6 +3169,15 @@ fn best_first(
 }
 
 impl ScanCursor for ColumnarScanCursor<'_> {
+    fn ordered_morsels(&self) -> bool {
+        // A cutoff can put the most promising runs first. A pushed predicate
+        // can itself have effects or remove rows needed for prefix recovery.
+        self.cutoff.is_none()
+            && self.pushed.is_none()
+            && self.sideways.is_none()
+            && self.also.is_empty()
+    }
+
     fn morsel(&self) -> Option<Morsel> {
         let Some(spread) = self.spread.get() else {
             return self.chunks.take();

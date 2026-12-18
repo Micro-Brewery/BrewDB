@@ -98,7 +98,18 @@ impl<'a> Pipeline<'a> {
     /// sixteen times, since the rows have to go through the limit on the thread that read them.
     #[must_use]
     pub fn parallel(&self) -> bool {
-        self.streams.iter().all(|stream| stream.parallel()) && self.sink.parallel()
+        self.sink.parallel()
+            && (self.streams.iter().all(|stream| stream.parallel())
+                || self.ordered_errors().is_some())
+    }
+
+    pub(crate) fn ordered_errors(&self) -> Option<&crate::RootSink> {
+        let [stream] = self.streams.as_slice() else { return None };
+        if stream.parallel_with_ordered_errors() && self.source.ordered_morsels() {
+            self.sink.ordered_root()
+        } else {
+            None
+        }
     }
 
     /// How many instances of this pipeline to run, given the most that may run at once.
