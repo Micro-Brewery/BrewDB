@@ -34,8 +34,9 @@ fn writers_publish_in_finish_order_and_only_advance_nonempty_batches() -> Result
     assert_eq!(table.revision(), 2);
     let rows = table.inner().read().unwrap().read(0, &[0])?;
     assert_eq!(rows.len(), 5);
+    let column = rows.column(0)?;
     for (row, value) in (1..=5).enumerate() {
-        assert_eq!(rows.value_at(row, 0), Value::BigInt(value));
+        assert_eq!(column.signed_at(row), Some(value));
     }
     assert_eq!(old.len(), 2);
     assert_eq!(old.read(0, &[0])?.len(), 2);

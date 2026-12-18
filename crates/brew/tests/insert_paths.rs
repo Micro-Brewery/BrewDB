@@ -125,8 +125,8 @@ fn registered_memory_storage_only_publishes_complete_inserts_and_flushes() -> br
     let list = |element| Value::List { element: LogicalType::Integer, values: vec![element] };
     let before = db.memory().used();
     let mut app = db.appender("dst")?;
-    for _ in 0..VECTOR_SIZE {
-        app.append_row([list(Value::Integer(1))])?;
+    for row in std::iter::repeat_n([list(Value::Integer(1))], VECTOR_SIZE) {
+        app.append_row(row)?;
     }
     app.append_row([list(Value::Varchar("bad".into()))])?;
     assert!(db.memory().used() > before);
@@ -137,8 +137,8 @@ fn registered_memory_storage_only_publishes_complete_inserts_and_flushes() -> br
     assert_eq!(table.revision(), 1);
 
     let mut app = db.appender("dst")?;
-    for _ in 0..=VECTOR_SIZE {
-        app.append_row([list(Value::Integer(2))])?;
+    for row in std::iter::repeat_n([list(Value::Integer(2))], VECTOR_SIZE + 1) {
+        app.append_row(row)?;
     }
     app.close()?;
     assert_eq!(db.memory().used(), before);
