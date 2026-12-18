@@ -3,9 +3,30 @@
 
 use super::*;
 use brew_physical_planner::{
-    ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan,
-    PrepareContext,
+    Aggregate, ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor,
+    PhysicalPlan, PrepareContext,
 };
+
+/// A grouped aggregate may evaluate whole columns before excluding dropped rows.
+/// Volatile expressions must see only retained rows, even if a different expression
+/// fails and AggregateSink::read retries after settling the selection.
+fn can_mark_input(plan: &Plan, physical: &PhysicalPlan, aggregate: &Aggregate) -> Result<bool> {
+    let (groups, calls) = aggregate.effective_expressions()?;
+    let input = &physical.operators()[aggregate.input].node;
+    let is_filter = input.downcast_ref::<brew_physical_planner::Filter>().is_some()
+        || input
+            .downcast_ref::<brew_physical_planner::TableScan>()
+            .is_some_and(|scan| scan.predicate.is_some());
+    Ok(is_filter
+        && !groups.is_empty()
+        && calls
+            .iter()
+            .all(|&root| plan.expr_as::<AggregateExpr>(root).is_some_and(|call| !call.distinct))
+        && !groups
+            .iter()
+            .chain(calls)
+            .any(|&root| brew_logical_planner::optimizer::volatile(plan, root)))
+}
 
 /// A terminal operator already owns its consumer. Only an open segment needs a root.
 pub(super) enum PreparedRoot<'a> {
@@ -140,7 +161,7 @@ impl<'a> Building<'a, '_> {
         let outer = std::mem::replace(&mut self.join_dependencies, dependencies);
         let segment = if terminal {
             let PreparedExecution { below, role: state, counters } =
-                self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK)?;
+                self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK, false)?;
             let sink = state.sink.ok_or_else(|| Error::internal("missing terminal sink"))?;
             let below = below.ok_or_else(|| Error::internal("missing terminal input"))?;
             self.close(
@@ -162,6 +183,17 @@ impl<'a> Building<'a, '_> {
     }
 
     fn lower_physical_node(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
+        self.lower_with_marking(physical, at, false)
+    }
+
+    /// Permission belongs to this single physical output edge. Recursive calls
+    /// start with settled input requirements, even for the same logical origin.
+    fn lower_with_marking(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        marking: bool,
+    ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
         let (id, pipeline) = self.position(at, reference);
@@ -192,12 +224,19 @@ impl<'a> Building<'a, '_> {
             reference: NodeRef,
             id: u32,
             pipeline: u32,
+            marking: bool,
             out: Option<Result<Segment<'a>>>,
+        }
+
+        impl<'a> LowerVisitor<'_, 'a, '_> {
+            fn lower_executable(&mut self) -> Result<Segment<'a>> {
+                self.builder.lower_executable_operator(self.physical, self.at, self.marking)
+            }
         }
 
         impl<'a> PhysicalOperatorVisitor for LowerVisitor<'_, 'a, '_> {
             fn visit_dummy(&mut self, _: &brew_physical_planner::Dummy) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_explain(&mut self, explain_op: &brew_physical_planner::Explain) {
@@ -268,7 +307,6 @@ impl<'a> Building<'a, '_> {
                             above: Vec::new(),
                             armed: Vec::new(),
                             cutoff: None,
-                            marking: None,
                             held: Vec::new(),
                         };
                         let below = child.lower_physical_node(self.physical, explain_op.input)?;
@@ -308,15 +346,15 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_values(&mut self, _: &brew_physical_planner::Values) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_lateral_function(&mut self, _: &brew_physical_planner::LateralFunction) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_fetch(&mut self, _: &brew_physical_planner::Fetch) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_filter(&mut self, filter_op: &brew_physical_planner::Filter) {
@@ -356,7 +394,7 @@ impl<'a> Building<'a, '_> {
                         inputs: &[&schema],
                         seams: self.builder.seams,
                         session: self.builder.session,
-                        marking: self.builder.marking == Some(self.reference),
+                        marking: self.marking,
                     };
                     let role = operator.node.clone().create_state(&context)?;
                     let OperatorStates { stream: Some(stream), .. } = role else {
@@ -368,39 +406,39 @@ impl<'a> Building<'a, '_> {
                 })());
             }
 
-            fn visit_aggregate(&mut self, _: &brew_physical_planner::Aggregate) {
+            fn visit_aggregate(&mut self, _: &Aggregate) {
                 self.out = Some(self.builder.lower_physical_aggregate(self.physical, self.at));
             }
 
             fn visit_grouping_sets(&mut self, _: &brew_physical_planner::GroupingSets) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_insert(&mut self, _: &brew_physical_planner::Insert) {
                 self.out = Some(Err(Error::internal("Insert cannot be an input relation")));
             }
             fn visit_limit(&mut self, _: &brew_physical_planner::Limit) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_limit_ties(&mut self, _: &brew_physical_planner::LimitTies) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_limit_percent(&mut self, _: &brew_physical_planner::LimitPercent) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_sort(&mut self, _: &brew_physical_planner::Sort) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_distinct(&mut self, _: &brew_physical_planner::Distinct) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_link_join(&mut self, link_op: &brew_physical_planner::LinkJoin) {
@@ -427,7 +465,7 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_window(&mut self, _: &brew_physical_planner::Window) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_materialized_cte(&mut self, mat_op: &brew_physical_planner::MaterializedCte) {
@@ -475,28 +513,35 @@ impl<'a> Building<'a, '_> {
                         .rev()
                         .find(|held| held.cte == cte_op.cte)
                         .and_then(|held| held.filling);
-                    let mut segment =
-                        self.builder.lower_executable_operator(self.physical, self.at)?;
+                    let mut segment = self.lower_executable()?;
                     segment.after.extend(filling);
                     Ok(segment)
                 })());
             }
 
             fn visit_table_scan(&mut self, _: &brew_physical_planner::TableScan) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_project(&mut self, _: &brew_physical_planner::Project) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_extension(&mut self, _: &dyn PhysicalOperator) {
-                self.out = Some(self.builder.lower_executable_operator(self.physical, self.at));
+                self.out = Some(self.lower_executable());
             }
         }
 
-        let mut visitor =
-            LowerVisitor { builder: self, physical, at, reference, id, pipeline, out: None };
+        let mut visitor = LowerVisitor {
+            builder: self,
+            physical,
+            at,
+            reference,
+            id,
+            pipeline,
+            marking,
+            out: None,
+        };
         operator.node.accept(&mut visitor);
         visitor.out.expect("PhysicalOperatorVisitor sets out")
     }
@@ -505,6 +550,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
+        marking: bool,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -513,7 +559,7 @@ impl<'a> Building<'a, '_> {
             None => operator.node.execution_capabilities()?,
         };
         let PreparedExecution { below, role, counters } =
-            self.prepare_execution(physical, at, kind)?;
+            self.prepare_execution(physical, at, kind, marking)?;
         let (_, pipeline) = self.position(at, reference);
         match (kind, role, below) {
             (ExecutionCapabilities::BREAKER, state, Some(below)) => {
@@ -593,6 +639,7 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         at: usize,
         kind: ExecutionCapabilities,
+        marking: bool,
     ) -> Result<PreparedExecution<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
@@ -632,7 +679,7 @@ impl<'a> Building<'a, '_> {
             inputs: input.as_slice(),
             seams: self.seams,
             session: self.session,
-            marking: self.marking == Some(reference),
+            marking,
         };
         let role = match table_scan::try_prepare(self, operator, at, &context, counters.clone())? {
             Some(state) => state,
@@ -885,7 +932,7 @@ impl<'a> Building<'a, '_> {
         let (occurrence, operator) =
             physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical aggregate"))?;
         let reference = operator.logical;
-        let Some(agg_op) = operator.node.downcast_ref::<brew_physical_planner::Aggregate>() else {
+        let Some(agg_op) = operator.node.downcast_ref::<Aggregate>() else {
             return Err(Error::internal("an aggregate was built from a node that is not one"));
         };
         let child = &physical.operators()[agg_op.input];
@@ -909,11 +956,8 @@ impl<'a> Building<'a, '_> {
             }
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
-        let (groups, calls) = agg_op.effective_expressions()?;
-        self.marking = marks_through(self.plan, input, groups, calls).then_some(input);
-        let below = self.lower_physical_node(physical, agg_op.input);
-        self.marking = None;
-        let below = below?;
+        let marking = can_mark_input(self.plan, physical, agg_op)?;
+        let below = self.lower_with_marking(physical, agg_op.input, marking)?;
         let schema = agg_op.output.clone();
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
@@ -1077,6 +1121,80 @@ mod tests {
 
     pub(super) fn record_prepared_plan(root: NodeRef) {
         PREPARED_PLANS.with_borrow_mut(|roots| roots.push(root));
+    }
+
+    #[test]
+    fn marking_follows_the_physical_filter_and_rewritten_aggregate_roots() -> Result<()> {
+        use brew_expr::{CompareExpr, CompareOp, FunctionExpr};
+        use brew_physical_planner::{Filter, Project, plan_physical};
+
+        let mut plan = Plan::parse(concat!(
+            "Aggregate #2 groups=[#1.0::BIGINT] aggregates=[min(#1.0::BIGINT)::BIGINT]\n",
+            "  Filter (#1.0::BIGINT > 1::BIGINT)::BOOLEAN\n",
+            "    Project #1 [#0.0::BIGINT AS x]\n",
+            "      TableScan memory.main.t AS t #0 [x::BIGINT]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        let filter_id = original.input_id(original.root_id(), 0)?;
+        let filter = original.operator(filter_id)?;
+        let project = original.operator(original.input_id(filter_id, 0)?)?;
+        // Re-emit the filter at the projection and bypass the original filter.
+        let moved = original.rebuild(&plan, &mut |step| {
+            if step.original().node.downcast_ref::<Project>().is_some() {
+                let input = step.keep()?;
+                step.push(filter.node.as_ref(), &[input])
+            } else if step.original().node.downcast_ref::<Filter>().is_some() {
+                Ok(step.inputs()[0])
+            } else {
+                step.keep()
+            }
+        })?;
+        // Conversely, a projection with the old filter's origin cannot mark.
+        let projected = original.rebuild(&plan, &mut |step| {
+            if step.original().node.downcast_ref::<Project>().is_some() {
+                Ok(step.inputs()[0])
+            } else if step.id() == filter_id {
+                step.push(project.node.as_ref(), &[step.inputs()[0]])
+            } else {
+                step.keep()
+            }
+        })?;
+        let roots = original.root().node.expressions();
+        let min = *plan.expr_as::<AggregateExpr>(roots[1]).unwrap();
+        let name = plan.intern("nextval");
+        let sequence = plan.add_constant(Value::Varchar("seq".into()));
+        let args = plan.add_expr_list(&[sequence]);
+        let next = plan.add_expression(FunctionExpr { name, args }, LogicalType::BigInt);
+        let args = plan.add_expr_list(&[next]);
+        let test = plan.add_expression(
+            CompareExpr { op: CompareOp::Greater, left: next, right: roots[0] },
+            LogicalType::Boolean,
+        );
+        let argument = plan.add_expression(AggregateExpr { args, ..min }, LogicalType::BigInt);
+        let filtered =
+            plan.add_expression(AggregateExpr { filter: Some(test), ..min }, LogicalType::BigInt);
+        let distinct =
+            plan.add_expression(AggregateExpr { distinct: true, ..min }, LogicalType::BigInt);
+        let marking = |physical: &PhysicalPlan| {
+            let aggregate = physical.root().node.downcast_ref::<Aggregate>().unwrap();
+            can_mark_input(&plan, physical, aggregate)
+        };
+        assert!(marking(&moved)?);
+        assert!(!marking(&projected)?);
+        for replacement in
+            [[next, roots[1]], [roots[0], argument], [roots[0], filtered], [roots[0], distinct]]
+        {
+            let rewritten = moved.rebuild(&plan, &mut |step| {
+                if step.id() == moved.root_id() {
+                    step.with_new_expressions(&replacement)
+                } else {
+                    step.keep()
+                }
+            })?;
+            assert!(!marking(&rewritten)?);
+        }
+        assert!(marking(&original)?);
+        Ok(())
     }
 
     #[test]
@@ -1841,7 +1959,6 @@ mod tests {
                 above: vec![],
                 armed: vec![],
                 cutoff: None,
-                marking: None,
                 held: vec![],
             };
             let segment = match building.prepare_plan(physical, true)? {

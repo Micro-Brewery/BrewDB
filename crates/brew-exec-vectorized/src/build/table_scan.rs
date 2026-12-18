@@ -28,7 +28,7 @@ pub(super) fn try_prepare<'a>(
             .as_ref()
             .map_or_else(|| std::mem::take(&mut building.needles), |p| p.bounds.needles.clone()),
         preserve_columns: building.join_dependencies[at].preserve_columns(),
-        marks: pushed.as_ref().is_some_and(|p| building.marking == Some(p.logical)),
+        marks: context.marking,
         pushed,
         sideways: building.sideways.take(),
         also: std::mem::take(&mut building.above),

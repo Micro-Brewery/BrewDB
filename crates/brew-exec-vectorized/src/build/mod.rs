@@ -556,7 +556,6 @@ fn build_from<'a>(
         above: handoffs.collect(),
         armed: Vec::new(),
         cutoff,
-        marking: None,
         held,
     };
     let segment = match building.prepare_root(top, sink.is_none(), mode)? {
@@ -775,10 +774,6 @@ struct Building<'a, 'b> {
     /// of somebody else's file rather than by part of ours, so there is nothing down there for a
     /// cutoff to be measured against yet. See [`brew_physical_planner::operators::top_n::cutoff`].
     cutoff: Option<Arc<Cutoff>>,
-    /// The filter directly under an aggregate that reads a marked chunk, for the filter arm to tell
-    /// the scan or the filter operator to mark the rows it keeps rather than cut them. See
-    /// [`marks_through`].
-    marking: Option<NodeRef>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
 }
@@ -1324,29 +1319,6 @@ fn listing(
 fn filters(plan: &Plan, node: NodeRef) -> bool {
     plan.node(node).downcast_ref::<logical::Filter>().is_some()
         || plan.node(node).inputs().any(|child| filters(plan, child))
-}
-
-/// Whether the filter under an aggregate can mark the rows it keeps rather than cut them out.
-///
-/// The aggregate then reads its keys at the kept rows alone and its arguments over the whole chunk,
-/// and counts a dropped row into no group. That is sound only where reading an argument at a row
-/// the filter dropped changes nothing, so every key and argument has to be free of calls like
-/// `nextval` whose answer is not decided by their arguments. An argument that raises at a dropped
-/// row is read again at the kept rows alone, see `Aggregate::read`. A `DISTINCT` call and an
-/// aggregate with no groups read their rows through paths of their own and are left as they were.
-fn marks_through(plan: &Plan, input: NodeRef, keys: &[ExprRef], calls: &[ExprRef]) -> bool {
-    if !{ (plan.node(input)).is::<logical::Filter>() } {
-        return false;
-    }
-    let plain = calls
-        .iter()
-        .all(|&call| plan.expr_as::<AggregateExpr>(call).is_some_and(|agg| !agg.distinct));
-    !keys.is_empty()
-        && plain
-        && !keys
-            .iter()
-            .chain(calls)
-            .any(|&expr| brew_logical_planner::optimizer::volatile(plan, expr))
 }
 
 #[cfg(test)]
