@@ -70,6 +70,17 @@ impl ScalarFunctionFactory for PgDefinition {
     }
 }
 impl ScalarFunction for PgFunction {
+    fn supports_read_ahead(&self, inputs: &[&LogicalType], returns: &LogicalType) -> bool {
+        use LogicalType::{BigInt, Varchar};
+        // pg_unicode uses pinned tables. The executor requires the collation
+        // OID to be a non-null constant and checks the registered properties.
+        self.source == "upper"
+            && self.strict
+            && inputs == [&Varchar, &BigInt]
+            && self.returns == Varchar
+            && *returns == Varchar
+    }
+
     fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
         let args = call.arguments;
         let rows = call.rows;
