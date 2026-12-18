@@ -65,6 +65,20 @@ impl ScalarFunctionFactory for Factory {
     }
 }
 impl ScalarFunction for Scalar {
+    fn supports_read_ahead(&self, inputs: &[&LogicalType], returns: &LogicalType) -> bool {
+        use LogicalType::{BigInt, Integer, SmallInt};
+        // pg_math uses checked_abs. The minimum value still raises 22003
+        // when this batch reaches the front of an ordered stream.
+        self.returns == *returns
+            && inputs == [returns]
+            && matches!(
+                (self.name.as_ref(), returns),
+                ("__brew_pgproc_int2abs", SmallInt)
+                    | ("__brew_pgproc_int4abs", Integer)
+                    | ("__brew_pgproc_int8abs", BigInt)
+            )
+    }
+
     fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
         let brew_expr::function::ScalarFunctionArgs { arguments, rows, written, .. } = call;
         crate::scalar::execution::call(&self.name, arguments, &self.returns, rows, written)

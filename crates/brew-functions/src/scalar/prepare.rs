@@ -137,7 +137,15 @@ impl brew_expr::function::ScalarFunction for Recipe {
         inputs: &[&brew_common::LogicalType],
         returns: &brew_common::LogicalType,
     ) -> bool {
-        use brew_common::LogicalType::{BigInt, Varchar};
+        use brew_common::LogicalType::{BigInt, Integer, SmallInt, Varchar};
+        // PostgreSQL integer narrowing goes through postgres_number, not
+        // the ordinary cast step. Its range check depends only on this row.
+        if self.name() == "__brew_pg_number" {
+            return matches!(
+                (inputs, returns),
+                ([BigInt], Integer | SmallInt) | ([Integer], SmallInt)
+            );
+        }
         // Hoisting validated the exact literal pattern, flags and collation.
         // ReplaceAt has additional per-row start and occurrence checks.
         self.name() == pg_regexp::Function::Replace.kernel()
