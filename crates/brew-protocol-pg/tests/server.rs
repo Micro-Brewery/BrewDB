@@ -4735,7 +4735,9 @@ fn counted(messages: &[Message]) -> (String, usize, Option<Vec<Option<Vec<u8>>>>
 #[test]
 fn a_large_result_goes_out_while_the_query_runs() {
     let dirs = Dirs::new("stream");
-    let server = start(dirs.config()).unwrap();
+    let mut config = dirs.config();
+    config.global = config.global.with_setting("threads", 4);
+    let server = start(config).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table big as select i, 'row ' || i as t from range(0, 200000) r(i)");
@@ -4753,8 +4755,9 @@ fn a_large_result_goes_out_while_the_query_runs() {
 
     // The rows before an error go out before it, as in PostgreSQL.
     let messages = client.query("select i, 10 / (i - 199990) from big");
-    let (shape, rows, _) = counted(&messages);
+    let (shape, rows, last_row) = counted(&messages);
     assert_eq!((shape.as_str(), rows), ("TEZ", 199_990));
+    assert_eq!(last_row.unwrap()[0].as_deref(), Some(b"199989".as_slice()));
     assert_eq!(messages[messages.len() - 2].field(b'C').as_deref(), Some("22012"));
 
     // A query of more than one statement.
@@ -4787,8 +4790,11 @@ fn a_large_result_goes_out_while_the_query_runs() {
     client.bind("", "", &[], &[]);
     client.describe(Target::Portal, "");
     client.execute("", 0);
-    let (shape, rows, _) = counted(&client.sync());
+    let messages = client.sync();
+    let (shape, rows, last_row) = counted(&messages);
     assert_eq!((shape.as_str(), rows), ("12TEZ", 199_990));
+    assert_eq!(last_row.unwrap()[0].as_deref(), Some(b"199989".as_slice()));
+    assert_eq!(messages[messages.len() - 2].field(b'C').as_deref(), Some("22012"));
 
     assert_eq!(tags(&client.query("select 1")), "TDCZ");
     server.stop().unwrap();

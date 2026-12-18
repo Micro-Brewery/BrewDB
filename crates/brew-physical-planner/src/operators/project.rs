@@ -3,7 +3,7 @@
 use crate::plan::validation::single_input;
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExprRef};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef};
 use std::sync::Arc;
 
 /// A selected projection; expressions and logical output identities retain their original owners.
@@ -136,11 +136,10 @@ impl Project {
         context: &crate::PrepareContext<'_, '_>,
         exprs: ExpressionExecutor,
     ) -> Arc<ProjectState> {
-        let state = ProjectState {
-            operator: self,
-            exprs: exprs.in_session(context.session),
-            before: context.session.postgres().is_some(),
-        };
+        let before = context.session.postgres().is_some()
+            && self.exprs.iter().any(|&expr| context.plan.bound_expr(expr).can_throw());
+        let state =
+            ProjectState { operator: self, exprs: exprs.in_session(context.session), before };
         Arc::new(state)
     }
 }
@@ -226,7 +225,9 @@ impl brew_pipeline::GlobalOperatorState for ProjectState {
         brew_pipeline::OperatorState::new(self.operator.create_local_state(self))
     }
     fn parallel(&self) -> bool {
-        true
+        // A later morsel's error would abort workers still producing the PostgreSQL
+        // result prefix. Finish earlier morsels before evaluating a fallible projection.
+        !self.before
     }
     fn prepare_once(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
         Ok(())
