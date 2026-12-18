@@ -237,6 +237,9 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             Out::Aggregate(g) if matches!(p.source, Source::Scan { .. }) => {
                 (true, merge::folds(g)?, merge::sets(g))
             }
+            // Even a serial input closes the groups at chunk boundaries in
+            // finish(). Without folds their accumulators stay empty.
+            Out::Aggregate(g) if g.runs.is_some() => (false, merge::folds(g)?, Vec::new()),
             // The rows of a result come from many workers, and are put back in the order of the
             // morsels unless only a sort reads them. A worker's runtime has no join tables, so a
             // body that probes one stays on one worker.

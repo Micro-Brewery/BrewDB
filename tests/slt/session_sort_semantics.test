@@ -146,6 +146,17 @@ SELECT x FROM sort_defaults ORDER BY x DESC NULLS LAST;
 1
 NULL
 
+# Both direction and null placement affect the rows reaching the aggregate.
+
+query II
+SELECT x, min(v) FROM (
+    SELECT x, v FROM (VALUES (1, 10), (2, 20), (3, 30), (NULL, 40)) AS t(x, v)
+    ORDER BY x DESC NULLS LAST LIMIT 2
+) AS ranked GROUP BY x ORDER BY x ASC;
+----
+2	20
+3	30
+
 statement ok
 RESET default_order;
 

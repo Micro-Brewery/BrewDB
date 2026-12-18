@@ -8,6 +8,24 @@ use brew_common::{Error, Result};
 use brew_expr::{ExprAccess, ExprRef};
 use std::sync::Arc;
 
+// Direction and null placement live outside the expression roots. A new order
+// can even change which rows reach an aggregate through a limit.
+fn sort_options_changed(
+    source: &dyn ExprAccess,
+    before: &dyn PhysicalOperator,
+    after: &dyn PhysicalOperator,
+) -> bool {
+    let keys = |node: &dyn PhysicalOperator| {
+        node.downcast_ref::<crate::Sort>()
+            .map(|sort| sort.keys)
+            .or_else(|| node.downcast_ref::<crate::TopN>().map(|top| top.keys))
+    };
+    let Some(old) = keys(before) else { return false };
+    let Some(new) = keys(after) else { return true };
+    let options = |keys| source.sort_key_list(keys).iter().map(|k| (k.descending, k.nulls_first));
+    old != new && options(old).ne(options(new))
+}
+
 /// The replacement of one original occurrence. Every emitted operator retains
 /// that occurrence's logical origin. Only mapped inputs and earlier emissions
 /// of this step may be used as dependencies.
@@ -213,6 +231,7 @@ impl<'a> PhysicalRewrite<'a> {
         self.changed |= inserted
             || node.as_ref().type_id() != template.type_id()
             || node.expressions() != template.expressions()
+            || sort_options_changed(self.expressions.source()?, template, node.as_ref())
             || node.schema() != template.schema()
             || node.properties() != template.properties()
             || node.fused_predicate() != template.fused_predicate();
