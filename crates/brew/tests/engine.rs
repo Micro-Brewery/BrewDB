@@ -399,3 +399,39 @@ fn switching_tiers_at_every_morsel_answers_what_one_tier_answers() {
     assert!(error.to_string().contains("every:<n>"), "{error}");
     assert_eq!(database.refusals(), Vec::<String>::new());
 }
+
+#[test]
+fn compiled_top_n_budget_failure_does_not_replay_on_the_vectorized_engine() {
+    let db = Database::new();
+    db.execute("SET threads = 1").unwrap();
+    db.execute("CREATE TABLE tied AS SELECT CAST(i % 2 AS INTEGER) AS k FROM range(40000) t(i)")
+        .unwrap();
+    // Thousands of ties survive the compiled scan's first-key cutoff. A replay
+    // on the vectorized heap would succeed under the same limit.
+    let sql = "SELECT k FROM tied ORDER BY k DESC LIMIT 17 OFFSET 4";
+    db.execute("SET memory_limit = '32KiB'").unwrap();
+    db.execute("SET engine = 'vectorized'").unwrap();
+    let expected = rows(&db, sql);
+    assert_eq!(expected, vec![vec![Value::Integer(1)]; 17]);
+    db.execute("SET engine = 'compiled'").unwrap();
+    let error = db.query(sql).unwrap_err();
+    eprintln!("compiled TopN error={error} peak={}", db.memory().peak());
+    assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+    assert_eq!(db.memory().used(), 0);
+
+    db.execute("RESET memory_limit").unwrap();
+    for _ in 0..2 {
+        let result = db.query(sql).unwrap();
+        assert_eq!(result.rows().collect::<Vec<_>>(), expected);
+        let code = &result.metrics().unwrap().codegen;
+        eprintln!("compiled TopN {code:?} peak={}", db.memory().peak());
+        assert!(code.functions > 0);
+        if cfg!(target_arch = "x86_64") {
+            assert!(code.native > 0, "{code:?}");
+        }
+        assert!(db.memory().peak() > 32 * 1024);
+        drop(result);
+        assert_eq!(db.memory().used(), 0);
+    }
+    assert!(db.refusals().is_empty());
+}

@@ -106,3 +106,34 @@ ORDER BY a.v;
 1	1	1
 3	2	6
 3	2	6
+
+# The result fits, but the row positions and sort keys together exceed the budget.
+statement ok
+CREATE TABLE sort_input AS SELECT CAST(i AS INTEGER) AS k FROM range(8192) t(i);
+
+statement ok
+SET memory_limit = '128KiB';
+
+statement error
+SELECT k FROM sort_input ORDER BY k DESC;
+----
+could not allocate
+
+statement ok
+RESET memory_limit;
+
+query I
+SELECT v FROM readings ORDER BY v DESC NULLS FIRST LIMIT 3 OFFSET 1;
+----
+3
+3
+2
+
+query I
+SELECT v FROM readings ORDER BY v ASC NULLS LAST LIMIT 2 OFFSET 4;
+----
+NULL
+
+query I
+SELECT v FROM readings ORDER BY v LIMIT 2 OFFSET 5;
+----

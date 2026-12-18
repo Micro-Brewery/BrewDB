@@ -29,6 +29,7 @@ struct Record {
     combines: usize,
     finishes: usize,
     peak_rows: usize,
+    held_at_delivery: u64,
     digest: u64,
     rows: Vec<Vec<Value>>,
 }
@@ -37,6 +38,7 @@ struct Record {
 struct Consumer {
     action: Action,
     cancel: Cancel,
+    memory: Memory,
     record: Mutex<Record>,
 }
 
@@ -70,6 +72,7 @@ impl Sink for Consumer {
         }
         let mut seen = self.record.lock().unwrap();
         seen.calls += 1;
+        seen.held_at_delivery = self.memory.used();
         if self.action == Action::Block && seen.calls == 1 {
             return Ok(Progress::Blocked(Blocked::Downstream(BufferId(15))));
         }
@@ -112,13 +115,28 @@ fn execute(
     action: Action,
     threads: usize,
 ) -> (Record, Result<()>) {
+    execute_with_memory(db, text, compiled, action, threads, Memory::unlimited())
+}
+
+fn execute_with_memory(
+    db: &DatabaseState,
+    text: &str,
+    compiled: bool,
+    action: Action,
+    threads: usize,
+    memory: Memory,
+) -> (Record, Result<()>) {
     let plan = Plan::parse(text).expect("a valid plan");
     let cancel = Cancel::new();
-    let memory = Memory::unlimited();
     let pool = Pool::new(threads);
     let seams = Settings::new();
     let session = Session::new();
-    let consumer = Arc::new(Consumer { action, cancel: cancel.clone(), record: Mutex::default() });
+    let consumer = Arc::new(Consumer {
+        action,
+        memory: memory.clone(),
+        cancel: cancel.clone(),
+        record: Mutex::default(),
+    });
     let result = if compiled {
         let host = brew_physical_planner::scan_driver(&plan, &db);
         let query = brew_engine::compile_plan(&plan, Some(&host), &cancel, Options::default())
@@ -154,10 +172,11 @@ fn execute(
     assert_eq!(memory.used(), 0);
     assert_eq!(seen.preparations, 1);
     eprintln!(
-        "compiled={compiled} threads={threads} action={action:?} batches={} peak_batch={} peak_memory={} rows={}",
+        "compiled={compiled} threads={threads} action={action:?} batches={} peak_batch={} peak_memory={} held_at_delivery={} rows={}",
         seen.batches,
         seen.peak_rows,
         memory.peak(),
+        seen.held_at_delivery,
         seen.rows.len()
     );
     (seen, result)
@@ -348,4 +367,79 @@ fn compiled_admission_refuses_external_scans_before_execution() {
     let refusal = compile_physical(&physical, &plan, None, &Cancel::new(), Options::default())
         .expect_err("an external scanner requires vectorized execution");
     assert_eq!(refusal.what, "Scan");
+}
+
+#[test]
+fn compiled_sort_releases_scratch_on_delivery_errors() {
+    let db = catalog();
+    let text = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}");
+    // Position, validity, signed key and permutation, in allocation order.
+    for (before, bytes_per_row) in [(0, 8), (8, 9), (9, 25), (25, 29)] {
+        let memory = Memory::with_limit(40_000 * bytes_per_row - 1);
+        let (seen, result) =
+            execute_with_memory(&db, &text, true, Action::Consume, 1, memory.clone());
+        assert_eq!(memory.peak(), 40_000 * before);
+        assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+        assert_eq!((seen.calls, seen.finishes), (0, 0));
+    }
+    let memory = Memory::unlimited();
+    for action in [Action::Fail(2), Action::Cancel, Action::Consume] {
+        memory.forget_peak();
+        let (seen, result) = execute_with_memory(&db, &text, true, action, 1, memory.clone());
+        // Only the position and permutation remain live when the consumer runs.
+        assert_eq!(memory.peak(), 40_000 * 29);
+        assert_eq!(seen.held_at_delivery, 40_000 * 12);
+        match action {
+            Action::Fail(2) => {
+                assert!(result.unwrap_err().message().contains("delivery failure"));
+                assert_eq!((seen.calls, seen.batches, seen.finishes), (2, 1, 0));
+            }
+            Action::Cancel => {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::Interrupt);
+                assert_eq!((seen.calls, seen.finishes), (1, 0));
+            }
+            _ => {
+                result.unwrap();
+                assert_eq!(seen.rows.len(), 40_000);
+                for (i, row) in seen.rows.iter().enumerate() {
+                    assert_eq!(row, &[Value::Integer(39_999 - i as i32)]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn compiled_top_n_slices_equal_keys_in_input_order() {
+    let db = catalog();
+    let input = "Values #0 [k::INTEGER, id::INTEGER] rows=[[NULL::INTEGER, 4::INTEGER], [2::INTEGER, 3::INTEGER], [NULL::INTEGER, 2::INTEGER], [2::INTEGER, 1::INTEGER], [1::INTEGER, 0::INTEGER]]";
+    for (count, offset, ids) in
+        [(0, 0, vec![]), (3, 1, vec![2, 3, 1]), (2, 3, vec![1, 0]), (3, 5, vec![]), (3, 6, vec![])]
+    {
+        let text =
+            format!("TopN {count} offset {offset} [#0.0::INTEGER DESC NULLS FIRST]\n  {input}");
+        let (seen, result) = execute(&db, &text, true, Action::Consume, 1);
+        result.unwrap();
+        assert_eq!(
+            seen.rows.iter().map(|row| row[1].clone()).collect::<Vec<_>>(),
+            ids.into_iter().map(Value::Integer).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn compiled_group_top_n_reserves_even_before_the_final_sort() {
+    let db = catalog();
+    let text = format!(
+        "TopN 3 offset 1 [#1.0::INTEGER DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n    {CLEAN}"
+    );
+    // The final sort sees only four rows per chunk. A full chunk of groups
+    // needs more than this budget during the local cut.
+    let memory = Memory::with_limit(32 * 1024);
+    let (seen, result) = execute_with_memory(&db, &text, true, Action::Consume, 1, memory);
+    assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+    assert_eq!(seen.calls, 0);
+    let (seen, result) = execute(&db, &text, true, Action::Consume, 1);
+    result.unwrap();
+    assert_eq!(seen.rows, [39998, 39997, 39996].map(|i| vec![Value::Integer(i), Value::BigInt(1)]));
 }

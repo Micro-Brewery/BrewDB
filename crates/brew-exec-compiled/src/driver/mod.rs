@@ -531,7 +531,7 @@ impl Compiled {
                         p,
                         body,
                         &mut self.rt,
-                        under.execution.cancel,
+                        under.execution,
                         unordered[at],
                     )?;
                     let feed = feed.sized(rows).forward_to(target);
@@ -581,12 +581,22 @@ impl Compiled {
                     }
                     feed.finish()?
                 }
-                Stage::Sort { input, keys, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, None, 0, target)?
-                }
-                Stage::TopN { input, keys, count, offset, .. } => {
-                    finish::sort(take(&mut outputs, *input)?, keys, Some(*count), *offset, target)?
-                }
+                Stage::Sort { input, keys, .. } => finish::sort(
+                    under.execution,
+                    take(&mut outputs, *input)?,
+                    keys,
+                    None,
+                    0,
+                    target,
+                )?,
+                Stage::TopN { input, keys, count, offset, .. } => finish::sort(
+                    under.execution,
+                    take(&mut outputs, *input)?,
+                    keys,
+                    Some(*count),
+                    *offset,
+                    target,
+                )?,
                 Stage::Limit { input, count, offset, .. } => {
                     finish::limit(take(&mut outputs, *input)?, *count, *offset, target)?
                 }
