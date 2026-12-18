@@ -32,12 +32,17 @@ impl PhysicalOperator for SetOp {
         ctx: &crate::PrepareContext<'_, 'q>,
         memory: &brew_common::Memory,
     ) -> Result<super::common::BinaryStates<'q>> {
-        use super::common::{BinaryStates, gather};
-        let (gather, rows) = gather::Gather::new(memory);
-        let (sink, out) =
-            sink::SetOpSink::new(ctx.input(0)?, rows, self.kind, self.all, self.index, memory);
+        use super::common::BinaryStates;
+        let gather = Arc::new(sink::SetOpInput::new(memory));
+        let (sink, out) = sink::SetOpSink::new(
+            ctx.input(0)?,
+            Arc::clone(&gather),
+            self.kind,
+            self.all,
+            self.index,
+        );
         Ok(BinaryStates {
-            build: Arc::new(gather),
+            build: gather,
             build_name: "Gather",
             schema: sink.schema().clone(),
             probe: crate::OperatorStates::breaker(Arc::new(sink), Arc::new(out)),
