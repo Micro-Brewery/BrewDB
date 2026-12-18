@@ -78,8 +78,17 @@ impl<'a> Building<'a, '_> {
         allow_terminal: bool,
     ) -> Result<PreparedRoot<'a>> {
         // Admit the complete graph before a cursor opens or any expression runs.
+        let graph = physical.execution_topology(allow_terminal)?;
+        self.bind_plan(physical, allow_terminal, graph)
+    }
+
+    fn bind_plan(
+        &mut self,
+        physical: &PhysicalPlan,
+        allow_terminal: bool,
+        graph: Option<brew_physical_planner::plan::topology::ExecutionTopology>,
+    ) -> Result<PreparedRoot<'a>> {
         let root_idx = physical.operators().len() - 1;
-        let (terminal, breakers) = physical.admit_execution(allow_terminal)?;
         for (_, op) in physical.nodes() {
             if self.shape.operator_of(op.logical).is_none()
                 || self.shape.operator_of(op.logical_output()).is_none()
@@ -87,23 +96,31 @@ impl<'a> Building<'a, '_> {
                 return Err(Error::internal("physical origin outside the logical subtree"));
             }
         }
-        if !breakers.is_empty() {
-            let extra_breakers = breakers
-                .into_iter()
-                .map(|id| physical.operator(id).map(|op| op.logical))
-                .collect::<Result<Vec<_>>>()?;
-            self.shape = Shape::under_with_breakers(
-                self.plan,
-                physical.root().logical_output(),
-                &extra_breakers,
-            );
+        let terminal = if let Some(graph) = graph {
+            let terminal = graph.stage(physical.root_id())?.output_pipeline.is_none();
+            self.topology = Some(topology::BoundTopology::new(physical, graph, &self.shape)?);
+            terminal
+        } else {
+            let (terminal, breakers) = physical.admit_execution(allow_terminal)?;
+            if !breakers.is_empty() {
+                let extra_breakers = breakers
+                    .into_iter()
+                    .map(|id| physical.operator(id).map(|op| op.logical))
+                    .collect::<Result<Vec<_>>>()?;
+                self.shape = Shape::under_with_breakers(
+                    self.plan,
+                    physical.root().logical_output(),
+                    &extra_breakers,
+                );
+            }
             for id in self.shape.all() {
                 self.report.pipeline(id);
                 for &before in self.shape.waits_for(id) {
                     self.report.depends(id, before);
                 }
             }
-        }
+            terminal
+        };
         let dependencies = physical.join_dependencies(self.plan);
         for (op, facts) in physical.operators().iter().zip(&dependencies) {
             if op.node.downcast_ref::<brew_physical_planner::LinkJoin>().is_some()
@@ -125,7 +142,7 @@ impl<'a> Building<'a, '_> {
                     sink,
                     counters.ok_or_else(|| Error::internal("missing operator counters"))?,
                 ),
-            );
+            )?;
             PreparedRoot::Terminal(physical.root().output().clone())
         } else {
             PreparedRoot::Open(self.lower_physical_node(physical, root_idx)?)
@@ -139,8 +156,7 @@ impl<'a> Building<'a, '_> {
     fn lower_physical_node(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
+        let (id, pipeline) = self.position(at, reference);
 
         // A runtime filter reaches a scan through a filter, projection, or table function and
         // through nothing else; a join that passes a driving row through unchanged passes its
@@ -234,6 +250,7 @@ impl<'a> Building<'a, '_> {
                             force_profiling: true,
                             pipeline_offset: child_offset,
                             shape: child_shape,
+                            topology: None,
                             done: Vec::new(),
                             reads: false,
                             drivers: Vec::new(),
@@ -260,7 +277,7 @@ impl<'a> Building<'a, '_> {
                             build_wall_ns,
                             build_cpu_ns,
                         });
-                        child.close(below, ROOT, Arc::new(sink));
+                        child.close(below, ROOT, Arc::new(sink))?;
                         (child.reads, child.done, child.drivers, source)
                     };
                     self.builder.reads |= child_reads;
@@ -420,7 +437,7 @@ impl<'a> Building<'a, '_> {
                         held,
                         self.pipeline,
                         brew_pipeline::watch_sink(keep, counters),
-                    );
+                    )?;
                     self.builder.held.push(Held {
                         cte: mat_op.cte,
                         chunks,
@@ -483,10 +500,13 @@ impl<'a> Building<'a, '_> {
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
-        let kind = operator.node.execution_capabilities()?;
+        let kind = match &self.topology {
+            Some(bound) => bound.graph.stages()[at].capabilities,
+            None => operator.node.execution_capabilities()?,
+        };
         let PreparedExecution { below, role, counters } =
             self.prepare_execution(physical, at, kind)?;
-        let pipeline = self.shape.pipeline(reference);
+        let (_, pipeline) = self.position(at, reference);
         match (kind, role, below) {
             (ExecutionCapabilities::BREAKER, state, Some(below)) => {
                 let counters =
@@ -540,16 +560,21 @@ impl<'a> Building<'a, '_> {
         else {
             return Err(Error::internal("missing sink or source for pipeline breaker"));
         };
-        self.close(below, pipeline, brew_pipeline::watch_sink(sink, Arc::clone(&counters)));
+        self.close(below, pipeline, brew_pipeline::watch_sink(sink, Arc::clone(&counters)))?;
         Ok(Segment::reading(brew_pipeline::watch_source(source, counters), schema, pipeline))
     }
 
-    fn watch_physical(&self, operator: &brew_physical_planner::Operator) -> Arc<Counters> {
+    fn watch_physical(
+        &self,
+        at: usize,
+        operator: &brew_physical_planner::Operator,
+    ) -> Arc<Counters> {
+        let (id, pipeline) = self.position(at, operator.logical);
         self.watch_doing(
             operator.logical,
             operator.node.fused_predicate(),
-            self.shape.operator(operator.logical),
-            self.shape.pipeline(operator.logical),
+            id,
+            pipeline,
             operator.node.execution_name(),
             operator.node.source_name(),
         )
@@ -567,7 +592,12 @@ impl<'a> Building<'a, '_> {
         let below = match operator.node.inputs() {
             [] => None,
             [child] => {
-                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>() {
+                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
+                    && self
+                        .topology
+                        .as_ref()
+                        .is_none_or(|bound| bound.graph.stages()[at].cutoff_scan.is_some())
+                {
                     let cutoff = Cutoff::new();
                     self.cutoff = Some(Arc::clone(&cutoff));
                     let child = self.lower_physical_node(physical, *child);
@@ -585,8 +615,8 @@ impl<'a> Building<'a, '_> {
                 ));
             }
         };
-        let counters =
-            (kind != ExecutionCapabilities::PASS_THROUGH).then(|| self.watch_physical(operator));
+        let counters = (kind != ExecutionCapabilities::PASS_THROUGH)
+            .then(|| self.watch_physical(at, operator));
         let input = below.as_ref().map(|s| &s.schema);
         let context = PrepareContext {
             plan: self.plan,
@@ -670,32 +700,51 @@ impl<'a> Building<'a, '_> {
     fn lower_pair(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
         let op = &physical.operators()[at];
         let reference = op.logical;
-        let order = op.node.input_order().ok_or_else(|| Error::internal("missing build phase"))?;
-        let [held, driving] = order.ordered(op.node.inputs())?;
-        let gathering = self
-            .shape
-            .build_pipeline(reference)
-            .ok_or_else(|| Error::internal("missing build pipeline"))?;
-        let pipeline = self.shape.pipeline(reference);
-        let right = self.lower_physical_node(physical, held)?;
-        let mut left = self.lower_physical_node(physical, driving)?;
+        let (id, pipeline) = self.position(at, reference);
+        let (build_id, gathering, held, driving) = if let Some(bound) = &self.topology {
+            let (build_id, build) = bound.build(at)?;
+            let probe = bound.graph.stages()[at]
+                .input
+                .ok_or_else(|| Error::internal("missing physical probe input"))?;
+            let inputs = op.node.inputs();
+            (build_id, build.pipeline, inputs[build.input.port], inputs[probe.port])
+        } else {
+            let order =
+                op.node.input_order().ok_or_else(|| Error::internal("missing build phase"))?;
+            let [held, driving] = order.ordered(op.node.inputs())?;
+            let gathering = self
+                .shape
+                .build_pipeline(reference)
+                .ok_or_else(|| Error::internal("missing build pipeline"))?;
+            (self.gathered(reference), gathering, held, driving)
+        };
+        let held_input = self.lower_physical_node(physical, held)?;
+        let mut driving_input = self.lower_physical_node(physical, driving)?;
+        let inputs = if held == op.node.inputs()[0] {
+            [&held_input.schema, &driving_input.schema]
+        } else {
+            [&driving_input.schema, &held_input.schema]
+        };
         let ctx = PrepareContext {
             plan: self.plan,
             logical: reference,
-            inputs: &[&left.schema, &right.schema],
+            inputs: &inputs,
             seams: self.seams,
             session: self.session,
             marking: false,
         };
         let BinaryStates { build, build_name, schema, probe } =
             op.node.prepare_pair(&ctx, self.memory)?;
-        let build_counters =
-            self.watch(reference, self.gathered(reference), gathering, build_name, None);
-        self.close(right, gathering, brew_pipeline::watch_sink(build, build_counters));
-        left.after.push(gathering);
-        let counters =
-            self.watch(reference, self.shape.operator(reference), pipeline, op.node.name(), None);
-        self.connect_probe(left, pipeline, probe, schema, counters)
+        if let Some(bound) = &self.topology
+            && probe.capabilities() != bound.graph.stages()[at].capabilities
+        {
+            return Err(Error::internal("physical probe role changed during binding"));
+        }
+        let build_counters = self.watch(reference, build_id, gathering, build_name, None);
+        self.close(held_input, gathering, brew_pipeline::watch_sink(build, build_counters))?;
+        driving_input.after.push(gathering);
+        let counters = self.watch(reference, id, pipeline, op.node.name(), None);
+        self.connect_probe(driving_input, pipeline, probe, schema, counters)
     }
 
     fn connect_probe(
@@ -771,7 +820,7 @@ impl<'a> Building<'a, '_> {
         let held_schema = held.schema.clone();
         let built = join_op.prepare_build(memory);
         let watched = self.watch(reference, self.gathered(reference), gathering, "Gather", None);
-        self.close(held, gathering, brew_pipeline::watch_sink(Arc::clone(&built.sink), watched));
+        self.close(held, gathering, brew_pipeline::watch_sink(Arc::clone(&built.sink), watched))?;
         self.sideways = Some(Arc::clone(&built.filter));
         let from = self.armed.len();
         let mut driving = self.lower_physical_node(physical, driving_idx)?;
@@ -841,10 +890,10 @@ impl<'a> Building<'a, '_> {
             use statistics::StoredAggregate;
             if matches!(stored, StoredAggregate::Groups(..) | StoredAggregate::Records(_)) {
                 let scan = match child.node.downcast_ref::<brew_physical_planner::Filter>() {
-                    Some(filter) => &physical.operators()[filter.input],
-                    None => child,
+                    Some(filter) => filter.input,
+                    None => agg_op.input,
                 };
-                self.watch_physical(scan);
+                self.watch_physical(scan, &physical.operators()[scan]);
             }
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
@@ -958,11 +1007,16 @@ impl<'a> Building<'a, '_> {
                     self.above.push(feed);
                 }
             }
-            let below = self.prepare_physical(stage.logical, false);
+            // Hidden leaves belong to the reducer's enclosing Shape. They cannot
+            // start another ROOT pipeline namespace inside this query.
+            let leaf = brew_physical_planner::plan_physical(self.plan, stage.logical)?;
+            let below = self.bind_plan(&leaf, false, None);
+            #[cfg(test)]
+            tests::record_prepared_plan(stage.logical);
             self.above.clear();
             let mut below = below?.into_segment()?;
             below.after.extend(stage.after.iter().map(|&at| filled[at]));
-            self.close(below, own, stage.sink);
+            self.close(below, own, stage.sink)?;
             filled.push(own);
         }
         Ok(Segment {
@@ -1253,6 +1307,189 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_explain_prepares_only_the_analyzed_scan() -> Result<()> {
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog.table_mut(&name)?.rows_mut().append_rows(&[vec![Value::Integer(2)]])?;
+        for (option, opens) in [("", 0), (" analyze", 1)] {
+            let plan = Plan::parse(&format!(
+                "Explain #1{option}\n  Sort [#0.0::INTEGER ASC NULLS LAST]\n    TableScan memory.main.t AS t #0 [x::INTEGER]"
+            ))?;
+            SCAN_PREPARATIONS.set(0);
+            let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+            assert!(physical.execution_topology(false)?.is_none());
+            let query = build(&plan, &TestCatalog(&catalog))?;
+            let chunks = query.collect(&Cancel::new(), &brew_pipeline::Pool::default())?;
+            assert_eq!(chunks.iter().map(Chunk::len).sum::<usize>(), 1);
+            assert_eq!(SCAN_PREPARATIONS.get(), opens);
+        }
+        Ok(())
+    }
+
+    fn run_measured<'a>(
+        plan: &'a Plan,
+        physical: &PhysicalPlan,
+        catalog: &dyn TableResolver<'a>,
+        scans: usize,
+    ) -> Result<(Vec<Vec<Value>>, brew_common::metrics::Document)> {
+        let report = Report::new();
+        let pool = brew_pipeline::Pool::default();
+        let cancel = Cancel::new();
+        let graph = physical.execution_topology(false)?.unwrap();
+        SCAN_PREPARATIONS.set(0);
+        let query = build_physical(
+            plan,
+            physical,
+            BuildContext::new(
+                catalog,
+                brew_pipeline::Execution {
+                    query_id: 1,
+                    cancel: &cancel,
+                    budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &pool },
+                    session: &Session::new(),
+                },
+                &Settings::new(),
+                &report,
+            ),
+        )?;
+        assert_eq!(query.pipelines(), graph.dependencies().len());
+        let mut rows = vec![];
+        for chunk in query.collect(&cancel, &pool)? {
+            for row in 0..chunk.len() {
+                rows.push(chunk.row(row).collect());
+            }
+        }
+        assert_eq!(SCAN_PREPARATIONS.get(), scans);
+        let mut metrics = brew_common::metrics::Document::new("");
+        report.fill(&mut metrics);
+        assert_eq!(metrics.pipelines.len(), graph.dependencies().len());
+        for pipeline in &metrics.pipelines {
+            assert_eq!(pipeline.depends_on, graph.dependencies()[pipeline.id as usize]);
+        }
+        assert!(metrics.operators.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(metrics.operators.iter().filter(|op| op.parent.is_none()).count(), 1);
+        for operator in &metrics.operators {
+            let mut parent = operator.parent;
+            let mut path = std::collections::HashSet::from([operator.id]);
+            while let Some(id) = parent {
+                assert!(path.insert(id));
+                parent = metrics.operators.iter().find(|op| op.id == id).unwrap().parent;
+            }
+        }
+        Ok((rows, metrics))
+    }
+
+    #[test]
+    fn same_origin_sorts_bind_distinct_pipelines_and_counters_per_execution() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Limit 2 offset 0\n",
+            "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+            "    TableScan memory.main.t AS t #0 [x::INTEGER]"
+        ))?;
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog.table_mut(&name)?.rows_mut().append_rows(&[
+            vec![Value::Integer(3)],
+            vec![Value::Integer(1)],
+            vec![Value::Integer(2)],
+        ])?;
+        let resolver = TestCatalog(&catalog);
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let sort = original.input_id(original.root_id(), 0)?;
+        let mut added = vec![];
+        let expanded = original.rebuild(&plan, &mut |step| {
+            let mut out = step.keep()?;
+            if step.id() == sort {
+                for _ in 0..2 {
+                    out = step.push(step.original().node.as_ref(), &[out])?;
+                    added.push(out);
+                }
+            }
+            Ok(out)
+        })?;
+        let restored = expanded.rebuild(&plan, &mut |step| {
+            if added.contains(&step.id()) {
+                return Ok(step.inputs()[0]);
+            }
+            step.keep()
+        })?;
+        let check = |physical: &PhysicalPlan, sorts: usize| -> Result<()> {
+            let (rows, metrics) = run_measured(&plan, physical, &resolver, 1)?;
+            assert_eq!(rows, [vec![Value::Integer(1)], vec![Value::Integer(2)]]);
+            let mut operators: Vec<_> =
+                metrics.operators.iter().filter(|op| op.kind == "Sort").collect();
+            operators.sort_by_key(|op| op.pipeline);
+            assert_eq!(operators.len(), sorts);
+            for (index, op) in operators.iter().enumerate() {
+                assert_eq!(op.pipeline as usize, index + 1);
+                assert_eq!((op.rows_in, op.rows_out), (3, 3));
+                if index != 0 {
+                    assert_eq!(op.parent, Some(operators[index - 1].id));
+                }
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| check(&expanded, 3));
+            check(&original, 1)?;
+            other.join().unwrap()
+        })?;
+        check(&restored, 1)?;
+        check(&original, 1)
+    }
+
+    #[test]
+    fn same_origin_scan_on_two_ports_opens_once_per_occurrence() -> Result<()> {
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(2)], vec![Value::Integer(1)]])?;
+        for pair in ["SetOp UNION ALL #2", "CrossProduct"] {
+            let plan = Plan::parse(&format!(
+                "{pair}\n  Sort [#0.0::INTEGER ASC NULLS LAST]\n    TableScan memory.main.t AS a #0 [x::INTEGER]\n  TableScan memory.main.t AS b #1 [x::INTEGER]"
+            ))?;
+            let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+            let mut operators = original.operators().to_vec();
+            let left = original.input_id(original.root_id(), 0)?;
+            let origin = original.operator(original.input_id(left, 0)?)?.logical;
+            for op in &mut operators {
+                if op.node.downcast_ref::<brew_physical_planner::TableScan>().is_some() {
+                    op.logical = origin;
+                }
+            }
+            let physical = PhysicalPlan::new(operators, &plan)?;
+            let (mut rows, metrics) = run_measured(&plan, &physical, &TestCatalog(&catalog), 2)?;
+            let scans: Vec<_> = metrics.operators.iter().filter(|op| op.kind == "Scan").collect();
+            assert_eq!(scans.len(), 2);
+            assert!(scans.iter().all(|scan| scan.rows_out == 2));
+            assert_ne!(scans[0].parent, scans[1].parent);
+            assert_ne!(scans[0].pipeline, scans[1].pipeline);
+            rows.sort_by_key(|row| row.iter().map(Value::as_i64).collect::<Vec<_>>());
+            let one = Value::Integer(1);
+            let two = Value::Integer(2);
+            if pair == "CrossProduct" {
+                assert_eq!(
+                    rows,
+                    [
+                        vec![one.clone(), one.clone()],
+                        vec![one.clone(), two.clone()],
+                        vec![two.clone(), one],
+                        vec![two.clone(), two],
+                    ]
+                );
+            } else {
+                assert_eq!(rows, [vec![one.clone()], vec![one], vec![two.clone()], vec![two]]);
+            }
+        }
+        Ok(())
+    }
+
     fn run_custom_node(
         capabilities: Option<ExecutionCapabilities>,
         concurrent: bool,
@@ -1288,6 +1525,13 @@ mod tests {
         let physical = physical.rewrite(&plan, &mut |node, context| {
             node.with_new_expressions(node.expressions(), context)
         })?;
+        if capabilities == Some(ExecutionCapabilities::SINK) {
+            assert!(physical.execution_topology(false).is_err());
+            let graph = physical.execution_topology(true)?.unwrap();
+            let stage = graph.stage(physical.root_id())?;
+            assert_eq!(stage.output_pipeline, None);
+            assert_eq!(stage.pipeline, ROOT);
+        }
         let rows = run_reused_plan(&plan, &resolver, &physical, concurrent)?;
         if capabilities.is_some_and(|c| c.contains(ExecutionCapabilities::SINK)) {
             assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 2);
@@ -1341,6 +1585,7 @@ mod tests {
                 force_profiling: false,
                 pipeline_offset: 0,
                 shape: Shape::under(plan, plan.root()),
+                topology: None,
                 done: vec![],
                 reads: false,
                 drivers: vec![],
@@ -1365,11 +1610,11 @@ mod tests {
             check(physical);
             if physical.root().node.execution_capabilities()? == ExecutionCapabilities::BREAKER {
                 assert_eq!(segment.after, [1]);
-                assert_eq!(building.shape.waits_for(ROOT), [1]);
+                assert_eq!(building.topology.as_ref().unwrap().graph.dependencies()[0], [1]);
             }
             let schema = segment.schema.clone();
             let (sink, reader) = root_in_order(BufferId(0), None);
-            building.close(segment, ROOT, Arc::new(sink));
+            building.close(segment, ROOT, Arc::new(sink))?;
             let query = Query::new(building.done, building.drivers, Some(reader), schema)?;
             let chunks = query.collect(&cancel, &brew_pipeline::Pool::default())?;
             let mut values = vec![];
