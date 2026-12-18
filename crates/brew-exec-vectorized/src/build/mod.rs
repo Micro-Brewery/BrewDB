@@ -34,11 +34,9 @@
 //! buffer the next pipeline sources from is where its rows come back out, so both are wrapped in the
 //! same counters and a sort's row count is the rows it produced rather than zero.
 //!
-//! Neither the ids nor the pipeline numbers are worked out here. They come from [`Shape`], which is
-//! one walk over the plan in `brew-plan`, because `EXPLAIN` prints the same numbering and the same
-//! decomposition without building anything, and two versions of that rule would be right on the day
-//! they were written and disagree some time after. What this module does is ask which operator a
-//! node is and wrap it.
+//! Fixed execution roles use the physical topology for pipeline boundaries and
+//! consumer edges. Shape preserves existing EXPLAIN numbers and supplies the
+//! legacy path for plans with dynamic or separately scoped inputs.
 
 use brew_logical_planner as logical;
 mod aggregate_statistics;
@@ -51,6 +49,7 @@ mod pipeline_builder;
 mod table_scan;
 #[cfg(test)]
 mod test_support;
+mod topology;
 
 pub use brew_storage::TableResolver;
 pub use context::{BuildContext, ExplainMetadata};
@@ -531,12 +530,6 @@ fn build_from<'a>(
 ) -> Result<Query<'a>> {
     let BuildUnder { cancel, memory, seams, session, report, cutoff, explain } = under;
     let shape = Shape::under(plan, top);
-    for pipeline in shape.all() {
-        report.pipeline(pipeline);
-        for waits_for in shape.waits_for(pipeline) {
-            report.depends(pipeline, *waits_for);
-        }
-    }
     let mut handoffs = handoffs.into_iter();
     let mut building = Building {
         join_dependencies: Vec::new(),
@@ -552,6 +545,7 @@ fn build_from<'a>(
         explain,
         force_profiling: false,
         pipeline_offset: 0,
+        topology: None,
         shape,
         done: Vec::new(),
         reads: false,
@@ -580,7 +574,7 @@ fn build_from<'a>(
     // several threads read the same file a plain `SELECT` would otherwise come back in a different
     // order on every run. It costs nothing to decide here and it means the scheduler never has to.
     let reader = if let Some(sink) = sink {
-        building.close(segment, ROOT, sink);
+        building.close(segment, ROOT, sink)?;
         None
     } else {
         let (sink, reader) = if ordered(plan, top) {
@@ -588,7 +582,7 @@ fn build_from<'a>(
         } else {
             root_in_order(BufferId(0), None)
         };
-        building.close(segment, ROOT, Arc::new(sink));
+        building.close(segment, ROOT, Arc::new(sink))?;
         Some(reader)
     };
     let Building { done, drivers, reads, .. } = building;
@@ -736,6 +730,7 @@ struct Building<'a, 'b> {
     /// Offset added to pipeline IDs when closing pipelines (isolates child `EXPLAIN ANALYZE` DAGs).
     pipeline_offset: u32,
     shape: Shape,
+    topology: Option<topology::BoundTopology>,
     /// The pipelines closed so far, in the order they have to run.
     done: Vec<Pipeline<'a>>,
     /// Whether a pipeline closed so far reads a stored table or a file.
@@ -857,21 +852,31 @@ impl<'a> Building<'a, '_> {
     /// Ends a segment with a sink and puts the finished pipeline on the list.
     fn close(
         &mut self,
-        segment: Segment<'a>,
+        mut segment: Segment<'a>,
         id: PipelineRef,
         sink: Arc<dyn GlobalSinkState + 'a>,
-    ) {
+    ) -> Result<()> {
         self.reads |= segment.reads;
         let offset = self.pipeline_offset;
         let mut pipeline = Pipeline::new(PipelineId(id + offset), segment.source, sink);
         for stream in segment.streams {
             pipeline = pipeline.then(stream);
         }
-        for after in segment.after {
+        let waits = if let Some(topology) = &mut self.topology {
+            let waits = topology.close(id, &mut segment.after)?;
+            for &after in waits {
+                self.report.depends(id, after);
+            }
+            waits
+        } else {
+            &segment.after
+        };
+        for &after in waits {
             pipeline = pipeline.after(PipelineId(after + offset));
         }
         self.done.push(pipeline);
         self.drivers.push(self.report.driving(id));
+        Ok(())
     }
 
     /// The counters for one operator, registered with the report.
@@ -945,6 +950,9 @@ impl<'a> Building<'a, '_> {
     /// reader checking an operator's input against what fed it would find a gap where the chain
     /// should be.
     fn consumer(&self, id: u32, also: Option<NodeRef>) -> Option<u32> {
+        if let Some(topology) = &self.topology {
+            return topology.consumer(id);
+        }
         let swallowed = also.map(|node| self.shape.operator(node));
         let mut parent = self.shape.consumer(id);
         while parent.is_some() && parent == swallowed {
@@ -1397,13 +1405,8 @@ mod tests {
         let mut stats = physical
             .aggregate_statistics(&plan, &TestCatalog(catalog), &brew_common::Session::new())
             .unwrap();
-        let (index, _) = physical
-            .operators()
-            .iter()
-            .enumerate()
-            .find(|(_, op)| op.node.downcast_ref::<brew_physical_planner::Aggregate>().is_some())
-            .unwrap();
-        match stats.take(&physical.operators()[index])?.1? {
+        let id = physical.input_id(physical.root_id(), 0).unwrap();
+        match stats.take(id)?.1? {
             StoredAggregate::Groups(groups, "cask pair frequencies") => Some(groups),
             other => panic!("unexpected stored result: {other:?}"),
         }

@@ -87,10 +87,18 @@ impl PhysicalOperator for SetOp {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let left = context.input(self.inputs[0])?;
         let right = context.input(self.inputs[1])?;
-        if left.output().width() != right.output().width()
-            || left.output().width() != self.output.width()
-        {
-            return Err(Error::internal("physical SetOp input/output widths disagree"));
+        if self.provided != Properties::combine(left.node.properties(), right.node.properties()) {
+            return Err(Error::internal("physical properties disagree with inputs"));
+        }
+        let matches = |input: &BoundSchema| {
+            input.fields().iter().map(|field| &field.ty).eq(self
+                .output
+                .fields()
+                .iter()
+                .map(|field| &field.ty))
+        };
+        if !matches(left.output()) || !matches(right.output()) {
+            return Err(Error::internal("physical SetOp input/output types disagree"));
         }
         Ok(())
     }
@@ -103,9 +111,11 @@ impl PhysicalOperator for SetOp {
         let [left, right] = *inputs else {
             return Err(Error::internal("physical SetOp requires two inputs"));
         };
-        let _ = context.input(left)?;
-        let _ = context.input(right)?;
+        let left_node = context.input(left)?;
+        let right_node = context.input(right)?;
         let mut updated = self.clone();
+        updated.provided =
+            Properties::combine(left_node.node.properties(), right_node.node.properties());
         updated.inputs = [left, right];
         Ok(Arc::new(updated))
     }

@@ -1,0 +1,199 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use brew_common::Result;
+use brew_logical_planner::{Plan, Shape};
+use brew_physical_planner::{
+    Consistent, ExecutionCapabilities, Operator, PhysicalPlan, Values, plan_physical,
+};
+
+fn closure(waits: &[Vec<u32>], root: u32) -> HashSet<u32> {
+    let mut seen = HashSet::new();
+    let mut stack = waits[root as usize].clone();
+    while let Some(id) = stack.pop() {
+        assert_ne!(id, root);
+        if seen.insert(id) {
+            stack.extend(&waits[id as usize]);
+        }
+    }
+    seen
+}
+
+#[test]
+fn build_order_maps_semantic_ports_before_resolving_input_indices() -> Result<()> {
+    use brew_physical_planner::{BuildSide, InputOrder};
+    for (side, ports, indices) in
+        [(BuildSide::Left, [0, 1], [7, 3]), (BuildSide::Right, [1, 0], [3, 7])]
+    {
+        let order = InputOrder::BuildProbe(side);
+        assert_eq!(order.ports(), ports);
+        assert_eq!(order.ordered(&[7, 3])?, indices);
+        assert!(order.ordered(&[7, 7]).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_roles_match_logical_dependency_closure_by_port() -> Result<()> {
+    for (binary, probe) in [
+        ("SetOp UNION ALL #2", ExecutionCapabilities::BREAKER),
+        ("CrossProduct", ExecutionCapabilities::STREAM),
+    ] {
+        let plan = Plan::parse(&format!(
+            "{binary}\n  Sort [#0.0::INTEGER ASC NULLS LAST]\n    Values #0 [x::INTEGER] rows=[[3::INTEGER]]\n  Sort [#1.0::INTEGER DESC NULLS LAST]\n    Values #1 [y::INTEGER] rows=[[4::INTEGER]]"
+        ))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        let shape = Shape::of(&plan);
+        let graph = physical.execution_topology(false)?.unwrap();
+        let root = graph.stage(physical.root_id())?;
+        let build = root.build.unwrap();
+        assert_eq!(build.input.port, 1);
+        assert_eq!(root.input.unwrap().port, 0);
+        assert_eq!(root.capabilities, probe);
+        assert_eq!(root.output_pipeline, Some(0));
+        assert_eq!(graph.dependencies().len(), shape.pipelines());
+        let mut remap = vec![None; shape.pipelines()];
+        remap[0] = Some(0);
+        remap[build.pipeline as usize] = shape.build_pipeline(plan.root());
+        let mut consumed = HashSet::new();
+        let mut sources = 0;
+        for stage in graph.stages() {
+            let logical = physical.operator(stage.node)?.logical;
+            let old = shape.pipeline(logical);
+            if let Some(previous) = remap[stage.pipeline as usize].replace(old) {
+                assert_eq!(previous, old);
+            }
+            sources += usize::from(stage.capabilities == ExecutionCapabilities::SOURCE);
+            for (edge, pipeline) in stage
+                .input
+                .map(|e| (e, stage.pipeline))
+                .into_iter()
+                .chain(stage.build.map(|b| (b.input, b.pipeline)))
+            {
+                assert!(consumed.insert(edge.source));
+                assert_eq!(edge.source, physical.input_id(stage.node, edge.port)?);
+                assert_eq!(graph.stage(edge.source)?.output_pipeline, Some(pipeline));
+            }
+        }
+        assert_eq!(sources, 2);
+        assert_eq!(consumed.len() + 1, physical.nodes().len());
+        assert!(!consumed.contains(&physical.root_id()));
+        let old: Vec<_> = shape.all().map(|id| shape.waits_for(id).to_vec()).collect();
+        let remap: Vec<_> = remap.into_iter().map(Option::unwrap).collect();
+        assert_eq!(remap.iter().collect::<HashSet<_>>().len(), shape.pipelines());
+        assert_eq!(closure(graph.dependencies(), 0).len() + 1, shape.pipelines());
+        for id in shape.all() {
+            let mapped: HashSet<_> = closure(graph.dependencies(), id)
+                .into_iter()
+                .map(|dep| remap[dep as usize])
+                .collect();
+            assert_eq!(mapped, closure(&old, remap[id as usize]));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inner_hash_probe_streams_after_the_physical_build_port() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Join INNER on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN] build=right\n",
+        "  Sort [#0.0::INTEGER ASC NULLS LAST]\n",
+        "    Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n",
+        "  Values #1 [y::INTEGER] rows=[[1::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let mut operators = original.operators().to_vec();
+    let root = operators.last_mut().unwrap();
+    let mut swapped = root.node.downcast_ref::<brew_physical_planner::Join>().unwrap().clone();
+    swapped.build = brew_physical_planner::BuildSide::Left;
+    root.node = Arc::new(swapped);
+    let changed = PhysicalPlan::new(operators, &plan)?;
+    for (physical, held) in [(&original, 1), (&changed, 0), (&original, 1)] {
+        let graph = physical.execution_topology_with_joins(&plan, false)?.0.unwrap();
+        let root = graph.stage(physical.root_id())?;
+        assert_eq!(root.capabilities, ExecutionCapabilities::STREAM);
+        assert_eq!((root.pipeline, root.output_pipeline), (0, Some(0)));
+        let build = root.build.unwrap();
+        assert_eq!(build.pipeline, 1);
+        for (input, port, pipeline) in [(build.input, held, 1), (root.input.unwrap(), 1 - held, 0)]
+        {
+            assert_eq!(input.port, port);
+            assert_eq!(input.source, physical.input_id(root.node, port)?);
+            assert_eq!(graph.stage(input.source)?.output_pipeline, Some(pipeline));
+        }
+        if held == 0 {
+            assert_eq!(graph.dependencies(), &[vec![1], vec![2], vec![]]);
+            assert!(graph.stage(original.root_id()).is_err());
+        } else {
+            assert_eq!(graph.dependencies(), &[vec![1, 2], vec![], vec![]]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_inner_probes_with_usable_keys_enter_the_graph() -> Result<()> {
+    for (kind, condition) in [
+        ("INNER", "(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN"),
+        ("INNER", "(#0.0::INTEGER = #0.0::INTEGER)::BOOLEAN"),
+        ("SEMI", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
+        ("LEFT", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
+    ] {
+        let plan = Plan::parse(&format!(
+            "Join {kind} on=[{condition}]\n  Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n  Values #1 [y::INTEGER] rows=[[2::INTEGER]]"
+        ))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "TopN 1 offset 0 [#0.0::INTEGER ASC NULLS FIRST]\n",
+        "  Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+        "    TableScan memory.main.t AS t #0 [a::INTEGER]"
+    ))?;
+    let physical = plan_physical(&plan, plan.root())?;
+    let graph = physical.execution_topology(false)?.unwrap();
+    let root = graph.stage(physical.root_id())?;
+    let scan = graph.stage(root.cutoff_scan.unwrap())?;
+    assert_eq!(scan.capabilities, ExecutionCapabilities::SOURCE);
+    assert_eq!(scan.pipeline, root.pipeline);
+    assert_eq!(graph.dependencies(), &[vec![1], vec![]]);
+    Ok(())
+}
+
+#[test]
+fn hidden_and_dynamic_inputs_require_whole_plan_legacy_binding() -> Result<()> {
+    for body in [
+        "MaterializedCte c @0 [x::INTEGER]\n    Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n    CteScan c @0 #1 [x::INTEGER]",
+        "Join INNER on=[]\n    Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n    Values #1 [y::INTEGER] rows=[[2::INTEGER]]",
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    Values #0 [x::INTEGER] rows=[[1::INTEGER]]",
+    ] {
+        let plan = Plan::parse(&format!("Limit 2 offset 0\n  {body}"))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology(false)?.is_none());
+        physical.admit_execution(false)?;
+    }
+    // Consistent looks like a source to ordinary inputs(), but the reducer owns hidden leaves.
+    let plan = Plan::parse("Values #0 [x::INTEGER] rows=[[1::INTEGER]]")?;
+    let physical = plan_physical(&plan, plan.root())?;
+    let values = physical.root().node.downcast_ref::<Values>().unwrap();
+    let hidden = PhysicalPlan::new(
+        vec![Operator {
+            logical: plan.root(),
+            node: Arc::new(Consistent {
+                index: values.index,
+                columns: values.columns,
+                reducer: 0,
+                output: values.output.clone(),
+                provided: values.provided,
+            }),
+        }],
+        &plan,
+    )?;
+    assert!(hidden.execution_topology(false)?.is_none());
+    Ok(())
+}

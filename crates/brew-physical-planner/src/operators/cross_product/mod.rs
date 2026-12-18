@@ -71,6 +71,9 @@ impl PhysicalOperator for CrossProduct {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let left = context.input(self.inputs[0])?;
         let right = context.input(self.inputs[1])?;
+        if self.provided != Properties::combine(left.node.properties(), right.node.properties()) {
+            return Err(Error::internal("physical properties disagree with inputs"));
+        }
         if BoundSchema::concat(left.output(), right.output()) != self.output {
             return Err(Error::internal("physical CrossProduct schema disagrees with its inputs"));
         }
@@ -86,6 +89,7 @@ impl PhysicalOperator for CrossProduct {
         let left = context.input(pair[0])?;
         let right = context.input(pair[1])?;
         let mut updated = self.clone();
+        updated.provided = Properties::combine(left.node.properties(), right.node.properties());
         updated.inputs = pair;
         updated.output = BoundSchema::concat(left.output(), right.output());
         Ok(Arc::new(updated))

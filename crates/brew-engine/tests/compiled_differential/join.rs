@@ -114,6 +114,71 @@ fn both_backends_rebind_join_keys_and_residuals() -> Result<()> {
 }
 
 #[test]
+fn nested_hash_join_preserves_both_ports_after_a_physical_build_swap() -> Result<()> {
+    use brew_physical_planner::{BuildSide, Join, PhysicalPlan};
+
+    let db = &tables()?;
+    let plan = Plan::parse(concat!(
+        "Join INNER on=[(#1.1::INTEGER = #2.1::INTEGER)::BOOLEAN] build=right\n",
+        "  Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=left\n",
+        "    TableScan memory.main.l AS a #0 [id::INTEGER, v::INTEGER]\n",
+        "    TableScan memory.main.r AS b #1 [id::INTEGER, v::INTEGER]\n",
+        "  TableScan memory.main.l AS c #2 [id::INTEGER, v::INTEGER]"
+    ))?;
+    let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+    let mut ops = original.operators().to_vec();
+    let root = ops.last_mut().unwrap();
+    let mut join = root.node.downcast_ref::<Join>().unwrap().clone();
+    join.build = BuildSide::Left;
+    root.node = std::sync::Arc::new(join);
+    // Two aliases of l with the same provenance but different physical bindings.
+    ops[3].logical = ops[0].logical;
+    let changed = PhysicalPlan::new(ops, &plan)?;
+    let execution = brew_pipeline::Execution {
+        query_id: 1,
+        cancel: &Cancel::new(),
+        budget: brew_pipeline::Budget { memory: &Memory::unlimited(), pool: &Pool::new(1) },
+        session: &Session::new(),
+    };
+    let seams = &brew_common::seam::Settings::new();
+    let check = |chunks: &[Chunk]| {
+        let mut result = rows(chunks);
+        result.sort_by_key(|r| r[0].as_i64());
+        assert_eq!(
+            result,
+            [[1, 10, 1, 20, 2, 20], [2, 20, 2, 30, 3, 30]].map(|r| r.map(Value::Integer).to_vec())
+        );
+    };
+    for (physical, waits) in
+        [(&original, &[1, 2][..]), (&changed, &[1][..]), (&original, &[1, 2][..])]
+    {
+        let report = brew_common::metrics::Report::new();
+        let ctx = brew_exec_vectorized::BuildContext::new(&db, execution, seams, &report);
+        let query = brew_exec_vectorized::build_physical(&plan, physical, ctx)?;
+        check(&query.collect(execution.cancel, execution.budget.pool)?);
+        let mut doc = brew_common::metrics::Document::new("");
+        report.fill(&mut doc);
+        assert_eq!(doc.pipelines.len(), 3);
+        assert_eq!(doc.pipelines[0].depends_on, waits);
+        assert_eq!(doc.operators.iter().filter(|op| op.kind == "Probe").count(), 2);
+        let host = brew_physical_planner::scan_driver(&plan, &db).with_physical_plan(physical);
+        for tier in [Tier::Interp, Tier::Clif, Tier::Direct].into_iter().filter(|t| t.built()) {
+            let options = Options { tier, ..Options::default() };
+            let compiled =
+                compile_physical(physical, &plan, Some(&host), execution.cancel, options)
+                    .expect("compile nested hash joins");
+            let result = compiled.run(Under { execution, seams, host: &host })?;
+            if tier != Tier::Interp {
+                let report = &result.report;
+                assert!(report.native > 0 && report.fallbacks.is_empty(), "{report}");
+            }
+            check(&result.chunks);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_rewritten_join_keeps_the_build_column_it_now_reads_below() -> Result<()> {
     let db = &tables()?;
     let mut plan = Plan::parse(concat!(

@@ -44,7 +44,7 @@ use brew_common::bounds::Bound;
 use brew_common::metrics::{Document, Span};
 use brew_common::{Cancel, LogicalType, Result, Value};
 use brew_expr::ExprAccess;
-use brew_physical_planner::PhysicalPlan;
+use brew_physical_planner::{PhysicalNodeId, PhysicalPlan};
 use brew_pipeline::{MaterializedResult, Progress};
 use brew_vector::Chunk;
 
@@ -140,7 +140,10 @@ pub fn compile_insert(
         .node
         .downcast_ref::<brew_physical_planner::Insert>()
         .ok_or_else(|| Refusal::new("Insert", "expected a terminal Insert"))?;
-    let input = compile_at(physical, expressions, host, cancel, options, Some(insert.input))?;
+    let child = physical
+        .input_id(physical.root_id(), 0)
+        .map_err(|err| Refusal::new("Insert", err.message().to_owned()))?;
+    let input = compile_at(physical, expressions, host, cancel, options, Some(child))?;
     Ok(CompiledInsert { input, insert: insert.clone() })
 }
 
@@ -150,7 +153,7 @@ fn compile_at(
     host: Option<&dyn ScanDriver>,
     cancel: &Cancel,
     options: Options,
-    input: Option<usize>,
+    input: Option<PhysicalNodeId>,
 ) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
     if options.walks && host.is_some_and(|host| host.walks_siblings_for(physical)) {
@@ -483,9 +486,10 @@ impl Compiled {
                     if !self.tiers.rows()
                         && let Source::Scan { physical, .. } = &p.source
                         && let Some(values) = {
-                            let scan = &self.physical.operators()[*physical];
-                            statistics
-                                .summary_for_scan(scan, || under.host.summarized_for_scan(scan))?
+                            let scan = self.physical.operator(*physical)?;
+                            statistics.summary_for_scan(*physical, || {
+                                under.host.summarized_for_scan(scan)
+                            })?
                         }
                         && let Some(chunk) = summary(values, stage.columns())
                     {
@@ -558,7 +562,7 @@ impl Compiled {
                                     secondary: at > 0,
                                 })
                                 .collect();
-                            feed.scan(&self.physical.operators()[*physical], under, &handoffs)?;
+                            feed.scan(self.physical.operator(*physical)?, under, &handoffs)?;
                         }
                         Source::Values { rows, columns } => {
                             for part in rows.chunks(brew_vector::VECTOR_SIZE) {

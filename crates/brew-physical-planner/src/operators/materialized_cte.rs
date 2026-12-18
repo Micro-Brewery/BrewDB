@@ -58,8 +58,13 @@ impl PhysicalOperator for MaterializedCte {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let _ = context.input(self.inputs[0])?;
+        let definition = context.input(self.inputs[0])?;
         let body = context.input(self.inputs[1])?;
+        if self.provided
+            != Properties::combine(definition.node.properties(), body.node.properties())
+        {
+            return Err(Error::internal("physical properties disagree with inputs"));
+        }
         if body.output() != &self.output {
             return Err(Error::internal("physical MaterializedCte schema disagrees with its body"));
         }
@@ -74,9 +79,11 @@ impl PhysicalOperator for MaterializedCte {
         let [definition, body] = *inputs else {
             return Err(Error::internal("physical MaterializedCte requires two inputs"));
         };
-        let _ = context.input(definition)?;
+        let definition_node = context.input(definition)?;
         let body_node = context.input(body)?;
         let mut updated = self.clone();
+        updated.provided =
+            Properties::combine(definition_node.node.properties(), body_node.node.properties());
         updated.inputs = [definition, body];
         updated.output = body_node.output().clone();
         Ok(Arc::new(updated))

@@ -136,6 +136,15 @@ pub enum InputOrder {
 }
 
 impl InputOrder {
+    /// Semantic ports in phase order. Lookup only drives the first port.
+    #[must_use]
+    pub fn ports(self) -> [usize; 2] {
+        match self {
+            Self::BuildProbe(brew_logical_planner::BuildSide::Right) => [1, 0],
+            _ => [0, 1],
+        }
+    }
+
     /// Return the two physical indices in execution order, apart from direct lookups.
     ///
     /// # Errors
@@ -147,10 +156,7 @@ impl InputOrder {
         if left == right {
             return Err(Error::internal("shared inputs require explicit materialization"));
         }
-        Ok(match self {
-            Self::BuildProbe(brew_logical_planner::BuildSide::Right) => [*right, *left],
-            _ => [*left, *right],
-        })
+        Ok(self.ports().map(|port| inputs[port]))
     }
 }
 

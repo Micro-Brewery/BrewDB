@@ -6,8 +6,7 @@ use brew_common::{Error, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{JoinKind, Plan};
 
-use super::physical_planner::combine_properties;
-use crate::{CrossProduct, DependentJoin, Join, LinkJoin, Operator, PhysicalOperator};
+use crate::{CrossProduct, DependentJoin, Join, LinkJoin, Operator, PhysicalOperator, Properties};
 use brew_expr::BoundSchema;
 
 fn join_schema(kind: JoinKind, left: &BoundSchema, right: &BoundSchema) -> BoundSchema {
@@ -30,7 +29,7 @@ pub(super) fn plan_join(
     };
     let output = join_schema(kind, operators[left].output(), operators[right].output());
     let provided =
-        combine_properties(operators[left].node.properties(), operators[right].node.properties());
+        Properties::combine(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(Join {
         inputs: [left, right],
         kind,
@@ -52,7 +51,7 @@ pub(super) fn plan_cross_product(
     };
     let output = BoundSchema::concat(operators[left].output(), operators[right].output());
     let provided =
-        combine_properties(operators[left].node.properties(), operators[right].node.properties());
+        Properties::combine(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(CrossProduct { inputs: [left, right], output, provided }))
 }
 
@@ -77,7 +76,10 @@ pub(super) fn plan_link_join(
         keyed,
         exprs,
         output,
-        provided: operators[child].node.properties(),
+        provided: Properties::combine(
+            operators[child].node.properties(),
+            operators[parent].node.properties(),
+        ),
     }))
 }
 
@@ -93,7 +95,7 @@ pub(super) fn plan_dependent_join(
     };
     let output = join_schema(kind, operators[left].output(), operators[right].output());
     let provided =
-        combine_properties(operators[left].node.properties(), operators[right].node.properties());
+        Properties::combine(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(DependentJoin {
         inputs: [left, right],
         kind,

@@ -80,6 +80,9 @@ impl PhysicalOperator for Join {
         let left = context.input(self.inputs[0])?;
         let right = context.input(self.inputs[1])?;
         let expected = join_output(self.kind, left.output(), right.output());
+        if self.provided != Properties::combine(left.node.properties(), right.node.properties()) {
+            return Err(Error::internal("physical properties disagree with inputs"));
+        }
         if expected != self.output {
             return Err(Error::internal("physical Join schema disagrees with its inputs"));
         }
@@ -112,6 +115,7 @@ impl PhysicalOperator for Join {
         let left = context.input(pair[0])?;
         let right = context.input(pair[1])?;
         let mut updated = self.clone();
+        updated.provided = Properties::combine(left.node.properties(), right.node.properties());
         updated.inputs = pair;
         updated.output = join_output(self.kind, left.output(), right.output());
         Ok(Arc::new(updated))

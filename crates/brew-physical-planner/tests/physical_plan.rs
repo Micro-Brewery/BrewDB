@@ -155,3 +155,50 @@ fn forward_inputs_and_unreachable_operators_are_rejected() {
         PhysicalPlan::new(vec![source.clone(), source], &arena).expect_err("unreachable source");
     assert!(error.message().contains("unreachable"), "{error}");
 }
+
+#[test]
+fn unknown_boundedness_reaches_both_binary_ports_and_their_parent() -> brew_common::Result<()> {
+    use brew_physical_planner::{Boundedness, Values, plan_physical};
+    for binary in [
+        "SetOp UNION ALL #2",
+        "CrossProduct",
+        "Join INNER on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right",
+    ] {
+        let plan = brew_logical_planner::Plan::parse(&format!(
+            "Limit 1 offset 0\n  {binary}\n    Values #0 [a::INTEGER] rows=[[1::INTEGER]]\n    Values #1 [b::INTEGER] rows=[[2::INTEGER]]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        for port in [0, 1] {
+            let changed = original.rewrite(&plan, &mut |node, ctx| {
+                if let Some(values) = node.downcast_ref::<Values>()
+                    && values.index == port
+                {
+                    let mut replacement = values.clone();
+                    replacement.provided.boundedness = Boundedness::Unknown;
+                    return Ok(Arc::new(replacement));
+                }
+                node.with_new_expressions(node.expressions(), ctx)
+            })?;
+            assert_eq!(changed.root().node.properties().boundedness, Boundedness::Unknown);
+            assert_eq!(original.root().node.properties().boundedness, Boundedness::Finite);
+            let mut stale = changed.operators().to_vec();
+            stale[2] = original.operators()[2].clone();
+            assert!(PhysicalPlan::new(stale, &plan).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn set_inputs_must_agree_in_type_even_when_widths_match() -> brew_common::Result<()> {
+    let plan = brew_logical_planner::Plan::parse(
+        "SetOp UNION ALL #2\n  Values #0 [a::INTEGER] rows=[[1::INTEGER]]\n  Values #1 [b::INTEGER] rows=[[2::INTEGER]]",
+    )?;
+    let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+    let mut operators = physical.operators().to_vec();
+    let mut set = operators[2].node.downcast_ref::<brew_physical_planner::SetOp>().unwrap().clone();
+    set.output = BoundSchema::numbered(vec![Field::new("a", LogicalType::BigInt)], 2);
+    operators[2].node = Arc::new(set);
+    assert!(PhysicalPlan::new(operators, &plan).is_err());
+    Ok(())
+}

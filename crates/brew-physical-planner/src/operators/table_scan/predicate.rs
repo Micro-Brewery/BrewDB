@@ -25,9 +25,11 @@ impl ScanPredicate {
     /// Logical metadata shortcuts are valid only for the expression they analyzed.
     #[must_use]
     pub fn is_original(&self, plan: &Plan) -> bool {
-        plan.node(self.logical)
-            .downcast_ref::<Filter>()
-            .is_some_and(|f| f.predicate == self.predicate)
+        (self.logical as usize) < plan.node_count()
+            && plan
+                .node(self.logical)
+                .downcast_ref::<Filter>()
+                .is_some_and(|f| f.predicate == self.predicate)
     }
 
     /// Bind a complete predicate only when its logical input supports row evaluation.

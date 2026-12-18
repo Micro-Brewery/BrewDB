@@ -23,7 +23,7 @@ use brew_expr::{
     FunctionExpr, InputExpr, LambdaExpr, LambdaParamExpr, Slice, WindowExpr,
 };
 use brew_physical_planner::{
-    self as physical, Bound, JoinKind, NodeRef, PhysicalPlan, TableReference,
+    self as physical, Bound, JoinKind, NodeRef, PhysicalNodeId, PhysicalPlan, TableReference,
 };
 
 /// Why the compiled engine will not run a query.
@@ -226,7 +226,7 @@ pub enum Rel {
     /// for its chunks.
     Scan {
         /// Physical occurrence retained for the scan driver, including rewritten predicates.
-        physical: usize,
+        physical: PhysicalNodeId,
         /// The `TableScan` node in the plan.
         node: NodeRef,
         /// Structured catalog/schema/table identifier.
@@ -459,18 +459,13 @@ pub(crate) fn lower(plan: &brew_logical_planner::Plan) -> Result<Rel> {
 /// A [`Refusal`] naming the first physical operator, type, or expression the compiled engine does
 /// not run.
 pub fn lower_physical(physical: &PhysicalPlan, expressions: &dyn ExprAccess) -> Result<Rel> {
-    let root = physical
-        .operators()
-        .len()
-        .checked_sub(1)
-        .ok_or_else(|| Refusal::new("PhysicalPlan", "physical plan has no root operator"))?;
-    lower_at(physical, expressions, root)
+    lower_at(physical, expressions, physical.root_id())
 }
 
 pub(crate) fn lower_at(
     physical: &PhysicalPlan,
     expressions: &dyn ExprAccess,
-    root: usize,
+    root: PhysicalNodeId,
 ) -> Result<Rel> {
     let mut l = Lower { expressions, physical };
     let (rel, _) = l.node(root)?;
@@ -499,9 +494,12 @@ impl Lower<'_> {
         Ok(out)
     }
 
-    fn node(&mut self, at: usize) -> Result<(Rel, Bindings)> {
+    fn node(&mut self, at: PhysicalNodeId) -> Result<(Rel, Bindings)> {
         let expressions = self.expressions;
-        let operator = &self.physical.operators()[at];
+        let invalid =
+            |err: brew_common::Error| Refusal::new("PhysicalPlan", err.message().to_owned());
+        let operator = self.physical.operator(at).map_err(invalid)?;
+        let input_id = |port| self.physical.input_id(at, port).map_err(invalid);
         let logical_ref = operator.logical;
         let node = operator.node.as_ref();
 
@@ -560,12 +558,12 @@ impl Lower<'_> {
             let bindings = numbered(values.index, columns.len());
             Ok((Rel::Values { rows: out, columns }, bindings))
         } else if let Some(filter) = node.downcast_ref::<physical::Filter>() {
-            let (input, bindings) = self.node(filter.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let view = filter.bindings.expressions(expressions);
             let predicate = self.expr_in(&view, filter.predicate, &bindings)?;
             Ok((Rel::Filter { input: Box::new(input), predicate }, bindings))
         } else if let Some(project) = node.downcast_ref::<physical::Project>() {
-            let (input, bindings) = self.node(project.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let view = project.bindings.expressions(expressions);
             let mut out = Vec::with_capacity(project.exprs.len());
             let mut columns = Vec::with_capacity(project.exprs.len());
@@ -577,7 +575,7 @@ impl Lower<'_> {
             let bindings = project.output.bindings().to_vec();
             Ok((Rel::Project { input: Box::new(input), exprs: out, columns }, bindings))
         } else if let Some(agg) = node.downcast_ref::<physical::Aggregate>() {
-            let (input, bindings) = self.node(agg.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let (groups, calls) = agg
                 .effective_expressions()
                 .map_err(|err| Refusal::new("Aggregate", err.message().to_owned()))?;
@@ -613,11 +611,11 @@ impl Lower<'_> {
             };
             Ok((rel, bindings))
         } else if let Some(sort) = node.downcast_ref::<physical::Sort>() {
-            let (input, bindings) = self.node(sort.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let keys = self.keys(sort.effective_keys(expressions), &bindings)?;
             Ok((Rel::Sort { input: Box::new(input), keys }, bindings))
         } else if let Some(top) = node.downcast_ref::<physical::TopN>() {
-            let (input, bindings) = self.node(top.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let keys = self.keys(top.effective_keys(expressions), &bindings)?;
             Ok((
                 Rel::TopN { input: Box::new(input), keys, count: top.count, offset: top.offset },
@@ -638,7 +636,7 @@ impl Lower<'_> {
                     return Err(Refusal::new("Limit", "the offset is read from a subquery"));
                 }
             };
-            let (input, bindings) = self.node(limit.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             Ok((Rel::Limit { input: Box::new(input), count, offset }, bindings))
         } else if let Some(fetch) = node.downcast_ref::<physical::Fetch>() {
             let physical::FetchTarget::Catalog(table_ref) = &fetch.target else {
@@ -651,7 +649,7 @@ impl Lower<'_> {
                 ));
             }
             let columns = Self::schema_columns(fetch.output.fields())?;
-            let (input, bindings) = self.node(fetch.input)?;
+            let (input, bindings) = self.node(input_id(0)?)?;
             let row = self.expr(fetch.row, &bindings)?;
             let bindings = numbered(fetch.index, columns.len());
             let table_ref = table_ref.clone();
@@ -671,8 +669,8 @@ impl Lower<'_> {
                     ));
                 }
             };
-            let (left, lb) = self.node(join.inputs[0])?;
-            let (right, rb) = self.node(join.inputs[1])?;
+            let (left, lb) = self.node(input_id(0)?)?;
+            let (right, rb) = self.node(input_id(1)?)?;
             let both: Bindings = lb.iter().chain(&rb).copied().collect();
             let mut conjuncts = Vec::new();
             for c in &join.exprs {
