@@ -9509,6 +9509,69 @@ mod tests {
     }
 
     #[test]
+    fn grouped_distinct_merges_every_batch_before_emitting_a_split() {
+        use super::pairs;
+        let (plan, schema) = grouped_distinct_plan();
+        let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
+        let pool = brew_pipeline::Pool::new(4);
+        let memory = Memory::unlimited();
+        // The last batch introduces a second group in the hot group's radix
+        // bucket. It must survive even though it contributes no pairs.
+        let bucket = |key| pairs::split_of(pairs::group_hash(key, true), pairs::PARTITIONS);
+        let other = (8..).find(|&key| bucket(key) == bucket(7)).unwrap();
+        let rows = brew_vector::VECTOR_SIZE;
+        for (workers, degree) in [(4, 4), (2, 1)] {
+            let (sink, out) =
+                AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
+                    .unwrap();
+            let sink = sink.top_counts(2, 0);
+            let start = std::sync::Barrier::new(workers);
+            std::thread::scope(|scope| {
+                for worker in 0..workers {
+                    let (sink, start) = (&sink, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut local = sink.local();
+                        // Each worker overlaps its neighbour by one full batch.
+                        for batch in [worker, worker + 1] {
+                            let input = Chunk::new(vec![
+                                Vector::constant(LogicalType::Integer, Value::Integer(7), rows),
+                                Vector::sequence((batch * rows) as i64, 1, rows),
+                            ])
+                            .unwrap();
+                            sink.sink(&input, &mut local).unwrap();
+                        }
+                        let tail = Chunk::new(vec![
+                            Vector::from_values(
+                                LogicalType::Integer,
+                                &[Value::Integer(7), Value::Integer(other)],
+                            )
+                            .unwrap(),
+                            Vector::from_values(
+                                LogicalType::BigInt,
+                                &[Value::BigInt(-1 - worker as i64), Value::Null],
+                            )
+                            .unwrap(),
+                        ])
+                        .unwrap();
+                        sink.sink(&tail, &mut local).unwrap();
+                        assert!(local.grouped_distinct.used());
+                        sink.combine(local).unwrap();
+                    });
+                }
+            });
+            sink.finalize(&pool.lease_all(degree)).unwrap();
+            let result = answer(&out);
+            let distinct = (workers + 1) * rows + workers;
+            assert_eq!(result.len(), 2);
+            assert!(result.contains(&vec![Value::Integer(7), Value::BigInt(distinct as i64)]));
+            assert!(result.contains(&vec![Value::Integer(other), Value::BigInt(0)]));
+            drop((sink, out));
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
     fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
         let (plan, schema) = grouped_distinct_plan();
         let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();

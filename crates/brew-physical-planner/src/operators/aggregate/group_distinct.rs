@@ -763,7 +763,9 @@ fn count_groups(
     drop(table.working);
     timing.stop(0);
 
-    if !piece.whole {
+    // Only a piece covering every pair partition can select final rows.
+    // The last piece also owns the NULL arguments, even when it is partial.
+    if parts.len() != counted.len() {
         // Move the reservation with the vectors. Only the buckets were temporary.
         return Ok(Tallied::Part(Partial {
             split,
@@ -958,8 +960,6 @@ struct Partial {
 struct Piece {
     split: usize,
     parts: std::ops::Range<usize>,
-    /// Whether this piece has the whole split and so can take its own top rows.
-    whole: bool,
 }
 
 /// How many pairs each split was handed, which is what decides how the counting pass is cut up.
@@ -996,16 +996,12 @@ fn counting_pieces(sizes: &[usize], parts: usize, degree: usize) -> Vec<Piece> {
     let fair = total.div_ceil(degree.max(1)).max(1);
     let mut pieces = Vec::with_capacity(sizes.len());
     for (split, &size) in sizes.iter().enumerate() {
-        let ways = if size > fair { size.div_ceil(fair).min(parts) } else { 1 };
-        if ways < 2 {
-            pieces.push(Piece { split, parts: 0..parts, whole: true });
-            continue;
-        }
+        let ways = size.div_ceil(fair).min(parts).max(1);
         let per = parts.div_ceil(ways);
         let mut from = 0;
         while from < parts {
             let to = (from + per).min(parts);
-            pieces.push(Piece { split, parts: from..to, whole: false });
+            pieces.push(Piece { split, parts: from..to });
             from = to;
         }
     }
@@ -1695,8 +1691,9 @@ mod tests {
         let mut run = Run::new(&input);
         run.push(Record { group: 1, user: 2 }, true).unwrap();
         let counted = distinct_pairs(vec![run], 1, &input).unwrap();
-        let piece = super::Piece { split: 0, parts: 0..1, whole: false };
-        let part = count_groups(&[counted], &piece, &[], &signed(), 1, &memory).unwrap();
+        let empty = distinct_pairs(Vec::<Run>::new(), 1, &input).unwrap();
+        let piece = super::Piece { split: 0, parts: 1..2 };
+        let part = count_groups(&[empty, counted], &piece, &[], &signed(), 1, &memory).unwrap();
         // 64 buckets, four i32 keys and four i64 counts.
         assert_eq!(memory.peak(), 304);
         assert_eq!(memory.used(), 48);
@@ -2045,8 +2042,9 @@ mod tests {
         let make_runs = || {
             // Build only the payload against this deliberately tight limit.
             let mut local: Vec<_> = (0..super::PARTITIONS).map(|_| Run::new(&memory)).collect();
-            for (i, run) in local.iter_mut().take(8).enumerate() {
-                run.push(Record { group: 3, user: i as i64 }, true).unwrap();
+            // Leave an empty prefix and gaps before the last bucket.
+            for i in (7..super::PARTITIONS).step_by(8) {
+                local[i].push(Record { group: 3, user: i as i64 }, true).unwrap();
             }
             local
         };
@@ -2079,7 +2077,7 @@ mod tests {
         assert_eq!(memory.used(), payload + descriptors);
         memory.set_limit(None);
         let result = distinct_pairs(claimed, 1, &memory).unwrap();
-        drop(result);
+        assert_eq!(rows_of(&[result], 1, &signed()), [vec![Value::Integer(3), Value::BigInt(8)]]);
         assert_eq!(memory.used(), 0);
         assert_eq!(parent.used(), 173);
     }
