@@ -92,3 +92,17 @@ query II
 SELECT v, count(*) AS c FROM readings GROUP BY v ORDER BY c DESC LIMIT 1;
 ----
 3	2
+
+# A semi join reads both sides in its residual but exposes only its left input.
+query III
+SELECT a.v, b.n, b.total
+FROM readings a
+JOIN (SELECT v AS k, sum(v) AS total, count(*) AS n FROM readings GROUP BY v) b
+  ON a.v = b.k
+SEMI JOIN (VALUES (1, 0), (2, 1), (3, 1), (3, 0)) s(k, n)
+  ON b.k = s.k AND b.n > s.n
+ORDER BY a.v;
+----
+1	1	1
+3	2	6
+3	2	6
