@@ -9464,7 +9464,7 @@ mod tests {
         let memory = Memory::unlimited();
         // The last batch introduces a second group in the hot group's radix
         // bucket. It must survive even though it contributes no pairs.
-        let bucket = |key| pairs::split_of(pairs::group_hash(key, true), pairs::PARTITIONS);
+        let bucket = |key| pairs::group_partition(pairs::group_hash(key, true));
         let other = (8..).find(|&key| bucket(key) == bucket(7)).unwrap();
         let rows = brew_vector::VECTOR_SIZE;
         for (workers, degree, top) in [(4, 4, true), (2, 1, true), (4, 4, false), (2, 1, false)] {
@@ -10338,6 +10338,22 @@ mod tests {
         assert_eq!(size_of::<EncodedCountRecord<()>>(), 16);
         assert_eq!(size_of::<EncodedCountRecord<Tucked>>(), 16);
         assert_eq!(size_of::<EncodedCountRecord<i64>>(), 24);
+    }
+
+    #[test]
+    fn cache_splits_use_different_bits_from_the_initial_radix_partition() {
+        let row = FixedRecord { first: 1, second: 2, sum: 0, mean: 0 };
+        for (fixed_valid, encoded_valid, fixed_route, encoded_route) in [
+            (FixedRecord::ALL, EncodedValid::ALL, (3, 48), (62, 36)),
+            (FixedRecord::SECOND, EncodedValid::SECOND | EncodedValid::THIRD, (43, 53), (42, 29)),
+        ] {
+            let fixed = super::fixed_hash(row, fixed_valid);
+            let encoded = encoded_hash(1, 2_i64, 3, encoded_valid, 0);
+            assert_eq!((fixed >> 58, super::fixed_split(fixed, 64)), fixed_route);
+            assert_eq!((encoded >> 26, super::encoded_split(encoded, 64)), encoded_route);
+            assert_eq!(super::fixed_split(fixed, 1), 0);
+            assert_eq!(super::encoded_split(encoded, 1), 0);
+        }
     }
 
     #[test]

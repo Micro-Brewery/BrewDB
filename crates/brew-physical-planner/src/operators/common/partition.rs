@@ -1,6 +1,9 @@
 //! Workers publish complete sets of runs. Each run owns its payload, each
 //! partition owns its run descriptors and the directory owns the slots.
 //! Readers start after combine, so a failed reservation cannot wait for them.
+//! A directory checks the number of runs, not their distribution. The caller
+//! owns the key and routing rules, including whether adjacent slots can be
+//! consumed together without separating equal keys.
 
 use std::ops::Range;
 use std::sync::Mutex;

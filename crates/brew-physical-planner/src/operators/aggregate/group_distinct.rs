@@ -472,9 +472,7 @@ impl Exchange {
             Shape::Alone(_) => nulls_of(keys[0].vector),
             Shape::Many(_) => None,
         };
-        if local.partitions.is_empty() {
-            local.partitions = Run::partitions(&local.memory, &mut local.scratch)?;
-        }
+        let pairs = Run::partitions(&mut local.partitions, &local.memory, &mut local.scratch)?;
         let mut repeat = Repeat::default();
         if !nulled {
             match group_nulls {
@@ -482,7 +480,7 @@ impl Exchange {
                     for (row, &user) in held_user.iter().enumerate() {
                         let group = reader.at(row);
                         if repeat.fresh(group, true, user) {
-                            scatter(&mut local.partitions, group, true, user)?;
+                            scatter(pairs, group, true, user)?;
                         }
                     }
                 }
@@ -491,7 +489,7 @@ impl Exchange {
                         let valid = !nulls.is_null_at(row);
                         let group = if valid { reader.at(row) } else { 0 };
                         if repeat.fresh(group, valid, user) {
-                            scatter(&mut local.partitions, group, valid, user)?;
+                            scatter(pairs, group, valid, user)?;
                         }
                     }
                 }
@@ -509,10 +507,10 @@ impl Exchange {
                 let valid = group_nulls.is_none_or(|nulls| !nulls.is_null_at(row));
                 let group = if valid { reader.at(row) } else { 0 };
                 if user.is_null_at(row) {
-                    let at = pairs::split_of(pairs::group_hash(group, valid), PARTITIONS);
+                    let at = pairs::group_partition(pairs::group_hash(group, valid));
                     local.null_arguments[at].record(group, valid)?;
                 } else if repeat.fresh(group, valid, held) {
-                    scatter(&mut local.partitions, group, valid, held)?;
+                    scatter(pairs, group, valid, held)?;
                 }
             }
         }
@@ -2137,6 +2135,54 @@ mod tests {
         assert_eq!(rows_of(&[result], 1, &signed()), [vec![Value::Integer(3), Value::BigInt(8)]]);
         assert_eq!(memory.used(), 0);
         assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
+    fn wide_distinct_routes_both_payloads_by_composite_group() {
+        use super::{Key, WideExchange, WideLocal};
+        // INTEGER uses the high six bits of the unmodified 64-bit group
+        // hash. TINYINT has 257 codes including NULL, five per range.
+        let memory = Memory::unlimited();
+        for (kind, groups, owners) in [
+            (
+                LogicalType::Integer,
+                [
+                    Value::Null,
+                    Value::Integer(i32::MIN),
+                    Value::Integer(0),
+                    Value::Integer(7),
+                    Value::Integer(i32::MAX),
+                ],
+                [0, 13, 14, 43, 9],
+            ),
+            (
+                LogicalType::TinyInt,
+                [
+                    Value::Null,
+                    Value::TinyInt(i8::MIN),
+                    Value::TinyInt(-125),
+                    Value::TinyInt(-124),
+                    Value::TinyInt(i8::MAX),
+                ],
+                [0, 0, 0, 1, 51],
+            ),
+        ] {
+            let column = Vector::from_values(kind.clone(), &groups).unwrap();
+            let keys = [Key::new(&column, &kind)];
+            let slot = std::sync::OnceLock::new();
+            let mut local = WideLocal::new(&memory);
+            for users in
+                [Vector::sequence(0, 1, 5), Vector::constant(LogicalType::BigInt, Value::Null, 5)]
+            {
+                assert!(WideExchange::buffer(&slot, &keys, &users, 5, &mut local).unwrap());
+            }
+            for (row, owner) in owners.into_iter().enumerate() {
+                let run = &local.partitions[owner];
+                let index = owners[..row].iter().filter(|&&p| p == owner).count();
+                assert_eq!(run.pairs[index], (run.null_groups[index], row as i64));
+            }
+        }
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
