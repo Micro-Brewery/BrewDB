@@ -33,8 +33,7 @@ pub type BigIntSet = HashSet<i64, BuildHasherDefault<Digest>>;
 
 impl PartialEq for Key {
     fn eq(&self, other: &Self) -> bool {
-        self.0.len() == other.0.len()
-            && self.0.iter().zip(&other.0).all(|(left, right)| same(left, right))
+        same_row(&self.0, &other.0)
     }
 }
 
@@ -42,9 +41,24 @@ impl Eq for Key {}
 
 impl Hash for Key {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for value in &self.0 {
-            hash_value(value, state);
-        }
+        hash_row(&self.0, state);
+    }
+}
+
+/// Compare and hash rows already owned by a recursive UNION's output.
+pub(crate) fn same_row(left: &[Value], right: &[Value]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same(a, b))
+}
+
+pub(crate) fn digest(row: &[Value]) -> u64 {
+    let mut state = Digest::default();
+    hash_row(row, &mut state);
+    state.finish()
+}
+
+fn hash_row<H: Hasher>(row: &[Value], state: &mut H) {
+    for value in row {
+        hash_value(value, state);
     }
 }
 

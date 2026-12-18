@@ -31,19 +31,24 @@
 //! one per key whose answer changed, so a state that moved and came back to the same answer is no
 //! work.
 
+mod union;
+
+#[cfg(test)]
+mod tests;
+
 use std::sync::{Arc, Mutex};
+use union::UnionSink;
 
 use brew_common::{Error, LogicalType, Reservation, Result, Value};
+use brew_expr::BoundSchema;
 use brew_functions::aggregate::Accumulator;
-use brew_pipeline::Sink;
-use brew_pipeline::{Lease, Progress};
-use brew_vector::Chunk;
+use brew_pipeline::{Lease, Progress, Sink};
+use brew_vector::{Builder, Chunk, VECTOR_SIZE, Vector};
 
 use crate::operators::Buffered;
 use crate::operators::common::gather::{self, Gather, Gathering};
-use crate::operators::common::key::{Key, RowMap, RowSet, same};
-use crate::operators::common::rows;
-use brew_expr::BoundSchema;
+use crate::operators::common::key::{Key, RowMap, same};
+use crate::operators::common::{reserved_vec, rows};
 
 /// Runs the recursive term once using the current lease and fresh CTE readers.
 pub trait IterationDriver<'q>: std::fmt::Debug + Send + Sync {
@@ -82,16 +87,15 @@ pub(crate) struct RecursiveCteSink<'a> {
     /// The types of the rows a round reads, which are the anchor's with `ALL` and aggregates, and
     /// the table's otherwise.
     working: Vec<LogicalType>,
-    /// How many rows the query reads, when a limit says so. The rounds stop once this many are
-    /// produced and the rest are dropped. Never set with a key.
-    wanted: Option<usize>,
-    /// The anchor's rows, as every instance gathered them.
-    anchor: Mutex<Vec<Vec<Value>>>,
-    /// What the anchor's rows are charged, given back once the finished chunks are charged instead.
-    charged: Mutex<Vec<Reservation>>,
-    /// What the finished chunks are charged, held for as long as they are readable.
-    held: Mutex<Reservation>,
+    anchor: Anchor,
     out: Buffered,
+}
+
+#[derive(Debug)]
+enum Anchor {
+    Union(Arc<UnionSink>),
+    // USING KEY must see every input row, including overwritten values and fold arguments.
+    Keyed(Mutex<Gathering>),
 }
 
 impl<'a> RecursiveCteSink<'a> {
@@ -106,41 +110,50 @@ impl<'a> RecursiveCteSink<'a> {
         wanted: Option<usize>,
     ) -> (Self, Buffered) {
         let out = Buffered::new();
-        let held = Mutex::new(round.memory.reservation());
-        let fixpoint = Self {
-            round,
-            schema,
-            all,
-            key,
-            folds,
-            working,
-            wanted,
-            anchor: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
-            held,
-            out: out.clone(),
+        let anchor = if key.is_empty() {
+            Anchor::Union(Arc::new(UnionSink::new(&round.memory, all, wanted)))
+        } else {
+            Anchor::Keyed(Mutex::new(gather::gathering(&round.memory)))
         };
+        let fixpoint = Self { round, schema, all, key, folds, working, anchor, out: out.clone() };
         (fixpoint, out)
     }
 
-    /// The rows one round makes, given the rows the round before passed on and every row produced
-    /// so far.
+    /// Pack both bindings before accepting any new rows. Every CteScan opens
+    /// its own reader on the same immutable chunks and their reservation.
+    fn bindings(
+        &self,
+        working: &[Vec<Value>],
+        so_far: &[Vec<Value>],
+    ) -> Result<Vec<(u32, Buffered)>> {
+        let bind = |types: &[LogicalType], rows: &[Vec<Value>]| -> Result<Buffered> {
+            let mut held = self.round.memory.reservation();
+            let mut chunks =
+                reserved_vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE), &mut held)?;
+            for batch in rows.chunks(VECTOR_SIZE) {
+                self.round.cancel.check()?;
+                chunks.push(pack(types, batch, &mut held)?);
+            }
+            let table = Buffered::new();
+            table.charge(vec![held])?;
+            table.fill(chunks)?;
+            Ok(table)
+        };
+        let mut bindings = vec![(self.round.cte, bind(&self.working, working)?)];
+        if let Some(recurring) = self.round.recurring {
+            bindings.push((recurring, bind(&self.schema.types(), so_far)?));
+        }
+        Ok(bindings)
+    }
+
+    /// A keyed round gathers all rows before applying replacements or folds.
     fn round(
         &self,
         working: &[Vec<Value>],
         so_far: &[Vec<Value>],
         lease: &Lease<'_>,
     ) -> Result<Vec<Vec<Value>>> {
-        let mut charged = self.round.memory.reservation();
-        let table = Buffered::new();
-        table.fill(rows::chunks(&self.working, working, &mut charged)?)?;
-        let mut held = Vec::with_capacity(2);
-        held.push((self.round.cte, table));
-        if let Some(recurring) = self.round.recurring {
-            let snapshot = Buffered::new();
-            snapshot.fill(rows::chunks(&self.schema.types(), so_far, &mut charged)?)?;
-            held.push((recurring, snapshot));
-        }
+        let held = self.bindings(working, so_far)?;
         let (gather, made) = Gather::new(&self.round.memory);
         self.round.driver.run(held, Arc::new(gather), lease)?;
         made.take()
@@ -148,66 +161,85 @@ impl<'a> RecursiveCteSink<'a> {
 }
 
 impl Sink for RecursiveCteSink<'_> {
-    type Local = Gathering;
+    type Local = ();
 
-    fn local(&self) -> Gathering {
-        gather::gathering(&self.round.memory)
-    }
+    fn local(&self) {}
 
-    /// Not yet, because the anchor's rows come out first and in the order they arrived.
     fn parallel(&self) -> bool {
         false
     }
 
-    fn sink(&self, chunk: &Chunk, local: &mut Gathering) -> Result<Progress> {
-        gather::take(chunk, local)?;
-        Ok(Progress::More)
+    fn sink(&self, chunk: &Chunk, (): &mut ()) -> Result<Progress> {
+        match &self.anchor {
+            Anchor::Union(union) => union.sink(chunk, &mut ()),
+            Anchor::Keyed(anchor) => {
+                gather::take(chunk, &mut *anchor.lock().map_err(poisoned)?)?;
+                Ok(Progress::More)
+            }
+        }
     }
 
-    fn combine(&self, local: Gathering) -> Result<()> {
-        let (rows, charged) = gather::into_parts(local);
-        self.anchor.lock().map_err(poisoned)?.extend(rows);
-        self.charged.lock().map_err(poisoned)?.push(charged);
+    fn combine(&self, (): ()) -> Result<()> {
         Ok(())
+    }
+
+    fn abort(&self, _: &Error) {
+        match &self.anchor {
+            Anchor::Union(union) => drop(union.take(&self.round.memory)),
+            Anchor::Keyed(anchor) => {
+                if let Ok(mut input) = anchor.lock() {
+                    *input = gather::gathering(&self.round.memory);
+                }
+            }
+        }
     }
 
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
-        let anchor = std::mem::take(&mut *self.anchor.lock().map_err(poisoned)?);
-        let out = if self.key.is_empty() {
-            self.listed(anchor, threads)?
-        } else {
-            self.keyed(anchor, threads)?
+        let mut held = self.round.memory.reservation();
+        let types = self.schema.types();
+        let chunks = match &self.anchor {
+            Anchor::Union(union) => {
+                let result = self.listed(union, threads);
+                // Take the accumulated rows even on cancellation or a driver failure.
+                let rows = union.take(&self.round.memory)?;
+                result?;
+                rows.finish(&types, &self.round.cancel, &mut held)?
+            }
+            Anchor::Keyed(anchor) => {
+                let input = std::mem::replace(
+                    &mut *anchor.lock().map_err(poisoned)?,
+                    gather::gathering(&self.round.memory),
+                );
+                let (rows, _charged) = gather::into_parts(input);
+                let out = self.keyed(rows, threads)?;
+                rows::chunks(&types, &out, &mut held)?
+            }
         };
-        let mut held = self.held.lock().map_err(poisoned)?;
-        let chunks = rows::chunks(&self.schema.types(), &out, &mut held)?;
-        self.out.fill(chunks)?;
-        self.charged.lock().map_err(poisoned)?.clear();
-        Ok(())
+        self.round.cancel.check()?;
+        self.out.charge(vec![held])?;
+        self.out.fill(chunks)
     }
 }
 
 impl RecursiveCteSink<'_> {
-    /// Every row every round produced, in the order they came, without a key.
-    fn listed(&self, mut working: Vec<Vec<Value>>, threads: &Lease<'_>) -> Result<Vec<Vec<Value>>> {
-        let mut seen = RowSet::default();
-        if !self.all {
-            working.retain(|row| seen.insert(Key(row.clone())));
-        }
-        let mut out = working.clone();
-        let enough = |out: &Vec<Vec<Value>>| self.wanted.is_some_and(|wanted| out.len() >= wanted);
-        while !working.is_empty() && !enough(&out) {
+    /// The suffix added by the last round is the next working table. A round
+    /// that appends nothing (including duplicates only) reaches the fixpoint.
+    fn listed(&self, union: &Arc<UnionSink>, threads: &Lease<'_>) -> Result<()> {
+        let mut start = 0;
+        loop {
             self.round.cancel.check()?;
-            let mut made = self.round(&working, &out, threads)?;
-            if !self.all {
-                made.retain(|row| seen.insert(Key(row.clone())));
-            }
-            out.extend(made.iter().cloned());
-            working = made;
+            let bindings = {
+                let rows = union.rows.lock().map_err(poisoned)?;
+                let end = rows.out.len();
+                if start == end || union.wanted.is_some_and(|limit| end >= limit) {
+                    return Ok(());
+                }
+                let bindings = self.bindings(&rows.out[start..], &rows.out)?;
+                start = end;
+                bindings
+            };
+            self.round.driver.run(bindings, union.clone(), threads)?;
         }
-        if let Some(wanted) = self.wanted {
-            out.truncate(wanted);
-        }
-        Ok(out)
     }
 
     /// The last row each key was given, keys in the order they first came, with a key.
@@ -339,6 +371,37 @@ impl RecursiveCteSink<'_> {
     fn key_of(&self, row: &[Value]) -> Key {
         Key(self.key.iter().map(|&at| row[at].clone()).collect())
     }
+}
+
+/// Build the columns directly from borrowed rows. The caller has already
+/// reserved the chunk headers. A flat builder moves its payload to the vector.
+fn pack(types: &[LogicalType], batch: &[Vec<Value>], held: &mut Reservation) -> Result<Chunk> {
+    let mut columns = reserved_vec::with_capacity(types.len(), held)?;
+    for (at, ty) in types.iter().enumerate() {
+        let start = held.bytes();
+        let mut builder = Builder::new(ty.clone(), 0);
+        let mut nullable = false;
+        for row in batch {
+            let value = row.get(at).unwrap_or(&Value::Null);
+            nullable |= value.is_null();
+            builder.push_reserved(value, held)?;
+        }
+        // Validity is built while the builder still holds its own null bits.
+        if nullable {
+            held.grow((batch.len().div_ceil(64) * size_of::<u64>()) as u64)?;
+        }
+        let column = builder.finish()?;
+        drop(builder);
+        let reserved = held.bytes() - start;
+        let payload = (column.footprint() - size_of::<Vector>()) as u64;
+        if reserved > payload {
+            held.shrink(reserved - payload);
+        } else if reserved < payload {
+            held.grow(payload - reserved)?;
+        }
+        columns.push(column);
+    }
+    Chunk::with_rows(columns, batch.len())
 }
 
 /// An aggregate in `USING KEY`.
