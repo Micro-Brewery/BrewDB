@@ -1397,13 +1397,8 @@ mod tests {
         let mut stats = physical
             .aggregate_statistics(&plan, &TestCatalog(catalog), &brew_common::Session::new())
             .unwrap();
-        let (index, _) = physical
-            .operators()
-            .iter()
-            .enumerate()
-            .find(|(_, op)| op.node.downcast_ref::<brew_physical_planner::Aggregate>().is_some())
-            .unwrap();
-        match stats.take(&physical.operators()[index])?.1? {
+        let id = physical.input_id(physical.root_id(), 0).unwrap();
+        match stats.take(id)?.1? {
             StoredAggregate::Groups(groups, "cask pair frequencies") => Some(groups),
             other => panic!("unexpected stored result: {other:?}"),
         }

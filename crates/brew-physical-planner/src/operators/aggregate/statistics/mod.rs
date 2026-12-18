@@ -5,7 +5,7 @@ mod frequencies;
 mod summary;
 
 use crate::operators::{AggregateBound, stored_column, whole_table};
-use crate::{Aggregate, Operator, PhysicalPlan, TableScan, TableScanSource};
+use crate::{Aggregate, Operator, PhysicalNodeId, PhysicalPlan, TableScan, TableScanSource};
 use bounds::aggregate_bound;
 use brew_common::{Error, LogicalType, Result, Rule, Session, Value};
 use brew_logical_planner::{self as logical, AggregateExpr, ColumnExpr, NodeRef, Plan, Slice};
@@ -201,8 +201,8 @@ pub struct AggregateStatistics<'a> {
 
 #[derive(Debug)]
 struct AggregateStatisticsEntry<'a> {
-    aggregate: Operator,
-    input: Operator,
+    aggregate: PhysicalNodeId,
+    input: PhysicalNodeId,
     bound: AggregateBound,
     stored: Option<StoredAggregate<'a>>,
 }
@@ -225,11 +225,10 @@ impl<'a> AggregateStatistics<'a> {
     /// Propagates errors from the fallback metadata lookup.
     pub fn summary_for_scan(
         &self,
-        scan: &Operator,
+        scan: PhysicalNodeId,
         fallback: impl FnOnce() -> Result<Option<Vec<Value>>>,
     ) -> Result<Option<Vec<Value>>> {
-        let Some(entry) = self.entries.iter().find(|entry| same_operator(&entry.input, scan))
-        else {
+        let Some(entry) = self.entries.iter().find(|entry| entry.input == scan) else {
             return fallback();
         };
         Ok(match &entry.stored {
@@ -241,10 +240,9 @@ impl<'a> AggregateStatistics<'a> {
     /// Consume a probe, including a remembered miss, for this physical operator.
     pub fn take(
         &mut self,
-        operator: &Operator,
+        operator: PhysicalNodeId,
     ) -> Option<(AggregateBound, Option<StoredAggregate<'a>>)> {
-        let index =
-            self.entries.iter().position(|entry| same_operator(&entry.aggregate, operator))?;
+        let index = self.entries.iter().position(|entry| entry.aggregate == operator)?;
         let entry = self.entries.swap_remove(index);
         Some((entry.bound, entry.stored))
     }
@@ -263,9 +261,13 @@ impl PhysicalPlan {
         scan: &Operator,
     ) -> Result<Option<Vec<Value>>> {
         let nodes = self.operators();
-        let Some(index) = nodes.iter().position(|op| same_operator(op, scan)) else {
+        // The legacy driver hands us an Arc rather than an occurrence ID.
+        // A shared description alone cannot choose between two consumers.
+        let mut matches = nodes.iter().enumerate().filter(|(_, op)| same_operator(op, scan));
+        let Some((index, _)) = matches.next() else { return Ok(None) };
+        if matches.next().is_some() {
             return Ok(None);
-        };
+        }
         let Some((parent, op)) = consumer(nodes, index) else { return Ok(None) };
         let op = if op.node.downcast_ref::<crate::Filter>().is_some() {
             let Some((_, aggregate)) = consumer(nodes, parent) else { return Ok(None) };
@@ -298,17 +300,18 @@ impl PhysicalPlan {
         plan: &Plan,
         catalog: &dyn TableResolver<'a>,
         session: &Session,
-        index: usize,
+        id: PhysicalNodeId,
     ) -> Result<(AggregateBound, Option<StoredAggregate<'a>>)> {
         let nodes = self.operators();
-        let aggregate = nodes
-            .get(index)
-            .and_then(|op| op.node.downcast_ref::<Aggregate>())
+        let aggregate = self
+            .operator(id)?
+            .node
+            .downcast_ref::<Aggregate>()
             .ok_or_else(|| Error::internal("expected a physical aggregate"))?;
         if !aggregate.can_use_logical_statistics(plan) {
             return Ok((AggregateBound::default(), None));
         }
-        let bound = aggregate_bound(plan, nodes, index);
+        let bound = aggregate_bound(plan, nodes, id.index);
         let stored = StoredAggregate::lookup(plan, catalog, session, nodes, aggregate, bound)?;
         Ok((bound, stored))
     }
@@ -362,10 +365,11 @@ impl PhysicalPlan {
             } else {
                 (at, aggregate)
             };
-            let (bound, stored) = self.resolve_aggregate(plan, catalog, session, at)?;
+            let id = self.node_id(at);
+            let (bound, stored) = self.resolve_aggregate(plan, catalog, session, id)?;
             stats.entries.push(AggregateStatisticsEntry {
-                aggregate: nodes[at].clone(),
-                input: nodes[aggregate.input].clone(),
+                aggregate: id,
+                input: self.node_id(aggregate.input),
                 bound,
                 stored,
             });
@@ -419,7 +423,8 @@ mod tests {
         let mut statistics =
             changed.aggregate_statistics(&plan, &NoTables, &Session::new()).unwrap();
         assert!(!statistics.is_exact());
-        let (bound, stored) = statistics.take(&changed.operators()[1]).unwrap();
+        let (bound, stored) =
+            statistics.take(changed.input_id(changed.root_id(), 0).unwrap()).unwrap();
         assert!(stored.is_none());
         assert_eq!(bound.top_counts, None);
         assert_eq!(aggregate_bound(&plan, original.operators(), 1).top_counts, Some((1, 0)));
@@ -434,11 +439,7 @@ mod tests {
         let mut statistics =
             physical.aggregate_statistics(&plan, &NoTables, &Session::new()).unwrap();
         assert!(!statistics.is_exact());
-        let aggregate = physical
-            .operators()
-            .iter()
-            .find(|op| op.node.downcast_ref::<Aggregate>().is_some())
-            .unwrap();
+        let aggregate = physical.input_id(physical.root_id(), 0).unwrap();
         let (bound, stored) = statistics.take(aggregate).unwrap();
         assert_eq!(bound.max_groups, Some(1));
         assert!(stored.is_none());

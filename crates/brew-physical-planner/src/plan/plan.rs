@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PhysicalNodeId {
     pub(super) scope: PlanId,
-    pub(super) index: usize,
+    pub(crate) index: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -96,6 +96,11 @@ impl PhysicalPlan {
     #[must_use]
     pub fn root_id(&self) -> PhysicalNodeId {
         self.scope.node(self.operators.len() - 1)
+    }
+
+    /// Translate an operator's plan-local input slot at the storage boundary.
+    pub(crate) fn node_id(&self, index: usize) -> PhysicalNodeId {
+        self.scope.node(index)
     }
 
     /// Resolve a physical occurrence in its owning plan.

@@ -487,8 +487,9 @@ impl Compiled {
                         && let Source::Scan { physical, .. } = &p.source
                         && let Some(values) = {
                             let scan = self.physical.operator(*physical)?;
-                            statistics
-                                .summary_for_scan(scan, || under.host.summarized_for_scan(scan))?
+                            statistics.summary_for_scan(*physical, || {
+                                under.host.summarized_for_scan(scan)
+                            })?
                         }
                         && let Some(chunk) = summary(values, stage.columns())
                     {

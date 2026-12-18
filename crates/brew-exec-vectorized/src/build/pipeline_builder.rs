@@ -821,16 +821,19 @@ impl<'a> Building<'a, '_> {
         self.sideways = None;
         self.above.clear();
         self.cutoff = None;
-        let operator = &physical.operators()[at];
+        let (occurrence, operator) =
+            physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical aggregate"))?;
         let reference = operator.logical;
         let Some(agg_op) = operator.node.downcast_ref::<brew_physical_planner::Aggregate>() else {
             return Err(Error::internal("an aggregate was built from a node that is not one"));
         };
         let child = &physical.operators()[agg_op.input];
         let input = child.logical_output();
-        let (bound, stored) = match self.aggregate_statistics.take(operator) {
+        let (bound, stored) = match self.aggregate_statistics.take(occurrence) {
             Some(entry) => entry,
-            None => physical.resolve_aggregate(self.plan, self.catalog, self.session, at)?,
+            None => {
+                physical.resolve_aggregate(self.plan, self.catalog, self.session, occurrence)?
+            }
         };
         if let Some(stored) = stored {
             // A frequency synopsis replaces the scan. Register its zero counters
