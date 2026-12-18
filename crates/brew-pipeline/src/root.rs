@@ -22,9 +22,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use brew_common::{Error, Result};
+use brew_common::{Cancel, Error, ErrorCode, Memory, Reservation, Result};
 use brew_vector::Chunk;
 
 use crate::Lease;
@@ -60,17 +60,37 @@ struct Shared {
     filled: Condvar,
     /// Wakes the workers that wait for room when the reader takes the ready rows or goes away.
     room: Condvar,
-    /// The run of the query returned, with or without an error. See [`RootReader::end`].
-    ended: AtomicBool,
-    /// The reader will take no more chunks. See [`RootReader::close`].
-    closed: AtomicBool,
+    readers: AtomicUsize,
+    #[cfg(test)]
+    waiting: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+}
+
+// Cancel is an atomic flag with an optional deadline and has no wake registration.
+// Data, room and terminal transitions always signal their condition variables.
+const CHECK_CANCEL: Duration = Duration::from_millis(10);
+
+#[derive(Debug)]
+enum State {
+    Open,
+    Finished,
+    Closed,
+    Failed(Error),
+}
+
+#[derive(Debug)]
+struct BufferedChunk {
+    chunk: Chunk,
+    // Only the streaming queue owns this charge. MaterializedResult charges its own batches.
+    _held: Option<Reservation>,
 }
 
 /// Everything the root holds under one lock.
 #[derive(Debug)]
 struct Queue {
+    state: State,
+    memory: Option<Memory>,
     /// Chunks the reader may take, in the order it will get them.
-    ready: VecDeque<Chunk>,
+    ready: VecDeque<BufferedChunk>,
     /// The rows in `ready`, counted only on a streaming root.
     rows: usize,
     /// The rows that wait in the order for the morsels in front of them, counted only on a
@@ -87,13 +107,12 @@ struct Queue {
 /// because every streaming operator transforms a chunk in place and none of them merges chunks
 /// across morsels, so a chunk arriving at the sink came from exactly one morsel.
 ///
-/// A chunk can be handed on once no instance is still reading a morsel cut before its own. While an
-/// instance holds morsel `m`, more chunks of `m` can still turn up, so neither `m` nor anything
-/// after it is settled.
+/// A streaming reader can consume the current morsel in order as each chunk arrives.
+/// Later morsels stay private until the earlier ones have finished.
 #[derive(Debug, Default)]
 struct Order {
     /// Chunks that have arrived and cannot go yet, by morsel and place within it.
-    waiting: BTreeMap<(u64, u64), Chunk>,
+    waiting: BTreeMap<(u64, u64), BufferedChunk>,
     /// Morsels that have finished but have an earlier morsel still in flight.
     finished: BTreeSet<u64>,
     /// The first morsel that has not finished yet.
@@ -109,37 +128,14 @@ impl Order {
         }
     }
 
-    /// Move every chunk whose turn has come onto the ready queue.
-    ///
-    /// With nothing being read there is nothing left to arrive out of order, so everything goes. A
-    /// morsel handed out later has a higher number than everything already waiting, which is the
-    /// numbering [`Sink::at`] asks a source for and the reason this is safe rather than optimistic.
-    fn release(&mut self, ready: &mut VecDeque<Chunk>) {
-        let limit = self.next;
-        while let Some((&key, _)) = self.waiting.iter().next() {
-            if key.0 >= limit {
+    /// A streaming reader can take the prefix of the current morsel immediately.
+    /// This also lets one large morsel make progress with a one-chunk queue.
+    fn release(&mut self, ready: &mut VecDeque<BufferedChunk>, include_current: bool) {
+        while let Some((&(morsel, _), _)) = self.waiting.first_key_value() {
+            if morsel > self.next || (morsel == self.next && !include_current) {
                 break;
             }
-            if let Some(chunk) = self.waiting.remove(&key) {
-                ready.push_back(chunk);
-            }
-        }
-    }
-
-    /// Move the chunks of the first morsel that did not finish onto the ready queue, after the
-    /// query failed while it read that morsel.
-    ///
-    /// The chunks of a later morsel stay, because the rows of the morsel in front of them did not
-    /// all arrive. On one thread the morsel that failed is that first morsel, so the rows before
-    /// the error all go.
-    fn failed(&mut self, ready: &mut VecDeque<Chunk>) {
-        self.release(ready);
-        let first = self.next;
-        while let Some((&key, _)) = self.waiting.iter().next() {
-            if key.0 != first {
-                break;
-            }
-            if let Some(chunk) = self.waiting.remove(&key) {
+            if let Some((_, chunk)) = self.waiting.pop_first() {
                 ready.push_back(chunk);
             }
         }
@@ -152,7 +148,7 @@ impl Order {
     /// on its own because it stops at the first morsel that has not finished, and a chunk that came
     /// out of a drain rather than a morsel is keyed after every morsel a source will ever hand out.
     /// See `crate::serial::drain`.
-    fn rest(&mut self, ready: &mut VecDeque<Chunk>) {
+    fn rest(&mut self, ready: &mut VecDeque<BufferedChunk>) {
         ready.extend(std::mem::take(&mut self.waiting).into_values());
     }
 }
@@ -181,7 +177,7 @@ pub struct RootPlace {
 }
 
 /// The pulling half.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RootReader {
     shared: Arc<Shared>,
 }
@@ -192,7 +188,9 @@ pub struct RootReader {
 /// [`Blocked::Downstream`], which is how backpressure from a slow consumer reaches the scheduler
 /// through the same four reasons everything else uses. `None` is unbounded, and `None` is what the
 /// serial driver needs, because the serial driver has nothing to run while a task is parked and
-/// the caller does not start pulling until it returns.
+/// the caller does not start pulling until it returns. A consumer on another thread
+/// enables waiting with [`RootReader::streaming`]. A zero capacity has no space for
+/// even one batch and returns a missing-waiter error.
 #[must_use]
 pub fn root(buffer: BufferId, capacity: Option<usize>) -> (RootSink, RootReader) {
     build(buffer, capacity, None)
@@ -203,8 +201,8 @@ pub fn root(buffer: BufferId, capacity: Option<usize>) -> (RootSink, RootReader)
 /// For a query that did not ask for an order of its own and would notice losing the one the file
 /// has. `capacity` means the same thing it does on [`root`], with one addition: an instance is told
 /// to wait on chunks being held for ordering only when a morsel cut before its own is still being
-/// read. The instance holding the earliest morsel is never told to wait, so there is always
-/// somebody who can make progress and the bound cannot turn into a deadlock.
+/// read. The earliest worker can fill the ready queue even if the separate read-ahead
+/// buffer is full. Releasing that buffer moves existing batches without copying them.
 #[must_use]
 pub fn root_in_order(buffer: BufferId, capacity: Option<usize>) -> (RootSink, RootReader) {
     build(buffer, capacity, Some(Order::default()))
@@ -225,9 +223,17 @@ fn build(
         bound: AtomicUsize::new(0),
         filled: Condvar::new(),
         room: Condvar::new(),
-        ended: AtomicBool::new(false),
-        closed: AtomicBool::new(false),
-        queue: Mutex::new(Queue { ready: VecDeque::new(), rows: 0, held: 0, order }),
+        readers: AtomicUsize::new(1),
+        #[cfg(test)]
+        waiting: Mutex::new(None),
+        queue: Mutex::new(Queue {
+            state: State::Open,
+            memory: None,
+            ready: VecDeque::new(),
+            rows: 0,
+            held: 0,
+            order,
+        }),
     });
     (RootSink { shared: Arc::clone(&shared) }, RootReader { shared })
 }
@@ -250,59 +256,108 @@ impl RootSink {
         }
         Ok(chunk.clone())
     }
+}
 
-    /// On a streaming root, counts the chunks that became ready after the first `before`, wakes
-    /// the reader when half the bound is ready, and waits while the ready rows are at the bound.
-    ///
-    /// The wait is the backpressure of a caller that sends the rows on while the query runs: a
-    /// worker does not make more rows until the reader took the ones that are ready. The reader is
-    /// never a worker, so it can always take them and the wait cannot become a deadlock. The reader
-    /// takes all the ready rows at once and wakes at half the bound, not at each chunk, because a
-    /// query can give chunks of a few rows and a wake for each of them costs more than the rows.
-    /// On a streaming root that restores the order, waits while the rows that are ready and the
-    /// rows that wait in the order are at the bound. Without it the workers on the morsels behind
-    /// a slow one fill the order with the whole result. The worker on the morsel in front never
-    /// waits here, so the order always moves.
-    fn held_back<'q>(
-        &self,
-        mut queue: MutexGuard<'q, Queue>,
-        morsel: u64,
-        bound: usize,
-    ) -> Result<MutexGuard<'q, Queue>> {
-        while queue.rows + queue.held >= bound
-            && queue.order.as_ref().is_some_and(|order| order.next != morsel)
-        {
-            if self.shared.closed.load(Ordering::Acquire) {
-                return Err(Error::interrupt("the reader of the result went away"));
-            }
-            queue = self.shared.room.wait(queue).map_err(poisoned)?;
+impl Shared {
+    fn full(&self, queue: &Queue, place: &RootPlace) -> bool {
+        let bound = self.bound.load(Ordering::Relaxed);
+        let full = |chunks| self.capacity.is_some_and(|limit| chunks >= limit);
+        if full(queue.ready.len()) || bound > 0 && queue.rows >= bound {
+            return true;
         }
-        Ok(queue)
+        // Later morsels must leave the first one a way to advance, even if it was
+        // taken but hasn't reached the sink yet. The drain follows all workers.
+        queue.order.as_ref().is_some_and(|order| {
+            place.morsel != Some(order.next)
+                && place.morsel != Some(u64::MAX)
+                && (full(order.waiting.len()) || bound > 0 && queue.rows + queue.held >= bound)
+        })
     }
 
-    fn settle(&self, mut queue: MutexGuard<'_, Queue>, before: usize) -> Result<()> {
-        let bound = self.shared.bound.load(Ordering::Relaxed);
-        if bound == 0 {
-            return Ok(());
+    fn readable(&self, queue: &Queue) -> bool {
+        !queue.ready.is_empty()
+            && (!matches!(queue.state, State::Open)
+                || queue.rows >= self.bound.load(Ordering::Relaxed) / 2
+                || self.capacity.is_some_and(|limit| queue.ready.len() >= limit))
+    }
+
+    fn advance(&self, queue: &mut Queue, done: Option<u64>, drain: bool) {
+        let Some(order) = &mut queue.order else { return };
+        if let Some(done) = done {
+            order.finish(done);
         }
-        let added: usize = queue.ready.range(before..).map(Chunk::len).sum();
-        queue.rows += added;
-        if added > 0 && queue.rows >= bound / 2 {
-            self.shared.filled.notify_one();
+        let before = queue.ready.len();
+        let streaming = self.bound.load(Ordering::Relaxed) > 0;
+        if drain {
+            order.rest(&mut queue.ready);
+        } else {
+            order.release(&mut queue.ready, streaming);
         }
-        if queue.order.is_some() {
-            // The rows came out of the order, and the morsel in front can be another one now, so
-            // a worker that waits to put its rows in the order looks again.
-            queue.held = queue.held.saturating_sub(added);
-            self.shared.room.notify_all();
-        }
-        while queue.rows >= bound {
-            if self.shared.closed.load(Ordering::Acquire) {
-                return Err(Error::interrupt("the reader of the result went away"));
+        if streaming {
+            let added: usize = queue.ready.range(before..).map(|batch| batch.chunk.len()).sum();
+            queue.rows += added;
+            queue.held -= added;
+            if self.readable(queue) {
+                self.filled.notify_one();
             }
-            queue = self.shared.room.wait(queue).map_err(poisoned)?;
+            self.room.notify_all();
         }
-        Ok(())
+    }
+
+    fn wait<'a>(
+        &self,
+        condition: &Condvar,
+        queue: MutexGuard<'a, Queue>,
+    ) -> Result<MutexGuard<'a, Queue>> {
+        #[cfg(test)]
+        if let Some(signal) = self.waiting.lock().unwrap().take() {
+            let _ = signal.send(());
+        }
+        condition.wait_timeout(queue, CHECK_CANCEL).map(|(guard, _)| guard).map_err(poisoned)
+    }
+
+    fn wake_all(&self) {
+        self.filled.notify_all();
+        self.room.notify_all();
+    }
+
+    fn fail(&self, queue: &mut Queue, error: &Error, keep_prefix: bool) {
+        if matches!(queue.state, State::Open) {
+            queue.state = State::Failed(error.clone());
+            if keep_prefix {
+                queue.release_prefix();
+            }
+        }
+        if !keep_prefix {
+            queue.discard();
+        }
+        self.wake_all();
+    }
+}
+
+impl Queue {
+    fn discard(&mut self) {
+        self.ready.clear();
+        self.order = None;
+        self.held = 0;
+        self.rows = 0;
+    }
+
+    // A failed producer can still owe the prefix up to the first gap. Nothing
+    // past that gap can be handed out, even after another worker combines.
+    fn release_prefix(&mut self) {
+        if let Some(mut order) = self.order.take() {
+            order.release(&mut self.ready, true);
+        }
+        self.held = 0;
+    }
+
+    fn open(&self) -> Result<bool> {
+        match &self.state {
+            State::Open => Ok(true),
+            State::Failed(error) => Err(error.clone()),
+            State::Closed | State::Finished => Ok(false),
+        }
     }
 }
 
@@ -327,17 +382,9 @@ impl Sink for RootSink {
 
     fn at(&self, morsel: &Morsel, place: &mut RootPlace) -> Result<()> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        let before = queue.ready.len();
-        let Queue { ready, order, .. } = &mut *queue;
-        if let Some(order) = order.as_mut() {
-            // Taking a morsel is also finishing the one before it, because an instance reads one at
-            // a time, and finishing one is what lets the chunks behind it go.
-            if let Some(done) = place.morsel {
-                order.finish(done);
-            }
-            order.release(ready);
+        if queue.open()? {
+            self.shared.advance(&mut queue, place.morsel, morsel.index() == u64::MAX);
         }
-        self.settle(queue, before)?;
         place.morsel = Some(morsel.index());
         place.at = 0;
         Ok(())
@@ -347,79 +394,117 @@ impl Sink for RootSink {
         self.shared.ordered
     }
 
+    fn stops_early(&self) -> bool {
+        self.shared.bound.load(Ordering::Relaxed) > 0
+    }
+
     fn sink(&self, chunk: &Chunk, place: &mut RootPlace) -> Result<Progress> {
+        // Decode on the producer, outside the queue lock. A rejected delivery
+        // must leave the input and local position intact for the retry.
         if chunk.is_empty() {
-            return Ok(Progress::More);
+            let queue = self.shared.queue.lock().map_err(poisoned)?;
+            return Ok(if queue.open()? { Progress::More } else { Progress::Done });
         }
-        // Before the lock and not after it. This is the one point every worker in the query queues
-        // through, so work done holding it is work the rest of the pool waits out, and the flatten
-        // is the most expensive thing that happens to a chunk on its way out of the engine. The
-        // cost of doing it here is that a root with a capacity on it can decide below that the
-        // queue is full and do it again on the retry. No root the engine builds has one.
         let taken = self.taken(chunk)?;
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        let full = |held: usize| self.shared.capacity.is_some_and(|capacity| held >= capacity);
-        if full(queue.ready.len()) {
-            return Ok(Progress::Blocked(Blocked::Downstream(self.shared.buffer)));
+        if !queue.open()? {
+            return Ok(Progress::Done);
         }
-        let before = queue.ready.len();
-        if queue.order.is_none() {
-            queue.ready.push_back(taken);
-            self.settle(queue, before)?;
-            return Ok(Progress::More);
-        }
-        // An order restoring root whose driver never said which morsel this came from has nowhere to
-        // put it, and picking a place would be a silently reordered answer rather than a slow one.
-        // The driver calls `at` before it reads, so this is a driver that does not.
-        let Some(morsel) = place.morsel else {
+        if self.shared.ordered && place.morsel.is_none() {
             return Err(Error::internal(
                 "the root was told to keep the source order by a driver that does not say which morsel a chunk came from",
             ));
-        };
-        let bound = self.shared.bound.load(Ordering::Relaxed);
-        if bound > 0 {
-            queue = self.held_back(queue, morsel, bound)?;
-            queue.held += taken.len();
         }
-        let Some(order) = queue.order.as_mut() else {
-            return Err(Error::internal("an order restoring root lost its order"));
-        };
-        if full(order.waiting.len()) && order.next != morsel {
+        if self.shared.full(&queue, place) {
             return Ok(Progress::Blocked(Blocked::Downstream(self.shared.buffer)));
         }
-        order.waiting.insert((morsel, place.at), taken);
-        place.at += 1;
+        let held = queue
+            .memory
+            .as_ref()
+            .map(|memory| memory.reserve(taken.footprint() as u64))
+            .transpose()?;
+        let rows = taken.len();
+        let batch = BufferedChunk { chunk: taken, _held: held };
+        let streaming = self.shared.bound.load(Ordering::Relaxed) > 0;
+        if let (Some(order), Some(morsel)) = (&mut queue.order, place.morsel)
+            && !(streaming && (order.next == morsel || morsel == u64::MAX))
+        {
+            order.waiting.insert((morsel, place.at), batch);
+            place.at += 1;
+            if streaming {
+                queue.held += rows;
+            }
+        } else {
+            queue.ready.push_back(batch);
+            if streaming {
+                queue.rows += rows;
+                if self.shared.readable(&queue) {
+                    self.shared.filled.notify_one();
+                }
+            }
+        }
         Ok(Progress::More)
+    }
+
+    fn wait_ready(&self, blocked: Blocked, place: &RootPlace, cancel: &Cancel) -> Result<()> {
+        // Only a streaming root has a reader on another thread. Waiting for
+        // the next pipeline on this lease would deadlock a serial execution.
+        if self.shared.bound.load(Ordering::Relaxed) == 0
+            || self.shared.capacity == Some(0)
+            || blocked != Blocked::Downstream(self.shared.buffer)
+        {
+            return Err(Error::not_implemented(format!(
+                "sink blocked without a waiter: {blocked}"
+            )));
+        }
+        let mut queue = self.shared.queue.lock().map_err(poisoned)?;
+        while queue.open()? && self.shared.full(&queue, place) {
+            if let Err(error) = cancel.check() {
+                self.shared.fail(&mut queue, &error, false);
+                return Err(error);
+            }
+            queue = self.shared.wait(&self.shared.room, queue)?;
+        }
+        Ok(())
+    }
+
+    fn abort(&self, error: &Error) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.shared.fail(&mut queue, error, error.code() != ErrorCode::Interrupt);
     }
 
     fn combine(&self, place: RootPlace) -> Result<()> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        let before = queue.ready.len();
-        let Queue { ready, order, .. } = &mut *queue;
-        if let Some(order) = order.as_mut() {
-            if let Some(done) = place.morsel {
-                order.finish(done);
-            }
-            order.release(ready);
+        if queue.open()? {
+            self.shared.advance(&mut queue, place.morsel, false);
         }
-        self.settle(queue, before)
+        Ok(())
     }
 
     fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        {
-            // Every instance has combined by now, so nothing is being read and everything still
-            // held is in order. Doing it here as well as in `combine` is what makes a root with no
-            // instances at all, which is a pipeline over an empty file, come out empty rather than
-            // holding something forever.
-            let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-            let Queue { ready, order, .. } = &mut *queue;
-            if let Some(order) = order.as_mut() {
-                order.rest(ready);
-            }
-            self.shared.filled.notify_one();
+        let mut queue = self.shared.queue.lock().map_err(poisoned)?;
+        if queue.open()? {
+            self.shared.advance(&mut queue, None, true);
+            queue.state = State::Finished;
         }
         self.shared.finished.store(true, Ordering::Release);
+        self.shared.wake_all();
         Ok(())
+    }
+}
+
+impl Clone for RootReader {
+    fn clone(&self) -> Self {
+        self.shared.readers.fetch_add(1, Ordering::Relaxed);
+        Self { shared: Arc::clone(&self.shared) }
+    }
+}
+
+impl Drop for RootReader {
+    fn drop(&mut self) {
+        if self.shared.readers.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.close();
+        }
     }
 }
 
@@ -456,47 +541,108 @@ impl RootReader {
         self.shared.bound.store(bound, Ordering::Relaxed);
     }
 
-    /// Moves the ready chunks into `into`, which must be empty, waiting until half the bound is
-    /// ready or the run ended. False when the run ended and nothing is ready.
-    ///
-    /// An order restoring root can still hold chunks after a run that failed. See
-    /// [`RootReader::failed`].
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::Internal`](brew_common::ErrorCode::Internal) if a thread panicked while
-    /// holding the queue.
-    pub fn wait_chunks(&self, into: &mut VecDeque<Chunk>) -> Result<bool> {
-        let half = self.shared.bound.load(Ordering::Relaxed) / 2;
+    /// Charge streaming chunks against this budget from admission through delivery.
+    /// Configure it before starting producers.
+    pub fn set_memory(&self, memory: &Memory) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.memory = Some(memory.clone());
+    }
+
+    fn wait(&self, into: &mut VecDeque<BufferedChunk>, cancel: Option<&Cancel>) -> Result<bool> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
         loop {
-            let ended = self.shared.ended.load(Ordering::Acquire);
-            if queue.rows >= half.max(1) || ended && !queue.ready.is_empty() {
+            if let Some(cancel) = cancel
+                && let Err(error) = cancel.check()
+            {
+                self.shared.fail(&mut queue, &error, false);
+                return Err(match &queue.state {
+                    State::Failed(first) => first.clone(),
+                    _ => error,
+                });
+            }
+            if self.shared.readable(&queue) {
                 std::mem::swap(&mut queue.ready, into);
                 queue.rows = 0;
                 self.shared.room.notify_all();
                 return Ok(true);
             }
-            if ended {
+            if !queue.open()? {
                 return Ok(false);
             }
-            queue = self.shared.filled.wait(queue).map_err(poisoned)?;
+            queue = if cancel.is_some() {
+                self.shared.wait(&self.shared.filled, queue)?
+            } else {
+                self.shared.filled.wait(queue).map_err(poisoned)?
+            };
         }
     }
 
-    /// Says that the run of the query returned, so a reader that waits for a chunk stops waiting.
-    pub fn end(&self) {
-        self.shared.ended.store(true, Ordering::Release);
-        // Under the lock, so a reader between its check and its wait does not miss the wake.
-        let _queue = self.shared.queue.lock();
-        self.shared.filled.notify_all();
+    /// Take ready chunks, ending the queue's charge as each leaves the reader.
+    /// Returns false after the producer finishes and the buffer drains.
+    ///
+    /// # Errors
+    /// Propagates producer errors after their ordered prefix.
+    pub fn wait_chunks(&self, into: &mut VecDeque<Chunk>) -> Result<bool> {
+        let mut batches = VecDeque::new();
+        let more = self.wait(&mut batches, None)?;
+        into.extend(batches.into_iter().map(|batch| batch.chunk));
+        Ok(more)
     }
 
-    /// Says that the reader takes no more chunks, so a worker that waits for room fails instead.
+    /// Deliver the result on this thread. The charge travels with each batch
+    /// through the callback. The callback owns any data it retains afterwards.
+    ///
+    /// # Errors
+    /// Cancellation and callback errors stop the producers and release buffered rows.
+    pub fn consume(
+        &self,
+        cancel: &Cancel,
+        each: &mut dyn FnMut(Chunk) -> Result<()>,
+    ) -> Result<()> {
+        let mut batches = VecDeque::new();
+        while self.wait(&mut batches, Some(cancel))? {
+            for batch in batches.drain(..) {
+                // A callback can close another handle while this batch of
+                // chunks is detached from the shared queue.
+                if matches!(self.shared.queue.lock().map_err(poisoned)?.state, State::Closed) {
+                    return Ok(());
+                }
+                let result = cancel
+                    .check()
+                    .and_then(|()| batch.chunk.validate_external())
+                    .and_then(|()| each(batch.chunk));
+                if let Err(error) = result {
+                    self.abort(&error);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn abort(&self, error: &Error) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.shared.fail(&mut queue, error, false);
+    }
+
+    /// The query thread returned. An earlier failure or close stays terminal.
+    pub fn end(&self) {
+        let mut queue = self.shared.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(queue.state, State::Open) {
+            queue.state = State::Finished;
+        }
+        self.shared.wake_all();
+    }
+
+    /// Stop delivery, discard unread chunks and wake both sides. A producer
+    /// retrying a blocked delivery now sees [`Progress::Done`].
     pub fn close(&self) {
-        self.shared.closed.store(true, Ordering::Release);
-        let _queue = self.shared.queue.lock();
-        self.shared.room.notify_all();
+        let mut queue = self.shared.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !matches!(queue.state, State::Failed(_)) {
+            queue.state = State::Closed;
+        }
+        queue.discard();
+        self.shared.wake_all();
     }
 
     /// The next chunk, or `None` when there is nothing queued right now.
@@ -513,12 +659,15 @@ impl RootReader {
     /// holding the queue.
     pub fn next_chunk(&self) -> Result<Option<Chunk>> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        Ok(queue.ready.pop_front())
+        let Some(batch) = queue.ready.pop_front() else { return Ok(None) };
+        if self.shared.bound.load(Ordering::Relaxed) > 0 {
+            queue.rows = queue.rows.saturating_sub(batch.chunk.len());
+            self.shared.room.notify_all();
+        }
+        Ok(Some(batch.chunk))
     }
 
-    /// Lets the reader take the chunks that arrived in source order before the query failed. See
-    /// `Order::failed`. A root that does not restore the order queues each chunk as it comes and
-    /// has nothing held.
+    /// Release the ordered prefix after a failure and discard chunks after the first gap.
     ///
     /// # Errors
     ///
@@ -526,10 +675,11 @@ impl RootReader {
     /// holding the queue.
     pub fn failed(&self) -> Result<()> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        let Queue { ready, order, .. } = &mut *queue;
-        if let Some(order) = order.as_mut() {
-            order.failed(ready);
+        queue.release_prefix();
+        if matches!(queue.state, State::Open) {
+            queue.state = State::Finished;
         }
+        self.shared.wake_all();
         Ok(())
     }
 
@@ -562,10 +712,15 @@ impl RootReader {
     /// holding the queue.
     pub fn drain(&self) -> Result<Vec<Chunk>> {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        Ok(queue.ready.drain(..).collect())
+        queue.rows = 0;
+        self.shared.room.notify_all();
+        Ok(queue.ready.drain(..).map(|batch| batch.chunk).collect())
     }
 }
 
 fn poisoned<T>(_: T) -> Error {
     Error::internal("a thread panicked while holding the query result queue")
 }
+
+#[cfg(test)]
+mod tests;

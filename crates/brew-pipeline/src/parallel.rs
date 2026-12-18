@@ -14,11 +14,8 @@
 //!
 //! # What is not here yet
 //!
-//! Work stealing, which needs a queue rather than a counter. Parking, because nothing returns
-//! [`Progress::Blocked`](crate::Progress::Blocked) yet and the arm that would park is still the arm
-//! that reports. And a pipeline running while another pipeline of the same query runs, since
-//! [`Query::run`](https://docs.rs/brew-exec) still takes them one at a time and the dependency edges
-//! are what would decide which may overlap.
+//! Work stealing and rescheduling a blocked worker. Only sinks with an independent wake-up
+//! can wait here. [`crate::Executor`] still runs dependent pipelines one at a time.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -112,6 +109,16 @@ pub struct Spread {
 /// The first error any instance reported. The rest are dropped, because a query answers with one
 /// error and the useful one is the one that happened first.
 pub fn run_parallel(
+    pipeline: &Pipeline<'_>,
+    cancel: &Cancel,
+    lease: &Lease<'_>,
+    instances: usize,
+) -> Result<Spread> {
+    drive(pipeline, cancel, lease, instances)
+        .inspect_err(|error| pipeline.sink().abort_state(error))
+}
+
+fn drive(
     pipeline: &Pipeline<'_>,
     cancel: &Cancel,
     lease: &Lease<'_>,
@@ -286,6 +293,8 @@ fn one(
     if let Err(error) = ran {
         failed.store(true, Ordering::Relaxed);
         stop.ask(pipeline.streams().len());
+        // A peer can already be waiting for the failed worker's earlier morsel.
+        pipeline.sink().abort_state(&error);
         return Err(error);
     }
     Ok(Some(locals.streams))

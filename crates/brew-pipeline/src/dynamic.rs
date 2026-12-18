@@ -39,12 +39,17 @@ impl<S: Stream> GlobalOperatorState for S {
 }
 
 impl<S: Sink> GlobalSinkState for S {
+    fn abort_state(&self, error: &brew_common::Error) {
+        self.abort(error);
+    }
+
     fn wait_ready_state(
         &self,
         blocked: crate::Blocked,
+        local: &OperatorState,
         cancel: &brew_common::Cancel,
     ) -> Result<()> {
-        self.wait_ready(blocked, cancel)
+        self.wait_ready(blocked, local.downcast_ref::<S::Local>()?, cancel)
     }
 
     fn local_state(&self) -> OperatorState {
