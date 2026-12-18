@@ -133,6 +133,53 @@ fn rewritten_aggregate_drops_logical_key_ranges_and_run_order() -> Result<()> {
 }
 
 #[test]
+fn changing_sort_options_below_limit_discards_ascending_runs_and_ranges() -> Result<()> {
+    use brew_physical_planner::{Sort, TopN};
+    for order in ["Sort", "TopN 2 offset 0"] {
+        let mut plan = Plan::parse(&format!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.1::INTEGER)::INTEGER]\n  Limit 2 offset 0\n    {order} [#0.0::INTEGER ASC NULLS LAST]\n      TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]"
+        ))?;
+        // Supply the known properties of the two smallest ids explicitly.
+        // The logical clustering pass does not look through a limit.
+        plan.cluster(1);
+        plan.densify(1, 1, 2);
+        plan.bound_key(1, 1, 2);
+        let original = plan_physical(&plan, plan.root())?;
+        let limit = original.input_id(original.root_id(), 0)?;
+        let input = original.operator(original.input_id(limit, 0)?)?;
+        for (descending, nulls_first) in [(true, false), (false, true), (false, false)] {
+            let keys = plan.add_sort_keys(&[brew_expr::SortKey {
+                expr: input.node.expressions()[0],
+                descending,
+                nulls_first,
+            }]);
+            let changed = original.rewrite(&plan, &mut |node, ctx| {
+                if let Some(sort) = node.downcast_ref::<Sort>() {
+                    return Ok(Arc::new(Sort { keys, ..sort.clone() }));
+                }
+                if let Some(top) = node.downcast_ref::<TopN>() {
+                    return Ok(Arc::new(TopN { keys, ..top.clone() }));
+                }
+                node.with_new_expressions(node.expressions(), ctx)
+            })?;
+            let reused = changed.rebuild(&plan, &mut |step| step.keep())?;
+            for physical in [&changed, &reused] {
+                let Rel::Aggregate { runs, .. } = lower_physical(physical, &plan).unwrap() else {
+                    panic!("aggregate")
+                };
+                assert_eq!(runs.is_none(), descending || nulls_first);
+                assert_eq!(physical.has_rewritten_aggregates(), descending || nulls_first);
+                let expected = if descending { [(3, 10), (4, 20)] } else { [(1, 10), (2, 20)] };
+                check(&plan, physical, &expected)?;
+            }
+        }
+        assert!(!original.has_rewritten_aggregates());
+        check(&plan, &original, &[(1, 10), (2, 20)])?;
+    }
+    Ok(())
+}
+
+#[test]
 fn aggregate_uses_physical_positions_after_equal_width_reordering() -> Result<()> {
     use brew_exec_compiled::plan::Kind;
     use brew_expr::BoundSchema;

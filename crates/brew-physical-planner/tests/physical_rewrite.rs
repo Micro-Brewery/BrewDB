@@ -210,6 +210,44 @@ fn deleting_the_sort_cannot_keep_a_hidden_order_proof() -> Result<()> {
 }
 
 #[test]
+fn ties_require_the_outer_physical_sort_options() -> Result<()> {
+    let mut plan = Plan::parse(concat!(
+        "LimitTies [#0.0::INTEGER ASC NULLS LAST, #0.1::INTEGER DESC NULLS FIRST] count 1 offset 1\n",
+        "  Distinct on=[#0.0::INTEGER, #0.1::INTEGER]\n",
+        "    Sort [#0.0::INTEGER ASC NULLS LAST, #0.1::INTEGER DESC NULLS FIRST]\n",
+        "      Values #0 [a::INTEGER, b::INTEGER] rows=[[1::INTEGER, NULL::INTEGER], [1::INTEGER, 2::INTEGER], [1::INTEGER, 3::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let distinct = original.input_id(original.root_id(), 0)?;
+    let id = original.input_id(distinct, 0)?;
+    let sort = original.operator(id)?.node.downcast_ref::<Sort>().unwrap();
+    for (descending, nulls_first) in [(true, false), (false, true)] {
+        let mut options = plan.sort_key_list(sort.keys).to_vec();
+        options[1].descending = descending;
+        options[1].nulls_first = nulls_first;
+        let other = Sort { keys: plan.add_sort_keys(&options), ..sort.clone() };
+        // Both sorts have the same logical origin. Only the outer one supplies the order.
+        let expanded = original.rebuild(&plan, &mut |step| {
+            if step.id() == id {
+                let inner = step.push(&other, step.inputs())?;
+                return step.push(sort, &[inner]);
+            }
+            step.keep()
+        })?;
+        let outer = expanded.input_id(expanded.input_id(expanded.root_id(), 0)?, 0)?;
+        let result = expanded.rebuild(&plan, &mut |step| {
+            if step.id() == outer {
+                return Ok(step.inputs()[0]);
+            }
+            step.keep()
+        });
+        assert!(result.unwrap_err().message().contains("matching sort"));
+        expanded.validate(&plan)?;
+    }
+    original.validate(&plan)
+}
+
+#[test]
 fn recursive_terms_do_not_reuse_outer_ids_or_silently_lose_rewrites() -> Result<()> {
     let mut plan = Plan::parse(concat!(
         "RecursiveCte c @0 @1 ALL #2 [x::INTEGER]\n",

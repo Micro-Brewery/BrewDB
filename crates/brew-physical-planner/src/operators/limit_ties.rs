@@ -110,8 +110,16 @@ impl PhysicalOperator for LimitTies {
             child
         };
         let matches = if let Some(sort) = ordered.node.downcast_ref::<crate::Sort>() {
-            sort.exprs.len() == keys.len()
-                && sort.exprs.iter().zip(keys).all(|(&a, &b)| source.same_expr(a, b))
+            // The options determine which rows reach the boundary, even when
+            // the equality test for adjacent rows stays the same.
+            let actual = sort.effective_keys(source)?;
+            let required = super::common::order::sort_keys(source, self.keys, keys)?;
+            actual.len() == required.len()
+                && actual.zip(required).all(|(a, b)| {
+                    a.descending == b.descending
+                        && a.nulls_first == b.nulls_first
+                        && source.same_expr(a.expr, b.expr)
+                })
         } else {
             // The binder can insert a subquery between the ordering and limit.
             // Without an ordering proof retain only the unchanged input and keys.
