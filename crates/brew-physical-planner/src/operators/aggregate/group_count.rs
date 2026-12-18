@@ -24,11 +24,12 @@ use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value,
 use brew_pipeline::Lease;
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Vector};
 
+use super::buffer;
 use crate::operators::aggregate::pairs::{PARTITIONS, in_parallel};
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::largest;
 use crate::operators::common::key::{mix, spread};
-use crate::operators::common::partition::PartitionedRuns;
+use crate::operators::common::partition::{Partition, PartitionedRuns};
 
 /// How many records one split of a partition is sized to hold. See [`crate::operators::aggregate::sink`]'s
 /// `FIXED_SPLIT_ROWS`, which this is the same number as for a record of about the same size.
@@ -110,6 +111,7 @@ pub(crate) struct Exchange {
 pub(crate) struct Local {
     used: bool,
     runs: Vec<Run>,
+    directory: Reservation,
     /// The key of the run of rows still being counted and how many rows it has so far.
     pending: Option<(i64, u32)>,
     nulls: i64,
@@ -121,7 +123,8 @@ impl Local {
     pub(crate) fn new(memory: &Memory) -> Self {
         Self {
             used: false,
-            runs: (0..PARTITIONS).map(|_| Run::default()).collect(),
+            runs: Vec::new(),
+            directory: memory.reservation(),
             pending: None,
             nulls: 0,
             block: SignedBlock::default(),
@@ -146,7 +149,7 @@ impl Local {
 
 impl Exchange {
     pub(super) fn abort(&self, error: &Error) {
-        self.partitions.abort(error);
+        self.partitions.abort(error.clone());
     }
 
     /// Takes one chunk's keys into this instance's runs.
@@ -159,10 +162,14 @@ impl Exchange {
     ) -> Result<()> {
         slot.get_or_init(|| Self {
             key: key_type.clone(),
-            partitions: PartitionedRuns::new(PARTITIONS, Run::len),
+            partitions: PartitionedRuns::new(PARTITIONS, Run::len, &local.memory),
             nulls: AtomicI64::new(0),
             output: Mutex::new(None),
         });
+        if local.runs.is_empty() {
+            local.runs = buffer::with_capacity(PARTITIONS, &mut local.directory)?;
+            local.runs.resize_with(PARTITIONS, Run::default);
+        }
         let timing = stage::Timing::start(Stage::Scatter);
         // The buffer comes out of the instance for the length of the loop, because reading it borrows
         // it and scattering a record into the instance borrows that again.
@@ -197,7 +204,7 @@ impl Exchange {
     /// Hands one instance's runs over, by move.
     pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
         if let Some((key, weight)) = local.pending.take() {
-            local.scatter(key, weight)?;
+            local.scatter(key, weight).map_err(|error| self.partitions.abort(error))?;
         }
         self.partitions.combine(local.runs)?;
         self.nulls.fetch_add(local.nulls, Ordering::Relaxed);
@@ -222,6 +229,7 @@ impl Exchange {
             let runs = partitions.take(at)?;
             count_partition(runs, bound, memory)
         })?;
+        drop(partitions);
         let timing = stage::Timing::start(Stage::Emit);
         let nulls = self.nulls.load(Ordering::Relaxed);
         let mut charge = memory.reservation();
@@ -273,8 +281,12 @@ fn counted_chunk(key: &LogicalType, groups: &[(i64, i64)]) -> Result<Chunk> {
 }
 
 /// One partition's groups and their counts, cut to the `bound` largest of each split.
-fn count_partition(runs: Vec<Run>, bound: usize, memory: &Memory) -> Result<Vec<(i64, i64)>> {
-    let total: usize = runs.iter().map(Run::len).sum();
+fn count_partition(
+    mut runs: Partition<Run>,
+    bound: usize,
+    memory: &Memory,
+) -> Result<Vec<(i64, i64)>> {
+    let total: usize = runs.as_ref().iter().map(Run::len).sum();
     if total == 0 {
         return Ok(Vec::new());
     }
@@ -290,24 +302,25 @@ fn count_partition(runs: Vec<Run>, bound: usize, memory: &Memory) -> Result<Vec<
             + if splits > 1 { total * (size_of::<i64>() + size_of::<u32>()) } else { 0 },
     ))?;
     reserving.stop(0);
+    let mut split_runs;
     let parts = if splits == 1 {
-        runs
+        runs.as_ref()
     } else {
         let timing = stage::Timing::start(Stage::Merge);
-        let mut parts: Vec<Run> = (0..splits)
-            .map(|_| Run {
-                keys: Vec::with_capacity(share),
-                weights: Vec::with_capacity(share),
-                held: None,
-            })
-            .collect();
-        for run in runs {
+        split_runs = buffer::with_capacity(splits, &mut working)?;
+        split_runs.resize_with(splits, || Run {
+            keys: Vec::with_capacity(share),
+            weights: Vec::with_capacity(share),
+            held: None,
+        });
+        for run in runs.drain() {
             for (&key, &weight) in run.keys.iter().zip(&run.weights) {
-                parts[split(hash(key), splits)].push(key, weight);
+                split_runs[split(hash(key), splits)].push(key, weight);
             }
         }
+        drop(runs);
         timing.stop(0);
-        parts
+        &split_runs
     };
     let timing = stage::Timing::start(Stage::Fold);
     let mut buckets: Vec<u32> = Vec::with_capacity(capacity);
@@ -316,17 +329,15 @@ fn count_partition(runs: Vec<Run>, bound: usize, memory: &Memory) -> Result<Vec<
     let mut output = Vec::new();
     // Without splitting, the runs of every instance are one split between them and share a table.
     let groups_of = |parts: &[Run]| parts.iter().map(Run::len).sum::<usize>();
-    let batches: Vec<Vec<Run>> =
-        if splits == 1 { vec![parts] } else { parts.into_iter().map(|part| vec![part]).collect() };
-    for batch in batches {
-        let rows = groups_of(&batch);
+    for batch in parts.chunks(if splits == 1 { parts.len() } else { 1 }) {
+        let rows = groups_of(batch);
         let size = rows.saturating_mul(2).max(64).next_power_of_two();
         let mask = size - 1;
         buckets.clear();
         buckets.resize(size, EMPTY);
         keys.clear();
         counts.clear();
-        for run in &batch {
+        for run in batch {
             for (&key, &weight) in run.keys.iter().zip(&run.weights) {
                 let mut at = hash(key) as usize & mask;
                 loop {
@@ -380,17 +391,18 @@ mod tests {
         for _ in 0..2 {
             Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 3, &mut local)?;
         }
-        assert_eq!(memory.used(), 0);
+        assert_eq!(memory.used(), width(super::PARTITIONS * size_of::<Run>()));
         let exchange = slot.into_inner().unwrap();
         exchange.combine(local)?;
         assert_eq!(exchange.records()?, 1);
         {
             let partitions = exchange.partitions.seal()?;
-            let runs = partitions.take((hash(7) >> SHIFT) as usize)?;
+            let claimed = partitions.take((hash(7) >> SHIFT) as usize)?;
+            let runs = claimed.as_ref();
             assert_eq!(runs[0].keys, [7]);
             assert_eq!(runs[0].weights, [6]);
-            assert_eq!(memory.used(), width(runs[0].footprint()));
-            assert_eq!(memory.peak(), memory.used());
+            drop(partitions);
+            assert_eq!(memory.used(), width(runs[0].footprint() + size_of::<Run>()));
         }
         assert_eq!(memory.used(), 0, "the exchange outlives the claimed run");
         Ok(())
@@ -404,19 +416,43 @@ mod tests {
         let mut run = Run::default();
         run.push(0, 1);
         let capacity = run.keys.capacity().min(run.weights.capacity());
-        let memory = Memory::with_limit(width(run.footprint()));
+        let limit = width(run.footprint() + super::PARTITIONS * size_of::<Run>());
+        let memory = Memory::with_limit(limit);
         let mut values = vec![Value::Null];
         values.extend((0..=capacity).map(|i| Value::BigInt(if i % 2 == 0 { 0 } else { other })));
         let keys = Vector::from_values(LogicalType::BigInt, &values)?;
         let mut local = Local::new(&memory);
         let slot = OnceLock::new();
         Exchange::buffer(&slot, &LogicalType::BigInt, &keys, values.len(), &mut local)?;
-        assert_eq!(memory.used(), width(run.footprint()));
+        assert_eq!(memory.used(), limit);
         let exchange = slot.into_inner().unwrap();
-        assert_eq!(exchange.combine(local).unwrap_err().code(), ErrorCode::OutOfMemory);
-        assert_eq!(exchange.records()?, 0);
+        let error = exchange.combine(local).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::OutOfMemory);
+        assert_eq!(exchange.records().unwrap_err(), error);
         assert_eq!(exchange.nulls.load(Ordering::Relaxed), 0);
         assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn late_count_tail_cannot_replace_an_earlier_cancellation() -> Result<()> {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173)?;
+        let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+        let slot = OnceLock::new();
+        let keys = Vector::constant(LogicalType::BigInt, Value::BigInt(7), 3);
+        let mut late = Local::new(&memory);
+        Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 3, &mut late)?;
+        let mut done = Local::new(&memory);
+        Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 3, &mut done)?;
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(done)?;
+        let first = brew_common::Error::interrupt("cancelled while counting");
+        exchange.abort(&first);
+        memory.set_limit(Some(0));
+        assert_eq!(exchange.combine(late).unwrap_err(), first);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(parent.used(), 173);
         Ok(())
     }
 
@@ -443,16 +479,24 @@ mod tests {
 
     #[test]
     fn denied_scatter_does_not_allocate_a_run() {
-        let memory = Memory::with_limit(0);
-        let mut local = Local::new(&memory);
-        assert_eq!(local.scatter(1, 1).unwrap_err().code(), ErrorCode::OutOfMemory);
-        assert!(local.runs.iter().all(|run| run.footprint() == 0));
-        assert_eq!(memory.peak(), 0);
+        for limit in [0, width(super::PARTITIONS * size_of::<Run>())] {
+            let memory = Memory::with_limit(limit);
+            let mut local = Local::new(&memory);
+            let keys = Vector::sequence(1, 1, 2);
+            let error =
+                Exchange::buffer(&OnceLock::new(), &LogicalType::BigInt, &keys, 2, &mut local)
+                    .unwrap_err();
+            assert_eq!(error.code(), ErrorCode::OutOfMemory);
+            assert!(local.runs.iter().all(|run| run.footprint() == 0));
+            assert_eq!(memory.peak(), limit);
+            drop(local);
+            assert_eq!(memory.used(), 0);
+        }
     }
 
     #[test]
     fn null_only_input_needs_no_run_capacity() -> Result<()> {
-        let memory = Memory::with_limit(0);
+        let memory = Memory::unlimited();
         let mut local = Local::new(&memory);
         let slot = OnceLock::new();
         let keys = Vector::constant(LogicalType::BigInt, Value::Null, 4);
@@ -461,7 +505,12 @@ mod tests {
         exchange.combine(local)?;
         assert_eq!(exchange.records()?, 0);
         assert_eq!(exchange.nulls.load(Ordering::Relaxed), 4);
-        assert_eq!(memory.peak(), 0);
+        assert_eq!(
+            memory.used(),
+            width(super::PARTITIONS * size_of::<Option<super::Partition<Run>>>())
+        );
+        drop(exchange);
+        assert_eq!(memory.used(), 0);
         Ok(())
     }
 
@@ -497,7 +546,11 @@ mod tests {
         second.push(7, 2);
         second.push(-3, 9);
         second.push(40_001, 3);
-        let mut kept = count_partition(vec![first, second], 3, &memory).expect("counted");
+        let partitions = super::PartitionedRuns::new(1, Run::len, &memory);
+        partitions.combine(vec![first]).unwrap();
+        partitions.combine(vec![second]).unwrap();
+        let runs = partitions.seal().unwrap().take(0).unwrap();
+        let mut kept = count_partition(runs, 3, &memory).expect("counted");
         kept.sort_by_key(|&(key, count)| (std::cmp::Reverse(count), key));
         assert_eq!(&kept[..3], &[(-3, 9), (7, 8), (40_001, 3)]);
     }

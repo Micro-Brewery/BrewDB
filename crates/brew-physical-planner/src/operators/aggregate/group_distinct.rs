@@ -30,7 +30,7 @@ use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use super::buffer;
 use crate::operators::aggregate::pairs::{
-    self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
+    self, Counted, Grouped, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter,
 };
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::signed_value;
@@ -346,7 +346,7 @@ impl Local {
 
 impl Exchange {
     pub(super) fn abort(&self, error: &Error) {
-        self.partitions.abort(error);
+        self.partitions.abort(error.clone());
     }
 
     /// Buffers one chunk when its group representation can remain fixed width.
@@ -362,7 +362,8 @@ impl Exchange {
         rows: usize,
         local: &mut Local,
     ) -> Result<bool> {
-        let state = slot.get_or_init(|| Shape::plan(keys).map(Self::new));
+        let state =
+            slot.get_or_init(|| Shape::plan(keys).map(|shape| Self::new(shape, &local.memory)));
         let Some(state) = state else { return Ok(false) };
         state.scatter_blocks(keys, user, rows, local)?;
         Ok(true)
@@ -470,10 +471,10 @@ impl Exchange {
         }
     }
 
-    fn new(shape: Shape) -> Self {
+    fn new(shape: Shape, memory: &Memory) -> Self {
         Self {
             shape,
-            partitions: PartitionedRuns::new(PARTITIONS, Run::len),
+            partitions: PartitionedRuns::new(PARTITIONS, Run::len, memory),
             held: Mutex::new(Vec::new()),
         }
     }
@@ -527,13 +528,11 @@ impl Exchange {
             degree,
             "deduplicated the pairs of radix partition",
             |at| {
-                let mut partition = Held::default();
-                for from in pairs::merged(at, used) {
-                    partition.runs.extend(partitions.take(from)?);
-                }
-                distinct_pairs(&mut partition, splits, memory)
+                let partition = partitions.take_range(pairs::merged(at, used))?;
+                distinct_pairs(partition, splits, memory)
             },
         )?;
+        drop(partitions);
         let pieces = counting_pieces(&sizes_of(&counted, splits), counted.len(), degree);
         let tallied = in_parallel(threads, pieces.len(), degree, "counted the groups of", |at| {
             let piece = &pieces[at];
@@ -1457,7 +1456,8 @@ mod tests {
     use brew_common::{LogicalType, Memory, Value};
     use brew_vector::Vector;
 
-    use crate::operators::aggregate::pairs::{Held, Record, Run, distinct_pairs};
+    use crate::operators::aggregate::pairs::{Record, Run, distinct_pairs};
+    use crate::operators::common::partition::Partition;
 
     use super::{Column, Composite, Shape, count_groups, counting_pieces, gathered, sizes_of};
 
@@ -1533,11 +1533,11 @@ mod tests {
         for degree in [1, 4] {
             let threads = pool.lease_all(degree);
             assert_eq!(threads.degree(), degree);
-            for fail in [false, true] {
+            for (deny_merge, deny_probe) in [(false, false), (true, false), (false, true)] {
                 let parent = Memory::unlimited();
                 let _other = parent.reserve(173).unwrap();
                 let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
-                let exchange = super::Exchange::new(signed());
+                let exchange = super::Exchange::new(signed(), &memory);
                 for worker in 0..4 {
                     let mut local = super::Local::new(&memory);
                     for offset in [0, 1] {
@@ -1551,13 +1551,17 @@ mod tests {
                 assert_eq!(exchange.partitions.records().unwrap(), rows * 8);
                 let runs = memory.used();
                 memory.forget_peak();
-                if fail {
-                    // Admit the runs, then deny the first pair table after seal.
+                if deny_merge {
+                    // Leave no room for the merged run descriptors.
                     memory.set_limit(Some(runs));
                 }
-                let result = exchange.finish(&threads, 1, &memory);
-                if fail {
+                // The directory charges claims to its original budget. A
+                // separate limit here rejects the first table after claim.
+                let workspace = memory.child(deny_probe.then_some(0));
+                let result = exchange.finish(&threads, 1, &workspace);
+                if deny_merge || deny_probe {
                     assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                    assert_eq!(workspace.peak(), 0);
                     assert_eq!(memory.used(), 0);
                     assert!(exchange.held.lock().unwrap().is_empty());
                 } else {
@@ -1599,7 +1603,12 @@ mod tests {
         }
         let exchange = slot.into_inner().unwrap().unwrap();
         exchange.combine(local).unwrap();
-        assert_eq!(memory.used(), 4 * size_of::<Record>() as u64);
+        assert_eq!(
+            memory.used(),
+            (4 * size_of::<Record>()
+                + size_of::<Run>()
+                + super::PARTITIONS * size_of::<Option<Partition<Run>>>()) as u64
+        );
         drop(exchange);
         assert_eq!(memory.used(), 0);
     }
@@ -1627,9 +1636,55 @@ mod tests {
     }
 
     #[test]
+    fn merged_distinct_descriptors_stay_reserved_until_the_last_probe() {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+        let make_runs = || {
+            let mut local = Run::partitions(&memory);
+            for (i, run) in local.iter_mut().take(8).enumerate() {
+                run.push(Record { group: 3, user: i as i64 }, true).unwrap();
+            }
+            local
+        };
+        let payload = 8 * 4 * size_of::<Record>() as u64;
+        let directory = (super::PARTITIONS * size_of::<Option<Partition<Run>>>()) as u64;
+        let descriptors = 8 * size_of::<Run>() as u64;
+        let before = payload + directory + descriptors;
+
+        let rejected = super::Exchange::new(signed(), &memory);
+        memory.set_limit(Some(payload));
+        let error = rejected.partitions.combine(make_runs()).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(parent.used(), 173);
+
+        let exchange = super::Exchange::new(signed(), &memory);
+        memory.set_limit(Some(before));
+        exchange.partitions.combine(make_runs()).unwrap();
+        assert_eq!(memory.used(), before);
+        let sealed = exchange.partitions.seal().unwrap();
+        assert_eq!(memory.peak(), before);
+        memory.set_limit(Some(before + descriptors - 1));
+        let error = sealed.take_range(0..super::PARTITIONS).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        memory.set_limit(Some(before + descriptors));
+        let claimed = sealed.take_range(0..super::PARTITIONS).unwrap();
+        assert_eq!(memory.peak(), before + descriptors);
+        assert_eq!(memory.used(), before);
+        drop(sealed);
+        assert_eq!(memory.used(), payload + descriptors);
+        memory.set_limit(None);
+        let result = distinct_pairs(claimed, 1, &memory).unwrap();
+        drop(result);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
     fn distinct_runs_retain_their_charge_until_the_claimed_partition_drops() {
         let memory = Memory::unlimited();
-        let exchange = super::Exchange::new(signed());
+        let exchange = super::Exchange::new(signed(), &memory);
         let groups = Vector::constant(LogicalType::Integer, Value::Integer(3), 4);
         let users = Vector::constant(LogicalType::BigInt, Value::BigInt(9), 4);
         let key = super::Key {
@@ -1646,12 +1701,11 @@ mod tests {
         let bytes = memory.used();
         assert!(bytes > 0);
         let partitions = exchange.partitions.seal().unwrap();
-        let mut runs =
-            (0..super::PARTITIONS).flat_map(|i| partitions.take(i).unwrap()).collect::<Vec<_>>();
-        assert_eq!(runs.len(), 2);
+        let runs = partitions.take_range(0..super::PARTITIONS).unwrap();
+        assert_eq!(runs.as_ref().len(), 2);
         assert_eq!(memory.used(), bytes);
-        drop(runs.pop());
-        assert_eq!(memory.used(), bytes / 2);
+        drop(partitions);
+        assert_eq!(memory.used(), 2 * (4 * size_of::<Record>() + size_of::<Run>()) as u64);
         drop(runs);
         assert_eq!(memory.used(), 0);
     }
@@ -1670,9 +1724,8 @@ mod tests {
         let mut third = Run::new(&Memory::unlimited());
         third.push(row(4, 10), true).unwrap();
         third.push(row(0, 10), false).unwrap();
-        let mut partition =
-            Held { runs: vec![first, Run::new(&Memory::unlimited()), second, third] };
-        let rows = finished(&mut partition, &signed());
+        let partition = vec![first, Run::new(&Memory::unlimited()), second, third];
+        let rows = finished(partition, &signed());
         assert_eq!(
             rows,
             [
@@ -1693,8 +1746,8 @@ mod tests {
         run.push(row(2, 10), true).unwrap();
         run.push(row(1, 10), true).unwrap();
         run.push(row(0, 10), false).unwrap();
-        let mut partition = Held { runs: vec![run] };
-        let rows = finished(&mut partition, &Shape::Alone(Column::Dictionary(words())));
+        let partition = vec![run];
+        let rows = finished(partition, &Shape::Alone(Column::Dictionary(words())));
         // Code 0 is "zero" in the dictionary and the group whose key was null still answers NULL,
         // because what makes a group null is the key's validity and not what its code points at.
         assert_eq!(
@@ -1723,9 +1776,9 @@ mod tests {
         run.push(row(code(7, 2), 10), true).unwrap();
         run.push(row(code(7, 1), 10), true).unwrap();
         run.push(row(code(-3, 1), 10), true).unwrap();
-        let mut partition = Held { runs: vec![run] };
+        let partition = vec![run];
         assert_eq!(
-            finished(&mut partition, &shape),
+            finished(partition, &shape),
             [
                 vec![Value::SmallInt(-3), Value::Varchar("one".into()), Value::BigInt(1)],
                 vec![Value::SmallInt(7), Value::Varchar("one".into()), Value::BigInt(1)],
@@ -1747,9 +1800,9 @@ mod tests {
         run.push(row(first, 10), true).unwrap();
         run.push(row(second, 10), true).unwrap();
         run.push(row(second, 11), true).unwrap();
-        let mut partition = Held { runs: vec![run] };
+        let partition = vec![run];
         assert_eq!(
-            finished(&mut partition, &shape),
+            finished(partition, &shape),
             [
                 vec![Value::Null, Value::Varchar("one".into()), Value::BigInt(1)],
                 vec![Value::Null, Value::Varchar("two".into()), Value::BigInt(2)],
@@ -1792,12 +1845,12 @@ mod tests {
             let mut second = Run::new(&Memory::unlimited());
             second.push(row(3, 12), true).unwrap();
             second.push(row(4, 12), true).unwrap();
-            let mut left = Held { runs: vec![first] };
-            let mut right = Held { runs: vec![second] };
+            let left = vec![first];
+            let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(&mut left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(&mut right, splits, &memory).expect("a pair partition"),
+                distinct_pairs(left, splits, &memory).expect("a pair partition"),
+                distinct_pairs(right, splits, &memory).expect("a pair partition"),
             ];
             assert_eq!(
                 rows_of(&counted, splits, &signed()),
@@ -1830,12 +1883,12 @@ mod tests {
             second.push(row(4, 13), true).unwrap();
             second.push(row(0, 15), false).unwrap();
             second.push(row(0, 15), false).unwrap();
-            let mut left = Held { runs: vec![first] };
-            let mut right = Held { runs: vec![second] };
+            let left = vec![first];
+            let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(&mut left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(&mut right, splits, &memory).expect("a pair partition"),
+                distinct_pairs(left, splits, &memory).expect("a pair partition"),
+                distinct_pairs(right, splits, &memory).expect("a pair partition"),
             ];
             let whole = rows_of(&counted, splits, &signed());
             assert_eq!(
@@ -1873,7 +1926,7 @@ mod tests {
     }
 
     /// One partition finished and flattened into rows, sorted so the partition order does not show.
-    fn finished(partition: &mut Held, shape: &Shape) -> Vec<Vec<Value>> {
+    fn finished(partition: Vec<Run>, shape: &Shape) -> Vec<Vec<Value>> {
         let counted = vec![
             distinct_pairs(partition, SPLITS, &Memory::unlimited()).expect("a pair partition"),
         ];

@@ -90,11 +90,9 @@ const PIECES_PER_THREAD: usize = 4;
 /// eight percent back on the same query behind a filter that leaves a tenth of them.
 ///
 /// So the finishing pass picks the fan out instead, once it knows how many rows there really are,
-/// and the partitions it does not want are merged into the ones it does. Merging is free because a
-/// partition is the list of runs the instances handed it rather than one run of its own, so several
-/// partitions become one by appending three pointers. The partition index is the top bits of the
-/// pair hash and the table inside probes with the low ones, so merging adjacent partitions is the
-/// same thing as having scattered on fewer top bits to begin with.
+/// and merges adjacent partitions by moving run descriptors. The records stay in place.
+/// The partition index uses the top bits of the pair hash and the table probes with the low
+/// bits, so merging adjacent partitions is equivalent to scattering on fewer top bits.
 ///
 /// Two things want a say and the larger of them wins. The table wants to stay inside the cache, which
 /// asks for a partition per [`ROWS_PER_PARTITION`] rows. The threads want something to take when they
@@ -387,24 +385,6 @@ pub(crate) fn merged(at: usize, used: usize) -> std::ops::Range<usize> {
     (at * per)..((at + 1) * per)
 }
 
-/// One radix partition's rows, as the run each instance handed over rather than one flat run.
-///
-/// An instance that finishes used to append its run onto the shared one, which copies every record
-/// it holds while holding that partition's lock. With sixteen instances that is fifteen sixteenths
-/// of the whole column copied, sixteen bytes a row, serialised behind sixteen locks. Handing the run
-/// over is a move instead, and the pass that deduplicates the pairs walks the runs one after another
-/// and cannot tell the difference.
-#[derive(Debug, Default)]
-pub(crate) struct Held {
-    pub(crate) runs: Vec<Run>,
-}
-
-impl Held {
-    pub(crate) fn rows(&self) -> usize {
-        self.runs.iter().map(Run::len).sum()
-    }
-}
-
 /// One row into the radix partition its pair hash picks.
 ///
 /// The pair and not the group, for the reason the module documentation gives. Written once here so
@@ -647,12 +627,13 @@ pub(crate) fn null_split(splits: usize) -> usize {
 
 /// Deduplicates one pair partition and hands over the group of each pair that survived.
 pub(crate) fn distinct_pairs(
-    partition: &mut Held,
+    partition: impl AsRef<[Run]>,
     splits: usize,
     memory: &Memory,
 ) -> Result<Counted> {
     let reserving = stage::Timing::start(Stage::Reserve);
-    let held_rows = partition.rows();
+    let runs = partition.as_ref();
+    let held_rows = runs.iter().map(Run::len).sum::<usize>();
     u32::try_from(held_rows)
         .map_err(|_| Error::out_of_memory("a radix pair partition is too large"))?;
     // A three-quarter-full table still leaves room for every input row, including the case
@@ -671,13 +652,13 @@ pub(crate) fn distinct_pairs(
     let tag_mask = !index_mask;
     let mut pair_buckets = buffer::with_capacity(pair_capacity, &mut working)?;
     pair_buckets.resize(pair_capacity, EMPTY);
-    let mut run_ends = buffer::with_capacity(partition.runs.len(), &mut working)?;
+    let mut run_ends = buffer::with_capacity(runs.len(), &mut working)?;
     let mut end = 0_usize;
-    for run in &partition.runs {
+    for run in runs {
         end += run.len();
         run_ends.push(end);
     }
-    let all_valid = partition.runs.iter().all(|run| run.validity.is_empty());
+    let all_valid = runs.iter().all(|run| run.validity.is_empty());
 
     // Every distinct pair is one for its group to count, and the group goes to the split its hash
     // picks so that the counting pass finds all of a group's pairs together. The user is not carried
@@ -714,7 +695,7 @@ pub(crate) fn distinct_pairs(
 
     let timing = stage::Timing::start(Stage::Fold);
     let mut start = 0_usize;
-    for run in &partition.runs {
+    for run in runs {
         // flatten: this is the iterator over a run's chunks of pairs, and no column is copied out.
         for (source, &row) in run.chunks().flatten().enumerate() {
             let valid = all_valid || run.valid_at(source);
@@ -749,8 +730,8 @@ pub(crate) fn distinct_pairs(
                     let held_run = run_ends.partition_point(|&end| end <= held_at);
                     let held_start = if held_run == 0 { 0 } else { run_ends[held_run - 1] };
                     let held_source = held_at - held_start;
-                    let held = partition.runs[held_run].at(held_source);
-                    let held_valid = all_valid || partition.runs[held_run].valid_at(held_source);
+                    let held = runs[held_run].at(held_source);
+                    let held_valid = all_valid || runs[held_run].valid_at(held_source);
                     if held.group == row.group && held.user == row.user && held_valid == valid {
                         break;
                     }
@@ -768,7 +749,7 @@ pub(crate) fn distinct_pairs(
     drop(pair_buckets);
     drop(run_ends);
     drop(working);
-    partition.runs.clear();
+    drop(partition);
 
     // What the share above guessed too high, given back. A partition whose rows are nearly all new
     // pairs, which on ClickBench 8 is nine in ten of them, keeps what it asked for and copies
@@ -790,8 +771,8 @@ mod tests {
     use std::mem::size_of;
 
     use super::{
-        CHUNK, COMPACT_FROM, Counted, Grouped, Held, PARTITIONS, ROWS_PER_PARTITION, Record,
-        Repeat, Run, distinct_pairs, folded, group_hash, group_seed, merged, null_split, scatter,
+        CHUNK, COMPACT_FROM, Counted, Grouped, PARTITIONS, ROWS_PER_PARTITION, Record, Repeat, Run,
+        distinct_pairs, folded, group_hash, group_seed, merged, null_split, scatter,
         scatter_seeded, shift, used,
     };
     use brew_common::Memory;
@@ -867,9 +848,8 @@ mod tests {
             // The tally closes on group 129. All later pairs target one split.
             run.push(Record { group: user.min(128) as i32, user }, true).unwrap();
         }
-        let mut partition = Held { runs: vec![run] };
-        let counted = distinct_pairs(&mut partition, 4, &memory).unwrap();
-        assert!(partition.runs.is_empty());
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 4, &memory).unwrap();
         assert_eq!(counted.splits.iter().filter(|v| v.capacity() != 0).count(), 1);
         assert_eq!(counted.splits.iter().map(Vec::len).sum::<usize>(), 1920);
         let bytes = super::buffer::bytes(&counted.splits)
@@ -970,9 +950,8 @@ mod tests {
         right.push(other, true).unwrap();
         right.push(first, true).unwrap();
         right.push(Record { user: 12, group: 0 }, false).unwrap();
-        let mut partition = Held { runs: vec![left, right] };
-        let counted =
-            distinct_pairs(&mut partition, 1, &Memory::unlimited()).expect("colliding pairs");
+        let partition = vec![left, right];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("colliding pairs");
         assert_eq!(pairs_of(&counted, 0).len(), 3);
     }
 
@@ -987,9 +966,8 @@ mod tests {
             run.push(Record { user, group: 7 }, valid).unwrap();
         }
         assert!(run.footprint() <= COMPACT_FROM * 2 * size_of::<Record>() + 4_096, "grew");
-        let mut partition = Held { runs: vec![run] };
-        let counted =
-            distinct_pairs(&mut partition, 1, &Memory::unlimited()).expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), 200);
         let nulls = pairs_of(&counted, 0).iter().filter(|pair| pair.is_none()).count();
         assert_eq!(null_split(1), 0);
@@ -1008,9 +986,8 @@ mod tests {
         }
         assert_eq!(run.limit, usize::MAX);
         assert_eq!(run.len(), users);
-        let mut partition = Held { runs: vec![run] };
-        let counted =
-            distinct_pairs(&mut partition, 1, &Memory::unlimited()).expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), users);
     }
 
@@ -1027,9 +1004,8 @@ mod tests {
         }
         assert!(run.chunks().all(|chunk| !chunk.is_empty()));
         assert!(run.full.iter().all(|chunk| chunk.len() == CHUNK));
-        let mut partition = Held { runs: vec![run] };
-        let counted =
-            distinct_pairs(&mut partition, 1, &Memory::unlimited()).expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), users * 2);
     }
 
@@ -1043,8 +1019,8 @@ mod tests {
                 let group = (user % groups) as i32;
                 run.push(Record { user, group }, true).unwrap();
             }
-            let mut held = Held { runs: vec![run] };
-            distinct_pairs(&mut held, 4, &Memory::unlimited()).expect("a partition")
+            let held = vec![run];
+            distinct_pairs(held, 4, &Memory::unlimited()).expect("a partition")
         };
         let few = partition(100);
         assert_eq!((0..4).map(|split| pairs_of(&few, split).len()).sum::<usize>(), 20_000);
@@ -1061,9 +1037,8 @@ mod tests {
         let mut run = Run::new(&Memory::unlimited());
         run.push(Record { user: 10, group: 0 }, false).unwrap();
         run.push(Record { user: 10, group: 0 }, true).unwrap();
-        let mut partition = Held { runs: vec![run] };
-        let counted =
-            distinct_pairs(&mut partition, 1, &Memory::unlimited()).expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         let mut found = pairs_of(&counted, 0);
         found.sort_unstable();
         assert_eq!(found, [None, Some(0)]);

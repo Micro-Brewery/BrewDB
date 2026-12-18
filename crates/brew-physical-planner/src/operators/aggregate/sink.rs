@@ -9499,7 +9499,9 @@ mod tests {
             0,
         );
         let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
-        let memory = Memory::unlimited();
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let memory = parent.child(None);
         let (sink, _) =
             AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
                 .unwrap();
@@ -9536,6 +9538,8 @@ mod tests {
         assert_eq!(memory.used(), before - (combined - baseline));
         assert_eq!(sink.combine(late).unwrap_err(), error);
         assert_eq!(memory.used(), baseline);
+        drop(sink);
+        assert_eq!(parent.used(), 173);
     }
 
     #[test]

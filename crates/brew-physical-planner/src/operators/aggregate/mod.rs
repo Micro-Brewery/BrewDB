@@ -1,6 +1,5 @@
 //! Grouped and scalar aggregation.
 mod blocks;
-use super::common::reserved_vec as buffer;
 mod group_count;
 mod group_distinct;
 mod group_mixed;
@@ -13,6 +12,7 @@ pub(crate) mod sink;
 mod spill;
 pub mod statistics;
 
+use super::common::reserved_vec as buffer;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Memory, Result};

@@ -37,8 +37,7 @@ use brew_pipeline::Lease;
 use brew_vector::{Chunk, Vector};
 
 use crate::operators::aggregate::pairs::{
-    self, Counted, Grouped, Held, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel,
-    scatter_seeded,
+    self, Counted, Grouped, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter_seeded,
 };
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::common::rows;
@@ -58,7 +57,7 @@ const LOCAL_GROUPS: usize = 4_096;
 pub(crate) struct Exchange {
     owners: Vec<Mutex<Table>>,
     /// The pairs behind the distinct count, partitioned on the pair and not on the group.
-    pairs: Vec<Mutex<Held>>,
+    pairs: Vec<Mutex<Vec<Run>>>,
     next_start: AtomicUsize,
     held: Mutex<Vec<Reservation>>,
 }
@@ -203,7 +202,7 @@ impl Exchange {
     ) -> Result<()> {
         let exchange = slot.get_or_init(|| Self {
             owners: (0..PARTITIONS).map(|_| Mutex::new(Table::new(memory))).collect(),
-            pairs: (0..PARTITIONS).map(|_| Mutex::new(Held::default())).collect(),
+            pairs: (0..PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
             next_start: AtomicUsize::new(0),
             held: Mutex::new(Vec::new()),
         });
@@ -440,7 +439,7 @@ impl Exchange {
         self.absorb(&mut local.table)?;
         for (at, run) in local.pairs.into_iter().enumerate() {
             if !run.is_empty() {
-                self.pairs[at].lock().map_err(poisoned)?.runs.push(run);
+                self.pairs[at].lock().map_err(poisoned)?.push(run);
             }
         }
         self.held.lock().map_err(poisoned)?.push(local.memory);
@@ -462,7 +461,12 @@ impl Exchange {
         let input = self
             .pairs
             .iter()
-            .map(|partition| partition.lock().map(|held| held.rows()).map_err(poisoned))
+            .map(|partition| {
+                partition
+                    .lock()
+                    .map(|runs| runs.iter().map(Run::len).sum::<usize>())
+                    .map_err(poisoned)
+            })
             .sum::<Result<usize>>()?;
         let degree = pairs::finish_degree(input, PARTITIONS.min(threads.degree()));
         // How many of the scattered partitions are worth keeping apart, which the scatter itself
@@ -475,12 +479,12 @@ impl Exchange {
             degree,
             "deduplicated the pairs of radix partition",
             |at| {
-                let mut partition = Held::default();
+                let mut partition = Vec::new();
                 for from in pairs::merged(at, used) {
                     let mut held = self.pairs[from].lock().map_err(poisoned)?;
-                    partition.runs.append(&mut held.runs);
+                    partition.append(&mut held);
                 }
-                distinct_pairs(&mut partition, PARTITIONS, memory)
+                distinct_pairs(partition, PARTITIONS, memory)
             },
         )?;
         let outputs =
@@ -805,7 +809,7 @@ mod tests {
     use brew_common::{Memory, Value};
 
     use crate::operators::aggregate::pairs::{
-        Held, PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift,
+        PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift,
     };
 
     use super::{Exchange, Key, LOCAL_GROUPS, Local, Record, State, Table};
@@ -835,8 +839,7 @@ mod tests {
         }
         // Every run in one partition, so that the deduplication sees all five rows. Which run a pair
         // went to does not change what it is, and the pass compares the pair itself.
-        let mut pairs = Held { runs };
-        let counted = vec![distinct_pairs(&mut pairs, 1, &memory).expect("a pair partition")];
+        let counted = vec![distinct_pairs(runs, 1, &memory).expect("a pair partition")];
         owner.count_distinct(&counted, 0).expect("the pairs count into the groups");
 
         assert_eq!(emitted(&mut owner, &memory), expected());
