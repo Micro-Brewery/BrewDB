@@ -12,17 +12,18 @@ use std::time::Instant;
 use crate::cask::rows::CaskRows;
 use brew_common::metrics::{LoadProfile, Span, Stage};
 use brew_common::{Clustering, Error, Field, LogicalType, Result};
-use brew_io::RealFilesystem;
+use brew_io::{Filesystem, RealFilesystem};
 use brew_storage::MemoryTable;
 use brew_storage::engine::{
-    LocalTableWriter, TableStorage, TableWriter, WriteCapabilities, WriteWorkers,
+    LocalTableWriter, TableStorage, TableWriter, WriteCapabilities, WriteContext, WriteWorkers,
 };
 use brew_storage::graph_model::Edge;
 use brew_storage::key_set::KeySpec;
 use brew_storage::persisted::{
-    ColumnarSnapshot, Constraints, ContentHasher, Filed, GoneRows, LogAnchor, PendingTextSketches,
-    PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore, PersistedPageCache,
-    SectionAttachment, StreamWriteSpec, ViewEntry, atomic_publish, dictionary_budget, scratch_path,
+    ColumnarSnapshot, Constraints, ContentHasher, Filed, GoneRows, LoadPublication, LogAnchor,
+    PendingTextSketches, PersistedBatchWriter, PersistedCatalog, PersistedDatabaseStore,
+    PersistedLoad, PersistedPageCache, SectionAttachment, StreamWriteSpec, ViewEntry,
+    dictionary_budget, parent_dir, scratch_path,
 };
 use brew_vector::Chunk;
 
@@ -256,14 +257,22 @@ struct CaskStreamWriter {
 
 impl CaskStreamWriter {
     fn open(spec: StreamWriteSpec) -> Result<Arc<Self>> {
+        let temporary = spec.create_new_file.then(|| scratch_path(&spec.target)).transpose()?;
+        let result = Self::initialize(spec, temporary.as_deref());
+        if result.is_err()
+            && let Some(path) = temporary
+        {
+            let _ = RealFilesystem::new().remove(&path);
+        }
+        result
+    }
+
+    fn initialize(spec: StreamWriteSpec, temporary: Option<&Path>) -> Result<Arc<Self>> {
         let profile = LoadProfile::begin(spec.table_name.clone());
-        let (temporary, mut writer) = if spec.create_new_file {
-            let tmp = scratch_path(&spec.target)?;
-            let writer = Writer::create(&tmp, spec.table_name, spec.fields)?;
-            (Some(tmp), writer)
+        let mut writer = if let Some(tmp) = temporary {
+            Writer::create(tmp, spec.table_name, spec.fields)?
         } else {
-            let writer = Writer::open(&spec.target, spec.table_name, spec.fields)?;
-            (None, writer)
+            Writer::open(&spec.target, spec.table_name, spec.fields)?
         };
         writer = writer
             .with_profile(Arc::clone(&profile))
@@ -280,7 +289,7 @@ impl CaskStreamWriter {
             writer: Mutex::new(Some(writer)),
             preparer,
             merger,
-            temporary,
+            temporary: temporary.map(Path::to_owned),
             target: spec.target,
             profile,
         }))
@@ -430,25 +439,49 @@ impl WriteWorkers for CaskStreamWriter {
     }
 }
 
+type StageSnapshot<'a> = dyn FnMut(Arc<dyn ColumnarSnapshot>) -> Result<()> + 'a;
+
 impl CaskStreamWriter {
-    fn commit(&self) -> Result<()> {
+    fn commit(
+        &self,
+        views: Option<Vec<ViewEntry>>,
+        stage: Option<&mut StageSnapshot<'_>>,
+    ) -> Result<LoadPublication> {
         let writer = self
             .writer
             .lock()
             .map_err(|_| Error::internal("Cask writer panicked"))?
             .take()
             .ok_or_else(|| Error::internal("Cask writer was already committed"))?;
-        writer.finish()?;
-        let Some(temporary) = &self.temporary else {
-            self.profile.finish();
-            return Ok(());
-        };
-        let renamed = {
+        let writer = if let Some(views) = views { writer.with_views(views) } else { writer };
+        let name = writer.table.name.clone();
+        let (_, publication) = writer.finish_with(|slot, bytes| {
+            if let Some(stage) = stage {
+                let path = self.temporary.as_deref().unwrap_or(&self.target);
+                let catalog = Catalog::staged(path, &self.target, slot, bytes)?;
+                stage(Arc::new(catalog.table(&name)?))?;
+            }
+            Ok(())
+        })?;
+        let publication = if let Some(temporary) = &self.temporary {
+            // The slot still belongs to the scratch file. Only rename makes
+            // it visible, after which a directory sync failure cannot abort it.
+            if let LoadPublication::SyncFailed(error) | LoadPublication::Unknown(error) =
+                publication
+            {
+                return Err(error);
+            }
             let _timing = self.profile.span(Stage::Publish);
-            atomic_publish(&RealFilesystem::new(), temporary, &self.target)
+            let fs = RealFilesystem::new();
+            fs.rename(temporary, &self.target)?;
+            fs.sync_dir(parent_dir(&self.target))
+                .err()
+                .map_or(LoadPublication::Published, LoadPublication::SyncFailed)
+        } else {
+            publication
         };
         self.profile.finish();
-        renamed
+        Ok(publication)
     }
 
     fn abort(&self) {
@@ -456,7 +489,7 @@ impl CaskStreamWriter {
             let _ = guard.take();
         }
         if let Some(temporary) = &self.temporary {
-            let _ = brew_io::Filesystem::remove(&RealFilesystem::new(), temporary);
+            let _ = RealFilesystem::new().remove(temporary);
         }
         self.profile.finish();
     }
@@ -498,16 +531,48 @@ impl TableWriter for CaskLoad {
             .serial
             .take()
             .map_or(Ok(()), |lane| lane.finish())
-            .and_then(|()| self.stream.commit());
+            .and_then(|()| self.stream.commit(None, None));
+        if result.is_err() {
+            self.stream.abort();
+        }
+        match result? {
+            LoadPublication::SyncFailed(error) | LoadPublication::Unknown(error) => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn abort(self: Box<Self>) -> Result<()> {
+        self.stream.abort();
+        Ok(())
+    }
+}
+
+impl PersistedLoad for CaskLoad {
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+        TableWriter::workers(self)
+    }
+
+    fn finish(
+        self: Box<Self>,
+        context: &WriteContext<'_>,
+        views: Vec<ViewEntry>,
+        stage: &mut dyn FnMut(Arc<dyn ColumnarSnapshot>) -> Result<()>,
+    ) -> Result<LoadPublication> {
+        let result = self.stream.commit(
+            Some(views),
+            Some(&mut |reader| {
+                stage(reader)?;
+                context.cancel.check()
+            }),
+        );
         if result.is_err() {
             self.stream.abort();
         }
         result
     }
 
-    fn abort(self: Box<Self>) -> Result<()> {
+    fn abort(self: Box<Self>) {
         self.stream.abort();
-        Ok(())
     }
 }
 
@@ -679,6 +744,10 @@ impl PersistedDatabaseStore for CaskStore {
         Ok(Box::new(CaskPendingTextSketches { path: path.to_path_buf(), tables, stale }))
     }
 
+    fn open_load(&self, spec: StreamWriteSpec) -> Result<Box<dyn PersistedLoad>> {
+        Ok(Box::new(CaskLoad { stream: CaskStreamWriter::open(spec)?, serial: None }))
+    }
+
     fn open_stream_writer(&self, spec: StreamWriteSpec) -> Result<Box<dyn TableWriter>> {
         Ok(Box::new(CaskLoad { stream: CaskStreamWriter::open(spec)?, serial: None }))
     }
@@ -728,6 +797,73 @@ mod tests {
     use super::*;
     use brew_common::Value;
     use brew_vector::Vector;
+
+    #[test]
+    fn initial_load_slot_write_and_sync_failures_have_distinct_outcomes() -> Result<()> {
+        use brew_io::{OpenMode, SimFilesystem};
+        let path = Path::new("/data.brew");
+        for (fail_sync, fail_check) in [(false, false), (false, true), (true, false)] {
+            let fs = SimFilesystem::new();
+            let fields = vec![Field::new("id", LogicalType::Integer)];
+            Writer::create_in(&fs, path, "old", fields.clone())?.finish()?;
+            let writer = Writer::open_in(&fs, path, "d", fields)?;
+            let result = writer.finish_with(|_, _| {
+                // The next two operations are the slot switch and its sync.
+                fs.fail_at(fs.op_count() + usize::from(fail_sync));
+                if fail_check {
+                    fs.fail_read_at(fs.reads_served());
+                }
+                Ok(())
+            });
+            match (fail_sync, fail_check) {
+                (true, _) => assert!(matches!(result, Ok((_, LoadPublication::SyncFailed(_))))),
+                (_, true) => assert!(matches!(result, Ok((_, LoadPublication::Unknown(_))))),
+                _ => assert!(result.is_err()),
+            }
+            let file = fs.open(path, OpenMode::Read)?;
+            let (slot, _, _) = crate::committed_slot(&*file, file.len()?)?;
+            assert_eq!(slot.generation, if fail_sync { 2 } else { 1 });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_load_removes_only_its_scratch_file() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("brew-load-rename-{}.brew", std::process::id()));
+        let scratch = scratch_path(&path)?;
+        let spec = || StreamWriteSpec {
+            target: path.clone(),
+            table_name: "t".into(),
+            fields: vec![Field::new("id", LogicalType::Integer)],
+            clustering: None,
+            constraints: Constraints::default(),
+            memory_limit: None,
+            create_new_file: true,
+        };
+        let mut invalid = spec();
+        invalid.constraints.keys.push((vec![9], true));
+        assert!(CaskStore.open_load(invalid).is_err());
+        assert!(!scratch.exists());
+        let ctx = WriteContext { rows: 0, max_threads: 1, cancel: &brew_common::Cancel::new() };
+        let writer = CaskStore.open_load(spec())?;
+        assert!(scratch.is_file());
+        let error =
+            writer.finish(&ctx, vec![], &mut |_| Err(Error::io("reject snapshot"))).unwrap_err();
+        assert_eq!(error.message(), "reject snapshot");
+        assert!(!scratch.exists() && !path.exists());
+
+        // A real rename onto a directory fails after the staged slot has synced.
+        let writer = CaskStore.open_load(spec())?;
+        let result = writer.finish(&ctx, vec![], &mut |_| {
+            std::fs::create_dir(&path)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!scratch.exists());
+        std::fs::remove_dir(path)?;
+        Ok(())
+    }
 
     #[test]
     fn a_load_can_use_the_serial_table_writer_contract() {

@@ -1,6 +1,7 @@
 //! Cask format writer, stripe builder, and atomic checkpoint commit.
 
 use super::*;
+use brew_storage::persisted::LoadPublication;
 
 /// Appends pages and commits a new directory.
 ///
@@ -2314,7 +2315,21 @@ impl Writer {
     /// # Errors
     ///
     /// If directory encoding, writing, or syncing fails.
-    pub fn finish(mut self) -> Result<Table> {
+    pub fn finish(self) -> Result<Table> {
+        let (table, publication) = self.finish_with(|_, _| Ok(()))?;
+        match publication {
+            LoadPublication::Unknown(error) | LoadPublication::SyncFailed(error) => Err(error),
+            _ => Ok(table),
+        }
+    }
+
+    /// Before switching the header, give the load coordinator the exact
+    /// directory and slot it will publish. A failed final sync cannot undo
+    /// a visible slot.
+    pub(super) fn finish_with(
+        mut self,
+        stage: impl FnOnce(Slot, &[u8]) -> Result<()>,
+    ) -> Result<(Table, LoadPublication)> {
         let entry = self.close()?;
         let profile = self.profile.take();
         let _timing = profile.as_deref().map(|profile| profile.span(Stage::Publish));
@@ -2355,10 +2370,28 @@ impl Writer {
         // than going through `put`, and the space does not move.
         // Which of the two slots it is alternates with the generation, so the one naming the
         // generation before this is still intact and still valid until this write lands.
-        self.file.write_at(slot_offset(self.generation), &slot.bytes())?;
-        synced(&*self.file, profile.as_deref())?;
+        stage(slot, &catalog)?;
+        if let Err(error) = self.file.write_at(slot_offset(self.generation), &slot.bytes()) {
+            // A failed positional write can still have transferred the slot.
+            let visible = self.file.len().and_then(|size| committed_slot(&*self.file, size));
+            return match visible {
+                Ok((held, _, _)) if held.bytes() == slot.bytes() => {
+                    Ok((self.table, LoadPublication::SyncFailed(error)))
+                }
+                Ok(_) => Err(error),
+                Err(check) => Ok((
+                    self.table,
+                    LoadPublication::Unknown(Error::io(format!(
+                        "Cask slot write failed ({error}), checking the slot failed ({check})"
+                    ))),
+                )),
+            };
+        }
+        if let Err(error) = synced(&*self.file, profile.as_deref()) {
+            return Ok((self.table, LoadPublication::SyncFailed(error)));
+        }
         cut(&*self.file, self.space.end());
-        Ok(self.table)
+        Ok((self.table, LoadPublication::Published))
     }
 
     /// Commits a generation that changes the views and leaves every table exactly where it is.
