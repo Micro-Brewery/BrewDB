@@ -11,6 +11,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PhysicalPlan {
     operators: Vec<Operator>,
+    rewritten_joins: bool,
 }
 
 impl PhysicalPlan {
@@ -19,10 +20,22 @@ impl PhysicalPlan {
     /// # Errors
     /// If the plan is empty, has unreachable/forward inputs, or any node fails validation.
     pub fn new(operators: Vec<Operator>, expressions: &impl ExprAccess) -> Result<Self> {
-        let plan = Self { operators };
+        let rewritten_joins = operators.iter().any(|op| {
+            op.node
+                .downcast_ref::<crate::Join>()
+                .is_some_and(|join| join.exprs != expressions.expr_list(join.conditions))
+        });
+        let plan = Self { operators, rewritten_joins };
         plan.validate(expressions)?;
         Ok(plan)
     }
+    /// Whether logical join predicates can no longer justify skipping input columns
+    /// or replacing a probe with a stored graph traversal.
+    #[must_use]
+    pub fn has_rewritten_joins(&self) -> bool {
+        self.rewritten_joins
+    }
+
     /// Nodes in preparation order, accessed through PhysicalOperator.
     #[must_use]
     pub fn operators(&self) -> &[Operator] {

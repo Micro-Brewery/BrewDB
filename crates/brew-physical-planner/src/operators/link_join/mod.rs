@@ -76,6 +76,12 @@ impl PhysicalOperator for LinkJoin {
         if expected != self.output {
             return Err(Error::internal("physical LinkJoin schema disagrees with its inputs"));
         }
+        if self.exprs.len() != self.conditions.len as usize + 1
+            || self.exprs.last() != Some(&self.rid)
+        {
+            return Err(Error::internal("physical LinkJoin has inconsistent lookup expressions"));
+        }
+        context.expressions.bind(&[self.rid], child.output())?;
         Ok(())
     }
 
@@ -101,8 +107,11 @@ impl PhysicalOperator for LinkJoin {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical LinkJoin expression rewrite changed arity"));
         }
-        let mut updated = self.clone();
-        updated.exprs = roots.to_vec();
-        Ok(Arc::new(updated))
+        if roots != self.exprs {
+            return Err(Error::not_implemented(
+                "physical LinkJoin expression rewrite requires replanning",
+            ));
+        }
+        Ok(Arc::new(self.clone()))
     }
 }

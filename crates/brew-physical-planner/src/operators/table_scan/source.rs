@@ -483,6 +483,8 @@ pub struct Filters<'a> {
     pub needles: Vec<(usize, Vec<u8>)>,
     /// The whole predicate, for the scan to apply, or `None` when a filter above it is applying it.
     pub pushed: Option<ScanPredicate>,
+    /// A physical consumer may read columns absent from its logical expressions.
+    pub preserve_columns: bool,
     /// Allow the current pipeline to keep a selection mask.
     pub marks: bool,
     /// What a join built and handed back down after the plan was already running.
@@ -1212,7 +1214,16 @@ impl<'a> ColumnarScanCursor<'a> {
         session: &Session,
     ) -> Result<Self> {
         let ProjectedScan { index, schema, columns } = projection;
-        let Filters { pruning, needles, pushed: pushdown, marks, sideways, also, cutoff } = filters;
+        let Filters {
+            pruning,
+            needles,
+            pushed: pushdown,
+            marks,
+            sideways,
+            also,
+            cutoff,
+            preserve_columns,
+        } = filters;
         let probes = onto(&columns, pruning);
         let needles = needles
             .into_iter()
@@ -1241,6 +1252,7 @@ impl<'a> ColumnarScanCursor<'a> {
             deferrable.iter().copied().filter(|&at| types[at] == LogicalType::Varchar).collect();
         let unread = pushdown
             .as_ref()
+            .filter(|_| !preserve_columns)
             .and_then(|pushdown| read_above(plan, pushdown.logical, &schema))
             .map(|above| {
                 (0..columns.len())
