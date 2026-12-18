@@ -224,6 +224,7 @@ fn a_rejected_reservation_does_not_publish_the_batch_or_lose_the_prefix() {
 
 #[derive(Debug)]
 struct FailingSource {
+    panic: bool,
     next: AtomicU64,
     waiting: Mutex<Receiver<()>>,
 }
@@ -237,6 +238,7 @@ impl GlobalSourceState for FailingSource {
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
         if morsel.index() == 0 {
             self.waiting.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            assert!(!self.panic, "first morsel panicked");
             return Err(Error::internal("first morsel failed"));
         }
         *out = batch(9);
@@ -251,7 +253,11 @@ fn a_failed_worker_wakes_the_peer_waiting_for_its_morsel_before_join() {
     reader.streaming(1);
     let memory = Memory::unlimited();
     reader.set_memory(&memory);
-    let source = FailingSource { next: AtomicU64::new(0), waiting: Mutex::new(waiting(&reader)) };
+    let source = FailingSource {
+        panic: false,
+        next: AtomicU64::new(0),
+        waiting: Mutex::new(waiting(&reader)),
+    };
     let pipeline = Pipeline::new(PipelineId(0), Arc::new(source), Arc::new(sink));
     let result =
         background(move || run_parallel(&pipeline, &Cancel::new(), &Pool::new(2).lease_all(2), 2));
@@ -332,4 +338,56 @@ fn draining_a_one_chunk_stream_delivers_every_batch_once() {
         assert!(reader.is_finished());
         assert_eq!(memory.used(), 0);
     }
+}
+
+#[test]
+fn an_unwinding_callback_wakes_the_next_blocked_delivery() {
+    let (sink, reader) = root(BufferId(0), Some(1));
+    let memory = Memory::unlimited();
+    reader.set_memory(&memory);
+    reader.streaming(1);
+    let mut place = sink.local();
+    sink.sink(&batch(0), &mut place).unwrap();
+    let producer = sink.clone();
+    let mut result = None;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut producer = Some(producer);
+        reader.consume(&Cancel::new(), &mut |_| {
+            let blocked = waiting(&reader);
+            let sink = producer.take().unwrap();
+            result = Some(background(move || {
+                let mut worker = sink.local_state();
+                deliver(&sink, &Cancel::new(), &mut batch(1), &mut worker, true)?;
+                deliver(&sink, &Cancel::new(), &mut batch(2), &mut worker, true)
+            }));
+            blocked.recv_timeout(TIMEOUT).unwrap();
+            panic!("callback unwound")
+        })
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(result.unwrap().recv_timeout(TIMEOUT).unwrap().unwrap(), Progress::Done);
+    assert_eq!(memory.used(), 0);
+}
+
+#[test]
+fn unwinding_before_combine_also_releases_an_ordered_peer() {
+    let (sink, reader) = root_in_order(BufferId(1), Some(1));
+    reader.streaming(1);
+    let source = FailingSource {
+        panic: true,
+        next: AtomicU64::new(0),
+        waiting: Mutex::new(waiting(&reader)),
+    };
+    let pipeline = Pipeline::new(PipelineId(0), Arc::new(source), Arc::new(sink));
+    let result = background(move || {
+        // A panic on the caller unwinds. A borrowed worker reports it through the pool.
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_parallel(&pipeline, &Cancel::new(), &Pool::new(2).lease_all(2), 2)
+        }))
+    });
+    if let Ok(outcome) = result.recv_timeout(TIMEOUT).unwrap() {
+        assert_eq!(outcome.unwrap_err().message(), "a thread running part of this query panicked");
+    }
+    let error = reader.wait_chunks(&mut VecDeque::new()).unwrap_err();
+    assert_eq!(error.message(), "a thread running part of this query panicked");
 }

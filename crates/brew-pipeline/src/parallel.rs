@@ -284,6 +284,17 @@ fn one(
     stop: &Stop,
     failed: &AtomicBool,
 ) -> Result<Option<Vec<OperatorState>>> {
+    // The pool observes a panic after the worker unwinds. A sibling may be
+    // waiting for this worker's morsel, so signal the sink before the join.
+    struct AbortOnPanic<'a>(&'a dyn crate::GlobalSinkState);
+    impl Drop for AbortOnPanic<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.abort_state(&panicked_thread());
+            }
+        }
+    }
+    let _guard = AbortOnPanic(pipeline.sink());
     let mut locals = pipeline.locals();
     let ran = match instance(pipeline, cancel, stop, &mut locals) {
         Ok(()) if failed.load(Ordering::Relaxed) => return Ok(None),

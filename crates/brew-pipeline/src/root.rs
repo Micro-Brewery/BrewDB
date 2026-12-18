@@ -599,6 +599,17 @@ impl RootReader {
         cancel: &Cancel,
         each: &mut dyn FnMut(Chunk) -> Result<()>,
     ) -> Result<()> {
+        // A scoped producer thread will be joined during unwinding. It must
+        // be free to leave a full queue if the callback panics.
+        struct CloseOnPanic<'a>(&'a RootReader);
+        impl Drop for CloseOnPanic<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.close();
+                }
+            }
+        }
+        let _guard = CloseOnPanic(self);
         let mut batches = VecDeque::new();
         while self.wait(&mut batches, Some(cancel))? {
             for batch in batches.drain(..) {

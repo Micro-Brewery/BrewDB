@@ -360,8 +360,16 @@ impl<'a> Query<'a> {
                 .stack_size(QUERY_STACK)
                 .spawn_scoped(scope, || {
                     let before = brew_common::metrics::thread_cpu_ns();
+                    // Wake an empty reader even if the driver unwinds before
+                    // the last pipeline starts. The join reports the panic.
+                    struct End<'a>(&'a RootReader);
+                    impl Drop for End<'_> {
+                        fn drop(&mut self) {
+                            self.0.end();
+                        }
+                    }
+                    let _end = End(reader);
                     let ran = self.run(cancel, pool);
-                    reader.end();
                     if let (Some(before), Some(after)) =
                         (before, brew_common::metrics::thread_cpu_ns())
                     {
