@@ -70,6 +70,8 @@ pub fn stored_column(
 /// Named argument expressions follow positional ones in deterministic key order.
 #[derive(Debug, Clone)]
 pub struct ScanArguments {
+    pub(crate) args: Slice,
+    pub(crate) settings: Slice,
     pub expressions: Vec<ExprRef>,
     pub names: Vec<String>,
 }
@@ -272,29 +274,45 @@ impl PhysicalOperator for TableScan {
         match &self.source {
             TableScanSource::Catalog { .. } => {}
             TableScanSource::Series(call) | TableScanSource::Metadata(call) => {
-                if call.index != self.index || self.output.width() != call.columns.len as usize {
-                    return Err(Error::internal("session scan disagrees with its output bindings"));
-                }
+                call.validate(self, context.expressions)?;
             }
             TableScanSource::Bound { storage, request, arguments } => {
-                if let Some(args) = arguments
-                    && args.names.len() > args.expressions.len()
-                {
-                    return Err(Error::internal("invalid table function argument layout"));
+                if let Some(args) = arguments {
+                    if args.names.len() != args.settings.len as usize {
+                        return Err(Error::internal("invalid table function argument layout"));
+                    }
+                    crate::plan::validation::bind_table_arguments(
+                        context.expressions,
+                        &BoundSchema::empty(),
+                        &args.expressions,
+                        args.args,
+                        args.settings,
+                        true,
+                    )?;
                 }
+                crate::plan::validation::validate_output(
+                    &self.output,
+                    &BoundSchema::empty(),
+                    self.index,
+                    request.columns.len(),
+                )?;
                 let columns = &request.columns;
-                if columns.len() != self.output.width()
-                    || columns.iter().zip(self.output.fields()).any(|(&id, field)| {
-                        storage.schema().get(id).is_none_or(|source| source.ty != field.ty)
-                    })
-                {
+                if columns.iter().zip(self.output.fields()).any(|(&id, field)| {
+                    storage.schema().get(id).is_none_or(|source| source.ty != field.ty)
+                }) {
                     return Err(Error::internal("bound scan projection disagrees with its schema"));
                 }
             }
             TableScanSource::Scanner(source) => {
-                if self.output.width() != source.schema().len() {
+                crate::plan::validation::validate_output(
+                    &self.output,
+                    &BoundSchema::empty(),
+                    self.index,
+                    source.schema().len(),
+                )?;
+                if self.output.fields() != source.schema() {
                     return Err(Error::internal(
-                        "physical TableScan schema width disagrees with TableScanner",
+                        "physical TableScan schema disagrees with TableScanner",
                     ));
                 }
             }
@@ -378,6 +396,9 @@ pub struct ScanState<'a> {
 }
 
 impl brew_pipeline::GlobalSourceState for ScanState<'_> {
+    fn ordered_morsels(&self) -> bool {
+        self.cursor.ordered_morsels()
+    }
     fn morsel(&self) -> Option<brew_pipeline::Morsel> {
         self.cursor.morsel()
     }

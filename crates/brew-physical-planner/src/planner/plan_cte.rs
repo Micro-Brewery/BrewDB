@@ -26,7 +26,10 @@ pub(super) fn plan_materialized_cte(
         cte,
         columns,
         output: operators[body].output().clone(),
-        provided: operators[body].node.properties(),
+        provided: Properties::combine(
+            operators[body].node.properties(),
+            operators[definition].node.properties(),
+        ),
     }))
 }
 
@@ -81,6 +84,6 @@ pub(super) fn plan_recursive_cte(
         folds,
         wanted,
         output: BoundSchema::numbered(fields, index),
-        provided: Properties { boundedness: Boundedness::Finite },
+        provided: Properties { boundedness: Boundedness::Unknown },
     }))
 }

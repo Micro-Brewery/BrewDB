@@ -488,6 +488,23 @@ fn positions(wanted: &BTreeSet<u32>, held: usize) -> Vec<u32> {
 fn untouched(plan: &Plan, order: &[NodeRef]) -> HashSet<NodeRef> {
     let mut found = HashSet::new();
     let mut pending = vec![plan.root()];
+    for &node in order {
+        let relation = plan.node(node);
+        // Both inputs of a set operation or a recursive definition are read by
+        // position. A plain DISTINCT compares its entire input row.
+        if relation.is::<logical::SetOp>()
+            || relation.is::<logical::RecursiveCte>()
+            || relation.downcast_ref::<logical::Distinct>().is_some_and(|op| op.on.is_empty())
+        {
+            pending.extend(relation.inputs());
+        } else if let Some(cte) = relation.downcast_ref::<logical::MaterializedCte>() {
+            // Every scan of the definition binds to its own table index. Until
+            // we can narrow all reads together, preserve the full definition.
+            pending.push(cte.definition);
+        }
+    }
+    // A positional consumer needs the complete layout even through operators
+    // such as Sort, TopN and Limit that introduce no column bindings of their own.
     while let Some(node) = pending.pop() {
         if !found.insert(node) {
             continue;
@@ -496,52 +513,6 @@ fn untouched(plan: &Plan, order: &[NodeRef]) -> HashSet<NodeRef> {
             continue;
         }
         pending.extend(plan.node(node).inputs());
-    }
-    for &node in order {
-        {
-            let matched_relation = plan.node(node);
-            // A recursive definition is the same lining up by position, and its recursive side is
-            // also read back through the working table, which narrowing could not follow.
-            if let Some((left, right)) = matched_relation
-                .downcast_ref::<logical::SetOp>()
-                .copied()
-                .map(|logical::SetOp { left, right, .. }| (left, right))
-                .or_else(|| {
-                    matched_relation.downcast_ref::<logical::RecursiveCte>().copied().map(
-                        |logical::RecursiveCte { anchor: left, recursive: right, .. }| {
-                            (left, right)
-                        },
-                    )
-                })
-            {
-                {
-                    found.insert(left);
-                    found.insert(right);
-                }
-            } else if let Some(logical::Distinct { input, on }) =
-                matched_relation.downcast_ref::<logical::Distinct>().copied()
-                && (on.is_empty())
-            {
-                {
-                    found.insert(input);
-                }
-            } else
-            // A materialisation is read through the scans that name it, and each of those binds to
-            // an index of its own, so what is read of the definition is not something this walk can
-            // see: the definition's own index is bound by nothing at all and narrowing it to that
-            // would hold no columns. Doing better takes the union over every scan of it and a
-            // rewrite of the held column list to match, which is a rule worth writing and is not
-            // written here.
-            if let Some(logical::MaterializedCte { definition, .. }) =
-                matched_relation.downcast_ref::<logical::MaterializedCte>().copied()
-            {
-                {
-                    found.insert(definition);
-                }
-            } else {
-                {}
-            }
-        }
     }
     found
 }
@@ -895,6 +866,21 @@ mod tests {
         // so a pass that went by what is bound would narrow both of them to nothing and answer a
         // `UNION ALL` with no columns at all.
         let text = "Aggregate #3 groups=[] aggregates=[count_star()::BIGINT]\n  SetOp UNION ALL #2\n    TableScan memory.main.t AS t #0 [a::INTEGER]\n    TableScan memory.main.u AS u #1 [x::INTEGER]\n";
+        assert_eq!(pruned(text), text);
+    }
+
+    #[test]
+    fn set_ports_keep_non_key_columns_through_ordering_and_limits() {
+        let text = concat!(
+            "SetOp UNION ALL #4\n",
+            "  TopN 1 offset 0 [#1.0::INTEGER DESC NULLS LAST]\n",
+            "    Project #1 [#0.0::INTEGER AS x, #0.1::INTEGER AS y]\n",
+            "      TableScan memory.main.t AS t #0 [x::INTEGER, y::INTEGER]\n",
+            "  Limit 1 offset 0\n",
+            "    Sort [#3.1::INTEGER ASC NULLS LAST]\n",
+            "      Project #3 [#2.0::INTEGER AS x, #2.1::INTEGER AS y]\n",
+            "        TableScan memory.main.t AS u #2 [x::INTEGER, y::INTEGER]\n",
+        );
         assert_eq!(pruned(text), text);
     }
 

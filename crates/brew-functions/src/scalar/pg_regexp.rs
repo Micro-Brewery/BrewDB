@@ -19,9 +19,9 @@
 //! gives its error from the first row that reaches it, as in PostgreSQL, and not when the query is
 //! prepared. The positions that the functions take and give count characters and not bytes.
 
-use crate::regex::{Captures, PgFlags, Regex};
+use crate::regex::{Captures, PgFlags, Regex, Search};
 use brew_common::{Error, LogicalType, Result, SqlState, Value};
-use brew_vector::{Data, Vector};
+use brew_vector::{Data, StringColumn, Vector};
 
 use crate::common::batch::{finish, over_valid};
 use crate::scalar::pg_unicode;
@@ -488,20 +488,33 @@ impl Call {
     /// `replace_text_regexp` in `regexp.c` does.
     fn replace(&self, text: &str, from: usize, n: usize, replacement: &str) -> String {
         let mut out = String::with_capacity(text.len());
+        self.replace_into(text, from, n, replacement, &mut Search::default(), &mut out);
+        out
+    }
+
+    fn replace_into(
+        &self,
+        text: &str,
+        from: usize,
+        n: usize,
+        replacement: &str,
+        search: &mut Search,
+        out: &mut String,
+    ) {
+        out.clear();
         let mut copied = 0;
         let mut seen = 0;
-        self.each(text, from, |found| {
+        self.each_with(text, from, search, |found| {
             seen += 1;
             if seen < n {
                 return true;
             }
             out.push_str(&text[copied..found.start()]);
-            expand(&mut out, replacement, text, found);
+            expand(out, replacement, text, found);
             copied = found.end();
             n == 0
         });
         out.push_str(&text[copied..]);
-        out
     }
 
     /// The pieces of `text` between the matches. An empty match at the start or at the end, or
@@ -526,10 +539,20 @@ impl Call {
     /// Calls `keep` with each match from the byte `from` on, while it says to go on. The next
     /// search starts where the last match ended, and one character later when the match was
     /// empty, as `setup_regexp_matches` in `regexp.c` does.
-    fn each(&self, text: &str, from: usize, mut keep: impl FnMut(&Captures) -> bool) {
+    fn each(&self, text: &str, from: usize, keep: impl FnMut(&Captures) -> bool) {
+        self.each_with(text, from, &mut Search::default(), keep);
+    }
+
+    fn each_with(
+        &self,
+        text: &str,
+        from: usize,
+        search: &mut Search,
+        mut keep: impl FnMut(&Captures) -> bool,
+    ) {
         let mut start = from;
-        while let Some(found) = self.regex.find_at(text, start) {
-            if !keep(&found) {
+        while let Some(found) = self.regex.find_at_with(text, start, search) {
+            if !keep(found) {
                 break;
             }
             let (from, to) = (found.start(), found.end());
@@ -712,6 +735,37 @@ pub fn vectorized<V: AsRef<Vector>>(
         })?;
         return finish(returns, Data::Bool(out.into()), validity);
     }
+    // The prepared call may be shared across workers. Keep the mutable search and output
+    // buffers here so they are released at the end of the batch, including on error.
+    if function == Function::Replace
+        && let Some(call) = prepared
+        && let [
+            _,
+            Some(Value::Varchar(pattern)),
+            Some(Value::Varchar(replacement)),
+            Some(Value::Varchar(flags)),
+            Some(Value::BigInt(collation)),
+        ] = constants.as_slice()
+        && call.holds(pattern, flags, *collation)
+    {
+        let mut search = Search::default();
+        let mut buffer = String::new();
+        let mut out = StringColumn::with_capacity(rows);
+        let validity = super::regexp::over_strings(rows, nulls_of(text), &mut out, |at, out| {
+            let input = text.try_text_at(at)?.unwrap_or_default();
+            call.replace_into(
+                input,
+                0,
+                usize::from(!call.global),
+                replacement,
+                &mut search,
+                &mut buffer,
+            );
+            out.push(&buffer);
+            Ok(())
+        })?;
+        return finish(returns, Data::Varlen(out), validity);
+    }
     let mut values = Vec::with_capacity(rows);
     let mut row = Vec::with_capacity(args.len());
     // row at a time: each row searches its own text, and gives a list or a string whose length
@@ -871,5 +925,64 @@ mod tests {
         assert_eq!(error.sqlstate(), Some(SqlState::INVALID_ESCAPE_SEQUENCE));
         let error = similar_escape("a#\"b#\"c#\"", "#").unwrap_err();
         assert_eq!(error.sqlstate(), Some(SqlState::INVALID_USE_OF_ESCAPE_CHARACTER));
+    }
+
+    #[test]
+    fn prepared_replace_keeps_matches_local_to_each_input() -> Result<()> {
+        let name = Function::Replace.kernel();
+        let rows =
+            [text("字12a3"), Value::Null, text("b"), text(""), text("a"), text("AA"), Value::Null];
+        let ty = LogicalType::Varchar;
+        for (pattern, replacement, flags, expected) in [
+            ("[0-9]+", r"<\&>\9", "", ["字<12>a3", "", "b", "", "a", "AA", ""]),
+            ("(a)|(b)", r"\2-\1", "gi", ["字12-a3", "", "b-", "", "-a", "-A-A", ""]),
+            ("x*", "-", "g", ["-字-1-2-a-3-", "", "-b-", "-", "-a-", "-A-A-", ""]),
+            ("[0-9]+?", r"\\", "", ["字\\2a3", "", "b", "", "a", "AA", ""]),
+        ] {
+            let literals =
+                [None, Some(text(pattern)), Some(text(replacement)), Some(text(flags)), Some(C)];
+            let prepared = hoist(name, &literals).unwrap();
+            let mut args = vec![Vector::from_values(ty.clone(), &rows)?];
+            for value in literals.into_iter().flatten() {
+                let kind = if value == C { LogicalType::BigInt } else { ty.clone() };
+                args.push(Vector::constant(kind, value, rows.len()));
+            }
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let out = vectorized(name, Some(&prepared), &args, &ty, rows.len())
+                            .unwrap()
+                            .unwrap();
+                        for (i, value) in rows.iter().enumerate() {
+                            let want =
+                                if value.is_null() { Value::Null } else { text(expected[i]) };
+                            assert_eq!(out.try_value_at(i).unwrap(), want);
+                        }
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_patterns_recompile_and_skip_null_inputs() -> Result<()> {
+        let ty = LogicalType::Varchar;
+        let name = Function::Replace.kernel();
+        let mut args = [
+            Vector::from_values(ty.clone(), &[text("ab"), Value::Null, text("ab")])?,
+            Vector::from_values(ty.clone(), &[text("a"), text("["), text("b")])?,
+            Vector::constant(ty.clone(), text("x"), 3),
+            Vector::constant(ty.clone(), text(""), 3),
+            Vector::constant(LogicalType::BigInt, C, 3),
+        ];
+        let out = vectorized(name, None, &args, &ty, 3)?.unwrap();
+        assert_eq!(out.try_value_at(0)?, text("xb"));
+        assert_eq!(out.try_value_at(1)?, Value::Null);
+        assert_eq!(out.try_value_at(2)?, text("ax"));
+        args[0] = Vector::constant(ty.clone(), text("ab"), 3);
+        let error = vectorized(name, None, &args, &ty, 3).unwrap_err();
+        assert_eq!(error.sqlstate(), Some(SqlState::INVALID_REGULAR_EXPRESSION));
+        Ok(())
     }
 }

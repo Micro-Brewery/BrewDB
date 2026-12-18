@@ -34,8 +34,9 @@ pub use operators::{
 };
 pub use plan::{
     Boundedness, ExecutionCapabilities, ExecutionResources, ExpressionBinder, InputOrder, Operator,
-    OperatorContext, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor, PhysicalPlan,
-    PhysicalRole, PrepareContext, Properties, ScanCursor, TableReference,
+    OperatorContext, OperatorStates, PhysicalNodeId, PhysicalOperator, PhysicalOperatorVisitor,
+    PhysicalPlan, PhysicalRewrite, PhysicalRole, PrepareContext, Properties, ScanCursor,
+    TableReference,
 };
 pub use planner::{
     PhysicalPlanner, PhysicalPlannerRule, later_passes, marking_pays, plan_physical,

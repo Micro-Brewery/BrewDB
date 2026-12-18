@@ -164,3 +164,82 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 8000000000	16385
 -8000000000	2
 NULL	1
+
+# Pair partitions deduplicate across input batches before counting by group.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT CASE WHEN i % 3 = 2 THEN NULL ELSE (i % 3)::INTEGER END AS k,
+             (i % CASE WHEN i % 3 = 0 THEN 7 WHEN i % 3 = 1 THEN 5 ELSE 2 END)::BIGINT AS v
+      FROM range(16388) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+0	7
+1	5
+NULL	2
+
+# Thousands of groups force DISTINCT buckets to grow. Repeated pairs straddle
+# morsels and the final row repeats a pair from the first input batch.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT CASE WHEN i % 8 = 0 THEN -1 WHEN i % 16 = 1 THEN -2
+                  WHEN i % 32 = 2 THEN -3 ELSE (i % 4096)::INTEGER END AS k,
+             (i % 65536)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-1	8192
+-2	4096
+-3	2048
+
+# Alternating large keys keep runs short. Both hot partitions exceed the
+# counting split threshold and must preserve their weights across workers.
+query II
+SELECT k, count(*) AS n
+FROM (SELECT CASE WHEN i % 8 = 3 THEN NULL WHEN i % 2 = 1 THEN -8000000000
+                  ELSE 8000000000 END AS k
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+8000000000	65537
+-8000000000	49152
+NULL	16384
+
+# A long tail of singleton groups competes with repeated keys. Keep the
+# heavier groups through repartitioning, selection and output packing.
+query II
+SELECT k, count(*) AS n
+FROM (SELECT CASE WHEN i % 2 = 0 THEN -9000000000 WHEN i % 4 = 1 THEN 9000000000
+                  WHEN i % 8 = 3 THEN NULL ELSE i END AS k
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-9000000000	65537
+9000000000	32768
+NULL	16384
+
+# Distinct pairs repeat in a second pass. Pack a NULL key alongside
+# non-null keys after the group count table has grown.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT (CASE WHEN i % 8 < 4 THEN -1 WHEN i % 8 < 6 THEN NULL
+                   WHEN i % 8 = 6 THEN -2 ELSE i END)::INTEGER AS k,
+             (i % 65536)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-1	32768
+NULL	16384
+-2	8192
+
+# Mixed aggregates consume the same sparse DISTINCT splits as the plain count.
+# Each pair appears twice and each numeric row contributes to its group.
+query IIIRI
+SELECT k, sum(s), count(*) AS n, avg(a), count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 8 < 4 THEN 0 WHEN i % 8 < 7 THEN 1 ELSE 2 END)::INTEGER AS k,
+             (i % 2)::SMALLINT AS s, (i % 4)::SMALLINT AS a, (i % 65536)::BIGINT AS v
+      FROM range(131072) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+0	32768	65536	1.5	32768
+1	16384	49152	1	24576
+2	16384	16384	3	8192

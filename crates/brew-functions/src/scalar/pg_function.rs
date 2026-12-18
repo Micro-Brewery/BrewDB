@@ -70,6 +70,17 @@ impl ScalarFunctionFactory for PgDefinition {
     }
 }
 impl ScalarFunction for PgFunction {
+    fn supports_read_ahead(&self, inputs: &[&LogicalType], returns: &LogicalType) -> bool {
+        use LogicalType::{BigInt, Varchar};
+        // pg_unicode uses pinned tables. The executor requires the collation
+        // OID to be a non-null constant and checks the registered properties.
+        self.source == "upper"
+            && self.strict
+            && inputs == [&Varchar, &BigInt]
+            && self.returns == Varchar
+            && *returns == Varchar
+    }
+
     fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
         let args = call.arguments;
         let rows = call.rows;
@@ -88,6 +99,12 @@ impl ScalarFunction for PgFunction {
         }
         let constant = args.iter().all(|a| a.form() == Form::Constant);
         if !constant {
+            if self.strict
+                && self.returns == LogicalType::Varchar
+                && let Some(result) = super::pg_unicode::evaluate(self.source, args, rows)?
+            {
+                return Ok(result);
+            }
             let left = args.first().map_or(Form::Flat, |a| a.form());
             crate::common::fallback::record(
                 crate::common::fallback::Kernel::Scalar,

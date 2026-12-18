@@ -1,18 +1,33 @@
-//! Which physical inputs still justify a shortcut based on the logical plan.
-use super::{bindings::walk_conditions, siblings::Walk};
-use crate::{Join, Operator, PhysicalPlan, TableScan, TableScanSource};
+//! Per-occurrence probe keys and proofs for shortcuts based on the logical plan.
+use super::{
+    bindings::walk_conditions,
+    probe::{Equalities, equalities},
+    siblings::Walk,
+};
+use crate::{Join, Operator, PhysicalNodeId, PhysicalPlan, TableScan, TableScanSource};
+use brew_expr::BoundSchema;
 use brew_logical_planner::{
     self as logical, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan,
 };
 use brew_storage::TableResolver;
 
 /// Facts indexed by physical occurrence, computed before opening any scans.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct JoinDependencies {
     original: bool,
-    walk: Option<usize>,
+    walk: Option<PhysicalNodeId>,
     link_lookup: bool,
     preserve: bool,
+    pub(super) probe: Option<Box<InnerProbe>>,
+}
+
+/// The same key split drives topology admission and probe construction.
+/// Unvisited joins (including hidden plans) still select their kernel at binding.
+#[derive(Clone, Debug)]
+pub(super) struct InnerProbe {
+    pub node: PhysicalNodeId,
+    /// A checked condition without usable keys requires a nested loop.
+    pub keys: Option<Equalities>,
 }
 
 impl PhysicalPlan {
@@ -22,16 +37,24 @@ impl PhysicalPlan {
     pub fn join_dependencies(&self, plan: &Plan) -> Vec<JoinDependencies> {
         let nodes = self.operators();
         let mut facts = vec![JoinDependencies::default(); nodes.len()];
-        for (at, op) in nodes.iter().enumerate() {
+        for (at, (id, op)) in self.nodes().enumerate() {
+            if !op.has_origin(plan) {
+                facts[at].preserve = true;
+                preserve_inputs(plan, nodes, op, &mut facts);
+                continue;
+            }
             let source = plan.node(op.logical);
             let input = |i: usize| nodes[i].logical_output();
             let same = if let Some(join) = op.node.downcast_ref::<Join>() {
                 let [left, right] = join.inputs;
-                let matched = source.downcast_ref::<logical::Join>().is_some_and(|old| {
-                    old.kind == join.kind
-                        && old.build == join.build
-                        && old.left == input(left)
-                        && old.right == input(right)
+                let original = source.downcast_ref::<logical::Join>().filter(|old| {
+                    old.kind == join.kind && old.left == input(left) && old.right == input(right)
+                });
+                // read_above follows the logical input's table bindings. A reused
+                // origin can name another alias and hide a required build column.
+                facts[at].preserve |= original.is_none();
+                let matched = original.is_some_and(|old| {
+                    old.build == join.build
                         && same_conditions(plan, plan.expr_list(old.conditions), join, nodes)
                 });
                 // The left input still runs. Only the right subtree is replaced.
@@ -40,7 +63,7 @@ impl PhysicalPlan {
                     && facts[right].original
                     && matches!(join.kind, logical::JoinKind::Semi | logical::JoinKind::Anti)
                 {
-                    facts[at].walk = Some(at);
+                    facts[at].walk = Some(id);
                 }
                 matched
             } else if let Some(scan) = op.node.downcast_ref::<TableScan>() {
@@ -75,12 +98,17 @@ impl PhysicalPlan {
                         }));
                 matched
             } else {
-                // Other operators do not prove a stored relation. Aggregates can
-                // still introduce new reads below them, including FILTER inputs.
-                if let Some(agg) = op.node.downcast_ref::<crate::Aggregate>()
-                    && !agg.has_original_expressions(plan)
-                {
-                    preserve_inputs(plan, nodes, op, &mut facts);
+                // Other consumers cannot prove a stored relation, but a rewrite
+                // can add reads through a join or scan (including call operands).
+                if !op.node.inputs().is_empty() && !op.node.expressions().is_empty() {
+                    let mut current = op.node.expressions().iter();
+                    let mut changed = false;
+                    source.visit_expressions(plan, &mut |expr, _| {
+                        changed |= current.next() != Some(&expr);
+                    });
+                    if changed || current.next().is_some() {
+                        preserve_inputs(plan, nodes, op, &mut facts);
+                    }
                 }
                 continue;
             };
@@ -94,35 +122,51 @@ impl PhysicalPlan {
 }
 
 impl JoinDependencies {
+    pub(crate) fn plan_inner_probe(
+        &mut self,
+        plan: &Plan,
+        node: PhysicalNodeId,
+        join: &Join,
+        build: &BoundSchema,
+        probe: &BoundSchema,
+    ) -> bool {
+        if join.kind != logical::JoinKind::Inner {
+            return false;
+        }
+        let keys = equalities(plan, &join.exprs, probe, build);
+        let hash = keys.is_some();
+        self.probe = Some(Box::new(InnerProbe { node, keys }));
+        hash
+    }
+
     /// Both stored relations and the conditions still match the logical lookup.
     #[must_use]
-    pub fn original_relation(self) -> bool {
+    pub fn original_relation(&self) -> bool {
         self.original
     }
 
     /// A LinkJoin can still address the stored parent from its child.
     #[must_use]
-    pub fn can_lookup_link(self) -> bool {
+    pub fn can_lookup_link(&self) -> bool {
         self.link_lookup
     }
 
     /// A changed consumer reads a column through this scan or build.
     #[must_use]
-    pub fn preserve_columns(self) -> bool {
+    pub fn preserve_columns(&self) -> bool {
         self.preserve
     }
 
     /// Bind the current roots against the statement's stored links, degrees and key maps.
     #[must_use]
     pub fn sibling_walk(
-        self,
+        &self,
         plan: &Plan,
         catalog: &dyn TableResolver<'_>,
         physical: &PhysicalPlan,
     ) -> Option<Walk> {
-        let at = self.walk?;
         let nodes = physical.operators();
-        let join = nodes.get(at)?.node.downcast_ref::<Join>()?;
+        let join = physical.operator(self.walk?).ok()?.node.downcast_ref::<Join>()?;
         let right = nodes[join.inputs[1]].logical_output();
         walk_conditions(plan, catalog, join.kind, right, &join.exprs)
     }
@@ -138,7 +182,7 @@ fn carries_row_id(
     rid: ColumnBinding,
 ) -> bool {
     let op = &nodes[at];
-    if op.output().position_of(rid).is_none() {
+    if !op.has_origin(plan) || op.output().position_of(rid).is_none() {
         return false;
     }
     if let Some(scan) = op.node.downcast_ref::<TableScan>() {
@@ -201,6 +245,9 @@ fn preserve_inputs(
 }
 
 pub(crate) fn original_scan(plan: &Plan, op: &Operator, scan: &TableScan) -> bool {
+    if !op.has_origin(plan) {
+        return false;
+    }
     let Some(old) = plan.node(op.logical).catalog_scan() else { return false };
     let TableScanSource::Catalog { table, request } = &scan.source else { return false };
     scan.index == old.index

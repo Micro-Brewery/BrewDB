@@ -159,6 +159,23 @@ fn uncommitted_rows_are_seen_only_by_their_own_connection() {
 }
 
 #[test]
+fn a_reader_takes_its_snapshot_on_first_access_and_leaves_the_catalog_unchanged() {
+    let (database, reader, writer) = two();
+    let generation = || database.with_catalog(|catalog| catalog.generation());
+    let initial = generation();
+    reader.execute("BEGIN").unwrap();
+    writer.execute("INSERT INTO t VALUES (3, 30)").unwrap();
+    let committed = generation();
+    assert_ne!(initial, committed);
+    assert_eq!(reader.value("SELECT count(*) FROM t").unwrap(), Value::BigInt(3));
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(generation(), committed);
+    reader.execute("BEGIN").unwrap();
+    reader.execute("COMMIT").unwrap();
+    assert_eq!(generation(), committed);
+}
+
+#[test]
 fn a_transaction_does_not_see_what_was_committed_after_its_snapshot() {
     let (_database, one, two) = two();
     one.execute("BEGIN").expect("begins");

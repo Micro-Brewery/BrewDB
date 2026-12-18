@@ -32,7 +32,7 @@ impl TableScan {
                     TableExecution::Series(spec) => spec,
                     _ => return Err(Error::internal("expected series scan")),
                 },
-                &call.exprs[..call.args.len as usize],
+                call.arguments()?,
                 call.columns,
                 context.session,
                 call.ordinality,

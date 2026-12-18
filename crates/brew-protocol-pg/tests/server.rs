@@ -73,7 +73,7 @@ impl Message {
     }
 }
 
-trait Socket: Read + Write {}
+trait Socket: Read + Write + Send {}
 impl Socket for UnixStream {}
 impl Socket for TcpStream {}
 
@@ -165,6 +165,10 @@ impl Client {
 
     /// The next message, or `None` at the end of the connection.
     fn next(&mut self) -> Option<Message> {
+        self.read_message::<8192>()
+    }
+
+    fn read_message<const MAX_READ: usize>(&mut self) -> Option<Message> {
         loop {
             if self.input.len() >= 5 {
                 let len = u32::from_be_bytes(self.input[1..5].try_into().unwrap()) as usize;
@@ -175,7 +179,7 @@ impl Client {
                     return Some(Message { tag, body });
                 }
             }
-            let mut buf = [0u8; 8192];
+            let mut buf = [0u8; MAX_READ];
             let n = self.socket.read(&mut buf).unwrap_or(0);
             if n == 0 {
                 return None;
@@ -2096,6 +2100,98 @@ fn a_long_query_keeps_no_query_of_another_session_waiting() {
             .map(|message| (message.field(b'C'), message.field(b'M')))
             .collect::<Vec<_>>()
     );
+    server.stop().unwrap();
+}
+
+/// Flush makes Execute observable before Sync. Keep a reader in the executor through both
+/// messages, so neither starting nor committing the implicit read can wait for that reader.
+#[test]
+fn a_reader_can_execute_and_sync_while_another_reader_waits() {
+    let dirs = Dirs::new("pgdelaysync");
+    let server = start(dirs.config()).unwrap();
+    let mut long = Client::unix(&server);
+    let (pid, key) = connect(&mut long, PROTOCOL_3_0);
+    let mut other = Client::unix(&server);
+    connect(&mut other, PROTOCOL_3_0);
+
+    // Releasing 1 signals that the query has started. Only cancellation should end its
+    // wait for 2. The lock timeout bounds the wait if the other session cannot progress.
+    assert_eq!(tags(&long.query("set lock_timeout = 6000")), "CZ");
+    assert_eq!(scalar(&mut long, "select pg_advisory_lock(1)"), "");
+    assert_eq!(scalar(&mut other, "select pg_advisory_lock(2)"), "");
+    long.send(&Frontend::Query(b"select pg_advisory_unlock(1), pg_advisory_lock(2)"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while scalar(&mut other, "select pg_try_advisory_lock(1)") == "f" {
+        assert!(std::time::Instant::now() < deadline, "reader did not release lock 1");
+    }
+    other.parse("", "select $1::int4 + 1", &[]);
+    other.bind("", "", &[], &[Some(b"41")]);
+    other.execute("", 0);
+    other.send(&Frontend::Flush);
+    let messages = [(); 4].map(|()| other.next().unwrap());
+    assert_eq!(tags(&messages), "12DC");
+    assert_eq!(data_row(&messages[2]), [Some(b"42".to_vec())]);
+    let ready = other.sync();
+    assert_eq!(tags(&ready), "Z");
+    assert_eq!(ready[0].body, b"I");
+
+    // A client-opened block survives Sync. Its failed state lasts until ROLLBACK.
+    assert_eq!(other.query("begin").last().unwrap().body, b"T");
+    other.parse("", "select 1 / 0", &[]);
+    other.bind("", "", &[], &[]);
+    other.execute("", 0);
+    let failed = other.sync();
+    assert_eq!(
+        failed.iter().find(|m| m.tag == b'E').unwrap().field(b'C').as_deref(),
+        Some("22012")
+    );
+    assert_eq!(failed.last().unwrap().body, b"E");
+    assert_eq!(other.query("rollback").last().unwrap().body, b"I");
+
+    let mut canceler = Client::tcp(&server);
+    canceler.packet(&Packet::Cancel(Cancel { pid, key: &key }));
+    assert!(canceler.rest().is_empty());
+    let messages = long.until_ready();
+    let error = messages.iter().find(|m| m.tag == b'E').unwrap();
+    assert_eq!(error.field(b'C').as_deref(), Some("57014"));
+    assert_eq!(messages.last().unwrap().body, b"I");
+    assert_eq!(scalar(&mut long, "select 42"), "42");
+    assert_eq!(scalar(&mut other, "select 42"), "42");
+    server.stop().unwrap();
+}
+
+/// Flush delivers the command tag without making the write visible. A later error before
+/// Sync must undo it, even if Execute was the only message available when it ran.
+#[test]
+fn a_flushed_write_can_still_roll_back_before_sync() {
+    let dirs = Dirs::new("pgflushwrite");
+    let server = start(dirs.config()).unwrap();
+    let mut writer = Client::unix(&server);
+    connect(&mut writer, PROTOCOL_3_0);
+    let mut reader = Client::unix(&server);
+    connect(&mut reader, PROTOCOL_3_0);
+    assert_eq!(tags(&writer.query("create table t (i integer)")), "CZ");
+    for fail in [true, false] {
+        writer.parse("", "insert into t values (42)", &[]);
+        writer.bind("", "", &[], &[]);
+        writer.execute("", 0);
+        writer.send(&Frontend::Flush);
+        assert_eq!(tags(&[(); 3].map(|()| writer.next().unwrap())), "12C");
+        assert_eq!(scalar(&mut reader, "select count(*) from t"), "0");
+        if fail {
+            writer.parse("", "select from", &[]);
+            writer.parse("", "select 1", &[]);
+        }
+        let messages = writer.sync();
+        assert_eq!(tags(&messages), if fail { "EZ" } else { "Z" });
+        if fail {
+            assert_eq!(messages[0].field(b'C').as_deref(), Some("42601"));
+        }
+        assert_eq!(messages.last().unwrap().body, b"I");
+        for client in [&mut writer, &mut reader] {
+            assert_eq!(scalar(client, "select count(*) from t"), if fail { "0" } else { "1" });
+        }
+    }
     server.stop().unwrap();
 }
 
@@ -4735,7 +4831,9 @@ fn counted(messages: &[Message]) -> (String, usize, Option<Vec<Option<Vec<u8>>>>
 #[test]
 fn a_large_result_goes_out_while_the_query_runs() {
     let dirs = Dirs::new("stream");
-    let server = start(dirs.config()).unwrap();
+    let mut config = dirs.config();
+    config.global = config.global.with_setting("threads", 4);
+    let server = start(config).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
     client.query("create table big as select i, 'row ' || i as t from range(0, 200000) r(i)");
@@ -4753,8 +4851,9 @@ fn a_large_result_goes_out_while_the_query_runs() {
 
     // The rows before an error go out before it, as in PostgreSQL.
     let messages = client.query("select i, 10 / (i - 199990) from big");
-    let (shape, rows, _) = counted(&messages);
+    let (shape, rows, last_row) = counted(&messages);
     assert_eq!((shape.as_str(), rows), ("TEZ", 199_990));
+    assert_eq!(last_row.unwrap()[0].as_deref(), Some(b"199989".as_slice()));
     assert_eq!(messages[messages.len() - 2].field(b'C').as_deref(), Some("22012"));
 
     // A query of more than one statement.
@@ -4787,10 +4886,86 @@ fn a_large_result_goes_out_while_the_query_runs() {
     client.bind("", "", &[], &[]);
     client.describe(Target::Portal, "");
     client.execute("", 0);
-    let (shape, rows, _) = counted(&client.sync());
+    let messages = client.sync();
+    let (shape, rows, last_row) = counted(&messages);
     assert_eq!((shape.as_str(), rows), ("12TEZ", 199_990));
+    assert_eq!(last_row.unwrap()[0].as_deref(), Some(b"199989".as_slice()));
+    assert_eq!(messages[messages.len() - 2].field(b'C').as_deref(), Some("22012"));
 
     assert_eq!(tags(&client.query("select 1")), "TDCZ");
+    server.stop().unwrap();
+}
+
+#[test]
+fn concurrent_streams_deliver_each_row_before_a_projection_error() {
+    let dirs = Dirs::new("stream-error");
+    let mut config = dirs.config();
+    config.global = config.global.with_setting("threads", 4);
+    let server = start(config).unwrap();
+    let mut simple = Client::unix(&server);
+    let mut extended = Client::unix(&server);
+    connect(&mut simple, PROTOCOL_3_0);
+    connect(&mut extended, PROTOCOL_3_0);
+
+    // This plain scan and projection preserve the range's insertion order in BrewDB.
+    // A sort above the projection would instead need the whole input before sending rows.
+    let boundary = 24 * brew_vector::VECTOR_SIZE as i64;
+    let create = format!("create table t as select i from range(0, {}) r(i)", boundary + 100);
+    assert_eq!(tags(&simple.query(&create)), "CZ");
+    let sql = |at| format!("select i, 10 / (i - {at}) from t");
+    let check = |client: &mut Client, at: i64, needs_sync: bool| {
+        let (flow, header): (_, &[u8]) =
+            if needs_sync { ("extended", b"12T") } else { ("simple", b"T") };
+        for &tag in header {
+            assert_eq!(client.next().unwrap().tag, tag, "{flow} header");
+        }
+        for i in 0..at {
+            // Read at most the size of the smallest two-column DataRow at a time.
+            let message = client.read_message::<17>().unwrap_or_else(|| {
+                panic!("{flow} stopped at row {i} before the expected error at {at}")
+            });
+            assert_eq!(
+                message.tag, b'D',
+                "{flow} expected row {i} before error at {at}, got {message:?}"
+            );
+            assert_eq!(
+                data_row(&message),
+                [Some(i.to_string().into_bytes()), Some((10 / (i - at)).to_string().into_bytes())],
+                "{flow} row {i} before error at {at}"
+            );
+        }
+        let error = client.next().unwrap();
+        assert_eq!(error.tag, b'E', "after {at} rows, got {error:?}");
+        assert_eq!(error.field(b'C').as_deref(), Some("22012"));
+        if needs_sync {
+            // Even a valid Parse must be ignored between the execution error and Sync.
+            client.parse("", "select 99", &[]);
+            client.send(&Frontend::Sync);
+        }
+        let ready = client.next().unwrap();
+        assert_eq!(ready.tag, b'Z', "unexpected message after error: {ready:?}");
+        assert_eq!(ready.body, b"I");
+        let messages = client.query("select 42");
+        assert_eq!(tags(&messages), "TDCZ");
+        assert_eq!(data_row(&messages[1]), [Some(b"42".to_vec())]);
+    };
+
+    // Fail on the last row of a vector, the first of the next, and just inside it.
+    let cases = [(boundary - 1, boundary), (boundary, boundary + 1), (boundary + 1, boundary - 1)];
+    for (simple_at, extended_at) in cases {
+        simple.send(&Frontend::Query(sql(simple_at).as_bytes()));
+        extended.parse("", &sql(extended_at), &[]);
+        extended.bind("", "", &[], &[]);
+        extended.describe(Target::Portal, "");
+        extended.execute("", 0);
+        extended.send(&Frontend::Flush);
+
+        // Both requests are outstanding. Neither reader has to wait for the other session.
+        std::thread::scope(|scope| {
+            scope.spawn(|| check(&mut simple, simple_at, false));
+            check(&mut extended, extended_at, true);
+        });
+    }
     server.stop().unwrap();
 }
 

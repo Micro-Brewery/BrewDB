@@ -122,11 +122,15 @@ pub(crate) struct DatabaseInstance {
     /// ends, and reads can run while the rows go in. Every other writer takes this too, which is
     /// what stops a checkpoint or a second load from writing the file under the first one.
     pub(crate) writer: Mutex<()>,
+    /// Never let a stale catalog overwrite a generation we could not install.
+    pub(crate) load_error: std::sync::OnceLock<brew_common::Error>,
     /// How many connections were made after the first, which numbers the next one.
     pub(crate) workers: AtomicUsize,
     /// Told when a load has let go of the catalog, so a test can run a query in the middle of one.
     #[cfg(test)]
     pub(crate) loading: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) load_fault: Mutex<Option<crate::insert::tests::Fault>>,
     pub(crate) path: Option<PathBuf>,
     /// Whether this database may write its file, which is [`Config::read_only`] turned around.
     ///
@@ -193,7 +197,9 @@ impl Drop for DatabaseInstance {
         // What the transactions still open changed is in their own states, so this one is only
         // what was committed.
         let state = &mut *self.transactions.committed();
-        if let Some(path) = self.path.as_ref().filter(|_| self.writable) {
+        if let Some(path) =
+            self.path.as_ref().filter(|_| self.writable && self.load_error.get().is_none())
+        {
             let journal = &mut *self.transactions.journal();
             let upkeep = Upkeep::of(&self.settings.current());
             let _ = persist_main(path, state, &self.pages, journal, true, &upkeep);
@@ -243,7 +249,7 @@ impl Database {
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         let snapshot = self.shared.entry_snapshot();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
             brew_logical_planner::bind::registration_name_conflict(
                 name,
@@ -279,7 +285,7 @@ impl Database {
         // destructor may call back into the database to inspect other functions.
         let registration = brew_functions::table::TableRegistration::new(Arc::clone(&function))?;
         let snapshot = self.shared.entry_snapshot();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
                 || state.catalog.resolve_macro(snapshot.search(), &[name], Some(true)).is_some()
@@ -330,6 +336,7 @@ impl Database {
         storage: Arc<dyn TableStorage>,
     ) -> Result<()> {
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let registered = {
             let mut state = self.shared.write();
@@ -349,7 +356,7 @@ impl Database {
         name: &QualifiedName,
         f: impl FnOnce(&dyn TableStorage) -> T,
     ) -> Result<T> {
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         let storage = state.table_storage(name)?;
         Ok(f(storage))
     }
@@ -403,9 +410,12 @@ impl Database {
             storage_engines: RwLock::new(storage_engines),
             transactions: Manager::new(DatabaseState::new(), None),
             writer: Mutex::default(),
+            load_error: Default::default(),
             workers: AtomicUsize::new(1),
             #[cfg(test)]
             loading: Mutex::default(),
+            #[cfg(test)]
+            load_fault: Mutex::default(),
             path: None,
             writable,
             settings,
@@ -523,9 +533,12 @@ impl Database {
             storage_engines: RwLock::new(storage_engines),
             transactions: Manager::new(state, journal),
             writer: Mutex::default(),
+            load_error: Default::default(),
             workers: AtomicUsize::new(1),
             #[cfg(test)]
             loading: Mutex::default(),
+            #[cfg(test)]
+            load_fault: Mutex::default(),
             path: Some(path),
             writable,
             settings,
@@ -564,7 +577,7 @@ impl Database {
     /// # Errors
     /// Returns an error if an attached catalog snapshot cannot be registered.
     pub fn catalog_snapshot_manager(&self) -> Result<CatalogManager> {
-        let catalog = self.shared.read().catalog.clone();
+        let catalog = self.try_with_catalog(Clone::clone)?;
         let db_names: Vec<(String, bool)> = catalog
             .databases()
             .iter()
@@ -621,6 +634,7 @@ impl Database {
         };
         let path = path.clone();
         let _writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         let mut state = self.shared.committed();
         let mut journal = self.shared.committed_journal();
         let upkeep = Upkeep::of(&self.shared.config_snapshot());
@@ -634,6 +648,18 @@ impl Database {
 }
 
 impl Shared {
+    pub(crate) fn check_catalog_available(&self) -> Result<()> {
+        self.instance.load_error.get().map_or(Ok(()), |error| Err(error.clone()))
+    }
+
+    /// Publication may invalidate the catalog while a reader waits for the
+    /// state guard. Check after acquiring it, before returning any metadata.
+    pub(crate) fn checked_read(&self) -> Result<ReadGuard<'_, DatabaseState>> {
+        let state = self.read();
+        self.check_catalog_available()?;
+        Ok(state)
+    }
+
     /// The database state, for reading.
     ///
     /// The lock is a [`ReadMostly`], so a read writes only the reader's own slot, and nothing is
@@ -838,6 +864,41 @@ mod tests {
         assert_eq!(sum, Value::HugeInt(13), "the update reached the log");
         drop(database);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_failure_after_a_holder_releases_does_not_retry_the_statement() {
+        use std::cell::Cell;
+
+        let db = Database::new();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        let holder = db.connect();
+        holder.execute("BEGIN").unwrap();
+        holder.execute("DELETE FROM t WHERE id = 1").unwrap();
+
+        let txn = &db.shared.conn.txn;
+        let attempts = Cell::new(0);
+        let timeout = Duration::from_secs(5);
+        let result = txn.run_statement(timeout, || {
+            txn.wait_for_holder(
+                || {
+                    // The deadline is set on the first conflict, after releasing the state.
+                    holder.execute("ROLLBACK").unwrap();
+                    timeout
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    let state = db.shared.read();
+                    let name = brew_catalog::QualifiedName::new("memory", "main", "t");
+                    let (table, storage) = state.table_and_storage(&name)?;
+                    txn.claim(table, storage, true, (&[0], 1), None, true)?;
+                    Err::<(), _>(brew_common::Error::internal("failed after claim"))
+                },
+            )
+        });
+        assert!(result.unwrap_err().to_string().contains("failed after claim"));
+        assert_eq!(attempts.get(), 2, "one conflict and one terminal failure");
     }
 
     /// Autocommit inserts from several connections into one table all land, each commit putting

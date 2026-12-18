@@ -118,6 +118,8 @@ pub struct ProjectState {
     /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
     /// sends the rows it made before an error.
     before: bool,
+    /// All prepared steps can run ahead when the root orders errors.
+    read_ahead: bool,
 }
 
 /// What one instance of a projection holds between two chunks.
@@ -136,10 +138,14 @@ impl Project {
         context: &crate::PrepareContext<'_, '_>,
         exprs: ExpressionExecutor,
     ) -> Arc<ProjectState> {
+        let before = context.session.postgres().is_some()
+            && self.exprs.iter().any(|&expr| context.plan.bound_expr(expr).can_throw());
+        let read_ahead = before && exprs.supports_read_ahead();
         let state = ProjectState {
             operator: self,
             exprs: exprs.in_session(context.session),
-            before: context.session.postgres().is_some(),
+            before,
+            read_ahead,
         };
         Arc::new(state)
     }
@@ -226,7 +232,11 @@ impl brew_pipeline::GlobalOperatorState for ProjectState {
         brew_pipeline::OperatorState::new(self.operator.create_local_state(self))
     }
     fn parallel(&self) -> bool {
-        true
+        // Without an ordered error path, a later failure would truncate the prefix.
+        !self.before
+    }
+    fn parallel_with_ordered_errors(&self) -> bool {
+        self.read_ahead
     }
     fn prepare_once(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
         Ok(())

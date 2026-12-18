@@ -30,7 +30,7 @@ use super::plan_table_function::plan_lateral_function;
 use super::plan_table_scan::plan_table_scan;
 use super::plan_values::plan_values;
 use super::plan_window::plan_window;
-use crate::{Boundedness, Operator, PhysicalOperator, PhysicalPlan, Properties};
+use crate::{Operator, PhysicalOperator, PhysicalPlan};
 
 /// Pluggable rule converting a matching logical node into a [`PhysicalOperator`].
 ///
@@ -432,12 +432,4 @@ fn default_physical_planner() -> &'static PhysicalPlanner {
 /// If any node has no registered rule, or if input binding or output layout verification fails.
 pub fn plan_physical(plan: &Plan, root: NodeRef) -> Result<PhysicalPlan> {
     default_physical_planner().plan(plan, root)
-}
-
-pub(super) fn combine_properties(left: Properties, right: Properties) -> Properties {
-    let boundedness = match (left.boundedness, right.boundedness) {
-        (Boundedness::Finite, Boundedness::Finite) => Boundedness::Finite,
-        _ => Boundedness::Unknown,
-    };
-    Properties { boundedness }
 }

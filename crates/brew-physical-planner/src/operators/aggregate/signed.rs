@@ -10,7 +10,7 @@
 //! because three of them want it, and a second copy would be free to drift on which layouts it
 //! recognises.
 
-use brew_common::{Error, Result};
+use brew_common::{Error, Reservation, Result};
 use brew_vector::Vector;
 
 /// One signed column read into a flat run of 64 bit values, once per chunk rather than once per row.
@@ -38,6 +38,21 @@ pub(crate) struct SignedBlock {
 }
 
 impl SignedBlock {
+    /// The fast path decodes the entire vector. The fallback reads just the requested prefix.
+    pub(super) fn read_reserved(
+        &mut self,
+        rows: usize,
+        column: &Vector,
+        held: &mut Reservation,
+    ) -> Result<()> {
+        let capacity = rows.max(column.len());
+        if self.held.capacity() < capacity {
+            self.held.clear();
+            super::buffer::set_capacity(&mut self.held, capacity, held)?;
+        }
+        self.read(rows, column)
+    }
+
     /// Reads the first `rows` values of one column into the buffer, replacing what was there.
     ///
     /// # Errors

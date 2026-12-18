@@ -611,20 +611,34 @@ pub(crate) fn largest<T: Ord>(
     bound: usize,
     count: impl Fn(usize) -> T,
 ) -> Vec<usize> {
-    let mut best: Vec<usize> = Vec::with_capacity(bound.min(groups));
+    let mut best = Vec::with_capacity(bound.min(groups));
+    select_largest(&mut best, groups, bound, count);
+    best
+}
+
+/// Fill a preallocated list so the caller can reserve its capacity up front.
+pub(super) fn select_largest<T: Ord>(
+    best: &mut Vec<usize>,
+    groups: usize,
+    bound: usize,
+    count: impl Fn(usize) -> T,
+) {
+    debug_assert!(best.is_empty() && best.capacity() >= bound.min(groups));
     if bound == 0 {
-        return best;
+        return;
     }
     for slot in 0..groups {
         let value = count(slot);
-        if best.len() == bound && best.last().is_some_and(|&last| count(last) >= value) {
-            continue;
+        if best.len() == bound {
+            if count(best[bound - 1]) >= value {
+                continue;
+            }
+            // Displace the last slot before insertion so the bounded list never reallocates.
+            best.pop();
         }
         let at = best.partition_point(|&kept| count(kept) >= value);
         best.insert(at, slot);
-        best.truncate(bound);
     }
-    best
 }
 
 /// How many of a bucket's bits hold the slot its group sits at, the rest being the tag.
@@ -7318,6 +7332,15 @@ impl AggregateSink<'_> {
 impl Sink for AggregateSink<'_> {
     type Local = Partitioned;
 
+    fn abort(&self, error: &Error) {
+        if let Some(counted) = self.counted.get() {
+            counted.abort(error);
+        }
+        if let Some(Some(distinct)) = self.grouped_distinct.get() {
+            distinct.abort(error);
+        }
+    }
+
     /// A grouped aggregate finishes on every thread the query was given.
     ///
     /// Its finish is a merge of radix partitions and nothing a partition holds depends on any other
@@ -9466,6 +9489,63 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
+        let plan = Plan::parse(concat!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [x::INTEGER, y::BIGINT]",
+        )).unwrap();
+        let schema = BoundSchema::numbered(
+            vec![Field::new("x", LogicalType::Integer), Field::new("y", LogicalType::BigInt)],
+            0,
+        );
+        let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let memory = parent.child(None);
+        let (sink, _) =
+            AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
+                .unwrap();
+        let sink = sink.top_counts(3, 0);
+        let baseline = memory.used();
+        let input = || {
+            // Distinct users force replacements before cancellation, both
+            // in local state and in the runs already handed to the sink.
+            let rows = brew_vector::VECTOR_SIZE;
+            Chunk::new(vec![
+                Vector::constant(LogicalType::Integer, Value::Integer(1), rows),
+                Vector::sequence(0, 1, rows),
+            ])
+            .unwrap()
+        };
+        let mut done = sink.local();
+        sink.sink(&input(), &mut done).unwrap();
+        assert!(done.grouped_distinct.used());
+        sink.combine(done).unwrap();
+        let combined = memory.used();
+        assert!(combined > baseline);
+
+        let mut late = sink.local();
+        sink.sink(&input(), &mut late).unwrap();
+        let before = memory.used();
+        let cancel = brew_common::Cancel::new();
+        let mut delivery = brew_pipeline::OrderedDelivery::prepare(&sink, &cancel).unwrap();
+        delivery.push(input()).unwrap();
+        assert!(memory.used() > before);
+        cancel.cancel();
+        let error = delivery.finish().unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::Interrupt);
+        assert_eq!(memory.used(), before);
+
+        sink.abort(&error);
+        sink.abort(&brew_common::Error::internal("later error"));
+        assert_eq!(memory.used(), before - (combined - baseline));
+        assert_eq!(sink.combine(late).unwrap_err(), error);
+        assert_eq!(memory.used(), baseline);
+        drop(sink);
+        assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
     fn radix_bigint_distinct_counts_across_instances_and_skips_nulls() {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[] aggregates=[count(DISTINCT #0.0::BIGINT)::BIGINT]\n",
@@ -11015,7 +11095,9 @@ mod tests {
         assert_eq!(super::largest(counts.len(), 0, |slot| counts[slot]), [0_usize; 0]);
         assert_eq!(super::largest(counts.len(), 20, |slot| counts[slot]), [2, 4, 0, 3, 7, 6, 1, 5]);
         // Every slot against a bound of one, which only a strictly larger count displaces.
-        assert_eq!(super::largest(counts.len(), 1, |slot| counts[slot]), [2]);
+        let first = super::largest(counts.len(), 1, |slot| counts[slot]);
+        assert_eq!(first, [2]);
+        assert_eq!(first.capacity(), 1);
     }
 
     #[test]

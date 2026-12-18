@@ -38,7 +38,7 @@ use crate::regex::compile::Set;
 use crate::regex::parse::Class;
 
 pub use ctype::{AsciiCtype, PgClass, PgCtype};
-pub(crate) use run::{Tree, find};
+pub(crate) use run::{Tree, WorkLists, find};
 
 /// The syntax and matching flags, as PostgreSQL's `cflags` holds them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

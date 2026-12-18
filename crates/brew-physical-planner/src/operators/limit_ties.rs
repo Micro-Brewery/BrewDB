@@ -80,10 +80,56 @@ impl PhysicalOperator for LimitTies {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if child.output() != &self.output {
+        if child.output() != &self.output || self.provided != child.node.properties() {
             return Err(Error::internal("physical LimitTies schema disagrees with its input"));
         }
-        Ok(())
+        let Some((keys, bounds)) = self.exprs.split_at_checked(self.keys.len as usize) else {
+            return Err(Error::internal("missing limit tie expressions"));
+        };
+        if self.count == Bound::All {
+            return Err(Error::internal("physical LimitTies requires a count"));
+        }
+        context.expressions.bind(keys, child.output())?;
+        // WITH TIES stops at the first different row. A changed equality key is
+        // safe only when the sort supplying that order changed with it.
+        let source = context.expressions.source()?;
+        // Sort and LimitTies evaluate keys separately. Only allow replacing a
+        // key with an already materialized column or literal. Computed keys
+        // may be volatile and need a projection below both operators.
+        let original = source.sort_key_list(self.keys);
+        if original.iter().zip(keys).any(|(key, &root)| {
+            root != key.expr
+                && !source.is_column(root)
+                && !source.expression(root).is::<brew_expr::ConstantExpr>()
+        }) {
+            return Err(Error::not_implemented("computed LimitTies keys require replanning"));
+        }
+        let ordered = if let Some(distinct) = child.node.downcast_ref::<crate::Distinct>() {
+            context.input(distinct.input)?
+        } else {
+            child
+        };
+        let matches = if let Some(sort) = ordered.node.downcast_ref::<crate::Sort>() {
+            sort.exprs.len() == keys.len()
+                && sort.exprs.iter().zip(keys).all(|(&a, &b)| source.same_expr(a, b))
+        } else {
+            // The binder can insert a subquery between the ordering and limit.
+            // Without an ordering proof retain only the unchanged input and keys.
+            (keys.is_empty() || !context.inputs_changed(self.inputs()))
+                && original.iter().map(|key| key.expr).eq(keys.iter().copied())
+        };
+        if !matches {
+            return Err(Error::not_implemented(
+                "physical LimitTies keys require a matching sort or replanning",
+            ));
+        }
+        super::limit::validate_bounds(
+            context,
+            child.output(),
+            bounds,
+            self.count.read(),
+            self.offset,
+        )
     }
 
     fn with_new_inputs(
@@ -103,12 +149,13 @@ impl PhysicalOperator for LimitTies {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical LimitTies expression rewrite changed arity"));
         }
         let mut updated = self.clone();
+        super::limit::check_bound_types(context, &self.exprs, roots)?;
         let mut bounds = roots.iter().rev();
         if self.offset.read().is_some() {
             updated.offset =
@@ -119,6 +166,7 @@ impl PhysicalOperator for LimitTies {
                 Bound::Read(*bounds.next().ok_or_else(|| Error::internal("missing limit"))?);
         }
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

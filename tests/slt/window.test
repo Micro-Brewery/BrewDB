@@ -575,3 +575,17 @@ statement error
 SELECT row_number() FILTER (WHERE i > 1) OVER (ORDER BY i) FROM t;
 ----
 FILTER is not implemented for the window function
+
+# Keep the window partition, ordering, both frame distances and FILTER argument
+# distinct as the physical window collects its input expressions.
+query III
+SELECT g, i, sum(v) FILTER (WHERE v > 1) OVER (
+    PARTITION BY g ORDER BY i ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING
+) FROM (VALUES (1, 1, 1), (1, 2, 2), (1, 3, 4), (1, 4, 8), (2, 1, 16)) AS data(g, i, v)
+ORDER BY g, i;
+----
+1	1	2
+1	2	6
+1	3	14
+1	4	14
+2	1	16

@@ -21,7 +21,7 @@ use brew_vector::encoding::sequence::Sequence;
 use brew_vector::{Chunk, Vector};
 
 use crate::MemoryTable;
-use crate::engine::{TableStorage, TableWriter};
+use crate::engine::{TableStorage, TableWriter, WriteContext, WriteWorkers};
 use crate::graph_model::{self, Adjacency, Degrees, Edge, KeyMap, Link, Rids, Span};
 use crate::key_set::KeySpec;
 use crate::zone::{Probe, Range};
@@ -880,13 +880,78 @@ pub struct StreamWriteSpec {
     pub fields: Vec<Field>,
     /// Optional physical clustering order declared on the table.
     pub clustering: Option<Clustering>,
-    /// Table constraints (primary/unique keys) persisted alongside the table.
+    /// Table constraints and declarations persisted alongside the table.
     pub constraints: Constraints,
     /// Optional database memory limit used to cap dictionary memory.
     pub memory_limit: Option<u64>,
     /// `true` to write a new sibling temporary file and atomically rename over `target`; `false`
     /// to append a new generation in place inside an existing database file.
     pub create_new_file: bool,
+}
+
+/// Publication of a database load. A visible generation must be installed even
+/// if the last durability barrier failed. It is never safe to replay the input.
+#[derive(Debug)]
+pub enum LoadPublication {
+    /// The staged snapshot is now durable.
+    Published,
+    /// The generation is visible but its durability could not be confirmed.
+    SyncFailed(Error),
+    /// An attempted switch could not be verified. Stop using this instance.
+    Unknown(Error),
+    /// A legacy stream writer published without preparing a snapshot.
+    Reopen,
+}
+
+/// Parallel database load, owned by the coordinator until publication.
+pub trait PersistedLoad: Debug + Send {
+    /// Workers for the physical Insert sink.
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>>;
+
+    /// Prepare a private installation from the exact generation being written
+    /// before making it visible. Persist the supplied catalog entries (including
+    /// current sequence counters) with that generation. Legacy stream writers
+    /// request a reopen and leave catalog updates to the checkpoint.
+    ///
+    /// # Errors
+    /// Consumes and cleans up the pending write on error.
+    fn finish(
+        self: Box<Self>,
+        context: &WriteContext<'_>,
+        views: Vec<ViewEntry>,
+        stage: &mut dyn FnMut(Arc<dyn ColumnarSnapshot>) -> Result<()>,
+    ) -> Result<LoadPublication>;
+
+    /// Release an unpublished load.
+    fn abort(self: Box<Self>);
+}
+
+#[derive(Debug)]
+struct StreamLoad(Box<dyn TableWriter>);
+
+impl PersistedLoad for StreamLoad {
+    fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+        self.0.workers()
+    }
+
+    fn finish(
+        self: Box<Self>,
+        context: &WriteContext<'_>,
+        _: Vec<ViewEntry>,
+        _: &mut dyn FnMut(Arc<dyn ColumnarSnapshot>) -> Result<()>,
+    ) -> Result<LoadPublication> {
+        let result = self.0.finish_with_result(context)?;
+        if result.rows != context.rows {
+            return Ok(LoadPublication::Unknown(Error::internal(
+                "published row count differs from Insert input",
+            )));
+        }
+        Ok(LoadPublication::Reopen)
+    }
+
+    fn abort(self: Box<Self>) {
+        let _ = self.0.abort();
+    }
 }
 
 /// Pending text-sketch (trigram/posting) work prepared against a persisted catalog snapshot.
@@ -1044,6 +1109,15 @@ pub trait PersistedDatabaseStore: Debug + Send + Sync {
         path: &Path,
         cache: &dyn PersistedPageCache,
     ) -> Result<Box<dyn PendingTextSketches>>;
+    /// Starts a persisted database load. Existing stores can publish through
+    /// their stream writer and reopen through this same store.
+    ///
+    /// # Errors
+    /// Returns an error if the writer cannot be initialized.
+    fn open_load(&self, spec: StreamWriteSpec) -> Result<Box<dyn PersistedLoad>> {
+        Ok(Box::new(StreamLoad(self.open_stream_writer(spec)?)))
+    }
+
     /// Opens a parallel streaming load writer for bulk table ingestion.
     ///
     /// # Errors

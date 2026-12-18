@@ -459,8 +459,13 @@ impl Shell {
             }
             ".read" => return self.run_file(Path::new(&argument(0))),
             ".output" => return self.redirect(words.first().map(String::as_str)),
-            ".tables" => self.tables(words.first().map(String::as_str)),
-            ".schema" => self.schema(words.first().map(String::as_str)),
+            ".tables" | ".schema" => {
+                if let Err(problem) =
+                    self.list_tables(words.first().map(String::as_str), name == ".schema")
+                {
+                    return self.complain(&format!("Error: {}", problem.message()));
+                }
+            }
             ".databases" => {
                 let _ = writeln!(self.out, "memory:");
             }
@@ -526,29 +531,27 @@ impl Shell {
         Stop::Done
     }
 
-    /// `.tables`, one name per line.
-    fn tables(&mut self, pattern: Option<&str>) {
-        let mut names = self.database.table_names();
+    /// Print the matching names for `.tables` or their definitions for `.schema`.
+    fn list_tables(&mut self, pattern: Option<&str>, schema: bool) -> brew::Result<()> {
+        let mut names = self.database.try_table_names()?;
         names.sort();
         for name in names {
-            if pattern.is_none_or(|pattern| matches(&name, pattern)) {
-                let _ = writeln!(self.out, "{name}");
-            }
-        }
-    }
-
-    /// `.schema`, the `CREATE TABLE` for every table or for one of them.
-    fn schema(&mut self, wanted: Option<&str>) {
-        let mut names = self.database.table_names();
-        names.sort();
-        for name in names {
-            if wanted.is_some_and(|wanted| !matches(&name, wanted)) {
+            if pattern.is_some_and(|pattern| !matches(&name, pattern)) {
                 continue;
             }
-            if let Ok(sql) = self.database.table_sql(&name) {
-                let _ = writeln!(self.out, "{sql}");
-            }
+            let line = if schema {
+                match self.database.table_sql(&name) {
+                    Ok(sql) => sql,
+                    // A table can disappear between the listing and its lookup.
+                    Err(error) if error.code() == brew::ErrorCode::Catalog => continue,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                name
+            };
+            let _ = writeln!(self.out, "{line}");
         }
+        Ok(())
     }
 
     /// `.show`, in the order and the spacing DuckDB prints it.

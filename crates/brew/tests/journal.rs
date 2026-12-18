@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use brew::{Config, Database};
 use brew_common::Value;
+use brew_storage::txn::log::Kind;
 
 fn path(tag: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("brew-journal-{tag}-{}.brew", std::process::id()));
@@ -40,8 +41,12 @@ fn segments(path: &Path) -> usize {
 /// the segment it is writing, with its own Checkpoint record in it, so a log that took no rows
 /// since still has a segment.
 fn inserts(path: &Path) -> usize {
+    records(path, Kind::Insert)
+}
+
+fn records(path: &Path, kind: Kind) -> usize {
     use brew_io::RealFilesystem;
-    use brew_storage::txn::log::{Kind, SegmentHeader, replay, segments};
+    use brew_storage::txn::log::{SegmentHeader, replay, segments};
 
     let fs = RealFilesystem::new();
     let dir = wal(path);
@@ -53,7 +58,7 @@ fn inserts(path: &Path) -> usize {
     read.blocks
         .iter()
         .flat_map(|block| &block.records)
-        .filter(|record| record.header.kind == Kind::Insert)
+        .filter(|record| record.header.kind == kind)
         .count()
 }
 
@@ -208,6 +213,76 @@ fn a_rolled_back_insert_is_not_replayed_and_a_committed_one_is() {
     );
     drop(db);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_failed_delete_preview_leaves_no_claim_or_log_record() {
+    let path = path("delete-preview");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 400)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    db.execute("BEGIN").unwrap();
+    let error = db.execute("DELETE FROM t WHERE id = 4 RETURNING v::TINYINT").unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
+    // A failed preview must leave the row unclaimed even before ROLLBACK.
+    let other = db.connect();
+    other.execute("SET lock_timeout = '0'").unwrap();
+    other.execute("BEGIN").unwrap();
+    assert_eq!(other.execute("DELETE FROM t WHERE id = 4").unwrap().changes(), Some(1));
+    other.execute("ROLLBACK").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(records(&path, Kind::Delete), 0);
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t"),
+        vec![vec![Value::Integer(4), Value::Integer(400)]]
+    );
+    drop((other, db));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn only_successful_nonempty_deletes_reach_the_log_once() {
+    let path = path("point-delete");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 400), (5, 50)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("DELETE FROM t WHERE id = ?").unwrap();
+    let scan = db.prepare("DELETE FROM t WHERE id = ? AND true").unwrap();
+    assert_eq!(point.explain(), "DeleteOne t(id)");
+    assert_eq!(scan.explain(), "PIPELINE");
+    for delete in [&point, &scan] {
+        assert_eq!(delete.execute(&[Value::Integer(9)]).unwrap().changes(), Some(0));
+        assert_eq!(records(&path, Kind::Delete), 0, "miss on {}", delete.explain());
+        db.execute("BEGIN").unwrap();
+        assert_eq!(delete.execute(&[Value::Integer(5)]).unwrap().changes(), Some(1));
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(records(&path, Kind::Delete), 0);
+    }
+    assert_eq!(db.execute("DELETE FROM t WHERE id = 1").unwrap().changes(), Some(1));
+    assert_eq!(records(&path, Kind::Delete), 1);
+    db.execute("BEGIN").unwrap();
+    assert_eq!(point.execute(&[Value::Integer(2)]).unwrap().changes(), Some(1));
+    assert_eq!(scan.execute(&[Value::Integer(3)]).unwrap().changes(), Some(1));
+    assert_eq!(records(&path, Kind::Delete), 1);
+    db.execute("COMMIT").unwrap();
+    assert_eq!(records(&path, Kind::Delete), 3);
+    drop((point, scan));
+    crash(db);
+
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t ORDER BY id"),
+        vec![
+            vec![Value::Integer(4), Value::Integer(400)],
+            vec![Value::Integer(5), Value::Integer(50)],
+        ]
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
 }
 
 #[test]
@@ -671,6 +746,24 @@ fn a_sequence_hands_out_no_value_twice_across_a_crash() {
     assert_eq!(rows(&db, "SELECT nextval('s')"), [[Value::BigInt(after + 1)]]);
 }
 
+#[test]
+fn a_sequence_advanced_without_table_changes_survives_commit_and_rollback() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let path = path(&format!("sequence-{end}"));
+        let db = open(&path);
+        db.execute("CREATE SEQUENCE s").unwrap();
+        db.execute("CHECKPOINT").unwrap();
+        db.execute("BEGIN").unwrap();
+        assert_eq!(rows(&db, "SELECT nextval('s')"), [[Value::BigInt(1)]]);
+        db.execute(end).unwrap();
+        crash(db);
+
+        let db = open(&path);
+        let Value::BigInt(next) = rows(&db, "SELECT nextval('s')")[0][0] else { panic!() };
+        assert!(next > 1, "{end} reused a value after recovery");
+    }
+}
+
 /// The log's segments of each lane, by lane number, leaving out the spares.
 fn lanes(path: &Path) -> Vec<(u8, usize)> {
     let mut lanes: Vec<(u8, usize)> = Vec::new();
@@ -796,6 +889,121 @@ fn a_lost_lane_stops_replay_at_the_first_commit_it_held() {
     let got = rows(&db, ids).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>();
     assert_eq!(got, [0, 1, 7, 8].map(Value::Integer).to_vec(), "commits 3 and 5 stay lost");
     db.close().expect("closes");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn failed_update_previews_leave_no_claim_or_record() {
+    let path = path("update-preview");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let initial_inserts = inserts(&path);
+    let other = db.connect();
+    other.execute("SET lock_timeout = '0'").unwrap();
+    for sql in [
+        "UPDATE t SET v = 400 WHERE id = 1 RETURNING v::TINYINT",
+        "INSERT INTO t VALUES (1, 400), (2, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING v::TINYINT",
+        "INSERT OR REPLACE INTO t VALUES (2, 400) RETURNING v::TINYINT",
+    ] {
+        db.execute("BEGIN").unwrap();
+        let error = db.execute(sql).unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{sql}: {error}");
+        other.execute("BEGIN").unwrap();
+        other.execute("UPDATE t SET v = 42 WHERE id = 1").unwrap();
+        other.execute("ROLLBACK").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM t"), vec![vec![Value::Integer(10)]]);
+    }
+    assert_eq!(records(&path, Kind::Update), 0);
+    assert_eq!(inserts(&path), initial_inserts);
+    drop((other, db));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn only_nonempty_updates_reach_the_log() {
+    let path = path("update-log");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("UPDATE t SET v = v + 1 WHERE id = ?").unwrap();
+    let scan = db.prepare("UPDATE t SET v = v + 1 WHERE id = ? AND true").unwrap();
+    assert_eq!(point.explain(), "DeltaOne t(id) SET v");
+    assert_eq!(scan.explain(), "PIPELINE");
+    for update in [&point, &scan] {
+        assert_eq!(update.execute(&[Value::Integer(3)]).unwrap().changes(), Some(0));
+        assert_eq!(records(&path, Kind::Update), 0, "{}", update.explain());
+        db.execute("BEGIN").unwrap();
+        assert_eq!(update.execute(&[Value::Integer(1)]).unwrap().changes(), Some(1));
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(records(&path, Kind::Update), 0);
+    }
+    db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    db.execute("BEGIN").unwrap();
+    for update in [&point, &scan] {
+        assert_eq!(update.execute(&[Value::Integer(1)]).unwrap().changes(), Some(1));
+    }
+    assert_eq!(records(&path, Kind::Update), 1);
+    db.execute("COMMIT").unwrap();
+    assert_eq!(records(&path, Kind::Update), 3);
+    drop((point, scan));
+    crash(db);
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT v FROM t ORDER BY id"),
+        vec![vec![Value::Integer(13)], vec![Value::Integer(20)]]
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn upsert_records_each_branch_once_in_table_order() {
+    let path = path("upsert-log");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("INSERT OR REPLACE INTO t VALUES (1, ?)").unwrap();
+    assert_eq!(point.explain(), "Upsert t(id)");
+    let mixed = "INSERT INTO t VALUES (2, 3), (3, 30), (1, 4), (1, 9) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING id, v";
+    db.execute("BEGIN").unwrap();
+    point.execute(&[Value::Integer(50)]).unwrap();
+    db.execute(mixed).unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(records(&path, Kind::Update), 0);
+    assert_eq!(inserts(&path), 0);
+    db.execute("INSERT OR REPLACE INTO t VALUES (1, 11)").unwrap();
+    point.execute(&[Value::Integer(12)]).unwrap();
+    assert_eq!(records(&path, Kind::Update), 2);
+    db.execute("INSERT INTO t VALUES (1, 90) ON CONFLICT (id) DO UPDATE SET v = 90 WHERE false")
+        .unwrap();
+    db.execute("INSERT OR IGNORE INTO t VALUES (1, 90)").unwrap();
+    assert_eq!(records(&path, Kind::Update), 2);
+    assert_eq!(inserts(&path), 0);
+    let pair = |id, v| vec![Value::Integer(id), Value::Integer(v)];
+    assert_eq!(
+        db.execute(mixed).unwrap().rows().collect::<Vec<_>>(),
+        vec![pair(2, 23), pair(1, 16), pair(3, 30)]
+    );
+    assert_eq!(records(&path, Kind::Update), 3);
+    assert_eq!(inserts(&path), 1);
+    db.execute("INSERT OR IGNORE INTO t VALUES (1, 90), (4, 40)").unwrap();
+    assert_eq!(inserts(&path), 2);
+    drop(point);
+    crash(db);
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT * FROM t ORDER BY id"),
+        vec![pair(1, 16), pair(2, 23), pair(3, 30), pair(4, 40)]
+    );
+    drop(db);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(wal(&path));
 }

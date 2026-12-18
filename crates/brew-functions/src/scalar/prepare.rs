@@ -132,6 +132,28 @@ impl Hoisted {
 }
 
 impl brew_expr::function::ScalarFunction for Recipe {
+    fn supports_read_ahead(
+        &self,
+        inputs: &[&brew_common::LogicalType],
+        returns: &brew_common::LogicalType,
+    ) -> bool {
+        use brew_common::LogicalType::{BigInt, Integer, SmallInt, Varchar};
+        // PostgreSQL integer narrowing goes through postgres_number, not
+        // the ordinary cast step. Its range check depends only on this row.
+        if self.name() == "__brew_pg_number" {
+            return matches!(
+                (inputs, returns),
+                ([BigInt], Integer | SmallInt) | ([Integer], SmallInt)
+            );
+        }
+        // Hoisting validated the exact literal pattern, flags and collation.
+        // ReplaceAt has additional per-row start and occurrence checks.
+        self.name() == pg_regexp::Function::Replace.kernel()
+            && self.hoisted.pg_regexp().is_some()
+            && inputs == [&Varchar, &Varchar, &Varchar, &Varchar, &BigInt]
+            && *returns == Varchar
+    }
+
     fn builtin_lowering(&self) -> Option<&str> {
         Some(self.name())
     }
@@ -161,6 +183,35 @@ mod tests {
 
     fn text(spelling: &str) -> Option<Value> {
         Some(Value::Varchar(spelling.to_owned()))
+    }
+
+    #[test]
+    fn pg_replace_read_ahead_requires_valid_prepared_arguments() {
+        use crate::scalar::pg_regexp::Function;
+        use brew_common::LogicalType::{BigInt, Integer, Varchar};
+        use brew_expr::function::ScalarFunction;
+        let call = |pattern, flags, oid| {
+            Recipe::new(
+                Function::Replace.kernel(),
+                &[None, pattern, text("x"), flags, Some(Value::BigInt(oid))],
+            )
+        };
+        let inputs = [&Varchar, &Varchar, &Varchar, &Varchar, &BigInt];
+        let prepared = call(text("[0-9]+"), text(""), 950);
+        assert!(prepared.supports_read_ahead(&inputs, &Varchar));
+        assert!(!prepared.supports_read_ahead(&inputs, &Integer));
+        assert!(!prepared.supports_read_ahead(&inputs[..4], &Varchar));
+        for other in [
+            call(None, text(""), 950),
+            call(Some(Value::Null), text(""), 950),
+            call(text("["), text(""), 950),
+            call(text("x"), None, 950),
+            call(text("x"), text("!"), 950),
+            call(text("x"), text(""), -1),
+            Recipe::new("regexp_replace", &[None, text("x"), text("y")]),
+        ] {
+            assert!(!other.supports_read_ahead(&inputs, &Varchar));
+        }
     }
 
     #[test]

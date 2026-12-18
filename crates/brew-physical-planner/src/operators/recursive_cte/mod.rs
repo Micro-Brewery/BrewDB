@@ -77,6 +77,9 @@ impl PhysicalOperator for RecursiveCte {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let _ = context.input(self.inputs[0])?;
         let _ = context.input(self.inputs[1])?;
+        if self.provided.boundedness != crate::Boundedness::Unknown {
+            return Err(Error::internal("recursive termination is unproven"));
+        }
         if self.output.width() != self.columns.len as usize {
             return Err(Error::internal(
                 "physical RecursiveCte schema width disagrees with columns",

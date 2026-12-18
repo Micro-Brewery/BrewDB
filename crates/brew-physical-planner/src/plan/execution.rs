@@ -136,6 +136,15 @@ pub enum InputOrder {
 }
 
 impl InputOrder {
+    /// Semantic ports in phase order. Lookup only drives the first port.
+    #[must_use]
+    pub fn ports(self) -> [usize; 2] {
+        match self {
+            Self::BuildProbe(brew_logical_planner::BuildSide::Right) => [1, 0],
+            _ => [0, 1],
+        }
+    }
+
     /// Return the two physical indices in execution order, apart from direct lookups.
     ///
     /// # Errors
@@ -147,10 +156,7 @@ impl InputOrder {
         if left == right {
             return Err(Error::internal("shared inputs require explicit materialization"));
         }
-        Ok(match self {
-            Self::BuildProbe(brew_logical_planner::BuildSide::Right) => [*right, *left],
-            _ => [*left, *right],
-        })
+        Ok(self.ports().map(|port| inputs[port]))
     }
 }
 
@@ -208,6 +214,10 @@ impl<'a> PrepareContext<'a, '_> {
 /// Format decoding, stripe selection and cursor progress remain with the provider. A cursor is
 /// opened once per execution; lazy data-dependent setup occurs when its pipeline is driven.
 pub trait ScanCursor: Debug + Send + Sync {
+    /// Whether reads can run ahead in consecutive morsel order from zero.
+    fn ordered_morsels(&self) -> bool {
+        false
+    }
     /// Take the next storage work unit.
     fn morsel(&self) -> Option<Morsel>;
     /// Choose storage work units after dependencies have completed.

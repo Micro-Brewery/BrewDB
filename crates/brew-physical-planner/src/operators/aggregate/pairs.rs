@@ -18,10 +18,10 @@
 //! in the one it took.
 
 pub(crate) use crate::operators::common::parallel::{in_parallel, together};
-use std::mem::size_of;
 
 use brew_common::{Error, Memory, Reservation, Result, Stage, stage};
 
+use super::buffer;
 use crate::operators::common::key::{mix, spread};
 
 /// How many radix partitions the pairs are spread over.
@@ -90,11 +90,9 @@ const PIECES_PER_THREAD: usize = 4;
 /// eight percent back on the same query behind a filter that leaves a tenth of them.
 ///
 /// So the finishing pass picks the fan out instead, once it knows how many rows there really are,
-/// and the partitions it does not want are merged into the ones it does. Merging is free because a
-/// partition is the list of runs the instances handed it rather than one run of its own, so several
-/// partitions become one by appending three pointers. The partition index is the top bits of the
-/// pair hash and the table inside probes with the low ones, so merging adjacent partitions is the
-/// same thing as having scattered on fewer top bits to begin with.
+/// and merges adjacent partitions by moving run descriptors. The records stay in place.
+/// The partition index uses the top bits of the pair hash and the table probes with the low
+/// bits, so merging adjacent partitions is equivalent to scattering on fewer top bits.
 ///
 /// Two things want a say and the larger of them wins. The table wants to stay inside the cache, which
 /// asks for a partition per [`ROWS_PER_PARTITION`] rows. The threads want something to take when they
@@ -179,19 +177,23 @@ pub(crate) fn group_hash(group: i32, valid: bool) -> u32 {
 /// runs themselves: 71MB live and 131MB resident. A chunk is one size for every run, so the one a
 /// compaction frees is the next one any run of that instance asks for, and what a run holds past its
 /// rows is at most one chunk rather than up to its whole length.
-#[derive(Debug, Default)]
+// Keep the two vectors consulted by every push together at the front. See performance note 214.
+#[repr(C)]
+#[derive(Debug)]
 pub(crate) struct Run {
-    /// The chunks already filled, every one of them [`CHUNK`] rows.
-    full: Vec<Vec<Record>>,
-    /// The chunk being filled. The first grows the way a vector does, so that a run of a query with
+    /// The chunk being filled. The first grows in steps, so that a run of a query with
     /// a handful of rows does not take a whole chunk for them, and every one after it is asked for
     /// whole.
     tail: Vec<Record>,
+    /// Empty while every group key in this run is valid.
+    pub(crate) validity: Vec<bool>,
+    /// The chunks already filled, every one of them [`CHUNK`] rows.
+    full: Vec<Vec<Record>>,
     /// How many rows the run takes before it is deduplicated. Zero until the first compaction, which
     /// reads as [`COMPACT_FROM`].
     limit: usize,
-    /// Empty while every group key in this run is valid.
-    pub(crate) validity: Vec<bool>,
+    // Moves with the chunks through combine, seal and the final pair probe.
+    held: Reservation,
 }
 
 /// How long a run gets before a full one is deduplicated rather than grown.
@@ -205,45 +207,79 @@ const COMPACT_FROM: usize = 4_096;
 const CHUNK: usize = 1_024;
 
 impl Run {
-    #[inline]
-    pub(crate) fn push(&mut self, row: Record, valid: bool) {
-        if self.tail.len() == self.tail.capacity() {
-            self.turn();
+    pub(super) fn new(memory: &Memory) -> Self {
+        Self {
+            full: Vec::new(),
+            tail: Vec::new(),
+            limit: 0,
+            validity: Vec::new(),
+            held: memory.reservation(),
         }
-        self.tail.push(row);
-        if self.validity.is_empty() {
-            if valid {
-                // No invalid key has reached this run yet, so there is nothing for a vector to say.
-                return;
-            }
-            // The first invalid key, so the vector starts here and records that every row before
-            // this one was valid. The length is taken after the push and one is taken off it, so
-            // that a run whose very first row is the invalid one still gets a vector rather than
-            // being left with an empty one that reads as all valid.
-            self.validity = vec![true; self.len() - 1];
-        }
-        self.validity.push(valid);
     }
 
-    /// Makes room for one more row once the tail is full: the first chunk grows until it is a whole
-    /// one, a whole one is put with the others, and a run at its limit is deduplicated first.
-    #[cold]
+    pub(super) fn partitions(memory: &Memory) -> Vec<Self> {
+        (0..PARTITIONS).map(|_| Self::new(memory)).collect()
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, row: Record, valid: bool) -> Result<()> {
+        if self.tail.len() == self.tail.capacity() || self.tail.len() == CHUNK {
+            self.turn()?;
+        }
+        if !valid || !self.validity.is_empty() {
+            self.push_validity(valid)?;
+        }
+        self.tail.push(row);
+        Ok(())
+    }
+
+    // Keep fallible validity growth out of the scatter loop for runs without nulls.
+    // Compaction can change the number of preceding rows, so do this after turn.
     #[inline(never)]
-    fn turn(&mut self) {
-        if self.tail.len() < CHUNK {
-            self.tail.reserve(1);
-            return;
+    fn push_validity(&mut self, valid: bool) -> Result<()> {
+        if self.validity.is_empty() {
+            // Materialize earlier valid bits only on the first null.
+            let previous = self.len();
+            self.validity = buffer::with_capacity((previous + 1).max(8), &mut self.held)?;
+            self.validity.resize(previous, true);
+        }
+        buffer::push(&mut self.validity, valid, &mut self.held)
+    }
+
+    /// Grow the first chunk geometrically, then use fixed-size chunks.
+    #[cold]
+    fn turn(&mut self) -> Result<()> {
+        let rows = self.tail.len();
+        if rows < CHUNK {
+            // Skip alternate small replacements up to a quarter chunk. Keep
+            // the half chunk for shorter runs and try the ordinary doubling
+            // if the larger replacement cannot fit alongside the old tail.
+            let larger = rows * 4;
+            if larger > 0 && larger <= CHUNK / 4 {
+                match buffer::set_capacity(&mut self.tail, larger, &mut self.held) {
+                    Err(e) if e.code() == brew_common::ErrorCode::OutOfMemory => {}
+                    result => return result,
+                }
+            }
+            let capacity = (rows * 2).clamp(4, CHUNK);
+            return buffer::set_capacity(&mut self.tail, capacity, &mut self.held);
+        }
+        if self.full.len() == self.full.capacity() {
+            let capacity = self.full.len().saturating_mul(2).max(4);
+            buffer::set_capacity(&mut self.full, capacity, &mut self.held)?;
         }
         self.full.push(std::mem::take(&mut self.tail));
         if self.len() >= self.limit.max(COMPACT_FROM) {
-            self.compact();
+            self.compact()?;
         }
         if self.tail.len() == CHUNK {
+            // compact returned the last full chunk. Its directory slot is still available.
             self.full.push(std::mem::take(&mut self.tail));
         }
         if self.tail.capacity() == 0 {
-            self.tail = Vec::with_capacity(CHUNK);
+            self.tail = buffer::with_capacity(CHUNK, &mut self.held)?;
         }
+        Ok(())
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -281,11 +317,16 @@ impl Run {
     ///
     /// It is called with every row in `full` and the tail empty, and leaves the last chunk it kept
     /// as the tail.
-    fn compact(&mut self) {
+    fn compact(&mut self) -> Result<()> {
         let len = self.full.len() * CHUNK;
-        let capacity = len.saturating_mul(2).next_power_of_two();
+        let capacity = len
+            .saturating_mul(2)
+            .checked_next_power_of_two()
+            .filter(|_| len <= u32::MAX as usize)
+            .ok_or_else(|| Error::out_of_memory("distinct run too large to compact"))?;
         let mask = capacity - 1;
-        let mut buckets = vec![EMPTY; capacity];
+        let mut buckets = buffer::with_capacity(capacity, &mut self.held)?;
+        buckets.resize(capacity, EMPTY);
         let all_valid = self.validity.is_empty();
         let mut kept = 0;
         for at in 0..len {
@@ -317,7 +358,12 @@ impl Run {
         }
         // The chunks past the rows that were kept go back to the allocator, where they are the size
         // the next chunk this instance opens will ask for.
-        self.full.truncate(kept.div_ceil(CHUNK));
+        let chunks = kept.div_ceil(CHUNK);
+        let freed =
+            buffer::bytes(&buckets) + self.full[chunks..].iter().map(buffer::bytes).sum::<u64>();
+        drop(buckets);
+        self.full.truncate(chunks);
+        self.held.shrink(freed);
         self.tail = self.full.pop().unwrap_or_default();
         self.tail.truncate(kept - self.full.len() * CHUNK);
         self.validity.truncate(kept);
@@ -334,16 +380,19 @@ impl Run {
         } else {
             len
         };
+        Ok(())
     }
 
     fn valid_at(&self, row: usize) -> bool {
         self.validity.is_empty() || self.validity[row]
     }
 
-    pub(crate) fn footprint(&self) -> usize {
-        (self.full.len() * CHUNK + self.tail.capacity()) * size_of::<Record>()
-            + self.full.capacity() * size_of::<Vec<Record>>()
-            + self.validity.capacity() * size_of::<bool>()
+    #[cfg(test)]
+    fn footprint(&self) -> usize {
+        (buffer::bytes(&self.full)
+            + self.full.iter().map(buffer::bytes).sum::<u64>()
+            + buffer::bytes(&self.tail)
+            + buffer::bytes(&self.validity)) as usize
     }
 }
 
@@ -356,24 +405,6 @@ pub(crate) fn merged(at: usize, used: usize) -> std::ops::Range<usize> {
     (at * per)..((at + 1) * per)
 }
 
-/// One radix partition's rows, as the run each instance handed over rather than one flat run.
-///
-/// An instance that finishes used to append its run onto the shared one, which copies every record
-/// it holds while holding that partition's lock. With sixteen instances that is fifteen sixteenths
-/// of the whole column copied, sixteen bytes a row, serialised behind sixteen locks. Handing the run
-/// over is a move instead, and the pass that deduplicates the pairs walks the runs one after another
-/// and cannot tell the difference.
-#[derive(Debug, Default)]
-pub(crate) struct Held {
-    pub(crate) runs: Vec<Run>,
-}
-
-impl Held {
-    pub(crate) fn rows(&self) -> usize {
-        self.runs.iter().map(Run::len).sum()
-    }
-}
-
 /// One row into the radix partition its pair hash picks.
 ///
 /// The pair and not the group, for the reason the module documentation gives. Written once here so
@@ -384,8 +415,14 @@ impl Held {
 /// range and the bounds check never fires. The partition takes the top bits and the table inside it
 /// probes with the low ones, so the bits the partition used are not the bits it then goes without.
 #[inline]
-pub(crate) fn scatter(partitions: &mut [Run], shift: u32, group: i32, valid: bool, user: i64) {
-    scatter_seeded(partitions, shift, group_seed(group, valid), group, valid, user);
+pub(crate) fn scatter(
+    partitions: &mut [Run],
+    shift: u32,
+    group: i32,
+    valid: bool,
+    user: i64,
+) -> Result<()> {
+    scatter_seeded(partitions, shift, group_seed(group, valid), group, valid, user)
 }
 
 /// The same scatter for a caller that already asked [`group_seed`] about this row's group.
@@ -397,9 +434,9 @@ pub(crate) fn scatter_seeded(
     group: i32,
     valid: bool,
     user: i64,
-) {
+) -> Result<()> {
     let pair_hash = pair_hash(seed, user);
-    partitions[(pair_hash >> shift) as usize].push(Record { user, group }, valid);
+    partitions[(pair_hash >> shift) as usize].push(Record { user, group }, valid)
 }
 
 /// The pair the previous row scattered, so that a row repeating it is dropped before it is hashed.
@@ -438,13 +475,29 @@ pub(crate) fn shift() -> u32 {
 pub(crate) struct Counted {
     pub(crate) splits: Vec<Vec<Grouped>>,
     /// Groups already counted by the partition, each with its number of distinct pairs.
-    pub(crate) tallied: Vec<Vec<(Grouped, u32)>>,
+    pub(crate) tallied: TallySplits,
     /// How many distinct pairs had a null group. Every one of them is the same group, so they are
     /// a count rather than a record each, and the count belongs to the split the null group's
     /// hash picks, which is [`null_split`].
     pub(crate) nulls: u32,
     /// What the splits cost, given back when the counting pass has read the last of them.
-    pub(crate) held: Reservation,
+    pub(super) _held: Reservation,
+}
+
+/// The tally knows every destination before the counting pass starts. Keep its
+/// entries together, including an empty slice for each split with no groups.
+#[derive(Debug)]
+pub(crate) struct TallySplits {
+    offsets: Vec<usize>,
+    entries: Vec<(Grouped, u32)>,
+}
+
+impl std::ops::Index<usize> for TallySplits {
+    type Output = [(Grouped, u32)];
+
+    fn index(&self, split: usize) -> &Self::Output {
+        &self.entries[self.offsets[split]..self.offsets[split + 1]]
+    }
 }
 
 /// The group of one distinct pair, on its way from the partition that found it to its split.
@@ -491,6 +544,7 @@ struct Tally {
     /// Pairs counted so far, which is what the group count is weighed against.
     pairs: usize,
     open: bool,
+    held: Reservation,
 }
 
 /// The slots a [`Tally`] starts with.
@@ -503,20 +557,24 @@ const TALLY_MOST: usize = 16_384;
 const TALLY_FOLD: usize = 2;
 
 impl Tally {
-    fn new() -> Self {
-        Self {
-            buckets: vec![EMPTY; TALLY_SEED],
+    fn new(memory: &Memory) -> Result<Self> {
+        let mut held = memory.reservation();
+        let mut buckets = buffer::with_capacity(TALLY_SEED, &mut held)?;
+        buckets.resize(TALLY_SEED, EMPTY);
+        Ok(Self {
+            held,
+            buckets,
             groups: Vec::new(),
             hashes: Vec::new(),
             counts: Vec::new(),
             pairs: 0,
             open: true,
-        }
+        })
     }
 
     /// Counts one pair for `group`, or says the table has given up and the pair is the caller's.
     #[inline]
-    fn add(&mut self, group: Grouped, hash: u32) -> bool {
+    fn add(&mut self, group: Grouped, hash: u32) -> Result<bool> {
         let mask = self.buckets.len() - 1;
         let mut at = hash as usize & mask;
         loop {
@@ -529,7 +587,7 @@ impl Tally {
                 // A partition holds fewer than `u32::MAX` rows, checked before this runs.
                 self.counts[slot] += 1;
                 self.pairs += 1;
-                return true;
+                return Ok(true);
             }
             at = (at + 1) & mask;
         }
@@ -538,14 +596,18 @@ impl Tally {
     /// Opens a group the table has not seen, growing the table or giving up when it is full.
     #[cold]
     #[inline(never)]
-    fn open_group(&mut self, at: usize, group: Grouped, hash: u32) -> bool {
+    fn open_group(&mut self, at: usize, group: Grouped, hash: u32) -> Result<bool> {
         if (self.groups.len() + 1) * 2 > self.buckets.len() {
             let grown = self.buckets.len() * 2;
             if grown > TALLY_MOST || self.groups.len() * TALLY_FOLD > self.pairs {
                 self.open = false;
-                return false;
+                return Ok(false);
             }
-            self.buckets = vec![EMPTY; grown];
+            let mut buckets = buffer::with_capacity(grown, &mut self.held)?;
+            let old = buffer::bytes(&self.buckets);
+            buckets.resize(grown, EMPTY);
+            self.buckets = buckets;
+            self.held.shrink(old);
             let mask = grown - 1;
             for (slot, &held) in self.hashes.iter().enumerate() {
                 let mut at = held as usize & mask;
@@ -557,20 +619,44 @@ impl Tally {
             return self.add(group, hash);
         }
         self.buckets[at] = self.groups.len() as u32;
-        self.groups.push(group);
-        self.hashes.push(hash);
-        self.counts.push(1);
+        buffer::push(&mut self.groups, group, &mut self.held)?;
+        buffer::push(&mut self.hashes, hash, &mut self.held)?;
+        buffer::push(&mut self.counts, 1, &mut self.held)?;
         self.pairs += 1;
-        true
+        Ok(true)
     }
 
     /// Every group counted, each into the split its hash picks.
-    fn into_splits(self, splits: usize) -> Vec<Vec<(Grouped, u32)>> {
-        let mut out: Vec<Vec<(Grouped, u32)>> = vec![Vec::new(); splits];
-        for ((group, hash), count) in self.groups.into_iter().zip(self.hashes).zip(self.counts) {
-            out[split_of(hash, splits)].push((group, count));
+    fn into_splits(mut self, splits: usize, held: &mut Reservation) -> Result<TallySplits> {
+        let bytes = buffer::bytes(&self.buckets);
+        drop(self.buckets);
+        self.held.shrink(bytes);
+        let mut offsets = buffer::with_capacity(splits + 1, held)?;
+        offsets.resize(splits + 1, 0_usize);
+        let mut entries = buffer::with_capacity(self.groups.len(), held)?;
+        if splits == 1 {
+            offsets[1] = self.groups.len();
+            entries.extend(self.groups.into_iter().zip(self.counts));
+            return Ok(TallySplits { offsets, entries });
         }
-        out
+
+        // Start each cursor at the end of its split. Filling backwards preserves
+        // insertion order and leaves the start offsets for the counting pass.
+        for &hash in &self.hashes {
+            offsets[split_of(hash, splits)] += 1;
+        }
+        for i in 1..=splits {
+            offsets[i] += offsets[i - 1];
+        }
+        entries.resize(self.groups.len(), (Grouped { group: 0 }, 0));
+        for ((group, hash), count) in
+            self.groups.into_iter().zip(self.hashes).zip(self.counts).rev()
+        {
+            let cursor = &mut offsets[split_of(hash, splits)];
+            *cursor -= 1;
+            entries[*cursor] = (group, count);
+        }
+        Ok(TallySplits { offsets, entries })
     }
 }
 
@@ -593,12 +679,13 @@ pub(crate) fn null_split(splits: usize) -> usize {
 
 /// Deduplicates one pair partition and hands over the group of each pair that survived.
 pub(crate) fn distinct_pairs(
-    partition: &mut Held,
+    partition: impl AsRef<[Run]>,
     splits: usize,
     memory: &Memory,
 ) -> Result<Counted> {
     let reserving = stage::Timing::start(Stage::Reserve);
-    let held_rows = partition.rows();
+    let runs = partition.as_ref();
+    let held_rows = runs.iter().map(Run::len).sum::<usize>();
     u32::try_from(held_rows)
         .map_err(|_| Error::out_of_memory("a radix pair partition is too large"))?;
     // A three-quarter-full table still leaves room for every input row, including the case
@@ -607,8 +694,6 @@ pub(crate) fn distinct_pairs(
     // which is smaller than the rest of the partition's working set and cheaper to probe.
     let pair_capacity = held_rows.saturating_add(held_rows.div_ceil(3)).max(64).next_power_of_two();
     let mut working = memory.reservation();
-    working.grow(width(pair_capacity * size_of::<u32>()))?;
-    let mut pair_buckets = vec![EMPTY; pair_capacity];
     let pair_mask = pair_capacity - 1;
     // The low bits of a bucket name an ordinal into the input runs and the high bits hold a hash
     // tag. The runs already own every record, so a second copy of nearly every distinct pair is
@@ -617,13 +702,15 @@ pub(crate) fn distinct_pairs(
     let index_mask = u32::try_from(pair_mask)
         .map_err(|_| Error::out_of_memory("a radix pair partition is too large"))?;
     let tag_mask = !index_mask;
-    let mut run_ends = Vec::with_capacity(partition.runs.len());
+    let mut pair_buckets = buffer::with_capacity(pair_capacity, &mut working)?;
+    pair_buckets.resize(pair_capacity, EMPTY);
+    let mut run_ends = buffer::with_capacity(runs.len(), &mut working)?;
     let mut end = 0_usize;
-    for run in &partition.runs {
+    for run in runs {
         end += run.len();
         run_ends.push(end);
     }
-    let all_valid = partition.runs.iter().all(|run| run.validity.is_empty());
+    let all_valid = runs.iter().all(|run| run.validity.is_empty());
 
     // Every distinct pair is one for its group to count, and the group goes to the split its hash
     // picks so that the counting pass finds all of a group's pairs together. The user is not carried
@@ -650,15 +737,17 @@ pub(crate) fn distinct_pairs(
     //
     // The splits are only asked for once the tally has given up, since until then nothing goes
     // into them, and what is asked for then is a share of the rows still to come.
-    let mut parts: Vec<Vec<Grouped>> = vec![Vec::new(); splits];
-    let mut tally = Tally::new();
+    let mut held = memory.reservation();
+    let mut parts = buffer::with_capacity(splits, &mut held)?;
+    parts.resize_with(splits, Vec::new);
+    let mut tally = Tally::new(memory)?;
     // The held rows were checked against `u32::MAX` above, so this cannot overflow.
     let mut nulls = 0_u32;
     reserving.stop(0);
 
     let timing = stage::Timing::start(Stage::Fold);
     let mut start = 0_usize;
-    for run in &partition.runs {
+    for run in runs {
         // flatten: this is the iterator over a run's chunks of pairs, and no column is copied out.
         for (source, &row) in run.chunks().flatten().enumerate() {
             let valid = all_valid || run.valid_at(source);
@@ -676,15 +765,15 @@ pub(crate) fn distinct_pairs(
                     }
                     let group_hash = folded(seed);
                     let grouped = Grouped { group: row.group };
-                    if !(tally.open && tally.add(grouped, group_hash)) {
+                    if !(tally.open && tally.add(grouped, group_hash)?) {
                         if parts[0].capacity() == 0 {
                             let even = (held_rows - start - source).div_ceil(splits);
                             let share = even + even.isqrt() * 4;
                             for split in &mut parts {
-                                split.reserve(share);
+                                *split = buffer::with_capacity(share, &mut held)?;
                             }
                         }
-                        parts[split_of(group_hash, splits)].push(grouped);
+                        buffer::push(&mut parts[split_of(group_hash, splits)], grouped, &mut held)?;
                     }
                     break;
                 }
@@ -693,8 +782,8 @@ pub(crate) fn distinct_pairs(
                     let held_run = run_ends.partition_point(|&end| end <= held_at);
                     let held_start = if held_run == 0 { 0 } else { run_ends[held_run - 1] };
                     let held_source = held_at - held_start;
-                    let held = partition.runs[held_run].at(held_source);
-                    let held_valid = all_valid || partition.runs[held_run].valid_at(held_source);
+                    let held = runs[held_run].at(held_source);
+                    let held_valid = all_valid || runs[held_run].valid_at(held_source);
                     if held.group == row.group && held.user == row.user && held_valid == valid {
                         break;
                     }
@@ -709,7 +798,10 @@ pub(crate) fn distinct_pairs(
     // The rows themselves are not read again, only the distinct pairs, so give the memory back
     // before the group pass rather than at the end of the query.
     let reserving = stage::Timing::start(Stage::Reserve);
-    partition.runs.clear();
+    drop(pair_buckets);
+    drop(run_ends);
+    drop(working);
+    drop(partition);
 
     // What the share above guessed too high, given back. A partition whose rows are nearly all new
     // pairs, which on ClickBench 8 is nine in ten of them, keeps what it asked for and copies
@@ -718,24 +810,12 @@ pub(crate) fn distinct_pairs(
     // rather than over the many rows there were.
     for split in &mut parts {
         if split.capacity() > split.len().saturating_mul(2) {
-            split.shrink_to_fit();
+            buffer::set_capacity(split, split.len(), &mut held)?;
         }
     }
-    let tallied = tally.into_splits(splits);
-    let mut held = memory.reservation();
-    held.grow(width(
-        parts.iter().map(|split| split.capacity() * size_of::<Grouped>()).sum::<usize>()
-            + tallied
-                .iter()
-                .map(|split| split.capacity() * size_of::<(Grouped, u32)>())
-                .sum::<usize>(),
-    ))?;
+    let tallied = tally.into_splits(splits, &mut held)?;
     reserving.stop(0);
-    Ok(Counted { splits: parts, tallied, nulls, held })
-}
-
-fn width(value: usize) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
+    Ok(Counted { splits: parts, tallied, nulls, _held: held })
 }
 
 #[cfg(test)]
@@ -743,10 +823,11 @@ mod tests {
     use std::mem::size_of;
 
     use super::{
-        CHUNK, COMPACT_FROM, Counted, Grouped, Held, PARTITIONS, ROWS_PER_PARTITION, Record,
-        Repeat, Run, distinct_pairs, folded, group_hash, group_seed, merged, null_split, scatter,
+        CHUNK, COMPACT_FROM, Counted, Grouped, PARTITIONS, ROWS_PER_PARTITION, Record, Repeat, Run,
+        distinct_pairs, folded, group_hash, group_seed, merged, null_split, scatter,
         scatter_seeded, shift, used,
     };
+    use brew_common::Memory;
 
     /// The group of every pair a split was handed, with a tallied group standing in for as many
     /// pairs as it counted and a null group as `None`.
@@ -786,6 +867,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tally_releases_replaced_buckets_and_its_hashes_before_handoff() {
+        let memory = Memory::unlimited();
+        let mut tally = super::Tally::new(&memory).unwrap();
+        for group in 0..128 {
+            let key = Grouped { group };
+            for _ in 0..2 {
+                assert!(tally.add(key, key.hash()).unwrap());
+            }
+        }
+        let key = Grouped { group: 128 };
+        assert!(tally.add(key, key.hash()).unwrap());
+        // 512 buckets plus three 256-entry vectors. The last vector
+        // replacement also held the previous 128-entry count vector.
+        assert_eq!(memory.used(), 512 * 4 + 256 * 12);
+        assert_eq!(memory.peak(), memory.used() + 128 * 4);
+        let mut held = memory.reservation();
+        let result = tally.into_splits(1, &mut held).unwrap();
+        assert_eq!(result[0].len(), 129);
+        assert_eq!(
+            memory.used(),
+            super::buffer::bytes(&result.offsets) + super::buffer::bytes(&result.entries)
+        );
+        drop(result);
+        drop(held);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn tally_split_offsets_preserve_order_across_empty_splits_and_budget_failures() {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(17).unwrap();
+        let offsets = 5 * size_of::<usize>() as u64;
+        let entries = 3 * size_of::<(Grouped, u32)>() as u64;
+        let scratch = 4 * 12;
+        for available in [offsets - 1, offsets + entries - 1, offsets + entries] {
+            let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+            let mut tally = super::Tally::new(&memory).unwrap();
+            for (group, hash) in [(3, u32::MAX), (4, 0), (5, u32::MAX), (3, u32::MAX)] {
+                tally.add(Grouped { group }, hash).unwrap();
+            }
+            // The bucket array is released before either output allocation.
+            memory.set_limit(Some(scratch + available));
+            let mut held = memory.reservation();
+            let result = tally.into_splits(4, &mut held);
+            if available < offsets + entries {
+                assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+            } else {
+                let out = result.unwrap();
+                assert_eq!(out[0], [(Grouped { group: 4 }, 1)]);
+                assert!(out[1].is_empty() && out[2].is_empty());
+                assert_eq!(out[3], [(Grouped { group: 3 }, 2), (Grouped { group: 5 }, 1)]);
+                assert_eq!(memory.used(), offsets + entries);
+            }
+            drop(held);
+            assert_eq!(memory.used(), 0);
+            assert_eq!(parent.used(), 17);
+        }
+    }
+
+    #[test]
+    fn skewed_splits_own_only_their_final_capacity() {
+        let memory = Memory::unlimited();
+        let mut run = Run::new(&memory);
+        for user in 0..2048 {
+            // The tally closes on group 129. All later pairs target one split.
+            run.push(Record { group: user.min(128) as i32, user }, true).unwrap();
+        }
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 4, &memory).unwrap();
+        assert_eq!(counted.splits.iter().filter(|v| v.capacity() != 0).count(), 1);
+        assert_eq!(counted.splits.iter().map(Vec::len).sum::<usize>(), 1920);
+        let bytes = super::buffer::bytes(&counted.splits)
+            + super::buffer::bytes(&counted.tallied.offsets)
+            + counted.splits.iter().map(super::buffer::bytes).sum::<u64>()
+            + super::buffer::bytes(&counted.tallied.entries);
+        assert_eq!(memory.used(), bytes);
+        drop(counted);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn compaction_peak_includes_the_live_run_and_temporary_buckets() {
+        let retained = COMPACT_FROM * size_of::<Record>() + 4 * size_of::<Vec<Record>>();
+        let peak = (retained + COMPACT_FROM * 2 * size_of::<u32>()) as u64;
+        for limit in [50_000, peak - 1, peak] {
+            let memory = Memory::with_limit(limit);
+            let mut run = Run::new(&memory);
+            for at in 0..COMPACT_FROM {
+                run.push(Record { group: 3, user: (at % 2) as i64 }, true).unwrap();
+            }
+            assert_eq!(memory.used(), retained as u64);
+            let result = run.push(Record { group: 3, user: 2 }, true);
+            if limit < peak {
+                assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                assert_eq!(run.len(), COMPACT_FROM);
+            } else {
+                result.unwrap();
+                assert_eq!(memory.peak(), peak);
+                assert_eq!(run.len(), 3);
+                assert_eq!(memory.used(), (retained - 3 * CHUNK * size_of::<Record>()) as u64);
+            }
+            assert_eq!(memory.used(), run.footprint() as u64);
+            drop(run);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn first_null_after_compaction_tracks_only_survivors_and_growth_is_fallible() {
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let mut run = Run::new(&memory);
+        let row = |user| Record { group: 0, user };
+        for i in 0..COMPACT_FROM {
+            run.push(row((i % 2) as i64), true).unwrap();
+        }
+        assert!(run.validity.is_empty());
+        // The first null turns the full tail and compacts before materializing validity.
+        run.push(row(0), false).unwrap();
+        assert_eq!(run.validity, [true, true, false]);
+        for user in 2..7 {
+            run.push(row(user), true).unwrap();
+        }
+        let held = memory.used();
+        assert_eq!(held, run.footprint() as u64);
+        memory.forget_peak();
+        // The tail has room, but replacing eight validity bytes temporarily needs sixteen more.
+        memory.set_limit(Some(held + 15));
+        let err = run.push(row(7), true).unwrap_err();
+        assert_eq!(err.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(run.len(), 8);
+        assert_eq!(run.validity, [true, true, false, true, true, true, true, true]);
+        assert_eq!(memory.used(), held);
+
+        memory.set_limit(Some(held + 16));
+        run.push(row(7), true).unwrap();
+        assert_eq!(memory.peak(), held + 16);
+        assert_eq!(memory.used(), held + 8);
+        assert_eq!(run.validity.len(), run.len());
+        assert!(run.valid_at(8));
+        drop(run);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn first_chunk_growth_charges_each_replacement_until_the_copy_finishes() {
+        let memory = Memory::unlimited();
+        let mut run = Run::new(&memory);
+        for capacity in [4, 16, 64, CHUNK / 4, CHUNK / 2, CHUNK] {
+            let before = memory.used();
+            while run.len() < capacity {
+                run.push(Record { group: 0, user: run.len() as i64 }, true).unwrap();
+            }
+            assert_eq!(memory.used(), (capacity * size_of::<Record>()) as u64);
+            assert_eq!(memory.peak(), before + memory.used());
+        }
+        drop(run);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn first_chunk_replacement_keeps_the_source_charged_even_on_retry() {
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let mut run = Run::new(&memory);
+        let row = |user| Record { group: 0, user };
+        for user in 0..4 {
+            run.push(row(user), user != 0).unwrap();
+        }
+        let before = memory.used();
+        let doubled = before + 8 * size_of::<Record>() as u64;
+        memory.set_limit(Some(doubled - 1));
+        let error = run.push(row(4), false).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(run.len(), 4);
+        assert_eq!(run.validity, [false, true, true, true]);
+        assert_eq!(memory.used(), before);
+
+        memory.set_limit(Some(doubled));
+        run.push(row(4), false).unwrap();
+        assert_eq!(memory.peak(), doubled);
+        assert_eq!(run.tail.capacity(), 8);
+        assert_eq!(memory.used(), run.footprint() as u64);
+        assert_eq!(run.validity, [false, true, true, true, false]);
+        assert!(run.tail.iter().enumerate().all(|(i, r)| r.user == i as i64));
+        drop(run);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn rejected_growth_does_not_publish_a_tail_or_a_null_flag() {
+        for limit in [47, 55, 56] {
+            let memory = Memory::with_limit(limit);
+            let mut run = Run::new(&memory);
+            let result = run.push(Record { group: 0, user: 2 }, false);
+            if limit == 56 {
+                result.unwrap();
+                assert_eq!(run.validity, [false]);
+            } else {
+                assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                assert!(run.is_empty());
+                assert!(run.validity.is_empty());
+                assert_eq!(run.tail.capacity(), if limit < 48 { 0 } else { 4 });
+            }
+            assert_eq!(memory.used(), run.footprint() as u64);
+            drop(run);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
     /// A run whose very first row has a null key still says so.
     ///
     /// The vector that records validity only exists once a run has seen an invalid key, and it used
@@ -794,9 +1084,9 @@ mod tests {
     /// number stood in for it, which is zero.
     #[test]
     fn a_run_that_opens_with_an_invalid_key_keeps_its_validity() {
-        let mut run = Run::default();
-        run.push(Record { user: 10, group: 0 }, false);
-        run.push(Record { user: 11, group: 4 }, true);
+        let mut run = Run::new(&Memory::unlimited());
+        run.push(Record { user: 10, group: 0 }, false).unwrap();
+        run.push(Record { user: 11, group: 4 }, true).unwrap();
         assert_eq!(run.validity, [false, true]);
         assert!(!run.valid_at(0));
         assert!(run.valid_at(1));
@@ -821,15 +1111,14 @@ mod tests {
             Record { user: other, group: 7 }.pair_hash(true)
         );
         let (first, other) = (Record { user: first, group: 7 }, Record { user: other, group: 7 });
-        let mut left = Run::default();
-        left.push(first, true);
-        let mut right = Run::default();
-        right.push(other, true);
-        right.push(first, true);
-        right.push(Record { user: 12, group: 0 }, false);
-        let mut partition = Held { runs: vec![left, right] };
-        let counted = distinct_pairs(&mut partition, 1, &brew_common::Memory::unlimited())
-            .expect("colliding pairs");
+        let mut left = Run::new(&Memory::unlimited());
+        left.push(first, true).unwrap();
+        let mut right = Run::new(&Memory::unlimited());
+        right.push(other, true).unwrap();
+        right.push(first, true).unwrap();
+        right.push(Record { user: 12, group: 0 }, false).unwrap();
+        let partition = vec![left, right];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("colliding pairs");
         assert_eq!(pairs_of(&counted, 0).len(), 3);
     }
 
@@ -837,16 +1126,15 @@ mod tests {
     /// validity of each row it kept lined up with the row.
     #[test]
     fn a_full_run_throws_away_the_pairs_it_already_has() {
-        let mut run = Run::default();
+        let mut run = Run::new(&Memory::unlimited());
         for round in 0..(COMPACT_FROM * 4) {
             let user = (round % 100) as i64;
             let valid = round % 3 != 0;
-            run.push(Record { user, group: 7 }, valid);
+            run.push(Record { user, group: 7 }, valid).unwrap();
         }
         assert!(run.footprint() <= COMPACT_FROM * 2 * size_of::<Record>() + 4_096, "grew");
-        let mut partition = Held { runs: vec![run] };
-        let counted = distinct_pairs(&mut partition, 1, &brew_common::Memory::unlimited())
-            .expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), 200);
         let nulls = pairs_of(&counted, 0).iter().filter(|pair| pair.is_none()).count();
         assert_eq!(null_split(1), 0);
@@ -858,16 +1146,15 @@ mod tests {
     /// pair on.
     #[test]
     fn a_run_whose_pairs_do_not_repeat_stops_compacting() {
-        let mut run = Run::default();
+        let mut run = Run::new(&Memory::unlimited());
         let users = COMPACT_FROM * 3;
         for user in 0..users as i64 {
-            run.push(Record { user, group: 1 }, true);
+            run.push(Record { user, group: 1 }, true).unwrap();
         }
         assert_eq!(run.limit, usize::MAX);
         assert_eq!(run.len(), users);
-        let mut partition = Held { runs: vec![run] };
-        let counted = distinct_pairs(&mut partition, 1, &brew_common::Memory::unlimited())
-            .expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), users);
     }
 
@@ -875,18 +1162,17 @@ mod tests {
     /// and keeps nothing past its last chunk.
     #[test]
     fn a_run_longer_than_a_chunk_keeps_every_pair_across_its_chunks() {
-        let mut run = Run::default();
+        let mut run = Run::new(&Memory::unlimited());
         let users = CHUNK * 5 + 17;
         for round in 0..3 {
             for user in 0..users as i64 {
-                run.push(Record { user, group: round % 2 }, true);
+                run.push(Record { user, group: round % 2 }, true).unwrap();
             }
         }
         assert!(run.chunks().all(|chunk| !chunk.is_empty()));
         assert!(run.full.iter().all(|chunk| chunk.len() == CHUNK));
-        let mut partition = Held { runs: vec![run] };
-        let counted = distinct_pairs(&mut partition, 1, &brew_common::Memory::unlimited())
-            .expect("a pair partition");
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         assert_eq!(pairs_of(&counted, 0).len(), users * 2);
     }
 
@@ -895,32 +1181,31 @@ mod tests {
     #[test]
     fn a_partition_tallies_its_groups_only_while_they_repeat() {
         let partition = |groups: i64| {
-            let mut run = Run::default();
+            let mut run = Run::new(&Memory::unlimited());
             for user in 0..20_000_i64 {
                 let group = (user % groups) as i32;
-                run.push(Record { user, group }, true);
+                run.push(Record { user, group }, true).unwrap();
             }
-            let mut held = Held { runs: vec![run] };
-            distinct_pairs(&mut held, 4, &brew_common::Memory::unlimited()).expect("a partition")
+            let held = vec![run];
+            distinct_pairs(held, 4, &Memory::unlimited()).expect("a partition")
         };
         let few = partition(100);
         assert_eq!((0..4).map(|split| pairs_of(&few, split).len()).sum::<usize>(), 20_000);
-        assert_eq!(few.tallied.iter().map(Vec::len).sum::<usize>(), 100);
+        assert_eq!(few.tallied.entries.len(), 100);
         assert!(few.splits.iter().all(Vec::is_empty));
         let many = partition(20_000);
         assert_eq!((0..4).map(|split| pairs_of(&many, split).len()).sum::<usize>(), 20_000);
-        assert!(many.tallied.iter().map(Vec::len).sum::<usize>() < 256, "it gave up early");
+        assert!(many.tallied.entries.len() < 256, "it gave up early");
     }
 
     /// The null group and the group whose key really is zero are two groups, not one.
     #[test]
     fn a_null_key_does_not_join_the_group_whose_key_is_zero() {
-        let mut run = Run::default();
-        run.push(Record { user: 10, group: 0 }, false);
-        run.push(Record { user: 10, group: 0 }, true);
-        let mut partition = Held { runs: vec![run] };
-        let counted = distinct_pairs(&mut partition, 1, &brew_common::Memory::unlimited())
-            .expect("a pair partition");
+        let mut run = Run::new(&Memory::unlimited());
+        run.push(Record { user: 10, group: 0 }, false).unwrap();
+        run.push(Record { user: 10, group: 0 }, true).unwrap();
+        let partition = vec![run];
+        let counted = distinct_pairs(partition, 1, &Memory::unlimited()).expect("a pair partition");
         let mut found = pairs_of(&counted, 0);
         found.sort_unstable();
         assert_eq!(found, [None, Some(0)]);
@@ -937,9 +1222,11 @@ mod tests {
             for valid in [true, false] {
                 assert_eq!(group_hash(group, valid), folded(group_seed(group, valid)));
                 for user in [i64::MIN, -1, 0, 99, i64::MAX] {
-                    let mut plain: Vec<Run> = (0..PARTITIONS).map(|_| Run::default()).collect();
-                    let mut seeded: Vec<Run> = (0..PARTITIONS).map(|_| Run::default()).collect();
-                    scatter(&mut plain, shift(), group, valid, user);
+                    let mut plain: Vec<Run> =
+                        (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
+                    let mut seeded: Vec<Run> =
+                        (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
+                    scatter(&mut plain, shift(), group, valid, user).unwrap();
                     scatter_seeded(
                         &mut seeded,
                         shift(),
@@ -947,7 +1234,8 @@ mod tests {
                         group,
                         valid,
                         user,
-                    );
+                    )
+                    .unwrap();
                     let at = |runs: &[Run]| {
                         runs.iter().position(|run| !run.is_empty()).expect("a row landed")
                     };

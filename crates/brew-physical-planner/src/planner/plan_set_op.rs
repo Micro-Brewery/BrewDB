@@ -6,8 +6,7 @@ use brew_common::{Error, Field, Result};
 use brew_logical_planner as logical;
 use brew_logical_planner::{LogicalOperator, Plan};
 
-use super::physical_planner::combine_properties;
-use crate::{Operator, PhysicalOperator, SetOp};
+use crate::{Operator, PhysicalOperator, Properties, SetOp};
 use brew_expr::BoundSchema;
 
 pub(super) fn plan_set_op(
@@ -28,7 +27,7 @@ pub(super) fn plan_set_op(
         .map(|(f, (_, ty))| Field::new(f.name.clone(), ty))
         .collect();
     let provided =
-        combine_properties(operators[left].node.properties(), operators[right].node.properties());
+        Properties::combine(operators[left].node.properties(), operators[right].node.properties());
     Ok(Arc::new(SetOp {
         inputs: [left, right],
         kind,

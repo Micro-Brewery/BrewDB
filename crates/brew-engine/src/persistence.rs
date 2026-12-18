@@ -1375,7 +1375,29 @@ impl Shared {
         self.committed_journal().as_ref().is_some_and(|held| self.over(held))
     }
 
+    /// Ending an unchanged transaction needs no exclusive catalog access. Check the
+    /// journal under the writer lock and release it before reading the catalog.
+    /// Sequence counters can advance even in a transaction that rolled back.
+    pub(crate) fn settle_transaction(&self, writing: MutexGuard<'_, ()>) -> Result<()> {
+        self.check_catalog_available()?;
+        if self.conn.txn.transacting() {
+            return Ok(());
+        }
+        let pending = {
+            let held = self.committed_journal();
+            let Some(journal) = held.as_ref() else { return Ok(()) };
+            journal.has_changes()
+                || self.over(journal)
+                || journal.flight.as_ref().is_some_and(|flight| flight.handle.is_finished())
+        };
+        if pending || self.checked_read()?.catalog.sequences().any(|held| held.counter().moved()) {
+            return self.settle(writing);
+        }
+        Ok(())
+    }
+
     pub(crate) fn settle(&self, writing: MutexGuard<'_, ()>) -> Result<()> {
+        self.check_catalog_available()?;
         if self.conn.txn.transacting() {
             return Ok(());
         }
@@ -1409,6 +1431,7 @@ impl Shared {
                             return Ok(());
                         }
                         let _writing = self.writing();
+                        self.check_catalog_available()?;
                         let mut state = self.committed();
                         let mut journal = self.committed_journal();
                         // Another commit may have checkpointed while this one waited.

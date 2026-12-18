@@ -121,7 +121,7 @@ impl Shared {
         if self.has_local() {
             return Ok(None);
         }
-        let state = self.read();
+        let state = self.checked_read()?;
         let revision = self.revision();
         let cached = self
             .instance
@@ -490,7 +490,9 @@ impl Shared {
             )
             .and_then(|found| {
                 let Some((stamp, reader)) = found else { return Ok(false) };
-                self.write().add_mirror(path, *binary_as_string, stamp, reader)?;
+                let mut state = self.write();
+                self.check_catalog_available()?;
+                state.add_mirror(path, *binary_as_string, stamp, reader)?;
                 Ok(true)
             });
             if !matches!(added, Ok(true)) {
@@ -526,6 +528,7 @@ impl Shared {
         &self,
         state: &DatabaseState,
     ) -> Result<brew_logical_planner::optimizer::pass::Context> {
+        self.check_catalog_available()?;
         let mut context = brew_logical_planner::optimizer::pass::Context::without(
             self.config_snapshot().config.text("disabled_optimizers")?,
         )?;

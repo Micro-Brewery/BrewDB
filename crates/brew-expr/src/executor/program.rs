@@ -568,6 +568,47 @@ impl ExpressionExecutor {
             .count()
     }
 
+    /// Check the actual prepared implementations and every operand, including
+    /// siblings in the same projection. Only the first argument of a call may
+    /// vary. The final narrowing cast can still fail on a large text length.
+    #[must_use]
+    pub fn supports_read_ahead(&self) -> bool {
+        self.steps.iter().enumerate().all(|(at, step)| match step {
+            Step::Column(_) | Step::Constant(_) => true,
+            Step::Cast { input, try_cast: false, .. } => {
+                matches!(self.steps[*input], Step::Function { .. })
+                    && self.types[*input] == LogicalType::BigInt
+                    && self.types[at] == LogicalType::Integer
+            }
+            Step::Function { function, start, len, .. } => {
+                let args = &self.operands[*start..*start + *len];
+                if !args
+                    .iter()
+                    .skip(1)
+                    .all(|&arg| matches!(&self.steps[arg], Step::Constant(v) if !v.is_null()))
+                {
+                    return false;
+                }
+                let inputs: Vec<_> = args.iter().map(|&arg| &self.types[arg]).collect();
+                let returns = &self.types[at];
+                match function {
+                    Call::Intrinsic(call) => {
+                        call.implementation.supports_read_ahead(&inputs, returns)
+                    }
+                    Call::Registered(call) => {
+                        let properties = call.descriptor().properties();
+                        properties.volatility == crate::function::Volatility::Immutable
+                            && !properties.side_effects
+                            && properties.parallel_safe
+                            && properties.retry_safe
+                            && call.scalar().is_ok_and(|f| f.supports_read_ahead(&inputs, returns))
+                    }
+                }
+            }
+            _ => false,
+        })
+    }
+
     /// Evaluates every expression over `chunk`, appending one vector each to `out`.
     ///
     /// Appends rather than returns a `Vec`, so a caller in a loop reuses one buffer.

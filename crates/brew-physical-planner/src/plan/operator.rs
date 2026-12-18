@@ -221,6 +221,13 @@ impl Operator {
         self.node.fused_predicate().unwrap_or(self.logical)
     }
 
+    // Raw operator descriptions can also be built against a standalone
+    // expression arena. Check provenance before consulting a logical plan.
+    pub(crate) fn has_origin(&self, plan: &brew_logical_planner::Plan) -> bool {
+        (self.logical as usize) < plan.node_count()
+            && (self.logical_output() as usize) < plan.node_count()
+    }
+
     /// The output layout provided by this node.
     #[must_use]
     pub fn output(&self) -> &BoundSchema {

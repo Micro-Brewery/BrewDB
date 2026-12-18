@@ -223,6 +223,9 @@ impl<S: State, F> Coordinator<S, F> {
             if !self.manager.registry.wait_for(holder, end) {
                 return result;
             }
+            // This conflict has been handled. Only a new conflict on the next
+            // attempt may authorize run_statement to discard the snapshot.
+            self.met.store(false, Ordering::Release);
         }
     }
 
@@ -326,11 +329,20 @@ impl<S: State, F> Coordinator<S, F> {
         let mine = std::mem::replace(&mut *self.state.write(), S::bare());
         let staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.private.store(false, Ordering::Release);
+        // A reader is serializable at its snapshot. Reinstalling an unchanged catalog
+        // would wait for every committed reader and invalidate their cached plans.
+        let changed = mine.catalog().generation() != snapshot.base.catalog().generation();
+        if !changed
+            && snapshot.written.is_empty()
+            && !staged.as_ref().is_some_and(Journal::has_changes)
+        {
+            self.manager.registry.end(snapshot.id, true);
+            return Ok(());
+        }
         let mut committed = self.manager.committed();
         let wrote = snapshot.written.keys().copied().collect::<Vec<_>>();
         // A transaction that changed nothing is serializable at its snapshot, see `crate::serial`.
-        let reads =
-            reads.filter(|_| mine.catalog().generation() != snapshot.base.catalog().generation());
+        let reads = reads.filter(|_| changed);
         let blend = self.registry().blends(snapshot.id);
         let merged = self
             .serialized(reads.as_deref(), &snapshot, &committed)
@@ -609,7 +621,9 @@ impl<S: State, F> Coordinator<S, F> {
         may_wait: bool,
         delete: bool,
     ) -> Result<()> {
-        if clash.is_some() {
+        // A caller that cannot replay its input must not discard its snapshot
+        // in run_statement either, even on the first statement.
+        if clash.is_some() && may_wait {
             self.met.store(true, Ordering::Release);
         }
         match clash {

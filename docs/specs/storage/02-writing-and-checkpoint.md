@@ -36,7 +36,19 @@ After closing table directories, the writer serializes and writes the new catalo
 
 The previous slot remains until overwritten by a later generation. Extents referenced by a readable old generation cannot be reused merely because the new catalog no longer names them. [Generation and reuse](07-transactions-and-recovery.md)
 
-Fresh-file database paths can use a temporary file and publication rename. Appending a generation to an existing file is a separate path; describe the one a test actually exercised.
+### Initial INSERT and CREATE TABLE AS
+
+An eligible autocommit INSERT into an empty table and CREATE TABLE AS with an unused name share [load admission and installation](../../../crates/brew-engine/src/insert.rs). The instance writer lock serializes file changes. The engine lands any background checkpoint, checks the current target and selects a store. If committed records remain above the log anchor, it checkpoints them and rechecks file eligibility before opening the load. Otherwise recovery could replay a logged CREATE over a generation that already contains its table.
+
+[CREATE TABLE AS](../../../crates/brew-engine/src/command.rs) reads its source under a shared state guard and reacquires exclusive access before publication. The engine checks creation conflicts again, builds the new table in a private copy of the state and installs the snapshot there. INSERT checks the existing table's identity, schema and emptiness before installing into its private copy. Both paths validate the snapshot name, schema and row count.
+
+The [Cask load](../../../crates/brew-storage-cask/src/store.rs) supplies the reader for the generation being written before switching slots. That generation includes table declarations and current sequence counters. A failed installation leaves the old slot visible. For a new file the slot is private until rename, and failure before rename discards the scratch file. After publication the engine swaps in the prepared state without another path lookup. Ordinary external writers keep their existing contract. The [default store adapter](../../../crates/brew-storage/src/persisted.rs) for legacy stream writers reopens the published table through the same store.
+
+If the final file sync or parent directory sync fails after a visible switch, the engine installs the visible state and reports uncertain durability. On a failed slot write, Cask checks the selected slot against both the original and the proposed slot, including the offset, length, generation and checksum. Only the original slot establishes that the switch failed. The proposed slot establishes visibility with uncertain durability. Any other result, including a failed read, leaves the outcome unknown.
+
+An unverifiable switch, an uninstalled published snapshot or an unwind during publication and installation requires releasing the instance and reopening the database. The engine records that error before releasing the state guard. It rejects subsequent SQL and prevents checkpoint or shutdown from overwriting the main file with stale state. Recovery never reruns the input query.
+
+Embedded callers can handle this error with [`try_with_catalog`, `try_with_catalog_mut` and `try_table_names`](../../../crates/brew/src/database.rs). When reopening is required the closures never run. The original methods without a `Result` panic after releasing the guards in this case. Both mutable methods retain the existing policy of deferring checkpoint errors. An application that needs confirmation of persistence should check the result of `CHECKPOINT` or `close`.
 
 ## 02.6 Checkpoint and WAL
 

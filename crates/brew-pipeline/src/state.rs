@@ -31,6 +31,13 @@ impl OperatorState {
         Self { inner: Box::new(state), resuming: false }
     }
 
+    /// Inspect the worker's current position without consuming a blocked delivery.
+    pub(crate) fn downcast_ref<T: Send + 'static>(&self) -> Result<&T> {
+        self.inner.downcast_ref::<T>().ok_or_else(|| {
+            Error::internal("operator was handed local state belonging to another operator")
+        })
+    }
+
     /// Borrow it back as what it was.
     ///
     /// # Errors
@@ -72,6 +79,12 @@ impl fmt::Debug for OperatorState {
 /// [`GlobalSourceState::morsel`] has to be internally synchronised and has to be cheap, because it is called
 /// once per unit of work by every thread and a lock held across a read would serialise the scan.
 pub trait GlobalSourceState: Send + Sync + fmt::Debug {
+    /// Morsels are assigned consecutive indices from zero, in order, and reads
+    /// can safely run ahead. A failed worker may wait for every lower index.
+    fn ordered_morsels(&self) -> bool {
+        false
+    }
+
     /// A unit of work, or `None` when there is no more.
     ///
     /// Called concurrently from every thread running this pipeline.
@@ -148,6 +161,12 @@ pub trait GlobalSourceState: Send + Sync + fmt::Debug {
 
 /// Shared execution state used by the driver to invoke a physical streaming operator.
 pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
+    /// May run ahead as the only stream if errors follow the morsel order.
+    /// The operator must deliver its own prefix and have no observable effects.
+    fn parallel_with_ordered_errors(&self) -> bool {
+        false
+    }
+
     /// Fresh local state for one instance.
     fn local_state(&self) -> OperatorState;
 
@@ -189,12 +208,24 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
 
 /// Shared execution state used by the driver to invoke a physical sink.
 pub trait GlobalSinkState: Send + Sync + fmt::Debug {
+    /// The bounded streaming root that can order failures along with rows.
+    fn ordered_root(&self) -> Option<&crate::RootSink> {
+        None
+    }
+
+    /// Wake pending deliveries after a driver error. See [`crate::Sink::abort`].
+    fn abort_state(&self, error: &Error);
+
     /// Wait for a blocked sink. See [`crate::Sink::wait_ready`].
     ///
     /// # Errors
     /// Propagates cancellation or a missing wake-up mechanism.
-    fn wait_ready_state(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel)
-    -> Result<()>;
+    fn wait_ready_state(
+        &self,
+        blocked: crate::Blocked,
+        local: &OperatorState,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()>;
 
     /// Fresh local state for one instance.
     fn local_state(&self) -> OperatorState;

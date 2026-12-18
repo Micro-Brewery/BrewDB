@@ -9,6 +9,8 @@ pub(crate) mod layout;
 pub(crate) mod literals;
 pub(crate) mod order;
 pub(crate) mod parallel;
+pub(crate) mod partition;
+pub(crate) mod reserved_vec;
 pub(crate) mod rows;
 pub(crate) mod ties;
 use crate::OperatorStates;

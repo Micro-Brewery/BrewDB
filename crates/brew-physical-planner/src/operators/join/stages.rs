@@ -1,15 +1,16 @@
 //! Bind build and probe phases, preserving the semantic input order after a build-side swap.
 use super::{
+    JoinDependencies,
     probe::{Broadcast, Gathered, JoinSink, Marking, Padding, Probe},
     sideways::{Exact, Keyed, Sideways},
 };
 use crate::operators::Buffered;
 use crate::operators::common::gather::Keep;
-use crate::{OperatorStates, PrepareContext};
+use crate::{InputOrder, OperatorStates, PrepareContext};
 use brew_common::{Error, Memory, Result, Value, metrics::Counters};
 use brew_expr::BoundSchema;
 use brew_logical_planner::{
-    self as logical, BuildSide, ColumnBinding, ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
+    self as logical, ColumnBinding, ConstantExpr, ExprRef, JoinKind, NodeRef, Plan,
 };
 use brew_pipeline::GlobalSinkState;
 use std::sync::Arc;
@@ -30,8 +31,6 @@ pub struct JoinFilters<'s, 'q> {
     pub physical: &'s crate::PhysicalPlan,
     /// Filters already attached to operators below this join.
     pub below: &'s [Arc<Sideways<'q>>],
-    /// Retain all columns when consumers no longer match the logical plan.
-    pub preserve_columns: bool,
     /// Storage-specific exact lookup, when available.
     pub exact: &'s dyn Fn(ExprRef, ColumnBinding) -> Option<Exact>,
 }
@@ -52,7 +51,8 @@ impl crate::Join {
         JoinBuild { sink: Arc::new(sink), filter, chunks }
     }
 
-    /// Select the probe kernel and bind runtime filters after the lower stages have been prepared.
+    /// Bind the selected probe and runtime filters after preparing the lower stages.
+    /// Plans without a preselected probe choose their kernel here.
     ///
     /// # Errors
     /// Rejects incompatible build sides or missing bindings.
@@ -61,6 +61,7 @@ impl crate::Join {
         ctx: &PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
         built: JoinBuild<'q>,
+        dependencies: JoinDependencies,
         filters: JoinFilters<'_, 'q>,
         watch: impl Fn(&str) -> Arc<Counters>,
     ) -> Result<(OperatorStates<'q>, BoundSchema, Arc<Counters>)> {
@@ -68,15 +69,15 @@ impl crate::Join {
         let reference = ctx.logical;
         let memory = resources.memory;
         let below = filters.below;
-        let swapped = self.build == BuildSide::Left;
+        let [build_port, probe_port] = InputOrder::BuildProbe(self.build).ports();
+        let swapped = build_port == 0;
         let kind = self.kind;
         let conditions = &self.exprs;
-        let held_schema = ctx.input(usize::from(!swapped))?;
-        let driving = ctx.input(usize::from(swapped))?;
-        let [left_logical, right_logical] =
-            self.inputs.map(|i| filters.physical.operators()[i].logical_output());
-        let parent = if swapped { left_logical } else { right_logical };
-        let marker = mark_binding(plan, right_logical, kind);
+        let held_schema = ctx.input(build_port)?;
+        let driving = ctx.input(probe_port)?;
+        let logical_inputs = self.inputs.map(|i| filters.physical.operators()[i].logical_output());
+        let parent = logical_inputs[build_port];
+        let marker = mark_binding(plan, logical_inputs[1], kind);
         let sideways = built.filter;
         let gathered = built.chunks;
         let marking = swapped && matches!(kind, JoinKind::Semi | JoinKind::Anti);
@@ -92,8 +93,9 @@ impl crate::Join {
         };
         let side = Gathered { schema: held_schema, chunks: gathered, marker, swapped };
         let zone = ctx.session.session_time_zone();
+        let preserve_columns = dependencies.preserve_columns();
         let read_above = || {
-            if filters.preserve_columns {
+            if preserve_columns {
                 return None;
             }
             brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent)
@@ -101,7 +103,7 @@ impl crate::Join {
         let beneath = |binding| {
             crate::operators::top_n::cutoff::driving_column(
                 filters.physical,
-                self.inputs[usize::from(swapped)],
+                self.inputs[probe_port],
                 binding,
                 |expr| Some(plan.expr_as::<logical::ColumnExpr>(expr)?.binding),
             )
@@ -158,9 +160,30 @@ impl crate::Join {
             let counters = watch("Broadcast");
             return Ok((OperatorStates::stream(Arc::new(broadcast)), schema, counters));
         }
-        if let Some(probe) =
+        let probe = if let Some(selected) = dependencies.probe {
+            // Inputs uniquely identify the consumer inside a single-consumer plan.
+            if filters.physical.operator(selected.node)?.node.inputs() != self.inputs {
+                return Err(Error::internal("probe belongs to a different physical join"));
+            }
+            selected
+                .keys
+                .map(|keys| {
+                    Probe::with_equalities(
+                        plan,
+                        driving,
+                        &side,
+                        kind,
+                        keys,
+                        resources.cancel,
+                        memory,
+                    )
+                    .ok_or_else(|| Error::internal("planned hash probe changed during binding"))
+                })
+                .transpose()?
+        } else {
             Probe::new(plan, driving, &side, kind, conditions, resources.cancel, memory)
-        {
+        };
+        if let Some(probe) = probe {
             let probe = probe.in_session(ctx.session).with_sideways(Arc::clone(&sideways));
             arm(probe.sideways());
             let narrowing = probe

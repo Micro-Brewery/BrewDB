@@ -76,25 +76,48 @@ mod tests {
         let expected = Some(vec![Value::Integer(10), Value::Integer(30)]);
         assert_eq!(
             statistics
-                .summary_for_scan(&clone.operators()[0], || panic!("repeated probe"))
+                .summary_for_scan(clone.input_id(clone.root_id(), 0).unwrap(), || panic!(
+                    "repeated probe"
+                ))
                 .unwrap(),
             expected
         );
         assert_eq!(
-            statistics.summary_for_scan(&rewritten.operators()[0], || Ok(None)).unwrap(),
+            statistics
+                .summary_for_scan(rewritten.input_id(rewritten.root_id(), 0).unwrap(), || Ok(None))
+                .unwrap(),
             None
         );
-        assert!(statistics.take(rewritten.root()).is_none());
-        assert!(statistics.take(clone.root()).unwrap().1.is_some());
-        assert!(statistics.take(physical.root()).is_none());
+        // A different plan can hold exactly the same operator Arcs and origins.
+        let separate =
+            brew_physical_planner::PhysicalPlan::new(physical.operators().to_vec(), &plan).unwrap();
+        assert!(statistics.take(separate.root_id()).is_none());
+        assert!(
+            statistics
+                .summary_for_scan(separate.input_id(separate.root_id(), 0).unwrap(), || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            separate.resolve_aggregate(&plan, &resolver, &session, physical.root_id()).is_err()
+        );
+        assert!(statistics.take(rewritten.root_id()).is_none());
+        assert!(statistics.take(clone.root_id()).unwrap().1.is_some());
+        assert!(statistics.take(physical.root_id()).is_none());
 
         let driver = scan_driver(&plan, &resolver).with_physical_plan(&rewritten);
         let scan = &rewritten.operators()[0];
         assert!(driver.summarized_for_scan(scan).unwrap().is_none());
         let mut miss = rewritten.aggregate_statistics(&plan, &resolver, &session).unwrap();
         assert!(!miss.is_exact());
-        assert!(miss.summary_for_scan(scan, || panic!("repeated miss")).unwrap().is_none());
-        assert!(miss.take(rewritten.root()).unwrap().1.is_none());
+        assert!(
+            miss.summary_for_scan(rewritten.input_id(rewritten.root_id(), 0).unwrap(), || panic!(
+                "repeated miss"
+            ))
+            .unwrap()
+            .is_none()
+        );
+        assert!(miss.take(rewritten.root_id()).unwrap().1.is_none());
     }
 
     #[test]
@@ -113,10 +136,38 @@ mod tests {
         let scan = &physical.operators()[0];
         let expected = Some(vec![Value::BigInt(3)]);
         assert_eq!(
-            statistics.summary_for_scan(scan, || panic!("unexpected miss")).unwrap(),
+            statistics
+                .summary_for_scan(physical.input_id(physical.root_id(), 0).unwrap(), || panic!(
+                    "unexpected miss"
+                ))
+                .unwrap(),
             expected
         );
         assert_eq!(driver.summarized_for_scan(scan).unwrap(), expected);
+    }
+
+    #[test]
+    fn ambiguous_scan_origin_cannot_supply_a_cutoff_or_row_count() {
+        let store = sample_store();
+        let resolver = TestCatalog(&store);
+        let plan = Plan::parse(concat!(
+            "SetOp UNION ALL #2\n",
+            "  TopN 1 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
+            "    TableScan memory.main.items AS items #0 [id::INTEGER,label::VARCHAR]\n",
+            "  TableScan memory.main.items AS items #1 [id::INTEGER,label::VARCHAR]"
+        ))
+        .unwrap();
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root()).unwrap();
+        let driver = scan_driver(&plan, &resolver).with_physical_plan(&physical);
+        let origin = physical.operators()[0].logical;
+        assert_eq!(driver.scan_rows(origin), Some(3));
+        assert!(driver.top_cutoff_for_scan(origin).is_some());
+        let mut operators = physical.operators().to_vec();
+        operators[2] = operators[0].clone();
+        let repeated = brew_physical_planner::PhysicalPlan::new(operators, &plan).unwrap();
+        let driver = scan_driver(&plan, &resolver).with_physical_plan(&repeated);
+        assert_eq!(driver.scan_rows(origin), None);
+        assert!(driver.top_cutoff_for_scan(origin).is_none());
     }
 
     #[test]

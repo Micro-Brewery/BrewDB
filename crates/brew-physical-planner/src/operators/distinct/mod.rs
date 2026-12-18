@@ -72,9 +72,13 @@ impl PhysicalOperator for Distinct {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if child.output() != &self.output {
+        if child.output() != &self.output
+            || self.provided != child.node.properties()
+            || self.exprs.len() != self.on.len as usize
+        {
             return Err(Error::internal("physical Distinct schema disagrees with its input"));
         }
+        context.expressions.bind(&self.exprs, child.output())?;
         Ok(())
     }
 
@@ -95,13 +99,14 @@ impl PhysicalOperator for Distinct {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Distinct expression rewrite changed arity"));
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

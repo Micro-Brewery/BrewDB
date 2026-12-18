@@ -276,6 +276,19 @@ impl<'a, 'q> PhysicalScanDriver<'a, 'q> {
     }
 }
 
+// These legacy callbacks receive only a logical origin. They cannot pick
+// one occurrence when a plan expands that origin into multiple scans.
+fn unique_scan(physical: &crate::PhysicalPlan, logical: NodeRef) -> Option<(usize, &TableScan)> {
+    let mut scans = physical.operators().iter().enumerate().filter_map(|(at, op)| {
+        if op.logical != logical {
+            return None;
+        }
+        Some((at, op.node.downcast_ref::<TableScan>()?))
+    });
+    let scan = scans.next()?;
+    scans.next().is_none().then_some(scan)
+}
+
 impl ScanDriver for PhysicalScanDriver<'_, '_> {
     fn walks_siblings(&self) -> bool {
         self.physical.map_or_else(
@@ -311,12 +324,7 @@ impl ScanDriver for PhysicalScanDriver<'_, '_> {
 
     fn scan_rows(&self, scan_node: NodeRef) -> Option<usize> {
         if let Some(physical) = self.physical {
-            let scan = physical
-                .operators()
-                .iter()
-                .find(|op| op.logical == scan_node)?
-                .node
-                .downcast_ref::<TableScan>()?;
+            let (_, scan) = unique_scan(physical, scan_node)?;
             let table = scan.catalog_source()?;
             let storage =
                 self.resolver.resolve_table(&table.catalog, &table.schema, &table.table).ok()?;
@@ -341,9 +349,7 @@ impl ScanDriver for PhysicalScanDriver<'_, '_> {
     fn top_cutoff_for_scan(&self, scan_node: NodeRef) -> Option<Box<dyn TopCutoff>> {
         if let Some(physical) = self.physical {
             let nodes = physical.operators();
-            let mut at = nodes.iter().position(|op| {
-                op.logical == scan_node && op.node.downcast_ref::<TableScan>().is_some()
-            })?;
+            let (mut at, _) = unique_scan(physical, scan_node)?;
             // Only a pipeline of filters and projections preserves the direct
             // feedback edge from a compiled TopN to its source.
             for (i, op) in nodes.iter().enumerate().skip(at + 1) {

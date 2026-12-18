@@ -558,7 +558,7 @@ impl Sink for WaitThenStop {
         }
     }
 
-    fn wait_ready(&self, _: Blocked, _: &Cancel) -> brew_common::Result<()> {
+    fn wait_ready(&self, _: Blocked, _: &(), _: &Cancel) -> brew_common::Result<()> {
         assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 1);
         Ok(())
     }

@@ -7766,34 +7766,32 @@ fn a_sort_is_a_pipeline_that_the_one_above_it_waits_for() {
 }
 
 #[test]
-fn a_join_is_three_pipelines_in_the_order_they_have_to_run() {
+fn a_streaming_hash_probe_shares_the_root_pipeline_and_waits_for_the_build() {
     let db = database();
     let result = db.query("SELECT t.x FROM t JOIN t AS u ON t.x = u.x").unwrap();
     let metrics = result.metrics().expect("a query that ran has metrics");
-    assert_eq!(metrics.pipelines.len(), 3, "one to gather the build side, one to probe, one above");
+    assert_eq!(metrics.pipelines.len(), 2);
+    let project = operator(metrics, "Project");
     let gather = operator(metrics, "Gather");
     let probe = operator(metrics, "Probe");
-    assert_eq!(
-        metrics.pipelines[0].depends_on,
-        vec![probe.pipeline],
-        "the root waits for the probe"
-    );
-    assert_eq!(
-        metrics.pipelines[usize::try_from(probe.pipeline).unwrap()].depends_on,
-        vec![gather.pipeline],
-        "the probe waits for the side that is gathered first"
-    );
-    assert_eq!(gather.rows_in, 4, "the whole right side was gathered");
-    // The driving side is not gathered, which is the whole of what the streaming probe bought.
-    // Three pipelines either way, and the difference is that the third one now has the scan in it
-    // rather than waiting for one to finish before this one starts on its rows.
-    let driving = metrics
-        .operators
-        .iter()
-        .filter(|operator| operator.kind == "Scan")
-        .find(|scan| scan.pipeline == probe.pipeline)
-        .expect("the driving scan is in the probe's own pipeline");
-    assert_eq!(driving.rows_out, 4, "every driving row went straight into the probe");
+    let root = &metrics.pipelines[0];
+    let build = &metrics.pipelines[1];
+    assert_eq!(root.depends_on, vec![build.id]);
+    assert!(build.depends_on.is_empty());
+    assert_eq!((project.pipeline, probe.pipeline), (root.id, root.id));
+    assert_eq!(gather.pipeline, build.id);
+    assert_eq!(probe.parent, Some(project.id));
+    assert_eq!(gather.parent, Some(probe.id));
+    for parent in [gather, probe] {
+        let scan = metrics
+            .operators
+            .iter()
+            .find(|scan| scan.kind == "Scan" && scan.parent == Some(parent.id))
+            .expect("each side scans its own input");
+        assert_eq!(scan.pipeline, parent.pipeline);
+        assert_eq!((scan.rows_out, parent.rows_in), (4, 4));
+    }
+    assert_eq!((probe.rows_out, project.rows_in), (6, 6));
 }
 
 /// The name in the profile says which of the two operators answered, because they cost very

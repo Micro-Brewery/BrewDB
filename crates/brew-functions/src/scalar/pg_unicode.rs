@@ -16,7 +16,8 @@ mod table;
 
 use std::cmp::Ordering;
 
-use brew_common::{Error, Result, SqlState, Value};
+use brew_common::{Error, LogicalType, Result, SqlState, Value};
+use brew_vector::{Data, StringColumn, Validity, Vector};
 
 pub use ctype::ctype;
 use table::{
@@ -68,26 +69,68 @@ impl Casing {
     }
 }
 
-/// The value of the C function `src` over `args`, or `None` for another function.
-pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
-    let kind = match src {
-        "lower" => Kind::Lower,
-        "initcap" => Kind::Title,
-        "upper" => Kind::Upper,
-        "casefold" => Kind::Fold,
-        _ => return Ok(None),
-    };
-    let [Value::Varchar(text), Value::BigInt(collation)] = args else { return Ok(None) };
-    Ok(Some(Value::Varchar(convert(text, kind, Casing::of(*collation)?))))
+fn kind_of(src: &str) -> Option<Kind> {
+    match src {
+        "lower" => Some(Kind::Lower),
+        "initcap" => Some(Kind::Title),
+        "upper" => Some(Kind::Upper),
+        "casefold" => Some(Kind::Fold),
+        _ => None,
+    }
 }
 
-/// The text in the case `kind` by the case mapping `casing`.
-fn convert(text: &str, kind: Kind, casing: Casing) -> String {
+/// The value of the C function `src` over `args`, or `None` for another function.
+pub fn call(src: &str, args: &[Value]) -> Result<Option<Value>> {
+    let Some(kind) = kind_of(src) else { return Ok(None) };
+    let [Value::Varchar(text), Value::BigInt(collation)] = args else { return Ok(None) };
+    let mut out = String::new();
+    convert(text, kind, Casing::of(*collation)?, &mut out);
+    Ok(Some(Value::Varchar(out)))
+}
+
+/// Borrow each input and reuse one conversion buffer for a batch with a fixed collation.
+pub(super) fn evaluate(src: &str, args: &[&Vector], rows: usize) -> Result<Option<Vector>> {
+    let Some(kind) = kind_of(src) else { return Ok(None) };
+    let [text, collation] = args else { return Ok(None) };
+    if text.logical_type() != &LogicalType::Varchar
+        || collation.len() < rows
+        || !collation.never_null()
+    {
+        return Ok(None);
+    }
+    let Some(Value::BigInt(oid)) = collation.constant_value() else { return Ok(None) };
+    // Leave an unsupported collation to the strict scalar call. It reports an error
+    // only when the first non-null input reaches the function.
+    let Ok(casing) = Casing::of(*oid) else { return Ok(None) };
+    let mut out = StringColumn::with_capacity(rows);
+    let mut validity = Validity::AllValid;
+    let mut buffer = String::new();
+    for row in 0..rows {
+        if let Some(input) =
+            text.try_bytes_at(row)?.and_then(|bytes| std::str::from_utf8(bytes).ok())
+        {
+            convert(input, kind, casing, &mut buffer);
+            out.push(&buffer);
+        } else if text.is_null_at(row) {
+            validity = validity.with_null(row, rows);
+            out.push("");
+        } else {
+            // A non-null value may need decoding, even behind a dictionary.
+            // Preserve try_value_at's handling of compressed and invalid text.
+            return Ok(None);
+        }
+    }
+    crate::common::batch::finish(&LogicalType::Varchar, Data::Varlen(out), validity.normalize(rows))
+}
+
+/// Replace `out` with the text in the case `kind` by the case mapping `casing`.
+fn convert(text: &str, kind: Kind, casing: Casing, out: &mut String) {
+    out.clear();
+    out.reserve(text.len());
     if casing == Casing::Ascii || text.is_ascii() {
-        return ascii(text, kind);
+        return ascii(text, kind, out);
     }
     let full = casing == Casing::Full;
-    let mut out = String::with_capacity(text.len());
     let mut previous = None;
     for (at, c) in text.char_indices() {
         let code = u32::from(c);
@@ -119,28 +162,31 @@ fn convert(text: &str, kind: Kind, casing: Casing) -> String {
             out.push(char::from_u32(map[kind as usize]).unwrap_or(c));
         }
     }
-    out
 }
 
 /// The text in the case `kind` with only the ASCII letters mapped, as `asc_tolower`,
 /// `asc_toupper` and `asc_initcap` map them. A text of ASCII has the same case in every
 /// collation.
-fn ascii(text: &str, kind: Kind) -> String {
+fn ascii(text: &str, kind: Kind, out: &mut String) {
     match kind {
-        Kind::Lower | Kind::Fold => text.to_ascii_lowercase(),
-        Kind::Upper => text.to_ascii_uppercase(),
+        Kind::Lower | Kind::Fold => {
+            out.push_str(text);
+            out.make_ascii_lowercase();
+        }
+        Kind::Upper => {
+            out.push_str(text);
+            out.make_ascii_uppercase();
+        }
         Kind::Title => {
             let mut after_alnum = false;
-            text.chars()
-                .map(|c| {
-                    let c = match after_alnum {
-                        true => c.to_ascii_lowercase(),
-                        false => c.to_ascii_uppercase(),
-                    };
-                    after_alnum = c.is_ascii_alphanumeric();
-                    c
-                })
-                .collect()
+            out.extend(text.chars().map(|c| {
+                let c = match after_alnum {
+                    true => c.to_ascii_lowercase(),
+                    false => c.to_ascii_uppercase(),
+                };
+                after_alnum = c.is_ascii_alphanumeric();
+                c
+            }));
         }
     }
 }
@@ -248,6 +294,47 @@ mod tests {
         let args = [Value::Varchar("a".into()), Value::BigInt(963)];
         let error = call("upper", &args).unwrap_err();
         assert_eq!(error.sqlstate(), Some(SqlState::FEATURE_NOT_SUPPORTED));
+    }
+
+    #[test]
+    fn case_vectors_match_scalar_calls_across_collations_and_dictionary_nulls() {
+        let values = [
+            Value::Null,
+            Value::Varchar("中文 Straße ΑΣ ǆa ßa".into()),
+            Value::Varchar("".into()),
+            Value::Varchar("aB".into()),
+        ];
+        let flat = Vector::from_values(LogicalType::Varchar, &values).unwrap();
+        let text = Vector::dictionary(vec![1, 0, 2, 3, 1, 3], flat).unwrap();
+        for name in ["C", "pg_c_utf8", "pg_unicode_fast"] {
+            let oid = Value::BigInt(i64::from(brew_pgtypes::collation(name).unwrap().oid));
+            let collation = Vector::constant(LogicalType::BigInt, oid, text.len());
+            for &src in SOURCES {
+                let result = evaluate(src, &[&text, &collation], text.len()).unwrap().unwrap();
+                for (row, input) in text.iter().enumerate() {
+                    let expected = match input {
+                        Value::Null => Value::Null,
+                        Value::Varchar(s) => Value::Varchar(case(src, &s, name)),
+                        other => panic!("{other:?}"),
+                    };
+                    assert_eq!(result.value_at(row), expected, "{name} {src} row {row}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compressed_text_uses_the_scalar_decoder() {
+        let table = brew_vector::fsst::SymbolTable::empty();
+        let mut codes = Vec::new();
+        table.compress(b"abc", &mut codes);
+        let spans = vec![(0, u32::try_from(codes.len()).unwrap())];
+        let values =
+            Vector::coded(LogicalType::Varchar, codes.into(), spans, table.into()).unwrap();
+        let text = Vector::dictionary(vec![0, 0], values).unwrap();
+        let collation = Vector::constant(LogicalType::BigInt, Value::BigInt(950), 2);
+        assert!(evaluate("upper", &[&text, &collation], 2).unwrap().is_none());
+        assert_eq!(text.try_value_at(0).unwrap(), Value::Varchar("abc".into()));
     }
 
     #[test]

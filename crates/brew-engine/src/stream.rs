@@ -168,6 +168,11 @@ mod execution_tests {
     fn connection() -> (Database, Connection) {
         let db = Database::new();
         db.execute("CREATE TABLE stream_scope AS SELECT i FROM range(60000) r(i)").expect("table");
+        let on = postgres(&db);
+        (db, on)
+    }
+
+    fn postgres(db: &Database) -> Connection {
         let on = db.connect();
         on.set_postgres(Arc::new(Postgres {
             advisory: Arc::default(),
@@ -177,7 +182,252 @@ mod execution_tests {
             backend: -93403,
             database: 1,
         }));
+        on
+    }
+
+    fn projection_database() -> Database {
+        Database::with_config(crate::Config::new().with_threads(4).unwrap().with_yielding(false))
+    }
+
+    fn projection_connection() -> (Database, Connection) {
+        let db = projection_database();
+        let on = postgres(&db);
+        on.execute("CREATE TABLE big AS SELECT i, 'row ' || i AS t FROM range(0, 200000) r(i)")
+            .unwrap();
         (db, on)
+    }
+
+    struct Prefix {
+        next: Rc<Cell<i64>>,
+        check_length: bool,
+    }
+    impl RowSink for Prefix {
+        fn start(&mut self, _: &[String], _: &[LogicalType], _: &[Option<Origin>]) -> Result<()> {
+            Ok(())
+        }
+        fn rows(&mut self, chunk: Chunk) -> Result<()> {
+            for row in 0..chunk.len() {
+                let i = self.next.get();
+                assert_eq!(chunk.value_at(row, 0), brew_common::Value::BigInt(i));
+                if self.check_length {
+                    assert_eq!(chunk.value_at(row, 1), brew_common::Value::Integer(5));
+                }
+                self.next.set(i + 1);
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn postgres_streams_prepared_projections_in_parallel() {
+        let (_db, on) = projection_connection();
+        let heavy = "SELECT i, length(regexp_replace(t, '[0-9]+', 'x')) FROM big";
+        let instances = |sql: &str| {
+            let count = Rc::new(Cell::new(0));
+            let sink = Prefix { next: count.clone(), check_length: sql == heavy };
+            let result = streaming(sql, Box::new(sink), || on.query(sql)).unwrap();
+            assert!(result.streamed());
+            assert_eq!(count.get(), 200000);
+            let pipelines = &result.metrics().unwrap().pipelines;
+            assert_eq!(pipelines.len(), 1);
+            pipelines[0].instances
+        };
+        assert!(instances(heavy) > 1);
+        assert!(instances("SELECT i, length(upper(t)) FROM big") > 1);
+        assert!(instances("SELECT i, abs(i) FROM big") > 1);
+        assert!(instances("SELECT i, cast(i as integer) FROM big") > 1);
+        assert_eq!(instances("SELECT i, cast(i as double precision)::integer FROM big"), 1);
+        assert_eq!(instances("SELECT i, abs(i), random() FROM big"), 1);
+        assert_eq!(instances("SELECT i, length(regexp_replace(t, '[0-9]+', t)) FROM big"), 1);
+        assert_eq!(
+            instances("SELECT i, length(regexp_replace(t, '[0-9]+', 'x')), random() FROM big"),
+            1
+        );
+        assert_eq!(instances("SELECT i, 10 / (i - 200010) FROM big"), 1);
+        let sql = "SELECT i, 10 / (i - 199990) FROM big";
+        let count = Rc::new(Cell::new(0));
+        let sink = Prefix { next: count.clone(), check_length: false };
+        let error = streaming(sql, Box::new(sink), || on.query(sql)).unwrap_err();
+        assert_eq!(error.sqlstate(), Some(brew_common::SqlState::DIVISION_BY_ZERO));
+        assert_eq!(count.get(), 199990);
+    }
+
+    #[test]
+    fn postgres_parallel_projection_checks_nullable_text_and_integer_boundaries() {
+        use brew_common::Value::{BigInt, Integer, Null, SmallInt, Varchar};
+
+        struct Check(Rc<Cell<i64>>);
+        impl RowSink for Check {
+            fn start(
+                &mut self,
+                _: &[String],
+                _: &[LogicalType],
+                _: &[Option<Origin>],
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            fn rows(&mut self, chunk: Chunk) -> Result<()> {
+                for row in 0..chunk.len() {
+                    let i = self.0.get();
+                    assert_eq!(chunk.value_at(row, 0), BigInt(i));
+                    if i % 3 == 0 {
+                        for column in 1..=7 {
+                            assert_eq!(chunk.value_at(row, column), Null);
+                        }
+                    } else {
+                        let x = if i % 3 == 1 { i32::MIN } else { i32::MAX };
+                        let y = if i % 3 == 1 { i16::MIN } else { i16::MAX };
+                        assert_eq!(chunk.value_at(row, 1), Varchar("中文AB".into()));
+                        assert_eq!(chunk.value_at(row, 2), Integer(4));
+                        assert_eq!(chunk.value_at(row, 3), BigInt(i64::from(x).abs()));
+                        assert_eq!(chunk.value_at(row, 4), Integer(x));
+                        assert_eq!(chunk.value_at(row, 5), SmallInt(y));
+                        assert_eq!(chunk.value_at(row, 6), Integer(i32::from(y).abs()));
+                        assert_eq!(chunk.value_at(row, 7), SmallInt(32767));
+                    }
+                    self.0.set(i + 1);
+                }
+                Ok(())
+            }
+        }
+
+        let db = projection_database();
+        db.execute(
+            "CREATE TABLE limits AS SELECT i,
+                CASE WHEN i % 3 <> 0 THEN '中文ab' END AS t,
+                CAST(CASE i % 3 WHEN 1 THEN -2147483648 WHEN 2 THEN 2147483647 END AS BIGINT) AS x,
+                CAST(CASE i % 3 WHEN 1 THEN -32768 WHEN 2 THEN 32767 END AS INTEGER) AS y,
+                CAST(CASE WHEN i % 3 <> 0 THEN -32767 END AS BIGINT) AS z
+             FROM range(200000) r(i)",
+        )
+        .unwrap();
+        let on = postgres(&db);
+        let sql = "SELECT i, upper(t), length(upper(t)), abs(x), x::integer,
+                          y::smallint, abs(y), abs(z::smallint) FROM limits";
+        let count = Rc::new(Cell::new(0));
+        let result = streaming(sql, Box::new(Check(count.clone())), || on.query(sql)).unwrap();
+        assert!(result.streamed());
+        assert_eq!(count.get(), 200000);
+        assert!(result.metrics().unwrap().pipelines[0].instances > 1);
+    }
+
+    #[test]
+    fn postgres_parallel_projection_returns_the_first_integer_overflow() {
+        let db = projection_database();
+        db.execute(
+            "CREATE TABLE failures AS SELECT i,
+                CASE WHEN i = 32785 THEN CAST('-9223372036854775808' AS BIGINT) ELSE -i END AS x,
+                CASE WHEN i = 32786 THEN 2147483648 ELSE i END AS y,
+                CASE WHEN i = 170000 THEN -2147483649 ELSE i END AS z
+             FROM range(200000) r(i)",
+        )
+        .unwrap();
+        let on = postgres(&db);
+        // The first expression fails in a later morsel. Within the failing
+        // batch the second expression fails one row *after* the third.
+        for (projection, rows, message) in [
+            ("z::integer, y::integer, abs(x)", 32785, "bigint out of range"),
+            ("z::integer, y::integer", 32786, "integer out of range"),
+            ("z::integer", 170000, "integer out of range"),
+        ] {
+            let sql = format!("SELECT i, {projection} FROM failures");
+            let count = Rc::new(Cell::new(0));
+            let sink = Prefix { next: count.clone(), check_length: false };
+            let error = streaming(&sql, Box::new(sink), || on.query(&sql)).unwrap_err();
+            assert_eq!(error.sqlstate(), Some(brew_common::SqlState::NUMERIC_VALUE_OUT_OF_RANGE));
+            assert_eq!(error.message(), message);
+            assert_eq!(count.get(), rows);
+            assert_eq!(db.memory().used(), 0);
+        }
+    }
+
+    #[test]
+    fn postgres_parallel_projection_releases_queued_rows_on_interrupt() {
+        struct Interrupt(Connection, Rc<Cell<usize>>);
+        impl RowSink for Interrupt {
+            fn start(
+                &mut self,
+                _: &[String],
+                _: &[LogicalType],
+                _: &[Option<Origin>],
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn rows(&mut self, chunk: Chunk) -> Result<()> {
+                assert!(!chunk.is_empty());
+                assert_eq!(self.1.replace(chunk.len()), 0);
+                self.0.interrupt();
+                Ok(())
+            }
+        }
+
+        let (db, on) = projection_connection();
+        let sql = "SELECT i, length(upper(t)), abs(i), i::integer FROM big";
+        let seen = Rc::new(Cell::new(0));
+        let sink = Interrupt(on.clone(), seen.clone());
+        let error = streaming(sql, Box::new(sink), || on.query(sql)).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::Interrupt);
+        assert!(seen.get() > 0);
+        assert_eq!(db.memory().used(), 0);
+        assert_eq!(on.query("SELECT 42").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn postgres_parallel_projection_keeps_the_first_rows_and_first_error() {
+        use brew_common::{Error, LogicalType::BigInt, Value};
+        use brew_expr::function::{FunctionDescriptor, ScalarFunction, ScalarFunctionArgs};
+        use brew_vector::Vector;
+        use std::sync::{Condvar, Mutex};
+
+        // Make the first chunk wait for another instance to evaluate a later
+        // chunk. Prefix recovery may evaluate both chunks more than once.
+        #[derive(Debug, Default)]
+        struct Fail(Mutex<bool>, Condvar);
+        impl ScalarFunction for Fail {
+            fn supports_read_ahead(&self, _: &[&LogicalType], _: &LogicalType) -> bool {
+                true
+            }
+            fn evaluate(&self, call: ScalarFunctionArgs<'_>) -> Result<Vector> {
+                let input = call.arguments[0];
+                for row in 0..call.rows {
+                    match input.try_value_at(row)? {
+                        Value::BigInt(17) => {
+                            let ready = self
+                                .1
+                                .wait_timeout_while(
+                                    self.0.lock().unwrap(),
+                                    std::time::Duration::from_secs(10),
+                                    |ready| !*ready,
+                                )
+                                .unwrap();
+                            assert!(*ready.0, "no second worker");
+                            return Err(Error::invalid_input("first error"));
+                        }
+                        Value::BigInt(i) if i > 17 => {
+                            *self.0.lock().unwrap() = true;
+                            self.1.notify_all();
+                            return Err(Error::invalid_input("later error"));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(input.clone())
+            }
+        }
+        let (db, on) = projection_connection();
+        db.register_scalar(
+            FunctionDescriptor::scalar("fail_row", vec![BigInt], BigInt),
+            Arc::new(Fail::default()),
+        )
+        .unwrap();
+        let sql = "SELECT i, length(regexp_replace(t, '[0-9]+', 'x')), abs(i::integer),
+                          length(upper(t)), fail_row(i) FROM big";
+        let count = Rc::new(Cell::new(0));
+        let sink = Prefix { next: count.clone(), check_length: true };
+        let error = streaming(sql, Box::new(sink), || on.query(sql)).unwrap_err();
+        assert_eq!(error.message(), "first error");
+        assert_eq!(count.get(), 17);
     }
 
     #[test]

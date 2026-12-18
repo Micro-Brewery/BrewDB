@@ -166,12 +166,35 @@ impl PhysicalOperator for LateralFunction {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
-        if self.output.width() != child.output().width() + self.columns.len as usize {
+        let width = self.columns.len.checked_sub(u32::from(self.ordinality));
+        let valid = match self.execution {
+            TableExecution::Series(_) => (1..=3).contains(&self.args.len) && width == Some(1),
+            TableExecution::ExpandList => width == Some(self.args.len),
+            TableExecution::JsonWalk { .. } => (1..=2).contains(&self.args.len),
+            _ => false,
+        };
+        if self.provided != child.node.properties()
+            || self.settings.len != self.options.len
+            || !valid
+        {
             return Err(Error::internal(
-                "physical LateralFunction output width disagrees with input+columns",
+                "invalid physical LateralFunction properties or arguments",
             ));
         }
-        Ok(())
+        crate::plan::validation::validate_output(
+            &self.output,
+            child.output(),
+            self.index,
+            self.columns.len as usize,
+        )?;
+        crate::plan::validation::bind_table_arguments(
+            context.expressions,
+            child.output(),
+            &self.exprs,
+            self.args,
+            self.settings,
+            false,
+        )
     }
 
     fn with_new_inputs(
@@ -190,7 +213,7 @@ impl PhysicalOperator for LateralFunction {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal(
@@ -199,6 +222,7 @@ impl PhysicalOperator for LateralFunction {
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

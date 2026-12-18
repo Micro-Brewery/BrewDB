@@ -2,11 +2,18 @@
 
 use crate::{InputBindings, Operator};
 use brew_common::{Error, LogicalType, Result};
-use brew_expr::{BoundSchema, ExprRef};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef};
 use brew_logical_planner::NodeRef;
 
 /// Object-safe expression binding over the original bound expression owner.
 pub trait ExpressionBinder {
+    /// Borrow call operands and original argument lists without copying the expression arena.
+    ///
+    /// # Errors
+    /// If this binder only supports scalar input resolution.
+    fn source(&self) -> Result<&dyn ExprAccess> {
+        Err(Error::not_implemented("this binder cannot inspect expression lists"))
+    }
     /// The existing bound expression's type.
     fn expr_type(&self, expr: ExprRef) -> &LogicalType;
     /// Resolve expression roots against a particular input layout.
@@ -48,6 +55,7 @@ pub struct OperatorContext<'a> {
     /// Binding service backed by the original expression owner.
     pub expressions: &'a dyn ExpressionBinder,
     predecessors: &'a [Operator],
+    rewrite: Option<(&'a [usize], bool)>,
 }
 
 impl<'a> OperatorContext<'a> {
@@ -58,7 +66,24 @@ impl<'a> OperatorContext<'a> {
         expressions: &'a dyn ExpressionBinder,
         predecessors: &'a [Operator],
     ) -> Self {
-        Self { logical, expressions, predecessors }
+        Self { logical, expressions, predecessors, rewrite: None }
+    }
+
+    pub(crate) fn for_rewrite(mut self, inputs: &'a [usize], changed: bool) -> Self {
+        self.rewrite = Some((inputs, changed));
+        self
+    }
+
+    /// Whether a rewrite replaced an input or changed roots or layout below it.
+    /// Operators use this to discard proofs tied to the original input.
+    #[must_use]
+    pub fn inputs_changed(&self, inputs: &[usize]) -> bool {
+        self.rewrite.is_some_and(|(expected, changed)| changed || expected != inputs)
+    }
+
+    /// Outside a rebuild even a position change must invalidate cached proofs.
+    pub(crate) fn replaced_input(&self, previous: usize, input: usize) -> bool {
+        self.rewrite.map_or(previous != input, |_| self.inputs_changed(&[input]))
     }
 
     /// Resolve a preceding physical input.
@@ -77,6 +102,7 @@ impl std::fmt::Debug for OperatorContext<'_> {
         f.debug_struct("OperatorContext")
             .field("logical", &self.logical)
             .field("predecessors", &self.predecessors)
+            .field("rewrite", &self.rewrite)
             .finish_non_exhaustive()
     }
 }
