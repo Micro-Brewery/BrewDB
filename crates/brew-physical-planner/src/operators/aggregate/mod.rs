@@ -1,5 +1,6 @@
 //! Grouped and scalar aggregation.
 mod blocks;
+mod buffer;
 mod group_count;
 mod group_distinct;
 mod group_mixed;
