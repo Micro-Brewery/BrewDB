@@ -37,9 +37,10 @@ use brew_pipeline::Lease;
 use brew_vector::{Chunk, Vector};
 
 use crate::operators::aggregate::pairs::{
-    self, Counted, Grouped, PARTITIONS, Repeat, Run, distinct_pairs, in_parallel, scatter_seeded,
+    self, Counted, Grouped, PARTITIONS, Repeat, Run, in_parallel, scatter_seeded,
 };
 use crate::operators::aggregate::signed::SignedBlock;
+use crate::operators::common::partition::PartitionedRuns;
 use crate::operators::common::rows;
 
 const EMPTY: u32 = u32::MAX;
@@ -55,10 +56,12 @@ const LOCAL_GROUPS: usize = 4_096;
 
 #[derive(Debug)]
 pub(crate) struct Exchange {
-    owners: Vec<Mutex<Table>>,
+    // An aborted owner must reject a late numeric flush from a peer.
+    owners: Vec<Mutex<Result<Table>>>,
     /// The pairs behind the distinct count, partitioned on the pair and not on the group.
-    pairs: Vec<Mutex<Vec<Run>>>,
+    pairs: PartitionedRuns<Run>,
     next_start: AtomicUsize,
+    // Only output chunks outlive finish. Worker scratch dies at combine.
     held: Mutex<Vec<Reservation>>,
 }
 
@@ -150,10 +153,12 @@ pub(crate) struct Local {
     spread: bool,
     partitions: Vec<Partition>,
     pairs: Vec<Run>,
+    // Numeric rows retain their capacity across flushes.
     memory: Reservation,
     /// The group key, the SUM argument, the AVG argument and the distinct argument of one chunk,
     /// read as blocks rather than a row at a time. See [`SignedBlock`].
     blocks: [SignedBlock; 4],
+    scratch: Reservation,
 }
 
 impl Local {
@@ -167,6 +172,7 @@ impl Local {
             pairs: Vec::new(),
             memory: memory.reservation(),
             blocks: Default::default(),
+            scratch: memory.reservation(),
         }
     }
 
@@ -192,7 +198,21 @@ impl Local {
     }
 }
 
+fn active(owner: &mut Result<Table>) -> Result<&mut Table> {
+    owner.as_mut().map_err(|error| error.clone())
+}
+
 impl Exchange {
+    pub(super) fn abort(&self, error: &Error) {
+        let first = self.pairs.abort(error.clone());
+        for owner in &self.owners {
+            let mut owner = owner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if owner.is_ok() {
+                *owner = Err(first.clone());
+            }
+        }
+    }
+
     pub(crate) fn buffer(
         slot: &OnceLock<Self>,
         memory: &Memory,
@@ -201,14 +221,14 @@ impl Exchange {
         local: &mut Local,
     ) -> Result<()> {
         let exchange = slot.get_or_init(|| Self {
-            owners: (0..PARTITIONS).map(|_| Mutex::new(Table::new(memory))).collect(),
-            pairs: (0..PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
+            owners: (0..PARTITIONS).map(|_| Mutex::new(Ok(Table::new(memory)))).collect(),
+            pairs: PartitionedRuns::new(PARTITIONS, Run::len, memory),
             next_start: AtomicUsize::new(0),
             held: Mutex::new(Vec::new()),
         });
         let timing = stage::Timing::start(Stage::Scatter);
         if local.pairs.is_empty() {
-            local.pairs = Run::partitions(memory);
+            local.pairs = Run::partitions(memory, &mut local.scratch)?;
         }
         let shift = pairs::shift();
         // The buffers come out of the instance for the length of the loop, because filling them
@@ -256,7 +276,7 @@ impl Exchange {
     ) -> Result<()> {
         let [group, sum, mean, user] = inputs;
         for (held, column) in blocks.iter_mut().zip(inputs) {
-            held.read(rows, column)?;
+            held.read_reserved(rows, column, &mut local.scratch)?;
         }
         let [held_group, held_sum, held_mean, held_user] = &*blocks;
         let (null_group, null_sum, null_mean, null_user) =
@@ -393,13 +413,14 @@ impl Exchange {
                 continue;
             }
             match self.owners[at].try_lock() {
-                Ok(mut owner) => owner.add_all(&mut local.partitions[at].rows)?,
+                Ok(mut owner) => active(&mut owner)?.add_all(&mut local.partitions[at].rows)?,
                 Err(TryLockError::WouldBlock) => waiting.push(at),
                 Err(TryLockError::Poisoned(problem)) => return Err(poisoned(problem)),
             }
         }
         for at in waiting {
-            self.owners[at].lock().map_err(poisoned)?.add_all(&mut local.partitions[at].rows)?;
+            let mut owner = self.owners[at].lock().map_err(poisoned)?;
+            active(&mut owner)?.add_all(&mut local.partitions[at].rows)?;
         }
         timing.stop(0);
         local.buffered = 0;
@@ -427,6 +448,7 @@ impl Exchange {
                 continue;
             }
             let mut owner = self.owners[at].lock().map_err(poisoned)?;
+            let owner = active(&mut owner)?;
             for slot in slots {
                 owner.fold(table.keys[slot], &table.states[slot])?;
             }
@@ -444,13 +466,7 @@ impl Exchange {
     pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
         self.flush(&mut local)?;
         self.absorb(&mut local.table)?;
-        for (at, run) in local.pairs.into_iter().enumerate() {
-            if !run.is_empty() {
-                self.pairs[at].lock().map_err(poisoned)?.push(run);
-            }
-        }
-        self.held.lock().map_err(poisoned)?.push(local.memory);
-        Ok(())
+        self.pairs.combine(local.pairs)
     }
 
     /// Deduplicates the pairs a partition at a time, then counts them into the group tables.
@@ -465,38 +481,13 @@ impl Exchange {
         bound: usize,
         memory: &Memory,
     ) -> Result<Vec<Chunk>> {
-        let input = self
-            .pairs
-            .iter()
-            .map(|partition| {
-                partition
-                    .lock()
-                    .map(|runs| runs.iter().map(Run::len).sum::<usize>())
-                    .map_err(poisoned)
-            })
-            .sum::<Result<usize>>()?;
-        let degree = pairs::finish_degree(input, PARTITIONS.min(threads.degree()));
-        // How many of the scattered partitions are worth keeping apart, which the scatter itself
-        // could not know. See [`pairs::used`]. The splits below are not the same question: a split
-        // has to be an owner, because the owner is what already holds the group's numeric state.
-        let used = pairs::used(input, degree);
-        let counted = in_parallel(
-            threads,
-            used,
-            degree,
-            "deduplicated the pairs of radix partition",
-            |at| {
-                let mut partition = Vec::new();
-                for from in pairs::merged(at, used) {
-                    let mut held = self.pairs[from].lock().map_err(poisoned)?;
-                    partition.append(&mut held);
-                }
-                distinct_pairs(partition, PARTITIONS, memory)
-            },
-        )?;
+        let partitions = self.pairs.seal()?;
+        let degree = pairs::finish_degree(partitions.records(), PARTITIONS.min(threads.degree()));
+        let counted = pairs::deduplicate(partitions, threads, degree, PARTITIONS, memory)?;
         let outputs =
             in_parallel(threads, PARTITIONS, degree, "finished mixed radix partition", |at| {
                 let mut owner = self.owners[at].lock().map_err(poisoned)?;
+                let owner = active(&mut owner)?;
                 owner.count_distinct(&counted, at)?;
                 owner.finish(bound, memory)
             })?;
@@ -505,7 +496,6 @@ impl Exchange {
         drop(counted);
         let mut chunks = Vec::new();
         let mut held = self.held.lock().map_err(poisoned)?;
-        held.clear();
         for Output { chunks: mut part, held: charge } in outputs {
             chunks.append(&mut part);
             held.push(charge);
@@ -598,7 +588,7 @@ impl Table {
     #[cold]
     fn open(&mut self, at: usize, key: Key) -> Result<usize> {
         let slot = self.keys.len();
-        self.buckets[at] = u32::try_from(slot)
+        let index = u32::try_from(slot)
             .map_err(|_| Error::out_of_memory("too many mixed aggregate groups"))?;
         if self.states.len() == self.states.capacity() {
             let old = self.states.capacity();
@@ -609,6 +599,8 @@ impl Table {
         }
         self.keys.push(key);
         self.states.push(State::default());
+        // A failed reservation must not leave a dangling slot for another worker.
+        self.buckets[at] = index;
         Ok(slot)
     }
 
@@ -813,13 +805,139 @@ fn poisoned<T>(_: T) -> Error {
 mod tests {
     use std::mem::size_of;
 
-    use brew_common::{Memory, Value};
+    use brew_common::{Cancel, ErrorCode, LogicalType, Memory, Value, memory::MemoryControl};
+    use brew_pipeline::Pool;
+    use brew_vector::Vector;
+    use std::sync::OnceLock;
 
     use crate::operators::aggregate::pairs::{
         PARTITIONS, Run, distinct_pairs, group_hash, scatter, shift,
     };
 
     use super::{Exchange, Key, LOCAL_GROUPS, Local, Record, State, Table};
+
+    #[test]
+    fn mixed_combine_drops_local_numeric_buffers_before_finish() {
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        let mut local = Local::new(&memory);
+        for start in [0, 4096, 8192] {
+            let rows = 4096;
+            let groups = Vector::sequence(start, 1, rows);
+            let values = Vector::sequence(1, 1, rows);
+            Exchange::buffer(
+                &slot,
+                &memory,
+                [&groups, &values, &values, &values],
+                rows,
+                &mut local,
+            )
+            .unwrap();
+        }
+        assert!(local.footprint() > 0);
+        let exchange = slot.into_inner().unwrap();
+        exchange.combine(local).unwrap();
+        assert!(exchange.held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn abort_discards_mixed_owners_and_rejects_late_flushes() {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let memory = MemoryControl::new(None, Some(&parent));
+        let slot = OnceLock::new();
+        let rows = 64;
+        let column = Vector::sequence(1, 1, rows);
+        let worker = |spread| {
+            let mut local = Local::new(&memory);
+            local.spread = spread;
+            Exchange::buffer(&slot, &memory, [&column; 4], rows, &mut local).unwrap();
+            assert_eq!(
+                local.scratch.bytes(),
+                (PARTITIONS * size_of::<Run>() + 4 * rows * 8) as u64
+            );
+            local
+        };
+        let done = worker(false);
+        let exchange = slot.get().unwrap();
+        exchange.combine(done).unwrap();
+        let late = worker(true);
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let first = cancel.check().unwrap_err();
+        exchange.abort(&first);
+        exchange.abort(&brew_common::Error::internal("later failure"));
+        memory.set_limit(Some(0));
+        assert_eq!(exchange.combine(late).unwrap_err(), first);
+        assert_eq!(exchange.pairs.seal().unwrap_err(), first);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
+    fn mixed_finish_keeps_numeric_owners_even_when_all_pair_partitions_are_empty() {
+        let pool = Pool::new(4);
+        let rows = 8192;
+        let key = Vector::constant(LogicalType::Integer, Value::Integer(7), rows);
+        let value = Vector::constant(LogicalType::SmallInt, Value::SmallInt(2), rows);
+        let users = Vector::sequence(0, 1, rows);
+        let nulls = Vector::constant(LogicalType::BigInt, Value::Null, rows);
+        for degree in [1, 4] {
+            let threads = pool.lease_all(degree);
+            assert_eq!(threads.degree(), degree);
+            for (user, distinct, reject) in
+                [(&users, rows, false), (&nulls, 0, false), (&users, rows, true)]
+            {
+                let memory = Memory::unlimited();
+                let slot = OnceLock::new();
+                for _ in 0..4 {
+                    let mut local = Local::new(&memory);
+                    Exchange::buffer(
+                        &slot,
+                        &memory,
+                        [&key, &value, &value, user],
+                        rows,
+                        &mut local,
+                    )
+                    .unwrap();
+                    slot.get().unwrap().combine(local).unwrap();
+                }
+                let exchange = slot.into_inner().unwrap();
+                assert_eq!(exchange.pairs.records().unwrap(), distinct * 4);
+                let workspace = memory.child(reject.then_some(0));
+                let result = exchange.finish(&threads, 1, &workspace);
+                if reject {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.code(), ErrorCode::OutOfMemory);
+                    // The driver aborts the sink after a failed finalize.
+                    exchange.abort(&error);
+                    assert!(exchange.held.lock().unwrap().is_empty());
+                    assert_eq!(memory.used(), 0);
+                } else {
+                    let chunks = result.unwrap();
+                    assert_eq!(chunks.len(), 1);
+                    assert_eq!(chunks[0].value_at(0, 0), Value::Integer(7));
+                    assert_eq!(chunks[0].value_at(0, 2), Value::BigInt((4 * rows) as i64));
+                    assert_eq!(chunks[0].value_at(0, 4), Value::BigInt(distinct as i64));
+                    assert_eq!(memory.used(), chunks[0].footprint() as u64);
+                    assert!(exchange.finish(&threads, 1, &memory).is_err());
+                }
+                drop(exchange);
+                assert_eq!(memory.used(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_numeric_reservation_leaves_the_owner_readable_for_peers() {
+        let memory = MemoryControl::new(Some(64 * size_of::<u32>() as u64), None);
+        let mut owner = Table::new(&memory);
+        let input = row(3, 0, 0, Record::GROUP);
+        assert_eq!(owner.add_row(input).unwrap_err().code(), ErrorCode::OutOfMemory);
+        memory.set_limit(None);
+        owner.add_row(input).unwrap();
+        assert_eq!(owner.states[0].count, 1);
+    }
 
     #[test]
     fn one_owner_combines_numeric_and_distinct_states() {
@@ -838,7 +956,8 @@ mod tests {
         let mut owner = Table::new(&memory);
         owner.add_all(&mut input).expect("rows enter one owner");
 
-        let mut runs: Vec<Run> = Run::partitions(&memory);
+        let mut scratch = memory.reservation();
+        let mut runs = Run::partitions(&memory, &mut scratch).unwrap();
         for (group, user, valid) in
             [(3, 10, true), (3, 10, true), (3, 11, true), (4, 10, true), (0, 10, false)]
         {
@@ -894,7 +1013,7 @@ mod tests {
         let users = [1_i64, 1, 2, 1, 1, 1, 5, 5, 6, 5, 2];
         let memory = Memory::unlimited();
         let mut local = Local::new(&memory);
-        local.pairs = Run::partitions(&memory);
+        local.pairs = Run::partitions(&memory, &mut local.scratch).unwrap();
         Exchange::fold_runs(&groups, &sums, &means, &users, shift(), &mut local)
             .expect("the runs fold");
 
@@ -946,11 +1065,11 @@ mod tests {
     #[test]
     fn numeric_buffers_keep_their_charge_across_flushes_after_local_folding() {
         let memory = Memory::unlimited();
-        let slot = std::sync::OnceLock::new();
+        let slot = OnceLock::new();
         let mut local = Local::new(&memory);
         let batch = |local: &mut Local, start, rows| {
-            let groups = brew_vector::Vector::sequence(start, 1, rows);
-            let values = brew_vector::Vector::sequence(1, 1, rows);
+            let groups = Vector::sequence(start, 1, rows);
+            let values = Vector::sequence(1, 1, rows);
             Exchange::buffer(&slot, &memory, [&groups, &values, &values, &values], rows, local)
                 .unwrap();
         };

@@ -243,3 +243,16 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 0	32768	65536	1.5	32768
 1	16384	49152	1	24576
 2	16384	16384	3	8192
+
+# A long tail of singleton groups forces numeric rows into their fixed owners.
+# NULL and zero must remain separate groups. Zero has no pairs to publish.
+query IIIRI
+SELECT k, sum(s), count(*) AS n, avg(a), count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 8 < 4 THEN NULL WHEN i % 8 < 7 THEN 0 ELSE i END)::INTEGER AS k,
+             (i % 2)::SMALLINT AS s, (i % 4)::SMALLINT AS a,
+             (CASE WHEN i % 8 BETWEEN 4 AND 6 THEN NULL ELSE i % 65536 END)::BIGINT AS v
+      FROM range(131072) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 2;
+----
+NULL	32768	65536	1.5	32768
+0	16384	49152	1	0

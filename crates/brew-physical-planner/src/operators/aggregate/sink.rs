@@ -7339,6 +7339,9 @@ impl Sink for AggregateSink<'_> {
         if let Some(Some(distinct)) = self.grouped_distinct.get() {
             distinct.abort(error);
         }
+        if let Some(mixed) = self.mixed.get() {
+            mixed.abort(error);
+        }
     }
 
     /// A grouped aggregate finishes on every thread the query was given.
