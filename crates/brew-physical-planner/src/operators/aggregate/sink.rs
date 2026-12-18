@@ -7123,31 +7123,11 @@ impl AggregateSink<'_> {
             let Some(user) = rows.arguments.first().and_then(|arguments| arguments.first()) else {
                 return Err(Error::internal("a grouped distinct exchange received no argument"));
             };
-            // What each group column is read as, which for a string key is its dictionary code when
-            // the column brought one and nothing at all when it did not. A dictionary that holds a
-            // null is left out: a code would then stand for a null as well as the key's own
-            // validity does, and two ways of being null in one group column is a way to get the
-            // count wrong.
             let keys: Vec<group_distinct::Key<'_>> = rows
                 .keys
                 .iter()
                 .zip(&self.keys)
-                .map(|(vector, &key)| {
-                    let kind = self.plan.expr_type(key);
-                    let codes = if kind == &LogicalType::Varchar {
-                        match vector.stable_dictionary_parts() {
-                            Some((codes, dictionary))
-                                if !dictionary.validity().has_nulls(dictionary.len()) =>
-                            {
-                                group_distinct::Codes::Dictionary(codes, dictionary)
-                            }
-                            _ => group_distinct::Codes::Loose,
-                        }
-                    } else {
-                        group_distinct::Codes::Signed
-                    };
-                    group_distinct::Key { vector, kind, codes }
-                })
+                .map(|(vector, &key)| group_distinct::Key::new(vector, self.plan.expr_type(key)))
                 .collect();
             let timing = stage::Timing::start(Stage::Scatter);
             let buffered = group_distinct::Exchange::buffer(
@@ -7178,22 +7158,7 @@ impl AggregateSink<'_> {
                 .keys
                 .iter()
                 .zip(&self.keys)
-                .map(|(vector, &key)| {
-                    let kind = self.plan.expr_type(key);
-                    let codes = if kind == &LogicalType::Varchar {
-                        match vector.stable_dictionary_parts() {
-                            Some((codes, dictionary))
-                                if !dictionary.validity().has_nulls(dictionary.len()) =>
-                            {
-                                group_distinct::Codes::Dictionary(codes, dictionary)
-                            }
-                            _ => group_distinct::Codes::Loose,
-                        }
-                    } else {
-                        group_distinct::Codes::Signed
-                    };
-                    group_distinct::Key { vector, kind, codes }
-                })
+                .map(|(vector, &key)| group_distinct::Key::new(vector, self.plan.expr_type(key)))
                 .collect();
             let timing = stage::Timing::start(Stage::Scatter);
             let buffered = group_distinct::WideExchange::buffer(
@@ -9491,8 +9456,7 @@ mod tests {
         Chunk::new(vec![column]).expect("one column is one length")
     }
 
-    #[test]
-    fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
+    fn grouped_distinct_plan() -> (Plan, BoundSchema) {
         let plan = Plan::parse(concat!(
             "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n",
             "  TableScan memory.main.t AS t #0 [x::INTEGER, y::BIGINT]",
@@ -9501,6 +9465,52 @@ mod tests {
             vec![Field::new("x", LogicalType::Integer), Field::new("y", LogicalType::BigInt)],
             0,
         );
+        (plan, schema)
+    }
+
+    #[test]
+    fn selected_distinct_counts_only_kept_pairs_and_null_arguments() {
+        let (plan, schema) = grouped_distinct_plan();
+        let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
+        let groups = Vector::from_values(
+            LogicalType::Integer,
+            &[Value::Integer(9), Value::Null, Value::Integer(0), Value::Null, Value::Integer(0)],
+        )
+        .unwrap();
+        let users = Vector::from_values(
+            LogicalType::BigInt,
+            &[Value::Null, Value::BigInt(7), Value::BigInt(0), Value::Null, Value::BigInt(0)],
+        )
+        .unwrap();
+        let chunk =
+            Chunk::new(vec![groups, users]).unwrap().marked(Selection::from_indices(vec![2, 3, 4]));
+        for top in [false, true] {
+            let (sink, out) = AggregateSink::new(
+                &plan,
+                &schema,
+                1,
+                logical.groups,
+                logical.aggregates,
+                &Memory::unlimited(),
+            )
+            .unwrap();
+            let sink = if top { sink.top_counts(3, 0) } else { sink };
+            let mut local = sink.local();
+            sink.sink(&chunk, &mut local).unwrap();
+            assert_eq!(local.grouped_distinct.used(), top);
+            assert_eq!(local.wide_distinct.used(), !top);
+            sink.combine(local).unwrap();
+            sink.finalize(&brew_pipeline::Lease::alone()).unwrap();
+            let rows = answer(&out);
+            assert_eq!(rows.len(), 2);
+            assert!(rows.contains(&vec![Value::Integer(0), Value::BigInt(1)]));
+            assert!(rows.contains(&vec![Value::Null, Value::BigInt(0)]));
+        }
+    }
+
+    #[test]
+    fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
+        let (plan, schema) = grouped_distinct_plan();
         let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
         let parent = Memory::unlimited();
         let _other = parent.reserve(173).unwrap();

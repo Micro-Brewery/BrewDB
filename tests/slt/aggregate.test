@@ -268,3 +268,17 @@ GROUP BY k ORDER BY n DESC LIMIT 2;
 ----
 0	2
 NULL	0
+
+# The filter removes group 9 and the only non-NULL argument of the NULL
+# group. The surviving zeros are duplicates, including across batches.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 5 = 0 THEN 9 WHEN i % 5 IN (1, 3) THEN NULL ELSE 0 END)::INTEGER AS k,
+             (CASE WHEN i % 5 IN (0, 3) THEN NULL WHEN i % 5 = 1 THEN 7 ELSE 0 END)::BIGINT AS v,
+             i
+      FROM range(16385) t(i))
+WHERE i % 5 >= 2
+GROUP BY k;
+----
+0	1
+NULL	0

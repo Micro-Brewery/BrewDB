@@ -248,7 +248,7 @@ impl NullArguments {
 }
 
 /// What stands in for one group column of one chunk.
-pub(crate) enum Codes<'a> {
+enum Codes<'a> {
     /// The column is a signed integer, so the vector is read where it lies.
     Signed,
     /// The column is a string and its stable dictionary code stands in for it.
@@ -259,9 +259,57 @@ pub(crate) enum Codes<'a> {
 
 /// One group column of one chunk, as the caller found it.
 pub(crate) struct Key<'a> {
-    pub(crate) vector: &'a Vector,
-    pub(crate) kind: &'a LogicalType,
-    pub(crate) codes: Codes<'a>,
+    vector: &'a Vector,
+    kind: &'a LogicalType,
+    codes: Codes<'a>,
+}
+
+impl<'a> Key<'a> {
+    pub(super) fn new(vector: &'a Vector, kind: &'a LogicalType) -> Self {
+        // A NULL dictionary entry would give NULL two representations,
+        // one in the codes and one in the column's own validity.
+        let codes = if kind == &LogicalType::Varchar {
+            match vector.stable_dictionary_parts() {
+                Some((codes, dictionary)) if dictionary.none_null() => {
+                    Codes::Dictionary(codes, dictionary)
+                }
+                _ => Codes::Loose,
+            }
+        } else {
+            Codes::Signed
+        };
+        Self { vector, kind, codes }
+    }
+}
+
+fn validate_input(keys: &[Key<'_>], user: &Vector, rows: usize) -> Result<()> {
+    pairs::validate_column(user, &LogicalType::BigInt, rows)?;
+    for key in keys {
+        if !matches!(
+            key.kind,
+            LogicalType::TinyInt
+                | LogicalType::SmallInt
+                | LogicalType::Integer
+                | LogicalType::Varchar
+        ) {
+            return Err(Error::internal("unsupported grouped DISTINCT key type"));
+        }
+        pairs::validate_column(key.vector, key.kind, rows)?;
+        if let Codes::Dictionary(codes, dictionary) = key.codes {
+            // Validate before fixing the dictionary identity in the exchange.
+            // Only the outer validity can exempt an arbitrary code. Looking
+            // through an invalid code can itself report a NULL.
+            let prefix = codes
+                .get(..rows)
+                .ok_or_else(|| Error::internal("a stable dictionary code column is too short"))?;
+            if prefix.iter().enumerate().any(|(row, &code)| {
+                code as usize >= dictionary.len() && key.vector.validity().is_valid(row)
+            }) {
+                return Err(Error::internal("a stable dictionary code is out of range"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// One chunk's group column, read as a flat run before any row is looked at.
@@ -387,6 +435,15 @@ impl Exchange {
         rows: usize,
         local: &mut Local,
     ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        if !(1..=2).contains(&keys.len()) {
+            return Err(Error::internal(
+                "a grouped distinct exchange received the wrong key width",
+            ));
+        }
+        validate_input(keys, user, rows)?;
         let state =
             slot.get_or_init(|| Shape::plan(keys).map(|shape| Self::new(shape, &local.memory)));
         let Some(state) = state else { return Ok(false) };
@@ -409,13 +466,12 @@ impl Exchange {
         // With one column the record's validity carries the null, so the loop below has to know
         // where to look for it. With several the null is already inside the code.
         let group_nulls = match &self.shape {
-            Shape::Alone(_) => nulls_of(keys[0].vector, rows),
+            Shape::Alone(_) => nulls_of(keys[0].vector),
             Shape::Many(_) => None,
         };
         if local.partitions.is_empty() {
             local.partitions = Run::partitions(&local.memory, &mut local.scratch)?;
         }
-        let shift = pairs::shift();
         let mut repeat = Repeat::default();
         if !nulled {
             match group_nulls {
@@ -423,7 +479,7 @@ impl Exchange {
                     for (row, &user) in held_user.iter().enumerate() {
                         let group = reader.at(row);
                         if repeat.fresh(group, true, user) {
-                            scatter(&mut local.partitions, shift, group, true, user)?;
+                            scatter(&mut local.partitions, group, true, user)?;
                         }
                     }
                 }
@@ -432,7 +488,7 @@ impl Exchange {
                         let valid = !nulls.is_null_at(row);
                         let group = if valid { reader.at(row) } else { 0 };
                         if repeat.fresh(group, valid, user) {
-                            scatter(&mut local.partitions, shift, group, valid, user)?;
+                            scatter(&mut local.partitions, group, valid, user)?;
                         }
                     }
                 }
@@ -453,7 +509,7 @@ impl Exchange {
                     let at = pairs::split_of(pairs::group_hash(group, valid), PARTITIONS);
                     local.null_arguments[at].record(group, valid)?;
                 } else if repeat.fresh(group, valid, held) {
-                    scatter(&mut local.partitions, shift, group, valid, held)?;
+                    scatter(&mut local.partitions, group, valid, held)?;
                 }
             }
         }
@@ -496,7 +552,7 @@ impl Exchange {
                 codes.resize(rows, 0);
                 for (at, key) in keys.iter().enumerate() {
                     let reader = column_reader(key, &composite.columns[at], rows, &blocks[at])?;
-                    lay(codes, &reader, nulls_of(key.vector, rows), at, composite)?;
+                    lay(codes, &reader, nulls_of(key.vector), at, composite)?;
                 }
                 Ok(GroupReader::Many(codes))
             }
@@ -567,7 +623,7 @@ impl Exchange {
             // opens missing groups, after counting all of its own pairs.
             let zeros = match &null_arguments {
                 Some(runs) if piece.parts.end == counted.len() => {
-                    Some(runs.take_range(pairs::merged(piece.split, splits))?)
+                    Some(runs.take_range(pairs::partition_range(piece.split, splits)?)?)
                 }
                 _ => None,
             };
@@ -609,14 +665,12 @@ fn column_reader<'a>(
     block: &'a SignedBlock,
 ) -> Result<ColumnReader<'a>> {
     match (column, &key.codes) {
-        (Column::Signed(_), Codes::Signed) => Ok(ColumnReader::Signed(block.cut(rows)?)),
+        (Column::Signed(kind), Codes::Signed) if kind == key.kind => {
+            Ok(ColumnReader::Signed(block.cut(rows)?))
+        }
         (Column::Dictionary(held), Codes::Dictionary(codes, dictionary))
             if Arc::ptr_eq(held, dictionary) =>
         {
-            // Checked for the whole run here rather than once a row, so that the read later is a
-            // load and nothing else. A row whose key is null has whatever code the dictionary
-            // vector happened to leave there, which is why the null rows are exempt.
-            //
             // The width is checked against `i32::MAX` and not just against the run because a
             // record holds four signed bytes. A code above that would narrow to a negative
             // number and land on some other code's group.
@@ -626,13 +680,6 @@ fn column_reader<'a>(
                     "a stable dictionary has more codes than a group record holds",
                 ));
             }
-            let loose = codes[..rows]
-                .iter()
-                .enumerate()
-                .any(|(row, &code)| code as usize >= width && !key.vector.is_null_at(row));
-            if loose {
-                return Err(Error::internal("a stable dictionary code is out of range"));
-            }
             Ok(ColumnReader::Dictionary(codes))
         }
         _ => Err(Error::internal("a grouped distinct exchange received two group code spaces")),
@@ -640,8 +687,8 @@ fn column_reader<'a>(
 }
 
 /// A column's validity when the chunk has a null in it, and nothing when it has none.
-fn nulls_of(vector: &Vector, rows: usize) -> Option<&Vector> {
-    vector.validity().has_nulls(rows).then_some(vector)
+fn nulls_of(vector: &Vector) -> Option<&Vector> {
+    (!vector.none_null()).then_some(vector)
 }
 
 struct Output {
@@ -1254,6 +1301,15 @@ impl WideExchange {
         rows: usize,
         local: &mut WideLocal,
     ) -> Result<bool> {
+        if rows == 0 {
+            return Ok(true);
+        }
+        if !(1..=3).contains(&keys.len()) {
+            return Err(Error::internal(
+                "a wide grouped distinct exchange received the wrong key width",
+            ));
+        }
+        validate_input(keys, user, rows)?;
         let state = slot.get_or_init(|| WideComposite::plan(keys).map(Self::new));
         let Some(state) = state else { return Ok(false) };
         let mut blocks = std::mem::take(&mut local.blocks);
@@ -1303,7 +1359,7 @@ impl WideExchange {
             let low = i128::from(self.composite.lows[at]);
             let span = u128::from(self.composite.spans[at]);
             let stride = self.composite.strides[at];
-            let nulls = nulls_of(key.vector, rows);
+            let nulls = nulls_of(key.vector);
             match (reader, nulls) {
                 (ColumnReader::Dictionary(dict_codes), None) => {
                     for (slot, &c) in codes.iter_mut().zip(&dict_codes[..rows]) {
@@ -1668,6 +1724,85 @@ mod tests {
             drop(table);
             assert_eq!(memory.used(), 0);
         }
+    }
+
+    #[test]
+    fn invalid_prefixes_do_not_choose_a_shape_or_publish_partial_pairs() {
+        use super::{Exchange, Key, Local};
+        let memory = Memory::unlimited();
+        let slot = std::sync::OnceLock::new();
+        let mut local = Local::new(&memory);
+        let groups = Vector::constant(LogicalType::Integer, Value::Integer(3), 3);
+        let short = Vector::constant(LogicalType::Integer, Value::Integer(4), 1);
+        let users = Vector::sequence(0, 1, 3);
+        let key = || Key::new(&groups, &LogicalType::Integer);
+        assert!(Exchange::buffer(&slot, &[], &users, 0, &mut local).unwrap());
+        assert!(Exchange::buffer(&slot, &[], &users, 1, &mut local).is_err());
+        assert!(Exchange::buffer(&slot, &[key(), key(), key()], &users, 1, &mut local).is_err());
+        let bad = Vector::constant(LogicalType::Integer, Value::BigInt(i64::MAX), 2);
+        for column in [&short, &users, &bad] {
+            let keys = [Key::new(column, &LogicalType::Integer)];
+            assert!(Exchange::buffer(&slot, &keys, &users, 2, &mut local).is_err());
+        }
+        for column in [&groups, &Vector::sequence(0, 1, 1)] {
+            assert!(Exchange::buffer(&slot, &[key()], column, 2, &mut local).is_err());
+        }
+        assert!(slot.get().is_none());
+        assert!(!local.used());
+        assert_eq!(memory.used(), 0);
+        assert!(Exchange::buffer(&slot, &[key()], &users, 2, &mut local).unwrap());
+        let changed = Vector::constant(LogicalType::TinyInt, Value::TinyInt(1), 2);
+        let keys = [Key::new(&changed, &LogicalType::TinyInt)];
+        assert!(Exchange::buffer(&slot, &keys, &users, 2, &mut local).is_err());
+        assert!(Exchange::buffer(&slot, &[key()], &users, 2, &mut local).unwrap());
+        let exchange = slot.into_inner().unwrap().unwrap();
+        exchange.combine(local).unwrap();
+        assert_eq!(exchange.partitions.records().unwrap(), 4);
+        let chunks = exchange.finish(&brew_pipeline::Lease::alone(), 2, &memory).unwrap();
+        assert_eq!(chunks[0].value_at(0, 1), Value::BigInt(2));
+        drop(chunks);
+        drop(exchange);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn dictionary_keys_check_codes_and_distinguish_null_from_zero() {
+        use super::{Exchange, Key, Local};
+        let memory = Memory::unlimited();
+        let dict = words();
+        let bad =
+            Vector::stable_dictionary_validated(vec![0, u32::MAX], dict.clone(), None).unwrap();
+        let good = Vector::stable_dictionary(vec![0, 0], dict).unwrap();
+        let changed = Vector::stable_dictionary(vec![0, 0], words()).unwrap();
+        let users = Vector::sequence(1, 1, 2);
+        let mut local = Local::new(&memory);
+        let slot = std::sync::OnceLock::new();
+        let invalid = [Key::new(&bad, &LogicalType::Varchar)];
+        assert!(Exchange::buffer(&slot, &invalid, &users, 2, &mut local).is_err());
+        assert!(slot.get().is_none());
+        assert_eq!(memory.used(), 0);
+        for (column, ok) in [(&good, true), (&bad, false), (&changed, false)] {
+            let keys = [Key::new(column, &LogicalType::Varchar)];
+            assert_eq!(Exchange::buffer(&slot, &keys, &users, 2, &mut local).is_ok(), ok);
+        }
+        assert_eq!(local.partitions.iter().map(Run::len).sum::<usize>(), 2);
+        drop(local);
+        drop(slot);
+        assert_eq!(memory.used(), 0);
+
+        let inner =
+            Vector::from_values(LogicalType::Integer, &[Value::Integer(0), Value::Null]).unwrap();
+        let groups = Vector::dictionary(vec![1, 0], inner).unwrap();
+        let slot = std::sync::OnceLock::new();
+        let mut local = Local::new(&memory);
+        let keys = [Key::new(&groups, &LogicalType::Integer)];
+        assert!(Exchange::buffer(&slot, &keys, &users, 2, &mut local).unwrap());
+        let exchange = slot.into_inner().unwrap().unwrap();
+        exchange.combine(local).unwrap();
+        let chunks = exchange.finish(&brew_pipeline::Lease::alone(), 2, &memory).unwrap();
+        assert_eq!(chunks[0].len(), 2);
+        let keys = [chunks[0].value_at(0, 0), chunks[0].value_at(1, 0)];
+        assert!(keys.contains(&Value::Null) && keys.contains(&Value::Integer(0)));
     }
 
     #[test]
