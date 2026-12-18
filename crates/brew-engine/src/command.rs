@@ -178,7 +178,7 @@ impl Shared {
             && let Some(s) = stmt.downcast_ref::<InsertStatement>()
             && s.ast.insert(s.insert).explain == Some(false)
         {
-            let state = self.read();
+            let state = self.checked_read()?;
             let session = query_context.session(self.session());
             let Bound::Insert(mut insert) =
                 self.bind_sql_statement(stmt.as_ref(), &state, parameters, &session)?
@@ -233,7 +233,7 @@ impl Shared {
         let mut tables: Vec<QualifiedName> = Vec::new();
         let mut notices = Vec::new();
         {
-            let state = self.read();
+            let state = self.checked_read()?;
             let snapshot = self.config_snapshot();
             let catalog = &state.catalog;
             for statement in stmts {
@@ -306,7 +306,7 @@ impl Shared {
                 last = Some(self.execute_statements(&step, sql, parameters, query_context, 0)?);
             }
             if options.restart {
-                let state = self.read();
+                let state = self.checked_read()?;
                 for held in state.catalog.sequences() {
                     if held.owner().is_some_and(|owner| tables.contains(owner)) {
                         let counter = held.counter();
@@ -390,6 +390,9 @@ impl Shared {
         txn.begin(false, false, 0)?;
         let result = run();
         let writing = self.writing();
+        // Publication could have invalidated the catalog while this private
+        // transaction was waiting to commit. Discard it before settlement.
+        let result = self.check_catalog_available().and(result);
         let closed = txn.finish(result.is_ok(), self.budget().pool.threads());
         let settled = self.settle(writing);
         let result = result?;
@@ -422,7 +425,7 @@ impl Shared {
         };
         let written = &ast.inserts[at as usize];
         let parts: Vec<&str> = ast.name(written.name).collect();
-        let state = self.read();
+        let state = self.checked_read()?;
         let snapshot = self.config_snapshot();
         let catalog = &state.catalog;
         // A table that is not there is the statement's own error to make.
@@ -512,7 +515,7 @@ impl Shared {
         caught: &brew_logical_planner::bind::Caught,
         query_context: &QueryContext<'_>,
     ) -> Result<()> {
-        let fields = self.read().catalog.table(&trigger.table)?.columns().to_vec();
+        let fields = self.checked_read()?.catalog.table(&trigger.table)?.columns().to_vec();
         let rows = |values: &[Vec<Value>]| brew_logical_planner::bind::Written {
             names: fields.iter().map(|field| field.name.clone()).collect(),
             types: fields.iter().map(|field| field.ty.clone()).collect(),
@@ -640,7 +643,7 @@ impl Shared {
             let result = kept(sql, parse_ns, query_context, |noted| {
                 self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
             });
-            let moved = self.read().catalog.sequences().any(|held| held.counter().moved());
+            let moved = self.checked_read()?.catalog.sequences().any(|held| held.counter().moved());
             let settled = if moved { self.settle(self.writing()) } else { Ok(()) };
             let result = result?;
             settled?;

@@ -630,6 +630,26 @@ impl Drop for PendingLoad {
     }
 }
 
+/// A caller can catch an unwind and reuse another connection. Mark the
+/// instance before releasing the state lock if publication was interrupted.
+struct LoadInstallation<'a>(&'a Shared);
+
+impl LoadInstallation<'_> {
+    fn require_reopen(&self, message: impl std::fmt::Display) -> Error {
+        let error = Error::io(format!("{message}. Reopen the database before continuing"));
+        let _ = self.0.instance.load_error.set(error.clone());
+        error
+    }
+}
+
+impl Drop for LoadInstallation<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.require_reopen("load publication outcome unknown (installation interrupted)");
+        }
+    }
+}
+
 impl PendingLoad {
     /// Only the private state may be modified by fallible installation. Cask
     /// calls stage before its slot switch or rename. Once visible, installation
@@ -683,31 +703,33 @@ impl PendingLoad {
         #[cfg(test)]
         let writer = tests::inject(shared, writer);
         let views = crate::persistence::views(&state.catalog, DEFAULT_CATALOG);
+        let installation = LoadInstallation(shared);
         let publication = writer.finish(&ctx, views, &mut stage)?;
-        let stop = |message: String| {
-            let error = Error::io(format!("{message}. Reopen the database before continuing"));
-            let _ = shared.instance.load_error.set(error.clone());
-            error
-        };
         match publication {
             LoadPublication::Unknown(error) => {
-                return Err(stop(format!("load publication outcome unknown ({error})")));
+                return Err(installation
+                    .require_reopen(format!("load publication outcome unknown ({error})")));
             }
             LoadPublication::Reopen => {
                 // Retry only the lookup, under the same writer lock and through the same store.
                 let reader = file.reopen().or_else(|_| file.reopen()).map_err(|error| {
-                    stop(format!("load published but reopening the snapshot failed ({error})"))
+                    installation.require_reopen(format!(
+                        "load published but reopening the snapshot failed ({error})"
+                    ))
                 })?;
                 stage(reader).map_err(|error| {
-                    stop(format!("load published but installing the snapshot failed ({error})"))
+                    installation.require_reopen(format!(
+                        "load published but installing the snapshot failed ({error})"
+                    ))
                 })?;
             }
             _ => {}
         }
         if !staged {
-            return Err(stop("load published without staging a snapshot".into()));
+            return Err(installation.require_reopen("load published without staging a snapshot"));
         }
         *state = next;
+        drop(installation);
         shared.conn.txn.unlogged();
         if let LoadPublication::SyncFailed(error) = publication {
             return Err(Error::io(format!("load published but durability is uncertain ({error})")));
@@ -1083,6 +1105,8 @@ pub(crate) mod tests {
         Sync,
         Reopen,
         Unknown,
+        UnknownBeforeSwitch,
+        Unwind,
         Exit,
     }
 
@@ -1118,11 +1142,15 @@ pub(crate) mod tests {
                 if fault != Fault::Reopen {
                     stage(reader)?;
                 }
-                if fault == Fault::Install {
+                if matches!(fault, Fault::Install | Fault::UnknownBeforeSwitch) {
                     return Err(Error::io("injected installation failure"));
                 }
                 Ok(())
-            })?;
+            });
+            if fault == Fault::UnknownBeforeSwitch {
+                return Ok(LoadPublication::Unknown(published.unwrap_err()));
+            }
+            let published = published?;
             assert!(matches!(published, LoadPublication::Published));
             match fault {
                 Fault::Install => panic!("a refused installation was published"),
@@ -1133,6 +1161,8 @@ pub(crate) mod tests {
                     Ok(LoadPublication::Reopen)
                 }
                 Fault::Exit => std::process::exit(73),
+                Fault::Unwind => panic!("interrupted after publication"),
+                Fault::UnknownBeforeSwitch => unreachable!(),
             }
         }
 
@@ -1211,7 +1241,7 @@ pub(crate) mod tests {
                         Fault::Sync => "durability is uncertain",
                         Fault::Reopen => "reopening the snapshot failed",
                         Fault::Unknown => "outcome unknown",
-                        Fault::Exit => unreachable!(),
+                        Fault::Exit | Fault::UnknownBeforeSwitch | Fault::Unwind => unreachable!(),
                     };
                     assert!(error.message().contains(expected), "{sql} {error}");
                 } else {
@@ -1240,6 +1270,181 @@ pub(crate) mod tests {
                     check_loaded(&reopened, insert, published)?;
                     reopened.close()?;
                 }
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_load_unwind_blocks_stale_reads_and_shutdown_writes() -> Result<()> {
+        for insert in [true, false] {
+            let path = load_path(&format!("unwind-{insert}"));
+            let db = database(&path)?;
+            let sql = setup(&db, insert)?;
+            let reader = db.connect();
+            let writer = db.connect();
+            *db.shared.instance.load_fault.lock().unwrap() = Some(Fault::Unwind);
+            let panic = std::thread::spawn(move || writer.execute(sql)).join().unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&"interrupted after publication"));
+            let published = brew_storage_cask::Catalog::open(&path)?.filed("d").unwrap();
+            let error = reader.value("SELECT i FROM old").unwrap_err();
+            assert!(error.message().contains("outcome unknown"), "{error}");
+            assert!(reader.execute("CHECKPOINT").is_err());
+            drop(reader);
+            assert!(db.close().is_err());
+            assert_eq!(brew_storage_cask::Catalog::open(&path)?.filed("d"), Some(published));
+            let reopened = database(&path)?;
+            check_loaded(&reopened, insert, true)?;
+            reopened.close()?;
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_load_unknown_blocks_existing_catalog_readers_on_either_outcome() -> Result<()> {
+        for insert in [true, false] {
+            for fault in [Fault::UnknownBeforeSwitch, Fault::Unknown] {
+                let path = load_path(&format!("reader-{insert}-{fault:?}"));
+                let db = database(&path)?;
+                let sql = setup(&db, insert)?;
+                let reader = db.connect();
+                let prepared = reader.prepare("SELECT i FROM old")?;
+                let undescribed = reader.prepare("SELECT * FROM old")?;
+                prepared.describe(&[])?;
+                reader.execute("BEGIN")?;
+                assert_eq!(reader.value("SELECT i FROM old")?, Value::Integer(42));
+                *db.shared.instance.load_fault.lock().unwrap() = Some(fault);
+                let error = db.execute(sql).unwrap_err();
+                assert!(error.message().contains("outcome unknown"), "{error}");
+                assert!(error.message().contains("Reopen the database"));
+                for failure in [
+                    reader.query("SELECT * FROM old").err(),
+                    reader.prepare("SELECT * FROM old").err(),
+                    prepared.execute(&[]).err(),
+                    prepared.describe(&[]).err(),
+                    undescribed.describe(&[]).err(),
+                    db.catalog_snapshot_manager().err(),
+                    db.setting("cluster_by").err(),
+                    db.try_table_names().err(),
+                    db.try_with_catalog(|_| panic!("read stale catalog")).err(),
+                    db.try_with_catalog_mut(|_| panic!("changed stale catalog")).err(),
+                ] {
+                    assert_eq!(failure.unwrap().message(), error.message());
+                }
+                check_legacy_catalog_access(&db, error.message());
+                drop(prepared);
+                drop(undescribed);
+                drop(reader);
+                assert!(db.close().is_err());
+                let reopened = database(&path)?;
+                check_loaded(&reopened, insert, fault == Fault::Unknown)?;
+                assert_eq!(reopened.try_table_names()?, reopened.table_names());
+                assert_eq!(
+                    reopened.try_table_names()?.contains(&"d".to_string()),
+                    insert || fault == Fault::Unknown
+                );
+                reopened.close()?;
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_legacy_catalog_access(db: &crate::Database, message: &str) {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut calls = 0;
+        for result in [
+            catch_unwind(AssertUnwindSafe(|| db.with_catalog(|_| calls += 1))),
+            catch_unwind(AssertUnwindSafe(|| db.with_catalog_mut(|_| calls += 1))),
+            catch_unwind(AssertUnwindSafe(|| drop(db.table_names()))),
+        ] {
+            let panic = result.unwrap_err();
+            assert_eq!(panic.downcast_ref::<String>().unwrap(), message);
+        }
+        assert_eq!(calls, 0);
+        assert!(db.shared.instance.writer.try_lock().is_ok());
+    }
+
+    #[test]
+    fn initial_load_invalidation_prevents_a_pending_implicit_commit() -> Result<()> {
+        let path = load_path("implicit");
+        let db = database(&path)?;
+        let sql = setup(&db, false)?;
+        let other = db.connect();
+        let old = QualifiedName::new("memory", "main", "old");
+        let revision = db.shared.read().catalog.table(&old)?.revision();
+        let result = db.shared.atomically(|| {
+            let update = db.execute("UPDATE old SET i = 99")?;
+            assert_eq!(db.value("SELECT i FROM old")?, Value::Integer(99));
+            *db.shared.instance.load_fault.lock().unwrap() = Some(Fault::Unknown);
+            let error = other.execute(sql).unwrap_err();
+            assert!(error.message().contains("outcome unknown"));
+            Ok(update)
+        });
+        assert!(result.unwrap_err().message().contains("Reopen the database"));
+        assert_eq!(db.shared.read().catalog.table(&old)?.revision(), revision);
+        drop(other);
+        assert!(db.close().is_err());
+        let reopened = database(&path)?;
+        check_loaded(&reopened, false, true)?;
+        reopened.close()?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn initial_load_preserves_reader_snapshot_and_covers_only_pending_wal() -> Result<()> {
+        for insert in [true, false] {
+            for logged in [false, true] {
+                let path = load_path(&format!("anchor-{insert}-{logged}"));
+                let db = database(&path)?;
+                let sql = setup(&db, insert)?;
+                if logged && !insert {
+                    db.execute("CREATE VIEW kept AS SELECT i FROM old")?;
+                }
+                if !logged {
+                    db.execute("CHECKPOINT")?;
+                }
+                let before = brew_storage_cask::Catalog::open(&path)?;
+                let (payload, cut) = {
+                    let journal = db.shared.committed_journal();
+                    let journal = journal.as_ref().unwrap();
+                    (journal.logged(), journal.anchor().durable)
+                };
+                assert_eq!(payload > 0, logged);
+                assert_eq!(before.log_anchor().unwrap().durable < cut, logged);
+                let reader = db.connect();
+                reader.execute("BEGIN")?;
+                assert_eq!(reader.value("SELECT i FROM old")?, Value::Integer(42));
+                db.connect().execute(sql)?;
+                let after = brew_storage_cask::Catalog::open(&path)?;
+                assert_eq!(after.log_anchor().unwrap().durable, cut);
+                assert_eq!(after.filed("old"), before.filed("old"));
+                assert_ne!(after.filed("d"), before.filed("d"));
+                {
+                    let state = db.shared.read();
+                    let rows = state.row_storage(&target().name)?.rows();
+                    assert_eq!(rows.stored().unwrap().filed(), after.filed("d"));
+                }
+                if insert {
+                    assert_eq!(reader.value("SELECT count(*) FROM d")?, Value::BigInt(0));
+                } else {
+                    assert!(reader.query("SELECT * FROM d").is_err());
+                }
+                reader.execute("ROLLBACK")?;
+                assert_eq!(reader.value("SELECT sum(i) FROM d")?, Value::HugeInt(6));
+                drop(reader);
+                drop(before);
+                drop(after);
+                db.close()?;
+                let reopened = database(&path)?;
+                check_loaded(&reopened, insert, true)?;
+                if logged && !insert {
+                    assert_eq!(reopened.value("SELECT i FROM kept")?, Value::Integer(42));
+                }
+                reopened.close()?;
                 std::fs::remove_file(path)?;
             }
         }
@@ -1335,6 +1540,65 @@ pub(crate) mod tests {
         assert_eq!(error.message(), "load target changed");
     }
 
+    fn seal_one(
+        file: LoadFile,
+        target: &InsertTarget,
+    ) -> Result<(PendingLoad, Arc<InsertGlobalState>)> {
+        let table = TableMeta::new(target.name.clone(), target.fields.to_vec())?;
+        let (load, global) = file.start(target, &table, &Memory::unlimited())?;
+        let lease = Lease::alone();
+        global.prepare(&lease)?;
+        let mut local = global.local();
+        global.sink(&chunk(42), &mut local)?;
+        global.combine(local)?;
+        global.finalize(&lease)?;
+        assert_eq!(global.received(), 1);
+        Ok((load, global))
+    }
+
+    #[test]
+    fn initial_load_rechecks_waiting_catalog_calls_after_the_file_switch() -> Result<()> {
+        let path = load_path("waiting");
+        let db = database(&path)?;
+        let target = target();
+        let reader = crate::Database { shared: db.shared.another() };
+        let editor = crate::Database { shared: db.shared.another() };
+        let ready = std::sync::Barrier::new(3);
+        std::thread::scope(|threads| -> Result<()> {
+            let writer = db.shared.writing();
+            let mut state = db.shared.write();
+            let file = db.shared.load_file(&mut state, &target.name, None)?.unwrap();
+            let (load, global) = seal_one(file, &target)?;
+            let read = threads.spawn(|| {
+                ready.wait();
+                reader.try_with_catalog(|_| panic!("read stale catalog"))
+            });
+            let edit = threads.spawn(|| {
+                ready.wait();
+                editor.try_with_catalog_mut(|_| panic!("changed stale catalog"))
+            });
+            ready.wait();
+            *db.shared.instance.load_fault.lock().unwrap() = Some(Fault::Unknown);
+            let error = load
+                .publish(&db.shared, &mut state, &global, &brew_common::Cancel::new())
+                .unwrap_err();
+            drop(state);
+            drop(writer);
+            assert!(error.message().contains("outcome unknown"));
+            assert_eq!(read.join().unwrap().unwrap_err().message(), error.message());
+            assert_eq!(edit.join().unwrap().unwrap_err().message(), error.message());
+            Ok(())
+        })?;
+        drop(reader);
+        drop(editor);
+        assert!(db.close().is_err());
+        let reopened = database(&path)?;
+        assert_eq!(reopened.value("SELECT i FROM d")?, Value::Integer(42));
+        reopened.close()?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
     #[test]
     fn a_sealed_load_can_abort_but_a_reopen_error_does_not_unpublish_it() -> Result<()> {
         use brew_common::Cancel;
@@ -1347,22 +1611,13 @@ pub(crate) mod tests {
         let _ = std::fs::remove_file(&moved);
         let target = target();
         let state = DatabaseState::new();
-        let table = TableMeta::new(target.name.clone(), target.fields.to_vec())?;
         let db = crate::Database::open(path.to_str().unwrap())?;
         let shared = &db.shared;
         let store = Arc::new(CaskStore::new());
-        let memory = Memory::unlimited();
         let seal = || -> Result<_> {
             let file =
                 LoadFile::candidate(store.clone(), &path, &state, &target.name, None)?.unwrap();
-            let (load, global) = file.start(&target, &table, &memory)?;
-            let lease = Lease::alone();
-            global.prepare(&lease)?;
-            let mut local = global.local();
-            global.sink(&chunk(42), &mut local)?;
-            global.combine(local)?;
-            global.finalize(&lease)?;
-            assert_eq!(global.received(), 1);
+            let (load, global) = seal_one(file, &target)?;
             assert!(!path.exists(), "sealing must not publish the target");
             Ok((load, global))
         };

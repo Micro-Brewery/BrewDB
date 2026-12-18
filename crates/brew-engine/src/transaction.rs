@@ -32,8 +32,9 @@ impl Shared {
             // anyway says why rather than that the transaction is aborted.
             let session = self.session();
             let stmts = parse_statements(&session, sql)?;
+            let state = self.checked_read()?;
             let bound = single_statement(&stmts).and_then(|stmt| {
-                self.bind_sql_statement(stmt, &self.read(), &Parameters::default(), &session)
+                self.bind_sql_statement(stmt, &state, &Parameters::default(), &session)
             });
             if let Err(error) = bound
                 && matches!(

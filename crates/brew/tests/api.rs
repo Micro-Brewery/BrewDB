@@ -517,6 +517,35 @@ fn the_catalog_is_readable_and_writable_for_the_call_and_no_longer() {
 }
 
 #[test]
+fn checked_catalog_access_calls_each_closure_once_and_survives_reopen() -> brew::Result<()> {
+    let path = std::env::temp_dir().join(format!("brew-api-catalog-{}.brew", std::process::id()));
+    let name = path.to_str().unwrap();
+    let database = Database::open(name)?;
+    database.execute("CREATE TABLE t AS SELECT 42 AS i")?;
+    database.execute("CREATE TABLE empty (i INTEGER)")?;
+    let mut reads = 0;
+    let mut writes = 0;
+    let empty = database.try_with_catalog(|catalog| {
+        reads += 1;
+        catalog.resolve(&brew_catalog::SearchPath::EMPTY, &["empty"])
+    })??;
+    database.try_with_catalog_mut(|catalog| {
+        writes += 1;
+        catalog.drop_table(&empty)
+    })??;
+    assert_eq!((reads, writes), (1, 1));
+    assert_eq!(database.try_table_names()?, ["t"]);
+    assert_eq!(database.table_names(), database.try_table_names()?);
+    database.close()?;
+    let reopened = Database::open(name)?;
+    assert_eq!(reopened.try_table_names()?, ["t"]);
+    assert_eq!(reopened.value("SELECT i FROM t")?, Value::Integer(42));
+    reopened.close()?;
+    std::fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
 fn a_declared_row_order_survives_a_checkpoint_and_a_reopen() {
     // The declaration is the only thing about a table that a rewrite destroys without anybody
     // noticing. The per fragment ranges prune on whatever order the rows arrived in, so a table

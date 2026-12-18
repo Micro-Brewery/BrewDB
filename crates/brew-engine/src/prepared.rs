@@ -436,7 +436,7 @@ impl Shared {
             return None;
         }
         let snapshot = self.entry_snapshot();
-        let state = self.read();
+        let state = self.checked_read().ok()?;
         let resolver: &DatabaseState = &state;
         direct_exec::direct_plan(&state.catalog, snapshot.search(), &resolver, shape)
     }
@@ -448,6 +448,7 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         names: &[String],
         session: &Session,
+        state: &DatabaseState,
     ) -> Option<Vec<LogicalType>> {
         let [stmt] = stmts else { return None };
         if !matches!(
@@ -460,21 +461,22 @@ impl Shared {
             return None;
         }
         direct_exec::result_types(names, |parameters| {
-            self.bind_sql_statement(stmt.as_ref(), &self.read(), parameters, session)
+            self.bind_sql_statement(stmt.as_ref(), state, parameters, session)
         })
     }
 
     /// What a description of a statement depends on: the catalog, the database settings and the
     /// session. Two equal stamps describe a statement the same way.
-    pub(crate) fn stamp(&self) -> (u64, u64, Session) {
-        let generation = self.read().catalog.generation();
-        (generation, self.revision(), self.session())
+    fn stamp(&self) -> Result<(u64, u64, Session)> {
+        let generation = self.checked_read()?.catalog.generation();
+        Ok((generation, self.revision(), self.session()))
     }
 }
 
 impl Prepared {
     /// Parses `sql` and reads the parameters out of it.
     pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
+        shared.check_catalog_available()?;
         let session = shared.session();
         let statements = crate::query::parse_client_statements(&session, sql)?;
         let names = crate::query::statement_parameters(&statements);
@@ -550,7 +552,7 @@ impl Prepared {
     ///
     /// Anything binding the statement reports, such as a table or a column that is not there.
     pub fn describe(&self, declared: &[Option<LogicalType>]) -> Result<Description> {
-        let stamp = self.shared.stamp();
+        let stamp = self.shared.stamp()?;
         let mut kept = self.described.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(held) = kept.as_ref()
             && held.stamp == stamp

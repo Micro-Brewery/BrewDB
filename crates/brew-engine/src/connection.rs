@@ -223,8 +223,7 @@ impl Connection {
     /// If the name does not resolve to a table.
     pub fn load_target(&self, parts: &[&str]) -> Result<LoadTarget> {
         let snapshot = self.shared.entry_snapshot();
-        let state = self.shared.read();
-        self.shared.check_catalog_available()?;
+        let state = self.shared.checked_read()?;
         let name = state
             .catalog
             .resolve(snapshot.search(), parts)
@@ -278,7 +277,10 @@ impl Connection {
             );
         }
         let connection = self.statement();
-        target.verify(&connection.shared, &connection.shared.read())?;
+        {
+            let state = connection.shared.checked_read()?;
+            target.verify(&connection.shared, &state)?;
+        }
         let filled = full
             .into_iter()
             .enumerate()
@@ -310,7 +312,7 @@ impl Connection {
         let query_context = self.shared.query_context("", self.shared.restart(&self.cancel));
         let session = query_context.session(self.shared.session());
         let seams = self.shared.config_snapshot().seams();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         target.verify(&self.shared, &state)?;
         let parameters = Parameters::default().with_functions(self.shared.function_view());
         let plan = bind_default_values(

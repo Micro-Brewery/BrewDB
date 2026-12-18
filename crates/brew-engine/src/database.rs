@@ -249,7 +249,7 @@ impl Database {
         function: Arc<dyn brew_expr::function::ScalarFunction>,
     ) -> Result<brew_expr::function::FunctionId> {
         let snapshot = self.shared.entry_snapshot();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         if std::iter::once(&descriptor.name).chain(&descriptor.aliases).any(|name| {
             brew_logical_planner::bind::registration_name_conflict(
                 name,
@@ -285,7 +285,7 @@ impl Database {
         // destructor may call back into the database to inspect other functions.
         let registration = brew_functions::table::TableRegistration::new(Arc::clone(&function))?;
         let snapshot = self.shared.entry_snapshot();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         for name in registration.names() {
             if matches!(name, "query" | "query_table" | "test_all_types" | "test_vector_types")
                 || state.catalog.resolve_macro(snapshot.search(), &[name], Some(true)).is_some()
@@ -356,8 +356,7 @@ impl Database {
         name: &QualifiedName,
         f: impl FnOnce(&dyn TableStorage) -> T,
     ) -> Result<T> {
-        let state = self.shared.read();
-        self.shared.check_catalog_available()?;
+        let state = self.shared.checked_read()?;
         let storage = state.table_storage(name)?;
         Ok(f(storage))
     }
@@ -578,7 +577,7 @@ impl Database {
     /// # Errors
     /// Returns an error if an attached catalog snapshot cannot be registered.
     pub fn catalog_snapshot_manager(&self) -> Result<CatalogManager> {
-        let catalog = self.shared.read().catalog.clone();
+        let catalog = self.try_with_catalog(Clone::clone)?;
         let db_names: Vec<(String, bool)> = catalog
             .databases()
             .iter()
@@ -651,6 +650,14 @@ impl Database {
 impl Shared {
     pub(crate) fn check_catalog_available(&self) -> Result<()> {
         self.instance.load_error.get().map_or(Ok(()), |error| Err(error.clone()))
+    }
+
+    /// Publication may invalidate the catalog while a reader waits for the
+    /// state guard. Check after acquiring it, before returning any metadata.
+    pub(crate) fn checked_read(&self) -> Result<ReadGuard<'_, DatabaseState>> {
+        let state = self.read();
+        self.check_catalog_available()?;
+        Ok(state)
     }
 
     /// The database state, for reading.
