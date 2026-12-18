@@ -49,7 +49,7 @@ pub(super) fn validate_column(column: &Vector, kind: &LogicalType, rows: usize) 
     Ok(())
 }
 
-/// Rows one partition is worth, which is what [`used`] divides by.
+/// Rows one partition is worth, which is what [`task_count`] divides by.
 ///
 /// The number this wants to be is whatever keeps the table a partition builds inside the cache the
 /// thread building it has to itself. A row costs four bytes of bucket at the half load the table
@@ -122,7 +122,7 @@ const PIECES_PER_THREAD: usize = 4;
 /// query too small for the first to ask for anything. A query finishing on one thread has nothing to
 /// balance and is left with whatever the cache asked for, which for a small one is a single
 /// partition.
-pub(crate) fn used(rows: usize, degree: usize) -> usize {
+fn task_count(rows: usize, degree: usize) -> usize {
     let cache = rows.div_ceil(ROWS_PER_PARTITION);
     let balance = if degree > 1 { degree.saturating_mul(PIECES_PER_THREAD) } else { 1 };
     cache.max(balance).clamp(1, PARTITIONS).next_power_of_two()
@@ -432,15 +432,13 @@ impl Run {
     }
 }
 
-/// The scatter partitions one piece of the finishing pass takes, when [`used`] wants fewer of them.
-///
-/// Both counts are powers of two, so every piece covers the same number of them and the whole set is
-/// covered exactly once.
-pub(super) fn partition_range(at: usize, used: usize) -> Result<std::ops::Range<usize>> {
-    if !used.is_power_of_two() || used > PARTITIONS || at >= used {
+/// Map a pair task or a group split to its complete logical partitions.
+/// Each pass uses its own count and hash. The worker index plays no role.
+pub(super) fn partition_range(at: usize, count: usize) -> Result<std::ops::Range<usize>> {
+    if !count.is_power_of_two() || count > PARTITIONS || at >= count {
         return Err(Error::internal("invalid grouped DISTINCT radix partition range"));
     }
-    let per = PARTITIONS / used;
+    let per = PARTITIONS / count;
     Ok((at * per)..((at + 1) * per))
 }
 
@@ -717,21 +715,44 @@ pub(crate) fn null_split(splits: usize) -> usize {
     split_of(group_hash(0, false), splits)
 }
 
-/// Claim adjacent pair partitions once, in radix order within each task.
-/// The caller chooses group splits independently of pair task coalescing.
-/// Consuming the directory here releases any unread runs on error.
-pub(super) fn deduplicate(
+/// The lease limits concurrency. Each task still owns a complete range
+/// of pair partitions, independent of the number of group owners.
+pub(super) struct PairTasks {
     partitions: SealedPartitions<Run>,
-    threads: &Lease<'_>,
-    degree: usize,
-    splits: usize,
-    memory: &Memory,
-) -> Result<Vec<Counted>> {
-    let count = used(partitions.records(), degree);
-    in_parallel(threads, count, degree, "deduplicated the pairs of radix partition", |at| {
-        let partition = partitions.take_range(partition_range(at, count)?)?;
-        distinct_pairs(partition, splits, memory)
-    })
+    pub(super) degree: usize,
+    pub(super) count: usize,
+}
+
+impl PairTasks {
+    pub(super) fn new(partitions: SealedPartitions<Run>, threads: &Lease<'_>) -> Self {
+        let records = partitions.records();
+        let degree = finish_degree(records, PARTITIONS.min(threads.degree()));
+        Self { partitions, degree, count: task_count(records, degree) }
+    }
+
+    /// Keep one result slot per task, even when the entire range is empty.
+    /// Counting pieces use these ordinals to divide a skewed group split.
+    pub(super) fn deduplicate(
+        self,
+        threads: &Lease<'_>,
+        splits: usize,
+        memory: &Memory,
+    ) -> Result<Vec<Option<Counted>>> {
+        in_parallel(
+            threads,
+            self.count,
+            self.degree,
+            "deduplicated the pairs of radix partition",
+            |at| {
+                let range = partition_range(at, self.count)?;
+                let partition = self.partitions.take_range(range)?;
+                if partition.as_ref().is_empty() {
+                    return Ok(None);
+                }
+                distinct_pairs(partition, splits, memory).map(Some)
+            },
+        )
+    }
 }
 
 /// Deduplicates one pair partition and hands over the group of each pair that survived.
@@ -885,7 +906,7 @@ mod tests {
     use super::{
         CHUNK, COMPACT_FROM, Counted, Grouped, PARTITIONS, ROWS_PER_PARTITION, Record, Repeat, Run,
         distinct_pairs, folded, group_hash, group_seed, null_split, partition_range, scatter,
-        scatter_seeded, used,
+        scatter_seeded, task_count,
     };
     use brew_common::Memory;
 
@@ -909,23 +930,80 @@ mod tests {
     /// partition that no piece takes is a set of pairs nobody counts.
     #[test]
     fn the_partitions_the_finish_does_not_want_are_merged_into_the_ones_it_does() {
-        assert_eq!(used(0, 1), 1);
-        assert_eq!(used(1, 1), 1);
-        assert_eq!(used(ROWS_PER_PARTITION, 1), 1);
-        assert_eq!(used(ROWS_PER_PARTITION + 1, 1), 2);
-        assert_eq!(used(999_975, 32), PARTITIONS);
-        assert_eq!(used(usize::MAX, 32), PARTITIONS);
-        assert_eq!(used(0, usize::MAX), PARTITIONS);
+        assert_eq!(task_count(0, 1), 1);
+        assert_eq!(task_count(1, 1), 1);
+        assert_eq!(task_count(ROWS_PER_PARTITION, 1), 1);
+        assert_eq!(task_count(ROWS_PER_PARTITION + 1, 1), 2);
+        assert_eq!(task_count(999_975, 32), PARTITIONS);
+        assert_eq!(task_count(usize::MAX, 32), PARTITIONS);
+        assert_eq!(task_count(0, usize::MAX), PARTITIONS);
         // A query with threads to keep busy takes more pieces than the table size alone asks for.
-        assert_eq!(used(ROWS_PER_PARTITION, 4), 16);
-        assert_eq!(used(0, 32), PARTITIONS);
+        assert_eq!(task_count(ROWS_PER_PARTITION, 4), 16);
+        assert_eq!(task_count(0, 32), PARTITIONS);
         for rows in [0, 1, 40_000, 999_975, usize::MAX] {
             for degree in [1, 2, 4, 32, usize::MAX] {
-                let taken = used(rows, degree);
+                let taken = task_count(rows, degree);
                 let covered: Vec<usize> =
                     (0..taken).flat_map(|at| partition_range(at, taken).unwrap()).collect();
                 assert_eq!(covered, (0..PARTITIONS).collect::<Vec<_>>(), "{rows} rows, {degree}");
             }
+        }
+    }
+
+    #[test]
+    fn empty_pair_tasks_need_no_probe_or_split_storage() {
+        use crate::operators::common::partition::PartitionedRuns;
+        let memory = Memory::unlimited();
+        let workspace = Memory::with_limit(0);
+        let partitions = PartitionedRuns::new(PARTITIONS, Run::len, &memory);
+        let threads = brew_pipeline::Lease::alone();
+        let sealed = partitions.seal().unwrap();
+        let tasks = super::PairTasks::new(sealed, &threads);
+        let result = tasks.deduplicate(&threads, PARTITIONS, &workspace).unwrap();
+        assert!(matches!(result.as_slice(), [None]));
+        assert_eq!(memory.used(), 0);
+        assert_eq!(workspace.peak(), 0);
+    }
+
+    #[test]
+    fn sparse_pair_ranges_keep_their_ordinals_on_a_smaller_lease() {
+        use crate::operators::common::partition::PartitionedRuns;
+        let pool = brew_pipeline::Pool::new(4);
+        for (busy, degree, count) in [(4, 1, 4), (3, 2, 8), (1, 4, 16)] {
+            let _other = pool.lease_all(busy);
+            let threads = pool.lease_all(4);
+            assert_eq!(threads.degree(), degree);
+            let memory = Memory::unlimited();
+            let partitions = PartitionedRuns::new(PARTITIONS, Run::len, &memory);
+            // Pair buckets 16 and 26 share a task only on the serial lease.
+            // Their mixed numeric owners remain 14 and 55 in every case.
+            for _ in 0..16 {
+                let mut runs = std::array::from_fn(|_| Run::new(&memory));
+                scatter(&mut runs, 0, false, 1).unwrap();
+                for _ in 1..COMPACT_FROM {
+                    scatter(&mut runs, 7, true, 1).unwrap();
+                }
+                partitions.combine(Vec::from(runs)).unwrap();
+            }
+            let tasks = super::PairTasks::new(partitions.seal().unwrap(), &threads);
+            assert_eq!((tasks.degree, tasks.count), (degree, count));
+            let result = tasks.deduplicate(&threads, PARTITIONS, &memory).unwrap();
+            for (at, part) in result.iter().enumerate() {
+                let range = partition_range(at, result.len()).unwrap();
+                assert_eq!(part.is_some(), range.contains(&16) || range.contains(&26));
+                if let Some(part) = part {
+                    assert_eq!(
+                        pairs_of(part, 14),
+                        if range.contains(&16) { vec![None] } else { vec![] }
+                    );
+                    assert_eq!(
+                        pairs_of(part, 55),
+                        if range.contains(&26) { vec![Some(7)] } else { vec![] }
+                    );
+                }
+            }
+            drop(result);
+            assert_eq!(memory.used(), 0);
         }
     }
 
