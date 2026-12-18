@@ -384,3 +384,15 @@ GROUP BY k, m, label ORDER BY n DESC LIMIT 2;
 ----
 7	31	hot	16384
 7	-1	hot	4096
+
+# Scatter non-NULL arguments into skewed wide groups. Duplicates cross
+# batch boundaries and the NULL key has its own count.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 4 <> 0 THEN 7 END)::INTEGER AS k,
+             (i % 20)::BIGINT AS v
+      FROM range(20000) t(i))
+GROUP BY k;
+----
+7	15
+NULL	5

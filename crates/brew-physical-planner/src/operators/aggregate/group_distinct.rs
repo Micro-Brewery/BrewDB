@@ -1239,8 +1239,14 @@ impl WideRun {
         self.pairs.len() + self.null_groups.len()
     }
 
+    // Keep the fallible allocation and budget update off the common scatter path.
+    #[inline]
     fn push_pair(&mut self, group: u64, user: i64) -> Result<()> {
-        buffer::push(&mut self.pairs, (group, user), &mut self.held)
+        if self.pairs.len() == self.pairs.capacity() {
+            return buffer::push(&mut self.pairs, (group, user), &mut self.held);
+        }
+        self.pairs.push((group, user));
+        Ok(())
     }
 
     fn push_null(&mut self, group: u64) -> Result<()> {
@@ -1383,7 +1389,8 @@ impl WideExchange {
 
         // The local array and decode buffers die at combine. Each nonempty
         // run carries both payloads and their charge through the last read.
-        if partitions.is_empty() {
+        let first = partitions.is_empty();
+        if first {
             *partitions = buffer::with_capacity(PARTITIONS, scratch)?;
             partitions.resize_with(PARTITIONS, || WideRun {
                 pairs: Vec::new(),
@@ -1410,14 +1417,29 @@ impl WideExchange {
             }
         } else {
             let shift = u64::BITS - PARTITIONS.ilog2();
+            let partition = |g| (spread(mix(0, g)) >> shift) as usize;
             if !user_nulled {
+                // Skip intermediate doublings on the first batch only. Count actual
+                // destinations so a skewed batch pays for no empty partitions.
+                if first && rows > 4 {
+                    let mut counts = [0usize; PARTITIONS];
+                    for &g in codes.iter() {
+                        counts[partition(g)] += 1;
+                    }
+                    for (run, count) in partitions.iter_mut().zip(counts) {
+                        if count != 0 {
+                            let capacity = count.next_power_of_two().max(4);
+                            run.pairs = buffer::with_capacity(capacity, &mut run.held)?;
+                        }
+                    }
+                }
                 for (&g, &u) in codes.iter().zip(user_vals) {
-                    let p = (spread(mix(0, g)) >> shift) as usize;
+                    let p = partition(g);
                     partitions[p].push_pair(g, u)?;
                 }
             } else {
                 for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
-                    let p = (spread(mix(0, g)) >> shift) as usize;
+                    let p = partition(g);
                     if user.is_null_at(row) {
                         partitions[p].push_null(g)?;
                     } else {
@@ -2086,6 +2108,78 @@ mod tests {
         assert_eq!(rows_of(&[result], 1, &signed()), [vec![Value::Integer(3), Value::BigInt(8)]]);
         assert_eq!(memory.used(), 0);
         assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
+    fn wide_distinct_sizes_the_first_hot_run_then_charges_both_buffers_on_growth() {
+        use super::{Key, WideExchange, WideLocal};
+        let limit = 1 << 20;
+        let memory = Memory::with_limit(limit);
+        let mut local = WideLocal::new(&memory);
+        let slot = std::sync::OnceLock::new();
+        let key = Vector::constant(LogicalType::Integer, Value::Integer(7), 17);
+        let keys = [Key::new(&key, &LogicalType::Integer)];
+        let users = Vector::sequence(0, 1, 17);
+        let append =
+            |local: &mut WideLocal, rows| WideExchange::buffer(&slot, &keys, &users, rows, local);
+        assert!(append(&mut local, 17).unwrap());
+        let pair_bytes = size_of::<(u64, i64)>() as u64;
+        let payload = 32 * pair_bytes;
+        let hot = local.partitions.iter().find(|run| run.len() != 0).unwrap();
+        assert_eq!(hot.held.bytes(), payload);
+        let used = memory.used();
+        assert_eq!(used, local.scratch.bytes() + payload);
+        assert_eq!(memory.peak(), used);
+
+        // A full budget still permits the remaining slots to be written.
+        let mut pressure = memory.reserve(limit - used).unwrap();
+        assert!(append(&mut local, 15).unwrap());
+        pressure.shrink(64 * pair_bytes - 1);
+        let error = append(&mut local, 1).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        drop(pressure);
+        assert_eq!(memory.used(), used);
+        assert_eq!(local.partitions.iter().map(super::WideRun::len).sum::<usize>(), 32);
+        let exchange = slot.into_inner().unwrap().unwrap();
+        assert_eq!(exchange.combine(local).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_first_batch_failure_discards_reserved_and_published_runs() {
+        use super::{Key, WideExchange, WideLocal};
+        let limit = 1 << 20;
+        let memory = Memory::with_limit(limit);
+        let slot = std::sync::OnceLock::new();
+        // Two distinct partitions, four pairs each.
+        let groups = Vector::from_values(
+            LogicalType::Integer,
+            &[0, 1, 0, 1, 0, 1, 0, 1].map(Value::Integer),
+        )
+        .unwrap();
+        let keys = [Key::new(&groups, &LogicalType::Integer)];
+        let users = Vector::sequence(0, 1, 8);
+        let buffer = |local: &mut WideLocal| WideExchange::buffer(&slot, &keys, &users, 8, local);
+        let mut done = WideLocal::new(&memory);
+        assert!(buffer(&mut done).unwrap());
+        let batch = memory.used();
+        let exchange = slot.get().unwrap().as_ref().unwrap();
+        exchange.combine(done).unwrap();
+        assert_eq!(exchange.partitions.records().unwrap(), 8);
+
+        // Stop one byte short of allocating the second partition.
+        let pressure = memory.reserve(limit - memory.used() - (batch - 1)).unwrap();
+        let mut local = WideLocal::new(&memory);
+        let error = buffer(&mut local).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        drop(pressure);
+        assert!(local.partitions.iter().all(|run| run.len() == 0));
+        let payload = 4 * size_of::<(u64, i64)>() as u64;
+        assert_eq!(local.partitions.iter().filter(|run| run.held.bytes() == payload).count(), 1);
+        assert_eq!(memory.used(), local.scratch.bytes() + payload);
+        assert_eq!(exchange.combine(local).unwrap_err(), error);
+        assert_eq!(exchange.finish(&brew_pipeline::Lease::alone(), &memory).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
