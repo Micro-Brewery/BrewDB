@@ -935,7 +935,14 @@ impl<'a> Building<'a, '_> {
         let Some(agg_op) = operator.node.downcast_ref::<Aggregate>() else {
             return Err(Error::internal("an aggregate was built from a node that is not one"));
         };
-        let child = &physical.operators()[agg_op.input];
+        let child_at = if let Some(topology) = &self.topology {
+            let stage = topology.graph.stage(occurrence)?;
+            let edge = stage.input.ok_or_else(|| Error::internal("missing aggregate input"))?;
+            agg_op.inputs()[edge.port]
+        } else {
+            agg_op.input
+        };
+        let child = &physical.operators()[child_at];
         let input = child.logical_output();
         let (bound, stored) = match self.aggregate_statistics.take(occurrence) {
             Some(entry) => entry,
@@ -944,24 +951,26 @@ impl<'a> Building<'a, '_> {
             }
         };
         if let Some(stored) = stored {
+            if self.topology.is_some() {
+                return Err(Error::internal("stored aggregate replaced a planned breaker"));
+            }
             // A frequency synopsis replaces the scan. Register its zero counters
             // for EXPLAIN ANALYZE without preparing a cursor or reading rows.
             use statistics::StoredAggregate;
             if matches!(stored, StoredAggregate::Groups(..) | StoredAggregate::Records(_)) {
                 let scan = match child.node.downcast_ref::<brew_physical_planner::Filter>() {
                     Some(filter) => filter.input,
-                    None => agg_op.input,
+                    None => child_at,
                 };
                 self.watch_physical(scan, &physical.operators()[scan]);
             }
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
         let marking = can_mark_input(self.plan, physical, agg_op)?;
-        let below = self.lower_with_marking(physical, agg_op.input, marking)?;
+        let below = self.lower_with_marking(physical, child_at, marking)?;
         let schema = agg_op.output.clone();
-        let id = self.shape.operator(reference);
-        let pipeline = self.shape.pipeline(reference);
-        let counters = self.watch(reference, id, pipeline, "Aggregate", None);
+        let (_, pipeline) = self.position(at, reference);
+        let counters = self.watch_physical(at, operator);
         let context = PrepareContext {
             plan: self.plan,
             logical: reference,
@@ -1509,6 +1518,63 @@ mod tests {
             }
         }
         Ok((rows, metrics))
+    }
+
+    #[test]
+    fn nested_grouped_breakers_follow_rebuilt_inputs_even_with_one_origin() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Aggregate #2 groups=[#1.1::BIGINT] aggregates=[count_star()::BIGINT]\n",
+            "  Sort [#1.0::INTEGER ASC NULLS LAST]\n",
+            "    Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n",
+            "      Filter (#0.0::INTEGER > 0::INTEGER)::BOOLEAN\n",
+            "        TableScan memory.main.t AS t #0 [x::INTEGER]"
+        ))?;
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[0, 1, 1, 2, 3].map(|x| vec![Value::Integer(x)]))?;
+        let resolver = TestCatalog(&catalog);
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let sort = original.input_id(original.root_id(), 0)?;
+        let inner = original.input_id(sort, 0)?;
+        // Drop the sort and emit both breakers at the outer aggregate.
+        let rebuilt = original.rebuild(&plan, &mut |step| {
+            if [inner, sort].contains(&step.id()) {
+                return Ok(step.inputs()[0]);
+            }
+            if step.id() == original.root_id() {
+                let first = step.push(original.operator(inner)?.node.as_ref(), step.inputs())?;
+                return step.push(step.original().node.as_ref(), &[first]);
+            }
+            step.keep()
+        })?;
+        let check = |physical: &PhysicalPlan, inner_pipeline: u32| -> Result<()> {
+            let (mut rows, doc) = run_measured(&plan, physical, &resolver, 1)?;
+            rows.sort_by_key(|row| row[0].as_i64());
+            assert_eq!(rows, [[1, 2], [2, 1]].map(|r| r.map(Value::BigInt).to_vec()));
+            assert_eq!(doc.pipelines.len(), inner_pipeline as usize + 1);
+            let mut groups: Vec<_> =
+                doc.operators.iter().filter(|op| op.kind == "Aggregate").collect();
+            groups.sort_by_key(|op| op.pipeline);
+            let [outer, inner] = groups[..] else { panic!("expected two grouped breakers") };
+            assert_eq!((outer.pipeline, outer.rows_in, outer.rows_out), (1, 3, 2));
+            assert_eq!((inner.pipeline, inner.rows_in, inner.rows_out), (inner_pipeline, 4, 3));
+            if inner_pipeline == 2 {
+                assert_eq!(inner.parent, Some(outer.id));
+                assert_eq!(outer.id, Shape::of(&plan).operator(plan.root()));
+                assert!(inner.id >= Shape::of(&plan).operators());
+            }
+            Ok(())
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| check(&rebuilt, 2));
+            check(&original, 3)?;
+            other.join().unwrap()
+        })?;
+        check(&original, 3)
     }
 
     #[test]

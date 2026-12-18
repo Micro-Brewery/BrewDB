@@ -96,7 +96,7 @@ impl PhysicalPlan {
         self.topology(allow_terminal, None)
     }
 
-    /// Resolve ordinary hash probes against the statement's expression owner.
+    /// Resolve ordinary hash probes and grouped breakers against the statement's expression owner.
     /// A binder using sibling walks must rule them out before installing this graph.
     /// Keep their key splits even when a different node requires legacy binding.
     ///
@@ -127,11 +127,16 @@ impl PhysicalPlan {
             let operator = &op.node;
             if operator.downcast_ref::<crate::Consistent>().is_some()
                 || operator.downcast_ref::<crate::CteScan>().is_some()
-                || operator.downcast_ref::<crate::Aggregate>().is_some()
                 || operator.downcast_ref::<crate::Explain>().is_some()
                 || operator.downcast_ref::<crate::DependentJoin>().is_some()
             {
                 return Ok(None);
+            }
+            if let Some(aggregate) = operator.downcast_ref::<crate::Aggregate>() {
+                let Some((plan, _)) = &joins else { return Ok(None) };
+                if !aggregate.requires_grouped_input(plan, self.operators(), at) {
+                    return Ok(None);
+                }
             }
             let input = |port| self.input_id(node, port).map(|source| StageInput { port, source });
             let (capabilities, driving, held) = match operator.input_order() {

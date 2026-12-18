@@ -190,6 +190,44 @@ fn joins_without_supported_hash_probes_stay_out_of_the_graph() -> Result<()> {
 }
 
 #[test]
+fn grouped_breakers_need_a_fixed_input_before_storage_lookup() -> Result<()> {
+    let grouped = "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]";
+    let scan = "TableScan memory.main.t AS t #0 [x::INTEGER]";
+    let plan = Plan::parse(&format!("{grouped}\n  {scan}"))?;
+    let physical = plan_physical(&plan, plan.root())?;
+    assert!(physical.execution_topology(false)?.is_none());
+    let graph = physical.execution_topology_with_joins(&plan, false)?.0.unwrap();
+    let stage = graph.stage(physical.root_id())?;
+    assert_eq!(stage.capabilities, ExecutionCapabilities::BREAKER);
+    assert_eq!((stage.pipeline, stage.output_pipeline), (1, Some(0)));
+    let input = stage.input.unwrap();
+    assert_eq!(input.port, 0);
+    assert_eq!(input.source, physical.input_id(stage.node, 0)?);
+    assert_eq!(graph.stage(input.source)?.output_pipeline, Some(1));
+    assert_eq!(graph.dependencies(), &[vec![1], vec![]]);
+
+    for text in [
+        format!("Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  {scan}"),
+        format!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT]\n  {scan}"
+        ),
+        format!("Limit 1 offset 0\n  {grouped}\n    {scan}"),
+        format!("Filter (#1.1::BIGINT > 1::BIGINT)::BOOLEAN\n  {grouped}\n    {scan}"),
+        format!(
+            "TopN 1 offset 0 [#2.0::BIGINT DESC NULLS LAST]\n  Project #2 [#1.1::BIGINT AS n]\n    {grouped}\n      {scan}"
+        ),
+        format!(
+            "Aggregate #2 groups=[] aggregates=[count(#1.0::INTEGER)::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    {scan}"
+        ),
+    ] {
+        let plan = Plan::parse(&text)?;
+        let physical = plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none(), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
     let plan = Plan::parse(concat!(
         "TopN 1 offset 0 [#0.0::INTEGER ASC NULLS FIRST]\n",

@@ -17,6 +17,16 @@ WHERE keep_row GROUP BY k ORDER BY k NULLS LAST;
 1	7	2
 NULL	2	2
 
+# Both groups have two rows but different minima. The outer aggregation
+# must consume the completed inner result, including the NULL key's row.
+query III
+SELECT n, count(*), min(m) FROM (
+    SELECT k, count(*) AS n, min(v::INTEGER) AS m
+    FROM selected_rows WHERE keep_row GROUP BY k
+) q GROUP BY n;
+----
+2	2	2
+
 query II
 SELECT k, count(DISTINCT v::INTEGER) FROM selected_rows
 WHERE keep_row GROUP BY k ORDER BY k NULLS LAST;
