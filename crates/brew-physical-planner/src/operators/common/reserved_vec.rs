@@ -1,25 +1,25 @@
-//! Fixed-width aggregate buffers. The caller owns the reservation for the
+//! Fixed-width operator buffers. The caller owns the reservation for the
 //! vectors that move together. Replacements briefly own both allocations.
 use brew_common::{Error, Reservation, Result};
 
-pub(super) fn bytes<T>(values: &Vec<T>) -> u64 {
+pub(crate) fn bytes<T>(values: &Vec<T>) -> u64 {
     (values.capacity() * size_of::<T>()) as u64
 }
 
-pub(super) fn with_capacity<T>(capacity: usize, held: &mut Reservation) -> Result<Vec<T>> {
+pub(crate) fn with_capacity<T>(capacity: usize, held: &mut Reservation) -> Result<Vec<T>> {
     if capacity == 0 {
         return Ok(Vec::new());
     }
     let requested = capacity
         .checked_mul(size_of::<T>())
         .filter(|&size| size <= isize::MAX as usize)
-        .ok_or_else(|| Error::out_of_memory("aggregate buffer too large"))?
+        .ok_or_else(|| Error::out_of_memory("operator buffer too large"))?
         as u64;
     held.grow(requested)?;
     let mut values = Vec::new();
     if values.try_reserve_exact(capacity).is_err() {
         held.shrink(requested);
-        return Err(Error::out_of_memory("could not allocate aggregate buffer"));
+        return Err(Error::out_of_memory("could not allocate operator buffer"));
     }
     let extra = bytes(&values) - requested;
     if extra != 0
@@ -33,7 +33,7 @@ pub(super) fn with_capacity<T>(capacity: usize, held: &mut Reservation) -> Resul
 }
 
 /// Retain the old buffer until allocation and calibration have succeeded.
-pub(super) fn set_capacity<T>(
+pub(crate) fn set_capacity<T>(
     values: &mut Vec<T>,
     capacity: usize,
     held: &mut Reservation,
@@ -50,7 +50,7 @@ pub(super) fn set_capacity<T>(
 }
 
 #[inline]
-pub(super) fn push<T>(values: &mut Vec<T>, value: T, held: &mut Reservation) -> Result<()> {
+pub(crate) fn push<T>(values: &mut Vec<T>, value: T, held: &mut Reservation) -> Result<()> {
     if values.len() == values.capacity() {
         set_capacity(values, values.len().saturating_mul(2).max(4), held)?;
     }
