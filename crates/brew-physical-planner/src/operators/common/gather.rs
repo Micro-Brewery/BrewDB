@@ -6,11 +6,8 @@
 //! In push terms that is two pipelines and a dependency between them, and the pipeline that is
 //! depended on ends in a sink that keeps its rows and does nothing else.
 //!
-//! This is that sink, and there are two of it. [`Gather`] takes its input apart into rows, which
-//! come out through a [`Rows`] handle, and [`Keep`] holds the chunks as they were given to it and
-//! fills a [`Buffered`]. Which one an operator wants is decided by what it does with the side: one
-//! that answers a row at a time wants rows, and one that replays the side as it stands wants the
-//! chunks it was handed.
+//! [`Gathering`] stores individual rows for operators that consume them one at
+//! a time. [`Keep`] keeps the input chunks intact for replay through [`Buffered`].
 
 use std::sync::{Arc, Mutex};
 
@@ -24,40 +21,6 @@ use crate::operators::Buffered;
 use crate::operators::common::rows;
 use crate::operators::join::sideways::{self, Sideways};
 
-/// Rows somebody gathered, readable once the pipeline that filled them has finished.
-///
-/// Cloning one gives another handle on the same rows.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct Rows {
-    held: Arc<Mutex<Vec<Vec<Value>>>>,
-}
-
-impl Rows {
-    /// Take the rows out, leaving nothing behind.
-    ///
-    /// Taking rather than borrowing, because the one caller is a `finalize` that is about to turn
-    /// them into something else and holding two copies of a side of a join is the thing the memory
-    /// budget exists to stop.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::Internal`](brew_common::ErrorCode::Internal) if a thread panicked while holding
-    /// them.
-    pub(crate) fn take(&self) -> Result<Vec<Vec<Value>>> {
-        Ok(std::mem::take(&mut *self.held.lock().map_err(poisoned)?))
-    }
-}
-
-/// A sink that keeps every row it is given.
-#[derive(Debug)]
-pub(crate) struct Gather {
-    memory: Memory,
-    out: Rows,
-    /// What the gathered rows are charged, kept until this sink is dropped, which is when the
-    /// operator that depended on them is done with them.
-    charged: Mutex<Vec<Reservation>>,
-}
-
 /// What one instance of a gather is holding.
 #[derive(Debug)]
 pub(crate) struct Gathering {
@@ -66,50 +29,6 @@ pub(crate) struct Gathering {
     /// What the vector holding the rows has been charged for, so that its doubling is charged once
     /// per growth rather than once per chunk. See [`rows::capacity`].
     counted: u64,
-}
-
-impl Gather {
-    /// A gather and the handle its rows come out of.
-    pub(crate) fn new(memory: &Memory) -> (Self, Rows) {
-        let out = Rows::default();
-        let gather =
-            Self { memory: memory.clone(), out: out.clone(), charged: Mutex::new(Vec::new()) };
-        (gather, out)
-    }
-}
-
-impl Sink for Gather {
-    type Local = Gathering;
-
-    fn local(&self) -> Gathering {
-        Gathering { rows: Vec::new(), charged: self.memory.reservation(), counted: 0 }
-    }
-
-    /// Not yet, because the rows come back out in the order they went in.
-    ///
-    /// A join reads this side row by row and a set operation walks it, so the order two instances
-    /// combined in is the order of part of the answer. Nothing here is wrong with more than one
-    /// instance, it is just that the answer would come out in an order that depends on which thread
-    /// read which morsel. What unblocks it is either a hash join, which does not care what order it
-    /// built in, or a gather that keeps the morsel each row came from the way the root does.
-    fn parallel(&self) -> bool {
-        false
-    }
-
-    fn sink(&self, chunk: &Chunk, local: &mut Gathering) -> Result<Progress> {
-        take(chunk, local)?;
-        Ok(Progress::More)
-    }
-
-    fn combine(&self, local: Gathering) -> Result<()> {
-        self.out.held.lock().map_err(poisoned)?.extend(local.rows);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
-        Ok(())
-    }
-
-    fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Reads one chunk into rows and charges what they took.
@@ -324,10 +243,10 @@ pub(crate) fn widen(
 
 #[cfg(test)]
 mod tests {
-    use brew_common::{LogicalType, Memory, Value};
+    use brew_common::{LogicalType, Memory};
     use brew_vector::{Data, Vector};
 
-    use super::{Chunk, Gather, Keep, Sink};
+    use super::{Chunk, Keep, Sink};
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))
@@ -335,58 +254,7 @@ mod tests {
         Chunk::new(vec![column]).expect("one column is one length")
     }
 
-    fn first(rows: &[Vec<Value>]) -> Vec<Value> {
-        rows.iter().map(|row| row[0].clone()).collect()
-    }
-
-    #[test]
-    fn what_goes_in_comes_out_in_the_order_it_was_combined() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-
-        let mut local = gather.local();
-        gather.sink(&chunk(&[1, 2]), &mut local).expect("two rows");
-        gather.sink(&chunk(&[3]), &mut local).expect("one more");
-        gather.combine(local).expect("the one instance");
-        gather.finalize(&brew_pipeline::Lease::alone()).expect("nothing to do");
-
-        assert_eq!(
-            first(&rows.take().expect("readable")),
-            [Value::Integer(1), Value::Integer(2), Value::Integer(3)]
-        );
-    }
-
-    /// Every instance's rows end up in the one list. What order the instances combine in is what
-    /// decides the order of the list, which is why the operator that reads it either does not care
-    /// or has to sort it, and a set operation does not care.
-    #[test]
-    fn two_instances_both_end_up_in_the_one_list() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-
-        let mut left = gather.local();
-        let mut right = gather.local();
-        gather.sink(&chunk(&[1]), &mut left).expect("one row");
-        gather.sink(&chunk(&[2]), &mut right).expect("one row");
-        gather.combine(left).expect("the first instance");
-        gather.combine(right).expect("the second instance");
-
-        assert_eq!(first(&rows.take().expect("readable")), [Value::Integer(1), Value::Integer(2)]);
-    }
-
-    /// Taking leaves nothing behind, because the caller is about to turn the rows into something
-    /// else and two copies of a side of a join is what the memory budget exists to stop.
-    #[test]
-    fn taking_the_rows_empties_them() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-        gather.combine(gather.local()).expect("an instance that saw nothing");
-
-        assert!(rows.take().expect("readable").is_empty());
-        assert!(rows.take().expect("readable").is_empty());
-    }
-
-    /// The other sink in here. What goes in comes back as the chunks it went in as, and an empty
+    /// What goes in comes back as the chunks it went in as, and an empty
     /// one is not one of them, because an operator replaying this side would pair every row it has
     /// with it and produce nothing each time.
     #[test]
