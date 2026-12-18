@@ -10,8 +10,8 @@ use brew_common::{Error, LogicalType, Result, Session, SqlState, Value};
 use brew_logical_planner::bind::{Bound, Parameters, Write, missing_relation};
 use brew_parser::ast;
 use brew_parser::statement::{
-    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind, TypeStatement,
-    UpdateStatement, single_statement,
+    DeleteStatement, InsertStatement, SelectStatement, SqlStatement, StatementKind,
+    TransactionStatement, TypeStatement, UpdateStatement, single_statement,
 };
 use brew_storage::WriteGuard;
 use brew_vector::Chunk;
@@ -650,6 +650,20 @@ impl Shared {
             return Ok(result);
         }
         let writing = self.writing();
+        // The parser has already resolved transaction control. Recheck invalidation
+        // under the instance writer, without taking a catalog write lock for BEGIN
+        // or acquiring a snapshot just to end an empty transaction.
+        if let [stmt] = stmts
+            && let Some(control) = stmt.downcast_ref::<TransactionStatement>()
+        {
+            let result = kept(sql, parse_ns, query_context, |_| {
+                self.seams(sql)?;
+                self.check_catalog_available()?;
+                self.transaction(control.action, query_context)
+            });
+            let settled = self.settle_transaction(writing);
+            return result.and_then(|result| settled.map(|()| result));
+        }
         let result = kept(sql, parse_ns, query_context, |noted| {
             self.execute_mirrored(stmts, sql, parameters, query_context, parse_ns, true, noted)
         });

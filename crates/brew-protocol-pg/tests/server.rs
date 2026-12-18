@@ -2103,6 +2103,98 @@ fn a_long_query_keeps_no_query_of_another_session_waiting() {
     server.stop().unwrap();
 }
 
+/// Flush makes Execute observable before Sync. Keep a reader in the executor through both
+/// messages, so neither starting nor committing the implicit read can wait for that reader.
+#[test]
+fn a_reader_can_execute_and_sync_while_another_reader_waits() {
+    let dirs = Dirs::new("pgdelaysync");
+    let server = start(dirs.config()).unwrap();
+    let mut long = Client::unix(&server);
+    let (pid, key) = connect(&mut long, PROTOCOL_3_0);
+    let mut other = Client::unix(&server);
+    connect(&mut other, PROTOCOL_3_0);
+
+    // Releasing 1 signals that the query has started. Only cancellation should end its
+    // wait for 2. The lock timeout bounds the wait if the other session cannot progress.
+    assert_eq!(tags(&long.query("set lock_timeout = 6000")), "CZ");
+    assert_eq!(scalar(&mut long, "select pg_advisory_lock(1)"), "");
+    assert_eq!(scalar(&mut other, "select pg_advisory_lock(2)"), "");
+    long.send(&Frontend::Query(b"select pg_advisory_unlock(1), pg_advisory_lock(2)"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    while scalar(&mut other, "select pg_try_advisory_lock(1)") == "f" {
+        assert!(std::time::Instant::now() < deadline, "reader did not release lock 1");
+    }
+    other.parse("", "select $1::int4 + 1", &[]);
+    other.bind("", "", &[], &[Some(b"41")]);
+    other.execute("", 0);
+    other.send(&Frontend::Flush);
+    let messages = [(); 4].map(|()| other.next().unwrap());
+    assert_eq!(tags(&messages), "12DC");
+    assert_eq!(data_row(&messages[2]), [Some(b"42".to_vec())]);
+    let ready = other.sync();
+    assert_eq!(tags(&ready), "Z");
+    assert_eq!(ready[0].body, b"I");
+
+    // A client-opened block survives Sync. Its failed state lasts until ROLLBACK.
+    assert_eq!(other.query("begin").last().unwrap().body, b"T");
+    other.parse("", "select 1 / 0", &[]);
+    other.bind("", "", &[], &[]);
+    other.execute("", 0);
+    let failed = other.sync();
+    assert_eq!(
+        failed.iter().find(|m| m.tag == b'E').unwrap().field(b'C').as_deref(),
+        Some("22012")
+    );
+    assert_eq!(failed.last().unwrap().body, b"E");
+    assert_eq!(other.query("rollback").last().unwrap().body, b"I");
+
+    let mut canceler = Client::tcp(&server);
+    canceler.packet(&Packet::Cancel(Cancel { pid, key: &key }));
+    assert!(canceler.rest().is_empty());
+    let messages = long.until_ready();
+    let error = messages.iter().find(|m| m.tag == b'E').unwrap();
+    assert_eq!(error.field(b'C').as_deref(), Some("57014"));
+    assert_eq!(messages.last().unwrap().body, b"I");
+    assert_eq!(scalar(&mut long, "select 42"), "42");
+    assert_eq!(scalar(&mut other, "select 42"), "42");
+    server.stop().unwrap();
+}
+
+/// Flush delivers the command tag without making the write visible. A later error before
+/// Sync must undo it, even if Execute was the only message available when it ran.
+#[test]
+fn a_flushed_write_can_still_roll_back_before_sync() {
+    let dirs = Dirs::new("pgflushwrite");
+    let server = start(dirs.config()).unwrap();
+    let mut writer = Client::unix(&server);
+    connect(&mut writer, PROTOCOL_3_0);
+    let mut reader = Client::unix(&server);
+    connect(&mut reader, PROTOCOL_3_0);
+    assert_eq!(tags(&writer.query("create table t (i integer)")), "CZ");
+    for fail in [true, false] {
+        writer.parse("", "insert into t values (42)", &[]);
+        writer.bind("", "", &[], &[]);
+        writer.execute("", 0);
+        writer.send(&Frontend::Flush);
+        assert_eq!(tags(&[(); 3].map(|()| writer.next().unwrap())), "12C");
+        assert_eq!(scalar(&mut reader, "select count(*) from t"), "0");
+        if fail {
+            writer.parse("", "select from", &[]);
+            writer.parse("", "select 1", &[]);
+        }
+        let messages = writer.sync();
+        assert_eq!(tags(&messages), if fail { "EZ" } else { "Z" });
+        if fail {
+            assert_eq!(messages[0].field(b'C').as_deref(), Some("42601"));
+        }
+        assert_eq!(messages.last().unwrap().body, b"I");
+        for client in [&mut writer, &mut reader] {
+            assert_eq!(scalar(client, "select count(*) from t"), if fail { "0" } else { "1" });
+        }
+    }
+    server.stop().unwrap();
+}
+
 /// A temporary table, view or sequence belongs to the session that made it, and goes when that
 /// session ends. One made inside a transaction that rolled back was never there.
 #[test]
