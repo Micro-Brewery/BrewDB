@@ -847,7 +847,7 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: false,
         };
-        let counted_input = if agg_op.has_original_expressions(self.plan) {
+        let counted_input = if agg_op.can_use_logical_statistics(self.plan) {
             count_scan_bound(self.plan, self.catalog, input)?
         } else {
             None

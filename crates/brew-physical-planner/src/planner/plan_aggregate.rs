@@ -37,6 +37,7 @@ pub(super) fn plan_aggregate(
         provided: operators[input].node.properties(),
         clustered: plan.clustered(index),
         grouped: plan.grouped(index),
+        input_rewritten: false,
     }))
 }
 

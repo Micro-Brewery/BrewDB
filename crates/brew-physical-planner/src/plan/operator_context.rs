@@ -48,6 +48,7 @@ pub struct OperatorContext<'a> {
     /// Binding service backed by the original expression owner.
     pub expressions: &'a dyn ExpressionBinder,
     predecessors: &'a [Operator],
+    rewrite: Option<(&'a [usize], &'a [bool])>,
 }
 
 impl<'a> OperatorContext<'a> {
@@ -58,7 +59,21 @@ impl<'a> OperatorContext<'a> {
         expressions: &'a dyn ExpressionBinder,
         predecessors: &'a [Operator],
     ) -> Self {
-        Self { logical, expressions, predecessors }
+        Self { logical, expressions, predecessors, rewrite: None }
+    }
+
+    pub(crate) fn for_rewrite(mut self, inputs: &'a [usize], changed: &'a [bool]) -> Self {
+        self.rewrite = Some((inputs, changed));
+        self
+    }
+
+    /// Whether a rewrite replaced an input or changed roots or layout below it.
+    /// Operators use this to discard proofs tied to the original input.
+    #[must_use]
+    pub fn inputs_changed(&self, inputs: &[usize]) -> bool {
+        self.rewrite.is_some_and(|(previous, changed)| {
+            previous != inputs || inputs.iter().any(|&i| changed.get(i).copied().unwrap_or(true))
+        })
     }
 
     /// Resolve a preceding physical input.
@@ -77,6 +92,7 @@ impl std::fmt::Debug for OperatorContext<'_> {
         f.debug_struct("OperatorContext")
             .field("logical", &self.logical)
             .field("predecessors", &self.predecessors)
+            .field("rewrite", &self.rewrite)
             .finish_non_exhaustive()
     }
 }

@@ -162,3 +162,35 @@ fn aggregate_uses_physical_positions_after_equal_width_reordering() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn unchanged_aggregate_drops_logical_proofs_after_an_input_rewrite() -> Result<()> {
+    let mut plan = Plan::parse(concat!(
+        "Aggregate #2 groups=[#1.0::INTEGER] aggregates=[min(#1.1::INTEGER)::INTEGER]\n",
+        "  Project #1 [#0.0::INTEGER AS a, #0.1::INTEGER AS b]\n",
+        "    TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]"
+    ))?;
+    plan.cluster(2);
+    plan.densify(2, 1, 4);
+    plan.bound_key(2, 1, 4);
+    let original = plan_physical(&plan, plan.root())?;
+    let changed = original.rewrite(&plan, &mut |node, ctx| {
+        let mut roots = node.expressions().to_vec();
+        if node.name() == "Project" {
+            roots.reverse();
+        }
+        node.with_new_expressions(&roots, ctx)
+    })?;
+    let reused = changed
+        .rewrite(&plan, &mut |node, ctx| node.with_new_expressions(node.expressions(), ctx))?;
+    for physical in [&changed, &reused] {
+        let Rel::Aggregate { runs, .. } = lower_physical(physical, &plan).unwrap() else {
+            panic!("aggregate")
+        };
+        assert!(runs.is_none());
+        assert!(physical.has_rewritten_aggregates());
+        check(&plan, physical, &[(10, 1), (20, 2)])?;
+    }
+    assert!(!original.has_rewritten_aggregates());
+    check(&plan, &original, &[(1, 10), (2, 20), (3, 10), (4, 20)])
+}

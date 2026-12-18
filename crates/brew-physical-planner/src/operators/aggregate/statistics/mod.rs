@@ -89,7 +89,7 @@ fn eligible_aggregate_input(plan: &Plan, nodes: &[Operator], aggregate: &Aggrega
         return false;
     }
     if let Some(grouping) = child.node.downcast_ref::<Aggregate>() {
-        return grouping.has_original_expressions(plan)
+        return grouping.can_use_logical_statistics(plan)
             && eligible_input(plan, &nodes[grouping.input]);
     }
     if let Some(filter) = child.node.downcast_ref::<crate::Filter>() {
@@ -274,7 +274,7 @@ impl PhysicalPlan {
             op
         };
         let Some(aggregate) = op.node.downcast_ref::<Aggregate>() else { return Ok(None) };
-        if !aggregate.has_original_expressions(plan)
+        if !aggregate.can_use_logical_statistics(plan)
             || !eligible_aggregate_input(plan, nodes, aggregate)
         {
             return Ok(None);
@@ -305,7 +305,7 @@ impl PhysicalPlan {
             .get(index)
             .and_then(|op| op.node.downcast_ref::<Aggregate>())
             .ok_or_else(|| Error::internal("expected a physical aggregate"))?;
-        if !aggregate.has_original_expressions(plan) {
+        if !aggregate.can_use_logical_statistics(plan) {
             return Ok((AggregateBound::default(), None));
         }
         let bound = aggregate_bound(plan, nodes, index);
