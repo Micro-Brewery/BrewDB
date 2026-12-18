@@ -138,6 +138,17 @@ GROUP BY a.region ORDER BY a.region;
 north	10	20
 south	20	30
 
+# The grouped result needs both the build column and the filter's input.
+query TII
+SELECT a.region, min(b.amount) FILTER (WHERE a.amount < b.amount), count(*)
+FROM sales a JOIN sales b ON a.region = b.region
+WHERE b.amount > 10
+GROUP BY a.region ORDER BY a.region;
+----
+east	NULL	1
+north	20	2
+south	15	2
+
 statement ok
 DROP TABLE sales;
 

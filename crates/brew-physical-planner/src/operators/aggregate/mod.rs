@@ -83,13 +83,25 @@ impl PhysicalOperator for Aggregate {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let _ = context.input(self.input)?;
-        self.effective_expressions()?;
-        if self.output.width() != (self.groups.len + self.aggregates.len) as usize {
+        let child = context.input(self.input)?;
+        let (groups, calls) = self.effective_expressions()?;
+        if self.output.width() != self.exprs.len() {
             return Err(Error::internal(
                 "physical Aggregate output width disagrees with groups+aggregates",
             ));
         }
+        for (at, &root) in self.exprs.iter().enumerate() {
+            let binding = self.output.bindings()[at];
+            if binding.table != self.index
+                || binding.column as usize != at
+                || context.expressions.expr_type(root) != &self.output.fields()[at].ty
+            {
+                return Err(Error::internal(
+                    "physical Aggregate expression disagrees with its output slot",
+                ));
+            }
+        }
+        context.expressions.bind_aggregate(groups, calls, child.output())?;
         Ok(())
     }
 
@@ -109,7 +121,7 @@ impl PhysicalOperator for Aggregate {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Aggregate expression rewrite changed arity"));
@@ -121,6 +133,7 @@ impl PhysicalOperator for Aggregate {
             updated.grouped = false;
         }
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }
@@ -160,6 +173,12 @@ impl Aggregate {
             .copied())
     }
 
+    /// A replacement node can retain the original flags even after changing its keys.
+    #[must_use]
+    pub fn has_clustered_input(&self, plan: &dyn ExprAccess) -> bool {
+        self.clustered && self.exprs.starts_with(plan.expr_list(self.groups))
+    }
+
     /// Bind grouping kernels to the current input layout and downstream bounds.
     ///
     /// # Errors
@@ -173,6 +192,10 @@ impl Aggregate {
     ) -> Result<crate::OperatorStates<'q>> {
         let index = self.index;
         let (groups, calls) = self.effective_expressions()?;
+        // Dense ranges can depend on the call shape as well as the key. The
+        // logical index stays the same even when either has been replaced.
+        let original = self.has_original_expressions(ctx.plan);
+        let bound = if original { bound } else { AggregateBound::default() };
         let (aggregate, out) = sink::AggregateSink::new_expressions(
             ctx.plan,
             ctx.input(0)?,
@@ -186,14 +209,14 @@ impl Aggregate {
             Some(limit) => aggregate.limit_groups(limit),
             None => aggregate,
         };
-        let aggregate = match ctx.plan.presized(index).filter(|_| !self.clustered) {
+        let aggregate = match ctx.plan.presized(index).filter(|_| original && !self.clustered) {
             Some(groups) => aggregate.presize(match bound.max_groups {
                 Some(limit) => groups.min(u64::try_from(limit).unwrap_or(u64::MAX)),
                 None => groups,
             }),
             None => aggregate,
         };
-        let aggregate = match counted_input {
+        let aggregate = match counted_input.filter(|_| original) {
             Some(rows) => aggregate.counted_input(rows),
             None => aggregate,
         };
@@ -202,19 +225,16 @@ impl Aggregate {
         } else {
             aggregate
         };
-        let original_keys = groups == ctx.plan.expr_list(self.groups);
-        let aggregate = match ctx.plan.dense(index).filter(|_| original_keys) {
+        let aggregate = match ctx.plan.dense(index).filter(|_| original) {
             Some((low, values)) => aggregate.over_range(low, values),
             None => aggregate,
         };
-        let aggregate = match ctx.plan.key_ends(index).filter(|_| original_keys) {
+        let aggregate = match ctx.plan.key_ends(index).filter(|_| original) {
             Some((low, values)) => aggregate.within(low, values),
             None => aggregate,
         };
-        let aggregate = if self.grouped {
-            aggregate.grouped()
-        } else if self.clustered {
-            aggregate.clustered()
+        let aggregate = if self.has_clustered_input(ctx.plan) {
+            if self.grouped { aggregate.grouped() } else { aggregate.clustered() }
         } else {
             aggregate
         };

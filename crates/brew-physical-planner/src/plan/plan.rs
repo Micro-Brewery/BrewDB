@@ -12,6 +12,7 @@ use std::sync::Arc;
 pub struct PhysicalPlan {
     operators: Vec<Operator>,
     rewritten_joins: bool,
+    rewritten_aggregates: bool,
 }
 
 impl PhysicalPlan {
@@ -25,7 +26,12 @@ impl PhysicalPlan {
                 .downcast_ref::<crate::Join>()
                 .is_some_and(|join| join.exprs != expressions.expr_list(join.conditions))
         });
-        let plan = Self { operators, rewritten_joins };
+        let rewritten_aggregates = operators.iter().any(|op| {
+            op.node
+                .downcast_ref::<crate::Aggregate>()
+                .is_some_and(|agg| !agg.has_original_expressions(expressions))
+        });
+        let plan = Self { operators, rewritten_joins, rewritten_aggregates };
         plan.validate(expressions)?;
         Ok(plan)
     }
@@ -34,6 +40,18 @@ impl PhysicalPlan {
     #[must_use]
     pub fn has_rewritten_joins(&self) -> bool {
         self.rewritten_joins
+    }
+
+    /// Whether an aggregate now reads different keys or calls than its logical source.
+    #[must_use]
+    pub fn has_rewritten_aggregates(&self) -> bool {
+        self.rewritten_aggregates
+    }
+
+    /// Logical column pruning can omit inputs introduced by a physical rewrite.
+    #[must_use]
+    pub fn preserve_columns(&self) -> bool {
+        self.rewritten_joins || self.rewritten_aggregates
     }
 
     /// Nodes in preparation order, accessed through PhysicalOperator.

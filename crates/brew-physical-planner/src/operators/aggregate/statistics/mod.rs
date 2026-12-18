@@ -386,12 +386,43 @@ mod tests {
 
     impl<'a> TableResolver<'a> for NoTables {
         fn resolve_table(&self, _: &str, _: &str, _: &str) -> Result<&'a dyn TableStorage> {
-            panic!("a volatile grouping must not probe storage");
+            panic!("an ineligible aggregate must not probe storage");
         }
 
         fn share(&self) -> Arc<dyn TableResolver<'a> + 'a> {
             Arc::new(Self)
         }
+    }
+
+    #[test]
+    fn rewritten_groups_do_not_inherit_the_count_bound_or_probe_storage() {
+        let mut plan = Plan::parse(
+            "TopN 1 offset 0 [#1.1::BIGINT DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n    TableScan memory.main.t AS t #0 [x::INTEGER, y::INTEGER]",
+        ).unwrap();
+        let key = plan.add_expression(
+            ColumnExpr::new(logical::ColumnBinding::new(0, 1)),
+            LogicalType::Integer,
+        );
+        let original = crate::plan_physical(&plan, plan.root()).unwrap();
+        let changed = original
+            .rewrite(&plan, &mut |node, ctx| {
+                if node.downcast_ref::<Aggregate>().is_some() {
+                    node.with_new_expressions(&[key, node.expressions()[1]], ctx)
+                } else {
+                    node.with_new_expressions(node.expressions(), ctx)
+                }
+            })
+            .unwrap();
+        assert!(!original.preserve_columns());
+        assert!(changed.has_rewritten_aggregates() && changed.preserve_columns());
+        assert!(!changed.has_rewritten_joins());
+        let mut statistics =
+            changed.aggregate_statistics(&plan, &NoTables, &Session::new()).unwrap();
+        assert!(!statistics.is_exact());
+        let (bound, stored) = statistics.take(&changed.operators()[1]).unwrap();
+        assert!(stored.is_none());
+        assert_eq!(bound.top_counts, None);
+        assert_eq!(aggregate_bound(&plan, original.operators(), 1).top_counts, Some((1, 0)));
     }
 
     #[test]

@@ -787,7 +787,7 @@ impl<'a> Building<'a, '_> {
         };
         let filters = JoinFilters {
             relations: [parent, driving_logical],
-            preserve_columns: physical.has_rewritten_joins(),
+            preserve_columns: physical.preserve_columns(),
             below: &self.armed[from..],
             exact: &lookup,
         };
@@ -850,12 +850,12 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: false,
         };
-        let state = agg_op.prepare_bounded(
-            &context,
-            self.memory,
-            bound,
-            count_scan_bound(self.plan, self.catalog, input)?,
-        )?;
+        let counted_input = if agg_op.has_original_expressions(self.plan) {
+            count_scan_bound(self.plan, self.catalog, input)?
+        } else {
+            None
+        };
+        let state = agg_op.prepare_bounded(&context, self.memory, bound, counted_input)?;
         self.connect_breaker(below, pipeline, state, schema, counters)
     }
 
