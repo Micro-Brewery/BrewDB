@@ -137,3 +137,11 @@ NULL
 query I
 SELECT v FROM readings ORDER BY v LIMIT 2 OFFSET 5;
 ----
+
+# The local TopN must keep the offset and resolve decimal ties by the second key.
+query I
+SELECT k FROM sort_input ORDER BY CAST(k % 2 AS DECIMAL(15,2)) DESC, k LIMIT 3 OFFSET 4;
+----
+9
+11
+13

@@ -427,6 +427,43 @@ fn compiled_top_n_slices_equal_keys_in_input_order() {
 }
 
 #[test]
+fn compiled_top_n_uses_row_indices_directly_in_one_chunk() {
+    let db = catalog();
+    // All five rows survive the first-key cutoff, including the ties at 2.
+    let text = concat!(
+        "TopN 2 offset 1 [#0.0::INTEGER DESC NULLS FIRST]\n",
+        "  Values #0 [k::INTEGER, id::INTEGER] rows=[[NULL::INTEGER, 4::INTEGER], ",
+        "[2::INTEGER, 3::INTEGER], [NULL::INTEGER, 2::INTEGER], ",
+        "[2::INTEGER, 1::INTEGER], [2::INTEGER, 0::INTEGER]]"
+    );
+    // Validity, signed key, and permutation. Only the permutation is live during delivery.
+    let peak = 5 * (1 + 16 + 4);
+    let memory = Memory::with_limit(peak - 1);
+    let (seen, result) = execute_with_memory(&db, text, true, Action::Consume, 1, memory.clone());
+    assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+    assert_eq!(memory.peak(), 5 * (1 + 16));
+    assert_eq!(seen.calls, 0);
+
+    let memory = Memory::with_limit(peak);
+    for action in [Action::Cancel, Action::Consume] {
+        memory.forget_peak();
+        let (seen, result) = execute_with_memory(&db, text, true, action, 1, memory.clone());
+        assert_eq!(memory.peak(), peak);
+        assert_eq!(seen.held_at_delivery, 5 * 4);
+        if action == Action::Cancel {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Interrupt);
+            assert_eq!((seen.calls, seen.finishes), (1, 0));
+        } else {
+            result.unwrap();
+            assert_eq!(
+                seen.rows,
+                [vec![Value::Null, Value::Integer(2)], vec![Value::Integer(2), Value::Integer(3)]]
+            );
+        }
+    }
+}
+
+#[test]
 fn compiled_group_top_n_reserves_even_before_the_final_sort() {
     let db = catalog();
     let text = format!(
