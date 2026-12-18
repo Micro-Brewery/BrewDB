@@ -7320,6 +7320,9 @@ impl Sink for AggregateSink<'_> {
         if let Some(Some(distinct)) = self.grouped_distinct.get() {
             distinct.abort(error);
         }
+        if let Some(Some(wide)) = self.wide_distinct.get() {
+            wide.abort(error);
+        }
         if let Some(mixed) = self.mixed.get() {
             mixed.abort(error);
         }
@@ -7749,7 +7752,8 @@ impl Sink for AggregateSink<'_> {
             return self.out.fill(chunks);
         }
         if let Some(Some(wide)) = self.wide_distinct.get() {
-            let chunks = wide.finish(threads, &self.memory)?;
+            let (chunks, charges) = wide.finish(threads, &self.memory)?;
+            self.out.charge(charges)?;
             return self.out.fill(chunks);
         }
         if let Some(Some(encoded)) = self.encoded_count.get() {
@@ -9456,11 +9460,11 @@ mod tests {
         let bucket = |key| pairs::split_of(pairs::group_hash(key, true), pairs::PARTITIONS);
         let other = (8..).find(|&key| bucket(key) == bucket(7)).unwrap();
         let rows = brew_vector::VECTOR_SIZE;
-        for (workers, degree) in [(4, 4), (2, 1)] {
+        for (workers, degree, top) in [(4, 4, true), (2, 1, true), (4, 4, false), (2, 1, false)] {
             let (sink, out) =
                 AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
                     .unwrap();
-            let sink = sink.top_counts(2, 0);
+            let sink = if top { sink.top_counts(2, 0) } else { sink };
             let start = std::sync::Barrier::new(workers);
             std::thread::scope(|scope| {
                 for worker in 0..workers {
@@ -9491,7 +9495,8 @@ mod tests {
                         ])
                         .unwrap();
                         sink.sink(&tail, &mut local).unwrap();
-                        assert!(local.grouped_distinct.used());
+                        assert_eq!(local.grouped_distinct.used(), top);
+                        assert_eq!(local.wide_distinct.used(), !top);
                         sink.combine(local).unwrap();
                     });
                 }
@@ -9502,13 +9507,26 @@ mod tests {
             assert_eq!(result.len(), 2);
             assert!(result.contains(&vec![Value::Integer(7), Value::BigInt(distinct as i64)]));
             assert!(result.contains(&vec![Value::Integer(other), Value::BigInt(0)]));
-            drop((sink, out));
+            drop(sink);
+            if !top {
+                let (chunks, charges) = out.take().unwrap();
+                let bytes = chunks.iter().map(Chunk::footprint).sum::<usize>() as u64;
+                assert_eq!(memory.used(), bytes);
+                assert_eq!(charges.iter().map(brew_common::Reservation::bytes).sum::<u64>(), bytes);
+            }
+            drop(out);
             assert_eq!(memory.used(), 0);
         }
     }
 
     #[test]
     fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
+        for top in [false, true] {
+            cancel_grouped_distinct(top);
+        }
+    }
+
+    fn cancel_grouped_distinct(top: bool) {
         let (plan, schema) = grouped_distinct_plan();
         let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
         let parent = Memory::unlimited();
@@ -9517,7 +9535,7 @@ mod tests {
         let (sink, _) =
             AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
                 .unwrap();
-        let sink = sink.top_counts(3, 0);
+        let sink = if top { sink.top_counts(3, 0) } else { sink };
         let baseline = memory.used();
         let input = || {
             // Distinct users force replacements before cancellation, both
@@ -9537,7 +9555,8 @@ mod tests {
         ])
         .unwrap();
         sink.sink(&nulls, &mut done).unwrap();
-        assert!(done.grouped_distinct.used());
+        assert_eq!(done.grouped_distinct.used(), top);
+        assert_eq!(done.wide_distinct.used(), !top);
         sink.combine(done).unwrap();
         let combined = memory.used();
         assert!(combined > baseline);
