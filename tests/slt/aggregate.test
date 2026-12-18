@@ -230,3 +230,16 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 -1	32768
 NULL	16384
 -2	8192
+
+# Mixed aggregates consume the same sparse DISTINCT splits as the plain count.
+# Each pair appears twice and each numeric row contributes to its group.
+query IIIRI
+SELECT k, sum(s), count(*) AS n, avg(a), count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 8 < 4 THEN 0 WHEN i % 8 < 7 THEN 1 ELSE 2 END)::INTEGER AS k,
+             (i % 2)::SMALLINT AS s, (i % 4)::SMALLINT AS a, (i % 65536)::BIGINT AS v
+      FROM range(131072) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+0	32768	65536	1.5	32768
+1	16384	49152	1	24576
+2	16384	16384	3	8192
