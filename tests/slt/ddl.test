@@ -80,3 +80,63 @@ does not exist
 
 statement ok
 DROP TABLE t;
+
+# A view owns its name. Skipping or refusing CTAS must not read its source.
+statement ok
+CREATE VIEW held AS SELECT 42 AS id;
+
+statement ok
+CREATE SEQUENCE counter;
+
+statement ok
+CREATE TABLE IF NOT EXISTS held AS SELECT nextval('counter') AS id;
+
+statement error
+CREATE TABLE held AS SELECT nextval('counter') AS id;
+----
+already exists
+
+query I
+SELECT id FROM held;
+----
+42
+
+query I
+SELECT nextval('counter');
+----
+1
+
+# A failing source leaves neither a partially filled destination nor a new table.
+statement ok
+CREATE TABLE dst (id TINYINT PRIMARY KEY);
+
+statement error
+INSERT INTO dst SELECT i::TINYINT FROM range(130) r(i);
+----
+out of range
+
+query I
+SELECT count(*) FROM dst;
+----
+0
+
+statement error
+CREATE TABLE partial AS SELECT i::TINYINT AS id FROM range(130) r(i);
+----
+out of range
+
+statement error
+SELECT id FROM partial;
+----
+does not exist
+
+statement ok
+INSERT INTO dst SELECT i FROM range(3) r(i);
+
+statement ok
+CREATE TABLE partial AS SELECT id FROM dst;
+
+query II
+SELECT count(*), sum(id) FROM partial;
+----
+3	3

@@ -271,6 +271,9 @@ impl Shared {
         query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
         let state = self.read();
+        if let Err(error) = self.check_catalog_available() {
+            return Some(Err(error));
+        }
         let resolver: &DatabaseState = &state;
         let mut unanswered = false;
         let snapshot = self.config_snapshot();
@@ -347,6 +350,9 @@ impl Shared {
         };
         let writing = (!transacting).then(|| self.writing());
         let mut state = self.write();
+        if let Err(error) = self.check_catalog_available() {
+            return Some(Err(error));
+        }
         if self.triggered() {
             return None;
         }

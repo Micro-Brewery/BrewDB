@@ -303,14 +303,18 @@ impl DatabaseState {
     /// # Errors
     /// Returns a catalog error if the schema is missing, the name is taken, or columns duplicate.
     pub fn create_table(&mut self, name: QualifiedName, columns: Vec<Field>) -> Result<()> {
+        self.create_table_with(crate::persisted_store().as_ref(), name, columns)
+    }
+
+    pub(crate) fn create_table_with(
+        &mut self,
+        store: &dyn brew_storage::persisted::PersistedDatabaseStore,
+        name: QualifiedName,
+        columns: Vec<Field>,
+    ) -> Result<()> {
         let meta = TableMeta::new(name.clone(), columns.clone())?;
         let rev = meta.revision();
-        let mut storage = crate::persisted_store().create_table(
-            &name.catalog,
-            &name.schema,
-            &name.table,
-            columns,
-        )?;
+        let mut storage = store.create_table(&name.catalog, &name.schema, &name.table, columns)?;
         if let Some(rs) = Arc::get_mut(&mut storage).and_then(TableStorage::row_storage_mut) {
             rs.set_revision(rev);
         }

@@ -122,6 +122,7 @@ impl Shared {
             return Ok(None);
         }
         let state = self.read();
+        self.check_catalog_available()?;
         let revision = self.revision();
         let cached = self
             .instance
@@ -526,6 +527,7 @@ impl Shared {
         &self,
         state: &DatabaseState,
     ) -> Result<brew_logical_planner::optimizer::pass::Context> {
+        self.check_catalog_available()?;
         let mut context = brew_logical_planner::optimizer::pass::Context::without(
             self.config_snapshot().config.text("disabled_optimizers")?,
         )?;

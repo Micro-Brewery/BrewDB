@@ -1021,74 +1021,46 @@ impl Shared {
                         stored(&field.name, &field.ty)?;
                     }
                 }
-                let writable = self.instance.writable
-                    && create.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-                    && !self.conn.txn.transacting();
-                if let Some(path) = self.instance.path.as_ref().filter(|_| writable) {
-                    // The sink writes the file, so a checkpoint writing it on a thread lands first.
-                    self.land_flight(&mut state)?;
-                    let fresh =
-                        create.source.is_some() && state.catalog.table(&create.name).is_err();
-                    if fresh
-                        && let Some(file) = crate::insert::LoadFile::candidate(
-                            crate::persisted_store(),
-                            path,
-                            &state,
-                            &create.name,
-                        )?
-                    {
-                        let plan = create.source.as_mut().expect("a source, asked for above");
-                        brew_logical_planner::optimizer::optimize_with(plan, &context)?;
-                        let pending = brew_catalog::TableMeta::new(
-                            create.name.clone(),
-                            create.columns.clone(),
-                        )?;
-                        let target = brew_logical_planner::InsertTarget {
-                            name: create.name.clone(),
-                            oid: pending.oid(),
-                            fields: create.columns.as_slice().into(),
-                        };
-                        let (load, sink) = file.start(&target, None, &[], self.budget().memory)?;
-                        drop(state);
-                        let reading = self.read();
-                        #[cfg(test)]
-                        if let Some(told) = self.instance.loading.lock().unwrap().take() {
-                            let _ = told.send(());
-                        }
-                        query_context.record_reads(
-                            plan,
-                            &reading.catalog,
-                            &session,
-                            brew_physical_planner::planner::ReadPurpose::Query,
-                        );
-                        let resolver = query_context.table_resolver(&reading);
-                        let query = brew_exec_vectorized::build_measured_into(
-                            plan,
-                            &resolver,
-                            &query_context.cancel,
-                            self.budget().memory,
-                            &seams,
-                            &session,
-                            sink.clone(),
-                        )?;
-                        query.run_loading(&query_context.cancel, self.budget().pool)?;
-                        drop(query);
-                        drop(reading);
-                        let file = load.publish(
-                            &sink,
-                            &brew_storage::engine::WriteContext {
-                                rows: sink.received(),
-                                max_threads: self.budget().pool.threads(),
-                                cancel: &query_context.cancel,
-                            },
-                        )?;
-                        let reader = file.reopen()?;
-                        let mut state = self.write();
-                        state.create_table(create.name.clone(), create.columns)?;
-                        state.row_storage_mut(&create.name)?.commit_snapshot(reader)?;
-                        let written = state.row_storage(&create.name)?.rows().len();
-                        return QueryResult::created(Some(written));
+                if let Some(plan) = create.source.as_mut()
+                    && let Some(file) = self.load_file(&mut state, &create.name, None)?
+                {
+                    brew_logical_planner::optimizer::optimize_with(plan, &context)?;
+                    let pending =
+                        brew_catalog::TableMeta::new(create.name.clone(), create.columns.clone())?;
+                    let target = brew_logical_planner::InsertTarget {
+                        name: create.name.clone(),
+                        oid: pending.oid(),
+                        fields: create.columns.as_slice().into(),
+                    };
+                    let (load, sink) = file.start(&target, &pending, self.budget().memory)?;
+                    drop(state);
+                    let reading = self.read();
+                    #[cfg(test)]
+                    if let Some(told) = self.instance.loading.lock().unwrap().take() {
+                        let _ = told.send(());
                     }
+                    query_context.record_reads(
+                        plan,
+                        &reading.catalog,
+                        &session,
+                        brew_physical_planner::planner::ReadPurpose::Query,
+                    );
+                    let resolver = query_context.table_resolver(&reading);
+                    let query = brew_exec_vectorized::build_measured_into(
+                        plan,
+                        &resolver,
+                        &query_context.cancel,
+                        self.budget().memory,
+                        &seams,
+                        &session,
+                        sink.clone(),
+                    )?;
+                    query.run_loading(&query_context.cancel, self.budget().pool)?;
+                    drop(query);
+                    drop(reading);
+                    let mut state = self.write();
+                    let written = load.publish(self, &mut state, &sink, &query_context.cancel)?;
+                    return QueryResult::created(Some(written));
                 }
                 let name = create.name.clone();
                 let skipped = create.if_not_exists && state.catalog.entry(&name).is_ok();

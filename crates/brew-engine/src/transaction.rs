@@ -25,6 +25,7 @@ impl Shared {
         sql: &str,
         run: impl Fn() -> Result<QueryResult>,
     ) -> Result<QueryResult> {
+        self.check_catalog_available()?;
         let aborted = self.conn.txn.start_statement() == Transaction::Aborted;
         if aborted && crate::syntax::statement_kind(sql) != Some("TransactionStatement") {
             // The pin binds before it looks at the transaction, so a statement that would not bind

@@ -224,6 +224,7 @@ impl Connection {
     pub fn load_target(&self, parts: &[&str]) -> Result<LoadTarget> {
         let snapshot = self.shared.entry_snapshot();
         let state = self.shared.read();
+        self.shared.check_catalog_available()?;
         let name = state
             .catalog
             .resolve(snapshot.search(), parts)

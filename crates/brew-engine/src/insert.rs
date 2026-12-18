@@ -11,9 +11,9 @@ use crate::{
     settings::COMPILED_ENGINE,
     state::{DatabaseState, key_specs},
 };
-use brew_catalog::{DEFAULT_CATALOG, Key, QualifiedName};
+use brew_catalog::{DEFAULT_CATALOG, QualifiedName, TableMeta};
 use brew_common::{
-    Clustering, Error, Field, Memory, Reservation, Result, Session, Value,
+    Error, Field, Memory, Reservation, Result, Session, Value,
     metrics::{Document, Operator, Report},
     seam::Settings,
 };
@@ -29,7 +29,9 @@ use brew_storage::{
         WriteWorkers,
     },
     key_set::Seen,
-    persisted::{ColumnarSnapshot, Constraints, PersistedDatabaseStore, StreamWriteSpec},
+    persisted::{
+        ColumnarSnapshot, LoadPublication, PersistedDatabaseStore, PersistedLoad, StreamWriteSpec,
+    },
 };
 use brew_txn::TableAppend;
 use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector};
@@ -128,6 +130,7 @@ impl Shared {
         let writing = (!self.conn.txn.transacting()).then(|| self.writing());
         let result = (|| {
             let mut state = self.write();
+            self.check_catalog_available()?;
             target.verify(self, &state)?;
             let name = &target.target.name;
             if let Some(held) = state.catalog.attached(&name.catalog).filter(|h| h.read_only()) {
@@ -233,28 +236,14 @@ impl InsertOperation<'_> {
         &mut self,
         target: &InsertTarget,
     ) -> Result<Option<(PendingLoad, Arc<InsertGlobalState>)>> {
-        let shared = self.shared;
-        let Some(path) = shared.instance.path.as_ref() else { return Ok(None) };
-        if !shared.instance.writable
-            || shared.conn.txn.transacting()
-            || !self.name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
-            || self.checks.is_some()
-            || !self.state.catalog.table(self.name)?.foreign().is_empty()
-        {
+        if self.checks.is_some() {
             return Ok(None);
         }
-        shared.land_flight(self.state)?;
-        let (table, storage) = self.state.table_and_storage(self.name)?;
-        if !storage.rows().is_empty() || table.clustering().is_some_and(|c| c.parent().is_some()) {
-            return Ok(None);
-        }
-        let Some(file) =
-            LoadFile::candidate(crate::persisted_store(), path, self.state, self.name)?
-        else {
+        let Some(file) = self.shared.load_file(self.state, self.name, Some(target))? else {
             return Ok(None);
         };
-        file.start(target, table.clustering().cloned(), &table.guards(), shared.budget().memory)
-            .map(Some)
+        let table = self.state.catalog.table(self.name)?;
+        file.start(target, table, self.shared.budget().memory).map(Some)
     }
 
     fn prepare(
@@ -277,8 +266,7 @@ impl InsertOperation<'_> {
             let storage = self.state.table_storage_arc(self.name)?;
             let defer = capture || self.checks.is_some() || !table.foreign().is_empty();
             if !defer && storage.supports_parallel_write() {
-                let (pending, global) =
-                    ParallelWrite::bind(target, storage.create_writer(&txn)?, None)?;
+                let (pending, global) = ParallelWrite::bind(target, storage.create_writer(&txn)?)?;
                 return Ok((global, Destination::External(pending)));
             }
             Ordered::new(memory, Some((storage, txn)), defer)
@@ -315,11 +303,7 @@ impl InsertOperation<'_> {
                 InsertOutcome { count, written: Vec::new() }
             }
             Destination::Load(load) => {
-                let file = load.publish(global, &self.write_context(global.received()))?;
-                shared.conn.txn.unlogged();
-                let reader = file.reopen()?;
-                let count = reader.row_count();
-                self.state.row_storage_mut(self.name)?.commit_snapshot(reader)?;
+                let count = load.publish(shared, self.state, global, &query_context.cancel)?;
                 InsertOutcome { count, written: Vec::new() }
             }
             Destination::Ordered(ordered) => {
@@ -493,18 +477,68 @@ impl InsertOperation<'_> {
     }
 }
 
-fn key_constraints(keys: &[Key]) -> Result<Constraints> {
-    let mut stored = Constraints::default();
-    for key in keys {
-        let columns = key
-            .columns
-            .iter()
-            .map(|&column| u16::try_from(column))
-            .collect::<std::result::Result<Vec<u16>, _>>()
-            .map_err(|_| Error::internal("a key over a column past what a file can name"))?;
-        stored.keys.push((columns, key.primary));
+impl Shared {
+    /// Called under the instance writer lock. A checkpoint can rebind storage,
+    /// so select the writer only after landing it and checking the current target.
+    pub(crate) fn load_file(
+        &self,
+        state: &mut DatabaseState,
+        name: &QualifiedName,
+        existing: Option<&InsertTarget>,
+    ) -> Result<Option<LoadFile>> {
+        let Some(path) = self.instance.path.as_ref() else { return Ok(None) };
+        if !self.instance.writable
+            || self.conn.txn.transacting()
+            || !name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG)
+        {
+            return Ok(None);
+        }
+        self.land_flight(state)?;
+        if let Some(target) = existing {
+            let (table, storage) = state.table_and_storage(name)?;
+            if table.oid() != target.oid || table.columns() != target.fields.as_ref() {
+                return Err(Error::invalid_input("insert target changed"));
+            }
+            if !table.foreign().is_empty()
+                || !storage.rows().is_empty()
+                || table.clustering().is_some_and(|c| c.parent().is_some())
+            {
+                return Ok(None);
+            }
+        } else if state.catalog.entry(name).is_ok() {
+            // A view also owns its name. Leave IF NOT EXISTS and OR REPLACE
+            // to the ordinary DDL path before opening a writer or running SQL.
+            return Ok(None);
+        }
+        let store = crate::persisted_store();
+        let existing_oid = existing.map(|target| target.oid);
+        let Some(file) = LoadFile::candidate(store.clone(), path, state, name, existing_oid)?
+        else {
+            return Ok(None);
+        };
+        if existing.is_none() {
+            self.conn.txn.creating(name)?;
+        }
+        // A logged CREATE/DROP must not replay over the new generation if
+        // the process stops between the slot switch and statement settlement.
+        // Only advance the anchor through the normal checkpoint protocol.
+        if self.committed_journal().as_ref().is_some_and(|journal| journal.logged() != 0) {
+            crate::persistence::persist_main(
+                path,
+                state,
+                &self.instance.pages,
+                &mut self.committed_journal(),
+                false,
+                &crate::persistence::Upkeep::of(&self.config_snapshot()),
+            )?;
+            if existing.is_none() {
+                // CTAS is unlogged even if the refreshed file requires ordinary DDL.
+                self.conn.txn.unlogged();
+            }
+            return LoadFile::candidate(store, path, state, name, existing_oid);
+        }
+        Ok(Some(file))
     }
-    Ok(stored)
 }
 
 /// The store, path and table selected under the state guard must also be
@@ -514,14 +548,16 @@ pub(crate) struct LoadFile {
     path: PathBuf,
     name: QualifiedName,
     create_new_file: bool,
+    existing_oid: Option<i64>,
 }
 
 impl LoadFile {
-    pub(crate) fn candidate(
+    fn candidate(
         store: Arc<dyn PersistedDatabaseStore>,
         path: &Path,
         state: &DatabaseState,
         name: &QualifiedName,
+        existing_oid: Option<i64>,
     ) -> Result<Option<Self>> {
         let create_new_file = !path.exists()
             && state.catalog.stored_tables().all(|table| {
@@ -530,53 +566,153 @@ impl LoadFile {
         if !create_new_file && !appendable(store.as_ref(), path, state, name)? {
             return Ok(None);
         }
-        Ok(Some(Self { store, path: path.to_owned(), name: name.clone(), create_new_file }))
+        Ok(Some(Self {
+            store,
+            path: path.to_owned(),
+            name: name.clone(),
+            create_new_file,
+            existing_oid,
+        }))
     }
 
     pub(crate) fn start(
         self,
         target: &InsertTarget,
-        clustering: Option<Clustering>,
-        keys: &[Key],
+        table: &TableMeta,
         memory: &Memory,
     ) -> Result<(PendingLoad, Arc<InsertGlobalState>)> {
-        if self.name != target.name {
+        if self.name != target.name
+            || table.name() != &target.name
+            || table.columns() != target.fields.as_ref()
+            || self.existing_oid.is_some_and(|oid| oid != table.oid())
+        {
             return Err(Error::internal("load target changed"));
         }
         let spec = StreamWriteSpec {
             target: self.path.clone(),
             table_name: self.name.table.clone(),
             fields: target.fields.to_vec(),
-            clustering,
-            constraints: key_constraints(keys)?,
+            clustering: table.clustering().cloned(),
+            constraints: crate::state::storage_constraints_of(table)?,
             memory_limit: memory.limit(),
             create_new_file: self.create_new_file,
         };
-        let writer = self.store.open_stream_writer(spec)?;
-        let (write, global) = ParallelWrite::bind(target, writer, Some((keys, memory)))?;
-        Ok((PendingLoad { write, file: self }, global))
+        let writer = self.store.open_load(spec)?;
+        let Some(mut workers) = writer.workers() else {
+            writer.abort();
+            return Err(Error::internal("load writer did not provide workers"));
+        };
+        let keys = table.guards();
+        if !keys.is_empty() || target.fields.iter().any(|f| f.not_null) {
+            workers =
+                Arc::new(CheckedWrite::new(target.clone(), workers, key_specs(&keys), memory));
+        }
+        let global = Arc::new(InsertGlobalState::new(target.clone(), workers.clone()));
+        Ok((PendingLoad { writer: Some(writer), workers, file: self }, global))
     }
 
-    pub(crate) fn reopen(&self) -> Result<Arc<dyn ColumnarSnapshot>> {
+    fn reopen(&self) -> Result<Arc<dyn ColumnarSnapshot>> {
         self.store.open_catalog(&self.path, None)?.table(&self.name.table)
     }
 }
 
 pub(crate) struct PendingLoad {
-    write: ParallelWrite,
+    writer: Option<Box<dyn PersistedLoad>>,
+    workers: Arc<dyn WriteWorkers>,
     file: LoadFile,
 }
 
+impl Drop for PendingLoad {
+    fn drop(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            writer.abort();
+        }
+    }
+}
+
 impl PendingLoad {
-    /// Once the writer succeeds there is nothing left to abort, even when
-    /// installing the snapshot in the in-memory catalog subsequently fails.
+    /// Only the private state may be modified by fallible installation. Cask
+    /// calls stage before its slot switch or rename. Once visible, installation
+    /// is a single infallible swap under the database state guard.
     pub(crate) fn publish(
-        self,
+        mut self,
+        shared: &Shared,
+        state: &mut DatabaseState,
         global: &InsertGlobalState,
-        ctx: &WriteContext<'_>,
-    ) -> Result<LoadFile> {
-        self.write.publish(global, ctx)?;
-        Ok(self.file)
+        cancel: &brew_common::Cancel,
+    ) -> Result<usize> {
+        global.take(&self.workers)?;
+        cancel.check()?;
+        let ctx = WriteContext {
+            rows: global.received(),
+            max_threads: shared.budget().pool.threads(),
+            cancel,
+        };
+        let count =
+            usize::try_from(ctx.rows).map_err(|_| Error::internal("Insert count overflow"))?;
+        let file = &self.file;
+        let name = &file.name;
+        let target = global.target();
+        let mut next = state.clone();
+        if let Some(oid) = file.existing_oid {
+            let (table, storage) = state.table_and_storage(name)?;
+            if table.oid() != oid
+                || table.columns() != target.fields.as_ref()
+                || !storage.rows().is_empty()
+            {
+                return Err(Error::invalid_input("insert target changed"));
+            }
+        } else {
+            shared.conn.txn.creating(name)?;
+            next.create_table_with(file.store.as_ref(), name.clone(), target.fields.to_vec())?;
+        }
+        let storage = next.row_storage_mut(name)?;
+        let mut staged = false;
+        let mut stage = |reader: Arc<dyn ColumnarSnapshot>| {
+            if reader.table_name() != name.table
+                || reader.row_count() != count
+                || reader.fields() != target.fields.as_ref()
+            {
+                return Err(Error::internal("load snapshot differs from Insert input"));
+            }
+            storage.commit_snapshot(reader)?;
+            staged = true;
+            Ok(())
+        };
+        let writer = self.writer.take().ok_or_else(|| Error::internal("load already published"))?;
+        #[cfg(test)]
+        let writer = tests::inject(shared, writer);
+        let views = crate::persistence::views(&state.catalog, DEFAULT_CATALOG);
+        let publication = writer.finish(&ctx, views, &mut stage)?;
+        let stop = |message: String| {
+            let error = Error::io(format!("{message}. Reopen the database before continuing"));
+            let _ = shared.instance.load_error.set(error.clone());
+            error
+        };
+        match publication {
+            LoadPublication::Unknown(error) => {
+                return Err(stop(format!("load publication outcome unknown ({error})")));
+            }
+            LoadPublication::Reopen => {
+                // Retry only the lookup, under the same writer lock and through the same store.
+                let reader = file.reopen().or_else(|_| file.reopen()).map_err(|error| {
+                    stop(format!("load published but reopening the snapshot failed ({error})"))
+                })?;
+                stage(reader).map_err(|error| {
+                    stop(format!("load published but installing the snapshot failed ({error})"))
+                })?;
+            }
+            _ => {}
+        }
+        if !staged {
+            return Err(stop("load published without staging a snapshot".into()));
+        }
+        *state = next;
+        shared.conn.txn.unlogged();
+        if let LoadPublication::SyncFailed(error) = publication {
+            return Err(Error::io(format!("load published but durability is uncertain ({error})")));
+        }
+        Ok(count)
     }
 }
 
@@ -590,15 +726,9 @@ impl ParallelWrite {
     fn bind(
         target: &InsertTarget,
         writer: Box<dyn TableWriter>,
-        checks: Option<(&[Key], &Memory)>,
     ) -> Result<(Self, Arc<InsertGlobalState>)> {
         let writer = PendingWriter::Open(Some(writer));
-        let mut workers = writer.workers()?;
-        if let Some((keys, memory)) = checks
-            && (!keys.is_empty() || target.fields.iter().any(|f| f.not_null))
-        {
-            workers = Arc::new(CheckedWrite::new(target.clone(), workers, key_specs(keys), memory));
-        }
+        let workers = writer.workers()?;
         let global = Arc::new(InsertGlobalState::new(target.clone(), workers.clone()));
         Ok((Self { writer, workers }, global))
     }
@@ -942,10 +1072,237 @@ impl Drop for PendingWriter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use brew_common::LogicalType;
     use brew_pipeline::{Lease, Sink};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        Install,
+        Sync,
+        Reopen,
+        Unknown,
+        Exit,
+    }
+
+    #[derive(Debug)]
+    struct Injected {
+        inner: Box<dyn PersistedLoad>,
+        fault: Fault,
+        path: PathBuf,
+    }
+
+    pub(super) fn inject(shared: &Shared, inner: Box<dyn PersistedLoad>) -> Box<dyn PersistedLoad> {
+        match shared.instance.load_fault.lock().unwrap().take() {
+            Some(fault) => {
+                Box::new(Injected { inner, fault, path: shared.instance.path.clone().unwrap() })
+            }
+            None => inner,
+        }
+    }
+
+    impl PersistedLoad for Injected {
+        fn workers(&self) -> Option<Arc<dyn WriteWorkers>> {
+            self.inner.workers()
+        }
+
+        fn finish(
+            self: Box<Self>,
+            ctx: &WriteContext<'_>,
+            views: Vec<brew_storage::persisted::ViewEntry>,
+            stage: &mut dyn FnMut(Arc<dyn ColumnarSnapshot>) -> Result<()>,
+        ) -> Result<LoadPublication> {
+            let fault = self.fault;
+            let published = self.inner.finish(ctx, views, &mut |reader| {
+                if fault != Fault::Reopen {
+                    stage(reader)?;
+                }
+                if fault == Fault::Install {
+                    return Err(Error::io("injected installation failure"));
+                }
+                Ok(())
+            })?;
+            assert!(matches!(published, LoadPublication::Published));
+            match fault {
+                Fault::Install => panic!("a refused installation was published"),
+                Fault::Sync => Ok(LoadPublication::SyncFailed(Error::io("injected sync failure"))),
+                Fault::Unknown => Ok(LoadPublication::Unknown(Error::io("injected read failure"))),
+                Fault::Reopen => {
+                    std::fs::rename(&self.path, self.path.with_extension("away"))?;
+                    Ok(LoadPublication::Reopen)
+                }
+                Fault::Exit => std::process::exit(73),
+            }
+        }
+
+        fn abort(self: Box<Self>) {
+            panic!("abort after ownership transferred to finish")
+        }
+    }
+
+    fn load_path(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("brew-a10-{tag}-{}.brew", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn database(path: &Path) -> Result<crate::Database> {
+        crate::Database::open_with(
+            path.to_str().unwrap(),
+            crate::Config::default().with_threads(1)?,
+        )
+    }
+
+    fn setup(db: &crate::Database, insert: bool) -> Result<&'static str> {
+        db.execute("CREATE TABLE old AS SELECT 42 AS i")?;
+        db.execute("CREATE SEQUENCE s")?;
+        db.execute("CHECKPOINT")?;
+        if insert {
+            db.execute("CREATE TABLE d (i BIGINT PRIMARY KEY DEFAULT 99)")?;
+            Ok("INSERT INTO d SELECT nextval('s') FROM range(3)")
+        } else {
+            Ok("CREATE TABLE d AS SELECT nextval('s') AS i FROM range(3)")
+        }
+    }
+
+    fn check_loaded(db: &crate::Database, insert: bool, published: bool) -> Result<()> {
+        let reader = db.connect();
+        assert_eq!(reader.value("SELECT i FROM old")?, Value::Integer(42));
+        if published {
+            assert_eq!(reader.value("SELECT count(*) FROM d")?, Value::BigInt(3));
+            assert_eq!(db.value("SELECT sum(i) FROM d")?, Value::HugeInt(6));
+            let state = db.shared.read();
+            assert_eq!(state.catalog.sequences().next().unwrap().counter().uses(), 3);
+            if insert {
+                let table = state.catalog.table(&target().name)?;
+                assert_eq!(table.default(0), Some("99"));
+                assert_eq!(table.guards().len(), 1);
+            }
+        } else if insert {
+            assert_eq!(reader.value("SELECT count(*) FROM d")?, Value::BigInt(0));
+        } else {
+            assert!(reader.value("SELECT count(*) FROM d").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_load_publication_failures_never_replay_the_source() -> Result<()> {
+        for insert in [true, false] {
+            for fault in [
+                None,
+                Some(Fault::Install),
+                Some(Fault::Sync),
+                Some(Fault::Reopen),
+                Some(Fault::Unknown),
+            ] {
+                let path = load_path(&format!("fault-{insert}-{fault:?}"));
+                let db = database(&path)?;
+                let sql = setup(&db, insert)?;
+                *db.shared.instance.load_fault.lock().unwrap() = fault;
+                let result = db.execute(sql);
+                assert!(db.shared.instance.load_fault.lock().unwrap().is_none(), "{sql}");
+                let published = fault != Some(Fault::Install);
+                if let Some(fault) = fault {
+                    let error = result.unwrap_err();
+                    let expected = match fault {
+                        Fault::Install => "injected installation",
+                        Fault::Sync => "durability is uncertain",
+                        Fault::Reopen => "reopening the snapshot failed",
+                        Fault::Unknown => "outcome unknown",
+                        Fault::Exit => unreachable!(),
+                    };
+                    assert!(error.message().contains(expected), "{sql} {error}");
+                } else {
+                    result?;
+                }
+                let state = db.shared.read();
+                assert_eq!(state.catalog.sequences().next().unwrap().counter().uses(), 3);
+                drop(state);
+                if matches!(fault, Some(Fault::Reopen | Fault::Unknown)) {
+                    if fault == Some(Fault::Reopen) {
+                        std::fs::rename(path.with_extension("away"), &path)?;
+                    }
+                    assert!(db.connect().value("SELECT count(*) FROM d").is_err());
+                    assert!(db.execute("CHECKPOINT").is_err());
+                    assert!(db.table_len("old").is_err());
+                    assert!(db.connect().load_target(&["old"]).is_err());
+                    assert!(db.execute("INSERT INTO old VALUES (77)").is_err());
+                    assert!(db.close().is_err());
+                } else {
+                    check_loaded(&db, insert, published)?;
+                    db.execute("CHECKPOINT")?;
+                    db.close()?;
+                }
+                for _ in 0..2 {
+                    let reopened = database(&path)?;
+                    check_loaded(&reopened, insert, published)?;
+                    reopened.close()?;
+                }
+                std::fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_between_load_publication_and_installation() -> Result<()> {
+        const CHILD: &str = "BREW_TEST_A10_CRASH_FILE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let db = database(Path::new(&path))?;
+            let sql = setup(&db, std::env::var_os("BREW_TEST_A10_INSERT").is_some())?;
+            *db.shared.instance.load_fault.lock().unwrap() = Some(Fault::Exit);
+            db.execute(sql)?;
+            panic!("load bypassed the publication hook");
+        }
+        for insert in [true, false] {
+            let path = load_path(&format!("exit-{insert}"));
+            let mut child = std::process::Command::new(std::env::current_exe()?);
+            child
+                .args([
+                    "--exact",
+                    "insert::tests::restart_between_load_publication_and_installation",
+                ])
+                .env(CHILD, &path);
+            if insert {
+                child.env("BREW_TEST_A10_INSERT", "1");
+            }
+            assert_eq!(child.status()?.code(), Some(73));
+            for _ in 0..2 {
+                let reopened = database(&path)?;
+                check_loaded(&reopened, insert, true)?;
+                reopened.execute("CHECKPOINT")?;
+                reopened.close()?;
+            }
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn initial_load_respects_views_and_concurrent_ddl() -> Result<()> {
+        let path = load_path("ddl");
+        let db = database(&path)?;
+        db.execute("CREATE VIEW v AS SELECT 42 AS i")?;
+        db.execute("CREATE SEQUENCE s")?;
+        db.execute("CREATE TABLE IF NOT EXISTS v AS SELECT nextval('s') AS i")?;
+        assert!(db.execute("CREATE TABLE v AS SELECT nextval('s') AS i").is_err());
+        let other = db.connect();
+        other.execute("BEGIN")?;
+        other.execute("CREATE TABLE d(i BIGINT)")?;
+        assert!(db.execute("CREATE TABLE d AS SELECT nextval('s') AS i").is_err());
+        other.execute("ROLLBACK")?;
+        drop(other);
+        assert_eq!(db.value("SELECT nextval('s')")?, Value::BigInt(1));
+        db.close()?;
+        let db = database(&path)?;
+        assert_eq!(db.value("SELECT i FROM v")?, Value::Integer(42));
+        assert!(db.query("SELECT * FROM d").is_err());
+        db.close()?;
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     fn target() -> InsertTarget {
         InsertTarget {
@@ -968,9 +1325,11 @@ mod tests {
             path: PathBuf::new(),
             name: target.name.clone(),
             create_new_file: true,
+            existing_oid: None,
         };
+        let table = TableMeta::new(target.name.clone(), target.fields.to_vec()).unwrap();
         target.name.schema = "another".into();
-        let Err(error) = file.start(&target, None, &[], &Memory::unlimited()) else {
+        let Err(error) = file.start(&target, &table, &Memory::unlimited()) else {
             panic!("opened a writer for a different target");
         };
         assert_eq!(error.message(), "load target changed");
@@ -988,11 +1347,15 @@ mod tests {
         let _ = std::fs::remove_file(&moved);
         let target = target();
         let state = DatabaseState::new();
+        let table = TableMeta::new(target.name.clone(), target.fields.to_vec())?;
+        let db = crate::Database::open(path.to_str().unwrap())?;
+        let shared = &db.shared;
         let store = Arc::new(CaskStore::new());
         let memory = Memory::unlimited();
         let seal = || -> Result<_> {
-            let file = LoadFile::candidate(store.clone(), &path, &state, &target.name)?.unwrap();
-            let (load, global) = file.start(&target, None, &[], &memory)?;
+            let file =
+                LoadFile::candidate(store.clone(), &path, &state, &target.name, None)?.unwrap();
+            let (load, global) = file.start(&target, &table, &memory)?;
             let lease = Lease::alone();
             global.prepare(&lease)?;
             let mut local = global.local();
@@ -1006,24 +1369,24 @@ mod tests {
         let (load, global) = seal()?;
         let cancel = Cancel::new();
         cancel.cancel();
-        assert!(
-            load.publish(&global, &WriteContext { rows: 1, max_threads: 1, cancel: &cancel })
-                .is_err()
-        );
+        assert!(load.publish(shared, &mut shared.write(), &global, &cancel).is_err());
         drop(global);
         assert!(!path.exists());
 
         let (load, global) = seal()?;
-        let published = load
-            .publish(&global, &WriteContext { rows: 1, max_threads: 1, cancel: &Cancel::new() })?;
+        let published =
+            LoadFile::candidate(store.clone(), &path, &state, &target.name, None)?.unwrap();
+        assert_eq!(load.publish(shared, &mut shared.write(), &global, &Cancel::new())?, 1);
         drop(global);
         std::fs::rename(&path, &moved).unwrap();
         assert!(published.reopen().is_err());
+        assert_eq!(db.value("SELECT i FROM d")?, Value::Integer(42));
         std::fs::rename(&moved, &path).unwrap();
         let snapshot = published.reopen()?;
         assert_eq!(snapshot.row_count(), 1);
         assert_eq!(snapshot.table_name(), target.name.table);
         drop(snapshot);
+        drop(db);
         std::fs::remove_file(path).unwrap();
         Ok(())
     }

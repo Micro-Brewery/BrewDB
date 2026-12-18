@@ -122,11 +122,15 @@ pub(crate) struct DatabaseInstance {
     /// ends, and reads can run while the rows go in. Every other writer takes this too, which is
     /// what stops a checkpoint or a second load from writing the file under the first one.
     pub(crate) writer: Mutex<()>,
+    /// Never let a stale catalog overwrite a generation we could not install.
+    pub(crate) load_error: std::sync::OnceLock<brew_common::Error>,
     /// How many connections were made after the first, which numbers the next one.
     pub(crate) workers: AtomicUsize,
     /// Told when a load has let go of the catalog, so a test can run a query in the middle of one.
     #[cfg(test)]
     pub(crate) loading: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    #[cfg(test)]
+    pub(crate) load_fault: Mutex<Option<crate::insert::tests::Fault>>,
     pub(crate) path: Option<PathBuf>,
     /// Whether this database may write its file, which is [`Config::read_only`] turned around.
     ///
@@ -193,7 +197,9 @@ impl Drop for DatabaseInstance {
         // What the transactions still open changed is in their own states, so this one is only
         // what was committed.
         let state = &mut *self.transactions.committed();
-        if let Some(path) = self.path.as_ref().filter(|_| self.writable) {
+        if let Some(path) =
+            self.path.as_ref().filter(|_| self.writable && self.load_error.get().is_none())
+        {
             let journal = &mut *self.transactions.journal();
             let upkeep = Upkeep::of(&self.settings.current());
             let _ = persist_main(path, state, &self.pages, journal, true, &upkeep);
@@ -330,6 +336,7 @@ impl Database {
         storage: Arc<dyn TableStorage>,
     ) -> Result<()> {
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let registered = {
             let mut state = self.shared.write();
@@ -350,6 +357,7 @@ impl Database {
         f: impl FnOnce(&dyn TableStorage) -> T,
     ) -> Result<T> {
         let state = self.shared.read();
+        self.shared.check_catalog_available()?;
         let storage = state.table_storage(name)?;
         Ok(f(storage))
     }
@@ -403,9 +411,12 @@ impl Database {
             storage_engines: RwLock::new(storage_engines),
             transactions: Manager::new(DatabaseState::new(), None),
             writer: Mutex::default(),
+            load_error: Default::default(),
             workers: AtomicUsize::new(1),
             #[cfg(test)]
             loading: Mutex::default(),
+            #[cfg(test)]
+            load_fault: Mutex::default(),
             path: None,
             writable,
             settings,
@@ -523,9 +534,12 @@ impl Database {
             storage_engines: RwLock::new(storage_engines),
             transactions: Manager::new(state, journal),
             writer: Mutex::default(),
+            load_error: Default::default(),
             workers: AtomicUsize::new(1),
             #[cfg(test)]
             loading: Mutex::default(),
+            #[cfg(test)]
+            load_fault: Mutex::default(),
             path: Some(path),
             writable,
             settings,
@@ -621,6 +635,7 @@ impl Database {
         };
         let path = path.clone();
         let _writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         let mut state = self.shared.committed();
         let mut journal = self.shared.committed_journal();
         let upkeep = Upkeep::of(&self.shared.config_snapshot());
@@ -634,6 +649,10 @@ impl Database {
 }
 
 impl Shared {
+    pub(crate) fn check_catalog_available(&self) -> Result<()> {
+        self.instance.load_error.get().map_or(Ok(()), |error| Err(error.clone()))
+    }
+
     /// The database state, for reading.
     ///
     /// The lock is a [`ReadMostly`], so a read writes only the reader's own slot, and nothing is

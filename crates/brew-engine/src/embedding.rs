@@ -150,6 +150,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let created = {
             let mut state = self.shared.write();
@@ -173,6 +174,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let dropped = {
             let mut state = self.shared.write();
@@ -215,6 +217,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
+        self.shared.check_catalog_available()?;
         let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let storage = state.table_storage(&resolved)?;
         let count = storage
@@ -255,6 +258,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let state = self.shared.read();
+        self.shared.check_catalog_available()?;
         let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let table = state.catalog.table(&resolved)?;
         let columns: Vec<String> = table
