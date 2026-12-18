@@ -3,7 +3,7 @@
 use crate::plan::validation::single_input;
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExprAccess, ExprRef};
+use brew_expr::{BoundSchema, ExprRef};
 use std::sync::Arc;
 
 /// A selected projection; expressions and logical output identities retain their original owners.
