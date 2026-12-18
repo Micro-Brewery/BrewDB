@@ -223,6 +223,9 @@ impl<S: State, F> Coordinator<S, F> {
             if !self.manager.registry.wait_for(holder, end) {
                 return result;
             }
+            // This conflict has been handled. Only a new conflict on the next
+            // attempt may authorize run_statement to discard the snapshot.
+            self.met.store(false, Ordering::Release);
         }
     }
 
