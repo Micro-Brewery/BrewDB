@@ -11,18 +11,35 @@ use brew_common::{Error, Result};
 pub(crate) struct PartitionedRuns<T> {
     // One lock per combine. No hashing, copying of records or waiting for
     // consumers under this lock. Taking the table ends the write phase.
-    partitions: Mutex<Option<Vec<Vec<T>>>>,
+    partitions: Mutex<State<T>>,
     len: fn(&T) -> usize,
+}
+
+#[derive(Debug)]
+enum State<T> {
+    Open(Vec<Vec<T>>),
+    Sealed,
+    Failed(Error),
+}
+
+impl<T> State<T> {
+    fn open(&mut self) -> Result<&mut Vec<Vec<T>>> {
+        match self {
+            Self::Open(partitions) => Ok(partitions),
+            Self::Sealed => Err(Error::internal("partitions already sealed")),
+            Self::Failed(error) => Err(error.clone()),
+        }
+    }
 }
 
 impl<T> PartitionedRuns<T> {
     pub(crate) fn new(count: usize, len: fn(&T) -> usize) -> Self {
-        Self { partitions: Mutex::new(Some((0..count).map(|_| Vec::new()).collect())), len }
+        Self { partitions: Mutex::new(State::Open((0..count).map(|_| Vec::new()).collect())), len }
     }
 
     pub(crate) fn combine(&self, runs: Vec<T>) -> Result<()> {
         let mut guard = self.partitions.lock().map_err(poisoned)?;
-        let partitions = guard.as_mut().ok_or_else(sealed)?;
+        let partitions = guard.open()?;
         if partitions.len() != runs.len() {
             return Err(Error::internal("worker and sink disagree on the partition count"));
         }
@@ -35,13 +52,27 @@ impl<T> PartitionedRuns<T> {
     }
 
     pub(crate) fn records(&self) -> Result<usize> {
-        let guard = self.partitions.lock().map_err(poisoned)?;
-        Ok(guard.as_ref().ok_or_else(sealed)?.iter().flatten().map(self.len).sum())
+        let mut guard = self.partitions.lock().map_err(poisoned)?;
+        Ok(guard.open()?.iter().flatten().map(self.len).sum())
+    }
+
+    /// A peer may still be combining when a worker fails. Keep the original
+    /// error for that peer and drop any published runs outside the lock.
+    pub(crate) fn abort(&self, error: &Error) {
+        let mut guard = self.partitions.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if matches!(*guard, State::Open(_)) {
+            let runs = std::mem::replace(&mut *guard, State::Failed(error.clone()));
+            drop(guard);
+            drop(runs);
+        }
     }
 
     /// The caller owns all unclaimed runs, including on a failed parallel finish.
     pub(crate) fn seal(&self) -> Result<SealedPartitions<T>> {
-        let partitions = self.partitions.lock().map_err(poisoned)?.take().ok_or_else(sealed)?;
+        let mut guard = self.partitions.lock().map_err(poisoned)?;
+        let partitions = std::mem::take(guard.open()?);
+        *guard = State::Sealed;
+        drop(guard);
         Ok(SealedPartitions(partitions.into_iter().map(|runs| Mutex::new(Some(runs))).collect()))
     }
 }
@@ -64,10 +95,6 @@ impl<T> SealedPartitions<T> {
 
 fn poisoned<T>(_: T) -> Error {
     Error::internal("partition lock was poisoned")
-}
-
-fn sealed() -> Error {
-    Error::internal("partitions already sealed")
 }
 
 #[cfg(test)]

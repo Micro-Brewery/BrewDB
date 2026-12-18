@@ -7318,6 +7318,15 @@ impl AggregateSink<'_> {
 impl Sink for AggregateSink<'_> {
     type Local = Partitioned;
 
+    fn abort(&self, error: &Error) {
+        if let Some(counted) = self.counted.get() {
+            counted.abort(error);
+        }
+        if let Some(Some(distinct)) = self.grouped_distinct.get() {
+            distinct.abort(error);
+        }
+    }
+
     /// A grouped aggregate finishes on every thread the query was given.
     ///
     /// Its finish is a merge of radix partitions and nothing a partition holds depends on any other
@@ -9463,6 +9472,56 @@ mod tests {
     fn bigint_chunk(values: &[Value]) -> Chunk {
         let column = Vector::from_values(LogicalType::BigInt, values).expect("BIGINT values");
         Chunk::new(vec![column]).expect("one column is one length")
+    }
+
+    #[test]
+    fn cancelled_distinct_releases_local_and_combined_runs_and_rejects_late_combine() {
+        let plan = Plan::parse(concat!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.1::BIGINT)::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [x::INTEGER, y::BIGINT]",
+        )).unwrap();
+        let schema = BoundSchema::numbered(
+            vec![Field::new("x", LogicalType::Integer), Field::new("y", LogicalType::BigInt)],
+            0,
+        );
+        let logical = plan.node(plan.root()).downcast_ref::<logical::Aggregate>().unwrap();
+        let memory = Memory::unlimited();
+        let (sink, _) =
+            AggregateSink::new(&plan, &schema, 1, logical.groups, logical.aggregates, &memory)
+                .unwrap();
+        let sink = sink.top_counts(3, 0);
+        let baseline = memory.used();
+        let input = || {
+            Chunk::new(vec![
+                Vector::constant(LogicalType::Integer, Value::Integer(1), 8),
+                Vector::constant(LogicalType::BigInt, Value::BigInt(42), 8),
+            ])
+            .unwrap()
+        };
+        let mut done = sink.local();
+        sink.sink(&input(), &mut done).unwrap();
+        assert!(done.grouped_distinct.used());
+        sink.combine(done).unwrap();
+        let combined = memory.used();
+        assert!(combined > baseline);
+
+        let mut late = sink.local();
+        sink.sink(&input(), &mut late).unwrap();
+        let before = memory.used();
+        let cancel = brew_common::Cancel::new();
+        let mut delivery = brew_pipeline::OrderedDelivery::prepare(&sink, &cancel).unwrap();
+        delivery.push(input()).unwrap();
+        assert!(memory.used() > before);
+        cancel.cancel();
+        let error = delivery.finish().unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::Interrupt);
+        assert_eq!(memory.used(), before);
+
+        sink.abort(&error);
+        sink.abort(&brew_common::Error::internal("later error"));
+        assert_eq!(memory.used(), before - (combined - baseline));
+        assert_eq!(sink.combine(late).unwrap_err(), error);
+        assert_eq!(memory.used(), baseline);
     }
 
     #[test]

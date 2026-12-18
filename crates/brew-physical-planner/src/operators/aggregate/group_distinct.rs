@@ -317,6 +317,10 @@ impl Local {
 }
 
 impl Exchange {
+    pub(super) fn abort(&self, error: &Error) {
+        self.partitions.abort(error);
+    }
+
     /// Buffers one chunk when its group representation can remain fixed width.
     ///
     /// Whether it can is decided by the first chunk and never asked again, which is what the

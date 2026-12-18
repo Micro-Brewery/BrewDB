@@ -145,6 +145,10 @@ impl Local {
 }
 
 impl Exchange {
+    pub(super) fn abort(&self, error: &Error) {
+        self.partitions.abort(error);
+    }
+
     /// Takes one chunk's keys into this instance's runs.
     pub(crate) fn buffer(
         slot: &OnceLock<Self>,
