@@ -475,13 +475,29 @@ pub(crate) fn shift() -> u32 {
 pub(crate) struct Counted {
     pub(crate) splits: Vec<Vec<Grouped>>,
     /// Groups already counted by the partition, each with its number of distinct pairs.
-    pub(crate) tallied: Vec<Vec<(Grouped, u32)>>,
+    pub(crate) tallied: TallySplits,
     /// How many distinct pairs had a null group. Every one of them is the same group, so they are
     /// a count rather than a record each, and the count belongs to the split the null group's
     /// hash picks, which is [`null_split`].
     pub(crate) nulls: u32,
     /// What the splits cost, given back when the counting pass has read the last of them.
     pub(super) _held: Reservation,
+}
+
+/// The tally knows every destination before the counting pass starts. Keep its
+/// entries together, including an empty slice for each split with no groups.
+#[derive(Debug)]
+pub(crate) struct TallySplits {
+    offsets: Vec<usize>,
+    entries: Vec<(Grouped, u32)>,
+}
+
+impl std::ops::Index<usize> for TallySplits {
+    type Output = [(Grouped, u32)];
+
+    fn index(&self, split: usize) -> &Self::Output {
+        &self.entries[self.offsets[split]..self.offsets[split + 1]]
+    }
 }
 
 /// The group of one distinct pair, on its way from the partition that found it to its split.
@@ -611,20 +627,36 @@ impl Tally {
     }
 
     /// Every group counted, each into the split its hash picks.
-    fn into_splits(
-        mut self,
-        splits: usize,
-        held: &mut Reservation,
-    ) -> Result<Vec<Vec<(Grouped, u32)>>> {
+    fn into_splits(mut self, splits: usize, held: &mut Reservation) -> Result<TallySplits> {
         let bytes = buffer::bytes(&self.buckets);
         drop(self.buckets);
         self.held.shrink(bytes);
-        let mut out = buffer::with_capacity(splits, held)?;
-        out.resize_with(splits, Vec::new);
-        for ((group, hash), count) in self.groups.into_iter().zip(self.hashes).zip(self.counts) {
-            buffer::push(&mut out[split_of(hash, splits)], (group, count), held)?;
+        let mut offsets = buffer::with_capacity(splits + 1, held)?;
+        offsets.resize(splits + 1, 0_usize);
+        let mut entries = buffer::with_capacity(self.groups.len(), held)?;
+        if splits == 1 {
+            offsets[1] = self.groups.len();
+            entries.extend(self.groups.into_iter().zip(self.counts));
+            return Ok(TallySplits { offsets, entries });
         }
-        Ok(out)
+
+        // Start each cursor at the end of its split. Filling backwards preserves
+        // insertion order and leaves the start offsets for the counting pass.
+        for &hash in &self.hashes {
+            offsets[split_of(hash, splits)] += 1;
+        }
+        for i in 1..=splits {
+            offsets[i] += offsets[i - 1];
+        }
+        entries.resize(self.groups.len(), (Grouped { group: 0 }, 0));
+        for ((group, hash), count) in
+            self.groups.into_iter().zip(self.hashes).zip(self.counts).rev()
+        {
+            let cursor = &mut offsets[split_of(hash, splits)];
+            *cursor -= 1;
+            entries[*cursor] = (group, count);
+        }
+        Ok(TallySplits { offsets, entries })
     }
 }
 
@@ -854,10 +886,45 @@ mod tests {
         let mut held = memory.reservation();
         let result = tally.into_splits(1, &mut held).unwrap();
         assert_eq!(result[0].len(), 129);
-        assert_eq!(memory.used(), super::buffer::bytes(&result) + super::buffer::bytes(&result[0]));
+        assert_eq!(
+            memory.used(),
+            super::buffer::bytes(&result.offsets) + super::buffer::bytes(&result.entries)
+        );
         drop(result);
         drop(held);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn tally_split_offsets_preserve_order_across_empty_splits_and_budget_failures() {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(17).unwrap();
+        let offsets = 5 * size_of::<usize>() as u64;
+        let entries = 3 * size_of::<(Grouped, u32)>() as u64;
+        let scratch = 4 * 12;
+        for available in [offsets - 1, offsets + entries - 1, offsets + entries] {
+            let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+            let mut tally = super::Tally::new(&memory).unwrap();
+            for (group, hash) in [(3, u32::MAX), (4, 0), (5, u32::MAX), (3, u32::MAX)] {
+                tally.add(Grouped { group }, hash).unwrap();
+            }
+            // The bucket array is released before either output allocation.
+            memory.set_limit(Some(scratch + available));
+            let mut held = memory.reservation();
+            let result = tally.into_splits(4, &mut held);
+            if available < offsets + entries {
+                assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+            } else {
+                let out = result.unwrap();
+                assert_eq!(out[0], [(Grouped { group: 4 }, 1)]);
+                assert!(out[1].is_empty() && out[2].is_empty());
+                assert_eq!(out[3], [(Grouped { group: 3 }, 2), (Grouped { group: 5 }, 1)]);
+                assert_eq!(memory.used(), offsets + entries);
+            }
+            drop(held);
+            assert_eq!(memory.used(), 0);
+            assert_eq!(parent.used(), 17);
+        }
     }
 
     #[test]
@@ -873,9 +940,9 @@ mod tests {
         assert_eq!(counted.splits.iter().filter(|v| v.capacity() != 0).count(), 1);
         assert_eq!(counted.splits.iter().map(Vec::len).sum::<usize>(), 1920);
         let bytes = super::buffer::bytes(&counted.splits)
-            + super::buffer::bytes(&counted.tallied)
+            + super::buffer::bytes(&counted.tallied.offsets)
             + counted.splits.iter().map(super::buffer::bytes).sum::<u64>()
-            + counted.tallied.iter().map(super::buffer::bytes).sum::<u64>();
+            + super::buffer::bytes(&counted.tallied.entries);
         assert_eq!(memory.used(), bytes);
         drop(counted);
         assert_eq!(memory.used(), 0);
@@ -1124,11 +1191,11 @@ mod tests {
         };
         let few = partition(100);
         assert_eq!((0..4).map(|split| pairs_of(&few, split).len()).sum::<usize>(), 20_000);
-        assert_eq!(few.tallied.iter().map(Vec::len).sum::<usize>(), 100);
+        assert_eq!(few.tallied.entries.len(), 100);
         assert!(few.splits.iter().all(Vec::is_empty));
         let many = partition(20_000);
         assert_eq!((0..4).map(|split| pairs_of(&many, split).len()).sum::<usize>(), 20_000);
-        assert!(many.tallied.iter().map(Vec::len).sum::<usize>() < 256, "it gave up early");
+        assert!(many.tallied.entries.len() < 256, "it gave up early");
     }
 
     /// The null group and the group whose key really is zero are two groups, not one.

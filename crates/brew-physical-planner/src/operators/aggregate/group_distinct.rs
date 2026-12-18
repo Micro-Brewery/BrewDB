@@ -1578,12 +1578,10 @@ mod tests {
     #[test]
     fn partial_counts_move_without_charging_the_same_vectors_twice() {
         let memory = Memory::with_limit(304);
-        let counted = super::Counted {
-            splits: vec![vec![super::Grouped { group: 1 }]],
-            tallied: vec![vec![]],
-            nulls: 0,
-            _held: memory.reservation(),
-        };
+        let input = Memory::unlimited();
+        let mut run = Run::new(&input);
+        run.push(Record { group: 1, user: 2 }, true).unwrap();
+        let counted = distinct_pairs(vec![run], 1, &input).unwrap();
         let piece = super::Piece { split: 0, parts: 0..1, whole: false };
         let part = count_groups(&[counted], &piece, &signed(), 1, &memory).unwrap();
         // 64 buckets, four i32 keys and four i64 counts.
@@ -1756,7 +1754,7 @@ mod tests {
                 let counted = result.unwrap();
                 assert_eq!(memory.peak(), peak);
                 assert_eq!(counted.tallied[0], [(super::Grouped { group: 3 }, 1)]);
-                assert_eq!(memory.used(), (2 * directory + 4 * 8) as u64);
+                assert_eq!(memory.used(), (directory + 2 * size_of::<usize>() + 8) as u64);
             }
             assert_eq!(parent.used(), 173);
         }
