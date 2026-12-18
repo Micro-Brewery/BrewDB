@@ -513,7 +513,7 @@ impl Lower<'_> {
                 ));
             };
             let columns = Self::schema_columns(scan.output.fields())?;
-            let bindings = numbered(scan.index, columns.len());
+            let bindings = scan.output.bindings().to_vec();
             let table = format!("{}.{}.{}", table_ref.catalog, table_ref.schema, table_ref.table);
             let input = Rel::Scan {
                 physical: at,

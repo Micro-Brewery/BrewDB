@@ -131,3 +131,34 @@ fn rewritten_aggregate_drops_logical_key_ranges_and_run_order() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn aggregate_uses_physical_positions_after_equal_width_reordering() -> Result<()> {
+    use brew_exec_compiled::plan::Kind;
+    use brew_expr::BoundSchema;
+    use brew_physical_planner::TableScan;
+    let plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.1::INTEGER)::INTEGER]\n  TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]",
+    )?;
+    let original = plan_physical(&plan, plan.root())?;
+    let changed = original.rewrite(&plan, &mut |node, ctx| {
+        if let Some(scan) = node.downcast_ref::<TableScan>() {
+            let mut replacement = scan.clone();
+            let mut fields = scan.output.fields().to_vec();
+            let mut bindings = scan.output.bindings().to_vec();
+            fields.reverse();
+            bindings.reverse();
+            replacement.output = BoundSchema::new(fields, bindings)?;
+            return Ok(Arc::new(replacement));
+        }
+        node.with_new_expressions(node.expressions(), ctx)
+    })?;
+    for (physical, position) in [(&changed, 1), (&original, 0)] {
+        let Rel::Aggregate { groups, .. } = lower_physical(physical, &plan).unwrap() else {
+            panic!("aggregate")
+        };
+        assert_eq!(groups[0].kind, Kind::Column(position));
+        check(&plan, physical, &[(1, 10), (2, 20), (3, 10), (4, 20)])?;
+    }
+    Ok(())
+}
