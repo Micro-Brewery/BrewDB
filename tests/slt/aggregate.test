@@ -256,3 +256,15 @@ GROUP BY k ORDER BY n DESC LIMIT 2;
 ----
 NULL	32768	65536	1.5	32768
 0	16384	49152	1	0
+
+# A NULL argument leaves the group present with count zero. The zero key
+# also sees real BIGINT zeros and duplicates across batches.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT (CASE WHEN i % 4 = 0 THEN NULL ELSE 0 END)::INTEGER AS k,
+             (CASE WHEN i % 4 <= 1 THEN NULL ELSE i % 2 END)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 2;
+----
+0	2
+NULL	0

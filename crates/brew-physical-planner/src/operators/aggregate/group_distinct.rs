@@ -218,7 +218,33 @@ pub(crate) struct Exchange {
     /// than counted as if the two agreed on what a code means.
     shape: Shape,
     partitions: PartitionedRuns<Run>,
+    null_arguments: PartitionedRuns<NullArguments>,
     held: Mutex<Vec<Reservation>>,
+}
+
+/// A NULL argument establishes a group but contributes no distinct pair.
+/// Keep these keys in group hash order so the counting pass can consume
+/// them directly, without reserving a sentinel in the BIGINT domain.
+#[derive(Debug)]
+struct NullArguments {
+    groups: Vec<Grouped>,
+    null_key: bool,
+    held: Reservation,
+}
+
+impl NullArguments {
+    fn len(&self) -> usize {
+        self.groups.len() + usize::from(self.null_key)
+    }
+
+    fn record(&mut self, group: i32, valid: bool) -> Result<()> {
+        if !valid {
+            self.null_key = true;
+        } else if self.groups.last().is_none_or(|last| last.group != group) {
+            buffer::push(&mut self.groups, Grouped { group }, &mut self.held)?;
+        }
+        Ok(())
+    }
 }
 
 /// What stands in for one group column of one chunk.
@@ -313,6 +339,7 @@ fn lay(
 pub(crate) struct Local {
     used: bool,
     partitions: Vec<Run>,
+    null_arguments: Vec<NullArguments>,
     memory: Memory,
     // Scratch is reused across chunks and released at combine. The runs
     // have their own reservations so they can outlive this worker.
@@ -327,6 +354,7 @@ impl Local {
         Self {
             used: false,
             partitions: Vec::new(),
+            null_arguments: Vec::new(),
             memory: memory.clone(),
             keys: Vec::new(),
             user: SignedBlock::default(),
@@ -342,7 +370,8 @@ impl Local {
 
 impl Exchange {
     pub(super) fn abort(&self, error: &Error) {
-        self.partitions.abort(error.clone());
+        let first = self.partitions.abort(error.clone());
+        self.null_arguments.abort(first);
     }
 
     /// Buffers one chunk when its group representation can remain fixed width.
@@ -409,13 +438,21 @@ impl Exchange {
                 }
             }
         } else {
+            if local.null_arguments.is_empty() {
+                local.null_arguments = buffer::with_capacity(PARTITIONS, &mut local.scratch)?;
+                local.null_arguments.resize_with(PARTITIONS, || NullArguments {
+                    groups: Vec::new(),
+                    null_key: false,
+                    held: local.memory.reservation(),
+                });
+            }
             for (row, &held) in held_user.iter().enumerate() {
-                if user.is_null_at(row) {
-                    continue;
-                }
                 let valid = group_nulls.is_none_or(|nulls| !nulls.is_null_at(row));
                 let group = if valid { reader.at(row) } else { 0 };
-                if repeat.fresh(group, valid, held) {
+                if user.is_null_at(row) {
+                    let at = pairs::split_of(pairs::group_hash(group, valid), PARTITIONS);
+                    local.null_arguments[at].record(group, valid)?;
+                } else if repeat.fresh(group, valid, held) {
                     scatter(&mut local.partitions, shift, group, valid, held)?;
                 }
             }
@@ -470,12 +507,21 @@ impl Exchange {
         Self {
             shape,
             partitions: PartitionedRuns::new(PARTITIONS, Run::len, memory),
+            null_arguments: PartitionedRuns::new(PARTITIONS, NullArguments::len, memory),
             held: Mutex::new(Vec::new()),
         }
     }
 
     pub(crate) fn combine(&self, local: Local) -> Result<()> {
-        self.partitions.combine(local.partitions)
+        self.partitions
+            .combine(local.partitions)
+            .and_then(|()| {
+                if !local.null_arguments.is_empty() {
+                    self.null_arguments.combine(local.null_arguments)?;
+                }
+                Ok(())
+            })
+            .inspect_err(|error| self.abort(error))
     }
 
     /// Throws duplicate pairs away a partition at a time and then counts groups a split at a time.
@@ -499,7 +545,10 @@ impl Exchange {
         bound: usize,
         memory: &Memory,
     ) -> Result<Vec<Chunk>> {
-        let partitions = self.partitions.seal()?;
+        let partitions = self.partitions.seal().inspect_err(|error| self.abort(error))?;
+        let null_arguments = (self.null_arguments.records()? != 0)
+            .then(|| self.null_arguments.seal())
+            .transpose()?;
         // The same rule a plain aggregate finishes on, for the same reason and rather more so. A row
         // costs more on this path: it probes a table that holds a slot per distinct pair, which is
         // most of the way to a slot per row, so the probe misses cache where a plain aggregate's
@@ -514,8 +563,24 @@ impl Exchange {
         let pieces = counting_pieces(&sizes_of(&counted, splits), counted.len(), degree);
         let tallied = in_parallel(threads, pieces.len(), degree, "counted the groups of", |at| {
             let piece = &pieces[at];
-            count_groups(&counted, piece, &self.shape, bound, memory)
+            // A skewed split can have several pieces. Only its last piece
+            // opens missing groups, after counting all of its own pairs.
+            let zeros = match &null_arguments {
+                Some(runs) if piece.parts.end == counted.len() => {
+                    Some(runs.take_range(pairs::merged(piece.split, splits))?)
+                }
+                _ => None,
+            };
+            count_groups(
+                &counted,
+                piece,
+                zeros.as_ref().map_or(&[], AsRef::as_ref),
+                &self.shape,
+                bound,
+                memory,
+            )
         })?;
+        drop(null_arguments);
         // The distinct pairs are read for the last time by the pass above, so the room they took
         // goes back here rather than at the end of the query. Handing the four thousand vectors to
         // the leased threads to free instead was tried and is not worth it: on the million row
@@ -606,6 +671,7 @@ struct Output {
 fn count_groups(
     counted: &[Counted],
     piece: &Piece,
+    null_arguments: &[NullArguments],
     shape: &Shape,
     bound: usize,
     memory: &Memory,
@@ -617,6 +683,7 @@ fn count_groups(
         .iter()
         .map(|part| part.splits[split].len() + part.tallied[split].len())
         .sum::<usize>();
+    let input = input.saturating_add(null_arguments.iter().map(NullArguments::len).sum());
     let mut table = Counts::new(input, 0, memory)?;
     reserving.stop(0);
 
@@ -635,6 +702,14 @@ fn count_groups(
         let nulls = parts.iter().map(|part| i64::from(part.nulls)).sum::<i64>();
         if nulls > 0 {
             table.add_null(nulls)?;
+        }
+    }
+    for run in null_arguments {
+        for group in &run.groups {
+            table.add(*group, 0)?;
+        }
+        if run.null_key {
+            table.add_null(0)?;
         }
     }
     drop(table.buckets);
@@ -1565,7 +1640,7 @@ mod tests {
         run.push(Record { group: 1, user: 2 }, true).unwrap();
         let counted = distinct_pairs(vec![run], 1, &input).unwrap();
         let piece = super::Piece { split: 0, parts: 0..1, whole: false };
-        let part = count_groups(&[counted], &piece, &signed(), 1, &memory).unwrap();
+        let part = count_groups(&[counted], &piece, &[], &signed(), 1, &memory).unwrap();
         // 64 buckets, four i32 keys and four i64 counts.
         assert_eq!(memory.peak(), 304);
         assert_eq!(memory.used(), 48);
@@ -1596,6 +1671,87 @@ mod tests {
     }
 
     #[test]
+    fn null_arguments_keep_groups_even_without_any_pair() {
+        let pool = brew_pipeline::Pool::new(4);
+        let keys = Vector::from_values(
+            LogicalType::Integer,
+            &[Value::Null, Value::Integer(0), Value::Integer(-1), Value::Integer(0)],
+        )
+        .unwrap();
+        let key =
+            super::Key { vector: &keys, kind: &LogicalType::Integer, codes: super::Codes::Signed };
+        let nulls = Vector::constant(LogicalType::BigInt, Value::Null, 4);
+        for degree in [1, 4] {
+            let threads = pool.lease_all(degree);
+            for with_pairs in [false, true] {
+                let memory = Memory::unlimited();
+                let exchange = super::Exchange::new(signed(), &memory);
+                for worker in 0..4 {
+                    let mut local = super::Local::new(&memory);
+                    exchange
+                        .scatter_blocks(std::slice::from_ref(&key), &nulls, 4, &mut local)
+                        .unwrap();
+                    if with_pairs {
+                        let rows = super::pairs::ROWS_PER_PARTITION;
+                        let zeros = Vector::constant(LogicalType::Integer, Value::Integer(0), rows);
+                        let users = Vector::sequence((worker * rows) as i64, 1, rows);
+                        let group = super::Key {
+                            vector: &zeros,
+                            kind: key.kind,
+                            codes: super::Codes::Signed,
+                        };
+                        exchange.scatter_blocks(&[group], &users, rows, &mut local).unwrap();
+                    }
+                    exchange.combine(local).unwrap();
+                }
+                let mut output = Vec::new();
+                for chunk in exchange.finish(&threads, 3, &memory).unwrap() {
+                    for row in 0..chunk.len() {
+                        output.push((chunk.value_at(row, 0), chunk.value_at(row, 1)));
+                    }
+                }
+                let count = if with_pairs { 4 * super::pairs::ROWS_PER_PARTITION } else { 0 };
+                assert_eq!(output.len(), 3);
+                assert!(output.contains(&(Value::Null, Value::BigInt(0))));
+                assert!(output.contains(&(Value::Integer(-1), Value::BigInt(0))));
+                assert!(output.contains(&(Value::Integer(0), Value::BigInt(count as i64))));
+                drop(exchange);
+                assert_eq!(memory.used(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_null_argument_publication_aborts_both_directories() {
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let exchange = super::Exchange::new(signed(), &memory);
+        let groups = Vector::constant(LogicalType::Integer, Value::Integer(3), 1);
+        let key = super::Key {
+            vector: &groups,
+            kind: &LogicalType::Integer,
+            codes: super::Codes::Signed,
+        };
+        let batch = |value| {
+            let mut local = super::Local::new(&memory);
+            let user = Vector::constant(LogicalType::BigInt, value, 1);
+            exchange.scatter_blocks(std::slice::from_ref(&key), &user, 1, &mut local).unwrap();
+            local
+        };
+        exchange.combine(batch(Value::BigInt(1))).unwrap();
+        let zeros = batch(Value::Null);
+        let late = batch(Value::BigInt(2));
+        // The pair directory already exists. The first NULL argument
+        // needs its own slots, and no additional bytes are available.
+        memory.set_limit(Some(memory.used()));
+        let error = exchange.combine(zeros).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(exchange.combine(late).unwrap_err(), error);
+        assert_eq!(exchange.partitions.records().unwrap_err(), error);
+        assert_eq!(exchange.null_arguments.records().unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
     fn parallel_finish_returns_runs_and_workspace_on_success_or_budget_failure() {
         let pool = brew_pipeline::Pool::new(4);
         let rows = brew_vector::VECTOR_SIZE;
@@ -1621,6 +1777,10 @@ mod tests {
                             .scatter_blocks(std::slice::from_ref(&key), &users, rows, &mut local)
                             .unwrap();
                     }
+                    let nulls = Vector::constant(LogicalType::BigInt, Value::Null, rows);
+                    exchange
+                        .scatter_blocks(std::slice::from_ref(&key), &nulls, rows, &mut local)
+                        .unwrap();
                     exchange.combine(local).unwrap();
                 }
                 assert_eq!(exchange.partitions.records().unwrap(), rows * 8);
@@ -2062,7 +2222,8 @@ mod tests {
         let tallied = pieces
             .iter()
             .map(|piece| {
-                count_groups(counted, piece, shape, 10, &memory).expect("a grouped distinct split")
+                count_groups(counted, piece, &[], shape, 10, &memory)
+                    .expect("a grouped distinct split")
             })
             .collect();
         let mut rows: Vec<Vec<Value>> = Vec::new();
