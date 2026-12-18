@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, Value, stage};
 use brew_pipeline::Lease;
-use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
+use brew_vector::{Builder, Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use super::buffer;
 use crate::operators::aggregate::pairs::{
@@ -184,10 +184,6 @@ impl Shape {
             Self::Alone(column) => std::slice::from_ref(column),
             Self::Many(composite) => &composite.columns,
         }
-    }
-
-    fn kinds(&self) -> Vec<LogicalType> {
-        self.columns().iter().map(Column::kind).collect()
     }
 
     /// One group's code put back into the values its columns held, with `None` the null group.
@@ -790,12 +786,49 @@ fn emit(
             output.push(shape.row(group, counts[slot], &mut scratch)?);
         }
     }
-    let mut kinds = shape.kinds();
-    kinds.push(LogicalType::BigInt);
     let mut held = memory.reservation();
-    let chunks = rows::chunks(&kinds, &output, &mut held)?;
+    let mut chunks = Vec::with_capacity(output.len().div_ceil(VECTOR_SIZE));
+    for batch in output.chunks(VECTOR_SIZE) {
+        chunks.push(pack(shape, batch, &mut held)?);
+    }
     timing.stop(0);
     Ok(Output { chunks, held })
+}
+
+/// Borrow each decoded value directly. Collecting a column of cloned Values
+/// would keep three copies of a long string live while building the vector.
+fn pack(shape: &Shape, batch: &[Vec<Value>], held: &mut Reservation) -> Result<Chunk> {
+    let before = held.bytes();
+    held.grow(width(size_of::<Chunk>()))?;
+    let mut columns = buffer::with_capacity(shape.columns().len() + 1, held)?;
+    let kinds = shape.columns().iter().map(Column::kind).chain([LogicalType::BigInt]);
+    for (at, kind) in kinds.enumerate() {
+        let start = held.bytes();
+        let mut builder = Builder::new(kind, 0);
+        let mut nullable = false;
+        for row in batch {
+            nullable |= row[at].is_null();
+            builder.push_reserved(&row[at], held)?;
+        }
+        // finish moves the flat payload but builds validity while the
+        // builder still holds its own null bits. All-null masks normalize away.
+        if nullable {
+            held.grow(width(batch.len().div_ceil(64) * size_of::<u64>()))?;
+        }
+        let column = builder.finish()?;
+        drop(builder);
+        let reserved = held.bytes() - start;
+        let payload = width(column.footprint() - size_of::<Vector>());
+        if reserved > payload {
+            held.shrink(reserved - payload);
+        } else if reserved < payload {
+            held.grow(payload - reserved)?;
+        }
+        columns.push(column);
+    }
+    let chunk = Chunk::with_rows(columns, batch.len())?;
+    debug_assert_eq!(held.bytes() - before, width(chunk.footprint()));
+    Ok(chunk)
 }
 
 /// What one piece of the counting pass made.
@@ -1481,6 +1514,68 @@ mod tests {
     }
 
     #[test]
+    fn long_dictionary_key_packs_without_cloning_a_column() {
+        let text = Value::Varchar("g".repeat(8192));
+        let dict = Vector::from_values(LogicalType::Varchar, std::slice::from_ref(&text)).unwrap();
+        let shape = Shape::Alone(Column::Dictionary(Arc::new(dict)));
+        let groups = [super::Grouped { group: 0 }];
+        let emit = |memory: &Memory| super::emit(&groups, &[9], None, &shape, 1, memory);
+        let memory = Memory::with_limit(24000);
+        let output = emit(&memory).unwrap();
+        let chunk = &output.chunks[0];
+        assert_eq!(chunk.value_at(0, 0), text);
+        let staging = size_of::<Vec<Value>>() + 2 * size_of::<Value>() + 8192;
+        let peak = (staging + chunk.footprint()) as u64;
+        assert_eq!(memory.peak(), peak);
+        assert_eq!(memory.used(), chunk.footprint() as u64);
+        drop(output);
+        assert_eq!(memory.used(), 0);
+        for limit in [peak - 1, peak] {
+            let memory = Memory::with_limit(limit);
+            let result = emit(&memory);
+            if limit < peak {
+                assert!(
+                    matches!(result, Err(e) if e.code() == brew_common::ErrorCode::OutOfMemory)
+                );
+            } else {
+                drop(result.unwrap());
+            }
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn distinct_pack_releases_builder_null_bits_after_each_column() {
+        let memory = Memory::unlimited();
+        let batch =
+            vec![vec![Value::Null, Value::BigInt(3)], vec![Value::Integer(7), Value::BigInt(4)]];
+        let mut held = memory.reservation();
+        let chunk = super::pack(&signed(), &batch, &mut held).unwrap();
+        assert_eq!(chunk.value_at(0, 0), Value::Null);
+        assert_eq!(chunk.value_at(1, 0), Value::Integer(7));
+        assert_eq!(memory.used(), chunk.footprint() as u64);
+        drop(chunk);
+        drop(held);
+        assert_eq!(memory.used(), 0);
+        // With only NULLs the transient output bitmap is normalized away.
+        // The builder's sixteen u64 null words cost as much as the eventual
+        // sixteen i64 count slots. Only the extra bitmap raises the peak.
+        memory.forget_peak();
+        let mut held = memory.reservation();
+        let chunk = super::pack(&signed(), &batch[..1], &mut held).unwrap();
+        let peak = chunk.footprint() as u64 + 8;
+        assert_eq!(memory.peak(), peak);
+        assert_eq!(memory.used(), chunk.footprint() as u64);
+        drop(chunk);
+        drop(held);
+        assert_eq!(memory.used(), 0);
+        let denied = Memory::with_limit(peak - 1);
+        let result = super::pack(&signed(), &batch[..1], &mut denied.reservation());
+        assert!(matches!(result, Err(e) if e.code() == brew_common::ErrorCode::OutOfMemory));
+        assert_eq!(denied.used(), 0);
+    }
+
+    #[test]
     fn partial_counts_move_without_charging_the_same_vectors_twice() {
         let memory = Memory::with_limit(304);
         let counted = super::Counted {
@@ -1633,6 +1728,38 @@ mod tests {
         drop(local);
         assert_eq!(memory.used(), 0);
         assert_eq!(slot.get().unwrap().as_ref().unwrap().partitions.records().unwrap(), 0);
+    }
+
+    #[test]
+    fn distinct_pair_conversion_holds_input_through_probe_then_only_splits() {
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        let input = size_of::<Run>() + 4 * size_of::<Record>();
+        let probe = 64 * 4 + size_of::<usize>();
+        let tally = 256 * 4 + 4 * 12;
+        let directory = size_of::<Vec<super::Grouped>>();
+        let peak = (input + probe + tally + directory) as u64;
+        for limit in [peak - 1, peak] {
+            let memory = brew_common::memory::MemoryControl::new(None, Some(&parent));
+            let parts = super::PartitionedRuns::new(1, Run::len, &memory);
+            let mut run = Run::new(&memory);
+            run.push(Record { group: 3, user: 11 }, true).unwrap();
+            parts.combine(vec![run]).unwrap();
+            let partition = parts.seal().unwrap().take(0).unwrap();
+            assert_eq!(memory.used(), input as u64);
+            memory.forget_peak();
+            memory.set_limit(Some(limit));
+            let result = distinct_pairs(partition, 1, &memory);
+            if limit < peak {
+                assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+            } else {
+                let counted = result.unwrap();
+                assert_eq!(memory.peak(), peak);
+                assert_eq!(counted.tallied[0], [(super::Grouped { group: 3 }, 1)]);
+                assert_eq!(memory.used(), (2 * directory + 4 * 8) as u64);
+            }
+            assert_eq!(parent.used(), 173);
+        }
     }
 
     #[test]
