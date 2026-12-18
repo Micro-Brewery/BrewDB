@@ -62,7 +62,7 @@ fn every_file_in_the_committed_corpus_passes_body() {
     // A corpus that silently stopped being read would pass every assertion above it, so the count
     // is pinned. Raise it when a file is added, which is the point at which somebody is looking.
     assert_eq!(summary.files, 65, "the corpus gained or lost a file");
-    assert_eq!(summary.passed, 1509, "the corpus gained or lost a record");
+    assert_eq!(summary.passed, 1520, "the corpus gained or lost a record");
 }
 
 /// The same corpus with every optimizer pass turned off, which has to answer the same.
@@ -185,7 +185,7 @@ fn the_shell_matches_the_library_on_single_connection_records_body() {
                 Skipped::Changes {
                     what: "a record on connection con1".to_owned(),
                     gap: Gap::Harness,
-                    records: 10,
+                    records: 21,
                 }
             ),
             (

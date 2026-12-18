@@ -310,11 +310,17 @@ impl<S: State, F> Coordinator<S, F> {
         }
     }
 
+    /// Detach the private state and its journal together before ending the snapshot.
+    fn take_private(&self) -> (S, Option<Journal<F>>) {
+        let mine = std::mem::replace(&mut *self.state.write(), S::bare());
+        let staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.private.store(false, Ordering::Release);
+        (mine, staged)
+    }
+
     /// Rollback and snapshot retries release claims without taking the committed state lock.
     fn discard(&self, snapshot: Snapshot<S>) {
-        *self.state.write() = S::bare();
-        self.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
-        self.private.store(false, Ordering::Release);
+        drop(self.take_private());
         self.manager.registry.end(snapshot.id, false);
     }
 
@@ -326,9 +332,7 @@ impl<S: State, F> Coordinator<S, F> {
         reads: Option<Vec<serial::ReadSetEntry>>,
         workers: usize,
     ) -> Result<()> {
-        let mine = std::mem::replace(&mut *self.state.write(), S::bare());
-        let staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
-        self.private.store(false, Ordering::Release);
+        let (mine, staged) = self.take_private();
         // A reader is serializable at its snapshot. Reinstalling an unchanged catalog
         // would wait for every committed reader and invalidate their cached plans.
         let changed = mine.catalog().generation() != snapshot.base.catalog().generation();
@@ -369,22 +373,20 @@ impl<S: State, F> Coordinator<S, F> {
             }
         }
         self.manager.registry.end(snapshot.id, merged.is_ok());
-        if merged.is_ok() {
-            // The snapshot shared the key sets of the tables this transaction wrote, so the keys it
-            // added are in runs of their own. With the snapshot gone they go back into one set.
-            drop(snapshot);
-            for oid in wrote {
-                let Some(table) = committed.catalog().tables().find(|table| table.oid() == oid)
-                else {
-                    continue;
-                };
-                let name = table.name().clone();
-                if let Ok((_, storage)) = committed.table_noting(&name) {
-                    storage.settle_keys();
-                }
+        merged?;
+        // The snapshot shared the key sets of the tables this transaction wrote, so the keys it
+        // added are in runs of their own. With the snapshot gone they go back into one set.
+        drop(snapshot);
+        for oid in wrote {
+            let Some(table) = committed.catalog().tables().find(|table| table.oid() == oid) else {
+                continue;
+            };
+            let name = table.name().clone();
+            if let Ok((_, storage)) = committed.table_noting(&name) {
+                storage.settle_keys();
             }
         }
-        merged.map(|_| ())
+        Ok(())
     }
 
     /// Fails the commit of a serializable transaction that read a row committed since its snapshot,

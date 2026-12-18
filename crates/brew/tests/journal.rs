@@ -747,6 +747,42 @@ fn a_sequence_hands_out_no_value_twice_across_a_crash() {
 }
 
 #[test]
+fn transactional_loads_are_private_until_commit_and_sequences_survive_rollback() {
+    for visibility in ["committed", "durable"] {
+        let path = path(&format!("private-load-{visibility}"));
+        let db = open(&path);
+        db.execute(&format!("SET visibility = '{visibility}'")).unwrap();
+        db.execute("SET background_checkpoint = false").unwrap();
+        db.execute("SET checkpoint_threshold = '1B'").unwrap();
+        db.execute("CREATE TABLE dst(i BIGINT PRIMARY KEY)").unwrap();
+        db.execute("CREATE SEQUENCE s").unwrap();
+        db.execute("CHECKPOINT").unwrap();
+        let reader = db.connect();
+        for end in ["ROLLBACK", "COMMIT"] {
+            db.execute("BEGIN").unwrap();
+            db.execute("INSERT INTO dst SELECT nextval('s') FROM range(2)").unwrap();
+            db.execute("CREATE TABLE copied AS SELECT i FROM dst").unwrap();
+            assert_eq!(reader.value("SELECT count(*) FROM dst").unwrap(), Value::BigInt(0));
+            assert!(reader.query("SELECT * FROM copied").is_err());
+            db.execute(end).unwrap();
+        }
+        assert_eq!(reader.value("SELECT sum(i) FROM copied").unwrap(), Value::HugeInt(7));
+        drop(reader);
+        // This logged append crosses the threshold. Committed visibility
+        // releases the writer while waiting and must reacquire it to checkpoint.
+        db.execute("INSERT INTO dst VALUES (10)").unwrap();
+        crash(db);
+
+        let db = open(&path);
+        assert_eq!(db.value("SELECT sum(i) FROM copied").unwrap(), Value::HugeInt(7));
+        assert_eq!(db.value("SELECT sum(i) FROM dst").unwrap(), Value::HugeInt(17));
+        assert_eq!(db.value("SELECT nextval('s')").unwrap(), Value::BigInt(5));
+        db.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn a_sequence_advanced_without_table_changes_survives_commit_and_rollback() {
     for end in ["COMMIT", "ROLLBACK"] {
         let path = path(&format!("sequence-{end}"));
