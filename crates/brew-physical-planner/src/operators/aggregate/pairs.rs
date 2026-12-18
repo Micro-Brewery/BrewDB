@@ -181,7 +181,7 @@ pub(crate) fn group_hash(group: i32, valid: bool) -> u32 {
 #[repr(C)]
 #[derive(Debug)]
 pub(crate) struct Run {
-    /// The chunk being filled. The first grows the way a vector does, so that a run of a query with
+    /// The chunk being filled. The first grows in steps, so that a run of a query with
     /// a handful of rows does not take a whole chunk for them, and every one after it is asked for
     /// whole.
     tail: Vec<Record>,
@@ -249,8 +249,19 @@ impl Run {
     /// Grow the first chunk geometrically, then use fixed-size chunks.
     #[cold]
     fn turn(&mut self) -> Result<()> {
-        if self.tail.len() < CHUNK {
-            let capacity = (self.tail.len() * 2).clamp(4, CHUNK);
+        let rows = self.tail.len();
+        if rows < CHUNK {
+            // Skip alternate small replacements up to a quarter chunk. Keep
+            // the half chunk for shorter runs and try the ordinary doubling
+            // if the larger replacement cannot fit alongside the old tail.
+            let larger = rows * 4;
+            if larger > 0 && larger <= CHUNK / 4 {
+                match buffer::set_capacity(&mut self.tail, larger, &mut self.held) {
+                    Err(e) if e.code() == brew_common::ErrorCode::OutOfMemory => {}
+                    result => return result,
+                }
+            }
+            let capacity = (rows * 2).clamp(4, CHUNK);
             return buffer::set_capacity(&mut self.tail, capacity, &mut self.held);
         }
         if self.full.len() == self.full.capacity() {
@@ -929,6 +940,50 @@ mod tests {
         assert_eq!(memory.used(), held + 8);
         assert_eq!(run.validity.len(), run.len());
         assert!(run.valid_at(8));
+        drop(run);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn first_chunk_growth_charges_each_replacement_until_the_copy_finishes() {
+        let memory = Memory::unlimited();
+        let mut run = Run::new(&memory);
+        for capacity in [4, 16, 64, CHUNK / 4, CHUNK / 2, CHUNK] {
+            let before = memory.used();
+            while run.len() < capacity {
+                run.push(Record { group: 0, user: run.len() as i64 }, true).unwrap();
+            }
+            assert_eq!(memory.used(), (capacity * size_of::<Record>()) as u64);
+            assert_eq!(memory.peak(), before + memory.used());
+        }
+        drop(run);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn first_chunk_replacement_keeps_the_source_charged_even_on_retry() {
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let mut run = Run::new(&memory);
+        let row = |user| Record { group: 0, user };
+        for user in 0..4 {
+            run.push(row(user), user != 0).unwrap();
+        }
+        let before = memory.used();
+        let doubled = before + 8 * size_of::<Record>() as u64;
+        memory.set_limit(Some(doubled - 1));
+        let error = run.push(row(4), false).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(run.len(), 4);
+        assert_eq!(run.validity, [false, true, true, true]);
+        assert_eq!(memory.used(), before);
+
+        memory.set_limit(Some(doubled));
+        run.push(row(4), false).unwrap();
+        assert_eq!(memory.peak(), doubled);
+        assert_eq!(run.tail.capacity(), 8);
+        assert_eq!(memory.used(), run.footprint() as u64);
+        assert_eq!(run.validity, [false, true, true, true, false]);
+        assert!(run.tail.iter().enumerate().all(|(i, r)| r.user == i as i64));
         drop(run);
         assert_eq!(memory.used(), 0);
     }
