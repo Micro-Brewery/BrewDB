@@ -9508,9 +9508,12 @@ mod tests {
         let sink = sink.top_counts(3, 0);
         let baseline = memory.used();
         let input = || {
+            // Distinct users force replacements before cancellation, both
+            // in local state and in the runs already handed to the sink.
+            let rows = brew_vector::VECTOR_SIZE;
             Chunk::new(vec![
-                Vector::constant(LogicalType::Integer, Value::Integer(1), 8),
-                Vector::constant(LogicalType::BigInt, Value::BigInt(42), 8),
+                Vector::constant(LogicalType::Integer, Value::Integer(1), rows),
+                Vector::sequence(0, 1, rows),
             ])
             .unwrap()
         };

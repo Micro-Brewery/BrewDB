@@ -210,7 +210,6 @@ impl Exchange {
         if local.pairs.is_empty() {
             local.pairs = Run::partitions(memory);
         }
-        let before = local.footprint();
         let shift = pairs::shift();
         // The buffers come out of the instance for the length of the loop, because filling them
         // borrows it and folding a row into it borrows it again.
@@ -218,10 +217,18 @@ impl Exchange {
         let outcome = Self::scatter_blocks(&mut blocks, inputs, rows, shift, local);
         local.blocks = blocks;
         outcome?;
-        if !local.spread && local.table.len() > LOCAL_GROUPS {
+        // Runs and the local table have their own reservations. Only a batch
+        // that started in partitioned mode can grow the numeric buffers.
+        // Flushing drains their rows but retains their capacity and charge.
+        if local.spread {
+            let bytes = width(local.footprint());
+            let held = local.memory.bytes();
+            if bytes > held {
+                local.memory.grow(bytes - held)?;
+            }
+        } else if local.table.len() > LOCAL_GROUPS {
             local.spread = true;
         }
-        local.memory.grow(width(local.footprint().saturating_sub(before)))?;
         timing.stop(0);
         local.buffered += rows;
         local.used = true;
@@ -934,6 +941,39 @@ mod tests {
             1,
             "and the row after it was partitioned instead"
         );
+    }
+
+    #[test]
+    fn numeric_buffers_keep_their_charge_across_flushes_after_local_folding() {
+        let memory = Memory::unlimited();
+        let slot = std::sync::OnceLock::new();
+        let mut local = Local::new(&memory);
+        let batch = |local: &mut Local, start, rows| {
+            let groups = brew_vector::Vector::sequence(start, 1, rows);
+            let values = brew_vector::Vector::sequence(1, 1, rows);
+            Exchange::buffer(&slot, &memory, [&groups, &values, &values, &values], rows, local)
+                .unwrap();
+        };
+        batch(&mut local, 0, LOCAL_GROUPS);
+        assert!(!local.spread);
+        batch(&mut local, -1, 1);
+        assert!(local.spread);
+        assert_eq!(local.memory.bytes(), 0);
+        assert_eq!(local.footprint(), 0);
+
+        batch(&mut local, 0, 64);
+        let bytes = local.footprint() as u64;
+        assert!(bytes > 0);
+        assert_eq!(local.memory.bytes(), bytes);
+        slot.get().unwrap().flush(&mut local).unwrap();
+        batch(&mut local, 0, 64);
+        assert_eq!(local.memory.bytes(), bytes);
+        batch(&mut local, 0, LOCAL_GROUPS);
+        assert!(local.memory.bytes() > bytes);
+        assert_eq!(local.memory.bytes(), local.footprint() as u64);
+        drop(local);
+        drop(slot);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
