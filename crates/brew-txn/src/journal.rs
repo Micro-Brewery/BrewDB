@@ -637,6 +637,11 @@ impl<F> Journal<F> {
         self.staged_bytes = 0;
     }
 
+    /// Whether a commit must log records or checkpoint an unlogged change.
+    pub fn has_changes(&self) -> bool {
+        self.dirty || !self.staged.is_empty()
+    }
+
     /// Whether the commit has to checkpoint.
     pub fn needs_checkpoint(&self) -> bool {
         self.dirty || ((self.torn || !self.anchored) && !self.staged.is_empty())

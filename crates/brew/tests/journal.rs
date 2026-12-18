@@ -746,6 +746,24 @@ fn a_sequence_hands_out_no_value_twice_across_a_crash() {
     assert_eq!(rows(&db, "SELECT nextval('s')"), [[Value::BigInt(after + 1)]]);
 }
 
+#[test]
+fn a_sequence_advanced_without_table_changes_survives_commit_and_rollback() {
+    for end in ["COMMIT", "ROLLBACK"] {
+        let path = path(&format!("sequence-{end}"));
+        let db = open(&path);
+        db.execute("CREATE SEQUENCE s").unwrap();
+        db.execute("CHECKPOINT").unwrap();
+        db.execute("BEGIN").unwrap();
+        assert_eq!(rows(&db, "SELECT nextval('s')"), [[Value::BigInt(1)]]);
+        db.execute(end).unwrap();
+        crash(db);
+
+        let db = open(&path);
+        let Value::BigInt(next) = rows(&db, "SELECT nextval('s')")[0][0] else { panic!() };
+        assert!(next > 1, "{end} reused a value after recovery");
+    }
+}
+
 /// The log's segments of each lane, by lane number, leaving out the spares.
 fn lanes(path: &Path) -> Vec<(u8, usize)> {
     let mut lanes: Vec<(u8, usize)> = Vec::new();
