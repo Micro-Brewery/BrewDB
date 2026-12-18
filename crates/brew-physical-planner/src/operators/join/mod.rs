@@ -12,7 +12,7 @@ pub use stages::{JoinBuild, JoinFilters};
 
 use super::common::inputs::{join_output, pair_inputs};
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
-use brew_common::{Error, Result};
+use brew_common::{Error, LogicalType, Result};
 use brew_expr::{BoundSchema, ExprRef, Slice};
 use brew_logical_planner::{BuildSide, JoinKind};
 use std::sync::Arc;
@@ -24,11 +24,11 @@ pub struct Join {
     pub inputs: [usize; 2],
     /// Join semantics (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `SINGLE`, `MARK`, `POSITIONAL`).
     pub kind: JoinKind,
-    /// Join condition expressions slice.
+    /// Original condition list, used only to check rewrite arity and logical proofs.
     pub conditions: Slice,
     /// Chosen build side (`Right` or `Left`).
     pub build: BuildSide,
-    /// Condition expressions owned by this join.
+    /// Current conditions, including hash keys and residual predicates.
     pub exprs: Vec<ExprRef>,
     /// Output layout.
     pub output: BoundSchema,
@@ -80,6 +80,23 @@ impl PhysicalOperator for Join {
         if expected != self.output {
             return Err(Error::internal("physical Join schema disagrees with its inputs"));
         }
+        if self.exprs.len() != self.conditions.len as usize {
+            return Err(Error::internal("physical Join condition count disagrees with its source"));
+        }
+        if self
+            .exprs
+            .iter()
+            .any(|&root| context.expressions.expr_type(root) != &LogicalType::Boolean)
+        {
+            return Err(Error::internal("physical Join condition must be BOOLEAN"));
+        }
+        // Even SEMI and ANTI read both sides, although they only return the left.
+        if matches!(self.kind, JoinKind::Semi | JoinKind::Anti) {
+            let both = BoundSchema::concat(left.output(), right.output());
+            context.expressions.bind(&self.exprs, &both)?;
+        } else {
+            context.expressions.bind(&self.exprs, &self.output)?;
+        }
         Ok(())
     }
 
@@ -100,13 +117,14 @@ impl PhysicalOperator for Join {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Join expression rewrite changed arity"));
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

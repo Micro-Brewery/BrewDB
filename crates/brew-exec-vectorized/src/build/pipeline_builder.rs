@@ -574,26 +574,27 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role = match table_scan::try_prepare(self, operator, &context, counters.clone())? {
-            Some(state) => state,
-            None => operator.node.clone().prepare_state_for_query(
-                &context,
-                &brew_physical_planner::ExecutionResources {
-                    cutoff: feedback,
-                    materialized: operator
-                        .node
-                        .downcast_ref::<brew_physical_planner::CteScan>()
-                        .and_then(|cte| {
-                            self.held
-                                .iter()
-                                .rev()
-                                .find(|held| held.cte == cte.cte)
-                                .map(|held| &held.chunks)
-                        }),
-                    ..self.resources(counters.as_ref())
-                },
-            )?,
-        };
+        let role =
+            match table_scan::try_prepare(self, operator, physical, &context, counters.clone())? {
+                Some(state) => state,
+                None => operator.node.clone().prepare_state_for_query(
+                    &context,
+                    &brew_physical_planner::ExecutionResources {
+                        cutoff: feedback,
+                        materialized: operator
+                            .node
+                            .downcast_ref::<brew_physical_planner::CteScan>()
+                            .and_then(|cte| {
+                                self.held
+                                    .iter()
+                                    .rev()
+                                    .find(|held| held.cte == cte.cte)
+                                    .map(|held| &held.chunks)
+                            }),
+                        ..self.resources(counters.as_ref())
+                    },
+                )?,
+            };
         if role.capabilities() != kind {
             return Err(Error::internal(
                 "physical operator prepared different execution capabilities",
@@ -614,13 +615,7 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let child_logical = physical.operators()[link_op.inputs[0]].logical_output();
         let parent_logical = physical.operators()[link_op.inputs[1]].logical_output();
-        let found = self.linked(
-            reference,
-            child_logical,
-            parent_logical,
-            link_op.conditions,
-            link_op.keyed,
-        )?;
+        let found = self.linked(reference, child_logical, parent_logical, link_op)?;
         let below = self.lower_physical_node(physical, link_op.inputs[0])?;
         let context = PrepareContext {
             plan,
@@ -716,10 +711,11 @@ impl<'a> Building<'a, '_> {
         let right_idx = join_op.inputs[1];
         let right_logical = physical.operators()[right_idx].logical_output();
         let kind = join_op.kind;
-        let conditions = join_op.conditions;
+        let graph =
+            !physical.has_rewritten_joins() && self.session.rules().enabled(Rule::GraphReduction);
 
-        if self.session.rules().enabled(Rule::GraphReduction)
-            && let Some(found) = walk(plan, self.catalog, kind, right_logical, conditions)
+        if graph
+            && let Some(found) = walk(plan, self.catalog, kind, right_logical, join_op.conditions)
         {
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
@@ -783,7 +779,7 @@ impl<'a> Building<'a, '_> {
             marking: false,
         };
         let lookup = |key, binding| {
-            if self.session.rules().enabled(Rule::GraphReduction) {
+            if graph {
                 exact(plan, self.catalog, Some((parent, key)), driving_logical, binding)
             } else {
                 None
@@ -791,6 +787,7 @@ impl<'a> Building<'a, '_> {
         };
         let filters = JoinFilters {
             relations: [parent, driving_logical],
+            preserve_columns: physical.has_rewritten_joins(),
             below: &self.armed[from..],
             exact: &lookup,
         };

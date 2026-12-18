@@ -273,7 +273,8 @@ impl<'a, 'q> PhysicalScanDriver<'a, 'q> {
 
 impl ScanDriver for PhysicalScanDriver<'_, '_> {
     fn walks_siblings(&self) -> bool {
-        walks_siblings(self.plan, self.resolver)
+        !self.physical.is_some_and(crate::PhysicalPlan::has_rewritten_joins)
+            && walks_siblings(self.plan, self.resolver)
     }
 
     fn summarized_for_scan(&self, scan: &crate::Operator) -> Result<Option<Vec<Value>>> {

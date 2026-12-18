@@ -30,6 +30,8 @@ pub struct JoinFilters<'s, 'q> {
     pub relations: [NodeRef; 2],
     /// Filters already attached to operators below this join.
     pub below: &'s [Arc<Sideways<'q>>],
+    /// Retain all columns when consumers no longer match the logical plan.
+    pub preserve_columns: bool,
     /// Storage-specific exact lookup, when available.
     pub exact: &'s dyn Fn(ExprRef, ColumnBinding) -> Option<Exact>,
 }
@@ -72,7 +74,7 @@ impl crate::Join {
         let below = filters.below;
         let swapped = self.build == BuildSide::Left;
         let kind = self.kind;
-        let conditions = self.conditions;
+        let conditions = &self.exprs;
         let held_schema = ctx.input(usize::from(!swapped))?;
         let driving = ctx.input(usize::from(swapped))?;
         let right_logical = if swapped { driving_logical } else { parent };
@@ -92,6 +94,12 @@ impl crate::Join {
         };
         let side = Gathered { schema: held_schema, chunks: gathered, marker, swapped };
         let zone = ctx.session.session_time_zone();
+        let read_above = || {
+            if filters.preserve_columns {
+                return None;
+            }
+            brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent)
+        };
         let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
             let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
                 sideways::beneath(plan, driving_logical, binding).map(|binding| (key, binding))
@@ -114,9 +122,7 @@ impl crate::Join {
                 )));
             };
             let mark = mark.in_session(ctx.session).with_sideways(Arc::clone(&sideways));
-            let mark = match brew_logical_planner::optimizer::eliminate::read_above(
-                plan, reference, parent,
-            ) {
+            let mark = match read_above() {
                 Some(read) => {
                     let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
                     mark.read_above(flags)
@@ -161,9 +167,7 @@ impl crate::Join {
                 })
                 .collect();
             let probe = probe.narrowed_by(narrowing);
-            let read =
-                brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent);
-            let probe = match read {
+            let probe = match read_above() {
                 Some(read) => {
                     let flags = held_schema.bindings().iter().map(|at| read.contains(at)).collect();
                     let probe = probe.read_above(flags);

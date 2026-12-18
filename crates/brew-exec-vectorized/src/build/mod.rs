@@ -1024,12 +1024,27 @@ impl<'a> Building<'a, '_> {
         reference: NodeRef,
         child: NodeRef,
         parent: NodeRef,
-        conditions: Slice,
-        keyed: bool,
+        join: &brew_physical_planner::LinkJoin,
     ) -> Result<Linked> {
         let (plan, catalog) = (self.plan, self.catalog);
         let refuse =
             |why: &str| Error::internal(format!("a link join over {why}, which cannot be read"));
+        // A replacement operator can bypass with_new_expressions. Only the original
+        // equality columns and child lookup expression have a proven stored edge.
+        let Some((&rid, conditions)) = join.exprs.split_last() else {
+            return Err(refuse("no lookup expression"));
+        };
+        let original = plan.node(reference).downcast_ref::<logical::LinkJoin>();
+        if !original.is_some_and(|source| {
+            source.child == child
+                && source.parent == parent
+                && source.kind == join.kind
+                && source.keyed == join.keyed
+                && source.rid == rid
+                && plan.expr_list(source.conditions) == conditions
+        }) {
+            return Err(Error::not_implemented("physical LinkJoin lookup requires replanning"));
+        }
         // The filters over the parent's scan are run on the parent of each child row, see
         // `crate::join::linkjoin` on what that means for each kind.
         let mut tests = Vec::new();
@@ -1046,8 +1061,7 @@ impl<'a> Building<'a, '_> {
         else {
             return Err(refuse("a parent that is not a stored table"));
         };
-        let keys = plan
-            .expr_list(conditions)
+        let keys = conditions
             .iter()
             .map(|&condition| equated(plan, condition))
             .collect::<Option<Vec<_>>>()
@@ -1067,7 +1081,7 @@ impl<'a> Building<'a, '_> {
         if oriented.iter().any(|(key, _)| key.table != child_key.table) {
             return Err(refuse("a key whose child columns come from two tables"));
         }
-        let by = if keyed {
+        let by = if join.keyed {
             self.by_key(parent_table, parent_index, parent_columns, &oriented)?
         } else {
             self.by_link(child, parent_table, parent_index, parent_columns, &oriented)?
@@ -1075,10 +1089,7 @@ impl<'a> Building<'a, '_> {
         // A semi or an anti join reads no column of the parent, which is not a special case here so
         // much as the reason those two are nearly free: the list below is empty, so the operator
         // holds nothing, reads nothing, and its output is the child's columns as they arrived.
-        let reads = !plan
-            .node(reference)
-            .downcast_ref::<logical::LinkJoin>()
-            .is_some_and(|join| matches!(join.kind, JoinKind::Semi | JoinKind::Anti));
+        let reads = !matches!(join.kind, JoinKind::Semi | JoinKind::Anti);
         let fields = if reads { plan.field_list(parent_columns).to_vec() } else { Vec::new() };
         let mut projected = Vec::with_capacity(fields.len());
         for field in &fields {

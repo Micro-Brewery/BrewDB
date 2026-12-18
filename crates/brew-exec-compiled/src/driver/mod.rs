@@ -153,7 +153,11 @@ fn compile_at(
     input: Option<usize>,
 ) -> std::result::Result<Compiled, Refusal> {
     let started = Instant::now();
-    if options.walks && host.is_some_and(ScanDriver::walks_siblings) {
+    // A logical-only host cannot prove that a rewritten join still admits the walk.
+    if options.walks
+        && !physical.has_rewritten_joins()
+        && host.is_some_and(ScanDriver::walks_siblings)
+    {
         return Err(Refusal::new(
             "Siblings",
             "the vectorized engine walks a semi or anti join to each row's siblings through a link, \
@@ -515,7 +519,8 @@ impl Compiled {
                     // runtime, for the scan to read only the rows that can match.
                     let handed = match &p.source {
                         Source::Scan { columns, .. }
-                            if !self.tiers.ablate().off(Ablate::HANDOFF) =>
+                            if !self.physical.has_rewritten_joins()
+                                && !self.tiers.ablate().off(Ablate::HANDOFF) =>
                         {
                             handed(p, body, columns, &self.rt)
                         }

@@ -96,7 +96,7 @@ use brew_common::metrics::{Algorithm, Counters, Declined, Joined};
 use brew_logical_planner::{
     AggregateExpr, BoundExprVisitor, CaseExpr, CastExpr, ColumnBinding, ColumnExpr, CompareExpr,
     CompareOp, ConjunctionExpr, ConstantExpr, ExprRef, Expression, FunctionExpr, InputExpr,
-    JoinKind, LambdaExpr, LambdaParamExpr, Plan, Slice, WindowExpr,
+    JoinKind, LambdaExpr, LambdaParamExpr, Plan, WindowExpr,
 };
 use brew_pipeline::{Lease, Progress};
 use brew_pipeline::{Sink, Stream};
@@ -214,7 +214,7 @@ impl<'a> JoinSink<'a> {
         left: &BoundSchema,
         right: Gathered<'_>,
         kind: JoinKind,
-        conditions: Slice,
+        conditions: &[ExprRef],
         cancel: &Cancel,
         memory: &Memory,
     ) -> (Self, Buffered) {
@@ -237,7 +237,7 @@ impl<'a> JoinSink<'a> {
         let join = Self {
             plan,
             kind,
-            conditions: plan.expr_list(conditions).to_vec(),
+            conditions: conditions.to_vec(),
             marker,
             left_schema: left.clone(),
             right_schema: right.schema.clone(),
@@ -1192,7 +1192,7 @@ impl<'a> Probe<'a> {
         left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
-        conditions: Slice,
+        conditions: &[ExprRef],
         cancel: &Cancel,
         memory: &Memory,
     ) -> Option<Self> {
@@ -1201,7 +1201,7 @@ impl<'a> Probe<'a> {
         }
         let swapped = right.swapped;
         let right_schema = right.schema;
-        let equalities = equalities(plan, plan.expr_list(conditions), left, right_schema)?;
+        let equalities = equalities(plan, conditions, left, right_schema)?;
         // The narrower rule a mark join is answered by. Nothing left over, which is what makes a
         // miss decidable from the side alone. [`JoinSink::marks`] is the argument for one equality,
         // and more than one is answered with [`Built::refine`] when they all treat a null the
@@ -2160,7 +2160,7 @@ impl<'a> Marking<'a> {
         left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
-        conditions: Slice,
+        conditions: &[ExprRef],
         cancel: &Cancel,
         memory: &Memory,
     ) -> Option<(Self, Buffered)> {
@@ -2514,7 +2514,7 @@ impl<'a> Padding<'a> {
         left: &BoundSchema,
         right: &Gathered<'_>,
         kind: JoinKind,
-        conditions: Slice,
+        conditions: &[ExprRef],
         cancel: &Cancel,
         memory: &Memory,
     ) -> Option<Self> {
@@ -3372,7 +3372,7 @@ mod tests {
     use brew_common::{Cancel, Field, LogicalType, Memory, Value};
     use brew_logical_planner::{
         CastExpr, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, FunctionExpr,
-        JoinKind, Plan, Slice,
+        JoinKind, Plan,
     };
     use brew_vector::{Data, Validity, Vector};
 
@@ -3508,7 +3508,7 @@ mod tests {
             let one = column(&mut plan, 0, LogicalType::Integer);
             let other = column_at(&mut plan, 1, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -3523,7 +3523,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: Some(1), swapped: false },
             JoinKind::Mark,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -3580,7 +3580,7 @@ mod tests {
             let above = column_at(&mut plan, 0, 1, LogicalType::Integer);
             let below = column_at(&mut plan, 1, 1, LogicalType::Integer);
             let second = equal(&mut plan, above, below);
-            plan.add_expr_list(&[first, second])
+            [first, second]
         };
         let memory = Memory::unlimited();
         let (_keep, rows) = gathered(&memory, &[]);
@@ -3591,7 +3591,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: rows, marker: Some(1), swapped: false },
                 JoinKind::Mark,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             )
@@ -3638,7 +3638,7 @@ mod tests {
             &schema("a", 0),
             Gathered { schema: &schema("b", 1), chunks: right, marker: None, swapped: false },
             JoinKind::Inner,
-            Slice::EMPTY,
+            &[],
             &Cancel::new(),
             &memory,
         );
@@ -3677,7 +3677,7 @@ mod tests {
                 swapped: true,
             },
             JoinKind::Inner,
-            Slice::EMPTY,
+            &[],
             &Cancel::new(),
             &memory,
         );
@@ -3717,7 +3717,7 @@ mod tests {
                 swapped: true,
             },
             JoinKind::Right,
-            Slice::EMPTY,
+            &[],
             &Cancel::new(),
             &memory,
         );
@@ -3744,7 +3744,7 @@ mod tests {
             &schema("a", 0),
             Gathered { schema: &schema("b", 1), chunks: right, marker: None, swapped: false },
             JoinKind::Anti,
-            Slice::EMPTY,
+            &[],
             &Cancel::new(),
             &memory,
         );
@@ -3766,7 +3766,7 @@ mod tests {
             &schema("a", 0),
             Gathered { schema: &schema("b", 1), chunks: right, marker: None, swapped: false },
             JoinKind::Positional,
-            Slice::EMPTY,
+            &[],
             &Cancel::new(),
             &memory,
         );
@@ -3920,7 +3920,7 @@ mod tests {
             let other = column_at(&mut plan, 1, 1, LogicalType::Integer);
             greater(&mut plan, one, other)
         };
-        let conditions = plan.add_expr_list(&[key, beside]);
+        let conditions = [key, beside];
 
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -3933,7 +3933,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
             JoinKind::Inner,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -3967,7 +3967,7 @@ mod tests {
             let other = column_at(&mut plan, 1, 1, LogicalType::Integer);
             greater(&mut plan, one, other)
         };
-        let conditions = plan.add_expr_list(&[key, beside]);
+        let conditions = [key, beside];
 
         // One key on both sides, so every driving row is a candidate for every gathered row. Two
         // hundred of each is forty thousand pairs, which is more than one batch holds, and the
@@ -3984,7 +3984,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
             JoinKind::Inner,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4048,7 +4048,7 @@ mod tests {
             let other = column_at(&mut plan, 1, 1, LogicalType::Integer);
             greater(&mut plan, one, other)
         };
-        let conditions = plan.add_expr_list(&[key, beside]);
+        let conditions = [key, beside];
 
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -4062,7 +4062,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
             JoinKind::Inner,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4094,7 +4094,7 @@ mod tests {
             let other = column_at(&mut plan, 1, 1, LogicalType::Integer);
             greater(&mut plan, one, other)
         };
-        let conditions = plan.add_expr_list(&[key, beside]);
+        let conditions = [key, beside];
 
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -4107,7 +4107,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
             JoinKind::Left,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4125,7 +4125,7 @@ mod tests {
         left: &BoundSchema,
         right: &BoundSchema,
         kind: JoinKind,
-        conditions: Slice,
+        conditions: &[ExprRef],
     ) -> Option<(ExprRef, ColumnBinding)> {
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -4155,14 +4155,14 @@ mod tests {
         let one = column_at(&mut plan, 0, 0, LogicalType::Integer);
         let other = column_at(&mut plan, 1, 0, LogicalType::Integer);
         let condition = equal(&mut plan, one, other);
-        let conditions = plan.add_expr_list(&[condition]);
+        let conditions = [condition];
 
         assert_eq!(
-            offered(&plan, &left, &right, JoinKind::Inner, conditions),
+            offered(&plan, &left, &right, JoinKind::Inner, &conditions),
             Some((other, ColumnBinding::new(0, 0)))
         );
         assert_eq!(
-            offered(&plan, &left, &right, JoinKind::Semi, conditions),
+            offered(&plan, &left, &right, JoinKind::Semi, &conditions),
             Some((other, ColumnBinding::new(0, 0))),
             "a semi join drops an unmatched driving row too"
         );
@@ -4177,10 +4177,10 @@ mod tests {
         let one = column_at(&mut plan, 0, 0, LogicalType::Integer);
         let other = column_at(&mut plan, 1, 0, LogicalType::Integer);
         let condition = equal(&mut plan, one, other);
-        let conditions = plan.add_expr_list(&[condition]);
+        let conditions = [condition];
 
         for kind in [JoinKind::Left, JoinKind::Anti, JoinKind::Single] {
-            assert_eq!(offered(&plan, &left, &right, kind, conditions), None, "{kind:?}");
+            assert_eq!(offered(&plan, &left, &right, kind, &conditions), None, "{kind:?}");
         }
     }
 
@@ -4196,9 +4196,9 @@ mod tests {
             CompareExpr { op: CompareOp::NotDistinctFrom, left: one, right: other },
             LogicalType::Boolean,
         );
-        let conditions = plan.add_expr_list(&[condition]);
+        let conditions = [condition];
 
-        assert_eq!(offered(&plan, &left, &right, JoinKind::Inner, conditions), None);
+        assert_eq!(offered(&plan, &left, &right, JoinKind::Inner, &conditions), None);
     }
 
     /// A range about the values in a column says nothing about what an expression over that column
@@ -4212,9 +4212,9 @@ mod tests {
             plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
         let other = column(&mut plan, 1, LogicalType::BigInt);
         let condition = equal(&mut plan, widened, other);
-        let conditions = plan.add_expr_list(&[condition]);
+        let conditions = [condition];
 
-        assert_eq!(offered(&plan, &left, &right, JoinKind::Inner, conditions), None);
+        assert_eq!(offered(&plan, &left, &right, JoinKind::Inner, &conditions), None);
     }
 
     /// The sink half, where a gathered row counts as matched only once the residual has had it.
@@ -4235,7 +4235,7 @@ mod tests {
             let other = column_at(&mut plan, 1, 1, LogicalType::Integer);
             greater(&mut plan, one, other)
         };
-        let conditions = plan.add_expr_list(&[key, beside]);
+        let conditions = [key, beside];
 
         let memory = Memory::unlimited();
         let (keep, gathered) = Keep::new(&memory);
@@ -4248,7 +4248,7 @@ mod tests {
             &left,
             Gathered { schema: &right, chunks: gathered, marker: None, swapped: false },
             JoinKind::Full,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         );
@@ -4278,7 +4278,7 @@ mod tests {
             plan.add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
         let other = column(&mut plan, 1, LogicalType::BigInt);
         let condition = equal(&mut plan, widened, other);
-        let conditions = plan.add_expr_list(&[condition]);
+        let conditions = [condition];
 
         let memory = Memory::unlimited();
         let (keep, rows) = Keep::new(&memory);
@@ -4291,7 +4291,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
             JoinKind::Inner,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4315,7 +4315,7 @@ mod tests {
                 .add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
-            let conditions = plan.add_expr_list(&[condition]);
+            let conditions = [condition];
 
             let memory = Memory::unlimited();
             let (keep, rows) = Keep::new(&memory);
@@ -4328,7 +4328,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
                 kind,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             )
@@ -4359,7 +4359,7 @@ mod tests {
                 .add_expression(CastExpr { input: narrow, try_cast: false }, LogicalType::BigInt);
             let other = column(&mut plan, 1, LogicalType::BigInt);
             let condition = equal(&mut plan, widened, other);
-            let conditions = plan.add_expr_list(&[condition]);
+            let conditions = [condition];
 
             let memory = Memory::unlimited();
             let (keep, rows) = Keep::new(&memory);
@@ -4374,7 +4374,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: rows, marker: None, swapped: false },
                 JoinKind::Inner,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             )
@@ -4415,7 +4415,7 @@ mod tests {
             let one = column(&mut plan, 1, LogicalType::Integer);
             let other = column(&mut plan, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         let kept = subject(subject_rows, &memory);
@@ -4424,7 +4424,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
             kind,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4535,7 +4535,7 @@ mod tests {
             let driving_g = column_at(&mut plan, 1, 1, LogicalType::Integer);
             let subject_g = column_at(&mut plan, 0, 1, LogicalType::Integer);
             let over = greater(&mut plan, driving_g, subject_g);
-            plan.add_expr_list(&[key, over])
+            [key, over]
         };
         let memory = Memory::unlimited();
         let (keep, kept) = Keep::new(&memory);
@@ -4549,7 +4549,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
             JoinKind::Semi,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4576,7 +4576,7 @@ mod tests {
                 let one = column(&mut plan, 1, LogicalType::Integer);
                 let other = column(&mut plan, 0, LogicalType::Integer);
                 let key = equal(&mut plan, one, other);
-                plan.add_expr_list(&[key])
+                [key]
             };
             let memory = Memory::unlimited();
             let kept = subject(&[Some(1)], &memory);
@@ -4585,7 +4585,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
                 kind,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             )
@@ -4606,7 +4606,7 @@ mod tests {
             let one = column(&mut plan, 1, LogicalType::Integer);
             let other = column(&mut plan, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         for kind in [JoinKind::Inner, JoinKind::Left, JoinKind::Single, JoinKind::Mark] {
@@ -4616,7 +4616,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
                 kind,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             );
@@ -4662,7 +4662,7 @@ mod tests {
             let one = column(&mut plan, 1, LogicalType::Integer);
             let other = column(&mut plan, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         let kept = gathered_side(gathered, &memory);
@@ -4671,7 +4671,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
             kind,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4819,7 +4819,7 @@ mod tests {
             let driving_g = column_at(&mut plan, 1, 1, LogicalType::Integer);
             let gathered_g = column_at(&mut plan, 0, 1, LogicalType::Integer);
             let over = greater(&mut plan, driving_g, gathered_g);
-            plan.add_expr_list(&[key, over])
+            [key, over]
         };
         let memory = Memory::unlimited();
         let (keep, kept) = Keep::new(&memory);
@@ -4833,7 +4833,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
             JoinKind::Right,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4876,7 +4876,7 @@ mod tests {
             let one = column(&mut plan, 1, LogicalType::Integer);
             let other = column(&mut plan, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         let kept = subject(&[Some(1)], &memory);
@@ -4885,7 +4885,7 @@ mod tests {
             &left,
             &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
             JoinKind::Right,
-            conditions,
+            &conditions,
             &Cancel::new(),
             &memory,
         )
@@ -4904,7 +4904,7 @@ mod tests {
             let one = column(&mut plan, 1, LogicalType::Integer);
             let other = column(&mut plan, 0, LogicalType::Integer);
             let key = equal(&mut plan, one, other);
-            plan.add_expr_list(&[key])
+            [key]
         };
         let memory = Memory::unlimited();
         for kind in
@@ -4916,7 +4916,7 @@ mod tests {
                 &left,
                 &Gathered { schema: &right, chunks: kept, marker: None, swapped: true },
                 kind,
-                conditions,
+                &conditions,
                 &Cancel::new(),
                 &memory,
             );

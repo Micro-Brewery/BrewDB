@@ -59,6 +59,68 @@ fn a_filter_above_reordered_projection_stays_a_stream() {
 }
 
 #[test]
+fn join_conditions_must_bind_as_booleans_over_both_inputs() -> Result<()> {
+    let mut plan = Plan::parse(
+        "Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN]\n  TableScan memory.main.l AS l #0 [a::INTEGER]\n  TableScan memory.main.r AS r #1 [b::INTEGER]",
+    )?;
+    let physical = plan_physical(&plan, plan.root())?;
+    let wrong_arity = physical.rewrite(&plan, &mut |node, ctx| node.with_new_expressions(&[], ctx));
+    assert!(wrong_arity.unwrap_err().message().contains("Join expression rewrite changed arity"));
+    for (table, ty, message) in [
+        (2, LogicalType::Boolean, "absent from its physical input layout"),
+        (1, LogicalType::Boolean, "physical input column has a different type"),
+        (0, LogicalType::Integer, "condition must be BOOLEAN"),
+    ] {
+        let bad = plan.add_expression(ColumnExpr::new(ColumnBinding::new(table, 0)), ty);
+        let err = physical
+            .rewrite(&plan, &mut |node, ctx| {
+                if ctx.logical == plan.root() {
+                    node.with_new_expressions(&[bad], ctx)
+                } else {
+                    node.with_new_expressions(node.expressions(), ctx)
+                }
+            })
+            .expect_err("invalid join condition");
+        assert!(err.message().contains(message), "{err}");
+    }
+    Ok(())
+}
+
+#[test]
+fn specialized_joins_require_replanning_when_their_keys_change() -> Result<()> {
+    for operator in [
+        "LinkJoin INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN] key=#0.0::BIGINT",
+        "DependentJoin INNER on=[(#0.0::BIGINT = #1.0::BIGINT)::BOOLEAN]",
+    ] {
+        let mut plan = Plan::parse(&format!(
+            "{operator}\n  TableScan memory.main.l AS l #0 [a::BIGINT]\n  TableScan memory.main.r AS r #1 [b::BIGINT]"
+        ))?;
+        let physical = plan_physical(&plan, plan.root())?;
+        let original = physical.root().node.expressions();
+        let replacement = plan.add_constant(brew_common::Value::Boolean(false));
+        let key = plan.add_constant(brew_common::Value::BigInt(1));
+        let rewrite = |roots: &[brew_expr::ExprRef]| {
+            physical.rewrite(&plan, &mut |node, ctx| {
+                if ctx.logical == plan.root() {
+                    node.with_new_expressions(roots, ctx)
+                } else {
+                    node.with_new_expressions(node.expressions(), ctx)
+                }
+            })
+        };
+        for i in 0..original.len() {
+            let mut changed = original.to_vec();
+            changed[i] = if i == 0 { replacement } else { key };
+            let err = rewrite(&changed).expect_err("stale lookup");
+            assert!(err.message().contains("requires replanning"), "{err}");
+        }
+        assert!(rewrite(&[]).is_err());
+        rewrite(original)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn ordering_rejects_unbound_or_mistyped_keys_before_execution() -> Result<()> {
     for operator in ["Sort", "TopN 1 offset 0"] {
         let mut plan = Plan::parse(&format!(

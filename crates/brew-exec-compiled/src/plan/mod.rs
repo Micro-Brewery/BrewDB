@@ -672,7 +672,7 @@ impl Lower<'_> {
             let (right, rb) = self.node(join.inputs[1])?;
             let both: Bindings = lb.iter().chain(&rb).copied().collect();
             let mut conjuncts = Vec::new();
-            for c in expressions.expr_list(join.conditions) {
+            for c in &join.exprs {
                 flatten(self.expr(*c, &both)?, &mut conjuncts);
             }
             let (keys, residual) = split(conjuncts, lb.len(), right.columns())?;

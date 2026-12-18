@@ -34,6 +34,19 @@ SELECT count(*) FROM people, pets;
 ----
 9
 
+# Compare equality plus residual with the two inputs in different roles.
+query T
+SELECT name FROM people SEMI JOIN pets ON people.id = pets.owner AND name < pet ORDER BY name;
+----
+ann
+bob
+
+query T
+SELECT name FROM people ANTI JOIN pets ON name = pet AND people.id > pets.owner ORDER BY name;
+----
+ann
+bob
+
 query T
 SELECT name FROM people ORDER BY name DESC;
 ----
