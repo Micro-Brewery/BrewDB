@@ -64,6 +64,10 @@ impl<T> Watched<T> {
 }
 
 impl<S: GlobalSourceState> GlobalSourceState for Watched<S> {
+    fn ordered_morsels(&self) -> bool {
+        self.inner.ordered_morsels()
+    }
+
     /// Not measured. Handing out a morsel is a number in an atomic, it is called once per unit of
     /// work rather than once per chunk, and a clock reading around it would cost more than it.
     fn morsel(&self) -> Option<Morsel> {
@@ -183,6 +187,10 @@ impl<S: Stream> Stream for Watched<S> {
 
 impl<K: Sink> Sink for Watched<K> {
     type Local = K::Local;
+
+    fn ordered_root(&self) -> Option<&crate::RootSink> {
+        self.inner.ordered_root()
+    }
 
     fn local(&self) -> Self::Local {
         self.inner.local()
@@ -359,6 +367,9 @@ pub fn watch_source<'a>(
 #[derive(Debug)]
 struct SourceRef<'a>(Arc<dyn GlobalSourceState + 'a>);
 impl GlobalSourceState for SourceRef<'_> {
+    fn ordered_morsels(&self) -> bool {
+        self.0.ordered_morsels()
+    }
     fn morsel(&self) -> Option<Morsel> {
         self.0.morsel()
     }
@@ -391,6 +402,9 @@ struct WatchedStream<'a> {
     counters: Arc<Counters>,
 }
 impl GlobalOperatorState for WatchedStream<'_> {
+    fn parallel_with_ordered_errors(&self) -> bool {
+        self.inner.parallel_with_ordered_errors()
+    }
     fn local_state(&self) -> OperatorState {
         self.inner.local_state()
     }
@@ -449,6 +463,10 @@ struct SinkRef<'a>(Arc<dyn GlobalSinkState + 'a>);
 
 impl Sink for SinkRef<'_> {
     type Local = OperatorState;
+
+    fn ordered_root(&self) -> Option<&crate::RootSink> {
+        self.0.ordered_root()
+    }
 
     fn local(&self) -> OperatorState {
         self.0.local_state()

@@ -180,6 +180,11 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// before the driver can join its workers. Repeated calls preserve the first error.
     fn abort(&self, _error: &brew_common::Error) {}
 
+    /// The bounded streaming root that can order failures along with rows.
+    fn ordered_root(&self) -> Option<&crate::RootSink> {
+        None
+    }
+
     /// Fresh local state for one instance.
     fn local(&self) -> Self::Local;
 

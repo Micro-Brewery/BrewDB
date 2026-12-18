@@ -74,6 +74,12 @@ impl ScalarFunctionFactory for TextDefinition {
     }
 }
 impl ScalarFunction for TextFunction {
+    fn supports_read_ahead(&self, inputs: &[&LogicalType], returns: &LogicalType) -> bool {
+        self.recipe.name() == "length"
+            && inputs == [&LogicalType::Varchar]
+            && *returns == LogicalType::BigInt
+    }
+
     fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
         let arguments = call.arguments;
         let rows = call.rows;

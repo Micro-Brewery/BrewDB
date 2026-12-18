@@ -214,6 +214,10 @@ impl<'a> PrepareContext<'a, '_> {
 /// Format decoding, stripe selection and cursor progress remain with the provider. A cursor is
 /// opened once per execution; lazy data-dependent setup occurs when its pipeline is driven.
 pub trait ScanCursor: Debug + Send + Sync {
+    /// Whether reads can run ahead in consecutive morsel order from zero.
+    fn ordered_morsels(&self) -> bool {
+        false
+    }
     /// Take the next storage work unit.
     fn morsel(&self) -> Option<Morsel>;
     /// Choose storage work units after dependencies have completed.

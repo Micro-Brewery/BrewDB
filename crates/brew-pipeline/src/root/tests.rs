@@ -268,6 +268,81 @@ fn a_failed_worker_wakes_the_peer_waiting_for_its_morsel_before_join() {
 }
 
 #[test]
+fn ordered_failure_waits_for_the_prefix_and_discards_later_output() {
+    for earlier_error in [false, true] {
+        let (sink, reader) = root_in_order(BufferId(0), Some(2));
+        let memory = Memory::unlimited();
+        reader.set_memory(&memory);
+        reader.streaming(2);
+        let start = |index| {
+            let mut place = sink.local();
+            sink.at(&Morsel::new(index, 0, 2), &mut place).unwrap();
+            place
+        };
+        let mut first = start(0);
+        let mut second = start(1);
+        let mut third = start(2);
+        let bytes = batch(0).footprint() as u64;
+        sink.sink(&batch(3), &mut third).unwrap();
+        sink.sink(&batch(2), &mut second).unwrap();
+        assert_eq!(memory.used(), 2 * bytes);
+        let blocked = waiting(&reader);
+        let worker = sink.clone();
+        let late = Error::invalid_input("second morsel");
+        let failure = late.clone();
+        let result = background(move || worker.fail_at(1, failure, &Cancel::new()));
+        blocked.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(memory.used(), bytes);
+        assert!(sink.past_failure(2));
+        assert_eq!(sink.sink(&batch(4), &mut third).unwrap(), Progress::More);
+        assert_eq!(memory.used(), bytes);
+        assert_eq!(sink.sink(&batch(0), &mut first).unwrap(), Progress::More);
+        assert_eq!(reader.next_chunk().unwrap().unwrap(), batch(0));
+        assert_eq!(sink.sink(&batch(1), &mut first).unwrap(), Progress::More);
+        let expected = if earlier_error {
+            let error = Error::invalid_input("first morsel");
+            assert_eq!(sink.fail_at(0, error.clone(), &Cancel::new()), Err(error.clone()));
+            error
+        } else {
+            sink.combine(first).unwrap();
+            late
+        };
+        assert_eq!(result.recv_timeout(TIMEOUT).unwrap(), Err(expected.clone()));
+        let mut seen = Vec::new();
+        assert_eq!(
+            reader.consume(&Cancel::new(), &mut |chunk| {
+                seen.push(chunk);
+                Ok(())
+            }),
+            Err(expected)
+        );
+        assert_eq!(seen, if earlier_error { vec![batch(1)] } else { vec![batch(1), batch(2)] });
+        assert_eq!(memory.used(), 0);
+    }
+}
+
+#[test]
+fn ordered_failure_stops_waiting_on_cancel_or_close() {
+    for close in [false, true] {
+        let (sink, reader) = root_in_order(BufferId(0), None);
+        assert!(Sink::ordered_root(&sink).is_none());
+        reader.streaming(1);
+        assert!(Sink::ordered_root(&sink).is_some());
+        let cancel = Cancel::new();
+        let worker = cancel.clone();
+        let blocked = waiting(&reader);
+        let result = background(move || sink.fail_at(1, Error::invalid_input("late"), &worker));
+        blocked.recv_timeout(TIMEOUT).unwrap();
+        if close {
+            reader.close();
+        } else {
+            cancel.cancel();
+        }
+        assert_eq!(result.recv_timeout(TIMEOUT).unwrap(), cancel.check());
+    }
+}
+
+#[test]
 fn callback_failure_releases_every_detached_and_queued_batch() {
     let (sink, reader) = root(BufferId(0), None);
     let memory = Memory::unlimited();

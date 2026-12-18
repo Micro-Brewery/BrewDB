@@ -41,6 +41,8 @@ struct Shared {
     buffer: BufferId,
     /// Whether this root restores the source order, kept out here so that asking costs no lock.
     ordered: bool,
+    /// Earliest failing morsel. Higher indices can stop before the next read.
+    failed_at: AtomicU64,
     /// Whether a chunk is flattened on its way into the queue, which is [`RootReader::flattening`].
     ///
     /// An atomic because the reader is the one that knows the answer and it is handed back after
@@ -218,6 +220,7 @@ fn build(
         capacity,
         buffer,
         ordered: order.is_some(),
+        failed_at: AtomicU64::new(u64::MAX),
         flatten: AtomicBool::new(false),
         flattened: AtomicU64::new(0),
         bound: AtomicUsize::new(0),
@@ -239,6 +242,41 @@ fn build(
 }
 
 impl RootSink {
+    pub(crate) fn past_failure(&self, index: u64) -> bool {
+        index > self.shared.failed_at.load(Ordering::Relaxed)
+    }
+
+    /// A failed worker keeps its morsel open. All lower indices have already
+    /// been assigned, so one of them can always advance the queue. The first
+    /// failure in source order wakes all peers with the same terminal error.
+    pub(crate) fn fail_at(&self, index: u64, error: Error, cancel: &Cancel) -> Result<()> {
+        if error.code() == ErrorCode::Interrupt {
+            return Err(error);
+        }
+        let mut queue = self.shared.queue.lock().map_err(poisoned)?;
+        if !queue.open()? {
+            return Ok(());
+        }
+        let previous = self.shared.failed_at.fetch_min(index, Ordering::Relaxed);
+        if index < previous
+            && let Some(order) = &mut queue.order
+        {
+            let discarded = order.waiting.split_off(&(index + 1, 0));
+            queue.held -= discarded.values().map(|batch| batch.chunk.len()).sum::<usize>();
+            drop(discarded);
+            self.shared.room.notify_all();
+        }
+        while queue.open()? {
+            cancel.check()?;
+            if queue.order.as_ref().is_none_or(|order| order.next == index) {
+                self.shared.fail(&mut queue, &error, true);
+                return Err(error);
+            }
+            queue = self.shared.wait(&self.shared.room, queue)?;
+        }
+        Ok(())
+    }
+
     /// The chunk as it goes into the queue.
     ///
     /// A copy of the handle either way, because the sink is handed a borrow and the queue holds a
@@ -364,6 +402,10 @@ impl Queue {
 impl Sink for RootSink {
     type Local = RootPlace;
 
+    fn ordered_root(&self) -> Option<&Self> {
+        (self.shared.ordered && self.shared.bound.load(Ordering::Relaxed) > 0).then_some(self)
+    }
+
     fn local(&self) -> RootPlace {
         RootPlace::default()
     }
@@ -409,6 +451,11 @@ impl Sink for RootSink {
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
         if !queue.open()? {
             return Ok(Progress::Done);
+        }
+        // A later worker already inside the projection can drop its output.
+        // Done would stop the earlier workers as well.
+        if place.morsel.is_some_and(|index| self.past_failure(index)) {
+            return Ok(Progress::More);
         }
         if self.shared.ordered && place.morsel.is_none() {
             return Err(Error::internal(
@@ -458,7 +505,10 @@ impl Sink for RootSink {
             )));
         }
         let mut queue = self.shared.queue.lock().map_err(poisoned)?;
-        while queue.open()? && self.shared.full(&queue, place) {
+        while queue.open()?
+            && !place.morsel.is_some_and(|index| self.past_failure(index))
+            && self.shared.full(&queue, place)
+        {
             if let Err(error) = cancel.check() {
                 self.shared.fail(&mut queue, &error, false);
                 return Err(error);
