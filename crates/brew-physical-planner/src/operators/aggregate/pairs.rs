@@ -19,8 +19,9 @@
 
 pub(crate) use crate::operators::common::parallel::{in_parallel, together};
 
-use brew_common::{Error, Memory, Reservation, Result, Stage, stage};
+use brew_common::{Error, LogicalType, Memory, Reservation, Result, Stage, stage};
 use brew_pipeline::Lease;
+use brew_vector::Vector;
 
 use super::buffer;
 use crate::operators::common::key::{mix, spread};
@@ -28,6 +29,25 @@ use crate::operators::common::partition::SealedPartitions;
 
 /// How many radix partitions the pairs are spread over.
 pub(crate) const PARTITIONS: usize = 64;
+const PAIR_SHIFT: u32 = {
+    assert!(PARTITIONS.is_power_of_two() && PARTITIONS > 1 && PARTITIONS.ilog2() <= u32::BITS);
+    u32::BITS - PARTITIONS.ilog2()
+};
+
+/// Check the input prefix before a worker narrows keys or mutates any run.
+pub(super) fn validate_column(column: &Vector, kind: &LogicalType, rows: usize) -> Result<()> {
+    if column.logical_type() != kind || column.len() < rows {
+        return Err(Error::internal(format!(
+            "expected {rows} rows of {kind} for grouped DISTINCT, got {} rows of {}",
+            column.len(),
+            column.logical_type()
+        )));
+    }
+    if column.constant_value().is_some_and(|value| !value.is_null() && !value.is_of(kind)) {
+        return Err(Error::internal("grouped DISTINCT constant does not match the column type"));
+    }
+    Ok(())
+}
 
 /// Rows one partition is worth, which is what [`used`] divides by.
 ///
@@ -105,7 +125,7 @@ const PIECES_PER_THREAD: usize = 4;
 pub(crate) fn used(rows: usize, degree: usize) -> usize {
     let cache = rows.div_ceil(ROWS_PER_PARTITION);
     let balance = if degree > 1 { degree.saturating_mul(PIECES_PER_THREAD) } else { 1 };
-    cache.max(balance).max(1).next_power_of_two().min(PARTITIONS)
+    cache.max(balance).clamp(1, PARTITIONS).next_power_of_two()
 }
 
 /// A pair bucket nobody has written to yet.
@@ -407,9 +427,12 @@ impl Run {
 ///
 /// Both counts are powers of two, so every piece covers the same number of them and the whole set is
 /// covered exactly once.
-pub(crate) fn merged(at: usize, used: usize) -> std::ops::Range<usize> {
+pub(super) fn partition_range(at: usize, used: usize) -> Result<std::ops::Range<usize>> {
+    if !used.is_power_of_two() || used > PARTITIONS || at >= used {
+        return Err(Error::internal("invalid grouped DISTINCT radix partition range"));
+    }
     let per = PARTITIONS / used;
-    (at * per)..((at + 1) * per)
+    Ok((at * per)..((at + 1) * per))
 }
 
 /// One row into the radix partition its pair hash picks.
@@ -422,28 +445,24 @@ pub(crate) fn merged(at: usize, used: usize) -> std::ops::Range<usize> {
 /// range and the bounds check never fires. The partition takes the top bits and the table inside it
 /// probes with the low ones, so the bits the partition used are not the bits it then goes without.
 #[inline]
-pub(crate) fn scatter(
-    partitions: &mut [Run],
-    shift: u32,
-    group: i32,
-    valid: bool,
-    user: i64,
-) -> Result<()> {
-    scatter_seeded(partitions, shift, group_seed(group, valid), group, valid, user)
+pub(crate) fn scatter(partitions: &mut [Run], group: i32, valid: bool, user: i64) -> Result<()> {
+    scatter_seeded(partitions, group_seed(group, valid), group, valid, user)
 }
 
 /// The same scatter for a caller that already asked [`group_seed`] about this row's group.
 #[inline]
 pub(crate) fn scatter_seeded(
     partitions: &mut [Run],
-    shift: u32,
     seed: u64,
     group: i32,
     valid: bool,
     user: i64,
 ) -> Result<()> {
     let pair_hash = pair_hash(seed, user);
-    partitions[(pair_hash >> shift) as usize].push(Record { user, group }, valid)
+    let partitions: &mut [Run; PARTITIONS] = partitions
+        .try_into()
+        .map_err(|_| Error::internal("wrong number of DISTINCT pair partitions"))?;
+    partitions[(pair_hash >> PAIR_SHIFT) as usize].push(Record { user, group }, valid)
 }
 
 /// The pair the previous row scattered, so that a row repeating it is dropped before it is hashed.
@@ -467,11 +486,6 @@ impl Repeat {
         self.0 = pair;
         true
     }
-}
-
-/// The shift that [`scatter`] wants, which is however many bits it takes to index [`PARTITIONS`].
-pub(crate) fn shift() -> u32 {
-    u32::BITS - PARTITIONS.ilog2()
 }
 
 /// What one pair partition found, split by group hash so the count can take one split each.
@@ -696,7 +710,7 @@ pub(super) fn deduplicate(
 ) -> Result<Vec<Counted>> {
     let count = used(partitions.records(), degree);
     in_parallel(threads, count, degree, "deduplicated the pairs of radix partition", |at| {
-        let partition = partitions.take_range(merged(at, count))?;
+        let partition = partitions.take_range(partition_range(at, count)?)?;
         distinct_pairs(partition, splits, memory)
     })
 }
@@ -707,6 +721,9 @@ pub(crate) fn distinct_pairs(
     splits: usize,
     memory: &Memory,
 ) -> Result<Counted> {
+    if !(1..=PARTITIONS).contains(&splits) {
+        return Err(Error::internal("invalid grouped DISTINCT split count"));
+    }
     let reserving = stage::Timing::start(Stage::Reserve);
     let runs = partition.as_ref();
     let held_rows = runs.iter().map(Run::len).sum::<usize>();
@@ -848,8 +865,8 @@ mod tests {
 
     use super::{
         CHUNK, COMPACT_FROM, Counted, Grouped, PARTITIONS, ROWS_PER_PARTITION, Record, Repeat, Run,
-        distinct_pairs, folded, group_hash, group_seed, merged, null_split, scatter,
-        scatter_seeded, shift, used,
+        distinct_pairs, folded, group_hash, group_seed, null_split, partition_range, scatter,
+        scatter_seeded, used,
     };
     use brew_common::Memory;
 
@@ -879,16 +896,40 @@ mod tests {
         assert_eq!(used(ROWS_PER_PARTITION + 1, 1), 2);
         assert_eq!(used(999_975, 32), PARTITIONS);
         assert_eq!(used(usize::MAX, 32), PARTITIONS);
+        assert_eq!(used(0, usize::MAX), PARTITIONS);
         // A query with threads to keep busy takes more pieces than the table size alone asks for.
         assert_eq!(used(ROWS_PER_PARTITION, 4), 16);
         assert_eq!(used(0, 32), PARTITIONS);
         for rows in [0, 1, 40_000, 999_975, usize::MAX] {
-            for degree in [1, 2, 4, 32] {
+            for degree in [1, 2, 4, 32, usize::MAX] {
                 let taken = used(rows, degree);
-                let covered: Vec<usize> = (0..taken).flat_map(|at| merged(at, taken)).collect();
+                let covered: Vec<usize> =
+                    (0..taken).flat_map(|at| partition_range(at, taken).unwrap()).collect();
                 assert_eq!(covered, (0..PARTITIONS).collect::<Vec<_>>(), "{rows} rows, {degree}");
             }
         }
+    }
+
+    #[test]
+    fn invalid_radix_ranges_and_scatter_widths_leave_runs_untouched() {
+        let memory = Memory::unlimited();
+        for count in [0, PARTITIONS + 1, usize::MAX] {
+            assert!(partition_range(0, count).is_err());
+            assert!(distinct_pairs(Vec::new(), count, &memory).is_err());
+        }
+        for (at, count) in [(0, 3), (1, 1), (PARTITIONS, PARTITIONS), (usize::MAX, 2)] {
+            assert!(partition_range(at, count).is_err());
+        }
+        let mut runs: Vec<_> = (0..=PARTITIONS).map(|_| Run::new(&memory)).collect();
+        for count in [0, PARTITIONS - 1, PARTITIONS + 1] {
+            assert!(scatter(&mut runs[..count], 1, true, 2).is_err());
+            assert!(runs.iter().all(Run::is_empty));
+        }
+        assert_eq!(memory.used(), 0);
+        scatter(&mut runs[..PARTITIONS], 1, true, 2).unwrap();
+        assert_eq!(runs.iter().map(Run::len).sum::<usize>(), 1);
+        drop(runs);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
@@ -1250,20 +1291,15 @@ mod tests {
                         (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
                     let mut seeded: Vec<Run> =
                         (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
-                    scatter(&mut plain, shift(), group, valid, user).unwrap();
-                    scatter_seeded(
-                        &mut seeded,
-                        shift(),
-                        group_seed(group, valid),
-                        group,
-                        valid,
-                        user,
-                    )
-                    .unwrap();
+                    scatter(&mut plain, group, valid, user).unwrap();
+                    scatter_seeded(&mut seeded, group_seed(group, valid), group, valid, user)
+                        .unwrap();
                     let at = |runs: &[Run]| {
                         runs.iter().position(|run| !run.is_empty()).expect("a row landed")
                     };
                     let left = at(&plain);
+                    let hash = plain[left].at(0).pair_hash(valid);
+                    assert_eq!(left, (hash >> (u32::BITS - PARTITIONS.ilog2())) as usize);
                     assert_eq!(left, at(&seeded), "{group} {valid} {user}");
                     assert_eq!(
                         plain[left].at(0).pair_hash(valid),
