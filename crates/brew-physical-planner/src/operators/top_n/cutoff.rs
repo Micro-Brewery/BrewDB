@@ -316,7 +316,7 @@ pub(crate) fn driving_column(
     loop {
         let op = &physical.operators().get(at)?.node;
         if let Some(project) = op.downcast_ref::<crate::Project>() {
-            let expr = *project.exprs.get(project.output.position_of(binding)?)?;
+            let expr = project.expression_for(binding)?;
             binding = projected(expr)?;
             at = project.input;
         } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {

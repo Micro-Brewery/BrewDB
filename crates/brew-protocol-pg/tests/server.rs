@@ -8720,6 +8720,17 @@ fn fetch_first_with_ties_keeps_the_rows_that_tie_as_postgres() {
     let server = start(dirs.config()).unwrap();
     let mut client = Client::unix(&server);
     connect(&mut client, PROTOCOL_3_0);
+    // Both the sort and the boundary comparison read the materialized alias.
+    assert!(tags(&client.query("create temp sequence tie_key")).ends_with("CZ"));
+    assert_eq!(
+        scalar(
+            &mut client,
+            "select count(*) from (select nextval('tie_key') % 2 as k \
+            from generate_series(1, 6) g order by k desc nulls first fetch first 1 row with ties) s"
+        ),
+        "3"
+    );
+    assert_eq!(scalar(&mut client, "select currval('tie_key')"), "6");
     // The answers and the errors are the ones that PostgreSQL 19 gives.
     for (sql, expected) in [
         (
