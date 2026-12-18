@@ -73,6 +73,9 @@ impl PhysicalOperator for LinkJoin {
         let child = context.input(self.inputs[0])?;
         let parent = context.input(self.inputs[1])?;
         let expected = join_output(self.kind, child.output(), parent.output());
+        if self.provided != Properties::combine(child.node.properties(), parent.node.properties()) {
+            return Err(Error::internal("physical properties disagree with inputs"));
+        }
         if expected != self.output {
             return Err(Error::internal("physical LinkJoin schema disagrees with its inputs"));
         }
@@ -94,6 +97,7 @@ impl PhysicalOperator for LinkJoin {
         let child = context.input(pair[0])?;
         let parent = context.input(pair[1])?;
         let mut updated = self.clone();
+        updated.provided = Properties::combine(child.node.properties(), parent.node.properties());
         updated.inputs = pair;
         updated.output = join_output(self.kind, child.output(), parent.output());
         Ok(Arc::new(updated))

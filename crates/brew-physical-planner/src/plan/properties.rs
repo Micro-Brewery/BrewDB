@@ -17,3 +17,13 @@ pub struct Properties {
     /// Whether the node is proved to have finite output.
     pub boundedness: Boundedness,
 }
+
+impl Properties {
+    pub(crate) fn combine(left: Properties, right: Properties) -> Properties {
+        let boundedness = match (left.boundedness, right.boundedness) {
+            (Boundedness::Finite, Boundedness::Finite) => Boundedness::Finite,
+            _ => Boundedness::Unknown,
+        };
+        Properties { boundedness }
+    }
+}
