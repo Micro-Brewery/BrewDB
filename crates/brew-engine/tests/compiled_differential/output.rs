@@ -401,9 +401,8 @@ fn compiled_sort_releases_scratch_on_delivery_errors() {
             _ => {
                 result.unwrap();
                 assert_eq!(seen.rows.len(), 40_000);
-                for (i, row) in seen.rows.iter().enumerate() {
-                    assert_eq!(row, &[Value::Integer(39_999 - i as i32)]);
-                }
+                let expected = (0..40_000).rev().map(|i| [Value::Integer(i)]);
+                assert!(seen.rows.iter().map(Vec::as_slice).eq(expected));
             }
         }
     }
