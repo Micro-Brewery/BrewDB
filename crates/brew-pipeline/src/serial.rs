@@ -21,9 +21,7 @@ use crate::{Blocked, Progress};
 /// Set when an instance has had everything it wants, so that the others stop taking morsels.
 ///
 /// A `LIMIT` that has filled up and an operator that failed both mean the same thing to every other
-/// instance, which is that there is no point reading more. On one thread it is the `break` that was
-/// already there wearing a flag, and the read is once per morsel rather than once per chunk, so it
-/// costs nothing on the path it did not use to be on.
+/// instance, including one that still has chunks left in its current morsel.
 #[derive(Debug, Default)]
 pub(crate) struct Stop(AtomicUsize);
 
@@ -52,6 +50,10 @@ impl Stop {
 ///
 /// Whatever any operator reports, including a blocked source, stream or sink without a waiter.
 pub fn run_serial(pipeline: &Pipeline<'_>, cancel: &Cancel) -> Result<()> {
+    drive(pipeline, cancel).inspect_err(|error| pipeline.sink().abort_state(error))
+}
+
+fn drive(pipeline: &Pipeline<'_>, cancel: &Cancel) -> Result<()> {
     let stop = Stop::default();
     let alone = Lease::alone();
     for stream in pipeline.streams() {
@@ -93,6 +95,9 @@ pub(crate) fn instance(
         pipeline.sink().at_state(&morsel, &mut locals.sink)?;
         loop {
             cancel.check()?;
+            if stop.asked() {
+                break 'morsels;
+            }
 
             let progress = match pipeline.source().read(&mut morsel, &mut chunk)? {
                 Progress::Blocked(blocked) => return Err(parked(pipeline, blocked)),
@@ -282,7 +287,7 @@ pub fn deliver(
         };
         let Progress::Blocked(blocked) = progress else { return Ok(progress) };
         cancel.check()?;
-        sink.wait_ready_state(blocked, cancel)?;
+        sink.wait_ready_state(blocked, local, cancel)?;
         cancel.check()?;
     }
 }

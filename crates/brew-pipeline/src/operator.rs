@@ -159,15 +159,26 @@ pub trait Sink: Send + Sync + fmt::Debug {
     /// Wait until a blocked delivery can be retried. A blocked sink must leave
     /// both the chunk and its local state unconsumed. Implementations must observe
     /// cancellation and must not depend on another task on the same lease.
+    /// Use the read-only local position to recheck readiness under the buffer
+    /// lock. Room may have opened between reporting Blocked and starting to wait.
     ///
     /// # Errors
     /// Fails if no wake-up mechanism is available or the query is cancelled.
-    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
+    fn wait_ready(
+        &self,
+        blocked: crate::Blocked,
+        _local: &Self::Local,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()> {
         cancel.check()?;
         Err(brew_common::Error::not_implemented(format!(
             "sink blocked without a waiter: {blocked}"
         )))
     }
+
+    /// Stop accepting input on a driver error. A sink with waiters must wake them
+    /// before the driver can join its workers. Repeated calls preserve the first error.
+    fn abort(&self, _error: &brew_common::Error) {}
 
     /// Fresh local state for one instance.
     fn local(&self) -> Self::Local;

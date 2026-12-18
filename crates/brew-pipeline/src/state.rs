@@ -31,6 +31,13 @@ impl OperatorState {
         Self { inner: Box::new(state), resuming: false }
     }
 
+    /// Inspect the worker's current position without consuming a blocked delivery.
+    pub(crate) fn downcast_ref<T: Send + 'static>(&self) -> Result<&T> {
+        self.inner.downcast_ref::<T>().ok_or_else(|| {
+            Error::internal("operator was handed local state belonging to another operator")
+        })
+    }
+
     /// Borrow it back as what it was.
     ///
     /// # Errors
@@ -189,12 +196,19 @@ pub trait GlobalOperatorState: Send + Sync + fmt::Debug {
 
 /// Shared execution state used by the driver to invoke a physical sink.
 pub trait GlobalSinkState: Send + Sync + fmt::Debug {
+    /// Wake pending deliveries after a driver error. See [`crate::Sink::abort`].
+    fn abort_state(&self, error: &Error);
+
     /// Wait for a blocked sink. See [`crate::Sink::wait_ready`].
     ///
     /// # Errors
     /// Propagates cancellation or a missing wake-up mechanism.
-    fn wait_ready_state(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel)
-    -> Result<()>;
+    fn wait_ready_state(
+        &self,
+        blocked: crate::Blocked,
+        local: &OperatorState,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()>;
 
     /// Fresh local state for one instance.
     fn local_state(&self) -> OperatorState;

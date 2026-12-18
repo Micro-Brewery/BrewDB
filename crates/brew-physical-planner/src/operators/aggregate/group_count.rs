@@ -28,6 +28,7 @@ use crate::operators::aggregate::pairs::{PARTITIONS, in_parallel};
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::largest;
 use crate::operators::common::key::{mix, spread};
+use crate::operators::common::partition::PartitionedRuns;
 
 /// How many records one split of a partition is sized to hold. See [`crate::operators::aggregate::sink`]'s
 /// `FIXED_SPLIT_ROWS`, which this is the same number as for a record of about the same size.
@@ -56,12 +57,35 @@ fn split(hash: u64, splits: usize) -> usize {
 struct Run {
     keys: Vec<i64>,
     weights: Vec<u32>,
+    // Scattered runs carry their charge. Temporary splits use the merge workspace.
+    held: Option<Reservation>,
 }
 
 impl Run {
     fn push(&mut self, key: i64, weight: u32) {
         self.keys.push(key);
         self.weights.push(weight);
+    }
+
+    #[cold]
+    fn grow(&mut self, memory: &Memory) -> Result<()> {
+        let capacity = self.len().saturating_mul(2).max(4);
+        let bytes = width(capacity.saturating_mul(size_of::<i64>() + size_of::<u32>()));
+        let held = self.held.get_or_insert_with(|| memory.reservation());
+        held.grow(bytes.saturating_sub(held.bytes()))?;
+        let additional = capacity - self.keys.len();
+        self.keys
+            .try_reserve_exact(additional)
+            .map_err(|_| Error::out_of_memory("could not grow counted keys"))?;
+        self.weights
+            .try_reserve_exact(additional)
+            .map_err(|_| Error::out_of_memory("could not grow counted weights"))?;
+        let actual = width(self.footprint());
+        let held = self.held.as_mut().expect("growth reserved before allocation");
+        if actual > held.bytes() {
+            held.grow(actual - held.bytes())?;
+        }
+        Ok(())
     }
 
     fn len(&self) -> usize {
@@ -76,10 +100,10 @@ impl Run {
 #[derive(Debug)]
 pub(crate) struct Exchange {
     key: LogicalType,
-    partitions: Vec<Mutex<Vec<Run>>>,
+    partitions: PartitionedRuns<Run>,
     /// The rows whose key was null, which are one group and never scattered.
     nulls: AtomicI64,
-    held: Mutex<Vec<Reservation>>,
+    output: Mutex<Option<Reservation>>,
 }
 
 #[derive(Debug)]
@@ -90,7 +114,7 @@ pub(crate) struct Local {
     pending: Option<(i64, u32)>,
     nulls: i64,
     block: SignedBlock,
-    memory: Reservation,
+    memory: Memory,
 }
 
 impl Local {
@@ -101,7 +125,7 @@ impl Local {
             pending: None,
             nulls: 0,
             block: SignedBlock::default(),
-            memory: memory.reservation(),
+            memory: memory.clone(),
         }
     }
 
@@ -109,16 +133,14 @@ impl Local {
         self.used
     }
 
-    /// The reservation covers exactly the capacity of the scattered runs. A pending key
-    /// can be the first record allocated for its partition, even after many input chunks.
-    fn charge_runs(&mut self) -> Result<()> {
-        let bytes = width(self.runs.iter().map(Run::footprint).sum());
-        self.memory.grow(bytes.saturating_sub(self.memory.bytes()))
-    }
-
     #[inline]
-    fn scatter(&mut self, key: i64, weight: u32) {
-        self.runs[(hash(key) >> SHIFT) as usize].push(key, weight);
+    fn scatter(&mut self, key: i64, weight: u32) -> Result<()> {
+        let run = &mut self.runs[(hash(key) >> SHIFT) as usize];
+        if run.len() == run.keys.capacity().min(run.weights.capacity()) {
+            run.grow(&self.memory)?;
+        }
+        run.push(key, weight);
+        Ok(())
     }
 }
 
@@ -133,9 +155,9 @@ impl Exchange {
     ) -> Result<()> {
         slot.get_or_init(|| Self {
             key: key_type.clone(),
-            partitions: (0..PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
+            partitions: PartitionedRuns::new(PARTITIONS, Run::len),
             nulls: AtomicI64::new(0),
-            held: Mutex::new(Vec::new()),
+            output: Mutex::new(None),
         });
         let timing = stage::Timing::start(Stage::Scatter);
         // The buffer comes out of the instance for the length of the loop, because reading it borrows
@@ -155,7 +177,7 @@ impl Exchange {
                     Some((held, weight + 1))
                 }
                 Some((held, weight)) => {
-                    local.scatter(held, weight);
+                    local.scatter(held, weight)?;
                     Some((value, 1))
                 }
                 None => Some((value, 1)),
@@ -163,7 +185,6 @@ impl Exchange {
         }
         local.pending = pending;
         local.block = block;
-        local.charge_runs()?;
         local.used = true;
         timing.stop(0);
         Ok(())
@@ -172,28 +193,16 @@ impl Exchange {
     /// Hands one instance's runs over, by move.
     pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
         if let Some((key, weight)) = local.pending.take() {
-            local.scatter(key, weight);
-            local.charge_runs()?;
+            local.scatter(key, weight)?;
         }
+        self.partitions.combine(local.runs)?;
         self.nulls.fetch_add(local.nulls, Ordering::Relaxed);
-        for (at, run) in local.runs.iter_mut().enumerate() {
-            if run.len() != 0 {
-                let run = std::mem::take(run);
-                self.partitions[at].lock().map_err(poisoned)?.push(run);
-            }
-        }
-        self.held.lock().map_err(poisoned)?.push(local.memory);
         Ok(())
     }
 
     /// How many records every instance handed over, which is what the finish is sized by.
     pub(crate) fn records(&self) -> Result<usize> {
-        self.partitions
-            .iter()
-            .map(|runs| {
-                runs.lock().map(|runs| runs.iter().map(Run::len).sum::<usize>()).map_err(poisoned)
-            })
-            .sum()
+        self.partitions.records()
     }
 
     /// Counts every partition on `degree` threads and keeps the `bound` largest groups of each split.
@@ -204,14 +213,13 @@ impl Exchange {
         bound: usize,
         memory: &Memory,
     ) -> Result<Vec<Chunk>> {
+        let partitions = self.partitions.seal()?;
         let parts = in_parallel(threads, PARTITIONS, degree, "counted radix partition", |at| {
-            let runs = std::mem::take(&mut *self.partitions[at].lock().map_err(poisoned)?);
+            let runs = partitions.take(at)?;
             count_partition(runs, bound, memory)
         })?;
         let timing = stage::Timing::start(Stage::Emit);
         let nulls = self.nulls.load(Ordering::Relaxed);
-        let mut held = self.held.lock().map_err(poisoned)?;
-        held.clear();
         let mut charge = memory.reservation();
         let mut chunks = Vec::new();
         if nulls > 0 {
@@ -229,7 +237,7 @@ impl Exchange {
                 chunks.push(chunk);
             }
         }
-        held.push(charge);
+        *self.output.lock().map_err(poisoned)? = Some(charge);
         timing.stop(0);
         Ok(chunks)
     }
@@ -283,7 +291,11 @@ fn count_partition(runs: Vec<Run>, bound: usize, memory: &Memory) -> Result<Vec<
     } else {
         let timing = stage::Timing::start(Stage::Merge);
         let mut parts: Vec<Run> = (0..splits)
-            .map(|_| Run { keys: Vec::with_capacity(share), weights: Vec::with_capacity(share) })
+            .map(|_| Run {
+                keys: Vec::with_capacity(share),
+                weights: Vec::with_capacity(share),
+                held: None,
+            })
             .collect();
         for run in runs {
             for (&key, &weight) in run.keys.iter().zip(&run.weights) {
@@ -369,14 +381,14 @@ mod tests {
         exchange.combine(local)?;
         assert_eq!(exchange.records()?, 1);
         {
-            let runs = exchange.partitions[(hash(7) >> SHIFT) as usize].lock().unwrap();
+            let partitions = exchange.partitions.seal()?;
+            let runs = partitions.take((hash(7) >> SHIFT) as usize)?;
             assert_eq!(runs[0].keys, [7]);
             assert_eq!(runs[0].weights, [6]);
             assert_eq!(memory.used(), width(runs[0].footprint()));
             assert_eq!(memory.peak(), memory.used());
         }
-        drop(exchange);
-        assert_eq!(memory.used(), 0);
+        assert_eq!(memory.used(), 0, "the exchange outlives the claimed run");
         Ok(())
     }
 
@@ -402,6 +414,36 @@ mod tests {
         assert_eq!(exchange.nulls.load(Ordering::Relaxed), 0);
         assert_eq!(memory.used(), 0);
         Ok(())
+    }
+
+    #[test]
+    fn a_failed_finish_drops_claimed_and_unclaimed_runs() -> Result<()> {
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        for value in 0..20 {
+            let keys = Vector::constant(LogicalType::BigInt, Value::BigInt(value), 5);
+            let mut local = Local::new(&memory);
+            Exchange::buffer(&slot, &LogicalType::BigInt, &keys, 5, &mut local)?;
+            slot.get().unwrap().combine(local)?;
+        }
+        let exchange = slot.into_inner().unwrap();
+        assert_eq!(exchange.records()?, 20);
+        assert!(memory.used() > 0);
+        let error = exchange
+            .finish(&brew_pipeline::Lease::alone(), 1, 3, &memory.child(Some(0)))
+            .unwrap_err();
+        assert_eq!(error.code(), ErrorCode::OutOfMemory);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn denied_scatter_does_not_allocate_a_run() {
+        let memory = Memory::with_limit(0);
+        let mut local = Local::new(&memory);
+        assert_eq!(local.scatter(1, 1).unwrap_err().code(), ErrorCode::OutOfMemory);
+        assert!(local.runs.iter().all(|run| run.footprint() == 0));
+        assert_eq!(memory.peak(), 0);
     }
 
     #[test]

@@ -245,8 +245,17 @@ impl<K: Sink> Sink for Watched<K> {
         self.inner.stops_early()
     }
 
-    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
-        self.inner.wait_ready(blocked, cancel)
+    fn wait_ready(
+        &self,
+        blocked: crate::Blocked,
+        local: &Self::Local,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()> {
+        self.inner.wait_ready(blocked, local, cancel)
+    }
+
+    fn abort(&self, error: &brew_common::Error) {
+        self.inner.abort(error);
     }
 
     fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress> {
@@ -462,8 +471,17 @@ impl Sink for SinkRef<'_> {
     fn wants_full(&self) -> bool {
         self.0.wants_full_chunks()
     }
-    fn wait_ready(&self, blocked: crate::Blocked, cancel: &brew_common::Cancel) -> Result<()> {
-        self.0.wait_ready_state(blocked, cancel)
+    fn wait_ready(
+        &self,
+        blocked: crate::Blocked,
+        local: &Self::Local,
+        cancel: &brew_common::Cancel,
+    ) -> Result<()> {
+        self.0.wait_ready_state(blocked, local, cancel)
+    }
+
+    fn abort(&self, error: &brew_common::Error) {
+        self.0.abort_state(error);
     }
 
     fn sink(&self, chunk: &Chunk, local: &mut OperatorState) -> Result<Progress> {

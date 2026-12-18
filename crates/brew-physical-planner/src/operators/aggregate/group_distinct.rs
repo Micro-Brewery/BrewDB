@@ -34,6 +34,7 @@ use crate::operators::aggregate::pairs::{
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::signed_value;
 use crate::operators::common::key::{mix, spread};
+use crate::operators::common::partition::PartitionedRuns;
 use crate::operators::common::rows;
 
 const EMPTY: u32 = u32::MAX;
@@ -191,7 +192,7 @@ pub(crate) struct Exchange {
     /// it stands for, and so that a later chunk arriving in a different code space is caught rather
     /// than counted as if the two agreed on what a code means.
     shape: Shape,
-    partitions: Vec<Mutex<Held>>,
+    partitions: PartitionedRuns<Run>,
     held: Mutex<Vec<Reservation>>,
 }
 
@@ -301,7 +302,7 @@ struct Scratch {
 pub(crate) struct Local {
     used: bool,
     partitions: Vec<Run>,
-    memory: Reservation,
+    memory: Memory,
     scratch: Scratch,
 }
 
@@ -310,7 +311,7 @@ impl Local {
         Self {
             used: false,
             partitions: (0..PARTITIONS).map(|_| Run::default()).collect(),
-            memory: memory.reservation(),
+            memory: memory.clone(),
             scratch: Scratch::default(),
         }
     }
@@ -368,7 +369,6 @@ impl Exchange {
             Shape::Alone(_) => nulls_of(keys[0].vector, rows),
             Shape::Many(_) => None,
         };
-        let before = local.partitions.iter().map(Run::footprint).sum::<usize>();
         let shift = pairs::shift();
         let mut repeat = Repeat::default();
         if !nulled {
@@ -403,8 +403,9 @@ impl Exchange {
                 }
             }
         }
-        let after = local.partitions.iter().map(Run::footprint).sum::<usize>();
-        local.memory.grow(width(after.saturating_sub(before)))?;
+        for run in &mut local.partitions {
+            run.charge(&local.memory)?;
+        }
         local.used = true;
         Ok(())
     }
@@ -454,20 +455,13 @@ impl Exchange {
     fn new(shape: Shape) -> Self {
         Self {
             shape,
-            partitions: (0..PARTITIONS).map(|_| Mutex::new(Held::default())).collect(),
+            partitions: PartitionedRuns::new(PARTITIONS, Run::len),
             held: Mutex::new(Vec::new()),
         }
     }
 
-    pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
-        for (at, run) in local.partitions.iter_mut().enumerate() {
-            if !run.is_empty() {
-                let run = std::mem::take(run);
-                self.partitions[at].lock().map_err(poisoned)?.runs.push(run);
-            }
-        }
-        self.held.lock().map_err(poisoned)?.push(local.memory);
-        Ok(())
+    pub(crate) fn combine(&self, local: Local) -> Result<()> {
+        self.partitions.combine(local.partitions)
     }
 
     /// Throws duplicate pairs away a partition at a time and then counts groups a split at a time.
@@ -491,11 +485,8 @@ impl Exchange {
         bound: usize,
         memory: &Memory,
     ) -> Result<Vec<Chunk>> {
-        let input = self
-            .partitions
-            .iter()
-            .map(|partition| partition.lock().map(|held| held.rows()).map_err(poisoned))
-            .sum::<Result<usize>>()?;
+        let input = self.partitions.records()?;
+        let partitions = self.partitions.seal()?;
         // The same rule a plain aggregate finishes on, for the same reason and rather more so. A row
         // costs more on this path: it probes a table that holds a slot per distinct pair, which is
         // most of the way to a slot per row, so the probe misses cache where a plain aggregate's
@@ -520,8 +511,7 @@ impl Exchange {
             |at| {
                 let mut partition = Held::default();
                 for from in pairs::merged(at, used) {
-                    let mut held = self.partitions[from].lock().map_err(poisoned)?;
-                    partition.runs.append(&mut held.runs);
+                    partition.runs.extend(partitions.take(from)?);
                 }
                 distinct_pairs(&mut partition, splits, memory)
             },
@@ -543,7 +533,6 @@ impl Exchange {
         }
         let mut chunks = Vec::new();
         let mut held = self.held.lock().map_err(poisoned)?;
-        held.clear();
         for Output { chunks: mut part, held: charge } in
             gathered(tallied, &self.shape, bound, memory)?
         {
@@ -1468,6 +1457,44 @@ mod tests {
     use crate::operators::aggregate::pairs::{Held, Record, Run, distinct_pairs};
 
     use super::{Column, Composite, Shape, count_groups, counting_pieces, gathered, sizes_of};
+
+    #[test]
+    fn distinct_runs_retain_their_charge_until_the_claimed_partition_drops() {
+        let memory = Memory::unlimited();
+        let exchange = super::Exchange::new(signed());
+        let groups = Vector::constant(LogicalType::Integer, Value::Integer(3), 4);
+        let users = Vector::constant(LogicalType::BigInt, Value::BigInt(9), 4);
+        let key = super::Key {
+            vector: &groups,
+            kind: &LogicalType::Integer,
+            codes: super::Codes::Signed,
+        };
+        for _ in 0..2 {
+            let mut local = super::Local::new(&memory);
+            exchange
+                .scatter_blocks(
+                    std::slice::from_ref(&key),
+                    &users,
+                    4,
+                    &mut super::Scratch::default(),
+                    &mut local,
+                )
+                .unwrap();
+            exchange.combine(local).unwrap();
+        }
+        assert_eq!(exchange.partitions.records().unwrap(), 2);
+        let bytes = memory.used();
+        assert!(bytes > 0);
+        let partitions = exchange.partitions.seal().unwrap();
+        let mut runs =
+            (0..super::PARTITIONS).flat_map(|i| partitions.take(i).unwrap()).collect::<Vec<_>>();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(memory.used(), bytes);
+        drop(runs.pop());
+        assert_eq!(memory.used(), bytes / 2);
+        drop(runs);
+        assert_eq!(memory.used(), 0);
+    }
 
     #[test]
     fn one_partition_deduplicates_pairs_and_counts_groups_across_the_runs_it_was_handed() {

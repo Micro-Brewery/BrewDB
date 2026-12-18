@@ -21,7 +21,6 @@
 //! than a driver that is handed one. It is also worth much less: the shapes in ClickBench are a
 //! scan feeding an aggregate feeding a sort, which is a chain, and a chain has nothing to overlap.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
 
 use brew_common::metrics::{Document, Driver, Span};
@@ -270,6 +269,9 @@ impl<'a> Query<'a> {
         let driving = Span::start();
         if let ResultTarget::Stream { sink, origins, bound } = target {
             sink.start(&result.names, &result.types, origins)?;
+            if let Some(reader) = &self.reader {
+                reader.set_memory(budget.memory);
+            }
             self.stream(cancel, budget.pool, bound, &mut |chunk| {
                 if chunk.is_empty() {
                     return Ok(());
@@ -358,8 +360,16 @@ impl<'a> Query<'a> {
                 .stack_size(QUERY_STACK)
                 .spawn_scoped(scope, || {
                     let before = brew_common::metrics::thread_cpu_ns();
+                    // Wake an empty reader even if the driver unwinds before
+                    // the last pipeline starts. The join reports the panic.
+                    struct End<'a>(&'a RootReader);
+                    impl Drop for End<'_> {
+                        fn drop(&mut self) {
+                            self.0.end();
+                        }
+                    }
+                    let _end = End(reader);
                     let ran = self.run(cancel, pool);
-                    reader.end();
                     if let (Some(before), Some(after)) =
                         (before, brew_common::metrics::thread_cpu_ns())
                     {
@@ -376,24 +386,7 @@ impl<'a> Query<'a> {
                     )));
                 }
             };
-            let mut given = Ok(());
-            let mut chunks = VecDeque::new();
-            'reading: loop {
-                match reader.wait_chunks(&mut chunks) {
-                    Ok(true) => {}
-                    Ok(false) => break,
-                    Err(error) => {
-                        given = Err(error);
-                        break;
-                    }
-                }
-                for chunk in chunks.drain(..) {
-                    if let Err(error) = chunk.validate_external().and_then(|()| each(chunk)) {
-                        given = Err(error);
-                        break 'reading;
-                    }
-                }
-            }
+            let given = reader.consume(cancel, each);
             if given.is_err() {
                 reader.close();
             }

@@ -58,7 +58,7 @@ impl Sink for Consumer {
         Ok(())
     }
 
-    fn wait_ready(&self, blocked: Blocked, cancel: &Cancel) -> Result<()> {
+    fn wait_ready(&self, blocked: Blocked, _: &(), cancel: &Cancel) -> Result<()> {
         assert_eq!(blocked, Blocked::Downstream(BufferId(15)));
         self.record.lock().unwrap().waits += 1;
         cancel.check()

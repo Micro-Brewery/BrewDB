@@ -164,3 +164,15 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 8000000000	16385
 -8000000000	2
 NULL	1
+
+# Pair partitions deduplicate across input batches before counting by group.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT CASE WHEN i % 3 = 2 THEN NULL ELSE (i % 3)::INTEGER END AS k,
+             (i % CASE WHEN i % 3 = 0 THEN 7 WHEN i % 3 = 1 THEN 5 ELSE 2 END)::BIGINT AS v
+      FROM range(16388) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+0	7
+1	5
+NULL	2
