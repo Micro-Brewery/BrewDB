@@ -127,6 +127,13 @@ impl Options {
     }
 }
 
+/// Reused across rows of one vector, without retaining the input or the compiled pattern.
+#[derive(Debug, Default)]
+pub(crate) struct Search {
+    found: Captures,
+    work: postgres::WorkLists,
+}
+
 /// A compiled pattern.
 #[derive(Debug, Clone)]
 pub struct Regex {
@@ -194,11 +201,23 @@ impl Regex {
     /// `start` is zero, which is what makes a global replacement of an anchored pattern replace once.
     #[must_use]
     pub fn find_at(&self, text: &str, start: usize) -> Option<Captures> {
+        let mut search = Search::default();
+        self.find_at_with(text, start, &mut search)?;
+        Some(search.found)
+    }
+
+    pub(crate) fn find_at_with<'a>(
+        &self,
+        text: &str,
+        start: usize,
+        search: &'a mut Search,
+    ) -> Option<&'a Captures> {
         if let Some(tree) = &self.pg {
-            return postgres::find(tree, text, start).map(|slots| Captures { slots });
+            postgres::find(tree, text, start, &mut search.work, &mut search.found.slots)?;
+        } else if !self.search(text, start, false, &mut search.found.slots) {
+            return None;
         }
-        let mut found = Captures { slots: Vec::new() };
-        self.search(text, start, false, &mut found.slots).then_some(found)
+        Some(&search.found)
     }
 
     /// Whether the pattern matches anywhere in the text, which is `regexp_matches`.
@@ -397,7 +416,7 @@ fn trailing_rest(ast: &Ast) -> Option<(Ast, bool)> {
 }
 
 /// Where a match and its groups are, as byte offsets into the text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Captures {
     slots: Vec<Option<usize>>,
 }

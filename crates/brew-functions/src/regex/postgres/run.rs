@@ -61,28 +61,36 @@ fn sub(node: &Node, word: &Arc<Set>) -> Result<Sub> {
 }
 
 /// The first match at or after `start`, as capture slots: the whole match and then two per group.
-pub(crate) fn find(tree: &Tree, text: &str, start: usize) -> Option<Vec<Option<usize>>> {
-    let mut slots = Vec::new();
-    if !crate::regex::run(&tree.root.program, text, start, false, &mut slots) {
+pub(crate) fn find(
+    tree: &Tree,
+    text: &str,
+    start: usize,
+    work: &mut WorkLists,
+    slots: &mut Vec<Option<usize>>,
+) -> Option<()> {
+    if !crate::regex::run(&tree.root.program, text, start, false, slots) {
         return None;
     }
     let begin = slots.first().copied().flatten()?;
-    let mut machine = Machine::new(text);
+    let mut machine = Machine { text, work };
     let end = if tree.root.flags & SHORTER != 0 {
         machine.shortest(&tree.root.program, begin, begin, text.len())
     } else {
         machine.longest(&tree.root.program, begin, text.len())
     }?;
-    let mut found = vec![None; 2 * (tree.groups + 1)];
-    found[0] = Some(begin);
-    found[1] = Some(end);
-    machine.dissect(&tree.root, begin, end, &mut found);
-    Some(found)
+    slots.clear();
+    slots.resize(2 * (tree.groups + 1), None);
+    slots[0] = Some(begin);
+    slots[1] = Some(end);
+    if tree.groups != 0 {
+        machine.dissect(&tree.root, begin, end, slots);
+    }
+    Some(())
 }
 
-/// The set simulation of a program over the text, with the work lists kept between calls.
-struct Machine<'t> {
-    text: &'t str,
+/// Only instruction positions and visit marks survive a search. Each scan starts a new generation.
+#[derive(Debug, Default)]
+pub(crate) struct WorkLists {
     current: Vec<usize>,
     next: Vec<usize>,
     stack: Vec<usize>,
@@ -90,26 +98,20 @@ struct Machine<'t> {
     generation: u32,
 }
 
-impl<'t> Machine<'t> {
-    fn new(text: &'t str) -> Self {
-        Self {
-            text,
-            current: Vec::new(),
-            next: Vec::new(),
-            stack: Vec::new(),
-            seen: Vec::new(),
-            generation: 0,
-        }
-    }
+struct Machine<'t> {
+    text: &'t str,
+    work: &'t mut WorkLists,
+}
 
+impl Machine<'_> {
     fn fresh(&mut self, size: usize) {
-        if self.seen.len() < size {
-            self.seen.resize(size, 0);
+        if self.work.seen.len() < size {
+            self.work.seen.resize(size, 0);
         }
-        self.generation = self.generation.wrapping_add(1);
-        if self.generation == 0 {
-            self.seen.iter_mut().for_each(|cell| *cell = 0);
-            self.generation = 1;
+        self.work.generation = self.work.generation.wrapping_add(1);
+        if self.work.generation == 0 {
+            self.work.seen.iter_mut().for_each(|cell| *cell = 0);
+            self.work.generation = 1;
         }
     }
 
@@ -117,31 +119,31 @@ impl<'t> Machine<'t> {
     /// Returns whether `Match` was reached.
     fn follow(&mut self, program: &Program, pc: usize, at: usize) -> bool {
         let mut matched = false;
-        self.stack.push(pc);
-        while let Some(pc) = self.stack.pop() {
-            if self.seen[pc] == self.generation {
+        self.work.stack.push(pc);
+        while let Some(pc) = self.work.stack.pop() {
+            if self.work.seen[pc] == self.work.generation {
                 continue;
             }
-            self.seen[pc] = self.generation;
+            self.work.seen[pc] = self.work.generation;
             match program.insts[pc] {
-                Inst::Jump(to) => self.stack.push(to),
+                Inst::Jump(to) => self.work.stack.push(to),
                 Inst::Split(one, other) => {
-                    self.stack.push(other);
-                    self.stack.push(one);
+                    self.work.stack.push(other);
+                    self.work.stack.push(one);
                 }
-                Inst::Save(_) => self.stack.push(pc + 1),
+                Inst::Save(_) => self.work.stack.push(pc + 1),
                 Inst::Assert(assertion) => {
                     if holds(program, assertion, self.text, at) {
-                        self.stack.push(pc + 1);
+                        self.work.stack.push(pc + 1);
                     }
                 }
                 Inst::Look(id) => {
                     if look(program, id, self.text, at) {
-                        self.stack.push(pc + 1);
+                        self.work.stack.push(pc + 1);
                     }
                 }
                 Inst::Match => matched = true,
-                Inst::Char(_) | Inst::Set(_) | Inst::Any(_) => self.next.push(pc),
+                Inst::Char(_) | Inst::Set(_) | Inst::Any(_) => self.work.next.push(pc),
             }
         }
         matched
@@ -156,25 +158,25 @@ impl<'t> Machine<'t> {
         limit: usize,
         mut stop: impl FnMut(usize) -> bool,
     ) {
-        self.current.clear();
-        self.next.clear();
+        self.work.current.clear();
+        self.work.next.clear();
         self.fresh(program.insts.len());
         let mut at = begin;
         if self.follow(program, 0, at) && stop(at) {
             return;
         }
         loop {
-            std::mem::swap(&mut self.current, &mut self.next);
-            self.next.clear();
-            if self.current.is_empty() || at >= limit {
+            std::mem::swap(&mut self.work.current, &mut self.work.next);
+            self.work.next.clear();
+            if self.work.current.is_empty() || at >= limit {
                 return;
             }
             let Some(ch) = self.text[at..].chars().next() else { return };
             let after = at + ch.len_utf8();
             self.fresh(program.insts.len());
             let mut matched = false;
-            for index in 0..self.current.len() {
-                let pc = self.current[index];
+            for index in 0..self.work.current.len() {
+                let pc = self.work.current[index];
                 let reads = match program.insts[pc] {
                     Inst::Char(want) => ch == want,
                     Inst::Set(id) => program.sets[id].contains(ch),

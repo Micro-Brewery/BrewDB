@@ -233,7 +233,7 @@ impl Call {
 /// [`over_valid`] skips a null row outright, which suits an answer written in place and not strings
 /// pushed one after another: every answer after the first null used to land one row early, and the
 /// column came out shorter than the chunk.
-fn over_strings(
+pub(super) fn over_strings(
     rows: usize,
     base: Validity,
     out: &mut StringColumn,
