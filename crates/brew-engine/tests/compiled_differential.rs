@@ -14,6 +14,8 @@ use brew_vector::Chunk;
 mod aggregate;
 #[path = "compiled_differential/join.rs"]
 mod join;
+#[path = "compiled_differential/join_graph.rs"]
+mod join_graph;
 #[path = "compiled_differential/output.rs"]
 mod output;
 

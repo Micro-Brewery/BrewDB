@@ -75,6 +75,11 @@ pub trait ScanDriver: fmt::Debug + Send + Sync {
     /// Whether a sibling-link walker handles a semi or anti join on the current query.
     fn walks_siblings(&self) -> bool;
 
+    /// Only a driver that checks the supplied physical occurrences can justify a refusal.
+    fn walks_siblings_for(&self, _physical: &crate::PhysicalPlan) -> bool {
+        false
+    }
+
     /// Fast-path ungrouped aggregate answer directly from table statistics for an aggregate sitting
     /// directly above `scan` (with at most filters and projections between them).
     ///
@@ -273,8 +278,17 @@ impl<'a, 'q> PhysicalScanDriver<'a, 'q> {
 
 impl ScanDriver for PhysicalScanDriver<'_, '_> {
     fn walks_siblings(&self) -> bool {
-        !self.physical.is_some_and(crate::PhysicalPlan::has_rewritten_joins)
-            && walks_siblings(self.plan, self.resolver)
+        self.physical.map_or_else(
+            || walks_siblings(self.plan, self.resolver),
+            |p| self.walks_siblings_for(p),
+        )
+    }
+
+    fn walks_siblings_for(&self, physical: &crate::PhysicalPlan) -> bool {
+        physical
+            .join_dependencies(self.plan)
+            .into_iter()
+            .any(|facts| facts.sibling_walk(self.plan, self.resolver, physical).is_some())
     }
 
     fn summarized_for_scan(&self, scan: &crate::Operator) -> Result<Option<Vec<Value>>> {
@@ -427,7 +441,25 @@ impl ScanDriver for PhysicalScanDriver<'_, '_> {
             filters.pruning.clone_from(&predicate.bounds.tests);
             filters.needles.clone_from(&predicate.bounds.needles);
         }
+        // The compiled keys are source slots. Logical storage lookups additionally
+        // require this very scan, including its catalog and column layout.
+        let handoffs = if handoffs.is_empty()
+            || crate::operators::join::original_scan(self.plan, scan, &table)
+        {
+            handoffs
+        } else {
+            &[]
+        };
         for (index, spec) in handoffs.iter().enumerate() {
+            if spec.scan_node != scan.logical
+                || !table
+                    .output
+                    .fields()
+                    .get(spec.column as usize)
+                    .is_some_and(|field| &field.ty == spec.ty)
+            {
+                continue;
+            }
             let handoff = Handoff::for_scan(
                 self.plan,
                 self.resolver,

@@ -35,8 +35,8 @@ impl PhysicalPlan {
         plan.validate(expressions)?;
         Ok(plan)
     }
-    /// Whether logical join predicates can no longer justify skipping input columns
-    /// or replacing a probe with a stored graph traversal.
+    /// Whether any join roots changed, including equivalent replacements.
+    /// Execution uses per-occurrence [`Self::join_dependencies`] instead.
     #[must_use]
     pub fn has_rewritten_joins(&self) -> bool {
         self.rewritten_joins
@@ -48,7 +48,7 @@ impl PhysicalPlan {
         self.rewritten_aggregates
     }
 
-    /// Logical column pruning can omit inputs introduced by a physical rewrite.
+    /// Conservative summary for callers without an individual physical occurrence.
     #[must_use]
     pub fn preserve_columns(&self) -> bool {
         self.rewritten_joins || self.rewritten_aggregates

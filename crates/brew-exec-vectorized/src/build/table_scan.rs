@@ -1,12 +1,12 @@
 //! Transfer join and ordering feedback to the chosen scan occurrence.
 use super::*;
-use brew_physical_planner::{Operator, OperatorStates, PhysicalPlan};
+use brew_physical_planner::{Operator, OperatorStates};
 use brew_physical_planner::{TableScan, TableScanSource};
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,
     operator: &Operator,
-    physical: &PhysicalPlan,
+    at: usize,
     context: &brew_physical_planner::PrepareContext<'_, 'a>,
     counters: Option<Arc<Counters>>,
 ) -> Result<Option<OperatorStates<'a>>> {
@@ -27,7 +27,7 @@ pub(super) fn try_prepare<'a>(
         needles: pushed
             .as_ref()
             .map_or_else(|| std::mem::take(&mut building.needles), |p| p.bounds.needles.clone()),
-        preserve_columns: physical.preserve_columns(),
+        preserve_columns: building.join_dependencies[at].preserve_columns(),
         marks: pushed.as_ref().is_some_and(|p| building.marking == Some(p.logical)),
         pushed,
         sideways: building.sideways.take(),

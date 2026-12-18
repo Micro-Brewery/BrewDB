@@ -47,6 +47,12 @@ SELECT name FROM people ANTI JOIN pets ON name = pet AND people.id > pets.owner 
 ann
 bob
 
+# Reversing the equality keeps the same matches. Only the filtered pet counts.
+query T
+SELECT name FROM people SEMI JOIN (SELECT * FROM pets WHERE owner > 1) p ON p.owner = people.id AND name < pet ORDER BY name;
+----
+bob
+
 query T
 SELECT name FROM people ORDER BY name DESC;
 ----

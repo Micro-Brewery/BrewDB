@@ -218,10 +218,19 @@ pub fn walk(
     right: NodeRef,
     conditions: Slice,
 ) -> Option<Walk> {
+    walk_conditions(plan, catalog, kind, right, plan.expr_list(conditions))
+}
+
+pub(super) fn walk_conditions(
+    plan: &Plan,
+    catalog: &dyn TableResolver<'_>,
+    kind: JoinKind,
+    right: NodeRef,
+    conditions: &[ExprRef],
+) -> Option<Walk> {
     if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
         return None;
     }
-    let conditions = plan.expr_list(conditions);
     let mut tests = Vec::new();
     let mut node = right;
     while let Some(logical::Filter { input, predicate }) =
@@ -254,7 +263,11 @@ pub fn walk(
             (false, true) => (second, first),
             _ => return None,
         };
-        Some((at, other, stored_column(plan, table, index, columns, child)?))
+        let stored = stored_column(plan, table, index, columns, child)?;
+        let comparison = plan.expr_as::<CompareExpr>(condition)?;
+        let ty = &table.schema().get(stored)?.ty;
+        (plan.expr_type(comparison.left) == ty && plan.expr_type(comparison.right) == ty)
+            .then_some((at, other, stored))
     })?;
     let (parent, parent_column) = linked_parent(catalog, table, child_column)?;
     let parent_rows = catalog.row_access(parent)?.stored()?;

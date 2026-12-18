@@ -1,7 +1,7 @@
 //! Bind build and probe phases, preserving the semantic input order after a build-side swap.
 use super::{
     probe::{Broadcast, Gathered, JoinSink, Marking, Padding, Probe},
-    sideways::{self, Exact, Keyed, Sideways},
+    sideways::{Exact, Keyed, Sideways},
 };
 use crate::operators::Buffered;
 use crate::operators::common::gather::Keep;
@@ -26,8 +26,8 @@ pub struct JoinBuild<'q> {
 
 /// References to runtime filters for the selected driving relation.
 pub struct JoinFilters<'s, 'q> {
-    /// Build and probe relations in execution order.
-    pub relations: [NodeRef; 2],
+    /// Physical inputs used to trace runtime keys through projections.
+    pub physical: &'s crate::PhysicalPlan,
     /// Filters already attached to operators below this join.
     pub below: &'s [Arc<Sideways<'q>>],
     /// Retain all columns when consumers no longer match the logical plan.
@@ -38,10 +38,7 @@ pub struct JoinFilters<'s, 'q> {
 
 impl std::fmt::Debug for JoinFilters<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("JoinFilters")
-            .field("relations", &self.relations)
-            .field("filters", &self.below.len())
-            .finish_non_exhaustive()
+        f.debug_struct("JoinFilters").field("filters", &self.below.len()).finish_non_exhaustive()
     }
 }
 
@@ -70,14 +67,15 @@ impl crate::Join {
         let plan = ctx.plan;
         let reference = ctx.logical;
         let memory = resources.memory;
-        let [parent, driving_logical] = filters.relations;
         let below = filters.below;
         let swapped = self.build == BuildSide::Left;
         let kind = self.kind;
         let conditions = &self.exprs;
         let held_schema = ctx.input(usize::from(!swapped))?;
         let driving = ctx.input(usize::from(swapped))?;
-        let right_logical = if swapped { driving_logical } else { parent };
+        let [left_logical, right_logical] =
+            self.inputs.map(|i| filters.physical.operators()[i].logical_output());
+        let parent = if swapped { left_logical } else { right_logical };
         let marker = mark_binding(plan, right_logical, kind);
         let sideways = built.filter;
         let gathered = built.chunks;
@@ -100,10 +98,19 @@ impl crate::Join {
             }
             brew_logical_planner::optimizer::eliminate::read_above(plan, reference, parent)
         };
+        let beneath = |binding| {
+            crate::operators::top_n::cutoff::driving_column(
+                filters.physical,
+                self.inputs[usize::from(swapped)],
+                binding,
+                |expr| Some(plan.expr_as::<logical::ColumnExpr>(expr)?.binding),
+            )
+        };
         let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
-            let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
-                sideways::beneath(plan, driving_logical, binding).map(|binding| (key, binding))
-            }) else {
+            let Some((key, binding)) = keyed
+                .into_iter()
+                .find_map(|(key, binding)| beneath(binding).map(|binding| (key, binding)))
+            else {
                 return;
             };
             if let Some(exact) = (filters.exact)(key, binding) {
@@ -160,7 +167,7 @@ impl crate::Join {
                 .driving_columns()
                 .into_iter()
                 .filter_map(|(at, binding)| {
-                    let binding = sideways::beneath(plan, driving_logical, binding)?;
+                    let binding = beneath(binding)?;
                     let found = below.iter().find(|below| below.binding() == Some(binding))?;
                     found.wanted();
                     Some((at, Arc::clone(found)))

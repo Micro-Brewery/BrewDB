@@ -93,6 +93,8 @@ impl<'a> Building<'a, '_> {
                 }
             }
         }
+        let outer =
+            std::mem::replace(&mut self.join_dependencies, physical.join_dependencies(self.plan));
         let segment = if terminal {
             let PreparedExecution { below, role: state, counters } =
                 self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK)?;
@@ -110,6 +112,7 @@ impl<'a> Building<'a, '_> {
         } else {
             PreparedRoot::Open(self.lower_physical_node(physical, root_idx)?)
         };
+        self.join_dependencies = outer;
         self.pruning.clear();
         self.needles.clear();
         Ok(segment)
@@ -199,6 +202,7 @@ impl<'a> Building<'a, '_> {
                     let building_child = brew_common::metrics::Span::start();
                     let (child_reads, child_done, child_drivers, source) = {
                         let mut child = Building {
+                            join_dependencies: self.builder.join_dependencies.clone(),
                             aggregate_statistics: Default::default(),
                             insert: None,
                             plan: self.builder.plan,
@@ -574,27 +578,26 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: self.marking == Some(reference),
         };
-        let role =
-            match table_scan::try_prepare(self, operator, physical, &context, counters.clone())? {
-                Some(state) => state,
-                None => operator.node.clone().prepare_state_for_query(
-                    &context,
-                    &brew_physical_planner::ExecutionResources {
-                        cutoff: feedback,
-                        materialized: operator
-                            .node
-                            .downcast_ref::<brew_physical_planner::CteScan>()
-                            .and_then(|cte| {
-                                self.held
-                                    .iter()
-                                    .rev()
-                                    .find(|held| held.cte == cte.cte)
-                                    .map(|held| &held.chunks)
-                            }),
-                        ..self.resources(counters.as_ref())
-                    },
-                )?,
-            };
+        let role = match table_scan::try_prepare(self, operator, at, &context, counters.clone())? {
+            Some(state) => state,
+            None => operator.node.clone().prepare_state_for_query(
+                &context,
+                &brew_physical_planner::ExecutionResources {
+                    cutoff: feedback,
+                    materialized: operator
+                        .node
+                        .downcast_ref::<brew_physical_planner::CteScan>()
+                        .and_then(|cte| {
+                            self.held
+                                .iter()
+                                .rev()
+                                .find(|held| held.cte == cte.cte)
+                                .map(|held| &held.chunks)
+                        }),
+                    ..self.resources(counters.as_ref())
+                },
+            )?,
+        };
         if role.capabilities() != kind {
             return Err(Error::internal(
                 "physical operator prepared different execution capabilities",
@@ -615,7 +618,10 @@ impl<'a> Building<'a, '_> {
         let plan = self.plan;
         let child_logical = physical.operators()[link_op.inputs[0]].logical_output();
         let parent_logical = physical.operators()[link_op.inputs[1]].logical_output();
-        let found = self.linked(reference, child_logical, parent_logical, link_op)?;
+        if !self.join_dependencies[at].can_lookup_link() {
+            return Err(Error::not_implemented("physical LinkJoin lookup requires replanning"));
+        }
+        let found = self.linked(child_logical, parent_logical, link_op)?;
         let below = self.lower_physical_node(physical, link_op.inputs[0])?;
         let context = PrepareContext {
             plan,
@@ -708,32 +714,23 @@ impl<'a> Building<'a, '_> {
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let left_idx = join_op.inputs[0];
-        let right_idx = join_op.inputs[1];
-        let right_logical = physical.operators()[right_idx].logical_output();
-        let kind = join_op.kind;
-        let graph =
-            !physical.has_rewritten_joins() && self.session.rules().enabled(Rule::GraphReduction);
-
-        if graph
-            && let Some(found) = walk(plan, self.catalog, kind, right_logical, join_op.conditions)
-        {
+        let graph = self.session.rules().enabled(Rule::GraphReduction);
+        let facts = self.join_dependencies[at];
+        if graph && let Some(found) = facts.sibling_walk(plan, self.catalog, physical) {
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
+                && let Some(first) =
+                    self.join_dependencies[left_idx].sibling_walk(plan, self.catalog, physical)
+                && first.fuses_with(plan, &found)
             {
-                let inner_right = physical.operators()[inner_join.inputs[1]].logical_output();
-                if let Some(first) =
-                    walk(plan, self.catalog, inner_join.kind, inner_right, inner_join.conditions)
-                    && first.fuses_with(plan, &found)
-                {
-                    let below = self.lower_physical_node(physical, inner_join.inputs[0])?;
-                    let operator =
-                        Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
-                            .also(plan, found, &below.schema)?
-                            .in_session(self.session);
-                    let schema = below.schema.clone();
-                    let counters = self.watch(reference, id, pipeline, "Siblings", None);
-                    return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
-                }
+                let below = self.lower_physical_node(physical, inner_join.inputs[0])?;
+                let operator =
+                    Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
+                        .also(plan, found, &below.schema)?
+                        .in_session(self.session);
+                let schema = below.schema.clone();
+                let counters = self.watch(reference, id, pipeline, "Siblings", None);
+                return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
             }
             let below = self.lower_physical_node(physical, left_idx)?;
             let operator =
@@ -779,15 +776,15 @@ impl<'a> Building<'a, '_> {
             marking: false,
         };
         let lookup = |key, binding| {
-            if graph {
+            if graph && facts.original_relation() {
                 exact(plan, self.catalog, Some((parent, key)), driving_logical, binding)
             } else {
                 None
             }
         };
         let filters = JoinFilters {
-            relations: [parent, driving_logical],
-            preserve_columns: physical.preserve_columns(),
+            physical,
+            preserve_columns: facts.preserve_columns(),
             below: &self.armed[from..],
             exact: &lookup,
         };
@@ -1312,6 +1309,7 @@ mod tests {
             let session = Session::new();
             let report = Report::new();
             let mut building = Building {
+                join_dependencies: Vec::new(),
                 aggregate_statistics: Default::default(),
                 insert: None,
                 plan,
