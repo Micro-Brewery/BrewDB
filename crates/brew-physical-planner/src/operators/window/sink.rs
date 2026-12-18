@@ -48,7 +48,7 @@ use brew_functions::window::{
     ordered::{FramePosition, Placement, ShiftTarget},
 };
 use brew_logical_planner::{
-    ExprRef, Plan, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
+    Plan, SortKey, WindowBound, WindowExclude, WindowExpr, WindowFrame, WindowUnit,
 };
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
@@ -320,17 +320,11 @@ impl WindowSink {
         memory: &Memory,
         measured: FrameOffsets,
     ) -> Result<(Self, Buffered)> {
-        let frame = written.frame;
-        let mut order = plan.sort_key_list(written.order).to_vec();
-        let partitions = written.partition.len as usize;
-        if written.exprs.len() != partitions + order.len() + written.windows.len as usize {
-            return Err(Error::internal("invalid window expression layout"));
-        }
-        let (partition, rest) = written.exprs.split_at(partitions);
-        let (keys, expressions) = rest.split_at(order.len());
-        for (key, &expr) in order.iter_mut().zip(keys) {
-            key.expr = expr;
-        }
+        let (scalars, expressions, frame) = written.effective_expressions()?;
+        let (partition, rest) = scalars.split_at(written.partition.len as usize);
+        let keys = &rest[..written.order.len as usize];
+        let order: Vec<_> =
+            crate::operators::common::order::sort_keys(plan, written.order, keys)?.collect();
         let mut gathered = partition.to_vec();
         // The partition keys sort ascending with nulls last, which nothing can observe, and the
         // order keys sort the way the query wrote them, which everything can.
@@ -408,11 +402,11 @@ impl WindowSink {
             });
         }
         let offsets = Offsets {
-            start: distance(frame.start).map(|expr| {
+            start: super::distance(frame.start).map(|expr| {
                 gathered.push(expr);
                 gathered.len() - 1
             }),
-            end: distance(frame.end).map(|expr| {
+            end: super::distance(frame.end).map(|expr| {
                 gathered.push(expr);
                 gathered.len() - 1
             }),
@@ -437,7 +431,7 @@ impl WindowSink {
         let out = Buffered::new();
         let window = Self {
             values: ExpressionExecutor::new(plan, &gathered, input)?,
-            partitions,
+            partitions: partition.len(),
             order,
             sorting,
             ties: TieOrder::Pin,
@@ -497,14 +491,6 @@ impl WindowSink {
 /// distances that are not numbers are intervals and an interval's sign is not one comparison.
 fn negative(offset: &Value) -> bool {
     offset.as_i64().is_some_and(|written| written < 0)
-}
-
-/// The expression one end of a frame was written with, for the ends that were written as one.
-fn distance(bound: WindowBound) -> Option<ExprRef> {
-    match bound {
-        WindowBound::Preceding(expr) | WindowBound::Following(expr) => Some(expr),
-        _ => None,
-    }
 }
 
 /// How one end of a `RANGE` frame moves the order key, or `None` when it does not move it at all.

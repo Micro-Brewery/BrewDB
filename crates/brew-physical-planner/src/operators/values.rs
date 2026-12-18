@@ -115,13 +115,23 @@ impl PhysicalOperator for Values {
         &self.exprs
     }
 
-    fn validate(&self, _context: &OperatorContext<'_>) -> Result<()> {
+    fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         if self.output.width().checked_mul(self.rows.len as usize) != Some(self.exprs.len()) {
             return Err(Error::internal("physical Values expression count disagrees with rows"));
         }
-        if self.output.width() != self.columns.len as usize {
-            return Err(Error::internal("physical Values schema width disagrees with columns"));
+        let input = BoundSchema::empty();
+        crate::plan::validation::validate_output(
+            &self.output,
+            &input,
+            self.index,
+            self.columns.len as usize,
+        )?;
+        for (&expr, field) in self.exprs.iter().zip(self.output.fields().iter().cycle()) {
+            if context.expressions.expr_type(expr) != &field.ty {
+                return Err(Error::internal("physical Values cell type disagrees with its column"));
+            }
         }
+        context.expressions.bind(&self.exprs, &input)?;
         Ok(())
     }
 
@@ -139,13 +149,14 @@ impl PhysicalOperator for Values {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Values expression rewrite changed arity"));
         }
         let mut updated = self.clone();
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

@@ -75,12 +75,17 @@ impl PhysicalPlan {
                         }));
                 matched
             } else {
-                // Other operators do not prove a stored relation. Aggregates can
-                // still introduce new reads below them, including FILTER inputs.
-                if let Some(agg) = op.node.downcast_ref::<crate::Aggregate>()
-                    && !agg.has_original_expressions(plan)
-                {
-                    preserve_inputs(plan, nodes, op, &mut facts);
+                // Other consumers cannot prove a stored relation, but a rewrite
+                // can add reads through a join or scan (including call operands).
+                if !op.node.inputs().is_empty() && !op.node.expressions().is_empty() {
+                    let mut current = op.node.expressions().iter();
+                    let mut changed = false;
+                    source.visit_expressions(plan, &mut |expr, _| {
+                        changed |= current.next() != Some(&expr);
+                    });
+                    if changed || current.next().is_some() {
+                        preserve_inputs(plan, nodes, op, &mut facts);
+                    }
                 }
                 continue;
             };

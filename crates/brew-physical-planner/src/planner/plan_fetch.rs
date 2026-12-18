@@ -25,7 +25,7 @@ pub(super) fn plan_fetch(
             file.columns,
             file.row,
             false,
-            FetchTarget::File,
+            FetchTarget::File { args: file.args },
             plan.expr_list(file.args).to_vec(),
         ),
         Input::Catalog(table) => {

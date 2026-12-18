@@ -39,6 +39,8 @@ pub struct Aggregate {
     pub clustered: bool,
     /// When `clustered` is true, whether runs are grouped (arbitrary key order) rather than ascending.
     pub grouped: bool,
+    /// A rewrite below this aggregate invalidated its logical input statistics.
+    pub(crate) input_rewritten: bool,
 }
 
 impl PhysicalOperator for Aggregate {
@@ -85,6 +87,12 @@ impl PhysicalOperator for Aggregate {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
         let (groups, calls) = self.effective_expressions()?;
+        if context.inputs_changed(self.inputs()) && !self.input_rewritten {
+            return Err(Error::internal("physical Aggregate retained stale input statistics"));
+        }
+        if self.provided != child.node.properties() {
+            return Err(Error::internal("physical Aggregate properties disagree with its input"));
+        }
         if self.output.width() != self.exprs.len() {
             return Err(Error::internal(
                 "physical Aggregate output width disagrees with groups+aggregates",
@@ -113,6 +121,9 @@ impl PhysicalOperator for Aggregate {
         let input = single_input(inputs)?;
         let child = context.input(input)?;
         let mut updated = self.clone();
+        if self.input != input || context.inputs_changed(inputs) {
+            updated.invalidate_input();
+        }
         updated.input = input;
         updated.provided = child.node.properties();
         Ok(Arc::new(updated))
@@ -173,10 +184,24 @@ impl Aggregate {
             .copied())
     }
 
+    /// Input statistics require the original expressions throughout the input subtree.
+    #[must_use]
+    pub fn can_use_logical_statistics(&self, plan: &dyn ExprAccess) -> bool {
+        !self.input_rewritten && self.has_original_expressions(plan)
+    }
+
+    fn invalidate_input(&mut self) {
+        self.clustered = false;
+        self.grouped = false;
+        self.input_rewritten = true;
+    }
+
     /// A replacement node can retain the original flags even after changing its keys.
     #[must_use]
     pub fn has_clustered_input(&self, plan: &dyn ExprAccess) -> bool {
-        self.clustered && self.exprs.starts_with(plan.expr_list(self.groups))
+        !self.input_rewritten
+            && self.clustered
+            && self.exprs.starts_with(plan.expr_list(self.groups))
     }
 
     /// Bind grouping kernels to the current input layout and downstream bounds.
@@ -194,7 +219,7 @@ impl Aggregate {
         let (groups, calls) = self.effective_expressions()?;
         // Dense ranges can depend on the call shape as well as the key. The
         // logical index stays the same even when either has been replaced.
-        let original = self.has_original_expressions(ctx.plan);
+        let original = self.can_use_logical_statistics(ctx.plan);
         let bound = if original { bound } else { AggregateBound::default() };
         let (aggregate, out) = sink::AggregateSink::new_expressions(
             ctx.plan,

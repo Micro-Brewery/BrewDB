@@ -27,7 +27,12 @@ pub(super) fn plan_table_function(
                     .iter()
                     .map(|&name| plan.string(name).to_owned())
                     .collect();
-                Arc::new(crate::operators::ScanArguments { expressions, names })
+                Arc::new(crate::operators::ScanArguments {
+                    args: op.args,
+                    settings: op.settings,
+                    expressions,
+                    names,
+                })
             });
         crate::TableScanSource::Bound {
             arguments,

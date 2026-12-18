@@ -29,7 +29,7 @@ impl PhysicalPlan {
         let rewritten_aggregates = operators.iter().any(|op| {
             op.node
                 .downcast_ref::<crate::Aggregate>()
-                .is_some_and(|agg| !agg.has_original_expressions(expressions))
+                .is_some_and(|agg| !agg.can_use_logical_statistics(expressions))
         });
         let plan = Self { operators, rewritten_joins, rewritten_aggregates };
         plan.validate(expressions)?;
@@ -42,7 +42,7 @@ impl PhysicalPlan {
         self.rewritten_joins
     }
 
-    /// Whether an aggregate now reads different keys or calls than its logical source.
+    /// Whether an aggregate or its input no longer matches the logical statistics.
     #[must_use]
     pub fn has_rewritten_aggregates(&self) -> bool {
         self.rewritten_aggregates
@@ -159,11 +159,20 @@ impl PhysicalPlan {
     ) -> Result<Self> {
         let expressions = Expressions(source);
         let mut operators = Vec::with_capacity(self.operators.len());
+        let mut changed = Vec::with_capacity(self.operators.len());
         for operator in &self.operators {
-            let context = OperatorContext::new(operator.logical, &expressions, &operators);
+            let context = OperatorContext::new(operator.logical, &expressions, &operators)
+                .for_rewrite(operator.node.inputs(), &changed);
             let rebound = operator.node.with_new_inputs(operator.node.inputs(), &context)?;
             let node = rewrite(rebound.as_ref(), &context)?;
             node.validate(&context)?;
+            // A parent can retain every root but see a different key distribution
+            // or ordering after a replacement below it. Track physical occurrences.
+            let rewritten = context.inputs_changed(node.inputs())
+                || node.as_ref().type_id() != operator.node.as_ref().type_id()
+                || node.expressions() != operator.node.expressions()
+                || node.schema() != operator.output();
+            changed.push(rewritten);
             operators.push(Operator { logical: operator.logical, node });
         }
         Self::new(operators, source)
