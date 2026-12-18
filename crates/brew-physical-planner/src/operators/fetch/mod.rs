@@ -12,8 +12,11 @@ pub use storage::CatalogRows;
 /// Storage to read after the child has selected row ordinals.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FetchTarget {
-    /// A single file with path arguments in the expression list.
-    File,
+    /// File storage was bound for this exact path argument list.
+    File {
+        /// Original arguments in the expression pool.
+        args: brew_expr::Slice,
+    },
     /// A catalog relation resolved against the execution snapshot.
     Catalog(TableReference),
 }
@@ -94,7 +97,11 @@ impl PhysicalOperator for Fetch {
     }
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
-        let child = context.input(self.input)?.output();
+        let input = context.input(self.input)?;
+        let child = input.output();
+        if self.provided != input.node.properties() {
+            return Err(Error::internal("physical Fetch properties disagree with its input"));
+        }
         let Some((&row, args)) = self.exprs.split_last() else {
             return Err(Error::internal("missing fetch ordinal"));
         };
@@ -105,7 +112,12 @@ impl PhysicalOperator for Fetch {
         }
         context.expressions.bind(&[row], child)?;
         match self.target {
-            FetchTarget::File => {
+            FetchTarget::File { args: original } => {
+                if args != context.expressions.source()?.expr_list(original) {
+                    return Err(Error::not_implemented(
+                        "changing the bound Fetch file requires replanning",
+                    ));
+                }
                 context.expressions.bind(args, &BoundSchema::empty())?;
             }
             FetchTarget::Catalog(_) if !args.is_empty() => {
@@ -113,6 +125,12 @@ impl PhysicalOperator for Fetch {
             }
             FetchTarget::Catalog(_) => {}
         }
+        crate::plan::validation::validate_output(
+            &self.fetched,
+            &BoundSchema::empty(),
+            self.index,
+            self.fetched.width(),
+        )?;
         if self.output != self.output_for(child) {
             return Err(Error::internal(
                 "physical Fetch output disagrees with the input and fetched columns",
@@ -138,7 +156,7 @@ impl PhysicalOperator for Fetch {
     fn with_new_expressions(
         &self,
         roots: &[ExprRef],
-        _context: &OperatorContext<'_>,
+        context: &OperatorContext<'_>,
     ) -> Result<Arc<dyn PhysicalOperator>> {
         if roots.len() != self.exprs.len() {
             return Err(Error::internal("physical Fetch expression rewrite changed arity"));
@@ -146,6 +164,7 @@ impl PhysicalOperator for Fetch {
         let mut updated = self.clone();
         updated.row = *roots.last().ok_or_else(|| Error::internal("missing fetch ordinal"))?;
         updated.exprs = roots.to_vec();
+        updated.validate(context)?;
         Ok(Arc::new(updated))
     }
 }

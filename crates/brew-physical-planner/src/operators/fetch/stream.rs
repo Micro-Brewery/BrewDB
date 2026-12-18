@@ -40,7 +40,7 @@ impl<'q> FetchStream<'q> {
             ExpressionExecutor::one(ctx.plan, fetch.row, ctx.input(0)?)?.in_session(ctx.session);
         let fields = fetch.fetched.fields();
         let reader = match &fetch.target {
-            FetchTarget::File => {
+            FetchTarget::File { .. } => {
                 let (_, args) = fetch
                     .exprs
                     .split_last()

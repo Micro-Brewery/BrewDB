@@ -607,12 +607,31 @@ fn logical_file_and_table_fetch_share_a_unary_physical_node() {
         assert_eq!(node.role(), PhysicalRole::Streaming);
         assert_eq!(node.execution_capabilities().unwrap(), ExecutionCapabilities::STREAM);
         assert_eq!(node.keep_input, keep);
-        assert_eq!(matches!(node.target, FetchTarget::File), file);
+        assert_eq!(matches!(node.target, FetchTarget::File { .. }), file);
         assert_eq!(node.schema().width(), if keep { 2 } else { 1 });
         assert_eq!(node.expressions().len(), if file { 2 } else { 1 });
         assert_eq!(physical.operators()[0].node.role(), PhysicalRole::Source);
         assert!(!physical.explain().contains("TableFetch"));
     }
+}
+
+#[test]
+fn fetch_cannot_reuse_file_storage_for_a_different_path() -> Result<()> {
+    let mut plan = Plan::parse(
+        "Fetch args=['items.parquet'::VARCHAR] row=#0.0::BIGINT #1 [s::VARCHAR]\n  TableScan memory.main.ids AS ids #0 [id::BIGINT]",
+    )?;
+    let original = plan_physical(&plan, plan.root())?;
+    let path = plan.add_constant(brew_common::Value::Varchar("different.parquet".into()));
+    let error = original
+        .rewrite(&plan, &mut |node, ctx| {
+            if node.name() == "Fetch" {
+                return node.with_new_expressions(&[path, node.expressions()[1]], ctx);
+            }
+            node.with_new_expressions(node.expressions(), ctx)
+        })
+        .expect_err("the file was bound during planning");
+    assert!(error.message().contains("requires replanning"));
+    original.validate(&plan)
 }
 
 #[test]
