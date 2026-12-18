@@ -1,6 +1,7 @@
 //! Physical set operation operator (`SetOp`: `UNION`, `EXCEPT`, `INTERSECT`).
 
 mod sink;
+mod union_all;
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
@@ -33,18 +34,21 @@ impl PhysicalOperator for SetOp {
         memory: &brew_common::Memory,
     ) -> Result<super::common::BinaryStates<'q>> {
         use super::common::BinaryStates;
+        let schema = BoundSchema::numbered(ctx.input(0)?.fields().to_vec(), self.index);
+        if self.kind == SetOpKind::Union
+            && self.all
+            && schema == self.output
+            && ctx.input(1)?.types() == schema.types()
+        {
+            return Ok(union_all::prepare(schema, memory));
+        }
         let gather = Arc::new(sink::SetOpInput::new(memory));
-        let (sink, out) = sink::SetOpSink::new(
-            ctx.input(0)?,
-            Arc::clone(&gather),
-            self.kind,
-            self.all,
-            self.index,
-        );
+        let (sink, out) =
+            sink::SetOpSink::new(schema.types(), Arc::clone(&gather), self.kind, self.all);
         Ok(BinaryStates {
             build: gather,
             build_name: "Gather",
-            schema: sink.schema().clone(),
+            schema,
             probe: crate::OperatorStates::breaker(Arc::new(sink), Arc::new(out)),
         })
     }

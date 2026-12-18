@@ -7657,6 +7657,28 @@ fn operator<'a>(
         .unwrap_or_else(|| panic!("a {kind} in {:?}", metrics.operators))
 }
 
+/// Both sides have been consumed when LIMIT stops reading the second output batch.
+/// A megabyte holds the input columns but cannot hold the same input as boxed rows.
+#[test]
+fn union_all_counts_each_input_once_and_only_the_output_read_by_limit() {
+    let db = Database::with_config(Config::new().with_memory_limit(SMALL));
+    let sql = format!(
+        "SELECT i FROM range({VECTOR_SIZE}) t(i) UNION ALL SELECT i FROM range({}) t(i) \
+         LIMIT 3 OFFSET {}",
+        VECTOR_SIZE + 1,
+        VECTOR_SIZE - 1,
+    );
+    let result = db.query(&sql).expect("two full batches and a tail fit");
+    let metrics = result.metrics().unwrap();
+    let gather = operator(metrics, "Gather");
+    let union = operator(metrics, "SetOp");
+    let limit = operator(metrics, "Limit");
+    let size = VECTOR_SIZE as u64;
+    assert_eq!(gather.rows_in, size + 1);
+    assert_eq!((union.rows_in, union.rows_out), (size, 2 * size));
+    assert_eq!((limit.rows_in, limit.rows_out), (2 * size, 3));
+}
+
 /// The operators of a small query and what each of them reported.
 ///
 /// There is no filter operator in here to read, and there is no way to write one over a stored

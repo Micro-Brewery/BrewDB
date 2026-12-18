@@ -5,8 +5,7 @@
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Error, Memory, Reservation, Result, Value};
-use brew_expr::BoundSchema;
+use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
 use brew_logical_planner::SetOpKind;
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_vector::Chunk;
@@ -221,7 +220,7 @@ impl Sink for SetOpInput {
 pub(super) struct SetOpSink {
     kind: SetOpKind,
     all: bool,
-    schema: BoundSchema,
+    types: Vec<LogicalType>,
     right: Arc<SetOpInput>,
     left: SetOpInput,
     out: Buffered,
@@ -229,26 +228,21 @@ pub(super) struct SetOpSink {
 
 impl SetOpSink {
     pub(super) fn new(
-        left: &BoundSchema,
+        types: Vec<LogicalType>,
         right: Arc<SetOpInput>,
         kind: SetOpKind,
         all: bool,
-        index: u32,
     ) -> (Self, Buffered) {
         let out = Buffered::new();
         let setop = Self {
             kind,
             all,
-            schema: BoundSchema::numbered(left.fields().to_vec(), index),
+            types,
             left: SetOpInput::new(&right.memory),
             right,
             out: out.clone(),
         };
         (setop, out)
-    }
-
-    pub(super) fn schema(&self) -> &BoundSchema {
-        &self.schema
     }
 }
 
@@ -290,7 +284,7 @@ impl Sink for SetOpSink {
             left.deduplicate(memory)?;
         }
         let mut held = memory.reservation();
-        let chunks = rows::chunks(&self.schema.types(), &left.rows, &mut held)?;
+        let chunks = rows::chunks(&self.types, &left.rows, &mut held)?;
         self.out.charge(vec![held])?;
         self.out.fill(chunks)
     }
@@ -304,13 +298,12 @@ fn poisoned<T>(_: T) -> Error {
 mod tests {
     use super::*;
     use brew_common::memory::MemoryControl;
-    use brew_common::{Cancel, ErrorCode, Field, LogicalType};
+    use brew_common::{Cancel, ErrorCode};
     use brew_pipeline::{Pipeline, PipelineId, run_serial};
     use brew_vector::{VECTOR_SIZE, Vector};
 
     fn sink(memory: &Memory, kind: SetOpKind, all: bool) -> (SetOpSink, Buffered) {
-        let schema = BoundSchema::numbered(vec![Field::new("i", LogicalType::Integer)], 0);
-        SetOpSink::new(&schema, Arc::new(SetOpInput::new(memory)), kind, all, 1)
+        SetOpSink::new(vec![LogicalType::Integer], Arc::new(SetOpInput::new(memory)), kind, all)
     }
 
     fn push(input: &impl Sink<Local = Gathering>, values: &[i32]) -> Result<()> {

@@ -104,3 +104,78 @@ SELECT * FROM (
 1	2
 1	NULL
 2	3
+
+# One LIMIT and OFFSET span a full chunk and the change of input.
+query IT
+SELECT x, typeof(x) FROM (
+  SELECT i::INTEGER x FROM range(8192) t(i)
+  UNION ALL SELECT j AS other_name FROM range(20000,28193) u(j)
+) t LIMIT 3 OFFSET 8191;
+----
+8191	BIGINT
+20000	BIGINT
+20001	BIGINT
+
+# The first right chunk straddles an output boundary. The aggregate sees both inputs.
+query IIII
+SELECT count(*), sum(x), count(y), sum(length(y)) FROM (
+  SELECT i x, CASE WHEN i = 8192 THEN NULL ELSE repeat('l', 257) END y FROM range(8193) t(i)
+  UNION ALL SELECT i, repeat('r', 257) FROM range(8193,16385) t(i)
+) s;
+----
+16385	134225920	16384	4210688
+
+query I
+SELECT count(*) FROM (SELECT 1 WHERE false UNION ALL SELECT 2 WHERE false) t;
+----
+0
+
+query I
+SELECT 1 WHERE false UNION ALL VALUES (2), (NULL), (2);
+----
+2
+NULL
+2
+
+query I
+VALUES (3), (NULL) UNION ALL SELECT 1 WHERE false;
+----
+3
+NULL
+
+# The build runs first, but the probe's rows are returned first.
+statement ok
+CREATE SEQUENCE union_calls;
+
+query I
+SELECT nextval('union_calls') UNION ALL SELECT nextval('union_calls');
+----
+2
+1
+
+query I
+SELECT nextval('union_calls') UNION ALL SELECT nextval('union_calls') LIMIT 1;
+----
+4
+
+# Both rows reach the volatile filter before LIMIT stops this output batch.
+query I
+SELECT x FROM (SELECT 1 x UNION ALL SELECT 2) t WHERE nextval('union_calls') > 0 LIMIT 1;
+----
+1
+
+query I
+SELECT nextval('union_calls');
+----
+7
+
+statement error
+SELECT ('left' || i)::INT FROM range(1) t(i)
+UNION ALL SELECT ('right' || i)::INT FROM range(1) t(i) LIMIT 1;
+----
+right0
+
+statement error
+SELECT x FROM (SELECT '1' x UNION ALL SELECT 'bad') t WHERE x::INT > 0 LIMIT 1;
+----
+bad
