@@ -14,6 +14,7 @@ use brew::{Database, Field, LogicalType, Value};
 use brew_catalog::QualifiedName;
 use brew_common::{Error, Result};
 use brew_storage::RowAccess;
+use brew_storage::persisted::FrequencyPrefix;
 use brew_storage::table_scanner::{
     LocalScanCursor, MorselPlan, ScanCapabilities, ScanHints, ScanRequest, ScanStatus,
     TableScanner, TableStatistics,
@@ -917,6 +918,7 @@ fn prepared_results_keep_their_rows_and_metrics_across_backend_changes() {
 #[derive(Clone, Debug, Default)]
 struct Columns {
     sum: Arc<RwLock<Option<i128>>>,
+    frequencies: Arc<RwLock<Option<FrequencyPrefix>>>,
     probes: Arc<AtomicUsize>,
     ranges: Arc<AtomicUsize>,
     chunk_counts: Arc<AtomicUsize>,
@@ -926,6 +928,12 @@ struct Columns {
 }
 
 impl RowAccess for Columns {
+    fn frequency_prefix(&self, column: usize) -> Result<Option<FrequencyPrefix>> {
+        assert_eq!(column, 0);
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        Ok(self.frequencies.read().unwrap().clone())
+    }
+
     fn exact_extremes(
         &self,
         column: usize,
@@ -1013,6 +1021,43 @@ fn a_summary_miss_prepares_only_the_selected_scan() {
         assert_eq!(columns.lengths.load(Ordering::Relaxed), 1, "{sql}");
         assert_eq!(columns.probes.load(Ordering::Relaxed), 1, "{sql}");
         assert_eq!(columns.reads.load(Ordering::Relaxed), 1, "{sql}");
+        assert!(table.scans.read().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn grouped_statistics_replace_the_scan_only_for_the_current_execution() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table, columns) = columnar_table(false);
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        // The window forces a compilation refusal on a miss. Binding must
+        // consume that miss without probing the prefix again.
+        let statement = db
+            .prepare(
+                "SELECT id, n, row_number() OVER () FROM \
+                 (SELECT id, count(*) AS n FROM dst GROUP BY id ORDER BY n DESC LIMIT 2) q",
+            )
+            .unwrap();
+        for (attempt, hit, scans) in [(1, true, 0), (2, false, 1), (3, true, 1)] {
+            *columns.frequencies.write().unwrap() = hit.then(|| FrequencyPrefix {
+                entries: vec![(Value::Integer(1), 1), (Value::Integer(2), 1)],
+                omitted_max: 0,
+            });
+            let result = statement.execute(&[]).unwrap();
+            let mut rows: Vec<_> = result.rows().map(|row| row[..2].to_vec()).collect();
+            rows.sort_by_key(|row| row[0].as_i64());
+            assert_eq!(rows, [1, 2].map(|id| vec![Value::Integer(id), Value::BigInt(1)]));
+            assert_eq!(columns.probes.load(Ordering::Relaxed), attempt, "{backend}");
+            assert_eq!(columns.chunk_counts.load(Ordering::Relaxed), scans, "{backend}");
+            assert_eq!(columns.reads.load(Ordering::Relaxed), scans, "{backend}");
+        }
+        assert_eq!(db.refusals().len(), usize::from(backend == "compiled"));
+        // No TopN bound. Even with the prefix available this needs normal input.
+        let result = db.query("SELECT id, count(*) FROM dst GROUP BY id").unwrap();
+        assert_eq!(result.rows().count(), 2);
+        assert_eq!(result.metrics().unwrap().codegen.tier.is_some(), backend == "compiled");
+        assert_eq!(columns.probes.load(Ordering::Relaxed), 3);
+        assert_eq!(columns.reads.load(Ordering::Relaxed), 2);
         assert!(table.scans.read().unwrap().is_empty());
     }
 }
