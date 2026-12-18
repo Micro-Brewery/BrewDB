@@ -9522,6 +9522,12 @@ mod tests {
         };
         let mut done = sink.local();
         sink.sink(&input(), &mut done).unwrap();
+        let nulls = Chunk::new(vec![
+            Vector::constant(LogicalType::Integer, Value::Integer(2), 1),
+            Vector::constant(LogicalType::BigInt, Value::Null, 1),
+        ])
+        .unwrap();
+        sink.sink(&nulls, &mut done).unwrap();
         assert!(done.grouped_distinct.used());
         sink.combine(done).unwrap();
         let combined = memory.used();
@@ -9529,6 +9535,7 @@ mod tests {
 
         let mut late = sink.local();
         sink.sink(&input(), &mut late).unwrap();
+        sink.sink(&nulls, &mut late).unwrap();
         let before = memory.used();
         let cancel = brew_common::Cancel::new();
         let mut delivery = brew_pipeline::OrderedDelivery::prepare(&sink, &cancel).unwrap();
