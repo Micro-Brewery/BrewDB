@@ -192,3 +192,30 @@ GROUP BY k ORDER BY n DESC LIMIT 3;
 8000000000	65537
 -8000000000	49152
 NULL	16384
+
+# A long tail of singleton groups competes with repeated keys. Keep the
+# heavier groups through repartitioning, selection and output packing.
+query II
+SELECT k, count(*) AS n
+FROM (SELECT CASE WHEN i % 2 = 0 THEN -9000000000 WHEN i % 4 = 1 THEN 9000000000
+                  WHEN i % 8 = 3 THEN NULL ELSE i END AS k
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-9000000000	65537
+9000000000	32768
+NULL	16384
+
+# Distinct pairs repeat in a second pass. Pack a NULL key alongside
+# non-null keys after the group count table has grown.
+query II
+SELECT k, count(DISTINCT v) AS n
+FROM (SELECT (CASE WHEN i % 8 < 4 THEN -1 WHEN i % 8 < 6 THEN NULL
+                   WHEN i % 8 = 6 THEN -2 ELSE i END)::INTEGER AS k,
+             (i % 65536)::BIGINT AS v
+      FROM range(131073) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 3;
+----
+-1	32768
+NULL	16384
+-2	8192
