@@ -192,6 +192,36 @@ fn a_key_read_and_found_missing_fails_the_commit_when_another_adds_it() {
 }
 
 #[test]
+fn a_no_op_update_or_upsert_still_reads_the_conflict_key() {
+    for (sql, key) in [
+        ("UPDATE accounts SET balance = 0 WHERE id = ?", 3),
+        ("UPDATE accounts SET balance = 0 WHERE id = ? AND true", 3),
+        ("INSERT INTO accounts VALUES (?, 0) ON CONFLICT DO NOTHING", 2),
+        (
+            "INSERT INTO accounts VALUES (?, 0) ON CONFLICT (id) DO UPDATE SET balance = 0 WHERE false",
+            2,
+        ),
+    ] {
+        let (_db, one, two) = keyed();
+        assert_eq!(
+            one.prepare(sql).unwrap().execute(&[Value::BigInt(key)]).unwrap().changes(),
+            Some(0)
+        );
+        add(&one, 1, 1);
+        if key == 3 {
+            two.execute("INSERT INTO accounts VALUES (3, 30)").unwrap();
+        } else {
+            add(&two, 2, 10);
+        }
+        two.execute("COMMIT").unwrap();
+        let error = one.execute("COMMIT").unwrap_err();
+        assert!(error.to_string().contains("could not serialize access"), "{sql}: {error}");
+        assert_eq!(balance(&two, 1), Some(10));
+        assert_eq!(balance(&two, key), Some(30));
+    }
+}
+
+#[test]
 fn a_delete_that_misses_still_reads_the_key() {
     for sql in ["DELETE FROM accounts WHERE id = ?", "DELETE FROM accounts WHERE id = ? AND true"] {
         let (_db, one, two) = keyed();

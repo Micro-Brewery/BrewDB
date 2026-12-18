@@ -874,3 +874,118 @@ fn a_lost_lane_stops_replay_at_the_first_commit_it_held() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(wal(&path));
 }
+
+#[test]
+fn failed_update_previews_leave_no_claim_or_record() {
+    let path = path("update-preview");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let initial_inserts = inserts(&path);
+    let other = db.connect();
+    other.execute("SET lock_timeout = '0'").unwrap();
+    for sql in [
+        "UPDATE t SET v = 400 WHERE id = 1 RETURNING v::TINYINT",
+        "INSERT INTO t VALUES (1, 400), (2, 20) ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING v::TINYINT",
+        "INSERT OR REPLACE INTO t VALUES (2, 400) RETURNING v::TINYINT",
+    ] {
+        db.execute("BEGIN").unwrap();
+        let error = db.execute(sql).unwrap_err();
+        assert!(error.to_string().contains("out of range"), "{sql}: {error}");
+        other.execute("BEGIN").unwrap();
+        other.execute("UPDATE t SET v = 42 WHERE id = 1").unwrap();
+        other.execute("ROLLBACK").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM t"), vec![vec![Value::Integer(10)]]);
+    }
+    assert_eq!(records(&path, Kind::Update), 0);
+    assert_eq!(inserts(&path), initial_inserts);
+    drop((other, db));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn only_nonempty_updates_reach_the_log() {
+    let path = path("update-log");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("UPDATE t SET v = v + 1 WHERE id = ?").unwrap();
+    let scan = db.prepare("UPDATE t SET v = v + 1 WHERE id = ? AND true").unwrap();
+    assert_eq!(point.explain(), "DeltaOne t(id) SET v");
+    assert_eq!(scan.explain(), "PIPELINE");
+    for update in [&point, &scan] {
+        assert_eq!(update.execute(&[Value::Integer(3)]).unwrap().changes(), Some(0));
+        assert_eq!(records(&path, Kind::Update), 0, "{}", update.explain());
+        db.execute("BEGIN").unwrap();
+        assert_eq!(update.execute(&[Value::Integer(1)]).unwrap().changes(), Some(1));
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(records(&path, Kind::Update), 0);
+    }
+    db.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    db.execute("BEGIN").unwrap();
+    for update in [&point, &scan] {
+        assert_eq!(update.execute(&[Value::Integer(1)]).unwrap().changes(), Some(1));
+    }
+    assert_eq!(records(&path, Kind::Update), 1);
+    db.execute("COMMIT").unwrap();
+    assert_eq!(records(&path, Kind::Update), 3);
+    drop((point, scan));
+    crash(db);
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT v FROM t ORDER BY id"),
+        vec![vec![Value::Integer(13)], vec![Value::Integer(20)]]
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn upsert_records_each_branch_once_in_table_order() {
+    let path = path("upsert-log");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("INSERT OR REPLACE INTO t VALUES (1, ?)").unwrap();
+    assert_eq!(point.explain(), "Upsert t(id)");
+    let mixed = "INSERT INTO t VALUES (2, 3), (3, 30), (1, 4), (1, 9) ON CONFLICT (id) DO UPDATE SET v = t.v + excluded.v RETURNING id, v";
+    db.execute("BEGIN").unwrap();
+    point.execute(&[Value::Integer(50)]).unwrap();
+    db.execute(mixed).unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(records(&path, Kind::Update), 0);
+    assert_eq!(inserts(&path), 0);
+    db.execute("INSERT OR REPLACE INTO t VALUES (1, 11)").unwrap();
+    point.execute(&[Value::Integer(12)]).unwrap();
+    assert_eq!(records(&path, Kind::Update), 2);
+    db.execute("INSERT INTO t VALUES (1, 90) ON CONFLICT (id) DO UPDATE SET v = 90 WHERE false")
+        .unwrap();
+    db.execute("INSERT OR IGNORE INTO t VALUES (1, 90)").unwrap();
+    assert_eq!(records(&path, Kind::Update), 2);
+    assert_eq!(inserts(&path), 0);
+    let pair = |id, v| vec![Value::Integer(id), Value::Integer(v)];
+    assert_eq!(
+        db.execute(mixed).unwrap().rows().collect::<Vec<_>>(),
+        vec![pair(2, 23), pair(1, 16), pair(3, 30)]
+    );
+    assert_eq!(records(&path, Kind::Update), 3);
+    assert_eq!(inserts(&path), 1);
+    db.execute("INSERT OR IGNORE INTO t VALUES (1, 90), (4, 40)").unwrap();
+    assert_eq!(inserts(&path), 2);
+    drop(point);
+    crash(db);
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT * FROM t ORDER BY id"),
+        vec![pair(1, 16), pair(2, 23), pair(3, 30), pair(4, 40)]
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}

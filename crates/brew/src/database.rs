@@ -231,8 +231,19 @@ impl Database {
     ///
     /// A closure rather than a returned reference, because the catalog is behind a lock and a
     /// reference out of it would outlive the guard. The lock is held for the call and no longer.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_with_catalog`] to handle this error.
     pub fn with_catalog<T>(&self, read: impl FnOnce(&Catalog) -> T) -> T {
         self.engine.with_catalog(read)
+    }
+
+    /// Reads the catalog while holding the state guard.
+    ///
+    /// # Errors
+    /// If a load requires reopening the database, the closure is never called.
+    pub fn try_with_catalog<T>(&self, read: impl FnOnce(&Catalog) -> T) -> Result<T> {
+        self.engine.try_with_catalog(read)
     }
 
     /// Writes the catalog.
@@ -242,8 +253,19 @@ impl Database {
     ///
     /// What the closure changed checkpoints when it returns, since there is no telling what it was.
     /// A checkpoint that fails is tried again by the next commit.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_with_catalog_mut`] to handle this error.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         self.engine.with_catalog_mut(write)
+    }
+
+    /// Writes the catalog once, with the same deferred checkpoint errors as [`Self::with_catalog_mut`].
+    ///
+    /// # Errors
+    /// If a load requires reopening the database, the closure is never called.
+    pub fn try_with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> Result<T> {
+        self.engine.try_with_catalog_mut(write)
     }
 
     /// Registers a pluggable [`brew_storage::engine::StorageEngine`] factory on this database.
@@ -344,9 +366,20 @@ impl Database {
     /// Unqualified because that is what a person typing `.tables` wants to read and what they would
     /// then type into a query. Two tables of the same name in different schemas both appear, which
     /// is the same thing DuckDB's `.tables` does.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_table_names`] to handle this error.
     #[must_use]
     pub fn table_names(&self) -> Vec<String> {
         self.engine.table_names()
+    }
+
+    /// Lists table names in creation order.
+    ///
+    /// # Errors
+    /// If a load requires reopening the database.
+    pub fn try_table_names(&self) -> Result<Vec<String>> {
+        self.engine.try_table_names()
     }
 
     /// The `CREATE TABLE` that would define a table as it stands.

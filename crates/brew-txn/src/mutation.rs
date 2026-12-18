@@ -2,6 +2,7 @@
 use crate::{Coordinator, Marks, State};
 use brew_catalog::{DEFAULT_CATALOG, QualifiedName};
 use brew_common::{Field, Result, Value};
+use brew_storage::Spot;
 use brew_vector::Chunk;
 use std::borrow::Cow;
 
@@ -11,8 +12,10 @@ use std::borrow::Cow;
 pub enum TableAppend<'a> {
     /// The sealed output of the sink.
     Chunks(Vec<Chunk>),
-    /// Classified by ON CONFLICT and recorded with the enclosing mutation.
+    /// ON CONFLICT chose these rows against the snapshot. A key committed
+    /// since then conflicts at commit, as for a single selected row.
     Selected(Vec<Chunk>),
+    SelectedRow(&'a [Value]),
     /// An embedding client already has a slice of correctly typed rows.
     Rows(&'a [Vec<Value>]),
     /// A prepared statement's directly bound row.
@@ -40,8 +43,7 @@ impl<S: State, F> PendingAppend<'_, S, F> {
         let Self { txn, name, input } = self;
         let (meta, storage) = state.table_appending(name)?;
         match input {
-            TableAppend::Selected(chunks) => return storage.append_all(chunks, workers),
-            TableAppend::Chunks(chunks) => {
+            TableAppend::Selected(chunks) | TableAppend::Chunks(chunks) => {
                 // Encode before storage consumes the chunks. Keep a copy of the
                 // handles only when a snapshot may need them for a rebase.
                 let staged = if name.catalog.eq_ignore_ascii_case(DEFAULT_CATALOG) {
@@ -66,7 +68,7 @@ impl<S: State, F> PendingAppend<'_, S, F> {
                 storage.append_rows(rows)?;
                 txn.record_rows(meta, name, || Cow::Borrowed(rows));
             }
-            TableAppend::Single(row) => {
+            TableAppend::SelectedRow(row) | TableAppend::Single(row) => {
                 storage.append_row(row)?;
                 txn.record_rows(meta, name, || Cow::Owned(vec![row.to_vec()]));
             }
@@ -89,10 +91,36 @@ pub enum TableDelete<'a> {
     Replace { rows: &'a [u64], scanned: usize, kept: Vec<Chunk> },
 }
 
+/// An update in the current table frame. Images are full rows in ascending
+/// row-number order, independent of the order requested by RETURNING.
+#[derive(Debug)]
+pub enum TableUpdate<'a> {
+    /// A located row. Only an ordinary keyed UPDATE can claim individual
+    /// columns or merge additive changes. A conflict action claims the row.
+    Point {
+        spot: Spot,
+        targets: &'a [usize],
+        values: &'a [Value],
+        image: &'a Chunk,
+        additive: Option<bool>,
+    },
+    /// Patch the selected columns beside a file.
+    Patch { rows: &'a [u64], targets: &'a [usize], images: &'a [Chunk] },
+    /// Install the full result in one storage call. A mixed UPSERT can also
+    /// append rows at the end, after the original rows in their original order.
+    All {
+        rows: &'a [u64],
+        scanned: usize,
+        kept: Vec<Chunk>,
+        images: &'a [Chunk],
+        appended: &'a [Vec<Value>],
+    },
+}
+
 /// A successful mutation of existing rows. Opaque changes require checkpointing.
 #[derive(Debug)]
-pub enum Mutation<'a> {
-    Update { fields: Option<&'a [Field]>, images: &'a [Chunk] },
+enum Mutation<'a> {
+    Update { fields: &'a [Field], images: &'a [Chunk] },
     Delete { previous_len: usize },
     Opaque,
 }
@@ -152,6 +180,76 @@ impl<S: State, F> Coordinator<S, F> {
         Ok(result)
     }
 
+    /// Claim before preview, keeping the state guard until both storage and
+    /// bookkeeping have finished. Only put_row can decline without writing.
+    pub fn update(
+        &self,
+        state: &mut S,
+        name: &QualifiedName,
+        input: TableUpdate<'_>,
+        may_wait: bool,
+        workers: usize,
+        preview: impl FnOnce(&S) -> Result<()>,
+    ) -> Result<bool> {
+        let storage = state.row_storage(name)?;
+        let len = storage.rows().len();
+        let (rows, scanned, columns, images) = match input {
+            TableUpdate::Point { ref spot, targets, image, additive, .. } => (
+                std::slice::from_ref(&spot.number),
+                len,
+                additive.map(|delta| (targets, delta && may_wait)),
+                std::slice::from_ref(image),
+            ),
+            TableUpdate::Patch { rows, images, .. } => (rows, len, None, images),
+            TableUpdate::All { rows, scanned, images, .. } => (rows, scanned, None, images),
+        };
+        if rows.is_empty() && scanned == len {
+            preview(state)?;
+            return Ok(true);
+        }
+        let marks = if self.transacting() || self.watched() {
+            self.claim(
+                state.catalog().table(name)?,
+                storage,
+                false,
+                (rows, scanned),
+                columns,
+                may_wait,
+            )?
+        } else {
+            None
+        };
+        preview(state)?;
+        let (table, storage) = if matches!(input, TableUpdate::Point { .. }) {
+            state.table_appending(name)?
+        } else {
+            state.table_mut(name)?
+        };
+        let mut added = &[][..];
+        match input {
+            TableUpdate::Point { spot, targets, values, image, .. } => {
+                if !storage.put_row(spot, targets, values, image)? {
+                    return Ok(false);
+                }
+            }
+            TableUpdate::Patch { targets, .. } => storage.patch_rows(rows, targets, images)?,
+            TableUpdate::All { kept, appended, .. } => {
+                storage.update_all(kept, workers)?;
+                added = appended;
+            }
+        }
+        let change = if scanned == len {
+            Mutation::Update { fields: table.columns(), images }
+        } else {
+            Mutation::Opaque
+        };
+        self.record_change(table.oid(), name, marks, rows, change);
+        if !added.is_empty() {
+            self.record_rows(table, name, || Cow::Borrowed(added));
+        }
+        Ok(true)
+    }
+
     fn record_rows<'a>(
         &self,
         meta: &brew_catalog::TableMeta,
@@ -194,12 +292,7 @@ impl<S: State, F> Coordinator<S, F> {
         Ok(PendingAppend { txn: self, name, input })
     }
 
-    /// The enclosing statement already arranged for a checkpoint.
-    pub fn opaque(&self, oid: i64) {
-        self.wrote(oid, |written, _| written.opaque());
-    }
-
-    pub fn record_change(
+    fn record_change(
         &self,
         oid: i64,
         name: &QualifiedName,
@@ -221,10 +314,9 @@ impl<S: State, F> Coordinator<S, F> {
         let mut journal = self.journal();
         let Some(journal) = journal.as_mut().filter(|j| j.logs()) else { return };
         let record = match change {
-            Mutation::Update { fields: Some(fields), images } => {
+            Mutation::Update { fields, images } => {
                 journal.encode_update(&name.schema, &name.table, fields, rows, images)
             }
-            Mutation::Update { fields: None, .. } => return,
             Mutation::Delete { .. } => journal.encode_delete(&name.schema, &name.table, rows),
             Mutation::Opaque => None,
         };

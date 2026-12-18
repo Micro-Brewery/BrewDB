@@ -392,3 +392,101 @@ fn a_write_by_key_inside_a_transaction_is_logged_and_read_back() {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[test]
+fn waiting_writers_recompute_updates_from_the_released_row() {
+    for (sql, plan) in [
+        ("UPDATE t SET n = n + ? WHERE id = 1", "DeltaOne t(id) SET n"),
+        ("UPDATE t SET n = n + ? WHERE id = 1 AND true", "PIPELINE"),
+        (
+            "INSERT INTO t VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET n = n + excluded.n",
+            "Upsert t(id)",
+        ),
+        (
+            "INSERT INTO t VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET n = n + excluded.n WHERE t.n > 0",
+            "PIPELINE",
+        ),
+    ] {
+        let db = Database::new();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        let probe = Arc::new(MemoryTableStorage::new(vec![brew::Field::new(
+            "x",
+            brew::LogicalType::Integer,
+        )]));
+        db.register_table_storage(QualifiedName::new("memory", "main", "probe"), probe.clone())
+            .unwrap();
+        let waiter = db.connect();
+        waiter.execute("SET lock_timeout = '10s'").unwrap();
+        let write = waiter.prepare(sql).unwrap();
+        assert_eq!(write.explain(), plan);
+        let read = "SELECT n FROM t WHERE id = 1";
+        for (release, expected) in [("ROLLBACK", 10), ("COMMIT", 40)] {
+            db.execute("BEGIN").unwrap();
+            db.execute("UPDATE t SET n = 40 WHERE id = 1").unwrap();
+            waiter.execute("BEGIN").unwrap();
+            let pins = Arc::strong_count(&probe);
+            thread::scope(|scope| {
+                let attempt = scope.spawn(|| write.execute(&[Value::Integer(2)]));
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Arc::strong_count(&probe) == pins
+                    && !attempt.is_finished()
+                    && Instant::now() < deadline
+                {
+                    thread::yield_now();
+                }
+                let pinned = Arc::strong_count(&probe) > pins && !attempt.is_finished();
+                db.execute(release).unwrap();
+                assert_eq!(attempt.join().unwrap().unwrap().changes(), Some(1));
+                assert!(pinned, "{sql} did not take its snapshot before {release}");
+            });
+            assert_eq!(waiter.value(read).unwrap(), Value::Integer(expected + 2), "{sql}");
+            waiter.execute("ROLLBACK").unwrap();
+            assert_eq!(db.value(read).unwrap(), Value::Integer(expected));
+        }
+        waiter.execute("BEGIN").unwrap();
+        assert_eq!(waiter.value(read).unwrap(), Value::Integer(40));
+        db.execute("UPDATE t SET n = 50 WHERE id = 1").unwrap();
+        let error = write.execute(&[Value::Integer(2)]).unwrap_err();
+        assert!(error.to_string().contains("Conflict on update!"), "{sql}: {error}");
+        waiter.execute("ROLLBACK").unwrap();
+        assert_eq!(db.value(read).unwrap(), Value::Integer(50));
+    }
+}
+
+#[test]
+fn a_conflict_does_not_repeat_an_evaluated_sequence() {
+    for sql in [
+        "UPDATE t SET n = nextval('s') WHERE id = 1",
+        "INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET n = excluded.n",
+        "INSERT INTO t VALUES (1, 20) ON CONFLICT (id) DO UPDATE SET n = nextval('s')",
+    ] {
+        let db = Database::new();
+        db.execute("CREATE SEQUENCE s START 100").unwrap();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n BIGINT DEFAULT nextval('s'))")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        let holder = db.connect();
+        holder.execute("BEGIN").unwrap();
+        holder.execute("UPDATE t SET n = 20 WHERE id = 1").unwrap();
+        db.execute("SET lock_timeout = '5s'").unwrap();
+        db.execute("BEGIN").unwrap();
+        // An eligible waiter could continue after the holder rolls back.
+        // The sequence has already advanced, so this one must fail instead.
+        let result = thread::scope(|scope| {
+            let (finished, release) = std::sync::mpsc::channel::<()>();
+            scope.spawn(move || {
+                let _ = release.recv_timeout(Duration::from_secs(1));
+                holder.execute("ROLLBACK").unwrap();
+            });
+            let result = db.execute(sql);
+            drop(finished);
+            result
+        });
+        let error = result.expect_err("a sequence effect precludes retry");
+        assert!(error.to_string().contains("Conflict on update!"), "{sql}: {error}");
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(db.value("SELECT nextval('s')").unwrap(), Value::BigInt(101), "{sql}");
+        assert_eq!(db.value("SELECT n FROM t").unwrap(), Value::BigInt(10));
+    }
+}

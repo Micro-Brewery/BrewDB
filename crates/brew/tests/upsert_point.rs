@@ -279,7 +279,7 @@ fn an_upsert_inside_a_transaction_does_what_the_plan_does() {
 
 /// What a transaction upserts commits beside rows another connection added in the meantime, and a
 /// key that connection added is the plan's to refuse at the commit.
-fn upserts_beside_others(db: &Database) {
+fn upserts_beside_others(db: &Database, plan: &str) {
     let other = db.connect();
     let read = |id: i64| {
         let sql = format!("SELECT name, n FROM t WHERE id = {id}");
@@ -287,7 +287,7 @@ fn upserts_beside_others(db: &Database) {
     };
     let upsert = db.prepare(ADD).expect("prepares");
     db.execute("BEGIN").expect("begins");
-    assert_eq!(upsert.explain(), "Upsert t(id)");
+    assert_eq!(upsert.explain(), plan);
     for id in [1, 2, 4000, 2] {
         upsert.execute(&row(id, Some("tx"), Some(5), None)).expect("upserts");
     }
@@ -317,7 +317,8 @@ fn upserts_beside_others(db: &Database) {
 #[test]
 fn an_upsert_inside_a_transaction_commits_beside_other_writes() {
     let pair = seeded();
-    upserts_beside_others(&pair.short);
+    upserts_beside_others(&pair.short, "Upsert t(id)");
+    upserts_beside_others(&pair.planned, "PIPELINE");
 }
 
 #[test]
@@ -328,7 +329,7 @@ fn an_upsert_inside_a_transaction_survives_a_crash() {
     db.execute(&format!("CREATE TABLE t ({COLUMNS})")).expect("creates");
     db.execute("INSERT INTO t SELECT i, 'v' || i, i, i / 2 FROM range(3000) r(i)").expect("loads");
     db.execute("CHECKPOINT").expect("checkpoints");
-    upserts_beside_others(&db);
+    upserts_beside_others(&db, "Upsert t(id)");
     let all = "SELECT * FROM t ORDER BY id";
     let before = rows(&db, all);
     std::mem::forget(db);
@@ -379,5 +380,35 @@ fn upserts_survive_a_crash() {
     drop(pair);
     for path in [short, planned] {
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn a_held_row_blocks_both_upsert_paths() {
+    for check in ["", ", CHECK (true)"] {
+        let db = Database::new();
+        db.execute(&format!("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER{check})")).unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        let other = db.connect();
+        db.execute("SET lock_timeout = '0'").unwrap();
+        other.execute("SET lock_timeout = '0'").unwrap();
+        let sql = "INSERT INTO t VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET v = excluded.v";
+        let upsert = db.prepare(sql).unwrap();
+        assert_eq!(upsert.explain(), if check.is_empty() { "Upsert t(id)" } else { "PIPELINE" });
+        other.execute("BEGIN").unwrap();
+        other.execute("UPDATE t SET v = 30 WHERE id = 1").unwrap();
+        let error = upsert.execute(&[Value::Integer(20)]).unwrap_err();
+        assert!(error.to_string().contains("Conflict on update!"), "{error}");
+        assert_eq!(
+            db.execute("INSERT OR IGNORE INTO t VALUES (1, 20)").unwrap().changes(),
+            Some(0)
+        );
+        other.execute("ROLLBACK").unwrap();
+        db.execute("BEGIN").unwrap();
+        upsert.execute(&[Value::Integer(20)]).unwrap();
+        let error = other.execute("UPDATE t SET v = 30 WHERE id = 1").unwrap_err();
+        assert!(error.to_string().contains("Conflict on update!"), "{error}");
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(rows(&db, "SELECT v FROM t"), vec![vec![Value::Integer(10)]]);
     }
 }

@@ -11,6 +11,13 @@ use crate::result::QueryResult;
 
 use crate::database::*;
 
+/// Compatibility only. Take the completed result so that the catalog and
+/// writer guards have both been released before a caller catches a panic.
+#[track_caller]
+fn require_catalog<T>(result: Result<T>) -> T {
+    result.unwrap_or_else(|error| panic!("{}", error.message()))
+}
+
 impl Database {
     /// The queries the compiled engine handed back to the vectorized engine, latest last, each as the
     /// refusal and then the statement.
@@ -54,7 +61,7 @@ impl Database {
         // because that is where they live. Handled here rather than a layer down for the plain
         // reason that a `Settings` cannot see a catalog and this can.
         if crate::settings::is_clustering(name) {
-            return Ok(self.shared.read().catalog.clustering());
+            return self.try_with_catalog(Catalog::clustering);
         }
         self.shared.entry_snapshot().value(name)
     }
@@ -108,8 +115,20 @@ impl Database {
     ///
     /// A closure rather than a returned reference, because the catalog is behind a lock and a
     /// reference out of it would outlive the guard. The lock is held for the call and no longer.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_with_catalog`] to handle this error.
     pub fn with_catalog<T>(&self, read: impl FnOnce(&Catalog) -> T) -> T {
-        read(&self.shared.read().catalog)
+        require_catalog(self.try_with_catalog(read))
+    }
+
+    /// Reads the catalog while holding the state guard.
+    ///
+    /// # Errors
+    /// If a load requires reopening the database, the closure is never called.
+    pub fn try_with_catalog<T>(&self, read: impl FnOnce(&Catalog) -> T) -> Result<T> {
+        let state = self.shared.checked_read()?;
+        Ok(read(&state.catalog))
     }
 }
 
@@ -121,8 +140,20 @@ impl Database {
     ///
     /// What the closure changed checkpoints when it returns, since there is no telling what it was.
     /// A checkpoint that fails is tried again by the next commit.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_with_catalog_mut`] to handle this error.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
+        require_catalog(self.try_with_catalog_mut(write))
+    }
+
+    /// Writes the catalog once, with the same deferred checkpoint errors as [`Self::with_catalog_mut`].
+    ///
+    /// # Errors
+    /// If a load requires reopening the database, the closure is never called.
+    pub fn try_with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> Result<T> {
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let written = {
             let mut state = self.shared.write();
@@ -131,7 +162,7 @@ impl Database {
             written
         };
         let _ = self.shared.settle(writing);
-        written
+        Ok(written)
     }
 }
 
@@ -150,6 +181,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let created = {
             let mut state = self.shared.write();
@@ -173,6 +205,7 @@ impl Database {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
         let writing = self.shared.writing();
+        self.shared.check_catalog_available()?;
         self.shared.conn.txn.unlogged();
         let dropped = {
             let mut state = self.shared.write();
@@ -214,7 +247,7 @@ impl Database {
     pub fn table_len(&self, name: &str) -> Result<usize> {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let storage = state.table_storage(&resolved)?;
         let count = storage
@@ -233,9 +266,22 @@ impl Database {
     /// Unqualified because that is what a person typing `.tables` wants to read and what they would
     /// then type into a query. Two tables of the same name in different schemas both appear, which
     /// is the same thing DuckDB's `.tables` does.
+    ///
+    /// # Panics
+    /// If a load requires reopening the database. Use [`Self::try_table_names`] to handle this error.
     #[must_use]
     pub fn table_names(&self) -> Vec<String> {
-        self.shared.read().catalog.tables().map(|table| table.name().table.clone()).collect()
+        require_catalog(self.try_table_names())
+    }
+
+    /// Lists table names in creation order.
+    ///
+    /// # Errors
+    /// If a load requires reopening the database.
+    pub fn try_table_names(&self) -> Result<Vec<String>> {
+        self.try_with_catalog(|catalog| {
+            catalog.tables().map(|table| table.name().table.clone()).collect()
+        })
     }
 }
 
@@ -254,7 +300,7 @@ impl Database {
     pub fn table_sql(&self, name: &str) -> Result<String> {
         let snapshot = self.shared.entry_snapshot();
         let parts: Vec<&str> = name.split('.').collect();
-        let state = self.shared.read();
+        let state = self.shared.checked_read()?;
         let resolved = state.catalog.resolve(snapshot.search(), &parts)?;
         let table = state.catalog.table(&resolved)?;
         let columns: Vec<String> = table

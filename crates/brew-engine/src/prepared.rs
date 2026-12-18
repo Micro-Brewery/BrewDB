@@ -2,18 +2,17 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use brew_catalog::{Catalog, QualifiedName, TableMeta};
+use brew_catalog::{Catalog, QualifiedName};
 use brew_common::{
     Cancel, DeclaredType, Error, Field, LogicalType, Memory, Origin, Result, Session, Value,
 };
 use brew_logical_planner::bind::{Kept, Parameters};
 use brew_logical_planner::direct::{Fill, Given, Shape, Short, numbered_one_to_n};
 use brew_parser::statement::{SqlStatement, StatementKind};
-use brew_physical_planner::direct_exec::{
-    self, DirectWriteEffect, DirectWriteEnv, DirectWriteOutcome,
-};
-use brew_storage::RowStorageMut;
+use brew_physical_planner::direct_exec::{self, DirectRead, DirectWriteEnv, DirectWriteOutcome};
+use brew_storage::Spot;
 use brew_storage::engine::TableStorage;
+use brew_txn::{ReadScope, ReadSetEntry, TableAppend, TableUpdate};
 use brew_vector::Chunk;
 
 use crate::connection::single;
@@ -109,8 +108,6 @@ struct EngineDirectWriteEnv<'a, 'q> {
     state: &'a mut DatabaseState,
     path: &'a brew_catalog::SearchPath,
     query_context: &'a QueryContext<'q>,
-    transacting: bool,
-    pending_claim: Option<brew_txn::Marks>,
 }
 
 impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
@@ -126,12 +123,32 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         self.state.table_storage(name)
     }
 
-    fn transacting(&self) -> bool {
-        self.transacting
+    fn insert_selected(&mut self, name: &QualifiedName, row: &[Value]) -> Result<()> {
+        self.query_context.cancel.check()?;
+        self.shared
+            .conn
+            .txn
+            .prepare_append(self.state, name, TableAppend::SelectedRow(row))?
+            .apply(self.state, self.shared.budget().pool.threads())
     }
 
-    fn journals(&self, name: &QualifiedName) -> bool {
-        self.shared.conn.txn.journals(name)
+    fn update(
+        &mut self,
+        name: &QualifiedName,
+        spot: Spot,
+        targets: &[usize],
+        values: &[Value],
+        image: &Chunk,
+        additive: Option<bool>,
+    ) -> Result<bool> {
+        self.shared.conn.txn.update(
+            self.state,
+            name,
+            TableUpdate::Point { spot, targets, values, image, additive },
+            !self.shared.config_snapshot().lock_timeout().is_zero(),
+            self.shared.budget().pool.threads(),
+            |_| self.query_context.cancel.check(),
+        )
     }
 
     fn delete(&mut self, name: &QualifiedName, row_number: u64) -> Result<()> {
@@ -177,76 +194,17 @@ impl DirectWriteEnv for EngineDirectWriteEnv<'_, '_> {
         crate::insert::InsertInput::Rows(rows).write(&mut env, false).map(|_| ())
     }
 
-    fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()> {
-        self.shared.conn.txn.refuse_row_keys_since(self.state, name, rows)
+    fn on_read(&mut self, read: DirectRead) {
+        self.query_context.reads().record(read_entry(read));
     }
+}
 
-    fn prepare_row_claim(
-        &mut self,
-        name: &QualifiedName,
-        row_number: u64,
-        table_rows: usize,
-        updated_columns: Option<(&[usize], bool)>,
-    ) -> bool {
-        let watched = self.transacting || self.shared.conn.txn.watched();
-        if !watched {
-            self.pending_claim = None;
-            return true;
+fn read_entry(read: DirectRead) -> ReadSetEntry {
+    match read {
+        DirectRead::Table(oid) => ReadSetEntry::table(oid),
+        DirectRead::Key { oid, fields, values } => {
+            ReadSetEntry { oid, scope: ReadScope::Key { fields, values } }
         }
-        let Ok((table, storage)) = self.state.table_and_storage(name) else {
-            return false;
-        };
-        // Only added to, which another writer adding to the row does not meet, unless waiting
-        // is off and every write of a row is to fail as the pin's does.
-        let wait = !self.shared.config_snapshot().lock_timeout().is_zero();
-        let columns = updated_columns.map(|(cols, all_additive)| {
-            let delta = all_additive && wait;
-            (cols, delta)
-        });
-        match self.shared.conn.txn.claim(
-            table,
-            storage,
-            false,
-            (&[row_number], table_rows),
-            columns,
-            wait,
-        ) {
-            Ok(marks) => {
-                self.pending_claim = marks;
-                true
-            }
-            Err(_) => false,
-        }
-    }
-
-    fn with_table_appending<T>(
-        &mut self,
-        name: &QualifiedName,
-        f: impl FnOnce(&TableMeta, &mut dyn RowStorageMut) -> Result<T>,
-    ) -> Result<T> {
-        let (meta, storage) = self.state.table_appending(name)?;
-        f(meta, storage)
-    }
-
-    fn on_read(&mut self, entry: brew_txn::ReadSetEntry) {
-        self.query_context.reads().record(entry);
-    }
-
-    fn on_write_effect(&mut self, effect: DirectWriteEffect) {
-        let txn = &self.shared.conn.txn;
-        let marks = self.pending_claim.take();
-        let DirectWriteEffect::UpdatedRow { table_oid, table_name, fields, row_number, image } =
-            effect;
-        txn.record_change(
-            table_oid,
-            &table_name,
-            marks,
-            &[row_number],
-            brew_txn::Mutation::Update {
-                fields: fields.as_deref(),
-                images: std::slice::from_ref(&image),
-            },
-        );
     }
 }
 
@@ -313,6 +271,9 @@ impl Shared {
         query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
         let state = self.read();
+        if let Err(error) = self.check_catalog_available() {
+            return Some(Err(error));
+        }
         let resolver: &DatabaseState = &state;
         let mut unanswered = false;
         let snapshot = self.config_snapshot();
@@ -326,7 +287,7 @@ impl Shared {
                 || snapshot.session.semantics().default_descending(),
             ) {
                 Some(Ok(outcome)) => {
-                    query_context.reads().record(outcome.read);
+                    query_context.reads().record(read_entry(outcome.read));
                     Ok(self.direct_result(
                         outcome.names,
                         outcome.types,
@@ -354,7 +315,7 @@ impl Shared {
         sql: &str,
         query_context: &QueryContext<'_>,
     ) -> Option<Result<QueryResult>> {
-        if matches!(shape, Shape::Write(write) if write.delete) {
+        if matches!(shape, Shape::Write(_) | Shape::Upsert(_)) {
             // Reacquire the state and resolve the key on every attempt. The
             // coordinator waits only for a holder named by a failed claim.
             return self
@@ -389,6 +350,9 @@ impl Shared {
         };
         let writing = (!transacting).then(|| self.writing());
         let mut state = self.write();
+        if let Err(error) = self.check_catalog_available() {
+            return Some(Err(error));
+        }
         if self.triggered() {
             return None;
         }
@@ -401,8 +365,6 @@ impl Shared {
                 shared: self,
                 state: &mut state,
                 query_context,
-                transacting,
-                pending_claim: None,
             };
             match direct_exec::run_write(&mut env, shape, given) {
                 Some(Ok(outcome)) => {
@@ -474,7 +436,7 @@ impl Shared {
             return None;
         }
         let snapshot = self.entry_snapshot();
-        let state = self.read();
+        let state = self.checked_read().ok()?;
         let resolver: &DatabaseState = &state;
         direct_exec::direct_plan(&state.catalog, snapshot.search(), &resolver, shape)
     }
@@ -486,6 +448,7 @@ impl Shared {
         stmts: &[Box<dyn SqlStatement>],
         names: &[String],
         session: &Session,
+        state: &DatabaseState,
     ) -> Option<Vec<LogicalType>> {
         let [stmt] = stmts else { return None };
         if !matches!(
@@ -498,21 +461,22 @@ impl Shared {
             return None;
         }
         direct_exec::result_types(names, |parameters| {
-            self.bind_sql_statement(stmt.as_ref(), &self.read(), parameters, session)
+            self.bind_sql_statement(stmt.as_ref(), state, parameters, session)
         })
     }
 
     /// What a description of a statement depends on: the catalog, the database settings and the
     /// session. Two equal stamps describe a statement the same way.
-    pub(crate) fn stamp(&self) -> (u64, u64, Session) {
-        let generation = self.read().catalog.generation();
-        (generation, self.revision(), self.session())
+    fn stamp(&self) -> Result<(u64, u64, Session)> {
+        let generation = self.checked_read()?.catalog.generation();
+        Ok((generation, self.revision(), self.session()))
     }
 }
 
 impl Prepared {
     /// Parses `sql` and reads the parameters out of it.
     pub(crate) fn new(shared: Shared, sql: &str, cancel: Cancel) -> Result<Self> {
+        shared.check_catalog_available()?;
         let session = shared.session();
         let statements = crate::query::parse_client_statements(&session, sql)?;
         let names = crate::query::statement_parameters(&statements);
@@ -588,7 +552,7 @@ impl Prepared {
     ///
     /// Anything binding the statement reports, such as a table or a column that is not there.
     pub fn describe(&self, declared: &[Option<LogicalType>]) -> Result<Description> {
-        let stamp = self.shared.stamp();
+        let stamp = self.shared.stamp()?;
         let mut kept = self.described.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(held) = kept.as_ref()
             && held.stamp == stamp
@@ -1030,6 +994,41 @@ mod tests {
         }
         let delete = db.prepare("DELETE FROM t WHERE id = ?").expect("prepares");
         assert!(delete.short.write.as_ref().is_some_and(|write| write.delete));
+    }
+
+    #[test]
+    fn direct_updates_report_the_conflict_without_fallback() {
+        let db = Database::new();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, 10)").unwrap();
+        db.execute("SET lock_timeout = '0'").unwrap();
+        let holder = db.connect();
+        holder.execute("BEGIN").unwrap();
+        holder.execute("UPDATE t SET v = 4 WHERE id = 1").unwrap();
+        for (sql, values) in [
+            ("UPDATE t SET v = 3 WHERE id = 1", &[][..]),
+            ("UPDATE t SET v = v + ? WHERE id = 1", &[Value::Integer(1)]),
+            ("INSERT OR REPLACE INTO t VALUES (1, 3)", &[]),
+            (
+                "INSERT INTO t VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET v = excluded.v",
+                &[Value::Integer(3)],
+            ),
+        ] {
+            let stmt = db.prepare(sql).unwrap();
+            let error = stmt
+                .shared
+                .run_direct_write(
+                    stmt.short.shape().unwrap(),
+                    Given::Positional(values),
+                    sql,
+                    &stmt.shared.default_query_context(sql),
+                )
+                .expect("must not decline a conflict")
+                .unwrap_err();
+            assert!(error.to_string().contains("Conflict on update!"), "{sql}: {error}");
+        }
+        holder.execute("ROLLBACK").unwrap();
+        assert_eq!(db.value("SELECT v FROM t").unwrap(), Value::Integer(10));
     }
 
     #[test]
