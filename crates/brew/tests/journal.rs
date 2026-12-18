@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use brew::{Config, Database};
 use brew_common::Value;
+use brew_storage::txn::log::Kind;
 
 fn path(tag: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("brew-journal-{tag}-{}.brew", std::process::id()));
@@ -40,8 +41,12 @@ fn segments(path: &Path) -> usize {
 /// the segment it is writing, with its own Checkpoint record in it, so a log that took no rows
 /// since still has a segment.
 fn inserts(path: &Path) -> usize {
+    records(path, Kind::Insert)
+}
+
+fn records(path: &Path, kind: Kind) -> usize {
     use brew_io::RealFilesystem;
-    use brew_storage::txn::log::{Kind, SegmentHeader, replay, segments};
+    use brew_storage::txn::log::{SegmentHeader, replay, segments};
 
     let fs = RealFilesystem::new();
     let dir = wal(path);
@@ -53,7 +58,7 @@ fn inserts(path: &Path) -> usize {
     read.blocks
         .iter()
         .flat_map(|block| &block.records)
-        .filter(|record| record.header.kind == Kind::Insert)
+        .filter(|record| record.header.kind == kind)
         .count()
 }
 
@@ -208,6 +213,76 @@ fn a_rolled_back_insert_is_not_replayed_and_a_committed_one_is() {
     );
     drop(db);
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_failed_delete_preview_leaves_no_claim_or_log_record() {
+    let path = path("delete-preview");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 400)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    db.execute("BEGIN").unwrap();
+    let error = db.execute("DELETE FROM t WHERE id = 4 RETURNING v::TINYINT").unwrap_err();
+    assert!(error.to_string().contains("out of range"), "{error}");
+    // A failed preview must leave the row unclaimed even before ROLLBACK.
+    let other = db.connect();
+    other.execute("SET lock_timeout = '0'").unwrap();
+    other.execute("BEGIN").unwrap();
+    assert_eq!(other.execute("DELETE FROM t WHERE id = 4").unwrap().changes(), Some(1));
+    other.execute("ROLLBACK").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(records(&path, Kind::Delete), 0);
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t"),
+        vec![vec![Value::Integer(4), Value::Integer(400)]]
+    );
+    drop((other, db));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
+}
+
+#[test]
+fn only_successful_nonempty_deletes_reach_the_log_once() {
+    let path = path("point-delete");
+    let db = open(&path);
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 400), (5, 50)").unwrap();
+    db.execute("CHECKPOINT").unwrap();
+    let point = db.prepare("DELETE FROM t WHERE id = ?").unwrap();
+    let scan = db.prepare("DELETE FROM t WHERE id = ? AND true").unwrap();
+    assert_eq!(point.explain(), "DeleteOne t(id)");
+    assert_eq!(scan.explain(), "PIPELINE");
+    for delete in [&point, &scan] {
+        assert_eq!(delete.execute(&[Value::Integer(9)]).unwrap().changes(), Some(0));
+        assert_eq!(records(&path, Kind::Delete), 0, "miss on {}", delete.explain());
+        db.execute("BEGIN").unwrap();
+        assert_eq!(delete.execute(&[Value::Integer(5)]).unwrap().changes(), Some(1));
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(records(&path, Kind::Delete), 0);
+    }
+    assert_eq!(db.execute("DELETE FROM t WHERE id = 1").unwrap().changes(), Some(1));
+    assert_eq!(records(&path, Kind::Delete), 1);
+    db.execute("BEGIN").unwrap();
+    assert_eq!(point.execute(&[Value::Integer(2)]).unwrap().changes(), Some(1));
+    assert_eq!(scan.execute(&[Value::Integer(3)]).unwrap().changes(), Some(1));
+    assert_eq!(records(&path, Kind::Delete), 1);
+    db.execute("COMMIT").unwrap();
+    assert_eq!(records(&path, Kind::Delete), 3);
+    drop((point, scan));
+    crash(db);
+
+    let db = open(&path);
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM t ORDER BY id"),
+        vec![
+            vec![Value::Integer(4), Value::Integer(400)],
+            vec![Value::Integer(5), Value::Integer(50)],
+        ]
+    );
+    drop(db);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(wal(&path));
 }
 
 #[test]

@@ -20,7 +20,7 @@ use crate::query_context::QueryContext;
 use crate::result::{Notice, QueryResult};
 use crate::state::DatabaseState;
 use crate::{foreign, upsert};
-use brew_txn::Mutation;
+use brew_txn::{Mutation, TableDelete};
 
 use crate::database::*;
 use crate::execution::{
@@ -1432,48 +1432,84 @@ impl Shared {
                         );
                         (count, changed)
                     }
-                    Write::Update | Write::Delete => {
+                    Write::Delete => {
                         let chunks = changes()?;
-                        let delete = insert.write == Write::Delete;
-                        let plain = state.catalog.table(&insert.name)?.foreign().is_empty();
-                        let txn = &self.conn.txn;
-                        let watched = txn.transacting() || txn.watched();
-                        let logs = txn.logs();
-                        let needed =
-                            wanted || checks.is_some() || !plain || (logs && !delete) || watched;
-                        let (meta, storage) = state.table_and_storage(&insert.name)?;
-                        let width = meta.columns().len();
-                        let rows = storage.rows().len();
-                        let whole = chunks.iter().map(Chunk::len).sum::<usize>() == rows;
-                        let taken = delete && state.takes_rows(&insert.name) && whole;
-                        let truncated = delete && whole && self.truncating(&insert.name);
-                        let removed = delete
-                            && !taken
-                            && whole
-                            && (truncated || !state.catalog.referenced(&insert.name));
-                        if !taken && chunks.first().is_some_and(|chunk| chunk.width() <= width) {
+                        let name = &insert.name;
+                        let (meta, storage) = state.table_and_storage(name)?;
+                        let whole =
+                            chunks.iter().map(Chunk::len).sum::<usize>() == storage.rows().len();
+                        let taken = whole && state.takes_rows(name);
+                        let truncated = whole && self.truncating(name);
+                        let removed = whole && (truncated || !state.catalog.referenced(name));
+                        if !taken
+                            && chunks
+                                .first()
+                                .is_some_and(|chunk| chunk.width() <= meta.columns().len())
+                        {
                             return Err(Error::internal(
                                 "a delete read only its condition and cannot keep the other rows",
                             ));
                         }
-                        let (kept, changed, count, flagged, scanned) =
-                            split(chunks, delete, needed, !taken && !removed)?;
-                        if let Some(checks) = checks.as_mut() {
-                            self.check(sql, &mut state, place, &insert.name, checks, &changed)?;
-                        }
-                        if !delete {
-                            foreign::missing(&state, &insert.name, &changed)?;
-                        }
+                        let (kept, mut changed, count, flagged, scanned) =
+                            split(chunks, true, wanted, !removed)?;
                         if !truncated {
-                            foreign::lost(&state, &insert.name, &kept)?;
+                            foreign::lost(&state, name, &kept)?;
                         }
+                        let input = if taken {
+                            TableDelete::Take(&flagged)
+                        } else if removed {
+                            TableDelete::Remove(&flagged)
+                        } else {
+                            TableDelete::Replace { rows: &flagged, scanned, kept }
+                        };
+                        projected = self.conn.txn.delete(
+                            &mut state,
+                            name,
+                            input,
+                            !self.config_snapshot().lock_timeout().is_zero(),
+                            workers,
+                            |state| {
+                                let Some(plan) = insert.returning.as_deref_mut() else {
+                                    return Ok(None);
+                                };
+                                let rows = if capture.is_some() {
+                                    changed.clone()
+                                } else {
+                                    std::mem::take(&mut changed)
+                                };
+                                self.project_returning(sql, state, place, name, rows, plan)
+                                    .map(Some)
+                            },
+                        )?;
+                        (count, changed)
+                    }
+                    Write::Update => {
+                        let chunks = changes()?;
                         let name = &insert.name;
+                        let (meta, _) = state.table_and_storage(name)?;
+                        if chunks.first().is_some_and(|chunk| chunk.width() <= meta.columns().len())
+                        {
+                            return Err(Error::internal(
+                                "an update cannot write an incomplete row",
+                            ));
+                        }
+                        let plain = meta.foreign().is_empty();
+                        let txn = &self.conn.txn;
+                        let watched = txn.transacting() || txn.watched();
+                        let needed = wanted || checks.is_some() || !plain || txn.logs() || watched;
+                        let (kept, changed, count, flagged, scanned) =
+                            split(chunks, false, needed, true)?;
+                        if let Some(checks) = checks.as_mut() {
+                            self.check(sql, &mut state, place, name, checks, &changed)?;
+                        }
+                        foreign::missing(&state, name, &changed)?;
+                        foreign::lost(&state, name, &kept)?;
                         let (table, storage) = state.table_and_storage(name)?;
                         let claim = if watched {
                             txn.claim(
                                 table,
                                 storage,
-                                delete,
+                                false,
                                 (&flagged, scanned),
                                 None,
                                 !self.config_snapshot().lock_timeout().is_zero(),
@@ -1482,23 +1518,13 @@ impl Shared {
                             None
                         };
                         let len = storage.rows().len();
-                        if capture.is_some() && !delete && scanned == len {
+                        if capture.is_some() && scanned == len {
                             before = numbered_rows(storage, &flagged)?;
                         }
                         let (table, storage) = state.table_mut(name)?;
-                        if taken {
-                            storage.take_rows(&flagged)?;
-                        } else if removed {
-                            storage.remove_rows(&flagged, workers)?;
-                        } else if delete {
-                            storage.replace_all(kept, workers)?;
-                        } else {
-                            storage.update_all(kept, workers)?;
-                        }
+                        storage.update_all(kept, workers)?;
                         let mutation = if scanned != len {
                             Mutation::Opaque
-                        } else if delete {
-                            Mutation::Delete { previous_len: len }
                         } else {
                             Mutation::Update { fields: Some(table.columns()), images: &changed }
                         };

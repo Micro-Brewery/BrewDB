@@ -840,6 +840,41 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    #[test]
+    fn a_failure_after_a_holder_releases_does_not_retry_the_statement() {
+        use std::cell::Cell;
+
+        let db = Database::new();
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+        db.execute("INSERT INTO t VALUES (1)").unwrap();
+        let holder = db.connect();
+        holder.execute("BEGIN").unwrap();
+        holder.execute("DELETE FROM t WHERE id = 1").unwrap();
+
+        let txn = &db.shared.conn.txn;
+        let attempts = Cell::new(0);
+        let timeout = Duration::from_secs(5);
+        let result = txn.run_statement(timeout, || {
+            txn.wait_for_holder(
+                || {
+                    // The deadline is set on the first conflict, after releasing the state.
+                    holder.execute("ROLLBACK").unwrap();
+                    timeout
+                },
+                || {
+                    attempts.set(attempts.get() + 1);
+                    let state = db.shared.read();
+                    let name = brew_catalog::QualifiedName::new("memory", "main", "t");
+                    let (table, storage) = state.table_and_storage(&name)?;
+                    txn.claim(table, storage, true, (&[0], 1), None, true)?;
+                    Err::<(), _>(brew_common::Error::internal("failed after claim"))
+                },
+            )
+        });
+        assert!(result.unwrap_err().to_string().contains("failed after claim"));
+        assert_eq!(attempts.get(), 2, "one conflict and one terminal failure");
+    }
+
     /// Autocommit inserts from several connections into one table all land, each commit putting
     /// its rows after the ones committed while it ran.
     #[test]

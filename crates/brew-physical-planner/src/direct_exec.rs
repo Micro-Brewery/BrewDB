@@ -1311,17 +1311,6 @@ pub enum DirectWriteEffect {
         /// Full post-update single-row chunk image.
         image: Chunk,
     },
-    /// An existing row at `row_number` was removed (direct `DELETE`).
-    DeletedRow {
-        /// Catalog table OID.
-        table_oid: i64,
-        /// Resolved table name.
-        table_name: QualifiedName,
-        /// Physical row number removed.
-        row_number: u64,
-        /// Table row count immediately before removal (for transaction rebase bookkeeping).
-        previous_table_len: usize,
-    },
 }
 
 /// Runtime hooks provided by the coordinating database engine (`brew-engine`) for [`run_write`].
@@ -1355,10 +1344,11 @@ pub trait DirectWriteEnv {
     /// Whether writes to `name` are staged into the write-ahead journal.
     fn journals(&self, name: &QualifiedName) -> bool;
 
-    /// Worker thread count used for parallel row removal on direct deletes.
-    fn workers(&self) -> usize {
-        1
-    }
+    /// Apply a located DELETE through the same transaction protocol as a scan.
+    ///
+    /// # Errors
+    /// Conflicts and storage errors belong to the caller, never to plan fallback.
+    fn delete(&mut self, name: &QualifiedName, row_number: u64) -> Result<()>;
 
     /// Populates omitted-column defaults (`fills`) into `rows` for table `name` (typically
     /// delegating to [`apply_fill_defaults`]).
@@ -1380,11 +1370,11 @@ pub trait DirectWriteEnv {
     fn refuse_row_keys_since(&self, name: &QualifiedName, rows: &[&[Value]]) -> Result<()>;
 
     /// Checks whether the row at `row_number` (out of `table_rows` rows in `name`) can be claimed
-    /// for an in-place update or delete without conflicting with concurrent transactions, staging
+    /// for an in-place update without conflicting with concurrent transactions, staging
     /// any resulting claim marks internally for commitment in [`Self::on_write_effect`].
     ///
     /// `updated_columns` is `Some((columns, all_additive))` for direct keyed `UPDATE`s and `None`
-    /// for `DELETE` or `UPSERT` conflict updates.
+    /// for `UPSERT` conflict updates.
     ///
     /// Returning `false` signals a conflict so [`run_write`] returns `None` and falls back to the
     /// general statement path (which handles wait-die lock waiting and conflict reporting).
@@ -1393,10 +1383,9 @@ pub trait DirectWriteEnv {
         name: &QualifiedName,
         row_number: u64,
         table_rows: usize,
-        delete: bool,
         updated_columns: Option<(&[usize], bool)>,
     ) -> bool {
-        let _ = (name, row_number, table_rows, delete, updated_columns);
+        let _ = (name, row_number, table_rows, updated_columns);
         true
     }
 
@@ -1428,7 +1417,7 @@ pub trait DirectWriteEnv {
 /// trigger absence before invoking this function.
 ///
 /// Returns `None` whenever the fast path declines (non-write shape, unresolved or ineligible
-/// target, coercion outside direct rules, concurrent claim conflict requiring wait-die, or storage
+/// target, coercion outside direct rules, update conflict requiring wait-die, or storage
 /// unable to apply an in-place update), leaving the statement to fall back cleanly to full
 /// bind/plan/execute.
 pub fn run_write<E: DirectWriteEnv>(
@@ -1438,7 +1427,7 @@ pub fn run_write<E: DirectWriteEnv>(
 ) -> Option<Result<DirectWriteOutcome>> {
     match shape {
         Shape::Insert(direct) => run_insert(env, direct, given),
-        Shape::Write(write) if write.delete => run_delete(env, write, given),
+        Shape::Write(write) if write.delete => run_delete(env, write, given).transpose(),
         Shape::Write(write) => run_update(env, write, given),
         Shape::Upsert(upsert) => run_upsert(env, upsert, given),
         Shape::Lookup(_) | Shape::Range(_) | Shape::Front(_) => None,
@@ -1641,7 +1630,7 @@ fn run_upsert<E: DirectWriteEnv>(
         let journal_fields = env.journals(&name).then(|| fields.to_vec());
         (sets, written, image, journal_fields)
     };
-    if !env.prepare_row_claim(&name, spot.number, table_rows, false, None) {
+    if !env.prepare_row_claim(&name, spot.number, table_rows, None) {
         return None;
     }
     let applied = match env
@@ -1690,7 +1679,7 @@ fn run_update<E: DirectWriteEnv>(
         return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
     };
     let all_additive = write.sets.iter().all(|(_, set)| matches!(set, Set::Add(..)));
-    if !env.prepare_row_claim(name, spot.number, table_rows, false, Some((sets, all_additive))) {
+    if !env.prepare_row_claim(name, spot.number, table_rows, Some((sets, all_additive))) {
         return None;
     }
     let (values, image, journal_fields) = {
@@ -1741,47 +1730,40 @@ fn run_update<E: DirectWriteEnv>(
     Some(Ok(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
 }
 
+// None means the key or storage cannot answer. Once a lookup answers, even
+// with a miss, only the transaction coordinator can authorize another attempt.
 fn run_delete<E: DirectWriteEnv>(
     env: &mut E,
     write: &PointWrite,
     given: Given<'_>,
-) -> Option<Result<DirectWriteOutcome>> {
-    let keys =
-        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()?;
-    let target = cached_point_write_target(env.catalog(), env.search_path(), write)?;
+) -> Result<Option<DirectWriteOutcome>> {
+    let Some(keys) =
+        write.lookup.equal.iter().map(|(_, item)| given.value(item)).collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    let Some(target) = cached_point_write_target(env.catalog(), env.search_path(), write) else {
+        return Ok(None);
+    };
     let name = &target.name;
     if env.catalog().referenced(name) {
-        return None;
+        return Ok(None);
     }
-    let (spotted, oid, len, read) = {
-        let table = env.catalog().table(name).ok()?;
-        let storage = env.table_storage(name).ok()?.row_storage()?;
-        if !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &keys) {
-            return None;
-        }
-        let spotted = execute_spot(storage, &target.key, &keys, &target.key).ok()??;
-        (spotted, table.oid(), storage.rows().len(), ReadSetEntry::key(table, &target.key, keys))
+    let table = env.catalog().table(name)?;
+    let Some(storage) = env.table_storage(name)?.row_storage() else { return Ok(None) };
+    if !keys_fit(table.columns(), |at| table.declared_type(at), &target.key, &keys) {
+        return Ok(None);
+    }
+    let Some(spotted) = execute_spot(storage, &target.key, &keys, &target.key)? else {
+        return Ok(None);
     };
+    let read = ReadSetEntry::key(table, &target.key, keys);
+    let mutated = spotted.is_some();
+    if let Some((spot, _)) = spotted {
+        env.delete(name, spot.number)?;
+    }
     env.on_read(read);
-    let Some((spot, _)) = spotted else {
-        return Some(Ok(DirectWriteOutcome::Changed { rows: 0, mutated: false }));
-    };
-    if !env.prepare_row_claim(name, spot.number, len, true, None) {
-        return None;
-    }
-    let workers = env.workers();
-    if let Err(err) =
-        env.with_table_appending(name, |_, storage| storage.remove_rows(&[spot.number], workers))
-    {
-        return Some(Err(err));
-    }
-    env.on_write_effect(DirectWriteEffect::DeletedRow {
-        table_oid: oid,
-        table_name: name.clone(),
-        row_number: spot.number,
-        previous_table_len: len,
-    });
-    Some(Ok(DirectWriteOutcome::Changed { rows: 1, mutated: true }))
+    Ok(Some(DirectWriteOutcome::Changed { rows: usize::from(mutated), mutated }))
 }
 
 #[cfg(test)]
@@ -1980,6 +1962,7 @@ mod tests {
         indexes: Vec<Vec<usize>>,
         stats: EmptyStats,
         allow_put_row: bool,
+        fail_spot: bool,
     }
 
     impl MockRowStorage {
@@ -1999,6 +1982,7 @@ mod tests {
                 indexes,
                 stats: EmptyStats,
                 allow_put_row: true,
+                fail_spot: false,
             }
         }
 
@@ -2158,6 +2142,9 @@ mod tests {
             values: &[Value],
             columns: &[usize],
         ) -> Result<Option<Option<(Spot, Chunk)>>> {
+            if self.fail_spot {
+                return Err(Error::internal("failed spot"));
+            }
             if !self.finds_by(key) {
                 return Ok(None);
             }
@@ -2487,6 +2474,13 @@ mod tests {
             })
         }
 
+        fn delete(&mut self, name: &QualifiedName, row_number: u64) -> Result<()> {
+            if !self.allow_claim {
+                return Err(Error::transaction("delete conflict"));
+            }
+            self.with_table_appending(name, |_, storage| storage.remove_rows(&[row_number], 1))
+        }
+
         fn catalog(&self) -> &Catalog {
             &self.catalog
         }
@@ -2535,7 +2529,6 @@ mod tests {
             _name: &QualifiedName,
             _row_number: u64,
             _table_rows: usize,
-            _delete: bool,
             updated_columns: Option<(&[usize], bool)>,
         ) -> bool {
             self.last_claim_delta = updated_columns.map(|(_, delta)| delta);
@@ -3247,15 +3240,29 @@ mod tests {
             Some("DeleteOne items(id)")
         );
         let del_vals = [Value::BigInt(2)];
-        let outcome = run_write(&mut env, Shape::Write(&delete), Given::Positional(&del_vals))
-            .expect("taken")
-            .expect("ok");
+        let delete =
+            |env: &mut MockEnv| run_write(env, Shape::Write(&delete), Given::Positional(&del_vals));
+        let reads = env.reads.len();
+        let effects = env.effects.len();
+        env.tables.get_mut(&oid).unwrap().fail_spot = true;
+        let error = delete(&mut env).expect("lookup errors are terminal").unwrap_err();
+        assert!(error.to_string().contains("failed spot"));
+        env.tables.get_mut(&oid).unwrap().fail_spot = false;
+        env.allow_claim = false;
+        let error = delete(&mut env).expect("conflicts reach the coordinator").unwrap_err();
+        assert!(error.to_string().contains("delete conflict"));
+        assert_eq!(env.tables[&oid].rows.len(), 2);
+        assert_eq!(env.reads.len(), reads);
+        env.allow_claim = true;
+        let outcome = delete(&mut env).unwrap().unwrap();
         assert!(matches!(outcome, DirectWriteOutcome::Changed { rows: 1, mutated: true }));
+        let miss = delete(&mut env).unwrap().unwrap();
+        assert!(matches!(miss, DirectWriteOutcome::Changed { rows: 0, mutated: false }));
         assert_eq!(env.tables[&oid].rows.len(), 1);
-        assert!(matches!(
-            env.effects.last(),
-            Some(DirectWriteEffect::DeletedRow { row_number: 1, previous_table_len: 2, .. })
-        ));
+        env.tables.get_mut(&oid).unwrap().guards.clear();
+        assert!(delete(&mut env).is_none(), "unsupported lookup goes to the plan");
+        assert_eq!(env.reads.len(), reads + 2);
+        assert_eq!(env.effects.len(), effects, "the engine already recorded the delete");
     }
 
     #[test]

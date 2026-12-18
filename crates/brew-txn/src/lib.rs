@@ -46,7 +46,7 @@ mod snapshot;
 mod writes;
 
 pub use coordinator::{Access, Coordinator, Manager};
-pub use mutation::{Mutation, PendingAppend, TableAppend};
+pub use mutation::{Mutation, PendingAppend, TableAppend, TableDelete};
 pub use registry::Marks;
 pub use serial::{ReadScope, ReadSet, ReadSetEntry, ReadStep};
 
