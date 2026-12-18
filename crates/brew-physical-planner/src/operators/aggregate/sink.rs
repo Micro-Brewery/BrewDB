@@ -879,6 +879,7 @@ impl Put for Vec<EncodedCountRun<()>> {
 struct Tucking<'a> {
     tucked: &'a mut [EncodedCountRun<Tucked>],
     wide: &'a mut [EncodedCountRun<i64>],
+    wrote_wide: bool,
     code_bits: u32,
     /// The first second key that does not fit above the code, zero when none does.
     limit: u64,
@@ -897,6 +898,7 @@ impl Put for Tucking<'_> {
                 self.code_bits,
             );
         } else {
+            self.wrote_wide = true;
             self.wide[partition].scatter(record, valid, weight, self.code_bits);
         }
     }
@@ -2514,12 +2516,17 @@ impl<'a> AggregateSink<'a> {
                 let mut tucking = Tucking {
                     tucked: into,
                     wide,
+                    wrote_wide: false,
                     code_bits: tucked.code_bits,
                     limit: tuck_limit(tucked.code_bits),
                 };
                 self.scatter_encoded_count(rows, state, &mut tucking)?;
-                into.iter_mut().try_for_each(EncodedCountRun::charge)?;
-                wide.iter_mut().try_for_each(EncodedCountRun::charge)?;
+                tucking.tucked.iter_mut().try_for_each(EncodedCountRun::charge)?;
+                // Earlier chunks already paid for their wide runs. Only a write
+                // during this scatter can change their retained capacity.
+                if tucking.wrote_wide {
+                    tucking.wide.iter_mut().try_for_each(EncodedCountRun::charge)?;
+                }
             }
             _ => return Err(Error::internal("an encoded count exchange changed key width")),
         }
@@ -11010,6 +11017,34 @@ mod tests {
             Vector::stable_dictionary(codes, dictionary).unwrap(),
         ])
         .unwrap()
+    }
+
+    #[test]
+    fn encoded_exchange_charges_the_first_wide_record_after_a_tucked_chunk() {
+        let plan = encoded_plan();
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let (sink, out) = encoded_sink(&plan, &memory);
+        let dictionary = Arc::new(
+            Vector::from_values(LogicalType::Varchar, &[Value::Varchar("hot".into())]).unwrap(),
+        );
+        let chunk = |minute| {
+            Chunk::new(vec![
+                Vector::constant(LogicalType::BigInt, Value::BigInt(7), 1),
+                Vector::constant(LogicalType::BigInt, Value::BigInt(minute), 1),
+                Vector::stable_dictionary(vec![0], Arc::clone(&dictionary)).unwrap(),
+            ])
+            .unwrap()
+        };
+        let mut local = sink.local();
+        sink.sink(&chunk(1), &mut local).unwrap();
+        memory.set_limit(Some(memory.used()));
+        sink.sink(&chunk(1), &mut local).unwrap();
+        let error = sink.sink(&chunk(-1), &mut local).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        sink.abort(&error);
+        drop(local);
+        assert!(out.is_empty().unwrap());
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
