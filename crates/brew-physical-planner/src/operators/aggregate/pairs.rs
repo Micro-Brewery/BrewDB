@@ -227,16 +227,23 @@ impl Run {
             self.turn()?;
         }
         if !valid || !self.validity.is_empty() {
-            if self.validity.is_empty() {
-                // Materialize earlier valid bits only on the first null.
-                let previous = self.len();
-                self.validity = buffer::with_capacity((previous + 1).max(8), &mut self.held)?;
-                self.validity.resize(previous, true);
-            }
-            buffer::push(&mut self.validity, valid, &mut self.held)?;
+            self.push_validity(valid)?;
         }
         self.tail.push(row);
         Ok(())
+    }
+
+    // Keep fallible validity growth out of the scatter loop for runs without nulls.
+    // Compaction can change the number of preceding rows, so do this after turn.
+    #[inline(never)]
+    fn push_validity(&mut self, valid: bool) -> Result<()> {
+        if self.validity.is_empty() {
+            // Materialize earlier valid bits only on the first null.
+            let previous = self.len();
+            self.validity = buffer::with_capacity((previous + 1).max(8), &mut self.held)?;
+            self.validity.resize(previous, true);
+        }
+        buffer::push(&mut self.validity, valid, &mut self.held)
     }
 
     /// Grow the first chunk geometrically, then use fixed-size chunks.
@@ -888,6 +895,42 @@ mod tests {
             drop(run);
             assert_eq!(memory.used(), 0);
         }
+    }
+
+    #[test]
+    fn first_null_after_compaction_tracks_only_survivors_and_growth_is_fallible() {
+        let memory = brew_common::memory::MemoryControl::new(None, None);
+        let mut run = Run::new(&memory);
+        let row = |user| Record { group: 0, user };
+        for i in 0..COMPACT_FROM {
+            run.push(row((i % 2) as i64), true).unwrap();
+        }
+        assert!(run.validity.is_empty());
+        // The first null turns the full tail and compacts before materializing validity.
+        run.push(row(0), false).unwrap();
+        assert_eq!(run.validity, [true, true, false]);
+        for user in 2..7 {
+            run.push(row(user), true).unwrap();
+        }
+        let held = memory.used();
+        assert_eq!(held, run.footprint() as u64);
+        memory.forget_peak();
+        // The tail has room, but replacing eight validity bytes temporarily needs sixteen more.
+        memory.set_limit(Some(held + 15));
+        let err = run.push(row(7), true).unwrap_err();
+        assert_eq!(err.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(run.len(), 8);
+        assert_eq!(run.validity, [true, true, false, true, true, true, true, true]);
+        assert_eq!(memory.used(), held);
+
+        memory.set_limit(Some(held + 16));
+        run.push(row(7), true).unwrap();
+        assert_eq!(memory.peak(), held + 16);
+        assert_eq!(memory.used(), held + 8);
+        assert_eq!(run.validity.len(), run.len());
+        assert!(run.valid_at(8));
+        drop(run);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
