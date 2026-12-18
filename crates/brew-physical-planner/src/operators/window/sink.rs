@@ -37,8 +37,8 @@ use std::cmp::Ordering;
 use std::sync::Mutex;
 
 use brew_common::{
-    Error, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation, Result, Session,
-    SqlState, TieOrder, Value,
+    ALLOCATION, Cancel, Error, FrameOffsets, FunctionRules, LogicalType, Memory, Reservation,
+    Result, Session, SqlState, TieOrder, Value,
 };
 use brew_expr::function::{BoundFunction, WindowPosition};
 use brew_functions::aggregate::Accumulator;
@@ -52,12 +52,12 @@ use brew_logical_planner::{
 };
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
-use brew_vector::{Chunk, VECTOR_SIZE, Vector};
+use brew_vector::{Builder, Chunk, VECTOR_SIZE, Vector};
 
 use crate::operators::Buffered;
 use crate::operators::common::order::{Arrival, Place, compare};
-use crate::operators::common::rows;
 use crate::operators::common::ties::{self, Leading};
+use crate::operators::common::{reserved_vec, rows};
 use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 
 /// What a call reads to answer, which is five entirely different things.
@@ -274,14 +274,19 @@ pub(crate) struct WindowSink {
     /// The input's types followed by one per call, which are the output's.
     types: Vec<LogicalType>,
     memory: Memory,
-    rows: Mutex<Vec<Windowed>>,
-    /// The chunks the rows came in, which [`Source`] points into.
-    chunks: Mutex<Vec<Chunk>>,
-    /// What the gathered rows are charged, given back once the output chunks are charged instead.
-    charged: Mutex<Vec<Reservation>>,
-    /// What the output chunks are charged, held for as long as they are readable.
-    held: Mutex<Reservation>,
+    cancel: Cancel,
+    input: Mutex<Result<WindowInput>>,
     out: Buffered,
+}
+
+/// Keep the input chunk charges separate. Only the chunks survive the
+/// conversion from sorted rows to source positions.
+#[derive(Debug, Default)]
+struct WindowInput {
+    rows: Vec<Windowed>,
+    chunks: Vec<Chunk>,
+    row_charges: Vec<Reservation>,
+    chunk_charges: Vec<Reservation>,
 }
 
 /// What one instance of a window gathers before it combines.
@@ -290,7 +295,8 @@ pub(crate) struct Gathered {
     rows: Vec<Windowed>,
     chunks: Vec<Chunk>,
     scratch: ExpressionState,
-    charged: Reservation,
+    row_charge: Reservation,
+    chunk_charge: Reservation,
     place: Place,
 }
 
@@ -318,6 +324,7 @@ impl WindowSink {
         input: &BoundSchema,
         written: &crate::Window,
         memory: &Memory,
+        cancel: &Cancel,
         measured: FrameOffsets,
     ) -> Result<(Self, Buffered)> {
         let (scalars, expressions, frame) = written.effective_expressions()?;
@@ -444,10 +451,8 @@ impl WindowSink {
             measured,
             types,
             memory: memory.clone(),
-            rows: Mutex::new(Vec::new()),
-            chunks: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
-            held: Mutex::new(memory.reservation()),
+            cancel: cancel.clone(),
+            input: Mutex::new(Ok(WindowInput::default())),
             out: out.clone(),
         };
         Ok((window, out))
@@ -529,6 +534,20 @@ fn moved(
     }))
 }
 
+/// Keep the first worker's reservation with the combined row allocation.
+fn reserve_rows(
+    rows: &mut Vec<Windowed>,
+    additional: usize,
+    charge: &mut Reservation,
+) -> Result<()> {
+    let end = rows.len() + additional;
+    if end > rows.capacity() {
+        let capacity = end.max(rows.capacity().saturating_mul(2));
+        reserved_vec::set_capacity(rows, capacity, charge)?;
+    }
+    Ok(())
+}
+
 impl Sink for WindowSink {
     type Local = Gathered;
 
@@ -537,7 +556,8 @@ impl Sink for WindowSink {
             rows: Vec::new(),
             chunks: Vec::new(),
             scratch: self.values.scratch(),
-            charged: self.memory.reservation(),
+            row_charge: self.memory.reservation(),
+            chunk_charge: self.memory.reservation(),
             place: Place::default(),
         }
     }
@@ -554,42 +574,83 @@ impl Sink for WindowSink {
     fn sink(&self, chunk: &Chunk, local: &mut Gathered) -> Result<Progress> {
         let mut gathered = Vec::new();
         self.values.evaluate(chunk, &mut local.scratch, &mut gathered)?;
-        let per_row = size_of::<Windowed>() * chunk.len();
-        let mut taken = u64::try_from(chunk.footprint() + per_row).unwrap_or(u64::MAX);
+        if chunk.is_empty() {
+            return Ok(Progress::More);
+        }
         let from = u32::try_from(local.chunks.len())
             .map_err(|_| Error::internal("a window gathering more chunks than a u32 counts"))?;
-        // The keys are still a row at a time: the same trade the sort makes and for now the same
-        // reason. Keys held as one comparable byte string a row is what would make the second pass
-        // cheap, and that does not exist yet. The rest of the row stays in its chunk.
+        reserve_rows(&mut local.rows, chunk.len(), &mut local.row_charge)?;
+        // Windowed already includes the Vec header. Charge just its backing
+        // allocation and the payloads owned by the gathered values.
+        let slots = (gathered.len() * size_of::<Value>()) as u64;
+        if slots != 0 {
+            local.row_charge.grow((slots + ALLOCATION) * chunk.len() as u64)?;
+        }
+        let mut payload = 0;
         for row in 0..chunk.len() {
-            let held: Vec<Value> =
-                gathered.iter().map(|column| column.try_value_at(row)).collect::<Result<_>>()?;
-            taken += rows::footprint(&held);
+            let mut held = Vec::with_capacity(gathered.len());
+            for column in &gathered {
+                let value = column.try_value_at(row)?;
+                payload += rows::owned(&value);
+                held.push(value);
+            }
+            payload += reserved_vec::bytes(&held) - slots;
             let at = u32::try_from(row)
                 .map_err(|_| Error::internal("a chunk longer than a u32 counts"))?;
             local.rows.push((held, Source { chunk: from, row: at }, local.place.of(row)));
         }
-        local.chunks.push(chunk.clone());
+        if payload != 0 {
+            local.row_charge.grow(payload)?;
+        }
+        let kept = chunk.clone();
+        local.chunk_charge.grow(kept.footprint() as u64)?;
+        local.chunks.push(kept);
         local.place.past(chunk.len());
-        local.charged.grow(taken)?;
         Ok(Progress::More)
     }
 
-    fn combine(&self, local: Gathered) -> Result<()> {
-        let mut rows = self.rows.lock().map_err(poisoned)?;
-        let mut chunks = self.chunks.lock().map_err(poisoned)?;
-        let past = u32::try_from(chunks.len())
-            .map_err(|_| Error::internal("a window gathering more chunks than a u32 counts"))?;
-        rows.extend(local.rows.into_iter().map(|(held, source, arrival)| {
-            (held, Source { chunk: source.chunk + past, row: source.row }, arrival)
-        }));
-        chunks.extend(local.chunks);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
+    fn combine(&self, mut local: Gathered) -> Result<()> {
+        let mut state = self.input.lock().map_err(poisoned)?;
+        let input = state.as_mut().map_err(|error| error.clone())?;
+        if local.rows.is_empty() {
+            return Ok(());
+        }
+        if input.rows.is_empty() {
+            input.rows = local.rows;
+            input.chunks = local.chunks;
+        } else {
+            let past = u32::try_from(input.chunks.len())
+                .map_err(|_| Error::internal("a window gathering more chunks than a u32 counts"))?;
+            reserve_rows(&mut input.rows, local.rows.len(), &mut input.row_charges[0])?;
+            let slots = reserved_vec::bytes(&local.rows);
+            input.rows.extend(local.rows.into_iter().map(|(held, source, arrival)| {
+                (held, Source { chunk: source.chunk + past, row: source.row }, arrival)
+            }));
+            local.row_charge.shrink(slots);
+            input.chunks.extend(local.chunks);
+        }
+        input.row_charges.push(local.row_charge);
+        input.chunk_charges.push(local.chunk_charge);
         Ok(())
     }
 
+    fn abort(&self, error: &Error) {
+        if let Ok(mut input) = self.input.lock()
+            && input.is_ok()
+        {
+            *input = Err(error.clone());
+        }
+    }
+
     fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        let mut gathered = std::mem::take(&mut *self.rows.lock().map_err(poisoned)?);
+        let WindowInput { rows: mut gathered, chunks, mut row_charges, chunk_charges } = {
+            let mut input = self.input.lock().map_err(poisoned)?;
+            std::mem::take(input.as_mut().map_err(|error| error.clone())?)
+        };
+        self.cancel.check()?;
+        if gathered.is_empty() {
+            return Ok(());
+        }
         let keys = self.sorting.len();
         let mut failure: Option<Error> = None;
         gathered.sort_by(|left, right| {
@@ -603,33 +664,109 @@ impl Sink for WindowSink {
             return Err(error);
         }
         if self.ties == TieOrder::Postgres && keys > 0 {
-            gathered = self.tied(gathered)?;
+            gathered = self.tied(gathered, &mut row_charges[0])?;
         }
 
-        let mut answers: Vec<Vec<Value>> =
-            self.calls.iter().map(|_| Vec::with_capacity(gathered.len())).collect();
+        self.cancel.check()?;
+        let mut scratch = self.memory.reservation();
+        let mut answers = Answers {
+            columns: reserved_vec::with_capacity(self.calls.len(), &mut scratch)?,
+            batches: reserved_vec::with_capacity(
+                gathered.len().div_ceil(VECTOR_SIZE),
+                &mut scratch,
+            )?,
+            held: self.memory.reservation(),
+        };
         let mut start = 0;
         while start < gathered.len() {
             let mut end = start + 1;
             while end < gathered.len() && self.same_partition(&gathered[start], &gathered[end])? {
+                if end.is_multiple_of(VECTOR_SIZE) {
+                    self.cancel.check()?;
+                }
                 end += 1;
             }
             self.over(&gathered[start..end], &mut answers)?;
             start = end;
         }
+        if !answers.columns.is_empty() {
+            answers.flush(self.types.len())?;
+        }
 
-        // Every row is answered, so the keys are done with and go before the output is built rather
-        // than being held alongside it.
-        let sources: Vec<Source> = gathered.iter().map(|row| row.1).collect();
+        let Answers { columns, batches, mut held } = answers;
+        let slots = reserved_vec::bytes(&columns);
+        drop(columns);
+        scratch.shrink(slots);
+        // A compact permutation lets us free keys and arguments before
+        // copying any input columns. Keep the original chunks until then.
+        let mut sources = reserved_vec::with_capacity(gathered.len(), &mut scratch)?;
+        sources.extend(gathered.iter().map(|row| row.1));
         drop(gathered);
-        let chunks = std::mem::take(&mut *self.chunks.lock().map_err(poisoned)?);
-        let mut held = self.held.lock().map_err(poisoned)?;
-        let built = self.built(&chunks, &sources, &answers, &mut held)?;
+        drop(row_charges);
+        let built = self.built(&chunks, &sources, batches, &mut held)?;
         drop(chunks);
-        self.out.fill(built)?;
-        // The gathered rows are gone and the chunks are charged instead, so what the instances took
-        // is given back here and not before.
-        self.charged.lock().map_err(poisoned)?.clear();
+        drop(chunk_charges);
+        self.cancel.check()?;
+        self.out.charge(vec![held])?;
+        self.out.fill(built)
+    }
+}
+
+/// One output column under construction. Flat payloads move from Builder
+/// into the vector. Only the builder's null bits and nested values expire.
+struct WindowColumn {
+    builder: Builder,
+    nullable: bool,
+    charged: u64,
+}
+
+impl WindowColumn {
+    fn new(ty: LogicalType) -> Self {
+        Self { builder: Builder::new(ty, 0), nullable: false, charged: 0 }
+    }
+
+    fn push(&mut self, value: &Value, held: &mut Reservation) -> Result<()> {
+        let before = held.bytes();
+        self.builder.push_reserved(value, held)?;
+        self.charged += held.bytes() - before;
+        self.nullable |= value.is_null();
+        Ok(())
+    }
+
+    /// The enclosing vector of columns already paid for the Vector header.
+    fn finish(mut self, held: &mut Reservation) -> Result<Vector> {
+        if self.nullable {
+            let mask = (self.builder.len().div_ceil(64) * size_of::<u64>()) as u64;
+            held.grow(mask)?;
+            self.charged += mask;
+        }
+        let vector = self.builder.finish()?;
+        drop(self.builder);
+        let payload = (vector.footprint() - size_of::<Vector>()) as u64;
+        if self.charged > payload {
+            held.shrink(self.charged - payload);
+        } else if self.charged < payload {
+            held.grow(payload - self.charged)?;
+        }
+        Ok(vector)
+    }
+}
+
+/// Batch boundaries and SQL partitions are independent. Only the unfinished
+/// batch needs builders. Completed vectors will move into the output chunks.
+struct Answers {
+    columns: Vec<WindowColumn>,
+    batches: Vec<Vec<Vector>>,
+    held: Reservation,
+}
+
+impl Answers {
+    fn flush(&mut self, width: usize) -> Result<()> {
+        let mut batch = reserved_vec::with_capacity(width, &mut self.held)?;
+        for column in self.columns.drain(..) {
+            batch.push(column.finish(&mut self.held)?);
+        }
+        self.batches.push(batch);
         Ok(())
     }
 }
@@ -641,7 +778,7 @@ impl WindowSink {
     /// # Errors
     ///
     /// If two keys cannot be compared.
-    fn tied(&self, gathered: Vec<Windowed>) -> Result<Vec<Windowed>> {
+    fn tied(&self, gathered: Vec<Windowed>, held: &mut Reservation) -> Result<Vec<Windowed>> {
         let keys = self.sorting.len();
         let mut failure = None;
         let groups = ties::groups(&gathered, |left, right| {
@@ -661,67 +798,81 @@ impl WindowSink {
         let Some(arranged) = ties::arrangement(&groups, &arrivals, first.as_ref()) else {
             return Ok(gathered);
         };
+        let old = reserved_vec::bytes(&gathered);
+        let mut sorted = reserved_vec::with_capacity(gathered.len(), held)?;
         let mut rows: Vec<Option<Windowed>> = gathered.into_iter().map(Some).collect();
-        arranged
-            .into_iter()
-            .map(|at| {
-                rows.get_mut(at)
-                    .and_then(Option::take)
-                    .ok_or_else(|| Error::internal("a window row arranged twice"))
-            })
-            .collect()
+        for at in arranged {
+            let row = rows
+                .get_mut(at)
+                .and_then(Option::take)
+                .ok_or_else(|| Error::internal("a window row arranged twice"))?;
+            sorted.push(row);
+        }
+        drop(rows);
+        held.shrink(old);
+        Ok(sorted)
     }
 
-    /// The output in chunks, in the order the rows were sorted into: each input column read back
-    /// out of the chunk the row came in, then one column per call.
-    ///
-    /// Built a chunk at a time, so the values read out of the input only ever exist for one chunk's
-    /// worth of rows.
+    /// Fill the remaining slots of each batch with the original columns.
+    /// Rotate only vector headers to put the input before the answers.
     fn built(
         &self,
         chunks: &[Chunk],
         sources: &[Source],
-        answers: &[Vec<Value>],
+        batches: Vec<Vec<Vector>>,
         held: &mut Reservation,
     ) -> Result<Vec<Chunk>> {
         let width = self.types.len() - self.calls.len();
-        let mut built = Vec::with_capacity(sources.len().div_ceil(VECTOR_SIZE));
-        let mut from = 0;
-        while from < sources.len() {
-            let to = (from + VECTOR_SIZE).min(sources.len());
-            let mut columns = Vec::with_capacity(self.types.len());
-            for column in 0..width {
-                let values: Vec<Value> = sources[from..to]
-                    .iter()
-                    .map(|source| {
-                        chunks[source.chunk as usize].try_value_at(source.row as usize, column)
-                    })
-                    .collect::<Result<_>>()?;
-                columns.push(Vector::from_values(self.types[column].clone(), &values)?);
-            }
-            for (which, answered) in answers.iter().enumerate() {
-                let ty = self.types[width + which].clone();
-                columns.push(Vector::from_values(ty, &answered[from..to])?);
-            }
-            let chunk = Chunk::with_rows(columns, to - from)?;
-            held.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
-            built.push(chunk);
-            from = to;
+        if batches.len() != sources.len().div_ceil(VECTOR_SIZE) {
+            return Err(Error::internal("window answers do not match input batches"));
         }
+        let mut built = reserved_vec::with_capacity(batches.len(), held)?;
+        for (batch, mut columns) in sources.chunks(VECTOR_SIZE).zip(batches) {
+            self.cancel.check()?;
+            for column in 0..width {
+                let mut builder = WindowColumn::new(self.types[column].clone());
+                for source in batch {
+                    let value =
+                        chunks[source.chunk as usize].try_value_at(source.row as usize, column)?;
+                    builder.push(&value, held)?;
+                }
+                columns.push(builder.finish(held)?);
+            }
+            columns.rotate_right(width);
+            built.push(Chunk::with_rows(columns, batch.len())?);
+        }
+        debug_assert_eq!(
+            held.bytes(),
+            built.iter().map(|chunk| chunk.footprint() as u64).sum::<u64>()
+        );
         Ok(built)
     }
 
     /// Answers every row of one partition, appending each call's answers to its own column of
     /// `answers`.
-    fn over(&self, rows: &[Windowed], answers: &mut [Vec<Value>]) -> Result<()> {
-        let peers = self.peer_groups(rows)?;
+    fn over(&self, rows: &[Windowed], answers: &mut Answers) -> Result<()> {
+        let mut scratch = self.memory.reservation();
+        let peers = self.peer_groups(rows, &mut scratch)?;
         // `fill` is answered for the whole partition in one go rather than a row at a time, because
         // every gap in it is read from the nearest value on either side and looking for those per
         // row would walk the partition again for each one.
         let filled: Vec<Option<Vec<Value>>> = self
             .calls
             .iter()
-            .map(|call| (call.reads == Reads::Filled).then(|| self.filling(call, rows)).transpose())
+            .map(|call| {
+                if call.reads != Reads::Filled {
+                    return Ok(None);
+                }
+                let slots = (rows.len() * size_of::<Value>()) as u64;
+                scratch.grow(slots)?;
+                let values = self.filling(call, rows)?;
+                let extra = reserved_vec::bytes(&values) - slots
+                    + values.iter().map(rows::owned).sum::<u64>();
+                if extra != 0 {
+                    scratch.grow(extra)?;
+                }
+                Ok(Some(values))
+            })
             .collect::<Result<_>>()?;
         // An aggregate over a frame that starts at the partition's start and leaves nothing out
         // grows from one row to the next, so it keeps one accumulator for the partition and feeds
@@ -737,23 +888,33 @@ impl WindowSink {
             })
             .collect::<Result<_>>()?;
         for at in 0..rows.len() {
+            if answers.columns.is_empty() {
+                self.cancel.check()?;
+                answers
+                    .columns
+                    .extend(self.calls.iter().map(|call| WindowColumn::new(call.returns.clone())));
+            }
             let frame = self.frame_of(rows, &peers, at)?;
             for (which, call) in self.calls.iter().enumerate() {
-                let column = &mut answers[which];
+                let column = &mut answers.columns[which];
                 if let Some(filled) = &filled[which] {
-                    column.push(filled[at].clone());
+                    column.push(&filled[at], &mut answers.held)?;
                     continue;
                 }
-                match &mut running[which] {
+                let value = match &mut running[which] {
                     Some((accumulator, fed)) if frame.start == 0 && frame.end >= *fed => {
                         for gained in *fed..frame.end {
                             feed(call, rows, gained, accumulator)?;
                         }
                         *fed = frame.end;
-                        column.push(accumulator.finish()?);
+                        accumulator.finish()?
                     }
-                    _ => column.push(self.answer(call, rows, &peers, at, frame.clone())?),
-                }
+                    _ => self.answer(call, rows, &peers, at, frame.clone())?,
+                };
+                column.push(&value, &mut answers.held)?;
+            }
+            if answers.columns[0].builder.len() == VECTOR_SIZE {
+                answers.flush(self.types.len())?;
             }
         }
         Ok(())
@@ -775,10 +936,13 @@ impl WindowSink {
     /// Worked out once for the partition rather than per row, because every `RANGE` bound and every
     /// `GROUPS` bound asks the same question of it and asking per row would walk the partition
     /// again for each one.
-    fn peer_groups(&self, rows: &[Windowed]) -> Result<Vec<usize>> {
-        let mut groups = Vec::with_capacity(rows.len());
+    fn peer_groups(&self, rows: &[Windowed], scratch: &mut Reservation) -> Result<Vec<usize>> {
+        let mut groups = reserved_vec::with_capacity(rows.len(), scratch)?;
         let mut group = 0;
         for at in 0..rows.len() {
+            if at.is_multiple_of(VECTOR_SIZE) {
+                self.cancel.check()?;
+            }
             if at > 0 && !self.peers(&rows[at - 1], &rows[at])? {
                 group += 1;
             }
@@ -1148,7 +1312,7 @@ impl WindowSink {
             Reads::Frame => {}
         }
         let mut accumulator = Accumulator::new(&call.name, &call.returns)?;
-        let mut seen: Vec<Vec<Value>> = Vec::new();
+        let mut seen: Vec<&[Value]> = Vec::new();
         for row in reading(call, rows, frame)? {
             if self.excluded(peers, at, row) {
                 continue;
@@ -1158,8 +1322,8 @@ impl WindowSink {
                 if seen.contains(&args) {
                     continue;
                 }
-                seen.push(args.clone());
-                accumulator.update(&args)?;
+                seen.push(args);
+                accumulator.update(args)?;
                 continue;
             }
             feed(call, rows, row, &mut accumulator)?;
@@ -1242,7 +1406,7 @@ impl WindowSink {
 
 /// The arguments one row hands an aggregate, or nothing when its `FILTER` or `IGNORE NULLS` passes
 /// it over.
-fn counted(call: &Call, rows: &[Windowed], row: usize) -> Option<Vec<Value>> {
+fn counted<'a>(call: &Call, rows: &'a [Windowed], row: usize) -> Option<&'a [Value]> {
     if let Some(filter) = call.filter_at
         && rows[row].0[filter].as_bool() != Some(true)
     {
@@ -1252,13 +1416,13 @@ fn counted(call: &Call, rows: &[Windowed], row: usize) -> Option<Vec<Value>> {
     if call.ignore_nulls && args.iter().any(Value::is_null) {
         return None;
     }
-    Some(args.to_vec())
+    Some(args)
 }
 
 /// Hands one row to an aggregate unless its `FILTER` or `IGNORE NULLS` passes it over.
 fn feed(call: &Call, rows: &[Windowed], row: usize, accumulator: &mut Accumulator) -> Result<()> {
     match counted(call, rows, row) {
-        Some(args) => accumulator.update(&args),
+        Some(args) => accumulator.update(args),
         None => Ok(()),
     }
 }
@@ -1447,4 +1611,188 @@ fn last_of(peers: &[usize], group: usize) -> usize {
 
 fn poisoned<T>(_: std::sync::PoisonError<T>) -> Error {
     Error::internal("a window lock a panicking thread left behind")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use brew_common::{ErrorCode, memory::MemoryControl};
+    use brew_pipeline::GlobalSourceState;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    fn window(memory: &Memory) -> Result<(WindowSink, Buffered)> {
+        let plan = Plan::parse(concat!(
+            "Window #1 partition=[#0.0::INTEGER] order=[#0.1::INTEGER ASC NULLS LAST] ",
+            "frame=RANGE UNBOUNDED PRECEDING TO CURRENT ROW EXCLUDE NO OTHERS ",
+            "expressions=[first_value(#0.2::VARCHAR)::VARCHAR, rank()::BIGINT]\n",
+            "  TableScan memory.main.t AS t #0 [p::INTEGER, k::INTEGER, v::VARCHAR]"
+        ))?;
+        let physical = crate::plan_physical(&plan, plan.root())?;
+        let written = physical.root().node.downcast_ref::<crate::Window>().unwrap();
+        let input = physical.operators()[written.input].output();
+        WindowSink::new(&plan, input, written, memory, &Cancel::new(), FrameOffsets::Pin)
+    }
+
+    fn gather(sink: &WindowSink, len: usize) -> Result<()> {
+        let mut local = sink.local();
+        let mut text = vec![Value::Null; len];
+        text[0] = Value::Varchar("x".repeat(257));
+        let chunk = Chunk::new(vec![
+            Vector::constant(LogicalType::Integer, Value::Integer(1), len),
+            Vector::constant(LogicalType::Integer, Value::Integer(0), len),
+            Vector::from_values(LogicalType::Varchar, &text)?,
+        ])?;
+        sink.sink(&chunk, &mut local)?;
+        sink.combine(local)
+    }
+
+    #[test]
+    fn output_moves_its_charge_once_and_never_publishes_a_partial_batch() -> Result<()> {
+        let parent = Memory::unlimited();
+        let other = parent.reserve(19)?;
+        let memory = MemoryControl::new(None, Some(&parent));
+        for limited in [true, false, false] {
+            let (sink, out) = window(&memory)?;
+            gather(&sink, VECTOR_SIZE)?;
+            gather(&sink, VECTOR_SIZE)?;
+            let input = memory.used();
+            {
+                let state = sink.input.lock().unwrap();
+                let data = state.as_ref().unwrap();
+                let rows = reserved_vec::bytes(&data.rows)
+                    + data.rows.iter().map(|row| rows::heap(&row.0)).sum::<u64>();
+                let chunks = data.chunks.iter().map(|c| c.footprint() as u64).sum::<u64>();
+                assert_eq!(input, rows + chunks);
+            }
+            if limited {
+                // One batch fits. Repeating the first text in the second batch
+                // must fail while the input is still needed.
+                memory.set_limit(Some(input + 3 * 1024 * 1024));
+                let error = sink.finalize(&Lease::alone()).unwrap_err();
+                assert_eq!(error.code(), ErrorCode::OutOfMemory);
+                assert!(memory.peak() >= input + (257 * VECTOR_SIZE) as u64);
+                assert!(out.is_empty()?);
+                assert_eq!(memory.used(), 0);
+                memory.set_limit(None);
+            } else {
+                sink.finalize(&Lease::alone())?;
+                let (chunks, charges) = out.take()?;
+                assert_eq!(chunks.len(), 2);
+                assert_eq!(chunks[1].value_at(VECTOR_SIZE - 1, 2), Value::Null);
+                assert_eq!(chunks[1].value_at(VECTOR_SIZE - 1, 3), Value::Varchar("x".repeat(257)));
+                assert_eq!(chunks[1].value_at(VECTOR_SIZE - 1, 4), Value::BigInt(1));
+                let bytes = chunks.iter().map(|c| c.footprint() as u64).sum::<u64>();
+                assert_eq!(memory.used(), bytes);
+                assert_eq!(charges.iter().map(Reservation::bytes).sum::<u64>(), bytes);
+                drop((chunks, charges));
+                assert_eq!(memory.used(), 0);
+            }
+            drop((sink, out));
+            assert_eq!(parent.used(), other.bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_shared_cursor_keeps_the_output_charge_until_the_last_handle_drops() -> Result<()> {
+        let memory = Memory::unlimited();
+        let (mut sink, out) = window(&memory)?;
+        sink.ties = TieOrder::Postgres;
+        gather(&sink, 33)?;
+        sink.finalize(&Lease::alone())?;
+        drop(sink);
+        let mut chunk = Chunk::empty(&[]);
+        out.read(&mut out.morsel().unwrap(), &mut chunk)?;
+        assert!(out.morsel().is_none());
+        assert_eq!(chunk.len(), 33);
+        let bytes = chunk.footprint() as u64;
+        assert_eq!(memory.used(), bytes);
+        drop(chunk);
+        assert_eq!(memory.used(), bytes);
+        drop(out);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn abort_releases_combined_input_and_rejects_late_workers() -> Result<()> {
+        let memory = Memory::unlimited();
+        let (sink, out) = window(&memory)?;
+        gather(&sink, 4)?;
+        let error = Error::interrupt("cancelled");
+        sink.abort(&error);
+        sink.abort(&Error::internal("later"));
+        assert_eq!(memory.used(), 0);
+        assert_eq!(gather(&sink, 2).unwrap_err(), error);
+        assert_eq!(sink.finalize(&Lease::alone()).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+        assert!(out.is_empty()?);
+        Ok(())
+    }
+
+    /// Interrupt the second read of the input text, after the answers
+    /// are packed and while the original columns are being rebuilt.
+    #[derive(Debug)]
+    struct InterruptOnReplay {
+        cancel: Cancel,
+        read: AtomicBool,
+    }
+
+    impl brew_vector::TextSource for InterruptOnReplay {
+        fn len(&self) -> usize {
+            1
+        }
+        fn footprint(&self) -> usize {
+            1
+        }
+        fn bytes_at(&self, _: usize) -> Result<Option<&[u8]>> {
+            if self.read.swap(true, Ordering::Relaxed) {
+                self.cancel.cancel();
+            }
+            Ok(Some(b"x"))
+        }
+    }
+
+    #[test]
+    fn cancellation_during_replay_drops_inputs_and_unpublished_output() -> Result<()> {
+        let memory = Memory::unlimited();
+        let (sink, out) = window(&memory)?;
+        let source =
+            InterruptOnReplay { cancel: sink.cancel.clone(), read: AtomicBool::new(false) };
+        let chunk = Chunk::new(vec![
+            Vector::constant(LogicalType::Integer, Value::Integer(1), 1),
+            Vector::constant(LogicalType::Integer, Value::Integer(0), 1),
+            Vector::external_text(LogicalType::Varchar, Arc::new(source))?,
+        ])?;
+        let mut local = sink.local();
+        sink.sink(&chunk, &mut local)?;
+        sink.combine(local)?;
+        assert!(!sink.cancel.is_cancelled());
+        assert_eq!(sink.finalize(&Lease::alone()).unwrap_err().code(), ErrorCode::Interrupt);
+        assert_eq!(memory.used(), 0);
+        assert!(out.is_empty()?);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_answers_reconcile_owned_values_and_validity_on_finish() -> Result<()> {
+        let memory = Memory::unlimited();
+        let mut held = memory.reservation();
+        let mut column = WindowColumn::new(LogicalType::list(LogicalType::Varchar));
+        let value = Value::List {
+            element: LogicalType::Varchar,
+            values: vec![Value::Varchar("y".repeat(300)), Value::Null],
+        };
+        column.push(&value, &mut held)?;
+        column.push(&Value::Null, &mut held)?;
+        assert!(held.bytes() >= value.footprint() as u64);
+        let vector = column.finish(&mut held)?;
+        assert_eq!(vector.value_at(0), value);
+        assert_eq!(vector.value_at(1), Value::Null);
+        assert_eq!(held.bytes(), (vector.footprint() - size_of::<Vector>()) as u64);
+        Ok(())
+    }
 }
