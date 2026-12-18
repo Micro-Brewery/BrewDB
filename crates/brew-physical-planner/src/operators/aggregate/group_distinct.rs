@@ -311,7 +311,7 @@ impl Local {
     pub(crate) fn new(memory: &Memory) -> Self {
         Self {
             used: false,
-            partitions: (0..PARTITIONS).map(|_| Run::default()).collect(),
+            partitions: Vec::new(),
             memory: memory.clone(),
             scratch: Scratch::default(),
         }
@@ -370,6 +370,9 @@ impl Exchange {
             Shape::Alone(_) => nulls_of(keys[0].vector, rows),
             Shape::Many(_) => None,
         };
+        if local.partitions.is_empty() {
+            local.partitions = Run::partitions(&local.memory);
+        }
         let shift = pairs::shift();
         let mut repeat = Repeat::default();
         if !nulled {
@@ -378,7 +381,7 @@ impl Exchange {
                     for (row, &user) in held_user.iter().enumerate() {
                         let group = reader.at(row);
                         if repeat.fresh(group, true, user) {
-                            scatter(&mut local.partitions, shift, group, true, user);
+                            scatter(&mut local.partitions, shift, group, true, user)?;
                         }
                     }
                 }
@@ -387,7 +390,7 @@ impl Exchange {
                         let valid = !nulls.is_null_at(row);
                         let group = if valid { reader.at(row) } else { 0 };
                         if repeat.fresh(group, valid, user) {
-                            scatter(&mut local.partitions, shift, group, valid, user);
+                            scatter(&mut local.partitions, shift, group, valid, user)?;
                         }
                     }
                 }
@@ -400,12 +403,9 @@ impl Exchange {
                 let valid = group_nulls.is_none_or(|nulls| !nulls.is_null_at(row));
                 let group = if valid { reader.at(row) } else { 0 };
                 if repeat.fresh(group, valid, held) {
-                    scatter(&mut local.partitions, shift, group, valid, held);
+                    scatter(&mut local.partitions, shift, group, valid, held)?;
                 }
             }
-        }
-        for run in &mut local.partitions {
-            run.charge(&local.memory)?;
         }
         local.used = true;
         Ok(())
@@ -1522,16 +1522,17 @@ mod tests {
         let row = |group, user| Record { user, group };
         // Three instances, and the pair (3, 10) arrives in two of them, which is the case the
         // deduplication has to see across a run boundary rather than only within one run.
-        let mut first = Run::default();
-        first.push(row(3, 10), true);
-        first.push(row(3, 10), true);
-        let mut second = Run::default();
-        second.push(row(3, 11), true);
-        second.push(row(3, 10), true);
-        let mut third = Run::default();
-        third.push(row(4, 10), true);
-        third.push(row(0, 10), false);
-        let mut partition = Held { runs: vec![first, Run::default(), second, third] };
+        let mut first = Run::new(&Memory::unlimited());
+        first.push(row(3, 10), true).unwrap();
+        first.push(row(3, 10), true).unwrap();
+        let mut second = Run::new(&Memory::unlimited());
+        second.push(row(3, 11), true).unwrap();
+        second.push(row(3, 10), true).unwrap();
+        let mut third = Run::new(&Memory::unlimited());
+        third.push(row(4, 10), true).unwrap();
+        third.push(row(0, 10), false).unwrap();
+        let mut partition =
+            Held { runs: vec![first, Run::new(&Memory::unlimited()), second, third] };
         let rows = finished(&mut partition, &signed());
         assert_eq!(
             rows,
@@ -1547,12 +1548,12 @@ mod tests {
     #[test]
     fn a_group_held_as_a_dictionary_code_comes_out_as_the_string_the_code_stands_for() {
         let row = |group, user| Record { user, group };
-        let mut run = Run::default();
-        run.push(row(2, 10), true);
-        run.push(row(2, 11), true);
-        run.push(row(2, 10), true);
-        run.push(row(1, 10), true);
-        run.push(row(0, 10), false);
+        let mut run = Run::new(&Memory::unlimited());
+        run.push(row(2, 10), true).unwrap();
+        run.push(row(2, 11), true).unwrap();
+        run.push(row(2, 10), true).unwrap();
+        run.push(row(1, 10), true).unwrap();
+        run.push(row(0, 10), false).unwrap();
         let mut partition = Held { runs: vec![run] };
         let rows = finished(&mut partition, &Shape::Alone(Column::Dictionary(words())));
         // Code 0 is "zero" in the dictionary and the group whose key was null still answers NULL,
@@ -1577,12 +1578,12 @@ mod tests {
             ((phone - i64::from(i16::MIN) + 1) * composite.strides[0] + word + 1) as i32
         };
         let row = |group, user| Record { user, group };
-        let mut run = Run::default();
-        run.push(row(code(7, 2), 10), true);
-        run.push(row(code(7, 2), 11), true);
-        run.push(row(code(7, 2), 10), true);
-        run.push(row(code(7, 1), 10), true);
-        run.push(row(code(-3, 1), 10), true);
+        let mut run = Run::new(&Memory::unlimited());
+        run.push(row(code(7, 2), 10), true).unwrap();
+        run.push(row(code(7, 2), 11), true).unwrap();
+        run.push(row(code(7, 2), 10), true).unwrap();
+        run.push(row(code(7, 1), 10), true).unwrap();
+        run.push(row(code(-3, 1), 10), true).unwrap();
         let mut partition = Held { runs: vec![run] };
         assert_eq!(
             finished(&mut partition, &shape),
@@ -1603,10 +1604,10 @@ mod tests {
         let code = |word: i64| (word + 1) as i32;
         let (first, second) = (code(1), code(2));
         let row = |group, user| Record { user, group };
-        let mut run = Run::default();
-        run.push(row(first, 10), true);
-        run.push(row(second, 10), true);
-        run.push(row(second, 11), true);
+        let mut run = Run::new(&Memory::unlimited());
+        run.push(row(first, 10), true).unwrap();
+        run.push(row(second, 10), true).unwrap();
+        run.push(row(second, 11), true).unwrap();
         let mut partition = Held { runs: vec![run] };
         assert_eq!(
             finished(&mut partition, &shape),
@@ -1646,12 +1647,12 @@ mod tests {
         // asks for one split and that is the arithmetic in `split_of` that has no bits left to shift.
         let row = |group, user| Record { user, group };
         for splits in [1, SPLITS] {
-            let mut first = Run::default();
-            first.push(row(3, 10), true);
-            first.push(row(3, 11), true);
-            let mut second = Run::default();
-            second.push(row(3, 12), true);
-            second.push(row(4, 12), true);
+            let mut first = Run::new(&Memory::unlimited());
+            first.push(row(3, 10), true).unwrap();
+            first.push(row(3, 11), true).unwrap();
+            let mut second = Run::new(&Memory::unlimited());
+            second.push(row(3, 12), true).unwrap();
+            second.push(row(4, 12), true).unwrap();
             let mut left = Held { runs: vec![first] };
             let mut right = Held { runs: vec![second] };
             let memory = Memory::unlimited();
@@ -1679,17 +1680,17 @@ mod tests {
         // in a split that gets cut, so its two halves have to meet the same way the others do.
         let row = |group, user| Record { user, group };
         for splits in [1, SPLITS] {
-            let mut first = Run::default();
-            first.push(row(3, 10), true);
-            first.push(row(3, 11), true);
-            first.push(row(4, 12), true);
-            first.push(row(0, 10), false);
-            let mut second = Run::default();
-            second.push(row(3, 12), true);
-            second.push(row(3, 14), true);
-            second.push(row(4, 13), true);
-            second.push(row(0, 15), false);
-            second.push(row(0, 15), false);
+            let mut first = Run::new(&Memory::unlimited());
+            first.push(row(3, 10), true).unwrap();
+            first.push(row(3, 11), true).unwrap();
+            first.push(row(4, 12), true).unwrap();
+            first.push(row(0, 10), false).unwrap();
+            let mut second = Run::new(&Memory::unlimited());
+            second.push(row(3, 12), true).unwrap();
+            second.push(row(3, 14), true).unwrap();
+            second.push(row(4, 13), true).unwrap();
+            second.push(row(0, 15), false).unwrap();
+            second.push(row(0, 15), false).unwrap();
             let mut left = Held { runs: vec![first] };
             let mut right = Held { runs: vec![second] };
             let memory = Memory::unlimited();

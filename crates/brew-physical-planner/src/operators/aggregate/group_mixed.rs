@@ -165,7 +165,7 @@ impl Local {
             table: Table::new(memory),
             spread: false,
             partitions: (0..PARTITIONS).map(|_| Partition::default()).collect(),
-            pairs: (0..PARTITIONS).map(|_| Run::default()).collect(),
+            pairs: Vec::new(),
             memory: memory.reservation(),
             blocks: Default::default(),
         }
@@ -177,7 +177,6 @@ impl Local {
 
     fn footprint(&self) -> usize {
         self.partitions.iter().map(Partition::footprint).sum::<usize>()
-            + self.pairs.iter().map(Run::footprint).sum::<usize>()
     }
 
     /// Takes one row's numeric part, either into this instance's table or into a partition.
@@ -209,6 +208,9 @@ impl Exchange {
             held: Mutex::new(Vec::new()),
         });
         let timing = stage::Timing::start(Stage::Scatter);
+        if local.pairs.is_empty() {
+            local.pairs = Run::partitions(memory);
+        }
         let before = local.footprint();
         let shift = pairs::shift();
         // The buffers come out of the instance for the length of the loop, because filling them
@@ -278,7 +280,7 @@ impl Exchange {
                     shift,
                 )?;
                 if repeat.fresh(key, true, held_user[row]) {
-                    scatter_seeded(&mut local.pairs, shift, seed, key, true, held_user[row]);
+                    scatter_seeded(&mut local.pairs, shift, seed, key, true, held_user[row])?;
                 }
             }
             return Ok(());
@@ -316,7 +318,7 @@ impl Exchange {
             // towards the numeric aggregates above, which is why this is the only part of it that is
             // skipped.
             if !(null_user && user.is_null_at(row)) && repeat.fresh(key, held, held_user[row]) {
-                scatter_seeded(&mut local.pairs, shift, seed, key, held, held_user[row]);
+                scatter_seeded(&mut local.pairs, shift, seed, key, held, held_user[row])?;
             }
         }
         Ok(())
@@ -363,7 +365,7 @@ impl Exchange {
             sum += i64::from(held_sum[row] as i16);
             mean += i64::from(held_mean[row] as i16);
             if repeat.fresh(key, true, held_user[row]) {
-                scatter_seeded(&mut local.pairs, shift, seed, key, true, held_user[row]);
+                scatter_seeded(&mut local.pairs, shift, seed, key, true, held_user[row])?;
             }
         }
         if let Some((held, seed)) = run {
@@ -436,9 +438,8 @@ impl Exchange {
     pub(crate) fn combine(&self, mut local: Local) -> Result<()> {
         self.flush(&mut local)?;
         self.absorb(&mut local.table)?;
-        for (at, run) in local.pairs.iter_mut().enumerate() {
+        for (at, run) in local.pairs.into_iter().enumerate() {
             if !run.is_empty() {
-                let run = std::mem::take(run);
                 self.pairs[at].lock().map_err(poisoned)?.runs.push(run);
             }
         }
@@ -828,11 +829,11 @@ mod tests {
         let mut owner = Table::new(&memory);
         owner.add_all(&mut input).expect("rows enter one owner");
 
-        let mut runs: Vec<Run> = (0..PARTITIONS).map(|_| Run::default()).collect();
+        let mut runs: Vec<Run> = Run::partitions(&memory);
         for (group, user, valid) in
             [(3, 10, true), (3, 10, true), (3, 11, true), (4, 10, true), (0, 10, false)]
         {
-            scatter(&mut runs, shift(), group, valid, user);
+            scatter(&mut runs, shift(), group, valid, user).unwrap();
         }
         // Every run in one partition, so that the deduplication sees all five rows. Which run a pair
         // went to does not change what it is, and the pass compares the pair itself.
@@ -885,6 +886,7 @@ mod tests {
         let users = [1_i64, 1, 2, 1, 1, 1, 5, 5, 6, 5, 2];
         let memory = Memory::unlimited();
         let mut local = Local::new(&memory);
+        local.pairs = Run::partitions(&memory);
         Exchange::fold_runs(&groups, &sums, &means, &users, shift(), &mut local)
             .expect("the runs fold");
 
