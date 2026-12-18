@@ -3,8 +3,8 @@
 //! `GROUP BY UserID ORDER BY COUNT(*) DESC LIMIT 10` is the query this is for. It has millions of
 //! groups, most of them seen a handful of times, and the general table spent its time probing and
 //! growing a table of boxed keys and per group states that did not fit in any cache. All the query
-//! needs per group is one number, so the rows travel as an eight byte key and a four byte weight
-//! and are counted in a flat table of keys once every instance is done.
+//! needs per group is one number, so each record carries an eight byte hashed key and a four byte
+//! weight. A flat table counts them once every instance is done.
 //!
 //! The weight is how many rows in a row had the same key. The ClickBench file is sorted on the
 //! counter, the date and the user, so a user's rows mostly sit together, and an instance hands on
@@ -28,7 +28,6 @@ use super::buffer;
 use crate::operators::aggregate::pairs::{PARTITIONS, in_parallel};
 use crate::operators::aggregate::signed::SignedBlock;
 use crate::operators::aggregate::sink::select_largest;
-use crate::operators::common::key::{mix, spread};
 use crate::operators::common::partition::{Partition, PartitionedRuns};
 
 /// How many records one split of a partition is sized to hold. See [`crate::operators::aggregate::sink`]'s
@@ -41,29 +40,57 @@ const SHIFT: u32 = u64::BITS - PARTITIONS.ilog2();
 /// The bucket value that says a bucket is free.
 const EMPTY: u32 = u32::MAX;
 
-#[inline]
-fn hash(key: i64) -> u64 {
-    spread(mix(0, key as u64))
-}
+/// For a single signed integer the full hash is a permutation of all 64-bit values.
+/// Store it in place of the key so sizing, repartitioning and probing can all
+/// reuse the scatter hash. Only selected groups need the original integer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HashedKey(u64);
 
-/// Which split of `splits` a key belongs to, by bits of its hash that neither the radix partition
-/// nor a table of a split's size reads.
-#[inline]
-fn split(hash: u64, splits: usize) -> usize {
-    (hash >> 40) as usize & (splits - 1)
+// Keep the one-word permutation matching spread(mix(0, key)) beside its inverse.
+// A future change to the general hash must not silently break key recovery.
+const MULTIPLIER: u64 = 0x517c_c1b7_2722_0a95;
+const INVERSE: u64 = 0x2040_003d_7809_70bd;
+const _: () = assert!(MULTIPLIER.wrapping_mul(INVERSE) == 1);
+
+impl HashedKey {
+    #[inline]
+    fn new(key: i64) -> Self {
+        let x = (key as u64).wrapping_mul(MULTIPLIER);
+        let y = (x ^ (x >> 32)).wrapping_mul(MULTIPLIER);
+        Self(y ^ (y >> 29))
+    }
+
+    #[inline]
+    fn decode(self) -> i64 {
+        // Undo each xor with all multiples of its shift below 64 bits.
+        let y = self.0 ^ (self.0 >> 29) ^ (self.0 >> 58);
+        let x = y.wrapping_mul(INVERSE);
+        (x ^ (x >> 32)).wrapping_mul(INVERSE) as i64
+    }
+
+    #[inline]
+    fn partition(self) -> usize {
+        (self.0 >> SHIFT) as usize
+    }
+
+    /// Use bits between the radix partition and the probe table index.
+    #[inline]
+    fn split(self, splits: usize) -> usize {
+        (self.0 >> 40) as usize & (splits - 1)
+    }
 }
 
 /// Keys and how many rows each stands for, one run per instance and partition.
 #[derive(Debug, Default)]
 struct Run {
-    keys: Vec<i64>,
+    keys: Vec<HashedKey>,
     weights: Vec<u32>,
     // A scattered run and a split each own their two column allocations.
     held: Option<Reservation>,
 }
 
 impl Run {
-    fn push(&mut self, key: i64, weight: u32) {
+    fn push(&mut self, key: HashedKey, weight: u32) {
         debug_assert!(self.len() < self.keys.capacity().min(self.weights.capacity()));
         self.keys.push(key);
         self.weights.push(weight);
@@ -86,7 +113,7 @@ impl Run {
 
     #[cfg(test)]
     fn footprint(&self) -> usize {
-        self.keys.capacity() * size_of::<i64>() + self.weights.capacity() * size_of::<u32>()
+        self.keys.capacity() * size_of::<HashedKey>() + self.weights.capacity() * size_of::<u32>()
     }
 }
 
@@ -131,7 +158,8 @@ impl Local {
 
 #[inline]
 fn scatter(runs: &mut [Run], key: i64, weight: u32, memory: &Memory) -> Result<()> {
-    let run = &mut runs[(hash(key) >> SHIFT) as usize];
+    let key = HashedKey::new(key);
+    let run = &mut runs[key.partition()];
     if run.len() == run.keys.capacity().min(run.weights.capacity()) {
         run.reserve(run.len().saturating_mul(2).max(4), memory)?;
     }
@@ -342,7 +370,7 @@ fn count_partition(
         sizes.resize(splits, 0_usize);
         for run in runs.as_ref() {
             for &key in &run.keys {
-                sizes[split(hash(key), splits)] += 1;
+                sizes[key.split(splits)] += 1;
             }
         }
         for size in sizes {
@@ -353,7 +381,7 @@ fn count_partition(
     }
     for run in runs.drain() {
         for (&key, &weight) in run.keys.iter().zip(&run.weights) {
-            parts[split(hash(key), splits)].push(key, weight);
+            parts[key.split(splits)].push(key, weight);
         }
     }
     drop(runs);
@@ -394,7 +422,7 @@ fn count_split(
     let timing = stage::Timing::start(Stage::Fold);
     for run in batch.as_ref() {
         for (&key, &weight) in run.keys.iter().zip(&run.weights) {
-            let mut at = hash(key) as usize & mask;
+            let mut at = key.0 as usize & mask;
             loop {
                 let slot = buckets[at];
                 if slot == EMPTY {
@@ -420,7 +448,7 @@ fn count_split(
     let mut best = buffer::with_capacity(bound.min(keys.len()), &mut slots)?;
     select_largest(&mut best, keys.len(), bound, |slot| counts[slot]);
     for slot in best {
-        buffer::push(&mut output.groups, (keys[slot], counts[slot]), &mut output.held)?;
+        buffer::push(&mut output.groups, (keys[slot].decode(), counts[slot]), &mut output.held)?;
     }
     timing.stop(0);
     Ok(())
@@ -439,9 +467,71 @@ mod tests {
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
 
-    use super::{Exchange, Local, Run, SHIFT, count_partition, counted_chunk, hash, width};
+    use super::{Exchange, HashedKey, Local, Run, count_partition, counted_chunk, width};
     use brew_common::{ErrorCode, LogicalType, Memory, Result, Value};
     use brew_vector::Vector;
+
+    #[test]
+    fn hashed_keys_preserve_the_integer_and_its_routing_bits() {
+        use crate::operators::common::key::{mix, spread};
+
+        let bits = (0..64).map(|bit| 1_i64 << bit);
+        for key in bits.flat_map(|bit| [bit, !bit]).chain([0, -1]) {
+            let hashed = HashedKey::new(key);
+            assert_eq!(hashed.0, spread(mix(0, key as u64)));
+            assert_eq!(hashed.decode(), key);
+        }
+    }
+
+    #[test]
+    fn split_counts_keep_colliding_keys_separate_and_nulls_out_of_the_table() -> Result<()> {
+        // Same partition and probe bucket. The last key goes to the other split.
+        let first = HashedKey::new(i64::MIN);
+        let second = HashedKey(first.0 ^ (1 << 32)).decode();
+        let third = HashedKey(first.0 ^ (1 << 40)).decode();
+        let pattern = [
+            Value::BigInt(i64::MIN),
+            Value::BigInt(second),
+            Value::Null,
+            Value::BigInt(i64::MIN),
+            Value::BigInt(third),
+        ];
+        let values: Vec<_> = (0..1024).flat_map(|_| pattern.clone()).collect();
+        let keys = Vector::from_values(LogicalType::BigInt, &values)?;
+        let memory = Memory::unlimited();
+        let slot = OnceLock::new();
+        for _ in 0..2 {
+            let mut local = Local::new(&memory);
+            for _ in 0..4 {
+                Exchange::buffer(&slot, &LogicalType::BigInt, &keys, values.len(), &mut local)?;
+            }
+            slot.get().unwrap().combine(local)?;
+        }
+        let exchange = slot.into_inner().unwrap();
+        assert_eq!(exchange.records()?, super::SPLIT_ROWS * 2);
+        let chunks = exchange.finish(&brew_pipeline::Lease::alone(), 1, 2, &memory)?;
+        assert_eq!(chunks[0].value_at(0, 0), Value::Null);
+        assert_eq!(chunks[0].value_at(0, 1), Value::BigInt(8192));
+        let mut groups = Vec::new();
+        for chunk in &chunks[1..] {
+            for row in 0..chunk.len() {
+                let (Value::BigInt(key), Value::BigInt(count)) =
+                    (chunk.value_at(row, 0), chunk.value_at(row, 1))
+                else {
+                    panic!("expected integer key and count")
+                };
+                groups.push((key, count));
+            }
+        }
+        groups.sort_unstable();
+        let mut expected = [(i64::MIN, 16_384), (second, 8192), (third, 8192)];
+        expected.sort_unstable();
+        assert_eq!(groups, expected);
+        drop(chunks);
+        drop(exchange);
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
 
     #[test]
     fn flat_keys_and_run_values_share_the_input_without_expanding_nulls() -> Result<()> {
@@ -538,9 +628,9 @@ mod tests {
         assert_eq!(exchange.records()?, 1);
         {
             let partitions = exchange.partitions.seal()?;
-            let claimed = partitions.take((hash(7) >> SHIFT) as usize)?;
+            let claimed = partitions.take(HashedKey::new(7).partition())?;
             let runs = claimed.as_ref();
-            assert_eq!(runs[0].keys, [7]);
+            assert_eq!(runs[0].keys, [HashedKey::new(7)]);
             assert_eq!(runs[0].weights, [6]);
             drop(partitions);
             assert_eq!(memory.used(), width(runs[0].footprint() + size_of::<Run>()));
@@ -553,7 +643,9 @@ mod tests {
     fn a_full_run_cannot_publish_a_tail_that_exceeds_the_budget() -> Result<()> {
         // Alternate two keys routed to the same partition. Fill its initial capacity
         // exactly, leaving one more key pending and a NULL in the local count.
-        let other = (1..).find(|&k| hash(k) >> SHIFT == hash(0) >> SHIFT).unwrap();
+        let other = (1..)
+            .find(|&k| HashedKey::new(k).partition() == HashedKey::new(0).partition())
+            .unwrap();
         let capacity = 4;
         let limit = width(capacity * 12 + super::PARTITIONS * size_of::<Run>());
         let memory = Memory::with_limit(limit);
@@ -583,7 +675,7 @@ mod tests {
             let mut run = Run::default();
             run.reserve(4, &memory)?;
             for key in 0..4 {
-                run.push(key, 1);
+                run.push(HashedKey::new(key), 1);
             }
             let result = run.reserve(8, &memory);
             if limit < peak {
@@ -594,7 +686,7 @@ mod tests {
                 assert_eq!(memory.peak(), peak);
                 assert_eq!(memory.used(), 96);
             }
-            assert_eq!(run.keys, [0, 1, 2, 3]);
+            assert_eq!(run.keys, [0, 1, 2, 3].map(HashedKey::new));
             assert_eq!(run.weights, [1; 4]);
             drop(run);
             assert_eq!(memory.used(), 0);
@@ -607,7 +699,7 @@ mod tests {
         let rows = super::SPLIT_ROWS * 2;
         // All keys go to one radix partition and its first split.
         let keys: Vec<_> = (0..)
-            .filter(|&k| hash(k) >> SHIFT == 0 && super::split(hash(k), 2) == 0)
+            .filter(|&k| HashedKey::new(k).partition() == 0 && HashedKey::new(k).split(2) == 0)
             .take(rows)
             .collect();
         let descriptor = size_of::<Run>();
@@ -621,7 +713,7 @@ mod tests {
             let mut run = Run::default();
             run.reserve(rows, &memory)?;
             for &key in &keys {
-                run.push(key, 1);
+                run.push(HashedKey::new(key), 1);
             }
             let parts = super::PartitionedRuns::new(1, Run::len, &memory);
             parts.combine(vec![run])?;
@@ -664,7 +756,7 @@ mod tests {
             let mut run = Run::default();
             run.reserve(9, &memory)?;
             for key in 0..9 {
-                run.push(key, 1);
+                run.push(HashedKey::new(key), 1);
             }
             let mut out = super::SelectedGroups { groups: Vec::new(), held: memory.reservation() };
             let result = super::count_split([run], 9, 9, &memory, &mut out);
@@ -841,12 +933,12 @@ mod tests {
         first.reserve(40_001, &memory).unwrap();
         second.reserve(3, &memory).unwrap();
         for key in 0..40_000_i64 {
-            first.push(key, 1);
+            first.push(HashedKey::new(key), 1);
         }
-        first.push(7, 5);
-        second.push(7, 2);
-        second.push(-3, 9);
-        second.push(40_001, 3);
+        first.push(HashedKey::new(7), 5);
+        second.push(HashedKey::new(7), 2);
+        second.push(HashedKey::new(-3), 9);
+        second.push(HashedKey::new(40_001), 3);
         let partitions = super::PartitionedRuns::new(1, Run::len, &memory);
         partitions.combine(vec![first]).unwrap();
         partitions.combine(vec![second]).unwrap();
