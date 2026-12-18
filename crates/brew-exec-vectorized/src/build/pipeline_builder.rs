@@ -79,6 +79,14 @@ impl<'a> Building<'a, '_> {
     ) -> Result<PreparedRoot<'a>> {
         // Admit the complete graph before a cursor opens or any expression runs.
         let (graph, joins) = physical.execution_topology_with_joins(self.plan, allow_terminal)?;
+        // A sibling walk replaces a build subtree and can fuse two joins.
+        // Decide before binding any scans, while the whole plan can still use Shape.
+        let graph = graph.filter(|_| {
+            !self.session.rules().enabled(Rule::GraphReduction)
+                || !joins
+                    .iter()
+                    .any(|facts| facts.sibling_walk(self.plan, self.catalog, physical).is_some())
+        });
         self.bind_plan(physical, allow_terminal, graph, joins)
     }
 
@@ -790,7 +798,10 @@ impl<'a> Building<'a, '_> {
         let left_idx = join_op.inputs[0];
         let graph = self.session.rules().enabled(Rule::GraphReduction);
         let facts = std::mem::take(&mut self.join_dependencies[at]);
-        if graph && let Some(found) = facts.sibling_walk(plan, self.catalog, physical) {
+        if self.topology.is_none()
+            && graph
+            && let Some(found) = facts.sibling_walk(plan, self.catalog, physical)
+        {
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
                 && let Some(first) =
@@ -1462,6 +1473,77 @@ mod tests {
                     .unwrap();
                 assert_eq!(scan.pipeline, parent.pipeline);
                 assert_eq!(scan.rows_out, parent.rows_in);
+            }
+            Ok(())
+        };
+        check(&original, false)?;
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| check(&swapped, true));
+            check(&swapped, true)?;
+            other.join().unwrap()
+        })?;
+        check(&original, false)
+    }
+
+    #[test]
+    fn nested_semi_anti_keep_subject_columns_and_separate_build_counters() -> Result<()> {
+        use brew_physical_planner::{BuildSide, Join};
+
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(
+            name.clone(),
+            vec![Field::new("k", LogicalType::Integer), Field::new("v", LogicalType::Integer)],
+        )?;
+        catalog.table_mut(&name)?.rows_mut().append_rows(&[
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(1), Value::Integer(20)],
+            vec![Value::Integer(2), Value::Integer(30)],
+            vec![Value::Null, Value::Integer(40)],
+        ])?;
+        let resolver = TestCatalog(&catalog);
+        let plan = Plan::parse(concat!(
+            "Project #3 [#0.1::INTEGER AS v]\n",
+            "  Join ANTI on=[(#0.0::INTEGER = #2.0::INTEGER)::BOOLEAN, (#0.1::INTEGER < #2.1::INTEGER)::BOOLEAN] build=right\n",
+            "    Join SEMI on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN] build=left\n",
+            "      TableScan memory.main.t AS a #0 [k::INTEGER, v::INTEGER]\n",
+            "      TableScan memory.main.t AS b #1 [k::INTEGER, v::INTEGER]\n",
+            "    TableScan memory.main.t AS c #2 [k::INTEGER, v::INTEGER]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        let origin = ops[4].logical;
+        for (at, side) in [(2, BuildSide::Right), (4, BuildSide::Left)] {
+            let mut join = ops[at].node.downcast_ref::<Join>().unwrap().clone();
+            join.build = side;
+            ops[at].node = Arc::new(join);
+            ops[at].logical = origin;
+        }
+        ops[0].logical = ops[1].logical;
+        ops[3].logical = ops[1].logical;
+        let swapped = PhysicalPlan::new(ops, &plan)?;
+        let check = |physical: &PhysicalPlan, outer_marks: bool| -> Result<()> {
+            let (mut rows, doc) = run_measured(&plan, physical, &resolver, 3)?;
+            rows.sort_by_key(|r| r[0].as_i64());
+            assert_eq!(rows, [vec![Value::Integer(20)], vec![Value::Integer(30)]]);
+            assert_eq!(doc.pipelines.len(), 4);
+            assert_eq!(doc.operators.len(), 8);
+            assert_eq!(doc.operators.iter().filter(|op| op.kind == "Scan").count(), 3);
+            for (kind, outer) in [("Mark", outer_marks), ("Probe", !outer_marks)] {
+                let join = doc.operators.iter().find(|op| op.kind == kind).unwrap();
+                let gather = doc
+                    .operators
+                    .iter()
+                    .find(|op| op.kind == "Gather" && op.parent == Some(join.id))
+                    .unwrap();
+                assert_eq!(join.rows_out, if outer { 2 } else { 3 });
+                assert_eq!(gather.rows_in, if outer && outer_marks { 3 } else { 4 });
+                let joined = join.joined.as_ref().unwrap();
+                assert_eq!(joined.build_rows, gather.rows_in);
+                assert_eq!(joined.algorithm, brew_common::metrics::Algorithm::Hash);
+                assert!(
+                    doc.pipelines[join.pipeline as usize].depends_on.contains(&gather.pipeline)
+                );
             }
             Ok(())
         };

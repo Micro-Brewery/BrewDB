@@ -132,11 +132,52 @@ fn inner_hash_probe_streams_after_the_physical_build_port() -> Result<()> {
 }
 
 #[test]
-fn only_inner_probes_with_usable_keys_enter_the_graph() -> Result<()> {
+fn semi_and_anti_emit_the_left_input_after_probing_the_physical_build() -> Result<()> {
+    use brew_physical_planner::{BuildSide, Join};
+
+    for kind in ["SEMI", "ANTI"] {
+        let plan = Plan::parse(&format!(
+            "Join {kind} on=[(#1.0::INTEGER = #0.0::INTEGER)::BOOLEAN] build=left\n  Values #0 [x::INTEGER] rows=[[1::INTEGER]]\n  Values #1 [y::INTEGER] rows=[[1::INTEGER]]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        let root = ops.last_mut().unwrap();
+        let mut join = root.node.downcast_ref::<Join>().unwrap().clone();
+        join.build = BuildSide::Right;
+        root.node = Arc::new(join);
+        let swapped = PhysicalPlan::new(ops, &plan)?;
+        for (physical, held, role, waits) in [
+            (&original, 0, ExecutionCapabilities::BREAKER, vec![vec![1], vec![2], vec![]]),
+            (&swapped, 1, ExecutionCapabilities::STREAM, vec![vec![1], vec![]]),
+        ] {
+            assert!(physical.execution_topology(false)?.is_none());
+            let graph = physical.execution_topology_with_joins(&plan, false)?.0.unwrap();
+            let stage = graph.stage(physical.root_id())?;
+            let build = stage.build.unwrap();
+            assert_eq!(graph.dependencies(), waits);
+            assert_eq!(stage.capabilities, role);
+            assert_eq!(stage.output_pipeline, Some(0));
+            assert_eq!((stage.pipeline, build.pipeline), if held == 0 { (1, 2) } else { (0, 1) });
+            for (input, port, pipeline) in [
+                (build.input, held, build.pipeline),
+                (stage.input.unwrap(), 1 - held, stage.pipeline),
+            ] {
+                assert_eq!(input.port, port);
+                assert_eq!(input.source, physical.input_id(stage.node, port)?);
+                assert_eq!(graph.stage(input.source)?.output_pipeline, Some(pipeline));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn joins_without_supported_hash_probes_stay_out_of_the_graph() -> Result<()> {
     for (kind, condition) in [
         ("INNER", "(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN"),
         ("INNER", "(#0.0::INTEGER = #0.0::INTEGER)::BOOLEAN"),
-        ("SEMI", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
+        ("SEMI", "(#0.0::INTEGER < #1.0::INTEGER)::BOOLEAN"),
+        ("ANTI", "(#0.0::INTEGER = #0.0::INTEGER)::BOOLEAN"),
         ("LEFT", "(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN"),
     ] {
         let plan = Plan::parse(&format!(

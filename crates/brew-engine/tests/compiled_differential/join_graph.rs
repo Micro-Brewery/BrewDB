@@ -106,6 +106,31 @@ fn execute(
     report.fill(&mut doc);
     let count = |kind: &str| doc.operators.iter().filter(|op| op.kind == kind).count();
     assert_eq!((count("Siblings"), count("Probe")), (walks, probes));
+    let graph = physical.execution_topology_with_joins(plan, false)?.0.unwrap();
+    if walks == 0 {
+        assert_eq!(doc.pipelines.len(), graph.dependencies().len());
+    } else {
+        assert_eq!(doc.pipelines.len(), brew_logical_planner::Shape::of(plan).pipelines());
+        // The same physical plan must admit ordinary probes when walks are disabled.
+        let mut session = Session::new();
+        let mut rules = session.rules();
+        rules.set(brew_common::Rule::GraphReduction, false);
+        session.set_rules(rules);
+        let ordinary = brew_common::metrics::Report::new();
+        let ctx = brew_exec_vectorized::BuildContext::new(
+            &db,
+            brew_pipeline::Execution { session: &session, ..execution },
+            seams,
+            &ordinary,
+        );
+        let query = brew_exec_vectorized::build_physical(plan, physical, ctx)?;
+        assert_eq!(query.pipelines(), graph.dependencies().len());
+        verify(&query.collect(execution.cancel, execution.budget.pool)?);
+        let mut metrics = brew_common::metrics::Document::new("");
+        ordinary.fill(&mut metrics);
+        assert_eq!(metrics.pipelines.len(), graph.dependencies().len());
+        assert!(!metrics.operators.iter().any(|op| op.kind == "Siblings"));
+    }
     let legacy = scan_driver(plan, &db);
     let host = legacy.with_physical_plan(physical);
     assert_eq!(host.walks_siblings(), walks > 0);

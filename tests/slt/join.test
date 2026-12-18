@@ -72,6 +72,40 @@ SELECT name FROM people SEMI JOIN (SELECT * FROM pets WHERE owner > 1) p ON p.ow
 ----
 bob
 
+# Duplicate matches preserve each subject row once. NULL has no ordinary match.
+query T
+SELECT p.name FROM people p
+SEMI JOIN pets a ON a.owner = p.id
+ANTI JOIN pets b ON p.id = b.owner AND b.pet = 'fish'
+ORDER BY p.name;
+----
+bob
+
+query I
+SELECT a.k FROM (VALUES (NULL), (1), (1), (2)) a(k)
+ANTI JOIN (VALUES (NULL), (2), (2)) b(k) ON b.k = a.k
+ORDER BY a.k NULLS LAST;
+----
+1
+1
+NULL
+
+query I
+SELECT a.k FROM (VALUES (NULL), (1), (2)) a(k)
+SEMI JOIN (VALUES (NULL), (2), (2)) b(k) ON a.k IS NOT DISTINCT FROM b.k
+ORDER BY a.k NULLS LAST;
+----
+2
+NULL
+
+query T
+SELECT name FROM people ANTI JOIN (SELECT owner FROM pets WHERE owner < 0) p
+ON people.id = p.owner ORDER BY name;
+----
+ann
+bob
+cat
+
 query T
 SELECT name FROM people ORDER BY name DESC;
 ----
