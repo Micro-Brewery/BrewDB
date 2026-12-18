@@ -285,26 +285,17 @@ fn lay(
     Ok(())
 }
 
-/// The buffers one chunk's columns are read into, kept between chunks.
-///
-/// Every one of them lives for as long as the instance does, so a chunk after the first allocates
-/// nothing for any of this. See [`SignedBlock`] for what reading a column this way saves.
-#[derive(Debug, Default)]
-struct Scratch {
-    /// One buffer per group column, filled only for the columns held as numbers.
-    keys: Vec<SignedBlock>,
-    /// The distinct argument.
-    user: SignedBlock,
-    /// The composite every row's key is built in, when there is more than one column.
-    codes: Vec<i32>,
-}
-
 #[derive(Debug)]
 pub(crate) struct Local {
     used: bool,
     partitions: Vec<Run>,
     memory: Memory,
-    scratch: Scratch,
+    // Scratch is reused across chunks and released at combine. The runs
+    // have their own reservations so they can outlive this worker.
+    keys: Vec<SignedBlock>,
+    user: SignedBlock,
+    codes: Vec<i32>,
+    scratch: Reservation,
 }
 
 impl Local {
@@ -313,7 +304,10 @@ impl Local {
             used: false,
             partitions: Vec::new(),
             memory: memory.clone(),
-            scratch: Scratch::default(),
+            keys: Vec::new(),
+            user: SignedBlock::default(),
+            codes: Vec::new(),
+            scratch: memory.reservation(),
         }
     }
 
@@ -338,32 +332,22 @@ impl Exchange {
     ) -> Result<bool> {
         let state = slot.get_or_init(|| Shape::plan(keys).map(Self::new));
         let Some(state) = state else { return Ok(false) };
-        // The buffers come out of the instance for the length of the loop, because the readers
-        // below hand out borrows of them while every row scattered borrows the instance again.
-        let mut scratch = std::mem::take(&mut local.scratch);
-        let outcome = state.scatter_blocks(keys, user, rows, &mut scratch, local);
-        local.scratch = scratch;
-        outcome?;
+        state.scatter_blocks(keys, user, rows, local)?;
         Ok(true)
     }
 
-    /// One chunk's columns read as blocks and then scattered a row at a time.
-    ///
-    /// Split out of [`Self::buffer`] only so that the buffers can be lent out while the instance is
-    /// borrowed for the scatter.
     fn scatter_blocks(
         &self,
         keys: &[Key<'_>],
         user: &Vector,
         rows: usize,
-        scratch: &mut Scratch,
         local: &mut Local,
     ) -> Result<()> {
-        let Scratch { keys: blocks, user: values, codes } = scratch;
-        values.read(rows, user)?;
-        let nulled = values.nulled();
-        let held_user = values.cut(rows)?;
-        let reader = self.reader(keys, rows, blocks, codes)?;
+        local.user.read_reserved(rows, user, &mut local.scratch)?;
+        let nulled = local.user.nulled();
+        let held_user = local.user.cut(rows)?;
+        let reader =
+            self.reader(keys, rows, &mut local.keys, &mut local.codes, &mut local.scratch)?;
         // With one column the record's validity carries the null, so the loop below has to know
         // where to look for it. With several the null is already inside the code.
         let group_nulls = match &self.shape {
@@ -371,7 +355,8 @@ impl Exchange {
             Shape::Many(_) => None,
         };
         if local.partitions.is_empty() {
-            local.partitions = Run::partitions(&local.memory);
+            local.partitions = buffer::with_capacity(PARTITIONS, &mut local.scratch)?;
+            local.partitions.resize_with(PARTITIONS, || Run::new(&local.memory));
         }
         let shift = pairs::shift();
         let mut repeat = Repeat::default();
@@ -418,35 +403,35 @@ impl Exchange {
         rows: usize,
         blocks: &'a mut Vec<SignedBlock>,
         codes: &'a mut Vec<i32>,
+        scratch: &mut Reservation,
     ) -> Result<GroupReader<'a>> {
         if keys.len() != self.shape.columns().len() {
             return Err(Error::internal(
                 "a grouped distinct exchange received the wrong key width",
             ));
         }
-        blocks.resize_with(keys.len(), SignedBlock::default);
-        // Every buffer is filled before any reader is built, because a reader hands out a borrow of
-        // the buffer it reads and nothing can be written into them while one of those is out.
+        if blocks.is_empty() {
+            *blocks = buffer::with_capacity(keys.len(), scratch)?;
+            blocks.resize_with(keys.len(), SignedBlock::default);
+        }
         for ((key, column), block) in keys.iter().zip(self.shape.columns()).zip(blocks.iter_mut()) {
             if matches!(column, Column::Signed(_)) {
-                block.read(rows, key.vector)?;
+                block.read_reserved(rows, key.vector, scratch)?;
             }
         }
-        let blocks: &[SignedBlock] = blocks;
-        let mut readers = Vec::with_capacity(keys.len());
-        for ((key, column), block) in keys.iter().zip(self.shape.columns()).zip(blocks) {
-            readers.push(column_reader(key, column, rows, block)?);
-        }
         match &self.shape {
-            Shape::Alone(_) => readers
-                .pop()
-                .map(GroupReader::Alone)
-                .ok_or_else(|| Error::internal("a grouped distinct exchange received no key")),
+            Shape::Alone(column) => {
+                Ok(GroupReader::Alone(column_reader(&keys[0], column, rows, &blocks[0])?))
+            }
             Shape::Many(composite) => {
                 codes.clear();
+                if codes.capacity() < rows {
+                    buffer::set_capacity(codes, rows, scratch)?;
+                }
                 codes.resize(rows, 0);
-                for (at, (reader, key)) in readers.iter().zip(keys).enumerate() {
-                    lay(codes, reader, nulls_of(key.vector, rows), at, composite)?;
+                for (at, key) in keys.iter().enumerate() {
+                    let reader = column_reader(key, &composite.columns[at], rows, &blocks[at])?;
+                    lay(codes, &reader, nulls_of(key.vector, rows), at, composite)?;
                 }
                 Ok(GroupReader::Many(codes))
             }
@@ -1478,6 +1463,57 @@ mod tests {
     }
 
     #[test]
+    fn composite_scratch_reuses_capacity_and_drops_at_combine() {
+        let memory = Memory::unlimited();
+        let mut local = super::Local::new(&memory);
+        let slot = std::sync::OnceLock::new();
+        for rows in [8, 128, 8] {
+            let column = Vector::constant(LogicalType::TinyInt, Value::TinyInt(5), rows);
+            let key = || super::Key {
+                vector: &column,
+                kind: &LogicalType::TinyInt,
+                codes: super::Codes::Signed,
+            };
+            let users = Vector::constant(LogicalType::BigInt, Value::BigInt(7), rows);
+            assert!(
+                super::Exchange::buffer(&slot, &[key(), key()], &users, rows, &mut local).unwrap()
+            );
+            let bytes = super::buffer::bytes(&local.partitions)
+                + super::buffer::bytes(&local.keys)
+                + local.codes.capacity() as u64 * (3 * 8 + 4);
+            assert_eq!(local.scratch.bytes(), bytes);
+            assert_eq!(memory.used(), bytes + 4 * size_of::<Record>() as u64);
+        }
+        let exchange = slot.into_inner().unwrap().unwrap();
+        exchange.combine(local).unwrap();
+        assert_eq!(memory.used(), 4 * size_of::<Record>() as u64);
+        drop(exchange);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn rejected_scratch_growth_releases_earlier_columns_without_publishing() {
+        let memory = Memory::with_limit(64);
+        let slot = std::sync::OnceLock::new();
+        let groups = Vector::constant(LogicalType::Integer, Value::Integer(1), 8);
+        let users = Vector::constant(LogicalType::BigInt, Value::BigInt(1), 8);
+        let key = super::Key {
+            vector: &groups,
+            kind: &LogicalType::Integer,
+            codes: super::Codes::Signed,
+        };
+        let mut local = super::Local::new(&memory);
+        let error = super::Exchange::buffer(&slot, &[key], &users, 8, &mut local).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert!(local.partitions.is_empty());
+        assert!(!local.used());
+        assert_eq!(memory.peak(), 64);
+        drop(local);
+        assert_eq!(memory.used(), 0);
+        assert_eq!(slot.get().unwrap().as_ref().unwrap().partitions.records().unwrap(), 0);
+    }
+
+    #[test]
     fn distinct_runs_retain_their_charge_until_the_claimed_partition_drops() {
         let memory = Memory::unlimited();
         let exchange = super::Exchange::new(signed());
@@ -1490,15 +1526,7 @@ mod tests {
         };
         for _ in 0..2 {
             let mut local = super::Local::new(&memory);
-            exchange
-                .scatter_blocks(
-                    std::slice::from_ref(&key),
-                    &users,
-                    4,
-                    &mut super::Scratch::default(),
-                    &mut local,
-                )
-                .unwrap();
+            exchange.scatter_blocks(std::slice::from_ref(&key), &users, 4, &mut local).unwrap();
             exchange.combine(local).unwrap();
         }
         assert_eq!(exchange.partitions.records().unwrap(), 2);
