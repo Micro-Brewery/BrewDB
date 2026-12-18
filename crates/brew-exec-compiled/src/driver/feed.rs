@@ -37,9 +37,9 @@ use crate::rt::abi::{Col, Morsel, StateHeader};
 use crate::rt::like::Like;
 use crate::rt::table::{Agreed, Distinct, GroupTable, Job, LANE_BITS, SetPart};
 use crate::rt::{Ablate, RUNTIME_ERROR, Rt, text};
-use brew_common::{Cancel, Error, ErrorCode, LogicalType, Result};
+use brew_common::{Error, ErrorCode, LogicalType, Result};
 use brew_physical_planner::{Operator, ScanHandoff, TopCutoff};
-use brew_pipeline::{Lease, Morsel as Cut, Progress, Sink};
+use brew_pipeline::{Execution, Lease, Morsel as Cut, Progress, Sink};
 use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 
 use crate::driver::Under;
@@ -64,7 +64,7 @@ pub(crate) struct Feed<'a, 'sink> {
     body: &'a Body,
     steps: Vec<Step>,
     columns: &'a [Column],
-    cancel: Cancel,
+    execution: Execution<'a>,
     /// Whether the scan may run this pipeline on many workers at once, each with its own state and
     /// runtime, folded together as each one finishes.
     parallel: bool,
@@ -187,7 +187,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         p: &'a Pipeline,
         body: &'a Body,
         rt: &'a mut Rt,
-        cancel: &Cancel,
+        execution: Execution<'a>,
         unordered: bool,
     ) -> Result<Feed<'a, 'sink>> {
         let func = tiers
@@ -232,7 +232,6 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                 st[at as usize..at as usize + 8].copy_from_slice(&word.to_le_bytes());
             }
         }
-        let cancel = cancel.clone();
         let (parallel, folds, sets) = match &body.sink {
             Out::Aggregate(g) if matches!(p.source, Source::Scan { .. }) => {
                 (true, merge::folds(g)?, merge::sets(g))
@@ -260,7 +259,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             body,
             steps,
             columns,
-            cancel,
+            execution,
             parallel,
             ordered: parallel && !unordered && matches!(body.sink, Out::Result { .. }),
             template: state.clone(),
@@ -586,7 +585,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let span = span(top, g, counting);
         let chunks = pieces(threads, table.len().div_ceil(span), |at| {
             let to = ((at + 1) * span).min(table.len());
-            piece(table, &sets, g, columns, (top, counting), at * span, to)
+            piece(self.execution, table, &sets, g, columns, (top, counting), at * span..to)
         })?;
         let mut out = Vec::with_capacity(chunks.len());
         for chunk in chunks {
@@ -623,7 +622,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let span = span(top, g, counting);
         let chunks = pieces(threads, table.len().div_ceil(span), |at| {
             let to = ((at + 1) * span).min(table.len());
-            piece(table, &[], g, columns, (top, counting), at * span, to)
+            piece(self.execution, table, &[], g, columns, (top, counting), at * span..to)
         })?;
         let mut out = Vec::with_capacity(chunks.len());
         for chunk in chunks {
@@ -707,7 +706,11 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                 .unwrap_or_else(|| (0..table.len()).collect());
                 let mut out = Vec::new();
                 for gids in gids.chunks(VECTOR_SIZE) {
-                    out.append(&mut cut(finish::group_rows(&table, &[], g, columns, gids)?, top)?);
+                    out.append(&mut cut(
+                        self.execution,
+                        finish::group_rows(&table, &[], g, columns, gids)?,
+                        top,
+                    )?);
                 }
                 Ok::<_, Error>(out)
             })?;
@@ -1127,7 +1130,8 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             let chunk = Chunk::with_rows(vectors, n)?;
             match (&self.cutoff, self.top) {
                 (Some(cut), Some((keys, count))) if count > 0 && n as u64 >= count => {
-                    let mut kept = finish::sort(vec![chunk], keys, Some(count), 0, None)?;
+                    let mut kept =
+                        finish::sort(self.execution, vec![chunk], keys, Some(count), 0, None)?;
                     let first = keys.first().and_then(|k| match k.expr.kind {
                         crate::plan::Kind::Column(c) => Some(c),
                         _ => None,
@@ -1185,13 +1189,13 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                         for from in (0..table.len()).step_by(span) {
                             let to = (from + span).min(table.len());
                             let mut batches = piece(
+                                self.execution,
                                 table,
                                 &sets,
                                 g,
                                 self.columns,
                                 (self.top, counting),
-                                from,
-                                to,
+                                from..to,
                             )?;
                             if let Some(target) = self.target {
                                 for batch in batches {
@@ -1225,7 +1229,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
     /// The error a status that stops the pipeline stands for.
     fn check(&self, s: Status, rt: &mut Rt) -> Error {
         match s.kind() {
-            Kind::Cancelled => match self.cancel.check() {
+            Kind::Cancelled => match self.execution.cancel.check() {
                 Err(e) => e,
                 Ok(()) => Error::interrupt("Interrupted!"),
             },
@@ -1338,35 +1342,35 @@ fn span(top: Option<(&[Key], u64)>, g: &Grouping, counting: bool) -> usize {
     }
 }
 
-/// The groups from `from` to `to` of `table` as chunks, cut to the top N when only a top N reads
+/// The groups in `range` of `table` as chunks, cut to the top N when only a top N reads
 /// them, and cut by the count first when `counting` says the top N can be.
 fn piece(
+    execution: Execution<'_>,
     table: &GroupTable,
     sets: &[(u64, &Distinct)],
     g: &Grouping,
     columns: &[Column],
     (top, counting): (Option<(&[Key], u64)>, bool),
-    from: usize,
-    to: usize,
+    range: std::ops::Range<usize>,
 ) -> Result<Vec<Chunk>> {
     let kept = top.filter(|_| counting).and_then(|(keys, count)| {
         let at = finish::counted(g, keys)?;
-        finish::counted_top(table, at, keys.len() > 1, count, from, to)
+        finish::counted_top(table, at, keys.len() > 1, count, range.start, range.end)
     });
-    let gids = kept.unwrap_or_else(|| (from..to).collect());
+    let gids = kept.unwrap_or_else(|| range.collect());
     let mut out = Vec::new();
     for gids in gids.chunks(VECTOR_SIZE) {
-        out.append(&mut cut(finish::group_rows(table, sets, g, columns, gids)?, top)?);
+        out.append(&mut cut(execution, finish::group_rows(table, sets, g, columns, gids)?, top)?);
     }
     Ok(out)
 }
 
 /// A chunk of groups cut to its top N, when only a top N reads them. Every row of the answer is in
 /// the top N of the chunk it is in.
-fn cut(chunk: Chunk, top: Option<(&[Key], u64)>) -> Result<Vec<Chunk>> {
+fn cut(execution: Execution<'_>, chunk: Chunk, top: Option<(&[Key], u64)>) -> Result<Vec<Chunk>> {
     match top {
         Some((keys, count)) if (count as usize) < chunk.len() => {
-            finish::sort(vec![chunk], keys, Some(count), 0, None)
+            finish::sort(execution, vec![chunk], keys, Some(count), 0, None)
         }
         _ => Ok(vec![chunk]),
     }
@@ -2145,7 +2149,7 @@ mod tests {
         let codes = vec![3, 0, 1, 2, 3, 3, 0, 2, 1];
         let rows = codes.len();
         let v = Vector::stable_dictionary(codes.clone(), Arc::clone(&dictionary)).unwrap();
-        let mut rt = Rt::new(Cancel::new());
+        let mut rt = Rt::new(brew_common::Cancel::new());
         for (pattern, fold) in
             [("%google%", false), ("%GOOGLE%", true), ("http%", false), ("", false)]
         {

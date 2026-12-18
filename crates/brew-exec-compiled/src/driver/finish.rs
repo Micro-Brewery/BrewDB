@@ -14,9 +14,11 @@ use crate::plan::{Column, Key, Kind};
 use crate::rt::join::JoinLayout;
 use crate::rt::table::{Distinct, GroupTable};
 use crate::rt::{Rt, text};
-use brew_common::{Error, LogicalType, PhysicalType, Result, Value};
+use brew_common::memory::reserved_vec;
+use brew_common::{Error, LogicalType, PhysicalType, Reservation, Result, Value};
 use brew_functions::common::compare::order;
 use brew_physical_planner::{ScanDriver, TableReference};
+use brew_pipeline::Execution;
 use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// One value as compiled code wrote it, zero padded to sixteen bytes, or `None` for a null.
@@ -484,6 +486,7 @@ pub(crate) fn cell(b: &[u8]) -> [u8; 16] {
 /// the positions past it are cut with a selection before the sort. Equal keys keep the order they
 /// came in, which is what the stable sort this replaced gave, so the answer did not change.
 pub(crate) fn sort(
+    execution: Execution<'_>,
     chunks: Vec<Chunk>,
     keys: &[Key],
     count: Option<u64>,
@@ -500,9 +503,18 @@ pub(crate) fn sort(
             _ => Err(Error::internal("a sort key the check let through")),
         })
         .collect::<Result<_>>()?;
-    let mut place: Vec<(u32, u32)> = Vec::new();
+    // Row positions and the selected indices survive through delivery. The copied
+    // keys and validity are needed only while comparing rows.
+    let rows = chunks.iter().try_fold(0usize, |n, chunk| {
+        n.checked_add(chunk.len())
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| Error::out_of_memory("too many rows for compiled sort indices"))
+    })?;
+    let mut indices = execution.budget.memory.reservation();
+    let mut place = reserved_vec(rows, &mut indices)?;
     let mut flat: Vec<Vec<Vector>> = vec![Vec::new(); keys.len()];
     for (at, chunk) in chunks.iter().enumerate() {
+        execution.cancel.check()?;
         for (column, &(c, _, _)) in flat.iter_mut().zip(&keys) {
             let vector = chunk.column(c)?;
             // flatten: a key is read as a slice, and only a stage that is not ours hands over a
@@ -511,8 +523,12 @@ pub(crate) fn sort(
         }
         place.extend((0..chunk.len()).map(|i| (at as u32, i as u32)));
     }
-    let columns: Vec<Sorted<'_>> =
-        flat.iter().zip(&keys).map(|(v, &(c, _, _))| Sorted::of(&types[c], v)).collect();
+    let mut workspace = execution.budget.memory.reservation();
+    let mut columns = Vec::with_capacity(keys.len());
+    for (v, &(c, _, _)) in flat.iter().zip(&keys) {
+        execution.cancel.check()?;
+        columns.push(Sorted::of(&types[c], v, rows, &mut workspace)?);
+    }
     let mut failed = None;
     let mut compare = |l: &u32, r: &u32| {
         let (l, r) = (*l as usize, *r as usize);
@@ -557,8 +573,8 @@ pub(crate) fn sort(
     } else if wanted.saturating_mul(8) < place.len() {
         // A few rows out of many: the best ones so far are kept, and a row that is not better than
         // the worst of those is passed over after one comparison, which is most of them.
-        let room = wanted.saturating_mul(4).max(1024);
-        kept = Vec::with_capacity(room);
+        let room = wanted.saturating_mul(4).max(1024).min(rows);
+        kept = reserved_vec(room, &mut indices)?;
         let mut worst = None;
         for n in 0..place.len() as u32 {
             if let Some(w) = worst
@@ -578,7 +594,8 @@ pub(crate) fn sort(
             kept.truncate(wanted);
         }
     } else {
-        kept = (0..place.len() as u32).collect();
+        kept = reserved_vec(rows, &mut indices)?;
+        kept.extend(0..rows as u32);
         if wanted < kept.len() {
             kept.select_nth_unstable_by(wanted - 1, &mut compare);
             kept.truncate(wanted);
@@ -588,8 +605,13 @@ pub(crate) fn sort(
     if let Some(e) = failed {
         return Err(e);
     }
+    drop(columns);
+    drop(flat);
+    drop(workspace);
+    execution.cancel.check()?;
     let mut out = Vec::new();
     for part in kept.get(skip..).unwrap_or_default().chunks(VECTOR_SIZE) {
+        execution.cancel.check()?;
         let mut vectors = Vec::with_capacity(types.len());
         for (c, ty) in types.iter().enumerate() {
             let column: Vec<Value> = part
@@ -627,9 +649,14 @@ enum Keys<'a> {
 }
 
 impl<'a> Sorted<'a> {
-    fn of(ty: &LogicalType, vectors: &'a [Vector]) -> Self {
-        let valid =
-            vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.validity().is_valid(i))).collect();
+    fn of(
+        ty: &LogicalType,
+        vectors: &'a [Vector],
+        rows: usize,
+        held: &mut Reservation,
+    ) -> Result<Self> {
+        let mut valid = reserved_vec(rows, held)?;
+        valid.extend(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.validity().is_valid(i))));
         let native = matches!(
             ty,
             LogicalType::Boolean
@@ -658,35 +685,46 @@ impl<'a> Sorted<'a> {
                 | LogicalType::Varchar
                 | LogicalType::Blob
         );
-        let keys = if native { Self::native(vectors) } else { None };
-        let keys = keys.unwrap_or_else(|| {
-            // row at a time: a key of a type with no native order, compared as values.
-            Keys::Values(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.value_at(i))).collect())
-        });
-        Self { valid, keys }
+        if native {
+            let before = held.bytes();
+            if let Some(keys) = Self::native(vectors, rows, held)? {
+                return Ok(Self { valid, keys });
+            }
+            // A later vector may have invalidated the fast path and dropped its buffer.
+            held.shrink(held.bytes() - before);
+        }
+        // Only the slots are fixed width. A Value may own additional heap data.
+        let mut values = reserved_vec(rows, held)?;
+        values.extend(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.value_at(i))));
+        Ok(Self { valid, keys: Keys::Values(values) })
     }
 
     /// The keys as numbers or bytes, or `None` if a vector is not flat or not a type read here.
-    fn native(vectors: &'a [Vector]) -> Option<Keys<'a>> {
+    fn native(
+        vectors: &'a [Vector],
+        rows: usize,
+        held: &mut Reservation,
+    ) -> Result<Option<Keys<'a>>> {
         macro_rules! all {
             ($keys:ident, $t:ty, $($variant:ident),+) => {{
-                let mut out: Vec<$t> = Vec::new();
+                let mut out: Vec<$t> = reserved_vec(rows, held)?;
                 for v in vectors {
-                    match v.data()? {
-                        $(Data::$variant(b) if b.len() == v.len() => out.extend(b.iter().map(|&x| x as $t)),)+
-                        _ => return None,
+                    match v.data() {
+                        $(Some(Data::$variant(b)) if b.len() == v.len() => out.extend(b.iter().map(|&x| x as $t)),)+
+                        _ => return Ok(None),
                     }
                 }
                 Keys::$keys(out)
             }};
         }
-        Some(match vectors.first()?.data()? {
+        let Some(data) = vectors.first().and_then(Vector::data) else { return Ok(None) };
+        Ok(Some(match data {
             Data::Bool(_) => {
-                let mut out = Vec::new();
+                let mut out = reserved_vec(rows, held)?;
                 for v in vectors {
-                    let Data::Bool(b) = v.data()? else { return None };
+                    let Some(Data::Bool(b)) = v.data() else { return Ok(None) };
                     if b.len() != v.len() {
-                        return None;
+                        return Ok(None);
                     }
                     out.extend(b.iter().map(|&x| u128::from(x)));
                 }
@@ -702,18 +740,18 @@ impl<'a> Sorted<'a> {
             | Data::UInt128(_) => all!(Unsigned, u128, UInt8, UInt16, UInt32, UInt64, UInt128),
             Data::Float32(_) | Data::Float64(_) => all!(Float, f64, Float32, Float64),
             Data::Varlen(_) => {
-                let mut out = Vec::new();
+                let mut out = reserved_vec(rows, held)?;
                 for v in vectors {
-                    let Data::Varlen(s) = v.data()? else { return None };
+                    let Some(Data::Varlen(s)) = v.data() else { return Ok(None) };
                     if s.len() != v.len() {
-                        return None;
+                        return Ok(None);
                     }
                     out.extend((0..v.len()).map(|i| s.bytes(i).unwrap_or_default()));
                 }
                 Keys::Bytes(out)
             }
-            _ => return None,
-        })
+            _ => return Ok(None),
+        }))
     }
 
     /// The order of rows `l` and `r`, both of them not null.
