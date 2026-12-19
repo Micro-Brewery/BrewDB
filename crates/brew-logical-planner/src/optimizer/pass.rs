@@ -189,6 +189,7 @@ impl OptimizerPipeline {
 /// [`crate::optimizer::estimate::Facts::generation`].
 #[derive(Debug, Clone, Default)]
 pub struct Context {
+    all_disabled: bool,
     disabled: Vec<&'static str>,
     custom_disabled: BTreeSet<String>,
     facts: Arc<crate::optimizer::estimate::Facts>,
@@ -218,6 +219,12 @@ impl Context {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Skip all optional passes, including extension rules. Mandatory lowering
+    /// runs outside the pass sequence.
+    pub fn disable_all(&mut self) {
+        self.all_disabled = true;
     }
 
     /// Turns off the passes named in DuckDB's comma separated spelling.
@@ -318,7 +325,8 @@ impl Context {
     /// Whether the pass by that name has been turned off.
     #[must_use]
     pub fn is_disabled(&self, name: &str) -> bool {
-        self.disabled.contains(&name)
+        self.all_disabled
+            || self.disabled.contains(&name)
             || (!self.custom_disabled.is_empty()
                 && self.custom_disabled.contains(&name.to_ascii_lowercase()))
     }
@@ -505,6 +513,14 @@ mod tests {
         let context = Context::without("expression_rewriter").expect("a name that is a pass");
         assert!(context.is_disabled("expression_rewriter"));
         assert!(!context.is_disabled("unused_columns"));
+    }
+
+    #[test]
+    fn disabling_the_optimizer_covers_built_in_and_extension_rules() {
+        let mut context = Context::new();
+        context.disable_all();
+        assert!(crate::optimizer::PASSES.iter().all(|pass| context.is_disabled(pass.name())));
+        assert!(context.is_disabled("extension_rule"));
     }
 
     #[test]

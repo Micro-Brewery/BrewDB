@@ -501,6 +501,7 @@ pub fn register(r: &mut RegistryBuilder, zone: &str) -> Result<()> {
             Behaviour::Honoured => match name {
                 "threads"
                 | "memory_limit"
+                | "enable_optimizer"
                 | "disabled_optimizers"
                 | "default_collation"
                 | "current_dialect" => {}

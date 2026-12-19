@@ -6,8 +6,10 @@ use brew_common::{Error, Result, Rule, Value, human};
 
 pub const CACHE: ConfigKey<u64> = ConfigKey::new("graph.cache_bytes");
 pub const NARROW: ConfigKey<usize> = ConfigKey::new("graph.narrow_bytes");
+pub const ENABLE_OPTIMIZER: ConfigKey<bool> = ConfigKey::new("enable_optimizer");
 
 pub fn register(r: &mut RegistryBuilder) -> Result<()> {
+    r.register(ENABLE_OPTIMIZER, ALL, &[], true, boolean_of, ToString::to_string)?;
     r.register(
         ConfigKey::new("disabled_optimizers"),
         ALL,
