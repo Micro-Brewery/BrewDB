@@ -1,6 +1,9 @@
 //! Physical duplicate-elimination operator (`Distinct`).
 
+#[cfg(test)]
+mod local;
 mod sink;
+
 use std::sync::Arc;
 
 use brew_common::{Error, Result};
@@ -8,6 +11,14 @@ use brew_expr::{BoundSchema, ExprRef, Slice};
 
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
+
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) enum Stage {
+    Single,
+    Local(std::num::NonZeroUsize),
+    Final(crate::operators::exchange::HashExchange),
+}
 
 /// Hash-based duplicate elimination over the whole row or `DISTINCT ON` key expressions.
 #[derive(Debug, Clone)]
@@ -22,13 +33,17 @@ pub struct Distinct {
     pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
-    /// Only a direct, validated exchange can supply whole-partition morsels.
+    /// Only the forced, unordered test plan can split duplicate elimination.
     #[cfg(test)]
-    pub(crate) partitioning: Option<crate::operators::exchange::HashExchange>,
+    pub(crate) stage: Stage,
 }
 
 impl PhysicalOperator for Distinct {
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
+        #[cfg(test)]
+        if matches!(self.stage, Stage::Local(_)) {
+            return Ok(crate::ExecutionCapabilities::STREAM);
+        }
         Ok(crate::ExecutionCapabilities::BREAKER)
     }
 
@@ -37,11 +52,19 @@ impl PhysicalOperator for Distinct {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
+        #[cfg(test)]
+        if let Stage::Local(limit) = self.stage {
+            return Ok(crate::OperatorStates::stream(Arc::new(local::LocalDistinct {
+                limit,
+                memory: resources.memory.clone(),
+                cancel: resources.cancel.clone(),
+            })));
+        }
         let (distinct, output) =
             sink::DistinctSink::new(ctx.plan, ctx.input(0)?, &self.exprs, resources.memory)?;
         let distinct = distinct.in_session(ctx.session);
         #[cfg(test)]
-        if self.partitioning.is_some() {
+        if matches!(self.stage, Stage::Final(_)) {
             let sink = sink::partitioned::Partitioned::new(distinct, resources.cancel);
             return Ok(crate::OperatorStates::breaker(Arc::new(sink), Arc::new(output)));
         }
@@ -53,15 +76,29 @@ impl PhysicalOperator for Distinct {
     }
 
     fn role(&self) -> PhysicalRole {
+        #[cfg(test)]
+        if matches!(self.stage, Stage::Local(_)) {
+            return PhysicalRole::Streaming;
+        }
         PhysicalRole::Breaker
     }
 
     fn name(&self) -> &str {
         #[cfg(test)]
-        if self.partitioning.is_some() {
-            return "FinalDistinct";
+        match self.stage {
+            Stage::Local(_) => return "LocalDistinct",
+            Stage::Final(_) => return "FinalDistinct",
+            Stage::Single => {}
         }
         "Distinct"
+    }
+
+    #[cfg(test)]
+    fn explain_detail(&self) -> Option<String> {
+        match self.stage {
+            Stage::Local(limit) => Some(format!("max_keys={limit}")),
+            _ => None,
+        }
     }
 
     fn inputs(&self) -> &[usize] {
@@ -83,7 +120,15 @@ impl PhysicalOperator for Distinct {
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
         #[cfg(test)]
-        if let Some(required) = &self.partitioning
+        if let Stage::Local(_) = self.stage
+            && (!self.exprs.is_empty()
+                || self.output.types() != [brew_common::LogicalType::BigInt]
+                || child.node.downcast_ref::<crate::Project>().is_none())
+        {
+            return Err(Error::internal("LocalDistinct requires one projected BIGINT"));
+        }
+        #[cfg(test)]
+        if let Stage::Final(required) = &self.stage
             && (!self.exprs.is_empty()
                 || self.output.width() != 1
                 || child.node.downcast_ref() != Some(required)
