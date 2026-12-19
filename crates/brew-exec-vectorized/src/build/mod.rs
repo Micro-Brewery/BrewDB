@@ -59,7 +59,6 @@ pub(crate) use test_support::{TestCatalog, TestStore};
 
 use std::sync::Arc;
 
-use brew_common::bounds::{Bound, Op};
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
@@ -250,10 +249,8 @@ pub fn build_measured_into<'a>(
 /// filter only tells the scan which parts its zone maps rule out and is not applied to a row.
 ///
 /// Every row of every part the zone maps leave alive goes to `sink`, filtered or not, so the sink
-/// has to run the predicate itself. The compiled engine is the caller: its body runs the filter as
-/// part of the pipeline, and what it wants from the vectorized engine is only to not be handed the parts
-/// that cannot hold a row it keeps. A filter that ran here as well would be compared twice, which on
-/// ClickBench cost the queries whose filter keeps most rows 10 to 25%.
+/// has to run the predicate itself. Compiled pipelines now obtain the same
+/// separation through the physical scan driver.
 ///
 /// # Errors
 ///
@@ -318,7 +315,7 @@ pub fn build_cut_into<'a>(
 /// the first as its own and the rest as set aside, the way a scan on the driving side of joins
 /// reads the handoffs of the joins above it.
 ///
-/// The compiled engine is the caller. It runs a join's build side itself, so it fills each handoff
+/// A caller running a join's build side itself fills each handoff
 /// from the keys its own table holds, before the scan is built, and the scan reads it as it would
 /// read one the vectorized engine's build side filled. See [`Handoff`].
 ///
@@ -561,8 +558,6 @@ fn build_from<'a>(
         done: Vec::new(),
         reads: false,
         drivers: Vec::new(),
-        pruning: Vec::new(),
-        needles: Vec::new(),
         sideways: handoffs.next(),
         above: handoffs.collect(),
         armed: Vec::new(),
@@ -747,25 +742,8 @@ struct Building<'a, 'b> {
     reads: bool,
     /// One per entry of `done`, in the same order.
     drivers: Vec<Arc<Driver>>,
-    /// The bounds tests the filter arm worked out for the scan it is about to walk into.
-    ///
-    /// A scan is built before the filter above it, because the filter needs the schema the scan
-    /// produces, so by the time there is a filter to read there is already a scan that cannot be
-    /// told anything. This carries the tests the other way, down the one step from a filter to its
-    /// own input, and the scan arm takes them. It is empty every other time it is read, and empty
-    /// means hand out every row group, which is what every scan did before pruning existed.
-    pruning: Vec<(usize, Op, Bound)>,
-    /// The text the `LIKE` conjuncts of that same filter need every row to hold, travelling the same
-    /// one step down and cleared everywhere `pruning` is.
-    needles: Vec<(usize, Vec<u8>)>,
-    /// The runtime filter of the join whose driving side is being walked into, for the scan at the
-    /// bottom of it.
-    ///
-    /// The same one step down that `pruning` is, except that it survives more than one step: a scan
-    /// under a filter under a join is the shape this is worth the most on. What it does not survive
-    /// is anything that decides which rows come out by counting rather than by value, because a scan
-    /// that drops rows under a `LIMIT` changes which rows reach the limit. [`Builder::node`] clears
-    /// it for every node that is not a scan, a filter or a projection.
+    /// Runtime feedback from a join for its driving scan. Unlike static
+    /// predicate bounds this can travel through filters and projections.
     sideways: Option<Arc<Sideways<'a>>>,
     /// The runtime filters of joins further up, for the same scan.
     ///

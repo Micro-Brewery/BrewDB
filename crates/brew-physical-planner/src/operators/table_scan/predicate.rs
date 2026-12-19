@@ -1,7 +1,7 @@
 //! Stored scan predicate and its logical origin.
 
 use crate::InputBindings;
-use brew_common::Result;
+use brew_common::{Error, Result};
 use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::{
     Filter, NodeRef, Plan,
@@ -35,9 +35,25 @@ impl ScanPredicate {
     /// Bind a complete predicate only when its logical input supports row evaluation.
     pub fn bind(plan: &Plan, logical: NodeRef, output: &BoundSchema) -> Result<Option<Self>> {
         let Some(filter) = plan.node(logical).downcast_ref::<Filter>() else { return Ok(None) };
-        let Some(bounds) = bounds::into_scan(plan, logical) else { return Ok(None) };
+        let Some(mut bounds) = bounds::into_scan(plan, logical) else { return Ok(None) };
         let predicate = filter.predicate;
         let inputs = InputBindings::resolve(plan, &[predicate], output)?;
+        // Logical bounds name columns by binding. Like the expression executor,
+        // the scan needs output positions, including for partial/whole proofs.
+        let Some(scan) = plan.node(filter.input).catalog_scan() else { return Ok(None) };
+        for slot in bounds
+            .tests
+            .iter_mut()
+            .chain(bounds.conjuncts.iter_mut().flatten().flatten())
+            .map(|test| &mut test.0)
+            .chain(bounds.needles.iter_mut().map(|needle| &mut needle.0))
+        {
+            *slot = output
+                .bindings()
+                .iter()
+                .position(|b| b.table == scan.index && b.column as usize == *slot)
+                .ok_or_else(|| Error::internal("missing scan predicate column"))?;
+        }
         Ok(Some(Self { logical, predicate, inputs, bounds }))
     }
 }
