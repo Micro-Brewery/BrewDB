@@ -225,7 +225,7 @@ impl Aggregate {
         self.prepare_bounded_with_counters(ctx, memory, bound, counted_input, None)
     }
 
-    /// Prepare as in [`Self::prepare_bounded`], charging spill writes to the
+    /// Prepare as in [`Self::prepare_bounded`], charging spill I/O to the
     /// same operator counters as the sink and source when available.
     ///
     /// # Errors
