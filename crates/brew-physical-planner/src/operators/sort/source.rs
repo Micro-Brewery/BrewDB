@@ -376,17 +376,15 @@ impl Merge {
         self.heads.iter().all(|head| head.at >= head.chunk.len())
     }
 
-    /// The run whose next row comes first, or `None` when they are all spent.
-    fn best(&self) -> Option<usize> {
-        let mut best: Option<(usize, &[u8])> = None;
-        for (index, head) in self.heads.iter().enumerate() {
-            let Some(order) = head.order() else { continue };
-            match best {
-                Some((_, so_far)) if order >= so_far => {}
-                _ => best = Some((index, order)),
-            }
-        }
-        best.map(|(index, _)| index)
+    /// First remaining row outside `skip`. The run index settles even an exact tie in the
+    /// ordering bytes, just as taking the first minimum in run order would.
+    fn best(&self, skip: Option<usize>) -> Option<(&[u8], usize)> {
+        self.heads
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != skip)
+            .filter_map(|(index, head)| Some((head.order_at(head.at)?, index)))
+            .min()
     }
 
     /// The next chunk of the answer, or `None` once the runs are spent.
@@ -398,23 +396,31 @@ impl Merge {
     fn next(&mut self) -> Result<Option<Chunk>> {
         let mut pieces: Vec<Chunk> = Vec::new();
         let mut rows = 0usize;
+        let mut next = None;
         while rows < VECTOR_SIZE {
-            let Some(winner) = self.best() else { break };
-            let from = self.heads[winner].at;
-            loop {
-                self.heads[winner].at += 1;
-                rows += 1;
-                if rows == VECTOR_SIZE || self.heads[winner].at >= self.heads[winner].chunk.len() {
-                    break;
-                }
-                if self.best() != Some(winner) {
-                    break;
-                }
-            }
+            let Some(winner) = next.take().or_else(|| self.best(None).map(|(_, index)| index))
+            else {
+                break;
+            };
             let head = &self.heads[winner];
-            pieces.push(head.slice(from, head.at - from)?);
-            if self.heads[winner].at >= self.heads[winner].chunk.len() {
-                self.heads[winner].refill()?;
+            let from = head.at;
+            let mut end = head.chunk.len().min(from + (VECTOR_SIZE - rows));
+            // Only the winner moves. The smallest other head bounds the whole slice and
+            // wins the next one if it cuts this one short. A refill requires a fresh choice.
+            if from + 1 < end
+                && let Some(bound) = self.best(Some(winner))
+                && let Some(at) = (from + 1..end)
+                    .find(|&at| head.order_at(at).is_none_or(|order| (order, winner) > bound))
+            {
+                end = at;
+                next = Some(bound.1);
+            }
+            let head = &mut self.heads[winner];
+            head.at = end;
+            rows += end - from;
+            pieces.push(head.slice(from, end - from)?);
+            if end == head.chunk.len() {
+                head.refill()?;
             }
         }
         if rows == 0 {
@@ -465,12 +471,12 @@ impl Head {
         Ok(head)
     }
 
-    /// The bytes the merge compares this run by, or `None` when it has nothing left.
-    fn order(&self) -> Option<&[u8]> {
-        if self.at >= self.chunk.len() {
+    /// The ordering column may still hold the last block after the payload is spent.
+    fn order_at(&self, at: usize) -> Option<&[u8]> {
+        if at >= self.chunk.len() {
             return None;
         }
-        self.order.bytes_at(self.at)
+        self.order.bytes_at(at)
     }
 
     /// `len` rows of the payload starting at `from`, sharing the pages rather than copying them.
@@ -584,12 +590,6 @@ mod tests {
 
     /// [`run`] cut into blocks at `starts` as well, with the blocks of each stretch.
     fn cut_at(number: u64, keys: &[i64], starts: &[usize]) -> (Runs, Vec<std::ops::Range<usize>>) {
-        let types = vec![LogicalType::BigInt, LogicalType::Blob];
-        let mut file = Runs::new("test", types, None).expect("a run file");
-        let stretches = file.begin_at(keys.len(), starts).expect("the row count");
-        let payload = Vector::flat(LogicalType::BigInt, Data::Int64(keys.to_vec().into()))
-            .expect("bigints are an i64 layout");
-        file.column(&payload).expect("the payload column");
         let orders: Vec<[u8; ORDER]> = keys
             .iter()
             .enumerate()
@@ -601,6 +601,20 @@ mod tests {
                 order_of(&bytes, (number, at as u64))
             })
             .collect();
+        write_run(keys, &orders, starts)
+    }
+
+    fn write_run(
+        values: &[i64],
+        orders: &[[u8; ORDER]],
+        starts: &[usize],
+    ) -> (Runs, Vec<std::ops::Range<usize>>) {
+        let types = vec![LogicalType::BigInt, LogicalType::Blob];
+        let mut file = Runs::new("test", types, None).expect("a run file");
+        let stretches = file.begin_at(values.len(), starts).expect("the row count");
+        let payload = Vector::flat(LogicalType::BigInt, Data::Int64(values.to_vec().into()))
+            .expect("bigints are an i64 layout");
+        file.column(&payload).expect("the payload column");
         let blocks: Vec<_> = file.blocks().collect();
         for block in blocks {
             file.part(&ordering(&orders[block]).expect("blobs")).expect("the ordering column");
@@ -706,12 +720,13 @@ mod tests {
     /// at first, which is the thing a stable sort promises not to do.
     #[test]
     fn a_tie_goes_to_whichever_row_arrived_first() {
-        // Both rows are 5, so the payload cannot say which came first and the ordering bytes have
-        // to. The run written second is handed to the merge first, so a merge that took the runs in
-        // the order it was given them would get this backwards.
-        assert_eq!(merged(vec![run(1, &[5, 5]), run(0, &[5, 5])]).len(), 4);
-        assert!(order_of(&[0; KEY], (0, 0)) < order_of(&[0; KEY], (1, 0)));
-        assert!(order_of(&[0; KEY], (0, 0)) < order_of(&[0; KEY], (0, 1)));
+        let row = |morsel, at| order_of(&[0; KEY], (morsel, at));
+        // Duplicate arrivals are artificial. They exercise the final tie breaker in both
+        // directions: the earlier run keeps a tie and the later run must yield one.
+        let first = write_run(&[1, 2, 3], &[row(0, 1), row(0, 1), row(1, 0)], &[]).0;
+        let second = write_run(&[4, 5, 6], &[row(0, 0), row(0, 1), row(0, 2)], &[]).0;
+        let third = write_run(&[7, 8], &[row(0, 1), row(0, 256)], &[1]).0;
+        assert_eq!(merged(vec![first, second, third]), [4, 1, 2, 5, 7, 6, 8, 3]);
     }
 
     /// Runs longer than a block, so the merge has to read the next chunk of each of them partway
