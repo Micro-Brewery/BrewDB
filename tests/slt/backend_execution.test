@@ -119,6 +119,16 @@ SELECT k FROM sort_input ORDER BY k DESC;
 ----
 could not allocate
 
+# One 8192-row batch needs 168 KiB for the integer sort alone.
+# Its input is still live and adds at least 32 KiB.
+statement ok
+SET memory_limit = '192KiB';
+
+statement error
+SELECT k FROM sort_input ORDER BY k DESC;
+----
+could not allocate
+
 statement ok
 RESET memory_limit;
 

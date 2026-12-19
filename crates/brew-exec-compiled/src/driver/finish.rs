@@ -6,8 +6,10 @@
 //! same way: each key is a cell with a null byte after it, and each accumulator is finished into a
 //! cell by the rule its [`AccOp`] names.
 
+use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 
+use super::output::StageOutput;
 use crate::codegen::{AccOp, Grouping, qir_type};
 use crate::ir::eval::pow10;
 use crate::plan::{Column, Key, Kind};
@@ -487,7 +489,7 @@ pub(crate) fn cell(b: &[u8]) -> [u8; 16] {
 /// came in, which is what the stable sort this replaced gave, so the answer did not change.
 pub(crate) fn sort(
     execution: Execution<'_>,
-    chunks: Vec<Chunk>,
+    chunks: &[Chunk],
     keys: &[Key],
     count: Option<u64>,
     offset: u64,
@@ -514,14 +516,18 @@ pub(crate) fn sort(
     // A local TopN cuts a single chunk. Its indices already address that
     // chunk directly, so only a multi-chunk sort needs a position map.
     let mut place = if chunks.len() > 1 { Some(reserved_vec(rows, &mut indices)?) } else { None };
-    let mut flat: Vec<Vec<Vector>> = vec![Vec::new(); keys.len()];
+    let mut flat: Vec<Vec<Cow<'_, Vector>>> = vec![Vec::new(); keys.len()];
     for (at, chunk) in chunks.iter().enumerate() {
         execution.cancel.check()?;
         for (column, &(c, _, _)) in flat.iter_mut().zip(&keys) {
             let vector = chunk.column(c)?;
             // flatten: a key is read as a slice, and only a stage that is not ours hands over a
             // vector that is not flat already.
-            column.push(if vector.data().is_some() { vector.clone() } else { vector.flatten()? });
+            column.push(if vector.data().is_some() {
+                Cow::Borrowed(vector)
+            } else {
+                Cow::Owned(vector.flatten()?)
+            });
         }
         if let Some(place) = &mut place {
             place.extend((0..chunk.len()).map(|i| (at as u32, i as u32)));
@@ -655,7 +661,7 @@ enum Keys<'a> {
 impl<'a> Sorted<'a> {
     fn of(
         ty: &LogicalType,
-        vectors: &'a [Vector],
+        vectors: &'a [Cow<'_, Vector>],
         rows: usize,
         held: &mut Reservation,
     ) -> Result<Self> {
@@ -705,7 +711,7 @@ impl<'a> Sorted<'a> {
 
     /// The keys as numbers or bytes, or `None` if a vector is not flat or not a type read here.
     fn native(
-        vectors: &'a [Vector],
+        vectors: &'a [Cow<'_, Vector>],
         rows: usize,
         held: &mut Reservation,
     ) -> Result<Option<Keys<'a>>> {
@@ -721,7 +727,7 @@ impl<'a> Sorted<'a> {
                 Keys::$keys(out)
             }};
         }
-        let Some(data) = vectors.first().and_then(Vector::data) else { return Ok(None) };
+        let Some(data) = vectors.first().and_then(|v| v.data()) else { return Ok(None) };
         Ok(Some(match data {
             Data::Bool(_) => {
                 let mut out = reserved_vec(rows, held)?;
@@ -783,12 +789,12 @@ fn float_order(l: f64, r: f64) -> Ordering {
     }
 }
 
-/// The table rows named by column `ordinal` of `chunks`, read back in the order they are named.
+/// The table rows named by column `ordinal` of `input`, read back in the order they are named.
 ///
 /// Late-materialization table fetch over rows the compiled engine produced: the ordinals are read
 /// in file order, each once, and then put back into the order the stage before gave them.
-pub(crate) fn fetch(
-    chunks: Vec<Chunk>,
+pub(super) fn fetch(
+    input: StageOutput,
     table_ref: &TableReference,
     columns: &[Column],
     ordinal: usize,
@@ -797,20 +803,18 @@ pub(crate) fn fetch(
 ) -> Result<Vec<Chunk>> {
     let specs: Vec<(&str, LogicalType)> =
         columns.iter().map(|c| (c.name.as_str(), c.ty.clone())).collect();
-    let mut out = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        let count = chunk.len();
-        if count == 0 {
-            continue;
+    let mut out =
+        if target.is_some() { Vec::new() } else { Vec::with_capacity(input.chunks.len()) };
+    input.consume(|chunk| {
+        if chunk.is_empty() {
+            return Ok(false);
         }
         let batch =
-            brew_physical_planner::Fetch::gather(&chunk, chunk.column(ordinal)?, false, |rows| {
+            brew_physical_planner::Fetch::gather(chunk, chunk.column(ordinal)?, false, |rows| {
                 host.fetch_rows(table_ref, &specs, rows)
             })?;
-        if super::output::emit(target, &mut out, batch)? {
-            break;
-        }
-    }
+        super::output::emit(target, &mut out, batch)
+    })?;
     Ok(out)
 }
 
