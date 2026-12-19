@@ -14,6 +14,20 @@ FROM range(40000) t(r) ORDER BY b, a;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Sort\) spilled .*
 
+# Keep a full sort below the two limits. The answer straddles a merge output boundary.
+query II
+SELECT * FROM (
+    SELECT r, CASE WHEN r % 7 = 0 THEN NULL ELSE r % 113 END AS k
+    FROM range(40000) t(r) ORDER BY k DESC NULLS FIRST, r DESC OFFSET 1
+) s LIMIT 6 OFFSET 8189;
+----
+33326	104
+33213	104
+33100	104
+32987	104
+32874	104
+32761	104
+
 statement ok
 SET memory_limit = '6MiB';
 
