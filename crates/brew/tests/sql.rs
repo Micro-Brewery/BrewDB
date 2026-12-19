@@ -5126,14 +5126,12 @@ fn a_view_reports_itself_and_the_statement_it_was_written_as() {
 fn the_engine_answers_for_its_optimizer_passes_and_its_extensions() {
     let db = database();
     let text = |value: &str| Value::Varchar(value.to_string());
-    // Forty four on the pin and forty four here, because the table is the set of names
-    // `SET disabled_optimizers` takes and brew takes every one of them.
+    // The pinned table lists upstream names, including passes without a local implementation.
     assert_eq!(
         rows(&db, "SELECT count(*) FROM duckdb_optimizers()"),
-        vec![vec![Value::BigInt(44)]]
+        vec![vec![Value::BigInt(46)]]
     );
-    // The eight brew has actually written are all in that list rather than names of its own, which
-    // is what makes a corpus file written against DuckDB turn off the pass it meant.
+    // These local passes use upstream spellings.
     assert_eq!(
         rows(
             &db,
@@ -6808,8 +6806,7 @@ fn every_name_the_pass_list_publishes_is_a_name_the_statement_accepts() {
     }
     let all = names.join(",");
     db.execute(&format!("SET disabled_optimizers = '{all}'")).expect("every pass off at once");
-    // Read back in alphabetical order rather than in the order they run, because that is the order
-    // the binary reads them back in and the setting is a compatibility surface.
+    // Lists with BrewDB-only names retain their alphabetical order.
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(db.setting("disabled_optimizers").unwrap(), sorted.join(","));
@@ -6835,7 +6832,13 @@ fn a_pass_duckdb_has_and_brew_has_not_built_is_taken_and_does_nothing() {
     // absence changes no answer.
     let db = Database::new();
     let folded = db.plan("SELECT 1 + 2").unwrap();
-    for name in ["compressed_materialization", "join_filter_pushdown", "common_subexpressions"] {
+    for name in [
+        "compressed_materialization",
+        "join_filter_pushdown",
+        "common_subexpressions",
+        "projection_placement",
+        "redundant_order_keys",
+    ] {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
         assert_eq!(db.plan("SELECT 1 + 2").unwrap(), folded, "{name} turned something off");
@@ -6866,18 +6869,15 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
     // The list is written down rather than discovered, so the thing that can go wrong with it is a
     // typo, and a typo in it is a corpus file that fails on a name the binary is happy with.
     let db = Database::new();
-    for name in brew_logical_planner::optimizer::UPSTREAM {
+    let names = brew_logical_planner::optimizer::upstream_optimizers();
+    for &name in names {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(
-        brew_logical_planner::optimizer::UPSTREAM.len(),
-        44,
-        "the pinned binary lists forty four"
-    );
+    assert_eq!(names.len(), 46, "pinned DuckDB v2.0.0");
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
-    assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
+    assert!(!names.contains(&"dependent_group_keys"));
 }
 
 #[test]

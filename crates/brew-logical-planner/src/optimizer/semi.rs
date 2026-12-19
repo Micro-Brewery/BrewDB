@@ -63,7 +63,7 @@ use crate::optimizer::walk;
 pub struct MarkToSemi;
 
 impl Pass for MarkToSemi {
-    /// Local rather than one of DuckDB's forty four, which have no name for this.
+    /// DuckDB has no separate name for this rewrite.
     ///
     /// DuckDB does the same rewrite inside its filter pushdown, and borrowing that name would mean
     /// `SET disabled_optimizers = 'filter_pushdown'` turned off two passes here and one there.

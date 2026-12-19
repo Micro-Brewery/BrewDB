@@ -992,7 +992,7 @@ impl<'a> Building<'a, '_> {
         let strategy_rows = if strategies { registries().rows() } else { Vec::new() };
         let mut context = SystemTableContext::new(self.session, self.memory)
             .with_strategies(&strategy_rows)
-            .with_optimizers(&brew_logical_planner::optimizer::UPSTREAM);
+            .with_optimizers(brew_logical_planner::optimizer::upstream_optimizers());
         context.arguments = &values;
         context.implementation =
             plan.system_functions.get(&index).map(|entry| entry.implementation().as_ref() as _);

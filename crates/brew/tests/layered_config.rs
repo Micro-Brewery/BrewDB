@@ -216,7 +216,17 @@ fn optimizer_pragmas_override_the_database_default_for_one_session() {
     assert_eq!(b.plan(sql).unwrap(), folded);
     assert!(a.execute("SET SESSION enable_optimizer = 'invalid'").is_err());
     assert_eq!(a.plan(sql).unwrap(), unfolded);
-    a.execute("SET disabled_optimizers = 'expression_rewriter'").unwrap();
+    // The list is global. The two upstream-only names leave folding enabled on b.
+    a.execute("SET disabled_optimizers = 'projection_placement,redundant_order_keys'").unwrap();
+    assert_eq!(b.plan(sql).unwrap(), folded);
+    assert_eq!(a.plan(sql).unwrap(), unfolded);
+    b.execute("SET disabled_optimizers = 'redundant_order_keys,expression_rewriter'").unwrap();
+    assert_eq!(b.plan(sql).unwrap(), unfolded);
+    assert!(a.execute("SET disabled_optimizers = 'top_n,no_such_pass'").is_err());
+    assert_eq!(
+        a.config_snapshot().text("disabled_optimizers").unwrap(),
+        "expression_rewriter,redundant_order_keys"
+    );
     a.execute("PRAGMA enable_optimizer").unwrap();
     assert_eq!(a.plan(sql).unwrap(), unfolded);
     a.execute("RESET disabled_optimizers").unwrap();
