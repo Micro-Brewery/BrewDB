@@ -17,8 +17,8 @@ For each build and round, take the median and inclusive interquartile range (IQR
 | Alone, #95 first | 4/6 | +4.2750 | 4.3219 | +4.1192 | 4.3774 |
 | Alone, #96 first | 5/6 | +1.7167 | 0.9462 | +1.7260 | 0.8420 |
 | Alone, both orders | 9/12 | +2.1050 | 3.9680 | +2.1090 | 3.7503 |
-| After diagnostics, #95 first | 1/1 | +6.1250 | — | +6.1310 | — |
-| After diagnostics, #96 first | 0/1 | −2.9695 | — | −2.9695 | — |
+| After diagnostics, #95 first | 1/1 | +6.1250 | one pair | +6.1310 | one pair |
+| After diagnostics, #96 first | 0/1 | −2.9695 | one pair | −2.9695 | one pair |
 
 For the twelve pairs alone, the medians of client medians were 331.003 and 332.795 ms. Median within-run IQRs were 5.741 and 6.174 ms. The corresponding engine medians were 330.490 and 332.291 ms with IQRs of 5.711 and 6.220 ms. The median paired relative changes were +0.638% and +0.640%. Dropping any one pair left the client difference between +2.059 and +2.151 ms. Taking client minus engine on each reading and then pairing the medians gave −0.017 ms. This leaves little evidence of increased exchange overhead. The wider range of individual differences (−2.867 to +9.464 ms for the client) and the two extra pairs limit what can be inferred.
 
@@ -28,9 +28,9 @@ Other queries show why the series matter. Each cell gives the median client and 
 |---|---:|---:|---:|
 | Q23 | −0.146 / −0.163 (1) | +1.012 / +1.043 (4) | −0.214 / −0.239 (3) |
 | Q28 | +8.113 / +8.079 (2) | +5.715 / +5.639 (4) | −1.669 / −1.643 (3) |
-| Q7 | +0.652 / +0.658 (1) | +0.487 / +0.478 (3) | — |
-| Q12 | −2.072 / −2.066 (0) | +1.614 / +1.595 (3) | — |
-| Q36 | +0.390 / +0.429 (1) | +0.715 / +0.771 (3) | — |
+| Q7 | +0.652 / +0.658 (1) | +0.487 / +0.478 (3) | unmeasured |
+| Q12 | −2.072 / −2.066 (0) | +1.614 / +1.595 (3) | unmeasured |
+| Q36 | +0.390 / +0.429 (1) | +0.715 / +0.771 (3) | unmeasured |
 
 Q23 alone had only two slower engine pairs. Client difference IQRs alone were 1.614 ms for Q23 and 11.809 ms for Q28. Q28 after diagnostics gave +6.784 ms with #95 first and −5.993 ms with #96 first on the client. The archive flags an external process during the #95 half of Q28 pair nine. That pair remains in the table. Q7's selected series split by first build gave +1.175 and −0.532 ms. Q12 reversed direction between series. The selected series was chosen after seeing the full results. The previous query for Q18 was Q17 in both series. For Q23 the previous query changed from Q22 to Q19, and for Q28 it changed from Q27 to Q26. Each query still had its own warmups. The difference between series alone cannot establish an effect of the predecessor.
 
