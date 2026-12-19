@@ -7658,6 +7658,32 @@ fn operator<'a>(
 }
 
 #[test]
+fn spill_metrics_belong_to_the_writer_and_reset_between_queries() {
+    let db = threaded(1);
+    for (kind, sql, limit) in [
+        (
+            "Sort",
+            "SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(40000) t(r) ORDER BY b, a",
+            2,
+        ),
+        (
+            "Aggregate",
+            "SELECT r::VARCHAR AS k, min(r), count(*) FROM range(30000) t(r) GROUP BY k",
+            6,
+        ),
+    ] {
+        for budget in [limit, 64] {
+            db.execute(&format!("SET memory_limit='{budget}MiB'")).unwrap();
+            let result = db.query(sql).unwrap();
+            let metrics = result.metrics().unwrap();
+            let written = operator(metrics, kind).bytes_spilled;
+            assert_eq!(written > 0, budget == limit, "{kind} at {budget} MiB");
+            assert_eq!(metrics.resource.bytes_spilled, written);
+        }
+    }
+}
+
+#[test]
 fn union_all_filters_before_a_single_projected_result() {
     let left = vec!["(1)"; VECTOR_SIZE].join(",");
     let pair = format!("VALUES {left} UNION ALL VALUES (2),(3)");

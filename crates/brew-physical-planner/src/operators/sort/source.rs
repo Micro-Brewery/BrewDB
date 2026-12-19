@@ -585,7 +585,7 @@ mod tests {
     /// [`run`] cut into blocks at `starts` as well, with the blocks of each stretch.
     fn cut_at(number: u64, keys: &[i64], starts: &[usize]) -> (Runs, Vec<std::ops::Range<usize>>) {
         let types = vec![LogicalType::BigInt, LogicalType::Blob];
-        let mut file = Runs::new("test", types).expect("a run file");
+        let mut file = Runs::new("test", types, None).expect("a run file");
         let stretches = file.begin_at(keys.len(), starts).expect("the row count");
         let payload = Vector::flat(LogicalType::BigInt, Data::Int64(keys.to_vec().into()))
             .expect("bigints are an i64 layout");

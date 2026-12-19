@@ -109,6 +109,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
+use brew_common::metrics::Counters;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
 use brew_logical_planner::{Plan, SortKey};
 use brew_pipeline::Sink;
@@ -176,6 +177,7 @@ pub(crate) struct SortSink {
     /// The input's types, which are also the output's, since a sort changes no column.
     types: Vec<LogicalType>,
     memory: Memory,
+    counters: Option<Arc<Counters>>,
     /// Every instance's rows and the chunks they point into, waiting for the sort.
     gathered: Mutex<Combined>,
     /// What those rows are charged, taken from the instances that gathered them and given back
@@ -708,6 +710,7 @@ impl SortSink {
         input: &BoundSchema,
         keys: Vec<SortKey>,
         memory: &Memory,
+        counters: Option<Arc<Counters>>,
     ) -> Result<(Self, SortSource)> {
         let exprs: Vec<_> = keys.iter().map(|key| key.expr).collect();
         let types: Vec<_> = exprs.iter().map(|&expr| plan.expr_type(expr).clone()).collect();
@@ -725,6 +728,7 @@ impl SortSink {
             keys,
             types: input.types(),
             memory: memory.clone(),
+            counters,
             gathered: Mutex::new(Combined { chunks: Vec::new(), rows, sorted: Vec::new() }),
             charged: Mutex::new(Vec::new()),
             held: Mutex::new(memory.reservation()),
@@ -821,7 +825,7 @@ impl SortSink {
         give(charged, taken);
         let mut types = self.types.clone();
         types.push(LogicalType::Blob);
-        let mut file = Runs::new("sort", types)?;
+        let mut file = Runs::new("sort", types, self.counters.clone())?;
         // Cut where the leading key changes, so that a merge can be split into pieces by that key
         // and each piece reads only its own blocks of this run. See [`crate::operators::sort::source::Pieces`].
         let lead = self.widths.as_ref().and_then(|widths| widths.first().copied()).unwrap_or(0);

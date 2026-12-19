@@ -207,7 +207,8 @@ impl Counters {
         self.bytes_decoded.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Bytes written out to make room.
+    /// Bytes accepted by a spill file, including any prefix written before an error.
+    /// Count each write once, excluding buffered data and reads during a merge.
     pub fn spilled(&self, bytes: u64) {
         self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
     }

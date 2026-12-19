@@ -2,17 +2,53 @@
 //! the first read. Consumers never reopen or delete a path.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use brew_common::{Error, Result};
+use brew_common::{Error, Result, metrics::Counters};
 
-pub(crate) fn create(tag: &str) -> Result<File> {
+/// Place this inside the buffer so short writes, retries and flushes on drop
+/// charge only the bytes accepted by the file. Readers take the bare file.
+#[derive(Debug)]
+pub(crate) struct Writer<W = File> {
+    inner: W,
+    counters: Option<Arc<Counters>>,
+}
+
+impl<W> Writer<W> {
+    pub(crate) fn new(inner: W, counters: Option<Arc<Counters>>) -> Self {
+        Self { inner, counters }
+    }
+
+    pub(crate) fn into_inner(self) -> W {
+        self.inner
+    }
+}
+
+impl<W: Write> Write for Writer<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        if written != 0
+            && let Some(counters) = &self.counters
+        {
+            counters.spilled(written as u64);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(crate) fn create(tag: &str, counters: Option<Arc<Counters>>) -> Result<BufWriter<Writer>> {
     let dir = std::env::temp_dir();
-    create_in(&dir, tag).map_err(|e| {
+    let file = create_in(&dir, tag).map_err(|e| {
         Error::io(format!("could not create a spill file for {tag} in {}: {e}", dir.display()))
-    })
+    })?;
+    Ok(BufWriter::with_capacity(1 << 20, Writer::new(file, counters)))
 }
 
 fn create_in(dir: &Path, tag: &str) -> io::Result<File> {
@@ -95,6 +131,34 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::io::{Read, Seek, Write};
+
+    #[test]
+    fn a_short_write_charges_only_the_prefix_even_if_the_retry_fails() {
+        let counts = Arc::new(Counters::new(0, 0, "Sort"));
+        let mut bytes = [0; 3];
+        let mut writer = Writer::new(bytes.as_mut_slice(), Some(counts.clone()));
+        let error = writer.write_all(b"payload").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(&bytes, b"pay");
+        assert_eq!(counts.snapshot().bytes_spilled, 3);
+    }
+
+    #[test]
+    fn concurrent_buffers_charge_their_own_writes_even_on_drop() {
+        let counts = Arc::new(Counters::new(0, 0, "Aggregate"));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut writer = BufWriter::new(Writer::new(io::sink(), Some(counts.clone())));
+                    writer.write_all(b"first").unwrap();
+                    writer.flush().unwrap();
+                    writer.flush().unwrap();
+                    writer.write_all(b"last").unwrap();
+                });
+            }
+        });
+        assert_eq!(counts.snapshot().bytes_spilled, 4 * (5 + 4));
+    }
 
     // Each test owns a fresh directory. Do not change TMPDIR under other threads.
     fn in_directory(tag: &str, test: impl FnOnce(&Path)) {

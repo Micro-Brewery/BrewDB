@@ -1,0 +1,30 @@
+# name: slt/spill_metrics.test
+# description: EXPLAIN ANALYZE attributes temporary file writes to the spilling operator
+# group: [execution]
+
+statement ok
+SET threads = 1;
+
+statement ok
+SET memory_limit = '2MiB';
+
+query TT
+EXPLAIN ANALYZE SELECT r AS a, (r * 7919) % 1000003 AS b
+FROM range(40000) t(r) ORDER BY b, a;
+----
+analyzed_plan	<REGEX>:.*\(Sort\) spilled .*
+
+statement ok
+SET memory_limit = '6MiB';
+
+query TT
+EXPLAIN ANALYZE SELECT r::VARCHAR AS k, min(r), count(*)
+FROM range(30000) t(r) GROUP BY k;
+----
+analyzed_plan	<REGEX>:.*\(Aggregate\) spilled .*
+
+statement ok
+RESET memory_limit;
+
+statement ok
+RESET threads;
