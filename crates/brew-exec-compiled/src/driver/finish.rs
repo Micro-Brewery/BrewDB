@@ -539,7 +539,7 @@ pub(super) fn sort(
         columns.push(Sorted::of(&types[c], v, rows, count.is_some(), &mut workspace)?);
     }
     let mut failed = None;
-    let mut compare = |l: &u32, r: &u32| {
+    let compare = |l: &u32, r: &u32| {
         let (l, r) = (*l as usize, *r as usize);
         for (column, &(_, descending, nulls_first)) in columns.iter().zip(&keys) {
             let o = match (column.valid(l), column.valid(r)) {
@@ -576,41 +576,19 @@ pub(super) fn sort(
     let skip = usize::try_from(offset).unwrap_or(usize::MAX);
     let take = count.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let wanted = skip.saturating_add(take);
-    let mut kept: Vec<u32>;
-    if wanted == 0 {
-        kept = Vec::new();
-    } else if wanted.saturating_mul(8) < rows {
-        // A few rows out of many: the best ones so far are kept, and a row that is not better than
-        // the worst of those is passed over after one comparison, which is most of them.
-        let room = wanted.saturating_mul(4).max(1024).min(rows);
-        kept = reserved_vec(room, &mut indices)?;
-        let mut worst = None;
-        for n in 0..rows as u32 {
-            if let Some(w) = worst
-                && compare(&n, &w) != Ordering::Less
-            {
-                continue;
-            }
-            kept.push(n);
-            if kept.len() == room {
-                kept.select_nth_unstable_by(wanted - 1, &mut compare);
-                kept.truncate(wanted);
-                worst = Some(kept[wanted - 1]);
-            }
-        }
-        if kept.len() > wanted {
-            kept.select_nth_unstable_by(wanted - 1, &mut compare);
-            kept.truncate(wanted);
-        }
+    // Full sorts and multi-batch TopN gather signed keys into one slice.
+    // Resolve its layout and nullability once, keeping ties in input order.
+    let kept = if let [Sorted::Copied { keys: Keys::Signed(values), .. }] = columns.as_slice()
+        && flat[0].iter().all(|v| matches!(v.validity(), Validity::AllValid))
+    {
+        let descending = keys[0].1;
+        sort_indices(rows, wanted, &mut indices, |&l, &r| {
+            let order = values[l as usize].cmp(&values[r as usize]);
+            (if descending { order.reverse() } else { order }).then_with(|| l.cmp(&r))
+        })?
     } else {
-        kept = reserved_vec(rows, &mut indices)?;
-        kept.extend(0..rows as u32);
-        if wanted < kept.len() {
-            kept.select_nth_unstable_by(wanted - 1, &mut compare);
-            kept.truncate(wanted);
-        }
-    }
-    kept.sort_unstable_by(&mut compare);
+        sort_indices(rows, wanted, &mut indices, compare)?
+    };
     if let Some(e) = failed {
         return Err(e);
     }
@@ -637,6 +615,51 @@ pub(super) fn sort(
         }
     }
     Ok(out)
+}
+
+/// Select and order row positions with the same comparator throughout.
+fn sort_indices(
+    rows: usize,
+    wanted: usize,
+    indices: &mut Reservation,
+    mut compare: impl FnMut(&u32, &u32) -> Ordering,
+) -> Result<Vec<u32>> {
+    let mut kept: Vec<u32>;
+    if wanted == 0 {
+        kept = Vec::new();
+    } else if wanted.saturating_mul(8) < rows {
+        // A few rows out of many: the best ones so far are kept, and a row that is not better than
+        // the worst of those is passed over after one comparison, which is most of them.
+        let room = wanted.saturating_mul(4).max(1024).min(rows);
+        kept = reserved_vec(room, indices)?;
+        let mut worst = None;
+        for n in 0..rows as u32 {
+            if let Some(w) = worst
+                && compare(&n, &w) != Ordering::Less
+            {
+                continue;
+            }
+            kept.push(n);
+            if kept.len() == room {
+                kept.select_nth_unstable_by(wanted - 1, &mut compare);
+                kept.truncate(wanted);
+                worst = Some(kept[wanted - 1]);
+            }
+        }
+        if kept.len() > wanted {
+            kept.select_nth_unstable_by(wanted - 1, &mut compare);
+            kept.truncate(wanted);
+        }
+    } else {
+        kept = reserved_vec(rows, indices)?;
+        kept.extend(0..rows as u32);
+        if wanted < kept.len() {
+            kept.select_nth_unstable_by(wanted - 1, &mut compare);
+            kept.truncate(wanted);
+        }
+    }
+    kept.sort_unstable_by(&mut compare);
+    Ok(kept)
 }
 
 /// One sort key over every row being sorted. A single-batch TopN can
