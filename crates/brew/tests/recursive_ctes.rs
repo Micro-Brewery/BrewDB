@@ -241,6 +241,12 @@ fn a_limit_ends_a_recursion_that_would_not_end_on_its_own() {
         ["3", "4", "5"]
     );
     assert_eq!(rows(&database, &format!("{endless} SELECT n * 2 FROM t LIMIT 3")), ["2", "4", "6"]);
+    // The limit cannot cross the volatile project, but the recursion can still stop at three.
+    database.execute("CREATE SEQUENCE s").unwrap();
+    let query = format!("{endless} SELECT n, nextval('s') FROM t LIMIT 1 OFFSET 2");
+    assert!(database.plan(&query).unwrap().contains("WANTED 3 "));
+    assert_eq!(rows(&database, &query), ["3|3"]);
+    assert_eq!(rows(&database, "SELECT nextval('s')"), ["4"]);
     assert_eq!(
         rows(&database, &format!("{endless} SELECT * FROM t LIMIT 0")),
         Vec::<String>::new()

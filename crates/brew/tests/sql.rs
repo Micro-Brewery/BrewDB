@@ -7662,7 +7662,10 @@ fn union_all_filters_before_a_single_projected_result() {
     let left = vec!["(1)"; VECTOR_SIZE].join(",");
     let pair = format!("VALUES {left} UNION ALL VALUES (2),(3)");
     let size = VECTOR_SIZE as u64;
-    for (offset, value, filtered, sequence) in [(0, 1, size, size + 1), (1, 2, size + 2, size + 3)]
+    // With no offset the limit stops at the first match. With an offset the
+    // projection also runs on that match, before the next batch is filtered.
+    for (offset, value, filtered, sequence, next) in
+        [(0, 1, size, size + 1, size + 2), (1, 2, size + 2, size + 4, size + 6)]
     {
         let db = Database::new();
         db.execute("CREATE SEQUENCE s").unwrap();
@@ -7678,10 +7681,13 @@ fn union_all_filters_before_a_single_projected_result() {
         );
         let metrics = result.metrics().unwrap();
         let union = operator(metrics, "SetOp");
-        assert_eq!(union.pipeline, operator(metrics, "Project").pipeline);
+        let project = operator(metrics, "Project");
+        assert_eq!(union.pipeline == project.pipeline, offset == 0);
+        assert_eq!(project.rows_in, if offset == 0 { 1 } else { 3 });
         assert_eq!(operator(metrics, "Gather").rows_in, 2);
         assert_eq!((union.rows_in, union.rows_out), (size, filtered));
         assert_eq!(operator(metrics, "Filter").rows_in, filtered);
+        assert_eq!(db.value("SELECT nextval('s')").unwrap(), Value::BigInt(next as i64));
     }
 
     // A larger LIMIT can leave the first sparse row waiting in front of

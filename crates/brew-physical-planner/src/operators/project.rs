@@ -118,6 +118,8 @@ pub struct ProjectState {
     /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
     /// sends the rows it made before an error.
     before: bool,
+    /// A PostgreSQL projection with observable calls must respect downstream demand.
+    volatile: bool,
     /// All prepared steps can run ahead when the root orders errors.
     read_ahead: bool,
 }
@@ -128,6 +130,8 @@ pub struct Projecting {
     scratch: ExpressionState,
     /// The error of a row, held while the rows before it go on.
     failed: Option<Error>,
+    /// Unconsumed input and the next row, only while the driver is resuming this projection.
+    pending: Option<(Chunk, usize)>,
 }
 
 impl Project {
@@ -145,11 +149,17 @@ impl Project {
     ) -> Arc<ProjectState> {
         let before = context.session.postgres().is_some()
             && self.exprs.iter().any(|&expr| context.plan.bound_expr(expr).can_throw());
-        let read_ahead = before && exprs.supports_read_ahead();
+        let volatile = before
+            && self
+                .exprs
+                .iter()
+                .any(|&expr| brew_functions::scalar::evaluation::volatile(context.plan, expr));
+        let read_ahead = before && !volatile && exprs.supports_read_ahead();
         let state = ProjectState {
             operator: self,
             exprs: exprs.in_session(context.session),
             before,
+            volatile,
             read_ahead,
         };
         Arc::new(state)
@@ -187,24 +197,45 @@ impl ProjectState {
 
 impl Project {
     fn create_local_state(&self, state: &ProjectState) -> Projecting {
-        Projecting { scratch: state.exprs.scratch(), failed: None }
+        Projecting { scratch: state.exprs.scratch(), ..Projecting::default() }
     }
 
     fn execute(
         &self,
         state: &ProjectState,
         chunk: &mut Chunk,
+        row_at_a_time: bool,
         local: &mut Projecting,
     ) -> Result<Progress> {
         if let Some(error) = local.failed.take() {
             return Err(error);
+        }
+        // A skipped row can fail, and a downstream limit can finish before the next row.
+        // Deliver each volatile result once, without speculating past either boundary.
+        let mut progress = Progress::More;
+        if row_at_a_time && (local.pending.is_some() || chunk.len() > 1) {
+            let (input, row) = match local.pending.take() {
+                Some(pending) => pending,
+                None => (std::mem::replace(chunk, Chunk::empty(&[])).settled()?, 0),
+            };
+            if input.is_empty() {
+                *chunk = input;
+            } else {
+                let columns =
+                    input.columns().iter().map(|v| v.slice(row, 1)).collect::<Result<Vec<_>>>()?;
+                *chunk = Chunk::with_rows(columns, 1)?;
+                if row + 1 < input.len() {
+                    local.pending = Some((input, row + 1));
+                    progress = Progress::Again;
+                }
+            }
         }
         let mut columns = Vec::with_capacity(state.exprs.len());
         let rows = chunk.len();
         match state.exprs.project(chunk, &mut local.scratch) {
             Ok(result) => result.finish(&mut columns)?,
             Err(error) => {
-                if !state.before || chunk.kept().is_some() {
+                if !state.before || row_at_a_time || chunk.kept().is_some() {
                     return Err(error);
                 }
                 // The rows before the error go on, and the error comes at the next call, which is
@@ -220,7 +251,7 @@ impl Project {
             }
         }
         *chunk = Chunk::with_rows(columns, rows)?;
-        Ok(Progress::More)
+        Ok(progress)
     }
 
     /// A pass over the rows for every step that does anything to one. See [`ExpressionExecutor::passes`].
@@ -260,7 +291,8 @@ impl brew_pipeline::GlobalOperatorState for ProjectState {
         chunk: &mut Chunk,
         local: &mut brew_pipeline::OperatorState,
     ) -> Result<Progress> {
-        self.operator.execute(self, chunk, local.downcast_mut::<Projecting>()?)
+        let row_at_a_time = self.volatile && local.downstream_may_stop();
+        self.operator.execute(self, chunk, row_at_a_time, local.downcast_mut::<Projecting>()?)
     }
     fn row_weight(&self) -> usize {
         self.operator.weight(self)

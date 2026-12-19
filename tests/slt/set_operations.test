@@ -240,6 +240,56 @@ SELECT nextval('union_filter');
 ----
 5
 
+# The filter spends 1..4, then the projection spends 5 on the skipped match.
+statement ok
+CREATE SEQUENCE union_offset;
+
+query II
+SELECT x, nextval('union_offset') FROM (
+  VALUES (1),(2) UNION ALL VALUES (3),(4)
+) t(x) WHERE nextval('union_offset') % 2 = 0 LIMIT 1 OFFSET 1;
+----
+4	6
+
+query I
+SELECT nextval('union_offset');
+----
+7
+
+# The first failing cast belongs to the skipped row. Both strings were
+# produced before the cast failed, and the same connection is usable again.
+statement ok
+CREATE SEQUENCE offset_error;
+
+statement error
+SELECT (x || nextval('offset_error')::VARCHAR)::INT
+FROM (VALUES ('skip'), ('keep')) t(x) LIMIT 1 OFFSET 1;
+----
+skip1
+
+query I
+SELECT nextval('offset_error');
+----
+3
+
+# A scalar OFFSET is read once and the skipped row still takes a value.
+statement ok
+CREATE SEQUENCE offset_bound;
+
+statement ok
+CREATE SEQUENCE offset_target;
+
+query II
+SELECT x, nextval('offset_target') FROM (VALUES (1),(2)) t(x)
+LIMIT 1 OFFSET (SELECT nextval('offset_bound'));
+----
+2	2
+
+query II
+SELECT nextval('offset_bound'), nextval('offset_target');
+----
+2	3
+
 query I
 SELECT x FROM (VALUES (1),(2) UNION ALL VALUES (3),(4)) t(x)
 WHERE x > 4 LIMIT 1;
