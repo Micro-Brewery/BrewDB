@@ -155,3 +155,29 @@ SELECT k FROM sort_input ORDER BY CAST(k % 2 AS DECIMAL(15,2)) DESC, k LIMIT 3 O
 9
 11
 13
+
+# A local TopN over 4096 ties fits exactly. Its retained rows remain live
+# when the next scan batch needs another 72 KiB for its own cut.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE tied AS SELECT CAST(i % 2 AS INTEGER) AS k FROM range(40000) t(i);
+
+statement ok
+SET memory_limit = '72KiB';
+
+statement error
+SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4;
+----
+could not allocate
+
+statement ok
+RESET memory_limit;
+
+query I
+SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4;
+----
+1
+1
+1

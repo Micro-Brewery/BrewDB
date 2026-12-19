@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 
-use super::output::StageOutput;
+use super::output::{Destination, StageOutput};
 use crate::codegen::{AccOp, Grouping, qir_type};
 use crate::ir::eval::pow10;
 use crate::plan::{Column, Key, Kind};
@@ -97,13 +97,13 @@ pub(crate) fn values(rows: &[Vec<Value>], columns: &[Column]) -> Result<Chunk> {
 
 /// The payload of the join table records `rows` as chunks of `columns`, the rows a semi or anti
 /// join whose left side builds keeps.
-pub(crate) fn kept(
+pub(super) fn kept(
     rows: &[&[u8]],
     layout: &JoinLayout,
     columns: &[Column],
-    target: Option<&super::output::Output<'_>>,
+    destination: Destination<'_, '_>,
 ) -> Result<Vec<Chunk>> {
-    let mut out = Vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE));
+    let mut out = destination.buffer(rows.len().div_ceil(VECTOR_SIZE))?;
     for rows in rows.chunks(VECTOR_SIZE) {
         let mut vectors = Vec::with_capacity(columns.len());
         for (f, c) in layout.payload.iter().zip(columns) {
@@ -114,7 +114,7 @@ pub(crate) fn kept(
                 .collect();
             vectors.push(vector(&c.ty, &cells)?);
         }
-        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, rows.len())?)? {
+        if destination.emit(&mut out, Chunk::with_rows(vectors, rows.len())?)? {
             break;
         }
     }
@@ -487,13 +487,13 @@ pub(crate) fn cell(b: &[u8]) -> [u8; 16] {
 /// million groups (ClickBench q33) holds one value per group and not a whole row. With a `count`
 /// the positions past it are cut with a selection before the sort. Equal keys keep the order they
 /// came in, which is what the stable sort this replaced gave, so the answer did not change.
-pub(crate) fn sort(
+pub(super) fn sort(
     execution: Execution<'_>,
     chunks: &[Chunk],
     keys: &[Key],
     count: Option<u64>,
     offset: u64,
-    target: Option<&super::output::Output<'_>>,
+    destination: Destination<'_, '_>,
 ) -> Result<Vec<Chunk>> {
     let Some(types) = chunks.first().map(Chunk::types) else {
         return Ok(Vec::new());
@@ -632,7 +632,7 @@ pub(crate) fn sort(
                 .collect();
             vectors.push(Vector::from_values(ty.clone(), &column)?);
         }
-        if super::output::emit(target, &mut out, Chunk::with_rows(vectors, part.len())?)? {
+        if destination.emit(&mut out, Chunk::with_rows(vectors, part.len())?)? {
             break;
         }
     }
@@ -798,12 +798,11 @@ pub(super) fn fetch(
     columns: &[Column],
     ordinal: usize,
     host: &dyn ScanDriver,
-    target: Option<&super::output::Output<'_>>,
+    destination: Destination<'_, '_>,
 ) -> Result<Vec<Chunk>> {
     let specs: Vec<(&str, LogicalType)> =
         columns.iter().map(|c| (c.name.as_str(), c.ty.clone())).collect();
-    let mut out =
-        if target.is_some() { Vec::new() } else { Vec::with_capacity(input.chunks.len()) };
+    let mut out = destination.buffer(input.chunks.len())?;
     input.consume(|chunk| {
         if chunk.is_empty() {
             return Ok(false);
@@ -812,17 +811,17 @@ pub(super) fn fetch(
             brew_physical_planner::Fetch::gather(chunk, chunk.column(ordinal)?, false, |rows| {
                 host.fetch_rows(table_ref, &specs, rows)
             })?;
-        super::output::emit(target, &mut out, batch)
+        destination.emit(&mut out, batch)
     })?;
     Ok(out)
 }
 
 /// The rows of `chunks` in the order they came, `offset` of them skipped and `count` kept.
-pub(crate) fn limit(
+pub(super) fn limit(
     chunks: Vec<Chunk>,
     count: Option<u64>,
     offset: u64,
-    target: Option<&super::output::Output<'_>>,
+    destination: Destination<'_, '_>,
 ) -> Result<Vec<Chunk>> {
     let mut limit = super::output::Limit::new(count, offset);
     let mut out = Vec::new();
@@ -831,7 +830,7 @@ pub(crate) fn limit(
             break;
         }
         if let Some(batch) = limit.take(chunk)?
-            && super::output::emit(target, &mut out, batch)?
+            && destination.emit(&mut out, batch)?
         {
             break;
         }

@@ -432,10 +432,19 @@ fn compiled_top_n_budget_failure_does_not_replay_on_the_vectorized_engine() {
     let expected = rows(&db, sql);
     assert_eq!(expected, vec![vec![Value::Integer(1)]; 17]);
     db.execute("SET engine = 'compiled'").unwrap();
-    let error = db.query(sql).unwrap_err();
-    eprintln!("compiled TopN error={error} peak={}", db.memory().peak());
-    assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
-    assert_eq!(db.memory().used(), 0);
+    // 32 KiB fails inside the first cut. 72 KiB fits one cut exactly
+    // (4096 ties and 1024 indices), but its retained rows overlap the next cut.
+    for kib in [32, 72] {
+        db.execute(&format!("SET memory_limit = '{kib}KiB'")).unwrap();
+        db.memory().forget_peak();
+        let error = db.query(sql).unwrap_err();
+        eprintln!("compiled TopN budget={kib}KiB error={error} peak={}", db.memory().peak());
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(db.memory().used(), 0);
+        if kib == 72 {
+            assert_eq!(db.memory().peak(), 72 * 1024);
+        }
+    }
 
     db.execute("RESET memory_limit").unwrap();
     for _ in 0..2 {
@@ -447,7 +456,7 @@ fn compiled_top_n_budget_failure_does_not_replay_on_the_vectorized_engine() {
         if cfg!(target_arch = "x86_64") {
             assert!(code.native > 0, "{code:?}");
         }
-        assert!(db.memory().peak() > 32 * 1024);
+        assert!(db.memory().peak() > 72 * 1024);
         drop(result);
         assert_eq!(db.memory().used(), 0);
     }
