@@ -1,11 +1,12 @@
 //! Transfer join and ordering feedback to the chosen scan occurrence.
 use super::*;
-use brew_physical_planner::{Operator, OperatorStates};
+use brew_physical_planner::{Operator, OperatorStates, PhysicalNodeId};
 use brew_physical_planner::{TableScan, TableScanSource};
 
 pub(super) fn try_prepare<'a>(
     building: &mut Building<'a, '_>,
     operator: &Operator,
+    occurrence: PhysicalNodeId,
     at: usize,
     context: &brew_physical_planner::PrepareContext<'_, 'a>,
     counters: Option<Arc<Counters>>,
@@ -32,7 +33,11 @@ pub(super) fn try_prepare<'a>(
         pushed,
         sideways: building.sideways.take(),
         also: std::mem::take(&mut building.above),
-        cutoff: building.cutoff.take(),
+        cutoff: building
+            .scan_cutoff
+            .as_ref()
+            .filter(|(id, _)| *id == occurrence)
+            .map(|(_, cutoff)| Arc::clone(cutoff)),
     };
     let counters = counters.ok_or_else(|| Error::internal("scan state has no counters"))?;
     let source = if let TableScanSource::Metadata(call) = &scan.source {

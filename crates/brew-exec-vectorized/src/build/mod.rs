@@ -566,10 +566,10 @@ fn build_from<'a>(
         sideways: handoffs.next(),
         above: handoffs.collect(),
         armed: Vec::new(),
-        cutoff,
+        scan_cutoff: None,
         held,
     };
-    let segment = match building.prepare_root(top, sink.is_none(), mode)? {
+    let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff)? {
         pipeline_builder::PreparedRoot::Open(segment) => segment,
         pipeline_builder::PreparedRoot::Terminal(schema) => {
             return Ok(
@@ -779,12 +779,9 @@ struct Building<'a, 'b> {
     /// A join reads the ones its driving side added to narrow its own table. See
     /// [`crate::join::hash_join::Probe::narrowed_by`].
     armed: Vec<Arc<Sideways<'a>>>,
-    /// The cutoff of the TopN whose input is being walked into, for the scan at the bottom of it.
-    ///
-    /// The same walk `sideways` survives, minus the table function: a file scan prunes by row group
-    /// of somebody else's file rather than by part of ours, so there is nothing down there for a
-    /// cutoff to be measured against yet. See [`brew_physical_planner::operators::top_n::cutoff`].
-    cutoff: Option<Arc<Cutoff>>,
+    /// Only a unary filter/project chain can connect a TopN to its scan, so
+    /// at most one feedback edge is active during recursive binding.
+    scan_cutoff: Option<(brew_physical_planner::PhysicalNodeId, Arc<Cutoff>)>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
 }
@@ -1376,6 +1373,42 @@ mod tests {
             .create_snapshot_table(std::sync::Arc::new(cask.table("items").expect("stored table")))
             .expect("attach");
         (path, catalog)
+    }
+
+    #[test]
+    fn caller_cutoff_reaches_the_scan_with_or_without_the_root_filter() -> brew_common::Result<()> {
+        use super::{Cancel, Memory, Session, Settings, TopCut, build_cut_into};
+        use brew_pipeline::{BufferId, Pool, root};
+
+        let (path, catalog) = cask_catalog("external-cutoff", &[(9, String::new())]);
+        let mut plan = Plan::parse(concat!(
+            "TopN 1 offset 0 [#0.0::BIGINT ASC NULLS LAST]\n",
+            "  Filter (#0.0::BIGINT > 0::BIGINT)::BOOLEAN\n",
+            "    TableScan memory.main.items AS items #0 [id::BIGINT]"
+        ))?;
+        let cut = TopCut::of(&plan, plan.root()).unwrap();
+        let input = plan.node(plan.root()).inputs().next().unwrap();
+        plan.set_root(input);
+        for (pruned, expected) in [(false, 1), (false, 0), (true, 0)] {
+            let (sink, reader) = root(BufferId(0), None);
+            let cancel = Cancel::new();
+            let query = build_cut_into(
+                &plan,
+                &TestCatalog(&catalog),
+                &cancel,
+                &Memory::unlimited(),
+                &Settings::new(),
+                &Session::new(),
+                std::sync::Arc::new(sink),
+                pruned,
+                &cut,
+            )?;
+            query.run(&cancel, &Pool::new(1))?;
+            assert_eq!(reader.drain()?.iter().map(Chunk::len).sum::<usize>(), expected);
+            cut.reached(&Value::BigInt(1));
+        }
+        fs::remove_file(path).unwrap();
+        Ok(())
     }
 
     fn pair_frequencies(catalog: &TestStore, top: usize) -> Option<Vec<(Vec<Value>, u64)>> {

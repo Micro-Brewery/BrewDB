@@ -4,7 +4,7 @@
 use super::*;
 use brew_physical_planner::{
     Aggregate, ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor,
-    PhysicalPlan, PrepareContext,
+    PhysicalPlan, PrepareContext, TopN,
 };
 
 /// A grouped aggregate may evaluate whole columns before excluding dropped rows.
@@ -57,6 +57,7 @@ impl<'a> Building<'a, '_> {
         reference: NodeRef,
         allow_terminal: bool,
         mode: RootMode<'_, 'a>,
+        cutoff: Option<Arc<Cutoff>>,
     ) -> Result<PreparedRoot<'a>> {
         match mode {
             RootMode::Insert(physical, state) => {
@@ -67,7 +68,7 @@ impl<'a> Building<'a, '_> {
                 self.aggregate_statistics = statistics;
                 self.prepare_plan(physical, allow_terminal)
             }
-            RootMode::Execute => self.prepare_physical(reference, allow_terminal),
+            RootMode::Execute => self.prepare_physical(reference, allow_terminal, cutoff),
             RootMode::PruneFilter => {
                 let Some(logical::Filter { input, predicate }) =
                     self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
@@ -78,7 +79,7 @@ impl<'a> Building<'a, '_> {
                     brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
                 self.needles =
                     brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
-                self.prepare_physical(input, false)
+                self.prepare_physical(input, false, cutoff)
             }
         }
     }
@@ -87,8 +88,13 @@ impl<'a> Building<'a, '_> {
         &mut self,
         reference: NodeRef,
         allow_terminal: bool,
+        cutoff: Option<Arc<Cutoff>>,
     ) -> Result<PreparedRoot<'a>> {
         let physical = brew_physical_planner::plan_physical(self.plan, reference)?;
+        // A caller-owned TopCut is already armed. Its input is this plan's root.
+        if let Some(cutoff) = cutoff {
+            self.scan_cutoff = physical.cutoff_scan(physical.root_id())?.map(|scan| (scan, cutoff));
+        }
         let segment = self.prepare_plan(&physical, allow_terminal)?;
         #[cfg(test)]
         tests::record_prepared_plan(reference);
@@ -210,9 +216,6 @@ impl<'a> Building<'a, '_> {
                 self.above.clear();
             }
         }
-        if !is_scan_like {
-            self.cutoff = None;
-        }
 
         struct LowerVisitor<'b, 'a, 's> {
             builder: &'b mut Building<'a, 's>,
@@ -303,7 +306,7 @@ impl<'a> Building<'a, '_> {
                             sideways: None,
                             above: Vec::new(),
                             armed: Vec::new(),
-                            cutoff: None,
+                            scan_cutoff: None,
                             held: Vec::new(),
                         };
                         let below = child.lower_physical_node(self.physical, explain_op.input)?;
@@ -430,7 +433,7 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.lower_executable());
             }
 
-            fn visit_top_n(&mut self, _: &brew_physical_planner::TopN) {
+            fn visit_top_n(&mut self, _: &TopN) {
                 self.out = Some(self.lower_executable());
             }
 
@@ -627,29 +630,29 @@ impl<'a> Building<'a, '_> {
         kind: ExecutionCapabilities,
         marking: bool,
     ) -> Result<PreparedExecution<'a>> {
-        let operator = &physical.operators()[at];
+        let (occurrence, operator) =
+            physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical operator"))?;
         let reference = operator.logical;
-        let mut feedback = None;
-        let below = match operator.node.inputs() {
-            [] => None,
-            [child] => {
-                if let Some(top) = operator.node.downcast_ref::<brew_physical_planner::TopN>()
-                    && self
-                        .topology
-                        .as_ref()
-                        .is_none_or(|bound| bound.graph.stages()[at].cutoff_scan.is_some())
-                {
+        let top = operator.node.downcast_ref::<TopN>();
+        let (below, feedback) = match (operator.node.inputs(), top) {
+            ([], _) => (None, None),
+            ([child], Some(top)) => {
+                let target = match &self.topology {
+                    Some(bound) => bound.graph.stage(occurrence)?.cutoff_scan,
+                    None => physical.cutoff_scan(physical.input_id(occurrence, 0)?)?,
+                };
+                // The target proves the route. Only the effective key proves
+                // the scan can use it, before we open the cursor.
+                self.scan_cutoff = target.and_then(|scan| {
                     let cutoff = Cutoff::new();
-                    self.cutoff = Some(Arc::clone(&cutoff));
-                    let child = self.lower_physical_node(physical, *child);
-                    self.cutoff = None;
-                    let _ = cutoff::arm_physical(&cutoff, self.plan, physical, top);
-                    feedback = Some(cutoff);
-                    Some(child?)
-                } else {
-                    Some(self.lower_physical_node(physical, *child)?)
-                }
+                    cutoff::arm_physical(&cutoff, self.plan, physical, top)?;
+                    Some((scan, cutoff))
+                });
+                let below = self.lower_physical_node(physical, *child);
+                let feedback = self.scan_cutoff.take().map(|(_, cutoff)| cutoff);
+                (Some(below?), feedback)
             }
+            ([child], None) => (Some(self.lower_physical_node(physical, *child)?), None),
             _ => {
                 return Err(Error::internal(
                     "physical execution role has incompatible input arity",
@@ -668,7 +671,8 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking,
         };
-        let scan_state = table_scan::try_prepare(self, operator, at, &context, counters.clone())?;
+        let scan_state =
+            table_scan::try_prepare(self, operator, occurrence, at, &context, counters.clone())?;
         let held = operator
             .node
             .downcast_ref::<brew_physical_planner::CteScan>()
@@ -922,7 +926,6 @@ impl<'a> Building<'a, '_> {
     ) -> Result<Segment<'a>> {
         self.sideways = None;
         self.above.clear();
-        self.cutoff = None;
         let (occurrence, operator) =
             physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical aggregate"))?;
         let reference = operator.logical;
@@ -2317,7 +2320,7 @@ mod tests {
         physical: &PhysicalPlan,
         concurrent: bool,
     ) -> Result<Vec<Vec<Value>>> {
-        run_plan_twice(plan, catalog, physical, concurrent, |physical| {
+        run_plan_twice(plan, catalog, physical, concurrent, |_| {
             // Each binding holds the exact same Arc as the reusable plan. A config-to-operator
             // conversion (even one returning identical rows) would leave these counts at one.
             for operator in physical.operators() {
@@ -2334,7 +2337,7 @@ mod tests {
         catalog: &dyn TableResolver<'a>,
         physical: &PhysicalPlan,
         concurrent: bool,
-        check: impl Fn(&PhysicalPlan) + Sync,
+        check: impl Fn(&[Pipeline<'a>]) + Sync,
     ) -> Result<Vec<Vec<Value>>> {
         let execute = || -> Result<Vec<Value>> {
             let cancel = Cancel::new();
@@ -2366,7 +2369,7 @@ mod tests {
                 sideways: None,
                 above: vec![],
                 armed: vec![],
-                cutoff: None,
+                scan_cutoff: None,
                 held: vec![],
             };
             let segment = match building.prepare_plan(physical, true)? {
@@ -2378,7 +2381,7 @@ mod tests {
                 }
                 PreparedRoot::Open(segment) => segment,
             };
-            check(physical);
+            check(&building.done);
             if physical.root().node.execution_capabilities()? == ExecutionCapabilities::BREAKER {
                 assert_eq!(segment.after, [1]);
                 assert_eq!(building.topology.as_ref().unwrap().graph.dependencies()[0], [1]);
@@ -2535,16 +2538,60 @@ mod tests {
                 [(&rewrite, changed, false), (&physical, original, true)]
             {
                 let expected = expected.into_iter().flatten().collect::<Vec<_>>();
-                let rows = run_plan_twice(&plan, &resolver, candidate, true, |candidate| {
-                    if let Some(top) =
-                        candidate.root().node.downcast_ref::<brew_physical_planner::TopN>()
-                    {
+                let rows = run_plan_twice(&plan, &resolver, candidate, true, |_| {
+                    if let Some(top) = candidate.root().node.downcast_ref::<TopN>() {
                         assert_eq!(top.logical_keys(&plan).is_some(), unchanged);
                     }
                 })?;
                 assert_eq!(rows, vec![expected; 2]);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn top_n_feedback_follows_the_port_even_for_the_same_scan_and_origin() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Project #3 [#2.0::INTEGER AS x]\n",
+            "  SetOp UNION ALL #2\n",
+            "    TopN 1 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
+            "      TableScan memory.main.t AS a #0 [x::INTEGER]\n",
+            "    TopN 1 offset 0 [#1.0::INTEGER DESC NULLS FIRST]\n",
+            "      TableScan memory.main.t AS b #1 [x::INTEGER]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        // Share the scan description and rewrite the second key to that layout.
+        // Only the physical occurrence distinguishes the two cursors.
+        ops[2] = ops[0].clone();
+        let left = ops[1].node.downcast_ref::<TopN>().unwrap();
+        let right = ops[3].node.downcast_ref::<TopN>().unwrap();
+        ops[3].node = Arc::new(TopN {
+            exprs: left.exprs.clone(),
+            output: left.output.clone(),
+            ..right.clone()
+        });
+        let physical = PhysicalPlan::new(ops, &plan)?;
+        let graph = physical.execution_topology(false)?.unwrap();
+        let union = physical.input_id(physical.root_id(), 0)?;
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("x", LogicalType::Integer)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(7)], vec![Value::Null]])?;
+        let rows = run_plan_twice(&plan, &TestCatalog(&catalog), &physical, true, |pipelines| {
+            for port in [0, 1] {
+                let top = physical.input_id(union, port).unwrap();
+                let scan = physical.input_id(top, 0).unwrap();
+                assert_eq!(graph.stage(top).unwrap().cutoff_scan, Some(scan));
+                let id = graph.stage(scan).unwrap().pipeline;
+                let pipeline = pipelines.iter().find(|p| p.id().0 == id).unwrap();
+                assert_eq!(pipeline.source().ordered_morsels(), port == 1);
+            }
+        })?;
+        assert_eq!(rows, vec![vec![Value::Integer(7), Value::Null]; 2]);
         Ok(())
     }
 

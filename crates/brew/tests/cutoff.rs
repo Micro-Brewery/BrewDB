@@ -100,6 +100,32 @@ fn spread(rows: i64) -> String {
 
 const ROWS: i64 = 300_000;
 
+#[test]
+fn only_the_scan_below_each_top_n_skips_beaten_parts() {
+    let pair = Pair::new("feedback", &format!("SELECT i FROM range({ROWS}) r(i)"));
+    pair.file.execute("SET threads = 1").unwrap();
+    pair.file.execute("SET engine = 'vectorized'").unwrap();
+    for (sql, prunes) in [
+        ("SELECT i FROM t ORDER BY i LIMIT 3", true),
+        ("SELECT i FROM t ORDER BY i NULLS FIRST LIMIT 3", false),
+        ("SELECT i FROM t ORDER BY -i LIMIT 3", false),
+        ("SELECT i FROM (SELECT i FROM t ORDER BY i DESC LIMIT 5) s ORDER BY i LIMIT 2", true),
+        // The CTE scan requires legacy binding for the whole statement.
+        (
+            "WITH s AS MATERIALIZED (SELECT i FROM t ORDER BY i LIMIT 3) SELECT i FROM s ORDER BY i",
+            true,
+        ),
+    ] {
+        let result = pair.file.query(sql).unwrap();
+        assert_eq!(result.rows().collect::<Vec<_>>(), rows(&pair.memory, sql), "{sql}");
+        let metrics = result.metrics().unwrap();
+        let scan = metrics.operators.iter().find(|op| op.kind == "Scan").unwrap();
+        assert!(scan.parts_read > 0);
+        assert_eq!(scan.parts_pruned > 0, prunes, "{sql}");
+        assert_eq!(scan.rows_out < u64::try_from(ROWS).unwrap(), prunes, "{sql}");
+    }
+}
+
 /// The shape the whole thing is for, and the one ClickBench 24 has.
 #[test]
 fn a_climbing_key_ascending_is_the_case_the_cutoff_rules_out_the_most_of() {
