@@ -179,3 +179,47 @@ statement error
 SELECT x FROM (SELECT '1' x UNION ALL SELECT 'bad') t WHERE x::INT > 0 LIMIT 1;
 ----
 bad
+
+# Eager VALUES evaluate right before left even when the consumer stops.
+query I
+VALUES (nextval('union_calls')) UNION ALL VALUES (nextval('union_calls')) LIMIT 1;
+----
+9
+
+query I
+SELECT x FROM (VALUES (1) UNION ALL VALUES (2)) t(x)
+WHERE nextval('union_calls') > 0 LIMIT 1;
+----
+1
+
+query I
+SELECT nextval('union_calls');
+----
+12
+
+statement error
+VALUES (('left' || nextval('union_calls')::VARCHAR)::INT)
+UNION ALL VALUES (('right' || nextval('union_calls')::VARCHAR)::INT) LIMIT 1;
+----
+right13
+
+statement error
+SELECT x FROM (VALUES ('1') UNION ALL VALUES ('bad')) t(x)
+WHERE x::INT > 0 LIMIT 1;
+----
+bad
+
+query II
+SELECT x,y FROM (VALUES (1,10),(2,20) UNION ALL VALUES (3,30),(4,40)) t(x,y)
+LIMIT 2 OFFSET 1;
+----
+2	20
+3	30
+
+query III
+SELECT x,count(*),sum(y) FROM (
+  VALUES (1,10),(2,20) UNION ALL VALUES (1,30),(2,NULL)
+) t(x,y) GROUP BY x;
+----
+1	2	40
+2	2	20

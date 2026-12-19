@@ -7657,6 +7657,33 @@ fn operator<'a>(
         .unwrap_or_else(|| panic!("a {kind} in {:?}", metrics.operators))
 }
 
+#[test]
+fn union_all_resumes_into_limit_but_preserves_sparse_volatile_evaluation() {
+    let db = Database::new();
+    let left = vec!["(1)"; VECTOR_SIZE].join(",");
+    let pair = format!("VALUES {left} UNION ALL VALUES (2),(3)");
+    let limited = db.query(&format!("{pair} LIMIT 3 OFFSET {}", VECTOR_SIZE - 1)).unwrap();
+    let metrics = limited.metrics().unwrap();
+    assert_eq!(operator(metrics, "SetOp").pipeline, operator(metrics, "Limit").pipeline);
+    assert_eq!(limited.rows().collect::<Vec<_>>(), [1, 2, 3].map(|x| vec![integer(x)]));
+
+    // The aggregate pipeline holds the single matching row until both
+    // batches have passed the filter. A resume would bypass that hold.
+    db.execute("CREATE SEQUENCE s").unwrap();
+    let sparse = db
+        .query(&format!(
+            "SELECT k, count(*) FROM (SELECT nextval('s') k FROM ({pair}) t(x) \
+         WHERE nextval('s') % {VECTOR_SIZE} = 0) z GROUP BY k"
+        ))
+        .unwrap();
+    let metrics = sparse.metrics().unwrap();
+    assert_ne!(operator(metrics, "SetOp").pipeline, operator(metrics, "Aggregate").pipeline);
+    assert_eq!(
+        sparse.rows().collect::<Vec<_>>(),
+        [vec![Value::BigInt(VECTOR_SIZE as i64 + 3), Value::BigInt(1)]]
+    );
+}
+
 /// Both sides have been consumed when LIMIT stops reading the second output batch.
 /// A megabyte holds the input columns but cannot hold the same input as boxed rows.
 #[test]
