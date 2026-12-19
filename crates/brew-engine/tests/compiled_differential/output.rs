@@ -405,6 +405,49 @@ fn retained(text: &str) -> u64 {
 }
 
 #[test]
+fn compiled_scan_reserves_batches_before_worker_merge() {
+    let db = catalog();
+    let text = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}");
+    let batches = run_compiled(CLEAN, Options::default()).unwrap().chunks;
+    let first = batches[0].footprint() as u64;
+    let payload = first - size_of::<Chunk>() as u64;
+    // The worker can keep one full batch, but cannot fit two even without
+    // spare slots. Publishing only at finish would fail with a peak of zero.
+    let budget = first + payload - 1;
+    for tier in [Tier::Direct, Tier::Clif].into_iter().filter(|tier| tier.built()) {
+        for threads in [1, 4] {
+            let memory = Memory::with_limit(budget);
+            let (seen, result) = execute_with_memory(
+                &db,
+                &text,
+                Some(tier),
+                Action::Consume,
+                threads,
+                memory.clone(),
+            );
+            assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+            assert_eq!((seen.calls, seen.finishes), (0, 0));
+            assert!((first..=budget).contains(&memory.peak()));
+            if threads == 1 {
+                assert!(memory.peak() < 2 * payload);
+            }
+
+            let memory = Memory::unlimited();
+            let (seen, result) =
+                execute_with_memory(&db, &text, Some(tier), Action::Stop, threads, memory.clone());
+            result.unwrap();
+            assert_eq!(seen.calls, 1);
+            // Merging can leave spare slots. Only the published allocation
+            // survives alongside the sort indices at the first callback.
+            let held = seen.held_at_delivery - 40_000 * 12;
+            let occupied = batches.iter().map(Chunk::footprint).sum::<usize>() as u64;
+            assert!((occupied..=occupied + 3 * size_of::<Chunk>() as u64).contains(&held));
+            assert_eq!(memory.peak(), held + 40_000 * 29);
+        }
+    }
+}
+
+#[test]
 fn compiled_sort_keeps_owned_input_through_delivery() {
     let db = catalog();
     let input = "Values #0 [k::INTEGER, s::VARCHAR] rows=[[1::INTEGER, 'a long string stored outside the header'::VARCHAR]]";
@@ -437,6 +480,35 @@ fn compiled_sort_keeps_owned_input_through_delivery() {
                     ]]
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn compiled_sort_reserves_rebuilt_batches_while_borrowing_input() {
+    let db = catalog();
+    let input = "Values #0 [k::INTEGER, s::VARCHAR] rows=[[1::INTEGER, 'a long string stored outside the header'::VARCHAR]]";
+    let sort = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {input}");
+    let text = format!(
+        "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  {}",
+        sort.replace('\n', "\n  ")
+    );
+    let sorted = retained(&sort);
+    // The comparisons are over, but the input and permutation still live
+    // while the reconstructed batch is kept for the next pipeline.
+    let peak = retained(input) + 4 + sorted;
+    for budget in [peak - 1, peak] {
+        let memory = Memory::with_limit(budget);
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
+        if budget < peak {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+            assert_eq!(seen.calls, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(memory.peak(), peak);
+            assert_eq!(seen.first_held, Some(sorted));
+            assert_eq!(seen.rows, [vec![Value::Integer(2)]]);
         }
     }
 }
@@ -571,7 +643,9 @@ fn compiled_sort_releases_scratch_on_delivery_errors() {
         let memory = Memory::with_limit(input + 40_000 * bytes_per_row - 1);
         let (seen, result) =
             execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
-        assert_eq!(memory.peak(), input + 40_000 * before);
+        // Five pushes leave three spare worker slots until fold compacts them.
+        let worker = input + 3 * size_of::<Chunk>() as u64;
+        assert_eq!(memory.peak(), worker.max(input + 40_000 * before));
         assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
         assert_eq!((seen.calls, seen.finishes), (0, 0));
     }
