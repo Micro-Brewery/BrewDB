@@ -119,8 +119,9 @@ fn borrowed_and_storage_backed_rows_are_read_before_the_producer_leaves() -> Res
     sink.finalize_state(&Lease::alone())?;
     let chunk = read(&*probe.source.unwrap())?;
     assert_eq!(chunk.len(), 4);
+    let column = chunk.column(0)?;
     for (row, value) in ["borrowed", "drained", "stored", "stored"].iter().enumerate() {
-        assert_eq!(chunk.value_at(row, 0), Value::Varchar((*value).into()));
+        assert_eq!(column.text_at(row), Some(*value));
     }
     Ok(())
 }

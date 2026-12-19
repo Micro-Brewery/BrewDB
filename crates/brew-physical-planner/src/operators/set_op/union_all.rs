@@ -183,11 +183,11 @@ impl Batch {
 /// their final buffers. Other columns use the same conversion as rows::pack.
 fn assemble(types: &[LogicalType], batches: &[Batch], picks: &[(u32, u32)]) -> Result<Chunk> {
     let mut columns = Vec::with_capacity(types.len());
-    for (index, ty) in types.iter().enumerate() {
+    for (position, ty) in types.iter().enumerate() {
         let sources: Option<Vec<_>> = batches
             .iter()
             .map(|batch| match batch {
-                Batch::Owned(chunk, _) => Some(&chunk.columns()[index]),
+                Batch::Owned(chunk, _) => Some(&chunk.columns()[position]),
                 Batch::Rows(..) => None,
             })
             .collect();
@@ -200,9 +200,9 @@ fn assemble(types: &[LogicalType], batches: &[Batch], picks: &[(u32, u32)]) -> R
         let values = picks
             .iter()
             .map(|&(batch, row)| match &batches[batch as usize] {
-                Batch::Owned(chunk, _) => chunk.value_at(row as usize, index),
+                Batch::Owned(chunk, _) => chunk.value_at(row as usize, position),
                 Batch::Rows(rows, _) => {
-                    rows[row as usize].get(index).cloned().unwrap_or(Value::Null)
+                    rows[row as usize].get(position).cloned().unwrap_or(Value::Null)
                 }
             })
             .collect::<Vec<_>>();
