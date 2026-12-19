@@ -24,6 +24,6 @@ pub(super) fn plan_distinct(
         output: operators[input].output().clone(),
         provided: operators[input].node.properties(),
         #[cfg(test)]
-        partitioning: None,
+        stage: crate::operators::distinct::Stage::Single,
     }))
 }
