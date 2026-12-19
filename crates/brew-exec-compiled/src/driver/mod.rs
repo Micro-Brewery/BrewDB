@@ -640,7 +640,7 @@ impl Compiled {
             outputs.push(Some(StageOutput::new(chunks, held)?));
         }
         let columns = self.graph.columns();
-        let chunks = outputs.pop().flatten().unwrap_or_default().chunks;
+        let chunks = outputs.pop().unwrap_or_default().unwrap_or_default().chunks;
         Ok(CompiledResult {
             names: columns.iter().map(|c| c.name.clone()).collect(),
             types: columns.iter().map(|c| c.ty.clone()).collect(),

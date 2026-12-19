@@ -521,11 +521,10 @@ pub(crate) fn sort(
         execution.cancel.check()?;
         for (column, &(c, _, _)) in flat.iter_mut().zip(&keys) {
             let vector = chunk.column(c)?;
-            // flatten: a key is read as a slice, and only a stage that is not ours hands over a
-            // vector that is not flat already.
             column.push(if vector.data().is_some() {
                 Cow::Borrowed(vector)
             } else {
+                // flatten: sorting reads each key as a slice, which encoded vectors lack.
                 Cow::Owned(vector.flatten()?)
             });
         }
