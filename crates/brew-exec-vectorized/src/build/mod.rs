@@ -771,7 +771,7 @@ struct Building<'a, 'b> {
     ///
     /// A join's own filter stops at the next join down, and these are the ones that went on through
     /// it because that join lets a driving row's columns through unchanged. See
-    /// [`sideways::through`] for which joins do. Cleared by every node that `sideways` is cleared
+    /// [`sideways::through_physical`] for which joins do. Cleared by every node that `sideways` is cleared
     /// by and that is not such a join.
     above: Vec<Arc<Sideways<'a>>>,
     /// Every join's runtime filter, in the order the joins were built.

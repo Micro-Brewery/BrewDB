@@ -167,6 +167,29 @@ SELECT name FROM people EXCEPT SELECT pet FROM pets ORDER BY 1;
 ann
 bob
 
+# Only the inner occurrence has owner 2. The outer one keeps both rows for owner 1.
+query T
+SELECT p.pet FROM pets p
+SEMI JOIN (
+    SELECT q.owner - 1 AS k FROM pets q
+    SEMI JOIN people a ON q.owner = a.id AND a.name = 'bob'
+) s ON p.owner = s.k
+SEMI JOIN people b ON p.owner = b.id AND b.name = 'ann'
+ORDER BY p.pet;
+----
+dog
+fish
+
+# A NULL-safe key and a residual must still preserve every unmatched left row.
+query IT
+SELECT x.k, p.pet FROM (VALUES (1), (2), (NULL)) x(k)
+LEFT JOIN pets p ON x.k IS NOT DISTINCT FROM p.owner AND p.pet > 'dog'
+ORDER BY x.k NULLS LAST;
+----
+1	fish
+2	NULL
+NULL	NULL
+
 statement ok
 DROP TABLE pets;
 
