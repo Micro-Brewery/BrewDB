@@ -15,7 +15,7 @@ pub mod statistics;
 use super::common::reserved_vec as buffer;
 use crate::plan::validation::single_input;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
-use brew_common::{Error, Memory, Result};
+use brew_common::{Error, Memory, Result, metrics::Counters};
 use brew_expr::{BoundSchema, ExprAccess, ExprRef, Slice};
 use std::sync::Arc;
 
@@ -54,7 +54,13 @@ impl PhysicalOperator for Aggregate {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        self.prepare_bounded(ctx, resources.memory, AggregateBound::default(), None)
+        self.prepare_bounded_with_counters(
+            ctx,
+            resources.memory,
+            AggregateBound::default(),
+            None,
+            resources.counters,
+        )
     }
 
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
@@ -216,6 +222,22 @@ impl Aggregate {
         bound: AggregateBound,
         counted_input: Option<u64>,
     ) -> Result<crate::OperatorStates<'q>> {
+        self.prepare_bounded_with_counters(ctx, memory, bound, counted_input, None)
+    }
+
+    /// Prepare as in [`Self::prepare_bounded`], charging spill writes to the
+    /// same operator counters as the sink and source when available.
+    ///
+    /// # Errors
+    /// Returns invalid expression or grouping errors before execution starts.
+    pub fn prepare_bounded_with_counters<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        memory: &Memory,
+        bound: AggregateBound,
+        counted_input: Option<u64>,
+        counters: Option<&Arc<Counters>>,
+    ) -> Result<crate::OperatorStates<'q>> {
         let index = self.index;
         let (groups, calls) = self.effective_expressions()?;
         // Dense ranges can depend on the call shape as well as the key. The
@@ -229,6 +251,7 @@ impl Aggregate {
             groups,
             calls,
             memory,
+            counters.cloned(),
         )?;
         let aggregate = aggregate.in_session(ctx.session);
         let aggregate = match bound.max_groups {

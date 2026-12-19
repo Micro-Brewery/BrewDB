@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
+use brew_common::metrics::Counters;
 use brew_common::{
     Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
     stage,
@@ -424,6 +425,7 @@ pub(crate) struct AggregateSink<'a> {
     /// Whether [`Agreed::keys`] is filled in, so the fold can ask without taking the lock.
     settled: AtomicBool,
     memory: Memory,
+    counters: Option<Arc<Counters>>,
     /// The chunks the passes have finished, and what they are charged.
     built: Mutex<Built>,
     /// One final table per radix partition. Different workers can merge different partitions at
@@ -1551,6 +1553,7 @@ impl<'a> AggregateSink<'a> {
             plan.expr_list(groups),
             plan.expr_list(aggregates),
             memory,
+            None,
         )
     }
 
@@ -1562,6 +1565,7 @@ impl<'a> AggregateSink<'a> {
         groups: &[ExprRef],
         aggregates: &[ExprRef],
         memory: &Memory,
+        counters: Option<Arc<Counters>>,
     ) -> Result<(Self, Buffered)> {
         let input_schema = input.clone();
         let groups = groups.to_vec();
@@ -1736,6 +1740,7 @@ impl<'a> AggregateSink<'a> {
             inputs,
             schema,
             memory: memory.clone(),
+            counters,
             built: Mutex::new(Built {
                 chunks: Vec::new(),
                 held: Vec::new(),
@@ -3697,7 +3702,7 @@ impl<'a> AggregateSink<'a> {
     ) -> Result<()> {
         match over.as_ref() {
             None if !alone && closed.is_none() && crowded(&self.memory) => {
-                *over = Some(Spill::new("aggregate", self.spilled_types())?);
+                *over = Some(Spill::new("aggregate", self.spilled_types(), self.counters.clone())?);
             }
             Some(file) => hopeless(file, groups)?,
             None => {}

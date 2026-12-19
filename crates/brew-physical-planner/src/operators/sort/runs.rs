@@ -67,7 +67,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::operators::common::spill_file;
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{Error, LogicalType, Result, Value, metrics::Counters};
 use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// Every value is there.
@@ -91,7 +91,7 @@ const VARLEN: u8 = 1;
 #[derive(Debug)]
 pub(crate) struct Runs {
     types: Vec<LogicalType>,
-    writer: Option<BufWriter<File>>,
+    writer: Option<BufWriter<spill_file::Writer>>,
     reader: Option<File>,
     /// Whether [`Runs::begin`] has said how many rows are coming.
     begun: bool,
@@ -123,11 +123,14 @@ impl Runs {
     ///
     /// If the file cannot be created, which on a machine with no room left on the temporary
     /// filesystem is the ordinary way this fails.
-    pub(crate) fn new(tag: &str, types: Vec<LogicalType>) -> Result<Self> {
-        let file = spill_file::create(tag)?;
+    pub(crate) fn new(
+        tag: &str,
+        types: Vec<LogicalType>,
+        counters: Option<Arc<Counters>>,
+    ) -> Result<Self> {
         Ok(Self {
             types,
-            writer: Some(BufWriter::with_capacity(1 << 20, file)),
+            writer: Some(spill_file::create(tag, counters)?),
             reader: None,
             begun: false,
             rows: 0,
@@ -154,7 +157,7 @@ impl Runs {
         self.rows as u64
     }
 
-    /// How many bytes have gone out, which is what the file costs on disk rather than in memory.
+    /// Encoded bytes in complete column blocks, including bytes still in the write buffer.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -347,6 +350,7 @@ impl Runs {
         writer.flush().map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
         let file = writer
             .into_inner()
+            .map(spill_file::Writer::into_inner)
             .map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
         if self.blocks > 0 && self.column != self.types.len() {
             return Err(Error::internal(format!(
@@ -691,7 +695,7 @@ fn fill(src: &mut &[u8], into: &mut [u8]) -> Result<()> {
 
 /// A writer that counts what has gone through it.
 struct Sink<'a> {
-    writer: &'a mut BufWriter<File>,
+    writer: &'a mut BufWriter<spill_file::Writer>,
     written: u64,
 }
 
@@ -728,7 +732,7 @@ mod tests {
     /// Writes a whole run of the columns given, which have to be the same length.
     fn wrote(tag: &str, columns: &[Vector]) -> Runs {
         let types = columns.iter().map(|column| column.logical_type().clone()).collect();
-        let mut runs = Runs::new(tag, types).expect("a temporary file");
+        let mut runs = Runs::new(tag, types, None).expect("a temporary file");
         runs.begin(columns.first().map_or(0, Vector::len)).expect("the row count");
         for column in columns {
             runs.column(column).expect("a column");
@@ -758,7 +762,8 @@ mod tests {
     fn a_run_cut_at_given_rows_reads_back_a_stretch_at_a_time() {
         let rows = VECTOR_SIZE + 10;
         let numbers: Vec<i32> = (0..rows as i32).collect();
-        let mut runs = Runs::new("test-cut", vec![LogicalType::Integer]).expect("a temporary file");
+        let mut runs =
+            Runs::new("test-cut", vec![LogicalType::Integer], None).expect("a temporary file");
         assert_eq!(runs.begin_at(rows, &[3, 5]).expect("in order"), vec![0..1, 1..2, 2..4]);
         runs.column(&ints(&numbers)).expect("a column");
         runs.finish().expect("finished");
@@ -776,9 +781,11 @@ mod tests {
 
     #[test]
     fn a_run_cut_out_of_order_is_refused() {
-        let mut runs = Runs::new("test-cut-order", vec![LogicalType::Integer]).expect("a file");
+        let mut runs =
+            Runs::new("test-cut-order", vec![LogicalType::Integer], None).expect("a file");
         assert!(runs.begin_at(10, &[5, 3]).is_err());
-        let mut runs = Runs::new("test-cut-past", vec![LogicalType::Integer]).expect("a file");
+        let mut runs =
+            Runs::new("test-cut-past", vec![LogicalType::Integer], None).expect("a file");
         assert!(runs.begin_at(10, &[11]).is_err());
     }
 
@@ -862,7 +869,7 @@ mod tests {
     /// otherwise be written as a file that reads back as rows nobody wrote.
     #[test]
     fn a_column_of_the_wrong_length_is_refused() {
-        let mut runs = Runs::new("test-length", vec![LogicalType::Integer]).expect("a file");
+        let mut runs = Runs::new("test-length", vec![LogicalType::Integer], None).expect("a file");
         runs.begin(2).expect("the row count");
         let why = runs.column(&ints(&[1])).expect_err("one row into a file of two");
         assert!(why.to_string().contains("was given a column of 1"), "{why}");
@@ -871,7 +878,7 @@ mod tests {
     /// The same for a column whose type is not the one its position was opened with.
     #[test]
     fn a_column_of_the_wrong_type_is_refused() {
-        let mut runs = Runs::new("test-type", vec![LogicalType::Varchar]).expect("a file");
+        let mut runs = Runs::new("test-type", vec![LogicalType::Varchar], None).expect("a file");
         runs.begin(1).expect("the row count");
         let why = runs.column(&ints(&[1])).expect_err("an integer into a varchar column");
         assert!(why.to_string().contains("was given INTEGER"), "{why}");
@@ -891,7 +898,7 @@ mod tests {
     #[test]
     fn a_run_missing_a_column_is_refused_rather_than_read() {
         let types = vec![LogicalType::Integer, LogicalType::Integer];
-        let mut runs = Runs::new("test-missing", types).expect("a file");
+        let mut runs = Runs::new("test-missing", types, None).expect("a file");
         runs.begin(1).expect("the row count");
         runs.column(&ints(&[1])).expect("the first column");
         let why = runs.next_chunk().expect_err("one column of two");
@@ -901,7 +908,7 @@ mod tests {
     /// Nothing written is not an error, it is a file with no rows in it.
     #[test]
     fn a_file_nobody_wrote_to_reads_back_as_nothing() {
-        let mut runs = Runs::new("test-nothing", vec![LogicalType::Integer]).expect("a file");
+        let mut runs = Runs::new("test-nothing", vec![LogicalType::Integer], None).expect("a file");
         assert!(runs.next_chunk().expect("readable").is_none());
     }
 
@@ -918,7 +925,7 @@ mod tests {
     /// cut two columns of one run differently.
     #[test]
     fn a_run_cannot_be_begun_twice() {
-        let mut runs = Runs::new("test-begin", vec![LogicalType::Integer]).expect("a file");
+        let mut runs = Runs::new("test-begin", vec![LogicalType::Integer], None).expect("a file");
         runs.begin(1).expect("the row count");
         let why = runs.begin(2).expect_err("a second row count");
         assert!(why.to_string().contains("begun twice"), "{why}");
@@ -927,8 +934,8 @@ mod tests {
     #[test]
     fn a_failed_flush_never_publishes_a_run() {
         super::spill_file::tests::with_read_only_file("sort-flush", |file| {
-            let mut runs = Runs::new("flush-error", vec![LogicalType::Integer]).unwrap();
-            runs.writer = Some(std::io::BufWriter::new(file));
+            let mut runs = Runs::new("flush-error", vec![LogicalType::Integer], None).unwrap();
+            runs.writer = Some(std::io::BufWriter::new(super::spill_file::Writer::new(file, None)));
             runs.begin(1).unwrap();
             runs.column(&ints(&[42])).unwrap();
             let error = runs.finish().unwrap_err();
@@ -940,7 +947,7 @@ mod tests {
 
     #[test]
     fn only_a_complete_run_can_be_shared() {
-        let mut runs = Runs::new("partial", vec![LogicalType::Integer]).unwrap();
+        let mut runs = Runs::new("partial", vec![LogicalType::Integer], None).unwrap();
         runs.begin_at(2, &[1]).unwrap();
         runs.part(&ints(&[1])).unwrap();
         assert!(runs.finish().is_err());
@@ -950,10 +957,17 @@ mod tests {
 
     #[test]
     fn readers_hold_the_same_run_until_the_last_one_stops() {
-        let mut runs = Runs::new("shared", vec![LogicalType::Integer]).unwrap();
+        let counters = std::sync::Arc::new(brew_common::metrics::Counters::new(0, 0, "Sort"));
+        let mut runs =
+            Runs::new("shared", vec![LogicalType::Integer], Some(counters.clone())).unwrap();
         runs.begin_at(4, &[1, 2, 3]).unwrap();
         runs.column(&ints(&[1, 2, 3, 4])).unwrap();
+        let bytes = runs.bytes();
+        assert!(bytes > 0);
+        assert_eq!(counters.snapshot().bytes_spilled, 0);
         runs.finish().unwrap();
+        runs.finish().unwrap();
+        assert_eq!(counters.snapshot().bytes_spilled, bytes);
         let runs = std::sync::Arc::new(runs);
         let weak = std::sync::Arc::downgrade(&runs);
         let mut first = runs.reader(0..2).unwrap();
@@ -965,6 +979,7 @@ mod tests {
         assert_eq!(last.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(4));
         drop(last);
         assert!(weak.upgrade().is_none());
+        assert_eq!(counters.snapshot().bytes_spilled, bytes);
     }
 
     #[test]

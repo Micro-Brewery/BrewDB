@@ -865,6 +865,31 @@ fn under(catalog: &TestStore, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
 }
 
 #[test]
+fn a_bounded_aggregate_can_still_be_prepared_without_counters() {
+    use brew_physical_planner::operators::AggregateBound;
+    use brew_physical_planner::{Aggregate, ExecutionCapabilities, PrepareContext, plan_physical};
+
+    let plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  \
+         TableScan memory.main.t AS t #0 [x::INTEGER]",
+    )
+    .unwrap();
+    let physical = plan_physical(&plan, plan.root()).unwrap();
+    let aggregate = physical.root().node.downcast_ref::<Aggregate>().unwrap();
+    let ctx = PrepareContext {
+        plan: &plan,
+        logical: plan.root(),
+        inputs: &[physical.operators()[aggregate.input].output()],
+        seams: &Settings::new(),
+        session: &brew_common::Session::new(),
+        marking: false,
+    };
+    let bound = AggregateBound { max_groups: Some(1), ..AggregateBound::default() };
+    let states = aggregate.prepare_bounded(&ctx, &Memory::unlimited(), bound, None).unwrap();
+    assert_eq!(states.capabilities(), ExecutionCapabilities::BREAKER);
+}
+
+#[test]
 fn a_group_by_that_outgrows_its_budget_spills_and_answers_anyway() {
     // #220. A table that cannot hold every group used to reach the allocator and die there, which
     // is what ten of the forty three ClickBench queries did. It now keeps the groups it has and

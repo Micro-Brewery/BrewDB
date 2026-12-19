@@ -978,7 +978,13 @@ impl<'a> Building<'a, '_> {
         } else {
             None
         };
-        let state = agg_op.prepare_bounded(&context, self.memory, bound, counted_input)?;
+        let state = agg_op.prepare_bounded_with_counters(
+            &context,
+            self.memory,
+            bound,
+            counted_input,
+            Some(&counters),
+        )?;
         self.connect_breaker(below, pipeline, state, schema, counters)
     }
 
