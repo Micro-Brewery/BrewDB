@@ -6869,14 +6869,15 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
     // The list is written down rather than discovered, so the thing that can go wrong with it is a
     // typo, and a typo in it is a corpus file that fails on a name the binary is happy with.
     let db = Database::new();
-    for name in brew_logical_planner::optimizer::UPSTREAM {
+    let names = brew_logical_planner::optimizer::upstream_optimizers();
+    for &name in names {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(brew_logical_planner::optimizer::UPSTREAM.len(), 46, "pinned DuckDB v2.0.0");
+    assert_eq!(names.len(), 46, "pinned DuckDB v2.0.0");
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
-    assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
+    assert!(!names.contains(&"dependent_group_keys"));
 }
 
 #[test]

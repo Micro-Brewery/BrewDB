@@ -337,19 +337,59 @@ const OPTIMIZER_TYPES: [(&str, u8); 46] = [
     ("redundant_order_keys", 46),
 ];
 
+/// Legacy alphabetical view of the original 44 names. Its array length and
+/// indices are fixed for callers that rely on them or use binary search.
+/// Use [`upstream_optimizers`] for the current DuckDB catalog.
+pub static UPSTREAM: [&str; 44] = {
+    // String comparison and slice sorting are not const on the MSRV.
+    const fn precedes(a: &[u8], b: &[u8]) -> bool {
+        let mut i = 0;
+        while i < a.len() && i < b.len() {
+            if a[i] != b[i] {
+                return a[i] < b[i];
+            }
+            i += 1;
+        }
+        a.len() < b.len()
+    }
+
+    let mut names = [""; 44];
+    let mut len = 0;
+    let mut i = 0;
+    while i < OPTIMIZER_TYPES.len() {
+        let (name, id) = OPTIMIZER_TYPES[i];
+        if id <= 44 {
+            let mut pos = len;
+            while pos > 0 && precedes(name.as_bytes(), names[pos - 1].as_bytes()) {
+                names[pos] = names[pos - 1];
+                pos -= 1;
+            }
+            names[pos] = name;
+            len += 1;
+        }
+        i += 1;
+    }
+    assert!(len == names.len());
+    names
+};
+
 /// Names in the scan order of the pinned `duckdb_optimizers()`.
 ///
 /// `SET disabled_optimizers` accepts these names and any additional local names
 /// in [`PASSES`]. Only a matching local pass has work to disable.
-pub static UPSTREAM: [&str; OPTIMIZER_TYPES.len()] = {
-    let mut names = [""; OPTIMIZER_TYPES.len()];
-    let mut i = 0;
-    while i < names.len() {
-        names[i] = OPTIMIZER_TYPES[i].0;
-        i += 1;
-    }
-    names
-};
+#[must_use]
+pub const fn upstream_optimizers() -> &'static [&'static str] {
+    static NAMES: [&str; OPTIMIZER_TYPES.len()] = {
+        let mut names = [""; OPTIMIZER_TYPES.len()];
+        let mut i = 0;
+        while i < names.len() {
+            names[i] = OPTIMIZER_TYPES[i].0;
+            i += 1;
+        }
+        names
+    };
+    &NAMES
+}
 
 /// Rewrites a bound plan into the plan that runs, with every pass on.
 ///
@@ -687,6 +727,17 @@ mod tests {
     // release job on main since #1092.
     #[cfg(debug_assertions)]
     use crate::plan::Bound;
+
+    #[test]
+    fn legacy_upstream_keeps_its_array_type_and_alphabetical_indices() {
+        let legacy: [&str; 44] = UPSTREAM;
+        let mut expected: [&str; 44] = upstream_optimizers()[..44].try_into().unwrap();
+        expected.sort_unstable();
+        assert_eq!(legacy, expected);
+        for (index, name) in expected.iter().enumerate() {
+            assert_eq!(UPSTREAM.binary_search(name), Ok(index));
+        }
+    }
 
     /// How wide the plan a text prints is, before anything has run over it.
     fn width(text: &str) -> usize {

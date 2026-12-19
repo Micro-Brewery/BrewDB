@@ -6,7 +6,7 @@
 //! the only rewrite: a trait with one implementor is a description of that implementor and a
 //! pipeline of one is a function call.
 //!
-//! [`crate::optimizer::UPSTREAM`] supplies the names from DuckDB's system table.
+//! [`crate::optimizer::upstream_optimizers`] supplies the names from DuckDB's system table.
 //! [`crate::optimizer::PASSES`] supplies the local rewrites in execution order.
 //! A corpus file may disable any upstream name even if no local rewrite uses it.
 
@@ -254,7 +254,7 @@ impl Context {
     /// The name is matched without regard to case, because DuckDB matches it that way and two
     /// corpus files say `LATE_MATERIALIZATION` in capitals.
     ///
-    /// A name in [`crate::optimizer::UPSTREAM`] that brew has not built is accepted and does nothing. That is
+    /// Upstream names without a local implementation are accepted and do nothing. That is
     /// not leniency for its own sake. Turning off a pass that is not there is a request that has
     /// already been granted, and the alternative is a `SET` that fails and takes the rest of the
     /// file with it.
@@ -265,9 +265,9 @@ impl Context {
     pub fn disable(&mut self, name: &str) -> Result<()> {
         let name = name.to_ascii_lowercase();
         let local = crate::optimizer::PASSES.iter().find(|pass| pass.name() == name);
-        if !crate::optimizer::UPSTREAM.contains(&name.as_str()) && local.is_none() {
+        if !super::upstream_optimizers().contains(&name.as_str()) && local.is_none() {
             // Include local names in the suggestions as well.
-            let mut names = crate::optimizer::UPSTREAM.to_vec();
+            let mut names = super::upstream_optimizers().to_vec();
             names.extend(crate::optimizer::PASSES.iter().map(|pass| pass.name()));
             names.sort_unstable();
             names.dedup();
@@ -562,7 +562,7 @@ mod tests {
 
     #[test]
     fn upstream_names_disable_only_matching_local_passes() {
-        for name in crate::optimizer::UPSTREAM {
+        for &name in crate::optimizer::upstream_optimizers() {
             let context = Context::without(name).unwrap();
             for pass in crate::optimizer::PASSES {
                 assert_eq!(context.is_disabled(pass.name()), name == pass.name(), "{name}");
