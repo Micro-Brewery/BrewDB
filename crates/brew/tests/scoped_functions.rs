@@ -61,6 +61,72 @@ fn sequence_rows_run_once_when_compiled_admission_falls_back() {
         assert_eq!(db.value("SELECT currval('s')").unwrap(), Value::BigInt(5));
     }
 }
+
+#[test]
+fn offset_consumes_volatile_targets_in_both_dialects() {
+    for engine in ["vectorized", "compiled"] {
+        for pg in [false, true] {
+            let db = Database::new();
+            let c = db.connect();
+            c.execute(&format!("SET engine = '{engine}'")).unwrap();
+            c.execute("CREATE SEQUENCE s").unwrap();
+            if pg {
+                c.set_postgres(postgres(&Arc::default(), 1001));
+            }
+            let sql = "SELECT x, nextval('s') FROM (VALUES (1),(2) UNION ALL VALUES (3),(4)) t(x) \
+                       WHERE nextval('s') % 2 = 0 LIMIT 1 OFFSET 1";
+            assert!(c.plan(sql).unwrap().starts_with("Limit 1 offset 1"));
+            let before = db.memory().used();
+            let rows = c.query(sql).unwrap().rows().collect::<Vec<_>>();
+            assert_eq!(rows, [vec![Value::Integer(4), Value::BigInt(6)]]);
+            assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(7));
+            let error = c
+                .query(
+                    "SELECT (x || nextval('s')::VARCHAR)::INT FROM (VALUES ('skip'),('keep')) t(x) \
+                     LIMIT 1 OFFSET 1",
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("skip8"), "{error}");
+            assert_eq!(db.memory().used(), before);
+            if pg {
+                // No prefix retry on the skipped error, and no speculation past a full LIMIT.
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(9));
+                let sql = "SELECT (x || nextval('s')::VARCHAR)::INT \
+                           FROM (VALUES ('1'),('2'),('bad')) t(x) LIMIT 1 OFFSET 1";
+                assert_eq!(c.value(sql).unwrap(), Value::Integer(211));
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(12));
+                // Asking for one more row exposes the error, after the original prefix.
+                let error = c.query(&sql.replace("LIMIT 1", "LIMIT 2")).unwrap_err();
+                assert!(error.to_string().contains("bad15"), "{error}");
+                let prefix = c.rows_before_error().unwrap();
+                assert_eq!(prefix.rows().collect::<Vec<_>>(), [vec![Value::Integer(214)]]);
+                drop(prefix);
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(16));
+                assert_eq!(db.memory().used(), before);
+            }
+        }
+    }
+}
+
+#[test]
+fn postgres_volatile_projection_stops_at_the_requested_row_across_batches() {
+    let db = Database::new();
+    let c = db.connect();
+    c.set_postgres(postgres(&Arc::default(), 1001));
+    c.execute("CREATE SEQUENCE s").unwrap();
+    let size = brew::VECTOR_SIZE;
+    let sql = format!("SELECT nextval('s') FROM generate_series(1, {})", size + 3);
+    assert_eq!(
+        c.value(&format!("{sql} LIMIT 1 OFFSET {size}")).unwrap(),
+        Value::BigInt(size as i64 + 1)
+    );
+    assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(size as i64 + 2));
+    // Without a stopping consumer, keep delivering complete batches.
+    let all = c.query(&sql).unwrap();
+    assert_eq!(all.len(), size + 3);
+    assert_eq!(all.chunk_count(), 2);
+}
+
 #[test]
 fn prepared_insert_keeps_the_existing_sequence_default_fast_path() {
     let db = Database::new();

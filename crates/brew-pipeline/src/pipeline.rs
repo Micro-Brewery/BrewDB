@@ -198,15 +198,25 @@ impl<'a> Pipeline<'a> {
     /// Fresh local state for one instance of this pipeline.
     #[must_use]
     pub fn locals(&self) -> Locals {
+        let last_stop = self.streams.iter().rposition(|stream| stream.may_stop());
         Locals {
-            streams: self.streams.iter().map(|stream| stream.local_state()).collect(),
+            streams: self
+                .streams
+                .iter()
+                .enumerate()
+                .map(|(at, stream)| {
+                    let mut local = stream.local_state();
+                    local.downstream_may_stop = last_stop.is_some_and(|stop| at < stop);
+                    local
+                })
+                .collect(),
             sink: self.sink.local_state(),
             drain_from: 0,
             held: (0..=self.streams.len()).map(|_| Held::default()).collect(),
             holds_from: if self.sink.may_stop() {
                 self.streams.len() + 1
             } else {
-                self.streams.iter().rposition(|stream| stream.may_stop()).map_or(0, |at| at + 1)
+                last_stop.map_or(0, |at| at + 1)
             },
             holds_to: self.streams.len() + usize::from(self.sink.wants_full_chunks()),
         }
