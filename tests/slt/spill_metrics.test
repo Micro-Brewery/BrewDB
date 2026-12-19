@@ -14,6 +14,12 @@ FROM range(40000) t(r) ORDER BY b, a;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Sort\) spilled .*
 
+# Uneven runs must fit the materialized budget. Hash all rows in key order.
+query II
+SELECT r, r % 8 AS k FROM range(120000) t(r) ORDER BY k DESC, r ASC;
+----
+240000 values hashing to 3091aef5c5b33c8f74de5bd6bacbe9e9
+
 # Keep a full sort below the two limits. The answer straddles a merge output boundary.
 query II
 SELECT * FROM (

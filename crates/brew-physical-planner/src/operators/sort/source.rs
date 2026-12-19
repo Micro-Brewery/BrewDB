@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Morsel, Progress};
-use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector};
+use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector, concat};
 
 use crate::operators::sort::runs::{Reader, Runs};
 
@@ -432,12 +432,26 @@ impl Merge {
 
 /// The pieces written out as one chunk, each column laid once.
 ///
-/// The same [`Assembly`] the sort itself finishes with, and for the same reason: an interleave of
-/// several pieces into one column is a typed copy per physical layout rather than a value a field.
-/// The positions are consecutive here, because the pieces are already in the order they go in.
+/// The winning slices already cover the output in order. Concatenation sizes each flat
+/// column once. Growing it slice by slice can leave almost twice the payload charged to the
+/// result, depending on where the runs split. Keep assembly for forms such as constant nulls.
 fn laid(types: &[LogicalType], pieces: &[Chunk], rows: usize) -> Result<Chunk> {
     let mut columns = Vec::with_capacity(types.len());
+    let mut slices = Vec::new();
     for (position, ty) in types.iter().enumerate() {
+        // A lone slice can be the tail of a larger block. Concatenating it would keep
+        // the whole page alive in the result. Assembly copies just the selected rows.
+        if pieces.len() > 1 {
+            slices.clear();
+            slices.reserve(pieces.len());
+            for piece in pieces {
+                slices.push(piece.column(position)?);
+            }
+            if let Some(column) = concat(ty, &slices)? {
+                columns.push(column);
+                continue;
+            }
+        }
         let mut assembly = Assembly::new(ty.clone(), rows)?;
         let mut at = 0u32;
         for piece in pieces {
@@ -671,6 +685,44 @@ mod tests {
         let files = files.into_iter().map(|file| Run { file, stretches: None }).collect();
         sorted.merge(files, vec![LogicalType::BigInt]).expect("the runs open");
         drained(&sorted).concat()
+    }
+
+    #[test]
+    fn uneven_runs_fit_the_same_result_budget_as_one_full_block() {
+        use brew_common::Memory;
+        use brew_pipeline::MaterializedResult;
+
+        let keys: Vec<i64> = (0..VECTOR_SIZE as i64).collect();
+        let split = VECTOR_SIZE * 3 / 4;
+        let mut second = keys[split..].to_vec();
+        second.extend([VECTOR_SIZE as i64; 10]);
+        let files = vec![run(0, &keys[..split]), run(1, &second)];
+        let sorted = SortSource::new();
+        let files = files.into_iter().map(|file| Run { file, stretches: None }).collect();
+        sorted.merge(files, vec![LogicalType::BigInt]).unwrap();
+        let mut chunk = Chunk::empty(&[]);
+        let mut morsel = sorted.morsel().unwrap();
+        sorted.read(&mut morsel, &mut chunk).unwrap();
+        assert_eq!(chunk.len(), keys.len());
+        for (row, &key) in keys.iter().enumerate() {
+            assert_eq!(chunk.value_at(row, 0), Value::BigInt(key));
+        }
+
+        let full = Vector::flat(LogicalType::BigInt, Data::Int64(keys.into())).unwrap();
+        let bytes = Chunk::new(vec![full]).unwrap().footprint() as u64;
+        let memory = Memory::with_limit(bytes);
+        let mut result =
+            MaterializedResult::new(vec!["k".into()], vec![LogicalType::BigInt], &memory);
+        result.append_flat(chunk).unwrap();
+        assert_eq!(memory.used(), bytes);
+        drop(result);
+        assert_eq!(memory.used(), 0);
+
+        // Only the last ten rows of the second block belong to the next chunk.
+        let mut tail = Chunk::empty(&[]);
+        sorted.read(&mut morsel, &mut tail).unwrap();
+        assert_eq!(tail.len(), 10);
+        assert_eq!(tail.footprint(), bytes as usize - (VECTOR_SIZE - 10) * size_of::<i64>());
     }
 
     /// Runs that list their stretches merge as pieces, each piece a run of whole keys, and the
