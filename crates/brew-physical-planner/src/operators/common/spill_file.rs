@@ -1,0 +1,162 @@
+//! The last file handle owns cleanup, including when a query stops before
+//! the first read. Consumers never reopen or delete a path.
+
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use brew_common::{Error, Result};
+
+pub(crate) fn create(tag: &str) -> Result<File> {
+    let dir = std::env::temp_dir();
+    create_in(&dir, tag).map_err(|e| {
+        Error::io(format!("could not create a spill file for {tag} in {}: {e}", dir.display()))
+    })
+}
+
+fn create_in(dir: &Path, tag: &str) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // No directory entry, even briefly. Older kernels and some filesystems
+        // need the exclusive-create fallback. Propagate actual I/O failures.
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_TMPFILE | libc::O_EXCL)
+            .open(dir)
+        {
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)
+                ) => {}
+            result => return result,
+        }
+    }
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    create_named(dir, tag, &NEXT)
+}
+
+fn create_named(dir: &Path, tag: &str, next: &AtomicUsize) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        options.custom_flags(FILE_FLAG_DELETE_ON_CLOSE).share_mode(0);
+    }
+    // The sequence only reduces collisions. Exclusive creation decides ownership.
+    for _ in 0..64 {
+        let id = next.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("brew-{tag}-{}-{id}", std::process::id()));
+        let file = match options.open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            result => result?,
+        };
+        #[cfg(unix)]
+        if let Err(first) = unlink(&path, &file) {
+            // Retry once while the file is still empty, checking identity
+            // again. If both fail, report the original error and the name.
+            if unlink(&path, &file).is_err() {
+                return Err(io::Error::new(
+                    first.kind(),
+                    format!("could not unlink {}: {first}", path.display()),
+                ));
+            }
+        }
+        return Ok(file);
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free spill file name"))
+}
+
+#[cfg(unix)]
+fn unlink(path: &Path, file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let owned = file.metadata()?;
+    let current = path.symlink_metadata()?;
+    if (owned.dev(), owned.ino()) != (current.dev(), current.ino()) {
+        return Err(io::Error::other("spill file was replaced during creation"));
+    }
+    // Fail before any query data is written. Never retry by name on Drop.
+    std::fs::remove_file(path)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::{Read, Seek, Write};
+
+    // Each test owns a fresh directory. Do not change TMPDIR under other threads.
+    fn in_directory(tag: &str, test: impl FnOnce(&Path)) {
+        let dir = std::env::temp_dir().join(format!("brew-{tag}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        test(&dir);
+        fs::remove_dir(dir).expect("no spill left behind");
+    }
+
+    pub(crate) fn with_read_only_file(tag: &str, test: impl FnOnce(File)) {
+        in_directory(tag, |dir| {
+            let path = dir.join("read-only");
+            File::create_new(&path).unwrap();
+            test(File::open(&path).unwrap());
+            fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_collision_does_not_truncate_or_remove_the_existing_file() {
+        in_directory("collision", |dir| {
+            let path = dir.join(format!("brew-test-{}-0", std::process::id()));
+            fs::write(&path, b"sentinel").unwrap();
+            let next = AtomicUsize::new(0);
+            let mut file = create_named(dir, "test", &next).unwrap();
+            file.write_all(b"payload").unwrap();
+            drop(file);
+            assert_eq!(next.load(Ordering::Relaxed), 2);
+            assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+            fs::remove_file(path).unwrap();
+        });
+    }
+
+    #[test]
+    fn repeated_creation_and_early_drop_are_independent() {
+        in_directory("repeat", |dir| {
+            let err = create_in(&dir.join("missing"), "test").unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            let mut first = create_in(dir, "test").unwrap();
+            first.write_all(b"first").unwrap();
+            let mut second = create_in(dir, "test").unwrap();
+            second.write_all(b"second").unwrap();
+            drop(second);
+            first.rewind().unwrap();
+            let mut bytes = Vec::new();
+            first.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"first");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_refuses_a_replacement() {
+        in_directory("replacement", |dir| {
+            let path = dir.join("owned");
+            let file = File::create_new(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, b"sentinel").unwrap();
+            assert!(unlink(&path, &file).is_err());
+            drop(file);
+            assert_eq!(fs::read(&path).unwrap(), b"sentinel");
+            fs::remove_file(path).unwrap();
+        });
+    }
+}

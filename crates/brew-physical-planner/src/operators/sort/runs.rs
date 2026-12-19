@@ -34,8 +34,7 @@
 //! the file is the value that reads it back and nothing else ever opens it.
 //!
 //! A reader wants rows, so it reads block `n` of every column and puts them together. That means
-//! one cursor a column, each moving forwards through its own stretch of the file, and a seek
-//! between them. Seventeen seeks per eight thousand rows is not something a spilled sort notices.
+//! one positional read per column, with the offsets shared by every reader of this run.
 //!
 //! The validity byte says all valid, all null, or a mask, and a mask is one byte per row rather
 //! than one bit. That is eight times the bytes for a column with some nulls and one byte for a
@@ -62,12 +61,12 @@
 //! and none of them is worth an encoding of its own on a file that lives for one query, so
 //! flattening on the way out keeps this to one payload per layout.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
-use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::operators::common::spill_file;
 use brew_common::{Error, LogicalType, Result, Value};
 use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
 
@@ -91,7 +90,6 @@ const VARLEN: u8 = 1;
 /// of the struct holding it.
 #[derive(Debug)]
 pub(crate) struct Runs {
-    path: PathBuf,
     types: Vec<LogicalType>,
     writer: Option<BufWriter<File>>,
     reader: Option<File>,
@@ -119,32 +117,15 @@ pub(crate) struct Runs {
 }
 
 impl Runs {
-    /// A fresh file under the system temporary directory, named after `tag`.
+    /// A fresh temporary file for `tag`.
     ///
     /// # Errors
     ///
     /// If the file cannot be created, which on a machine with no room left on the temporary
     /// filesystem is the ordinary way this fails.
     pub(crate) fn new(tag: &str, types: Vec<LogicalType>) -> Result<Self> {
-        // The process id and the clock together, because two queries in one process spill at once
-        // and two processes share the directory.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let path = std::env::temp_dir().join(format!("brew-{tag}-{}-{unique}", std::process::id()));
-        // Opened for reading as well as writing, because the same descriptor is what the reader
-        // seeks about in and reads back.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| {
-                Error::io(format!("could not open a run file at {}: {e}", path.display()))
-            })?;
+        let file = spill_file::create(tag)?;
         Ok(Self {
-            path,
             types,
             writer: Some(BufWriter::with_capacity(1 << 20, file)),
             reader: None,
@@ -346,13 +327,9 @@ impl Runs {
         if self.read >= self.blocks {
             return Ok(None);
         }
-        let Some(mut file) = self.reader.take() else {
-            return Err(Error::internal("a run file was read before it was written"));
-        };
-        let chunk = self.read_block(&mut file, self.read, &mut Vec::new());
-        self.reader = Some(file);
+        let chunk = self.read_block(self.read, &mut Vec::new())?;
         self.read += 1;
-        chunk.map(Some)
+        Ok(Some(chunk))
     }
 
     /// Finishes the writing, so that the file can be read, and does nothing the second time.
@@ -362,16 +339,20 @@ impl Runs {
     /// If the buffered writes cannot be flushed, or if fewer columns were written than the file was
     /// opened with.
     pub(crate) fn finish(&mut self) -> Result<()> {
-        let Some(mut writer) = self.writer.take() else { return Ok(()) };
+        if self.reader.is_some() {
+            return Ok(());
+        }
+        let mut writer =
+            self.writer.take().ok_or_else(|| Error::internal("a run file failed to finish"))?;
         writer.flush().map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
         let file = writer
             .into_inner()
             .map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
-        if self.blocks > 0 && self.starts.len() != self.types.len() {
+        if self.blocks > 0 && self.column != self.types.len() {
             return Err(Error::internal(format!(
                 "a run file of {} columns was read with {} of them written",
                 self.types.len(),
-                self.starts.len()
+                self.column
             )));
         }
         self.offsets = self
@@ -394,25 +375,21 @@ impl Runs {
         Ok(())
     }
 
-    /// A reader of `blocks` with a file handle of its own, so that several can read one run at
-    /// once, each from a different place in it.
+    /// Each reader holds the run alive and advances its own block number.
     ///
     /// # Errors
     ///
-    /// If the run was not finished, if the blocks are not the run's, or if the file cannot be
-    /// opened again.
+    /// If the run was not finished or the blocks are not the run's.
     pub(crate) fn reader(self: &Arc<Self>, blocks: Range<usize>) -> Result<Reader> {
-        if self.writer.is_some() || blocks.end > self.blocks {
+        if self.reader.is_none() || blocks.end > self.blocks || blocks.start > blocks.end {
             return Err(Error::internal("a run file was read before it was finished"));
         }
-        let file = File::open(&self.path).map_err(|e| {
-            Error::io(format!("could not open a run file at {}: {e}", self.path.display()))
-        })?;
-        Ok(Reader { runs: Arc::clone(self), file, next: blocks.start, end: blocks.end })
+        Ok(Reader { runs: Arc::clone(self), next: blocks.start, end: blocks.end })
     }
 
-    /// Reads block `block` of every column through `file`, with `bytes` as the buffer.
-    fn read_block(&self, file: &mut File, block: usize, bytes: &mut Vec<u8>) -> Result<Chunk> {
+    /// Reads block `block` of every column without moving a shared cursor.
+    fn read_block(&self, block: usize, bytes: &mut Vec<u8>) -> Result<Chunk> {
+        let file = self.reader.as_ref().ok_or_else(|| Error::internal("an unfinished run file"))?;
         let (_, rows) = self.cut(block)?;
         let mut columns = Vec::with_capacity(self.types.len());
         for (position, ty) in self.types.iter().enumerate() {
@@ -422,11 +399,9 @@ impl Runs {
             ) else {
                 return Err(Error::internal("a run file was read before it was written"));
             };
-            file.seek(SeekFrom::Start(*offset))
-                .map_err(|e| Error::io(format!("could not seek in a run file: {e}")))?;
             bytes.clear();
             bytes.resize(usize::try_from(*span).unwrap_or(usize::MAX), 0);
-            file.read_exact(bytes)
+            read_exact_at(file, bytes, *offset)
                 .map_err(|e| Error::io(format!("could not read a run file: {e}")))?;
             let mut src: &[u8] = bytes;
             let validity = take_validity(&mut src, rows)?;
@@ -437,11 +412,32 @@ impl Runs {
     }
 }
 
-/// Some of the blocks of a finished run, read in order through a file handle of its own.
+#[cfg(unix)]
+fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(bytes, offset)
+}
+
+// As in brew-storage-cask, every read specifies the offset. No reader uses
+// the file position left behind by seek_read.
+#[cfg(windows)]
+fn read_exact_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !bytes.is_empty() {
+        let n = file.seek_read(bytes, offset)?;
+        if n == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        offset += n as u64;
+        bytes = &mut bytes[n..];
+    }
+    Ok(())
+}
+
+/// Some of the blocks of a finished run, read in order.
 #[derive(Debug)]
 pub(crate) struct Reader {
     runs: Arc<Runs>,
-    file: File,
     next: usize,
     end: usize,
 }
@@ -456,17 +452,9 @@ impl Reader {
         if self.next >= self.end {
             return Ok(None);
         }
-        let chunk = self.runs.read_block(&mut self.file, self.next, &mut Vec::new())?;
+        let chunk = self.runs.read_block(self.next, &mut Vec::new())?;
         self.next += 1;
         Ok(Some(chunk))
-    }
-}
-
-impl Drop for Runs {
-    fn drop(&mut self) {
-        // Best effort on purpose. A temporary file that outlives the process is untidy and a query
-        // that fails because it could not delete one is worse.
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -936,13 +924,57 @@ mod tests {
         assert!(why.to_string().contains("begun twice"), "{why}");
     }
 
-    /// The file goes when the value holding it does, including when a query failed on the way.
     #[test]
-    fn the_file_is_gone_when_the_runs_are_dropped() {
-        let runs = Runs::new("test-drop", vec![LogicalType::Integer]).expect("a file");
-        let path = runs.path.clone();
-        assert!(path.exists(), "it is there while the runs are");
+    fn a_failed_flush_never_publishes_a_run() {
+        super::spill_file::tests::with_read_only_file("sort-flush", |file| {
+            let mut runs = Runs::new("flush-error", vec![LogicalType::Integer]).unwrap();
+            runs.writer = Some(std::io::BufWriter::new(file));
+            runs.begin(1).unwrap();
+            runs.column(&ints(&[42])).unwrap();
+            let error = runs.finish().unwrap_err();
+            assert!(error.to_string().contains("could not finish a run file"), "{error}");
+            assert!(runs.finish().is_err());
+            assert!(std::sync::Arc::new(runs).reader(0..1).is_err());
+        });
+    }
+
+    #[test]
+    fn only_a_complete_run_can_be_shared() {
+        let mut runs = Runs::new("partial", vec![LogicalType::Integer]).unwrap();
+        runs.begin_at(2, &[1]).unwrap();
+        runs.part(&ints(&[1])).unwrap();
+        assert!(runs.finish().is_err());
+        assert!(runs.finish().is_err());
+        assert!(std::sync::Arc::new(runs).reader(0..1).is_err());
+    }
+
+    #[test]
+    fn readers_hold_the_same_run_until_the_last_one_stops() {
+        let mut runs = Runs::new("shared", vec![LogicalType::Integer]).unwrap();
+        runs.begin_at(4, &[1, 2, 3]).unwrap();
+        runs.column(&ints(&[1, 2, 3, 4])).unwrap();
+        runs.finish().unwrap();
+        let runs = std::sync::Arc::new(runs);
+        let weak = std::sync::Arc::downgrade(&runs);
+        let mut first = runs.reader(0..2).unwrap();
+        let mut last = runs.reader(2..4).unwrap();
         drop(runs);
-        assert!(!path.exists(), "and gone after");
+        assert_eq!(last.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(3));
+        assert_eq!(first.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(1));
+        drop(first);
+        assert_eq!(last.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(4));
+        drop(last);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_short_run_does_not_advance_the_reader() {
+        let mut runs = wrote("short", &[ints(&[42])]);
+        runs.finish().unwrap();
+        runs.reader.as_ref().unwrap().set_len(1).unwrap();
+        let mut reader = std::sync::Arc::new(runs).reader(0..1).unwrap();
+        let error = reader.next_chunk().unwrap_err();
+        assert!(error.to_string().contains("could not read a run file"), "{error}");
+        assert_eq!(reader.next, 0);
     }
 }

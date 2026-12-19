@@ -35,10 +35,10 @@
 //! with the operator that spills rather than here, because the question it answers is which disk a
 //! query should use and this file has no opinion about that.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
 
+use crate::operators::common::spill_file;
 use brew_common::{Error, LogicalType, Result, Value};
 
 /// A file of rows, written once and then read back.
@@ -49,7 +49,6 @@ use brew_common::{Error, LogicalType, Result, Value};
 /// a reader would have to be moved out of the struct holding it.
 #[derive(Debug)]
 pub(crate) struct Spill {
-    path: PathBuf,
     types: Vec<LogicalType>,
     writer: Option<BufWriter<File>>,
     reader: Option<BufReader<File>>,
@@ -58,34 +57,15 @@ pub(crate) struct Spill {
 }
 
 impl Spill {
-    /// A fresh file under the system temporary directory, named after `tag`.
+    /// A fresh temporary file for `tag`.
     ///
     /// # Errors
     ///
     /// If the file cannot be created, which on a machine with no room left on the temporary
     /// filesystem is the ordinary way this fails.
     pub(crate) fn new(tag: &str, types: Vec<LogicalType>) -> Result<Self> {
-        // The process id and the clock together, because two queries in one process spill at once
-        // and two processes share the directory. Neither alone is enough and both together cost a
-        // syscall once per file.
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let path = std::env::temp_dir().join(format!("brew-{tag}-{}-{unique}", std::process::id()));
-        // Opened for reading as well as writing, because the same descriptor is what the reader
-        // rewinds and reads back. `File::create` asks for write only and the read at the other end
-        // of it comes back as a bad file descriptor, which is a confusing way to find that out.
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| {
-                Error::io(format!("could not open a spill file at {}: {e}", path.display()))
-            })?;
+        let file = spill_file::create(tag)?;
         Ok(Self {
-            path,
             types,
             writer: Some(BufWriter::with_capacity(1 << 20, file)),
             reader: None,
@@ -145,23 +125,15 @@ impl Spill {
                 .map_err(|e| Error::io(format!("could not rewind a spill file: {e}")))?;
             self.reader = Some(BufReader::with_capacity(1 << 20, file));
         }
-        let left = self.rows;
-        Ok(Reader { reader: self.reader.as_mut(), types: &self.types, left })
-    }
-}
-
-impl Drop for Spill {
-    fn drop(&mut self) {
-        // Best effort on purpose. A temporary file that outlives the process is untidy and a query
-        // that fails because it could not delete one is worse, and the operating system cleans the
-        // directory anyway.
-        let _ = std::fs::remove_file(&self.path);
+        let reader =
+            self.reader.as_mut().ok_or_else(|| Error::internal("a spill file failed to finish"))?;
+        Ok(Reader { reader, types: &self.types, left: self.rows })
     }
 }
 
 /// A pass over everything a [`Spill`] holds.
 pub(crate) struct Reader<'a> {
-    reader: Option<&'a mut BufReader<File>>,
+    reader: &'a mut BufReader<File>,
     types: &'a [LogicalType],
     left: u64,
 }
@@ -184,9 +156,7 @@ impl Reader<'_> {
         if self.left == 0 {
             return Ok(false);
         }
-        let Some(reader) = self.reader.as_mut() else {
-            return Err(Error::internal("a spill file was read before it was written"));
-        };
+        let reader = &mut *self.reader;
         row.truncate(self.types.len());
         for (at, ty) in self.types.iter().enumerate() {
             let value = match row.get_mut(at) {
@@ -759,14 +729,36 @@ mod tests {
         assert!(held.to_string().contains("was given a row of 1"), "{held}");
     }
 
-    /// The file is gone when the spill is.
     #[test]
-    fn the_file_goes_when_the_spill_does() {
-        let mut spill = Spill::new("cleanup", vec![LogicalType::Integer]).unwrap();
+    fn a_failed_write_does_not_count_the_row() {
+        spill_file::tests::with_read_only_file("write-error", |file| {
+            let mut spill = Spill::new("write-error", vec![LogicalType::Integer]).unwrap();
+            spill.writer = Some(BufWriter::with_capacity(0, file));
+            let error = spill.write(&[Value::Integer(1)]).unwrap_err();
+            assert!(error.to_string().contains("could not write to a spill file"), "{error}");
+            assert_eq!((spill.rows(), spill.bytes()), (0, 0));
+        });
+    }
+
+    #[test]
+    fn a_failed_flush_never_produces_a_reader() {
+        spill_file::tests::with_read_only_file("aggregate-flush", |file| {
+            let mut spill = Spill::new("flush-error", vec![LogicalType::Integer]).unwrap();
+            spill.writer = Some(BufWriter::new(file));
+            spill.write(&[Value::Integer(1)]).unwrap();
+            let error = spill.read().err().expect("flush failed");
+            assert!(error.to_string().contains("could not finish a spill file"), "{error}");
+            assert!(spill.read().is_err());
+        });
+    }
+
+    #[test]
+    fn a_short_spill_is_an_io_error() {
+        let mut spill = Spill::new("short", vec![LogicalType::Integer]).unwrap();
         spill.write(&[Value::Integer(1)]).unwrap();
-        let path = spill.path.clone();
-        assert!(path.is_file());
-        drop(spill);
-        assert!(!path.exists(), "{} is still there", path.display());
+        let mut reader = spill.read().unwrap();
+        reader.reader.get_ref().set_len(1).unwrap();
+        let error = reader.next_into(&mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("could not read a spill file back"), "{error}");
     }
 }
