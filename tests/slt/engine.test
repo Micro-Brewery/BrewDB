@@ -22,6 +22,59 @@ SET disabled_optimizers = 'join_order,filter_pushdown';
 statement ok
 SET disabled_optimizers = '';
 
+# The optimizer pragma is session-local and preserves the independent pass list.
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
+statement ok
+PRAGMA disable_optimizer;
+
+query TTT
+SELECT value, scope, current_setting('disabled_optimizers')
+FROM duckdb_settings() WHERE name = 'enable_optimizer';
+----
+false	LOCAL	filter_pushdown
+
+# Without limit pushdown all six rows reach the volatile projection.
+statement ok
+CREATE SEQUENCE optimizer_calls;
+
+query II
+WITH RECURSIVE t(n) AS (
+    SELECT 1 UNION ALL SELECT n + 1 FROM t WHERE n < 6
+) SELECT n, nextval('optimizer_calls') FROM t LIMIT 1 OFFSET 1;
+----
+2	2
+
+query I
+SELECT nextval('optimizer_calls');
+----
+7
+
+statement error
+SET disabled_optimizers = 'no_such_pass';
+----
+no_such_pass
+
+# Dependent joins still require lowering, including after a failed SET.
+query II
+SELECT i, (SELECT max(j) FROM (VALUES (1), (2)) b(j) WHERE j <= i)
+FROM (VALUES (1), (2)) a(i) ORDER BY i;
+----
+1	1
+2	2
+
+statement ok
+PRAGMA enable_optimizer;
+
+query TT
+SELECT current_setting('enable_optimizer'), current_setting('disabled_optimizers');
+----
+true	filter_pushdown
+
+statement ok
+RESET disabled_optimizers;
+
 query I
 SELECT count(*) FROM duckdb_extensions();
 ----

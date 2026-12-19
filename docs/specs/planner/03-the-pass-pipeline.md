@@ -6,6 +6,8 @@
 
 `Context` supplies disabled names, shared facts, relationships, rule controls and dialect behavior. It does not add an implemented statement-wide rollback deadline or generic annotated-plan service merely because an earlier design proposed them. [Interface](../../../crates/brew-logical-planner/src/optimizer/pass.rs)
 
+`PRAGMA disable_optimizer` sets `enable_optimizer` to false for the current session. The planner still lowers dependent joins and validates the plan. `PRAGMA enable_optimizer` resumes optional passes with the current `disabled_optimizers` list. A bare `SET enable_optimizer` changes the database default. [Session settings](../../../crates/brew-engine/src/command.rs), [optimizer context](../../../crates/brew-engine/src/query.rs)
+
 `SET disabled_optimizers` accepts supported upstream spellings and local names. An accepted upstream name does not establish a corresponding local pass. Rule controls are a separate axis and can affect several consumers. [Rules](../../../crates/brew-common/src/rules.rs)
 
 ## 03.2 Mandatory lowering and ordered passes
