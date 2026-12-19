@@ -26,10 +26,12 @@ analyzed_plan	<REGEX>:.*read back from spill files.*\(Aggregate\) spilled .*
 statement ok
 RESET memory_limit;
 
+# Repeat the same sort with enough memory. Neither spill message should remain.
 query TT
-EXPLAIN ANALYZE SELECT r FROM range(10) t(r) ORDER BY r DESC;
+EXPLAIN ANALYZE SELECT r AS a, (r * 7919) % 1000003 AS b
+FROM range(40000) t(r) ORDER BY b, a;
 ----
-analyzed_plan	<!REGEX>:.*read back from spill files.*
+analyzed_plan	<!REGEX>:.*(read back from spill files|\(Sort\) spilled).*
 
 statement ok
 RESET threads;
