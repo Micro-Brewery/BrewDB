@@ -79,8 +79,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct Keep<'a> {
     memory: Memory,
-    input: Mutex<Result<KeptChunks>>,
-    out: Buffered,
+    input: Mutex<Result<Option<KeptChunks>>>,
     /// The runtime filter of the join this side is about to be looked up by, where the operator on
     /// the other side of the dependency edge is a join that can use one. Empty for everything else,
     /// including every cross product, which is the other operator that keeps its side this way.
@@ -94,8 +93,11 @@ pub(crate) struct Keep<'a> {
 }
 
 /// Combine the chunks and their reservations under the same lock so an abort drops both.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct KeptChunks {
+    /// Finalization consumes the publisher along with the input. A finished sink
+    /// must not keep the result alive after all its consumers have gone.
+    out: Buffered,
     chunks: Vec<Chunk>,
     charged: Vec<Reservation>,
 }
@@ -105,6 +107,21 @@ struct KeptChunks {
 pub(crate) struct Kept {
     chunks: Vec<Chunk>,
     charged: Reservation,
+}
+
+impl Kept {
+    /// Skip empty batches and charge before either cloning or moving the input.
+    fn reserve(&mut self, chunk: &Chunk) -> Result<bool> {
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        self.charged.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
+        Ok(true)
+    }
+}
+
+fn finished() -> Error {
+    Error::internal("kept chunks already finalized")
 }
 
 impl<'a> Keep<'a> {
@@ -123,8 +140,11 @@ impl<'a> Keep<'a> {
         let out = Buffered::new();
         let keep = Self {
             memory: memory.clone(),
-            input: Mutex::new(Ok(KeptChunks::default())),
-            out: out.clone(),
+            input: Mutex::new(Ok(Some(KeptChunks {
+                out: out.clone(),
+                chunks: Vec::new(),
+                charged: Vec::new(),
+            }))),
             sideways,
             ordered,
         };
@@ -134,7 +154,7 @@ impl<'a> Keep<'a> {
     /// Take the combined input for finalization, including any reservations for it.
     fn take_input(&self) -> Result<KeptChunks> {
         let mut input = self.input.lock().map_err(poisoned)?;
-        Ok(std::mem::take(input.as_mut().map_err(|error| error.clone())?))
+        input.as_mut().map_err(|error| error.clone())?.take().ok_or_else(finished)
     }
 
     /// Publish a subset of the ordered input. Whole chunks move unchanged, while a
@@ -143,7 +163,7 @@ impl<'a> Keep<'a> {
         &self,
         select: impl FnOnce(Vec<Chunk>, u64) -> Result<Vec<Chunk>>,
     ) -> Result<()> {
-        let KeptChunks { chunks, mut charged } = self.take_input()?;
+        let KeptChunks { out, chunks, mut charged } = self.take_input()?;
         let rows = chunks.iter().map(|chunk| chunk.len() as u64).sum();
         let kept = select(chunks, rows)?;
         let bytes = kept.iter().map(|chunk| chunk.footprint() as u64).sum::<u64>();
@@ -163,7 +183,7 @@ impl<'a> Keep<'a> {
                 release -= bytes;
             }
         }
-        self.out.fill_charged(kept, charged)
+        out.fill_charged(kept, charged)
     }
 
     /// Fills the runtime filter from the chunks this side turned out to hold.
@@ -217,18 +237,22 @@ impl Sink for Keep<'_> {
     }
 
     fn sink(&self, chunk: &Chunk, local: &mut Kept) -> Result<Progress> {
-        // An empty chunk is dropped rather than kept, because an operator replaying this side would
-        // pair every one of its rows with it and produce nothing each time.
-        if !chunk.is_empty() {
-            local.charged.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
+        if local.reserve(chunk)? {
             local.chunks.push(chunk.clone());
+        }
+        Ok(Progress::More)
+    }
+
+    fn sink_taking(&self, chunk: &mut Chunk, local: &mut Kept) -> Result<Progress> {
+        if local.reserve(chunk)? {
+            local.chunks.push(std::mem::replace(chunk, Chunk::empty(&[])));
         }
         Ok(Progress::More)
     }
 
     fn combine(&self, local: Kept) -> Result<()> {
         let mut input = self.input.lock().map_err(poisoned)?;
-        let kept = input.as_mut().map_err(|error| error.clone())?;
+        let kept = input.as_mut().map_err(|error| error.clone())?.as_mut().ok_or_else(finished)?;
         kept.chunks.extend(local.chunks);
         kept.charged.push(local.charged);
         Ok(())
@@ -236,7 +260,7 @@ impl Sink for Keep<'_> {
 
     fn abort(&self, error: &Error) {
         if let Ok(mut input) = self.input.lock()
-            && input.is_ok()
+            && matches!(*input, Ok(Some(_)))
         {
             *input = Err(error.clone());
         }
@@ -247,11 +271,11 @@ impl Sink for Keep<'_> {
     }
 
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
-        let KeptChunks { chunks, charged } = self.take_input()?;
+        let KeptChunks { out, chunks, charged } = self.take_input()?;
         // Before the chunks are handed on, because handing them on is what lets the pipeline that
         // depends on this one start, and the scan in that pipeline reads the filter as it starts.
         self.fill(&chunks, threads)?;
-        self.out.fill_charged(chunks, charged)
+        out.fill_charged(chunks, charged)
     }
 }
 

@@ -464,12 +464,12 @@ enum RootMode<'p, 'a> {
 /// One round of a recursive definition: the part of `plan` under `root`, built as a query of its
 /// own whose rows go into `sink`.
 ///
-/// `held` is every materialisation the part can read, already filled, with the rows the round
-/// before made last so that a read of the definition's own number finds them first.
+/// Append this round's bindings after the filled outer definitions so a scan
+/// finds the innermost binding first. Each scan opens its own cursor.
 pub(crate) fn build_round<'a>(
     round: &Round<'a>,
     report: &Report,
-    held: Vec<(u32, Buffered)>,
+    bindings: Vec<(u32, Buffered)>,
     sink: Arc<dyn GlobalSinkState + 'a>,
 ) -> Result<Query<'a>> {
     let under = BuildUnder {
@@ -481,7 +481,13 @@ pub(crate) fn build_round<'a>(
         cutoff: None,
         explain: None,
     };
-    let held = held.into_iter().map(|(cte, chunks)| Held { cte, chunks, filling: None }).collect();
+    let held = round
+        .outer
+        .iter()
+        .cloned()
+        .chain(bindings)
+        .map(|(cte, chunks)| Held { cte, chunks, filling: None })
+        .collect();
     let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
     build_from(plan, catalog, under, Some(sink), RootMode::Execute, Vec::new(), top, held)
 }
@@ -506,14 +512,12 @@ pub(crate) struct Round<'a> {
 impl<'q> brew_physical_planner::operators::IterationDriver<'q> for Round<'q> {
     fn run(
         &self,
-        mut bindings: Vec<(u32, Buffered)>,
+        bindings: Vec<(u32, Buffered)>,
         sink: Arc<dyn GlobalSinkState + 'q>,
         lease: &brew_pipeline::Lease<'_>,
     ) -> Result<()> {
         let report = Report::new();
-        let mut held = self.outer.clone();
-        held.append(&mut bindings);
-        build_round(self, &report, held, sink)?.run_on(&self.cancel, lease)
+        build_round(self, &report, bindings, sink)?.run_on(&self.cancel, lease)
     }
 }
 

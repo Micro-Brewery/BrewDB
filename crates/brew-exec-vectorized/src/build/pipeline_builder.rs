@@ -35,6 +35,8 @@ pub(super) enum PreparedRoot<'a> {
 }
 
 struct PreparedExecution<'a> {
+    /// A CTE scan waits for the same definition it opened a reader on.
+    filling: Option<PipelineRef>,
     below: Option<Segment<'a>>,
     role: OperatorStates<'a>,
     counters: Option<Arc<Counters>>,
@@ -155,7 +157,7 @@ impl<'a> Building<'a, '_> {
         }
         let outer = std::mem::replace(&mut self.join_dependencies, dependencies);
         let segment = if terminal {
-            let PreparedExecution { below, role: state, counters } =
+            let PreparedExecution { below, role: state, counters, .. } =
                 self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK, false)?;
             let sink = state.sink.ok_or_else(|| Error::internal("missing terminal sink"))?;
             let below = below.ok_or_else(|| Error::internal("missing terminal input"))?;
@@ -500,19 +502,8 @@ impl<'a> Building<'a, '_> {
                     Some(self.builder.lower_physical_consistent(self.physical, self.at, cons_op));
             }
 
-            fn visit_cte_scan(&mut self, cte_op: &brew_physical_planner::CteScan) {
-                self.out = Some((|| {
-                    let filling = self
-                        .builder
-                        .held
-                        .iter()
-                        .rev()
-                        .find(|held| held.cte == cte_op.cte)
-                        .and_then(|held| held.filling);
-                    let mut segment = self.lower_executable()?;
-                    segment.after.extend(filling);
-                    Ok(segment)
-                })());
+            fn visit_cte_scan(&mut self, _: &brew_physical_planner::CteScan) {
+                self.out = Some(self.lower_executable());
             }
 
             fn visit_table_scan(&mut self, _: &brew_physical_planner::TableScan) {
@@ -555,7 +546,7 @@ impl<'a> Building<'a, '_> {
             }
             _ => operator.node.execution_capabilities()?,
         };
-        let PreparedExecution { below, role, counters } =
+        let PreparedExecution { below, role, counters, filling } =
             self.prepare_execution(physical, at, kind, marking)?;
         let (_, pipeline) = self.position(physical, at)?;
         match (kind, role, below) {
@@ -565,13 +556,14 @@ impl<'a> Building<'a, '_> {
                 self.connect_breaker(below, pipeline, state, operator.output().clone(), counters)
             }
             (ExecutionCapabilities::SOURCE, OperatorStates { source: Some(source), .. }, None) => {
-                let segment = Segment::new(
+                let mut segment = Segment::new(
                     brew_pipeline::watch_source(
                         source,
                         counters.ok_or_else(|| Error::internal("missing operator counters"))?,
                     ),
                     operator.output().clone(),
                 );
+                segment.after.extend(filling);
                 Ok(if operator.node.reads_storage() { segment.reads() } else { segment })
             }
             (
@@ -676,22 +668,18 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking,
         };
-        let role = match table_scan::try_prepare(self, operator, at, &context, counters.clone())? {
+        let scan_state = table_scan::try_prepare(self, operator, at, &context, counters.clone())?;
+        let held = operator
+            .node
+            .downcast_ref::<brew_physical_planner::CteScan>()
+            .and_then(|scan| self.held.iter().rev().find(|binding| binding.cte == scan.cte));
+        let role = match scan_state {
             Some(state) => state,
             None => operator.node.clone().prepare_state_for_query(
                 &context,
                 &brew_physical_planner::ExecutionResources {
                     cutoff: feedback,
-                    materialized: operator
-                        .node
-                        .downcast_ref::<brew_physical_planner::CteScan>()
-                        .and_then(|cte| {
-                            self.held
-                                .iter()
-                                .rev()
-                                .find(|held| held.cte == cte.cte)
-                                .map(|held| &held.chunks)
-                        }),
+                    materialized: held.map(|binding| &binding.chunks),
                     ..self.resources(counters.as_ref())
                 },
             )?,
@@ -701,7 +689,12 @@ impl<'a> Building<'a, '_> {
                 "physical operator prepared different execution capabilities",
             ));
         }
-        Ok(PreparedExecution { below, role, counters })
+        Ok(PreparedExecution {
+            below,
+            role,
+            counters,
+            filling: held.and_then(|binding| binding.filling),
+        })
     }
 
     fn lower_physical_link_join(
