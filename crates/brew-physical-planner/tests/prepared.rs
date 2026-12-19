@@ -51,6 +51,53 @@ fn projection(exprs: &str) -> (Plan, Vec<ExprRef>) {
     (plan, list)
 }
 
+#[test]
+fn postgres_volatile_projection_observes_only_selected_rows() -> brew_common::Result<()> {
+    use brew_common::{Session, guc, seam, session::Postgres};
+    use brew_physical_planner::{PrepareContext, plan_physical};
+    use brew_pipeline::Progress;
+
+    // random() has no connection source in this plan. Evaluating the discarded
+    // first row would fail before the cast on the last selected row.
+    let (plan, _) = projection(
+        "CASE WHEN (#0.0::INTEGER = 3::INTEGER)::BOOLEAN THEN random()::DOUBLE \
+         ELSE 1::DOUBLE END::DOUBLE AS r, #0.0::INTEGER AS x, CAST(#0.1::VARCHAR)::INTEGER AS n",
+    );
+    let physical = plan_physical(&plan, plan.root())?;
+    let mut session = Session::new();
+    session.set_postgres(Some(std::sync::Arc::new(Postgres {
+        advisory: Default::default(),
+        settings: guc::Settings::new(true),
+        version: "PostgreSQL test".into(),
+        input: None,
+        backend: 1,
+        database: 1,
+    })));
+    let (schema, chunk) = input();
+    let context = PrepareContext {
+        plan: &plan,
+        logical: plan.root(),
+        inputs: &[&schema],
+        seams: &seam::Settings::new(),
+        session: &session,
+        marking: false,
+    };
+    let stream = physical.root().node.clone().create_state(&context)?.stream.unwrap();
+    let mut local = stream.local_state();
+    let mut empty = chunk.clone().marked(Selection::empty());
+    assert_eq!(stream.push_state(&mut empty, &mut local)?, Progress::More);
+    assert!(empty.is_empty());
+    assert_eq!(empty.types(), physical.root().node.schema().types());
+    let mut kept = chunk.marked(Selection::from_indices(vec![1, 2]));
+    assert_eq!(stream.push_state(&mut kept, &mut local)?, Progress::Again);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept.value_at(0, 1), Value::Integer(1));
+    assert_eq!(kept.value_at(0, 2), Value::Null);
+    let error = stream.push_state(&mut kept, &mut local).unwrap_err();
+    assert_eq!(error.code(), brew_common::ErrorCode::Conversion);
+    Ok(())
+}
+
 /// Every expression shape, evaluated both ways over the same chunk.
 ///
 /// This is the agreement the module documentation claims and it is the only thing that makes

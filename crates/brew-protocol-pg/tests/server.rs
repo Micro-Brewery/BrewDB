@@ -4761,6 +4761,38 @@ fn fetch_first_is_a_limit_and_a_negative_count_is_the_error_of_postgres() {
 }
 
 #[test]
+fn volatile_projection_delivers_the_original_rows_before_the_first_error() {
+    let dirs = Dirs::new("volatile-prefix");
+    let server = start(dirs.config()).unwrap();
+    let mut client = Client::unix(&server);
+    connect(&mut client, PROTOCOL_3_0);
+    for (seq, extended) in [("s", false), ("e", true)] {
+        client.query(&format!("create temp sequence {seq}"));
+        let sql = format!(
+            "select (x || nextval('{seq}')::text)::int from (values ('1'),('2'),('bad'),('late')) t(x)"
+        );
+        let messages = if extended {
+            client.parse("", &sql, &[]);
+            client.bind("", "", &[], &[]);
+            client.describe(Target::Portal, "");
+            client.execute("", 0);
+            client.sync()
+        } else {
+            client.query(&sql)
+        };
+        assert_eq!(tags(&messages), if extended { "12TDDEZ" } else { "TDDEZ" });
+        let tail = &messages[messages.len() - 4..];
+        assert_eq!(data_row(&tail[0]), [Some(b"11".to_vec())]);
+        assert_eq!(data_row(&tail[1]), [Some(b"22".to_vec())]);
+        assert_eq!(tail[2].field(b'C').as_deref(), Some("22P02"));
+        let message = tail[2].field(b'M').unwrap();
+        assert!(message.contains("bad3"), "{message}");
+        assert_eq!(scalar(&mut client, &format!("select nextval('{seq}')")), "4");
+    }
+    server.stop().unwrap();
+}
+
+#[test]
 fn the_rows_before_an_error_go_before_the_error() {
     let dirs = Dirs::new("partial");
     let server = start(dirs.config()).unwrap();
