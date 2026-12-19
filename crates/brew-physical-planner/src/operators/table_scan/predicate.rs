@@ -41,10 +41,11 @@ impl ScanPredicate {
         // Logical bounds name columns by binding. Like the expression executor,
         // the scan needs output positions, including for partial/whole proofs.
         let Some(scan) = plan.node(filter.input).catalog_scan() else { return Ok(None) };
+        let conjunct_tests = bounds.conjuncts.iter_mut().flatten().flat_map(Vec::as_mut_slice);
         for slot in bounds
             .tests
             .iter_mut()
-            .chain(bounds.conjuncts.iter_mut().flatten().flatten())
+            .chain(conjunct_tests)
             .map(|test| &mut test.0)
             .chain(bounds.needles.iter_mut().map(|needle| &mut needle.0))
         {
