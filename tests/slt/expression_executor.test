@@ -60,6 +60,24 @@ SELECT list_transform([id, id+1], lambda x: x + id)[1] FROM inputs ORDER BY id;
 8
 10
 
+# The same literal input advances the sequence once per selected row.
+statement ok
+CREATE SEQUENCE projection_calls;
+
+query III
+SELECT i, nextval('projection_calls'), i
+FROM (VALUES (1), (2), (NULL), (3), (4)) t(i)
+WHERE i IS NULL OR i % 2 = 0;
+----
+2	1	2
+NULL	2	NULL
+4	3	4
+
+query I
+SELECT nextval('projection_calls');
+----
+4
+
 statement ok
 SET engine = 'compiled';
 

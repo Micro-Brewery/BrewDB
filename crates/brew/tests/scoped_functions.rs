@@ -219,6 +219,37 @@ fn postgres_volatile_projection_checks_cancellation_between_rows() {
 }
 
 #[test]
+fn postgres_volatile_projection_reuses_only_the_literal_argument() {
+    use brew::LogicalType::BigInt;
+    use brew::functions::{ErrorBehavior, FunctionDescriptor, Volatility};
+    for cancel in [false, true] {
+        let db = Database::new();
+        let c = db.connect();
+        c.set_postgres(postgres(&Arc::default(), 1001));
+        let mut desc = FunctionDescriptor::scalar("observed", vec![BigInt], BigInt);
+        desc.volatility = Volatility::Volatile;
+        desc.errors = ErrorBehavior::ExecutionOnly;
+        let counted =
+            Arc::new(Counted { cancel: cancel.then(|| c.cancel_flag()), ..Counted::default() });
+        db.register_scalar(desc, counted.clone()).unwrap();
+        let result = c.query(
+            "SELECT i, observed(7::bigint) FROM (VALUES (1),(2),(3),(4),(6)) t(i) WHERE i%2=0",
+        );
+        if cancel {
+            assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::Interrupt);
+        } else {
+            assert_eq!(
+                result.unwrap().rows().collect::<Vec<_>>(),
+                [2, 4, 6].map(|i| vec![Value::Integer(i), Value::BigInt(7)])
+            );
+        }
+        let expected = if cancel { 1 } else { 3 };
+        assert_eq!(counted.calls.load(Ordering::Relaxed), expected);
+        assert_eq!(counted.rows.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[test]
 fn postgres_volatile_projection_stops_at_the_requested_row_across_batches() {
     let db = Database::new();
     let c = db.connect();
