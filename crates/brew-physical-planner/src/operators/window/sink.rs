@@ -649,7 +649,7 @@ impl Sink for WindowSink {
         };
         self.cancel.check()?;
         if gathered.is_empty() {
-            return Ok(());
+            return self.out.fill(Vec::new());
         }
         let keys = self.sorting.len();
         let mut failure: Option<Error> = None;
@@ -707,8 +707,7 @@ impl Sink for WindowSink {
         drop(chunks);
         drop(chunk_charges);
         self.cancel.check()?;
-        self.out.charge(vec![held])?;
-        self.out.fill(built)
+        self.out.fill_charged(built, vec![held])
     }
 }
 
@@ -1793,6 +1792,15 @@ mod tests {
         assert_eq!(vector.value_at(0), value);
         assert_eq!(vector.value_at(1), Value::Null);
         assert_eq!(held.bytes(), (vector.footprint() - size_of::<Vector>()) as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn empty_window_publishes_an_empty_result() -> Result<()> {
+        let (sink, out) = window(&Memory::unlimited())?;
+        sink.finalize(&Lease::alone())?;
+        assert!(out.take()?.0.is_empty());
+        assert!(out.take().is_err());
         Ok(())
     }
 }

@@ -35,15 +35,14 @@
 //! takes the morsels in the order they were cut and keeps the chunks in the order they arrived,
 //! which is the answer one thread would have given.
 
-use std::sync::Mutex;
-
-use brew_common::{Error, Memory, Reservation, Result, Session};
+use brew_common::{Error, Memory, Result, Session};
 use brew_functions::common::percentage;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Progress};
 use brew_vector::{Chunk, Selection};
 
 use crate::operators::Buffered;
+use crate::operators::common::gather::{Keep, Kept};
 use crate::operators::limit::state::Edge;
 use brew_expr::{ExpressionExecutor, ExpressionState};
 
@@ -61,21 +60,7 @@ pub(crate) enum Portion {
 pub(crate) struct LimitPercentSink {
     percent: Portion,
     offset: Edge,
-    memory: Memory,
-    /// Every chunk that arrived, in the order it arrived.
-    chunks: Mutex<Vec<Chunk>>,
-    /// What those chunks are charged, given back once the kept ones are charged instead.
-    charged: Mutex<Vec<Reservation>>,
-    /// What the kept chunks are charged, held for as long as they are readable.
-    held: Mutex<Reservation>,
-    out: Buffered,
-}
-
-/// What one instance gathered before it combines.
-#[derive(Debug)]
-pub(crate) struct Gathered {
-    chunks: Vec<Chunk>,
-    charged: Reservation,
+    input: Keep<'static>,
 }
 
 impl Portion {
@@ -123,18 +108,14 @@ impl LimitPercentSink {
         memory: &Memory,
         session: &Session,
     ) -> (Self, Buffered) {
-        let out = Buffered::new();
+        let (input, out) = Keep::new(memory);
         let limit = Self {
             percent: match percent {
                 Portion::Read(prepared) => Portion::Read(Box::new(prepared.in_session(session))),
                 settled => settled,
             },
             offset: offset.in_session(session),
-            memory: memory.clone(),
-            chunks: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
-            held: Mutex::new(memory.reservation()),
-            out: out.clone(),
+            input,
         };
         (limit, out)
     }
@@ -183,10 +164,10 @@ impl LimitPercentSink {
 }
 
 impl Sink for LimitPercentSink {
-    type Local = Gathered;
+    type Local = Kept;
 
-    fn local(&self) -> Gathered {
-        Gathered { chunks: Vec::new(), charged: self.memory.reservation() }
+    fn local(&self) -> Kept {
+        self.input.local()
     }
 
     /// Never, and for the same reason the plain limit says never. See the module documentation.
@@ -194,33 +175,26 @@ impl Sink for LimitPercentSink {
         false
     }
 
-    fn sink(&self, chunk: &Chunk, local: &mut Gathered) -> Result<Progress> {
-        local.charged.grow(chunk.footprint() as u64)?;
-        local.chunks.push(chunk.clone());
-        Ok(Progress::More)
+    fn sink(&self, chunk: &Chunk, local: &mut Kept) -> Result<Progress> {
+        self.input.sink(chunk, local)
     }
 
-    fn combine(&self, local: Gathered) -> Result<()> {
-        self.chunks.lock().map_err(poisoned)?.extend(local.chunks);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
-        Ok(())
+    fn combine(&self, local: Kept) -> Result<()> {
+        self.input.combine(local)
+    }
+
+    fn abort(&self, error: &Error) {
+        self.input.abort(error);
     }
 
     fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        let gathered = std::mem::take(&mut *self.chunks.lock().map_err(poisoned)?);
-        let rows: u64 = gathered.iter().map(|chunk| chunk.len() as u64).sum();
-        let first = gathered.iter().find(|chunk| !chunk.is_empty());
-        let from = self.skipped(first)?;
-        let share = self.share(first)?;
-        let to = from.saturating_add(self.taken(share, rows));
-        let kept = window(gathered, from, to)?;
-        let mut held = self.held.lock().map_err(poisoned)?;
-        held.grow(kept.iter().map(|chunk| chunk.footprint() as u64).sum())?;
-        self.out.fill(kept)?;
-        // The gathered chunks are gone and the kept ones are charged instead, so what the instance
-        // took is given back here and not before.
-        self.charged.lock().map_err(poisoned)?.clear();
-        Ok(())
+        self.input.finish_subset(|gathered, rows| {
+            let first = gathered.first();
+            let from = self.skipped(first)?;
+            let share = self.share(first)?;
+            let to = from.saturating_add(self.taken(share, rows));
+            window(gathered, from, to)
+        })
     }
 }
 
@@ -252,10 +226,6 @@ fn window(chunks: Vec<Chunk>, from: u64, to: u64) -> Result<Vec<Chunk>> {
         kept.push(chunk.select(&selection)?);
     }
     Ok(kept)
-}
-
-fn poisoned<T>(_: T) -> Error {
-    Error::internal("a thread panicked while holding the rows a percentage limit is gathering")
 }
 
 #[cfg(test)]
@@ -307,5 +277,63 @@ mod tests {
         let chunks = vec![chunk(&[0, 1]), chunk(&[2, 3])];
         assert!(window(chunks.clone(), 9, 9).expect("a window").is_empty());
         assert!(window(chunks, 0, 0).expect("a window").is_empty());
+    }
+
+    #[test]
+    fn a_whole_chunk_transfers_its_charge_once() -> brew_common::Result<()> {
+        use super::{Edge, Lease, LimitPercentSink, Portion, Session, Sink};
+        let input = chunk(&[1, 2]);
+        let bytes = input.footprint() as u64;
+        let memory = brew_common::memory::MemoryControl::new(Some(bytes), None);
+        let (sink, out) = LimitPercentSink::new(
+            Portion::Percent(100.0),
+            Edge::Rows(0),
+            &memory,
+            &Session::default(),
+        );
+        let mut local = sink.local();
+        sink.sink(&input, &mut local)?;
+        sink.combine(local)?;
+        sink.finalize(&Lease::alone())?;
+        drop(sink);
+        let (chunks, charges) = out.take()?;
+        assert_eq!(chunks, [input]);
+        assert_eq!(memory.peak(), bytes);
+        assert_eq!(memory.used(), chunks[0].footprint() as u64);
+        drop((chunks, charges));
+        assert_eq!(memory.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn boundary_dictionary_is_charged_or_dropped_on_failure() -> brew_common::Result<()> {
+        use super::{Edge, Lease, LimitPercentSink, Portion, Session, Sink};
+        use brew_common::{ErrorCode, memory::MemoryControl};
+        let input = chunk(&[1, 2, 3, 4]);
+        for limited in [true, false] {
+            let memory = MemoryControl::new(limited.then_some(input.footprint() as u64), None);
+            let (sink, out) = LimitPercentSink::new(
+                Portion::Percent(50.0),
+                Edge::Rows(1),
+                &memory,
+                &Session::default(),
+            );
+            let mut local = sink.local();
+            sink.sink(&input, &mut local)?;
+            sink.combine(local)?;
+            let result = sink.finalize(&Lease::alone());
+            if limited {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+                assert!(out.take().is_err());
+            } else {
+                result?;
+                let (chunks, charges) = out.take()?;
+                assert_eq!(numbers(&chunks), [2, 3]);
+                assert_eq!(memory.used(), chunks[0].footprint() as u64);
+                assert_eq!(memory.used(), charges[0].bytes());
+            }
+            assert_eq!(memory.used(), 0);
+        }
+        Ok(())
     }
 }

@@ -153,3 +153,19 @@ WITH RECURSIVE t(k, v, n) USING KEY (k) AS (
 ) SELECT length(k), length(v), n FROM t;
 ----
 4096	4100	4
+
+# Both scans see the complete materialized window, including the partial second chunk.
+query III
+WITH t AS MATERIALIZED (
+    SELECT i, row_number() OVER (ORDER BY i) AS rn FROM range(16384) r(i)
+    ORDER BY i LIMIT 75 PERCENT
+) SELECT count(*), sum(a.i), sum(b.rn) FROM t a JOIN t b ON a.i = b.i;
+----
+12288	75491328	75503616
+
+query I
+WITH t AS MATERIALIZED (
+    SELECT row_number() OVER () AS rn FROM range(0) r(i)
+) SELECT count(*) FROM t a, t b;
+----
+0

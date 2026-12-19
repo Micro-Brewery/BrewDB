@@ -79,10 +79,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct Keep<'a> {
     memory: Memory,
-    chunks: Mutex<Vec<Chunk>>,
-    /// What the kept chunks are charged, until they are finished and the charge goes with them to
-    /// the [`Buffered`] that holds them from then on.
-    charged: Mutex<Vec<Reservation>>,
+    input: Mutex<Result<KeptChunks>>,
     out: Buffered,
     /// The runtime filter of the join this side is about to be looked up by, where the operator on
     /// the other side of the dependency edge is a join that can use one. Empty for everything else,
@@ -94,6 +91,13 @@ pub(crate) struct Keep<'a> {
     /// order chunks are kept in is the order the threads finished in and one thread is the only way
     /// to make that the order they were produced in.
     ordered: bool,
+}
+
+/// Combine the chunks and their reservations under the same lock so an abort drops both.
+#[derive(Debug, Default)]
+struct KeptChunks {
+    chunks: Vec<Chunk>,
+    charged: Vec<Reservation>,
 }
 
 /// What one instance of a keep is holding.
@@ -119,13 +123,47 @@ impl<'a> Keep<'a> {
         let out = Buffered::new();
         let keep = Self {
             memory: memory.clone(),
-            chunks: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
+            input: Mutex::new(Ok(KeptChunks::default())),
             out: out.clone(),
             sideways,
             ordered,
         };
         (keep, out)
+    }
+
+    /// Take the combined input for finalization, including any reservations for it.
+    fn take_input(&self) -> Result<KeptChunks> {
+        let mut input = self.input.lock().map_err(poisoned)?;
+        Ok(std::mem::take(input.as_mut().map_err(|error| error.clone())?))
+    }
+
+    /// Publish a subset of the ordered input. Whole chunks move unchanged, while a
+    /// boundary selection can add dictionary storage even when it returns fewer rows.
+    pub(crate) fn finish_subset(
+        &self,
+        select: impl FnOnce(Vec<Chunk>, u64) -> Result<Vec<Chunk>>,
+    ) -> Result<()> {
+        let KeptChunks { chunks, mut charged } = self.take_input()?;
+        let rows = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        let kept = select(chunks, rows)?;
+        let bytes = kept.iter().map(|chunk| chunk.footprint() as u64).sum::<u64>();
+        let held = charged.iter().map(Reservation::bytes).sum::<u64>();
+        if bytes > held {
+            charged
+                .first_mut()
+                .ok_or_else(|| Error::internal("uncharged subset of kept chunks"))?
+                .grow(bytes - held)?;
+        } else if bytes < held && kept.iter().map(|chunk| chunk.len() as u64).sum::<u64>() < rows {
+            // A live input alias can temporarily reduce a shared page's footprint.
+            // Only release a reservation if the selection actually removed rows.
+            let mut release = held - bytes;
+            for charge in &mut charged {
+                let bytes = charge.bytes().min(release);
+                charge.shrink(bytes);
+                release -= bytes;
+            }
+        }
+        self.out.fill_charged(kept, charged)
     }
 
     /// Fills the runtime filter from the chunks this side turned out to hold.
@@ -189,9 +227,19 @@ impl Sink for Keep<'_> {
     }
 
     fn combine(&self, local: Kept) -> Result<()> {
-        self.chunks.lock().map_err(poisoned)?.extend(local.chunks);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
+        let mut input = self.input.lock().map_err(poisoned)?;
+        let kept = input.as_mut().map_err(|error| error.clone())?;
+        kept.chunks.extend(local.chunks);
+        kept.charged.push(local.charged);
         Ok(())
+    }
+
+    fn abort(&self, error: &Error) {
+        if let Ok(mut input) = self.input.lock()
+            && input.is_ok()
+        {
+            *input = Err(error.clone());
+        }
     }
 
     fn finalize_degree(&self, ceiling: usize) -> usize {
@@ -199,12 +247,11 @@ impl Sink for Keep<'_> {
     }
 
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
-        let chunks = std::mem::take(&mut *self.chunks.lock().map_err(poisoned)?);
+        let KeptChunks { chunks, charged } = self.take_input()?;
         // Before the chunks are handed on, because handing them on is what lets the pipeline that
         // depends on this one start, and the scan in that pipeline reads the filter as it starts.
         self.fill(&chunks, threads)?;
-        self.out.charge(std::mem::take(&mut *self.charged.lock().map_err(poisoned)?))?;
-        self.out.fill(chunks)
+        self.out.fill_charged(chunks, charged)
     }
 }
 
@@ -308,5 +355,20 @@ mod tests {
 
         let (looked_up, _) = Keep::watching(&memory, None, false);
         assert!(looked_up.parallel(), "a hash join reads these through a table of its own");
+    }
+
+    #[test]
+    fn abort_releases_input_and_rejects_late_workers() -> brew_common::Result<()> {
+        let memory = Memory::unlimited();
+        let (keep, out) = Keep::new(&memory);
+        let mut local = keep.local();
+        keep.sink(&chunk(&[1]), &mut local)?;
+        keep.combine(local)?;
+        keep.abort(&brew_common::Error::internal("cancelled"));
+        assert_eq!(memory.used(), 0);
+        assert!(keep.combine(keep.local()).is_err());
+        assert!(keep.finalize(&brew_pipeline::Lease::alone()).is_err());
+        assert!(out.is_empty()?);
+        Ok(())
     }
 }
