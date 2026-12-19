@@ -1133,6 +1133,9 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                     .collect();
                 vectors.push(vector(&slot.logical, &cells)?);
             }
+            // The compacted columns now have their own row numbers. Release
+            // the scan indices before the local TopN builds its permutation.
+            drop(picked);
             let n = rows;
             let chunk = Chunk::with_rows(vectors, n)?;
             match (&self.cutoff, self.top) {

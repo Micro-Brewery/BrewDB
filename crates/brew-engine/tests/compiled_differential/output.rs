@@ -705,13 +705,13 @@ fn compiled_top_n_uses_row_indices_directly_in_one_chunk() {
         "[2::INTEGER, 1::INTEGER], [2::INTEGER, 0::INTEGER]]"
     );
     let input = retained(text.split_once('\n').unwrap().1.trim());
-    // Validity, signed key and permutation. Delivery keeps the input and permutation.
-    let peak = input + 5 * (1 + 16 + 4);
+    // Comparison borrows the mask and keys. Only the permutation needs space.
+    let peak = input + 5 * 4;
     let memory = Memory::with_limit(peak - 1);
     let (seen, result) =
         execute_with_memory(&db, text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
     assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
-    assert_eq!(memory.peak(), input + 5 * (1 + 16));
+    assert_eq!(memory.peak(), input);
     assert_eq!(seen.calls, 0);
 
     let memory = Memory::with_limit(peak);
@@ -735,19 +735,54 @@ fn compiled_top_n_uses_row_indices_directly_in_one_chunk() {
 }
 
 #[test]
+fn compiled_top_n_borrows_long_keys_and_their_null_mask() {
+    let db = catalog();
+    let a = "a common prefix longer than a string header A";
+    let b = "a common prefix longer than a string header B";
+    let input = format!(
+        "Values #0 [k::VARCHAR, id::INTEGER] rows=[[NULL::VARCHAR, 0::INTEGER], \
+         ['{b}'::VARCHAR, 1::INTEGER], ['{a}'::VARCHAR, 3::INTEGER], \
+         ['{a}'::VARCHAR, 2::INTEGER], [NULL::VARCHAR, 4::INTEGER]]"
+    );
+    let text = format!("TopN 3 offset 1 [#0.0::VARCHAR ASC NULLS FIRST]\n  {input}");
+    let peak = retained(&input) + 5 * 4;
+    for tier in [Tier::Direct, Tier::Clif].into_iter().filter(|tier| tier.built()) {
+        let memory = Memory::with_limit(peak);
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(tier), Action::Consume, 1, memory.clone());
+        result.unwrap();
+        assert_eq!((memory.peak(), seen.held_at_delivery), (peak, peak));
+        assert_eq!(
+            seen.rows,
+            [
+                vec![Value::Null, Value::Integer(4)],
+                vec![Value::Varchar(a.into()), Value::Integer(3)],
+                vec![Value::Varchar(a.into()), Value::Integer(2)],
+            ]
+        );
+    }
+}
+
+#[test]
 fn compiled_group_top_n_reserves_even_before_the_final_sort() {
     let db = catalog();
     let text = format!(
         "TopN 3 offset 1 [#1.0::INTEGER DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n    {CLEAN}"
     );
-    // The final sort sees only four rows per chunk. A full chunk of groups
-    // needs more than this budget during the local cut.
+    // A larger cut must still reserve its permutation before it can emit.
+    let large = text.replace("3 offset 1", "1023 offset 1");
     let memory = Memory::with_limit(32 * 1024);
     let (seen, result) =
-        execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory);
+        execute_with_memory(&db, &large, Some(Tier::Auto), Action::Consume, 1, memory.clone());
     assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
     assert_eq!(seen.calls, 0);
-    let (seen, result) = execute(&db, &text, true, Action::Consume, 1);
+    // At least one batch of 1024 (INTEGER, BIGINT) rows is already live.
+    assert!(memory.peak() > 1024 * (4 + 8));
+
+    memory.forget_peak();
+    let (seen, result) =
+        execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
     result.unwrap();
+    assert!(memory.peak() > seen.held_at_delivery);
     assert_eq!(seen.rows, [39998, 39997, 39996].map(|i| vec![Value::Integer(i), Value::BigInt(1)]));
 }
