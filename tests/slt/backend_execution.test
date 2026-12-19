@@ -156,6 +156,19 @@ SELECT k FROM sort_input ORDER BY CAST(k % 2 AS DECIMAL(15,2)) DESC, k LIMIT 3 O
 11
 13
 
+# Each inner TopN reads the same table in its own direction. The outer TopN
+# must see both candidate sets, including the rows behind its offset.
+query I
+SELECT k FROM (
+    (SELECT k FROM sort_input ORDER BY k DESC LIMIT 3)
+    UNION ALL
+    (SELECT k FROM sort_input ORDER BY k ASC NULLS FIRST LIMIT 3)
+) AS ends ORDER BY k LIMIT 3 OFFSET 2;
+----
+2
+8189
+8190
+
 # The full set of ties exceeds both budgets with NULLS FIRST, which
 # prevents a scan cutoff. With optimizers off the plan is a full Sort.
 statement ok

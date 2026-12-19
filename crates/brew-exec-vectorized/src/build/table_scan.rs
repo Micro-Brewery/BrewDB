@@ -11,7 +11,7 @@ pub(super) fn try_prepare<'a>(
     at: usize,
     context: &brew_physical_planner::PrepareContext<'_, 'a>,
     counters: Option<Arc<Counters>>,
-    pruning: Option<ExprRef>,
+    options: pipeline_builder::InputOptions<'_>,
 ) -> Result<Option<OperatorStates<'a>>> {
     let erased: Arc<dyn std::any::Any + Send + Sync> = operator.node.clone();
     let Ok(scan) = erased.downcast::<TableScan>() else {
@@ -33,9 +33,8 @@ pub(super) fn try_prepare<'a>(
         marks: context.marking,
         sideways: building.sideways.take().filter(|filter| accepts && filter.attach(occurrence)),
         also,
-        cutoff: building
-            .scan_cutoff
-            .as_ref()
+        cutoff: options
+            .cutoff
             .filter(|(id, _)| *id == occurrence)
             .map(|(_, cutoff)| Arc::clone(cutoff)),
         ..Filters::default()
@@ -44,7 +43,7 @@ pub(super) fn try_prepare<'a>(
         // The exact predicate still needs its tests for whole-zone proofs.
         filters.pruning.clone_from(&pushed.bounds.tests);
         filters.needles = std::mem::take(&mut pushed.bounds.needles);
-    } else if let Some(predicate) = pruning
+    } else if let Some(predicate) = options.pruning
         && accepts
         && bounds::scanned(context.plan, operator.logical) == Some(scan.index)
         && scan

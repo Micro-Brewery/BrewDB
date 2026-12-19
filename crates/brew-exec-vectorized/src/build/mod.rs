@@ -281,6 +281,9 @@ pub fn build_pruned_into<'a>(
 /// [`build_measured_into`], or [`build_pruned_into`] when `pruned`, with the scan skipping the
 /// parts that `cut` rules out as the top N the caller runs over its rows fills up.
 ///
+/// Use the input of the TopN that created the cut. The caller owns its candidate set
+/// and must create a fresh cut when starting a new ordering or execution.
+///
 /// # Errors
 ///
 /// The same as [`build_pruned_into`] when `pruned`, and as [`build_measured_into`] otherwise.
@@ -561,7 +564,6 @@ fn build_from<'a>(
         sideways: handoffs.next(),
         above: handoffs.collect(),
         armed: Vec::new(),
-        scan_cutoff: None,
         held,
     };
     let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff)? {
@@ -757,9 +759,6 @@ struct Building<'a, 'b> {
     /// A join reads the ones its driving side added to narrow its own table. See
     /// [`crate::join::hash_join::Probe::narrowed_by`].
     armed: Vec<Arc<Sideways<'a>>>,
-    /// Only a unary filter/project chain can connect a TopN to its scan, so
-    /// at most one feedback edge is active during recursive binding.
-    scan_cutoff: Option<(brew_physical_planner::PhysicalNodeId, Arc<Cutoff>)>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
 }
