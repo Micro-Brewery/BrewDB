@@ -41,24 +41,12 @@ impl SetOp {
         };
         let left_rows = left.rows.len as usize;
         let right_rows = right.rows.len as usize;
-        // Again bypasses sparse chunk compaction and borrows its first
-        // output. A filter feeding a volatile projection can then evaluate
-        // that projection before filtering the second batch. Only resume
-        // directly into the result, a terminal LIMIT or a grouped sink.
-        let above = &plan.operators()[at + 1..];
-        if left_rows == VECTOR_SIZE && right_rows != 0 && !above.is_empty() {
-            let consumer = &above[0].node;
-            let limit = above.len() == 1 && consumer.downcast_ref::<crate::Limit>().is_some();
-            let grouped = consumer.downcast_ref::<crate::Aggregate>().is_some();
-            if consumer.inputs() != [at] || !(limit || grouped) {
-                return false;
-            }
-        }
         self.kind == SetOpKind::Union
             && self.all
             && (1..=VECTOR_SIZE).contains(&left_rows)
             && right_rows <= VECTOR_SIZE
-            && (left_rows == VECTOR_SIZE || left_rows + right_rows <= VECTOR_SIZE)
+            && (left_rows + right_rows <= VECTOR_SIZE
+                || (left_rows == VECTOR_SIZE && Self::can_resume(plan, at)))
             // Both inputs must use flat Values vectors. In particular no
             // deferred repack of a stored row may fail after the first push.
             && self.output.fields().iter().all(|field| {
@@ -66,6 +54,40 @@ impl SetOp {
             })
             && BoundSchema::numbered(left.output.fields().to_vec(), self.index) == self.output
             && right.output.types() == self.output.types()
+    }
+
+    // Again borrows the first output and bypasses sparse chunk compaction.
+    // A volatile projection must not run before the next filter batch if
+    // the original pipeline would have held its input across morsels.
+    fn can_resume(plan: &crate::PhysicalPlan, at: usize) -> bool {
+        let ops = plan.operators();
+        let Some(first) = ops.get(at + 1) else { return true };
+        if let Some(grouped) = first.node.downcast_ref::<crate::Aggregate>() {
+            return grouped.input == at;
+        }
+
+        let root = &plan.root().node;
+        let project = root.downcast_ref::<crate::Project>();
+        let consumer = project.map_or(root, |p| &ops[p.input].node);
+        let Some(limit) = consumer.downcast_ref::<crate::Limit>() else { return false };
+        if project.is_none() && limit.input == at {
+            return true;
+        }
+        // LIMIT disables holding up to its input. With a filter or projection
+        // require every nonempty result to clear Again via Done or come
+        // from the resume itself. Filters can only shrink the left.
+        let skips_left = limit.offset.rows().is_some_and(|n| n >= VECTOR_SIZE as u64);
+        if limit.count.rows() != Some(1) && !skips_left {
+            return false;
+        }
+        let mut input = limit.input;
+        while input != at {
+            let Some(filter) = ops[input].node.downcast_ref::<crate::Filter>() else {
+                return false;
+            };
+            input = filter.input;
+        }
+        true
     }
 
     /// Bind the streaming probe selected by the physical topology.
