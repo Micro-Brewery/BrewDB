@@ -377,11 +377,12 @@ impl Context {
         self.skipped_rows = skipped;
     }
 
-    /// Whether a projection under a limit computes the rows that the offset skips, as in
-    /// PostgreSQL.
+    /// Both the DuckDB v2.0.0 pin and PostgreSQL evaluate volatile targets for skipped rows.
     #[must_use]
     pub fn computes_skipped_rows(&self) -> bool {
-        self.skipped_rows == brew_common::SkippedRows::Postgres
+        match self.skipped_rows {
+            brew_common::SkippedRows::Pin | brew_common::SkippedRows::Postgres => true,
+        }
     }
 
     /// Whether a scalar query whose value nothing reads is skipped, as in PostgreSQL.
