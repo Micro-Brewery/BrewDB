@@ -123,6 +123,9 @@ fn within_dense_budget(range: u64, rows: usize, bytes: usize) -> bool {
 /// everything, which is what a join that cannot use one leaves behind.
 #[derive(Debug, Default)]
 pub struct Sideways<'a> {
+    /// The physical cursor that received this handoff while lowering the probe input.
+    /// Column bindings alone can repeat under different projections in one plan.
+    scan: OnceLock<crate::PhysicalNodeId>,
     /// How to read the build side's key out of its chunks. Written by the join while the query is
     /// being built, and read by the sink at the end of the build side.
     keyed: OnceLock<Keyed<'a>>,
@@ -1568,6 +1571,22 @@ impl<'a> Sideways<'a> {
         Arc::new(Self::default())
     }
 
+    /// Record the receiving cursor before the join binds its key. Caller-provided
+    /// handoffs and reduction feeds already have a binding and are not join candidates.
+    #[must_use]
+    pub fn attach(&self, scan: crate::PhysicalNodeId) -> bool {
+        if let Some(target) = self.scan.get() {
+            return *target == scan;
+        }
+        self.binding.get().is_some() || self.scan.set(scan).is_ok()
+    }
+
+    /// Physical consumer of this execution's join filter, if one was opened.
+    #[must_use]
+    pub fn scan(&self) -> Option<crate::PhysicalNodeId> {
+        self.scan.get().copied()
+    }
+
     /// Says how the build side's key is read, for the sink that is about to walk it.
     ///
     /// Called at most once, while the query is being built and before anything runs. A second call
@@ -1860,7 +1879,7 @@ pub fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<Col
     }
 }
 
-pub use crate::operators::top_n::cutoff::through;
+pub use crate::operators::top_n::cutoff::{through, through_physical};
 
 /// What the build side holds, read off the chunks it was gathered into.
 ///
@@ -3125,6 +3144,31 @@ mod tests {
             sideways.tests(7),
             vec![(2, Op::GreaterOrEqual, Bound::Int(1)), (2, Op::LessOrEqual, Bound::Int(4)),]
         );
+    }
+
+    #[test]
+    fn only_exact_rows_placed_by_the_receiving_scan_settle_a_probe() {
+        let range = Some((Bound::Int(1), Bound::Int(4)));
+        for found in [
+            Found::of(range.clone(), None),
+            Found::of(range, Some(Blocked::sized(4, 1024).unwrap())),
+            Found::kept(vec![0b10010], None),
+        ] {
+            let filter = Sideways::new();
+            filter.about(ColumnBinding::new(0, 0));
+            filter.own();
+            filter.found(found);
+            assert!(!filter.settles());
+        }
+        let filter = Sideways::new();
+        filter.about(ColumnBinding::new(0, 0));
+        let rows = brew_storage::graph_model::Rids::from_sorted(4, vec![1]).unwrap();
+        filter.found(Found::exactly(None, rows));
+        assert!(!filter.settles());
+        filter.own();
+        assert!(filter.settles());
+        filter.set_aside();
+        assert!(!filter.settles());
     }
 
     /// A join that never armed one, and a build side that finished with no range, both answer

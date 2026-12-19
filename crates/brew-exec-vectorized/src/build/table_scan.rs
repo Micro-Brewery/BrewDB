@@ -21,6 +21,10 @@ pub(super) fn try_prepare<'a>(
     #[cfg(test)]
     pipeline_builder::record_cursor_open();
     let pushed = scan.predicate.clone();
+    let accepts =
+        matches!(scan.source, TableScanSource::Catalog { .. } | TableScanSource::Bound { .. });
+    let mut also = std::mem::take(&mut building.above);
+    also.retain(|filter| accepts && filter.attach(occurrence));
     let filters = Filters {
         pruning: pushed
             .as_ref()
@@ -31,8 +35,8 @@ pub(super) fn try_prepare<'a>(
         preserve_columns: building.join_dependencies[at].preserve_columns(),
         marks: context.marking,
         pushed,
-        sideways: building.sideways.take(),
-        also: std::mem::take(&mut building.above),
+        sideways: building.sideways.take().filter(|filter| accepts && filter.attach(occurrence)),
+        also,
         cutoff: building
             .scan_cutoff
             .as_ref()

@@ -210,7 +210,7 @@ impl<'a> Building<'a, '_> {
                 || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
         if !is_scan_like {
             let inherited = self.sideways.take();
-            if sideways::through(self.plan.node(reference)).is_some() {
+            if sideways::through_physical(operator.node.as_ref()).is_some() {
                 self.above.extend(inherited);
             } else {
                 self.above.clear();
@@ -874,7 +874,6 @@ impl<'a> Building<'a, '_> {
         let (build_id, gathering, [held_idx, driving_idx]) =
             self.build_probe_inputs(physical, at)?;
         let parent = physical.operators()[held_idx].logical_output();
-        let driving_logical = physical.operators()[driving_idx].logical_output();
         let above = std::mem::take(&mut self.above);
         let held = self.lower_physical_node(physical, held_idx)?;
         self.above = above;
@@ -901,15 +900,16 @@ impl<'a> Building<'a, '_> {
             marking: false,
         };
         let original = facts.original_relation();
+        let filter = Arc::clone(&built.filter);
         let lookup = |key, binding| {
             if graph && original {
-                exact(plan, self.catalog, Some((parent, key)), driving_logical, binding)
+                let scan = physical.operator(filter.scan()?).ok()?;
+                exact(plan, self.catalog, Some((parent, key)), scan.logical, binding)
             } else {
                 None
             }
         };
         let filters = JoinFilters { physical, below: &self.armed[from..], exact: &lookup };
-        let filter = Arc::clone(&built.filter);
         let (state, schema, counters) =
             join_op.prepare_probe(&ctx, &self.resources(None), built, facts, filters, |name| {
                 self.watch(reference, id, pipeline, name, None)
@@ -1926,6 +1926,78 @@ mod tests {
             other.join().unwrap()
         })?;
         check(&original, 3)
+    }
+
+    #[test]
+    fn narrowing_uses_the_driving_scan_occurrence() -> Result<()> {
+        let mut catalog = TestStore::new();
+        let t = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(
+            t.clone(),
+            vec![Field::new("k", LogicalType::Integer), Field::new("v", LogicalType::Integer)],
+        )?;
+        catalog.table_mut(&t)?.rows_mut().append_rows(
+            &[[1, 1], [2, 1], [2, 1], [3, 2]].map(|r| r.map(Value::Integer).to_vec()),
+        )?;
+        for (name, k) in [("a", 1), ("b", 2)] {
+            let name = QualifiedName::new("memory", "main", name);
+            catalog.create_table(name.clone(), vec![Field::new("k", LogicalType::Integer)])?;
+            catalog.table_mut(&name)?.rows_mut().append_rows(&[vec![Value::Integer(k)]])?;
+        }
+        // Both occurrences expose #0.0, but only inside the build of the middle
+        // join does a semi join establish that k = 1. The outer probe needs k = 2.
+        let joins = concat!(
+            "Join SEMI on=[(#0.0::INTEGER = #4.0::INTEGER)::BOOLEAN] build=right\n",
+            "  Join SEMI on=[(#0.1::INTEGER = #3.0::INTEGER)::BOOLEAN] build=right\n",
+            "    TableScan memory.main.t AS t #0 [k::INTEGER, v::INTEGER]\n",
+            "    Project #3 [#0.0::INTEGER AS k]\n",
+            "      Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+            "        TableScan memory.main.t AS t #0 [k::INTEGER, v::INTEGER]\n",
+            "        TableScan memory.main.a AS a #1 [k::INTEGER]\n",
+            "  TableScan memory.main.b AS b #4 [k::INTEGER]"
+        );
+        let plan = Plan::parse(joins)?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        ops[1] = ops[0].clone();
+        // The middle join now has no logical join at its diagnostic origin.
+        // Its physical probe still carries the outer restriction.
+        ops[5].logical = ops[0].logical;
+        let shared = PhysicalPlan::new(ops.clone(), &plan)?;
+        let middle = ops[5].node.downcast_ref::<brew_physical_planner::Join>().unwrap();
+        let mut marking = middle.clone();
+        marking.build = brew_physical_planner::BuildSide::Left;
+        ops[5].node = Arc::new(marking);
+        let swapped = PhysicalPlan::new(ops, &plan)?;
+        for (physical, expected) in [(&original, 2), (&shared, 2), (&swapped, 4), (&shared, 2)] {
+            let (rows, doc) = run_measured(&plan, physical, &TestCatalog(&catalog), 4)?;
+            assert_eq!(rows, vec![vec![Value::Integer(2), Value::Integer(1)]; 2]);
+            // A marking join cannot pass the outer filter into its build.
+            let mut scans = doc
+                .operators
+                .iter()
+                .filter(|op| op.kind == "Scan")
+                .map(|op| op.rows_out)
+                .collect::<Vec<_>>();
+            scans.sort_unstable();
+            assert_eq!(scans, [1, 1, 1, expected]);
+        }
+
+        // An enclosing left join forces the whole plan onto the legacy path.
+        let legacy = Plan::parse(&format!(
+            "Join LEFT on=[(#0.0::INTEGER = #5.0::INTEGER)::BOOLEAN]\n  {}\n  TableScan memory.main.b AS c #5 [k::INTEGER]",
+            joins.replace('\n', "\n  ")
+        ))?;
+        let physical = brew_physical_planner::plan_physical(&legacy, legacy.root())?;
+        assert!(physical.execution_topology_with_joins(&legacy, false)?.0.is_none());
+        let chunks = build(&legacy, &TestCatalog(&catalog))?
+            .collect(&Cancel::new(), &brew_pipeline::Pool::default())?;
+        let rows: Vec<_> = chunks
+            .iter()
+            .flat_map(|chunk| (0..chunk.len()).map(|row| chunk.row(row).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(rows, vec![[2, 1, 2].map(Value::Integer).to_vec(); 2]);
+        Ok(())
     }
 
     #[test]

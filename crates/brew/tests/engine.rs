@@ -170,6 +170,24 @@ fn a_refused_query_runs_on_the_vectorized_engine_and_is_logged() {
 }
 
 #[test]
+fn fallback_preserves_duplicate_rows_in_nested_semi_joins() {
+    let db = Database::new();
+    db.execute("CREATE TABLE t (k INTEGER, v INTEGER)").unwrap();
+    db.execute("INSERT INTO t VALUES (1,1), (2,1), (2,1), (3,2), (NULL,1)").unwrap();
+    let sql = "SELECT x.k, row_number() OVER (ORDER BY x.k) FROM t x \
+               SEMI JOIN (SELECT y.k FROM t y SEMI JOIN t a ON y.k = a.k AND a.k = 1) s \
+                 ON x.v = s.k \
+               SEMI JOIN t b ON x.k = b.k AND b.k = 2 ORDER BY 2";
+    let expected = rows(&db, sql);
+    assert_eq!(expected, [1, 2].map(|n| vec![Value::Integer(2), Value::BigInt(n)]));
+    db.execute("SET engine = 'compiled'").unwrap();
+    assert_eq!(rows(&db, sql), expected);
+    let log = db.refusals();
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert!(log[0].starts_with("Window:") && log[0].ends_with(sql), "{log:?}");
+}
+
+#[test]
 fn inner_joins_on_the_compiled_engine_answer_what_the_vectorized_engine_answers() {
     let database = database();
     for sql in [

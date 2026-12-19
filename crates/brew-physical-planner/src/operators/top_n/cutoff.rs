@@ -302,6 +302,7 @@ pub fn arm_physical(
     let key = top.effective_keys(plan).ok()?.next()?;
     arm_key(cutoff, plan, key, |binding, through| {
         driving_column(physical, top.input, binding, |expr| trace_key(plan, expr, through))
+            .map(|(_, binding)| binding)
     })
 }
 
@@ -312,7 +313,7 @@ pub(crate) fn driving_column(
     mut at: usize,
     mut binding: ColumnBinding,
     mut projected: impl FnMut(ExprRef) -> Option<ColumnBinding>,
-) -> Option<ColumnBinding> {
+) -> Option<(crate::PhysicalNodeId, ColumnBinding)> {
     loop {
         let op = &physical.operators().get(at)?.node;
         if let Some(project) = op.downcast_ref::<crate::Project>() {
@@ -321,21 +322,33 @@ pub(crate) fn driving_column(
             at = project.input;
         } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
             at = filter.input;
-        } else if let Some(join) = op.downcast_ref::<crate::Join>() {
-            at = match (join.kind, join.build) {
-                (JoinKind::Inner, BuildSide::Left) => join.inputs[1],
-                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => join.inputs[0],
-                _ => return None,
-            };
-        } else if let Some(join) = op.downcast_ref::<crate::LinkJoin>()
-            && matches!(join.kind, JoinKind::Inner | JoinKind::Semi)
-        {
-            at = join.inputs[0];
+        } else if let Some(child) = through_physical(op.as_ref()) {
+            at = child;
         } else {
             let scan = op.downcast_ref::<crate::TableScan>()?;
             let column = u32::try_from(scan.output.position_of(binding)?).ok()?;
-            return Some(ColumnBinding { table: scan.index, column });
+            return Some((physical.node_id(at), ColumnBinding { table: scan.index, column }));
         }
+    }
+}
+
+/// The input that carries an inherited filter through a physical join.
+/// A marking join emits its build rows, so its probe cannot carry one.
+#[must_use]
+pub fn through_physical(node: &dyn crate::PhysicalOperator) -> Option<usize> {
+    if let Some(join) = node.downcast_ref::<crate::Join>() {
+        return Some(join.inputs[driving_port(join.kind, join.build)?]);
+    }
+    let link = node.downcast_ref::<crate::LinkJoin>()?;
+    matches!(link.kind, JoinKind::Inner | JoinKind::Semi).then_some(link.inputs[0])
+}
+
+fn driving_port(kind: JoinKind, build: BuildSide) -> Option<usize> {
+    match (kind, build) {
+        (JoinKind::Inner, _) | (JoinKind::Semi, BuildSide::Right) => {
+            Some(crate::InputOrder::BuildProbe(build).ports()[1])
+        }
+        _ => None,
     }
 }
 
@@ -495,11 +508,7 @@ pub fn through(node: &dyn brew_logical_planner::LogicalOperator) -> Option<NodeR
         if let Some(logical::Join { left, right, kind, build, .. }) =
             matched_relation.downcast_ref::<logical::Join>().copied()
         {
-            match (kind, build) {
-                (JoinKind::Inner, BuildSide::Left) => Some(right),
-                (JoinKind::Inner | JoinKind::Semi, BuildSide::Right) => Some(left),
-                _ => None,
-            }
+            Some([left, right][driving_port(kind, build)?])
         } else if let Some(logical::LinkJoin {
             child,
             kind: JoinKind::Inner | JoinKind::Semi,
