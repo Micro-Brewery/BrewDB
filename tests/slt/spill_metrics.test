@@ -34,6 +34,19 @@ SELECT * FROM (
 32874	104
 32761	104
 
+# Drain a run before the outer limit stops a merge of long descending stretches.
+query II
+SELECT * FROM (
+    SELECT r AS a, -r AS b FROM range(90000) t(r) ORDER BY a DESC OFFSET 1
+) s LIMIT 6 OFFSET 24574;
+----
+65424	-65424
+65423	-65423
+65422	-65422
+65421	-65421
+65420	-65420
+65419	-65419
+
 statement ok
 SET memory_limit = '6MiB';
 
