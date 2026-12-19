@@ -2,14 +2,63 @@
 # description: the optimizer pass list and the extension list, which is what a tool reads on connect
 # group: [smoke]
 
-# The table means the names SET disabled_optimizers takes, and both engines take the same forty four.
+# DuckDB v2.0.0 d54cbbe3df. Check the count and the raw scan order independently.
 query I
 SELECT count(*) FROM duckdb_optimizers();
 ----
-44
+46
 
-# The eight passes brew has written are eight of those forty four rather than names of its own, which
-# is what makes a file written against DuckDB turn off the pass it meant.
+query T
+SELECT name FROM duckdb_optimizers();
+----
+expression_rewriter
+filter_pullup
+filter_pushdown
+empty_result_pullup
+cte_filter_pusher
+regex_range
+in_clause
+join_order
+deliminator
+unnest_rewriter
+unused_columns
+statistics_propagation
+common_subexpressions
+common_aggregate
+column_lifetime
+limit_pushdown
+row_group_pruner
+top_n
+top_n_window_elimination
+build_side_probe_side
+compressed_materialization
+duplicate_groups
+reorder_filter
+sampling_pushdown
+join_filter_pushdown
+extension
+materialized_cte
+aggregate_function_rewriter
+late_materialization
+cte_inlining
+common_subplan
+join_elimination
+window_self_join
+projection_pullup
+outer_join_simplification
+window_rewriter
+partitioned_execution
+partial_aggregate_pushdown
+remote_pushdown
+grouping_sets
+type_pushdown
+scalar_fn_pushdown
+distinct_aggregate_rewrite
+aggregate_reuse
+projection_placement
+redundant_order_keys
+
+# Shared spellings include these local passes.
 query I
 SELECT count(*) FROM duckdb_optimizers() WHERE name IN ('expression_rewriter', 'distinct_aggregate_rewrite', 'filter_pushdown', 'empty_result_pullup', 'unused_columns', 'limit_pushdown', 'top_n', 'late_materialization');
 ----
@@ -19,12 +68,36 @@ SELECT count(*) FROM duckdb_optimizers() WHERE name IN ('expression_rewriter', '
 statement ok
 SET disabled_optimizers = 'join_order,filter_pushdown';
 
+# Readback follows OptimizerType values, which differ from scan order and alphabetical order.
+statement ok
+SET disabled_optimizers = ' REDUNDANT_ORDER_KEYS, projection_placement ,top_n_window_elimination, row_group_pruner,cte_inlining, ,TOP_N,limit_pushdown,build_side_probe_side,projection_placement,';
+
+query TT
+SELECT scope, value FROM duckdb_settings() WHERE name = 'disabled_optimizers';
+----
+GLOBAL	build_side_probe_side,limit_pushdown,top_n,cte_inlining,row_group_pruner,top_n_window_elimination,projection_placement,redundant_order_keys
+
+statement error
+SET SESSION disabled_optimizers = 'top_n';
+----
+cannot be set locally
+
+statement error
+SET disabled_optimizers = 'projection_placement,redundant_order_key';
+----
+redundant_order_key
+
+query T
+SELECT current_setting('disabled_optimizers');
+----
+build_side_probe_side,limit_pushdown,top_n,cte_inlining,row_group_pruner,top_n_window_elimination,projection_placement,redundant_order_keys
+
 statement ok
 SET disabled_optimizers = '';
 
 # The optimizer pragma is session-local and preserves the independent pass list.
 statement ok
-SET disabled_optimizers = 'filter_pushdown';
+SET disabled_optimizers = 'projection_placement,filter_pushdown,redundant_order_keys';
 
 statement ok
 PRAGMA disable_optimizer;
@@ -33,7 +106,7 @@ query TTT
 SELECT value, scope, current_setting('disabled_optimizers')
 FROM duckdb_settings() WHERE name = 'enable_optimizer';
 ----
-false	LOCAL	filter_pushdown
+false	LOCAL	filter_pushdown,projection_placement,redundant_order_keys
 
 # Without limit pushdown all six rows reach the volatile projection.
 statement ok
@@ -70,10 +143,15 @@ PRAGMA enable_optimizer;
 query TT
 SELECT current_setting('enable_optimizer'), current_setting('disabled_optimizers');
 ----
-true	filter_pushdown
+true	filter_pushdown,projection_placement,redundant_order_keys
 
 statement ok
 RESET disabled_optimizers;
+
+query T
+SELECT current_setting('disabled_optimizers') = '';
+----
+true
 
 query I
 SELECT count(*) FROM duckdb_extensions();

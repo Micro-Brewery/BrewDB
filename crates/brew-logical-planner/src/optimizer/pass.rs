@@ -6,13 +6,9 @@
 //! the only rewrite: a trait with one implementor is a description of that implementor and a
 //! pipeline of one is a function call.
 //!
-//! The names are DuckDB's, because `SET disabled_optimizers = 'filter_pushdown'` appears in corpus
-//! files that were written against DuckDB and a corpus file that turns a pass off has to turn off
-//! the pass it meant. `SELECT name FROM duckdb_optimizers()` on the pinned binary lists forty four
-//! of them and brew has built seven, so most of that list is a name brew does not answer to yet
-//! rather than a name it disagrees about. [`crate::optimizer::UPSTREAM`] holds all forty four and the setting
-//! takes every one of them, because turning off a pass that is not there is a request that has
-//! already been granted and refusing it would fail the statement and end the file.
+//! [`crate::optimizer::UPSTREAM`] supplies the names from DuckDB's system table.
+//! [`crate::optimizer::PASSES`] supplies the local rewrites in execution order.
+//! A corpus file may disable any upstream name even if no local rewrite uses it.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Debug;
@@ -214,6 +210,14 @@ pub struct Context {
     skipped_rows: brew_common::SkippedRows,
 }
 
+// DuckDB StringUtil::CharacterIsSpace includes vertical tab and excludes Unicode spaces.
+fn optimizer_names(names: &str) -> impl Iterator<Item = &str> {
+    names
+        .split(',')
+        .map(|name| name.trim_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']))
+        .filter(|name| !name.is_empty())
+}
+
 impl Context {
     /// Every pass enabled, which is what a query gets unless it says otherwise.
     #[must_use]
@@ -239,11 +243,8 @@ impl Context {
     /// divergence it already has on every other complaint about a name it does not know.
     pub fn without(names: &str) -> Result<Self> {
         let mut context = Self::new();
-        for name in names.split(',') {
-            let name = name.trim();
-            if !name.is_empty() {
-                context.disable(name)?;
-            }
+        for name in optimizer_names(names) {
+            context.disable(name)?;
         }
         Ok(context)
     }
@@ -265,10 +266,7 @@ impl Context {
         let name = name.to_ascii_lowercase();
         let local = crate::optimizer::PASSES.iter().find(|pass| pass.name() == name);
         if !crate::optimizer::UPSTREAM.contains(&name.as_str()) && local.is_none() {
-            // Every accepted name rather than the closest one by edit distance, which is what the
-            // binary prints. Listing a set that is not the set the caller may choose from would be
-            // worse than listing a long one, and the accepted set is now the same forty four either
-            // engine takes.
+            // Include local names in the suggestions as well.
             let mut names = crate::optimizer::UPSTREAM.to_vec();
             names.extend(crate::optimizer::PASSES.iter().map(|pass| pass.name()));
             names.sort_unstable();
@@ -288,32 +286,27 @@ impl Context {
         Ok(())
     }
 
-    /// The setting text a list of names reads back as, which is not the text that was written.
-    ///
-    /// DuckDB stores what it understood rather than what it was given, so `' TOP_N , join_order '`
-    /// reads back as `join_order,top_n`: trimmed, lowercased, deduplicated, sorted and joined by
-    /// commas, with the empty entries a trailing comma leaves gone. A caller that stored the text
-    /// as written would answer `SELECT current_setting('disabled_optimizers')` differently from the
-    /// binary for every spelling but the tidy one.
+    /// Normalize the disabled set in DuckDB's OptimizerType order. Lists containing
+    /// BrewDB-only passes keep their existing alphabetical order.
     ///
     /// # Errors
     ///
-    /// For a name that is not an optimizer anywhere, the same complaint [`Self::disable`] makes,
-    /// because this is the validating read and the two have to agree about what is a name.
+    /// Returns the same unknown-name error as [`Self::disable`].
     pub fn tidy(names: &str) -> Result<String> {
-        let mut kept: Vec<String> = Vec::new();
-        for name in names.split(',') {
-            let name = name.trim().to_ascii_lowercase();
-            if name.is_empty() {
-                continue;
-            }
-            Self::new().disable(&name)?;
-            if !kept.contains(&name) {
-                kept.push(name);
-            }
+        let mut kept = BTreeSet::new();
+        let mut context = Self::new();
+        for name in optimizer_names(names) {
+            let name = name.to_ascii_lowercase();
+            context.disable(&name)?;
+            kept.insert(name);
         }
-        kept.sort();
-        Ok(kept.join(","))
+        let mut upstream: Vec<_> =
+            super::OPTIMIZER_TYPES.iter().filter(|(name, _)| kept.contains(*name)).collect();
+        if upstream.len() != kept.len() {
+            return Ok(kept.into_iter().collect::<Vec<_>>().join(","));
+        }
+        upstream.sort_unstable_by_key(|(_, id)| *id);
+        Ok(upstream.into_iter().map(|(name, _)| *name).collect::<Vec<_>>().join(","))
     }
 
     /// Disables a custom/extension rule registered in an [`OptimizerPipeline`] by name
@@ -562,6 +555,19 @@ mod tests {
         );
         assert_eq!(Context::tidy("").expect("nothing is nothing"), "");
         assert_eq!(Context::tidy(" , ").expect("still nothing"), "");
+        assert_eq!(Context::tidy("\x0bTOP_N\x0c").unwrap(), "top_n");
+        assert!(Context::tidy("\u{a0}top_n").is_err());
+        assert!(Context::without("\u{a0}top_n").is_err());
+    }
+
+    #[test]
+    fn upstream_names_disable_only_matching_local_passes() {
+        for name in crate::optimizer::UPSTREAM {
+            let context = Context::without(name).unwrap();
+            for pass in crate::optimizer::PASSES {
+                assert_eq!(context.is_disabled(pass.name()), name == pass.name(), "{name}");
+            }
+        }
     }
 
     #[test]
