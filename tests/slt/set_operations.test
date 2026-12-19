@@ -223,3 +223,24 @@ SELECT x,count(*),sum(y) FROM (
 ----
 1	2	40
 2	2	20
+
+# Filter the entire batch before OFFSET skips the first match.
+statement ok
+CREATE SEQUENCE union_filter;
+
+query I
+SELECT x FROM (
+  VALUES (1),(2) UNION ALL VALUES (3),(4)
+) t(x) WHERE nextval('union_filter') % 2 = 0 LIMIT 1 OFFSET 1;
+----
+4
+
+query I
+SELECT nextval('union_filter');
+----
+5
+
+query I
+SELECT x FROM (VALUES (1),(2) UNION ALL VALUES (3),(4)) t(x)
+WHERE x > 4 LIMIT 1;
+----

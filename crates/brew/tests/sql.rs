@@ -7658,6 +7658,73 @@ fn operator<'a>(
 }
 
 #[test]
+fn union_all_filters_before_a_single_projected_result() {
+    let left = vec!["(1)"; VECTOR_SIZE].join(",");
+    let pair = format!("VALUES {left} UNION ALL VALUES (2),(3)");
+    let size = VECTOR_SIZE as u64;
+    for (offset, value, filtered, sequence) in [(0, 1, size, size + 1), (1, 2, size + 2, size + 3)]
+    {
+        let db = Database::new();
+        db.execute("CREATE SEQUENCE s").unwrap();
+        let result = db
+            .query(&format!(
+                "SELECT x, nextval('s') FROM ({pair}) t(x) \
+                 WHERE nextval('s') % {size} = 0 OR x > 1 LIMIT 1 OFFSET {offset}"
+            ))
+            .unwrap();
+        assert_eq!(
+            result.rows().collect::<Vec<_>>(),
+            [vec![integer(value), Value::BigInt(sequence as i64)]]
+        );
+        let metrics = result.metrics().unwrap();
+        let union = operator(metrics, "SetOp");
+        assert_eq!(union.pipeline, operator(metrics, "Project").pipeline);
+        assert_eq!(operator(metrics, "Gather").rows_in, 2);
+        assert_eq!((union.rows_in, union.rows_out), (size, filtered));
+        assert_eq!(operator(metrics, "Filter").rows_in, filtered);
+    }
+
+    // A larger LIMIT can leave the first sparse row waiting in front of
+    // the projection. The grouped sink does not flush it between morsels.
+    let db = Database::new();
+    db.execute("CREATE SEQUENCE s").unwrap();
+    let result = db
+        .query(&format!(
+            "SELECT k, count(*) FROM (SELECT nextval('s') k FROM ({pair}) t(x) \
+             WHERE nextval('s') % {size} = 0 LIMIT 2) z GROUP BY k"
+        ))
+        .unwrap();
+    let metrics = result.metrics().unwrap();
+    assert_ne!(operator(metrics, "SetOp").pipeline, operator(metrics, "Limit").pipeline);
+    assert_eq!(
+        result.rows().collect::<Vec<_>>(),
+        [vec![Value::BigInt(size as i64 + 3), Value::BigInt(1)]]
+    );
+}
+
+#[test]
+fn union_all_projected_offset_skips_the_whole_left_batch_before_resuming() {
+    let db = Database::new();
+    let left = vec!["(1)"; VECTOR_SIZE].join(",");
+    for (offset, expected, resumes) in [
+        (VECTOR_SIZE - 1, [1, 2], false),
+        (VECTOR_SIZE, [2, 3], true),
+        (VECTOR_SIZE + 1, [3, 4], true),
+    ] {
+        let result = db
+            .query(&format!(
+                "SELECT x FROM (VALUES {left} UNION ALL VALUES (2),(3),(4)) t(x) \
+                 WHERE x > 0 LIMIT 2 OFFSET {offset}"
+            ))
+            .unwrap();
+        assert_eq!(result.rows().collect::<Vec<_>>(), expected.map(|x| vec![integer(x)]));
+        let metrics = result.metrics().unwrap();
+        let union = operator(metrics, "SetOp");
+        assert_eq!(union.pipeline == operator(metrics, "Project").pipeline, resumes);
+    }
+}
+
+#[test]
 fn union_all_resumes_into_limit_but_preserves_sparse_volatile_evaluation() {
     let db = Database::new();
     let left = vec!["(1)"; VECTOR_SIZE].join(",");
