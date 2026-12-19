@@ -156,8 +156,8 @@ SELECT k FROM sort_input ORDER BY CAST(k % 2 AS DECIMAL(15,2)) DESC, k LIMIT 3 O
 11
 13
 
-# A local TopN over 4096 ties fits exactly. Its retained rows remain live
-# when the next scan batch needs another 72 KiB for its own cut.
+# The full set of ties exceeds both budgets with NULLS FIRST, which
+# prevents a scan cutoff. With optimizers off the plan is a full Sort.
 statement ok
 SET threads = 1;
 
@@ -168,15 +168,38 @@ statement ok
 SET memory_limit = '72KiB';
 
 statement error
-SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4;
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
 ----
 could not allocate
+
+statement ok
+SET memory_limit = '32KiB';
+
+statement error
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
+----
+could not allocate
+
+# Compare beyond the inline prefix and keep the order of equal keys.
+query I
+SELECT id FROM (VALUES ('a long common prefix B', 1), (NULL, 0), ('a long common prefix A', 3), ('a long common prefix A', 2)) t(k,id) ORDER BY k NULLS FIRST LIMIT 3 OFFSET 1;
+----
+3
+2
+1
 
 statement ok
 RESET memory_limit;
 
 query I
 SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4;
+----
+1
+1
+1
+
+query I
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
 ----
 1
 1

@@ -21,7 +21,7 @@ use brew_common::{Error, LogicalType, PhysicalType, Reservation, Result, Value};
 use brew_functions::common::compare::order;
 use brew_physical_planner::{ScanDriver, TableReference};
 use brew_pipeline::Execution;
-use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
+use brew_vector::{Buffer, Chunk, Data, Live, StringColumn, VECTOR_SIZE, Validity, Vector};
 
 /// One value as compiled code wrote it, zero padded to sixteen bytes, or `None` for a null.
 pub(crate) type Cell = Option<[u8; 16]>;
@@ -483,7 +483,7 @@ pub(crate) fn cell(b: &[u8]) -> [u8; 16] {
 
 /// The rows of `chunks` in the order of `keys`, then `offset` of them skipped and `count` kept.
 ///
-/// Only the key columns are copied out, and what is sorted is row positions, so a top ten over ten
+/// Only the key columns are read for comparisons. Sorting row positions for a top ten over ten
 /// million groups (ClickBench q33) holds one value per group and not a whole row. With a `count`
 /// the positions past it are cut with a selection before the sort. Equal keys keep the order they
 /// came in, which is what the stable sort this replaced gave, so the answer did not change.
@@ -536,13 +536,13 @@ pub(super) fn sort(
     let mut columns = Vec::with_capacity(keys.len());
     for (v, &(c, _, _)) in flat.iter().zip(&keys) {
         execution.cancel.check()?;
-        columns.push(Sorted::of(&types[c], v, rows, &mut workspace)?);
+        columns.push(Sorted::of(&types[c], v, rows, count.is_some(), &mut workspace)?);
     }
     let mut failed = None;
     let mut compare = |l: &u32, r: &u32| {
         let (l, r) = (*l as usize, *r as usize);
         for (column, &(_, descending, nulls_first)) in columns.iter().zip(&keys) {
-            let o = match (column.valid[l], column.valid[r]) {
+            let o = match (column.valid(l), column.valid(r)) {
                 (false, false) => Ordering::Equal,
                 (false, true) => {
                     if nulls_first {
@@ -639,14 +639,15 @@ pub(super) fn sort(
     Ok(out)
 }
 
-/// One sort key over every row being sorted, read out of its vectors once.
+/// One sort key over every row being sorted. A single-batch TopN can
+/// compare flat values in place. Other sorts gather a contiguous key.
 ///
 /// A key whose physical value orders the way its logical one does is kept as numbers or bytes and
 /// compared as those, and anything else is kept as values and compared by [`order`]. A top ten over
 /// ten million groups (ClickBench q16) spent most of its time making and dropping a value for each.
-struct Sorted<'a> {
-    valid: Vec<bool>,
-    keys: Keys<'a>,
+enum Sorted<'a> {
+    Flat { valid: Live<'a>, data: &'a Data },
+    Copied { valid: Vec<bool>, keys: Keys<'a> },
 }
 
 enum Keys<'a> {
@@ -662,10 +663,9 @@ impl<'a> Sorted<'a> {
         ty: &LogicalType,
         vectors: &'a [Cow<'_, Vector>],
         rows: usize,
+        top_n: bool,
         held: &mut Reservation,
     ) -> Result<Self> {
-        let mut valid = reserved_vec(rows, held)?;
-        valid.extend(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.validity().is_valid(i))));
         let native = matches!(
             ty,
             LogicalType::Boolean
@@ -694,10 +694,23 @@ impl<'a> Sorted<'a> {
                 | LogicalType::Varchar
                 | LogicalType::Blob
         );
+        // A single batch already has the same row indices as the permutation.
+        // Borrow its mask and physical keys until selection and ordering finish.
+        if top_n
+            && native
+            && let [Cow::Borrowed(v)] = vectors
+            && let Some(data) = v.data()
+            && data.len() == rows
+            && !matches!(data, Data::Empty | Data::Interval(_))
+        {
+            return Ok(Self::Flat { valid: v.validity().live(), data });
+        }
+        let mut valid = reserved_vec(rows, held)?;
+        valid.extend(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.validity().is_valid(i))));
         if native {
             let before = held.bytes();
             if let Some(keys) = Self::native(vectors, rows, held)? {
-                return Ok(Self { valid, keys });
+                return Ok(Self::Copied { valid, keys });
             }
             // A later vector may have invalidated the fast path and dropped its buffer.
             held.shrink(held.bytes() - before);
@@ -705,7 +718,7 @@ impl<'a> Sorted<'a> {
         // Only the slots are fixed width. A Value may own additional heap data.
         let mut values = reserved_vec(rows, held)?;
         values.extend(vectors.iter().flat_map(|v| (0..v.len()).map(|i| v.value_at(i))));
-        Ok(Self { valid, keys: Keys::Values(values) })
+        Ok(Self::Copied { valid, keys: Keys::Values(values) })
     }
 
     /// The keys as numbers or bytes, or `None` if a vector is not flat or not a type read here.
@@ -763,16 +776,44 @@ impl<'a> Sorted<'a> {
         }))
     }
 
+    fn valid(&self, row: usize) -> bool {
+        match self {
+            Self::Flat { valid, .. } => valid.at(row),
+            Self::Copied { valid, .. } => valid[row],
+        }
+    }
+
     /// The order of rows `l` and `r`, both of them not null.
     fn order(&self, l: usize, r: usize) -> Result<Ordering> {
-        Ok(match &self.keys {
-            Keys::Signed(k) => k[l].cmp(&k[r]),
-            Keys::Unsigned(k) => k[l].cmp(&k[r]),
-            Keys::Float(k) => float_order(k[l], k[r]),
-            Keys::Bytes(k) => k[l].cmp(k[r]),
-            Keys::Values(k) => order(&k[l], &k[r])?,
+        Ok(match self {
+            Self::Flat { data, .. } => flat_order(data, l, r)?,
+            Self::Copied { keys, .. } => match keys {
+                Keys::Signed(k) => k[l].cmp(&k[r]),
+                Keys::Unsigned(k) => k[l].cmp(&k[r]),
+                Keys::Float(k) => float_order(k[l], k[r]),
+                Keys::Bytes(k) => k[l].cmp(k[r]),
+                Keys::Values(k) => order(&k[l], &k[r])?,
+            },
         })
     }
+}
+
+/// Compare two non-null rows without widening or copying the column.
+fn flat_order(data: &Data, l: usize, r: usize) -> Result<Ordering> {
+    macro_rules! compare {
+        ($(($variant:ident, $native:ty, $zero:expr)),+ $(,)?) => {
+            match data {
+                $(Data::$variant(v) => v[l].cmp(&v[r]),)+
+                Data::Float32(v) => float_order(f64::from(v[l]), f64::from(v[r])),
+                Data::Float64(v) => float_order(v[l], v[r]),
+                Data::Varlen(v) => {
+                    v.bytes(l).unwrap_or_default().cmp(v.bytes(r).unwrap_or_default())
+                }
+                _ => return Err(Error::internal("unsupported flat sort key")),
+            }
+        };
+    }
+    Ok(brew_vector::for_each_layout!(ordered, compare))
 }
 
 /// DuckDB's float order, the one [`order`] uses: NaN is above everything and zero has one place.
