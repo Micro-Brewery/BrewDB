@@ -1131,7 +1131,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             match (&self.cutoff, self.top) {
                 (Some(cut), Some((keys, count))) if count > 0 && n as u64 >= count => {
                     let mut kept =
-                        finish::sort(self.execution, vec![chunk], keys, Some(count), 0, None)?;
+                        finish::sort(self.execution, &[chunk], keys, Some(count), 0, None)?;
                     let first = keys.first().and_then(|k| match k.expr.kind {
                         crate::plan::Kind::Column(c) => Some(c),
                         _ => None,
@@ -1370,7 +1370,7 @@ fn piece(
 fn cut(execution: Execution<'_>, chunk: Chunk, top: Option<(&[Key], u64)>) -> Result<Vec<Chunk>> {
     match top {
         Some((keys, count)) if (count as usize) < chunk.len() => {
-            finish::sort(execution, vec![chunk], keys, Some(count), 0, None)
+            finish::sort(execution, &[chunk], keys, Some(count), 0, None)
         }
         _ => Ok(vec![chunk]),
     }
