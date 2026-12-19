@@ -793,8 +793,14 @@ impl<'a> Building<'a, '_> {
             session: self.session,
             marking: false,
         };
-        let BinaryStates { build, build_name, schema, probe } =
-            op.node.prepare_pair(&ctx, self.memory)?;
+        let BinaryStates { build, build_name, schema, probe } = if let Some(bound) = &self.topology
+            && bound.graph.stages()[at].capabilities == ExecutionCapabilities::STREAM
+            && let Some(set) = op.node.downcast_ref::<brew_physical_planner::SetOp>()
+        {
+            set.prepare_stream(physical, at, &ctx, self.memory)?
+        } else {
+            op.node.prepare_pair(&ctx, self.memory)?
+        };
         let build_counters = self.watch(reference, build_id, gathering, build_name, None);
         self.close(held_input, gathering, brew_pipeline::watch_sink(build, build_counters))?;
         driving_input.after.push(gathering);
@@ -1758,6 +1764,55 @@ mod tests {
             }
         }
         Ok((rows, metrics))
+    }
+
+    #[test]
+    fn union_all_stream_follows_rebuilt_values_and_rebinds_the_output() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Project #3 [#2.0::INTEGER AS renamed]\n",
+            "  Limit 2 offset 1\n",
+            "    SetOp UNION ALL #2\n",
+            "      Values #0 [x::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]\n",
+            "      Sort [#1.0::INTEGER ASC NULLS LAST]\n",
+            "        Values #1 [y::INTEGER] rows=[[4::INTEGER], [3::INTEGER]]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let direct = original.rebuild(&plan, &mut |step| {
+            if step.original().node.downcast_ref::<brew_physical_planner::Sort>().is_some() {
+                Ok(step.inputs()[0])
+            } else {
+                step.keep()
+            }
+        })?;
+        let store = TestStore::new();
+        for (physical, pipelines, last) in [(&original, 4, 3), (&direct, 2, 4), (&direct, 2, 4)] {
+            let (rows, metrics) = run_measured(&plan, physical, &TestCatalog(&store), 0)?;
+            assert_eq!(rows, [vec![Value::Integer(2)], vec![Value::Integer(last)]]);
+            assert_eq!(metrics.pipelines.len(), pipelines);
+            let set = metrics.operators.iter().find(|op| op.kind == "SetOp").unwrap();
+            assert_eq!(set.pipeline == ROOT, pipelines == 2);
+            assert_eq!((set.rows_in, set.rows_out), (2, 4));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_union_all_merges_equal_keys_across_the_resume() -> Result<()> {
+        let left = vec!["[1::INTEGER]"; brew_vector::VECTOR_SIZE].join(", ");
+        let plan = Plan::parse(&format!(
+            "Aggregate #3 groups=[#2.0::INTEGER] aggregates=[count_star()::BIGINT]\n  SetOp UNION ALL #2\n    Values #0 [x::INTEGER] rows=[{left}]\n    Values #1 [y::INTEGER] rows=[[1::INTEGER], [2::INTEGER]]"
+        ))?;
+        let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let (rows, metrics) = run_measured(&plan, &physical, &TestCatalog(&TestStore::new()), 0)?;
+        assert_eq!(metrics.pipelines.len(), 3);
+        assert_eq!(
+            rows,
+            [
+                vec![Value::Integer(1), Value::BigInt(brew_vector::VECTOR_SIZE as i64 + 1)],
+                vec![Value::Integer(2), Value::BigInt(1)],
+            ]
+        );
+        Ok(())
     }
 
     #[test]

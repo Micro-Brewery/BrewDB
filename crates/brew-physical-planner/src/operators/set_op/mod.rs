@@ -7,6 +7,7 @@ use std::sync::Arc;
 use brew_common::{Error, Result};
 use brew_expr::{BoundSchema, ExprRef};
 use brew_logical_planner::SetOpKind;
+use brew_vector::VECTOR_SIZE;
 
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 
@@ -25,6 +26,68 @@ pub struct SetOp {
     pub output: BoundSchema,
     /// Output properties.
     pub provided: Properties,
+}
+
+impl SetOp {
+    // Values evaluates every cell at binding time, right before left. There is
+    // no remaining expression, scan or drain to skip when a consumer stops.
+    // Require one driving chunk and at most one held chunk. An unaligned
+    // boundary is safe only if both sides fit in the same output chunk.
+    pub(crate) fn can_stream(&self, plan: &crate::PhysicalPlan, at: usize) -> bool {
+        let [Some(left), Some(right)] =
+            self.inputs.map(|at| plan.operators().get(at)?.node.downcast_ref::<crate::Values>())
+        else {
+            return false;
+        };
+        let left_rows = left.rows.len as usize;
+        let right_rows = right.rows.len as usize;
+        // Again bypasses sparse chunk compaction and borrows its first
+        // output. A filter feeding a volatile projection can then evaluate
+        // that projection before filtering the second batch. Only resume
+        // directly into the result, a terminal LIMIT or a grouped sink.
+        let above = &plan.operators()[at + 1..];
+        if left_rows == VECTOR_SIZE && right_rows != 0 && !above.is_empty() {
+            let consumer = &above[0].node;
+            let limit = above.len() == 1 && consumer.downcast_ref::<crate::Limit>().is_some();
+            let grouped = consumer.downcast_ref::<crate::Aggregate>().is_some();
+            if consumer.inputs() != [at] || !(limit || grouped) {
+                return false;
+            }
+        }
+        self.kind == SetOpKind::Union
+            && self.all
+            && (1..=VECTOR_SIZE).contains(&left_rows)
+            && right_rows <= VECTOR_SIZE
+            && (left_rows == VECTOR_SIZE || left_rows + right_rows <= VECTOR_SIZE)
+            // Both inputs must use flat Values vectors. In particular no
+            // deferred repack of a stored row may fail after the first push.
+            && self.output.fields().iter().all(|field| {
+                !field.ty.is_nested() && !matches!(field.ty, brew_common::LogicalType::AggregateState(_))
+            })
+            && BoundSchema::numbered(left.output.fields().to_vec(), self.index) == self.output
+            && right.output.types() == self.output.types()
+    }
+
+    /// Bind the streaming probe selected by the physical topology.
+    ///
+    /// # Errors
+    /// Reject changed inputs before attaching the stream to a consumer.
+    pub fn prepare_stream(
+        &self,
+        plan: &crate::PhysicalPlan,
+        at: usize,
+        ctx: &crate::PrepareContext<'_, '_>,
+        memory: &brew_common::Memory,
+    ) -> Result<super::common::BinaryStates<'static>> {
+        if at >= plan.operators().len()
+            || !self.can_stream(plan, at)
+            || ctx.input(0)? != plan.operators()[self.inputs[0]].output()
+            || ctx.input(1)? != plan.operators()[self.inputs[1]].output()
+        {
+            return Err(Error::internal("UNION ALL stream requires matching VALUES inputs"));
+        }
+        Ok(union_all::stream(self.output.clone(), memory))
+    }
 }
 
 impl PhysicalOperator for SetOp {

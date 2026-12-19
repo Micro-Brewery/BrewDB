@@ -209,8 +209,12 @@ impl PhysicalPlan {
                         role
                     } else if operator.downcast_ref::<crate::CrossProduct>().is_some() {
                         ExecutionCapabilities::STREAM
-                    } else if operator.downcast_ref::<crate::SetOp>().is_some() {
-                        ExecutionCapabilities::BREAKER
+                    } else if let Some(set) = operator.downcast_ref::<crate::SetOp>() {
+                        if set.can_stream(self, at) {
+                            ExecutionCapabilities::STREAM
+                        } else {
+                            ExecutionCapabilities::BREAKER
+                        }
                     } else {
                         return Ok(None);
                     };
