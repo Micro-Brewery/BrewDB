@@ -1,3 +1,5 @@
+mod distinct;
+
 use super::*;
 use crate::operators::common::hash::{Across, hash};
 use crate::plan::validation::Expressions;
@@ -117,6 +119,38 @@ impl Sink for Consumer {
     }
 }
 
+fn prepare<'q>(
+    plan: &'q Plan,
+    physical: &PhysicalPlan,
+    op: &Operator,
+    memory: &Memory,
+    cancel: &Cancel,
+    counters: &Arc<Counters>,
+) -> Result<OperatorStates<'q>> {
+    let resources = ExecutionResources {
+        insert: None,
+        tables: &NoTables,
+        memory,
+        cancel,
+        materialized: None,
+        cutoff: None,
+        counters: Some(counters),
+    };
+    let seams = Settings::new();
+    let session = Session::new();
+    let inputs =
+        op.node.inputs().iter().map(|&i| physical.operators()[i].output()).collect::<Vec<_>>();
+    let context = PrepareContext {
+        plan,
+        logical: op.logical,
+        inputs: &inputs,
+        seams: &seams,
+        session: &session,
+        marking: false,
+    };
+    op.node.clone().prepare_state_for_query(&context, &resources)
+}
+
 fn execute(
     plan: &Plan,
     physical: &PhysicalPlan,
@@ -128,30 +162,7 @@ fn execute(
     let cancel = consumer.cancel.clone().unwrap_or_default();
     let report = Report::new();
     let counters = report.watch(Counters::new(2, 0, physical.root().node.name()));
-    let resources = ExecutionResources {
-        insert: None,
-        tables: &NoTables,
-        memory,
-        cancel: &cancel,
-        materialized: None,
-        cutoff: None,
-        counters: Some(&counters),
-    };
-    let seams = Settings::new();
-    let session = Session::new();
-    let prepare = |op: &Operator| {
-        let inputs =
-            op.node.inputs().iter().map(|&i| physical.operators()[i].output()).collect::<Vec<_>>();
-        let context = PrepareContext {
-            plan,
-            logical: op.logical,
-            inputs: &inputs,
-            seams: &seams,
-            session: &session,
-            marking: false,
-        };
-        op.node.clone().prepare_state_for_query(&context, &resources)
-    };
+    let prepare = |op| prepare(plan, physical, op, memory, &cancel, &counters);
     let [values, project, exchange] = physical.operators() else { panic!("unexpected fixture") };
     let input = prepare(values)?.source.unwrap();
     let project = prepare(project)?.stream.unwrap();

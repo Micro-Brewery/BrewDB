@@ -22,6 +22,9 @@ pub struct Distinct {
     pub output: BoundSchema,
     /// Properties inherited from child.
     pub provided: Properties,
+    /// Only a direct, validated exchange can supply whole-partition morsels.
+    #[cfg(test)]
+    pub(crate) partitioning: Option<crate::operators::exchange::HashExchange>,
 }
 
 impl PhysicalOperator for Distinct {
@@ -36,10 +39,13 @@ impl PhysicalOperator for Distinct {
     ) -> Result<crate::OperatorStates<'q>> {
         let (distinct, output) =
             sink::DistinctSink::new(ctx.plan, ctx.input(0)?, &self.exprs, resources.memory)?;
-        Ok(crate::OperatorStates::breaker(
-            Arc::new(distinct.in_session(ctx.session)),
-            Arc::new(output),
-        ))
+        let distinct = distinct.in_session(ctx.session);
+        #[cfg(test)]
+        if self.partitioning.is_some() {
+            let sink = sink::partitioned::Partitioned::new(distinct, resources.cancel);
+            return Ok(crate::OperatorStates::breaker(Arc::new(sink), Arc::new(output)));
+        }
+        Ok(crate::OperatorStates::breaker(Arc::new(distinct), Arc::new(output)))
     }
 
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
@@ -51,6 +57,10 @@ impl PhysicalOperator for Distinct {
     }
 
     fn name(&self) -> &str {
+        #[cfg(test)]
+        if self.partitioning.is_some() {
+            return "FinalDistinct";
+        }
         "Distinct"
     }
 
@@ -72,6 +82,15 @@ impl PhysicalOperator for Distinct {
 
     fn validate(&self, context: &OperatorContext<'_>) -> Result<()> {
         let child = context.input(self.input)?;
+        #[cfg(test)]
+        if let Some(required) = &self.partitioning
+            && (!self.exprs.is_empty()
+                || self.output.width() != 1
+                || child.node.downcast_ref() != Some(required)
+                || context.inputs_changed(self.inputs()))
+        {
+            return Err(Error::internal("FinalDistinct requires its original BIGINT exchange"));
+        }
         if child.output() != &self.output
             || self.provided != child.node.properties()
             || self.exprs.len() != self.on.len as usize

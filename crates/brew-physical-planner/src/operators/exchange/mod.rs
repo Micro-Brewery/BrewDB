@@ -1,5 +1,6 @@
-//! Forced only at the unordered test root. Properties currently carry no
-//! distribution contract and a generic parent need not preserve morsels.
+//! Forced only at an unordered test root or directly below FinalDistinct.
+//! Properties carry no distribution contract and a generic parent need
+//! not preserve morsels.
 //! Keep this extension out of SQL planning and both public backend APIs.
 
 mod state;
