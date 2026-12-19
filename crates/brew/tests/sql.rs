@@ -7679,8 +7679,55 @@ fn spill_metrics_belong_to_the_writer_and_reset_between_queries() {
             let written = operator(metrics, kind).bytes_spilled;
             assert_eq!(written > 0, budget == limit, "{kind} at {budget} MiB");
             assert_eq!(metrics.resource.bytes_spilled, written);
+            assert_eq!(metrics.resource.bytes_read_back > 0, budget == limit);
+            assert_eq!(metrics.resource.bytes_read, 0);
         }
     }
+}
+
+#[test]
+fn a_compiled_refusal_counts_both_vectorized_spill_readers() {
+    let db = threaded(1);
+    db.execute("SET memory_limit='6MiB'").unwrap();
+    db.execute("SET engine='compiled'").unwrap();
+    let sort = "SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(120000) t(r) ORDER BY b, a";
+    let aggregate = "SELECT min(r), count(*) FROM range(30000) t(r) GROUP BY r::VARCHAR";
+    let sql = format!("({sort}) UNION ALL ({aggregate})");
+    let result = db.query(&sql).unwrap();
+    assert_eq!(result.len(), 150_000);
+    let refusals = db.refusals();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals[0].ends_with(&sql));
+    let metrics = result.metrics().unwrap();
+    for kind in ["Sort", "Aggregate"] {
+        assert!(operator(metrics, kind).bytes_spilled > 0);
+    }
+    assert_eq!(metrics.resource.bytes_read, 0);
+    let combined = metrics.resource.bytes_read_back;
+    // Release the result's reservations before giving each branch the same budget.
+    drop(result);
+    db.execute("SET engine='vectorized'").unwrap();
+    let reads = [sort, aggregate]
+        .map(|branch| db.query(branch).unwrap().metrics().unwrap().resource.bytes_read_back);
+    assert!(reads.iter().all(|&bytes| bytes > 0));
+    assert_eq!(combined, reads[0] + reads[1]);
+}
+
+#[test]
+fn failure_after_a_spilled_sort_does_not_publish_a_statement() {
+    let db = threaded(1);
+    db.execute("SET memory_limit='2MiB'").unwrap();
+    let before = brew_common::metrics::remembered_here();
+    let error = db
+        .query(
+            "SELECT CAST(CASE WHEN a=0 THEN 'bad' ELSE '1' END AS INTEGER)
+             FROM (SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(40000) t(r) ORDER BY b, a) t",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("Could not convert string 'bad'"), "{error}");
+    assert_eq!(brew_common::metrics::remembered_here(), before);
+    let result = db.query("SELECT 1").unwrap();
+    assert_eq!(result.metrics().unwrap().resource.bytes_read_back, 0);
 }
 
 #[test]
