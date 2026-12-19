@@ -121,8 +121,7 @@ impl<'a> RecursiveCteSink<'a> {
             chunks.push(pack(types, batch, &mut held)?);
         }
         let table = Buffered::new();
-        table.charge(vec![held])?;
-        table.fill(chunks)?;
+        table.fill_charged(chunks, vec![held])?;
         Ok(table)
     }
 
@@ -169,8 +168,7 @@ impl Sink for RecursiveCteSink<'_> {
         };
         let chunks = rows.finish(&self.schema.types(), &self.round.cancel, &mut held)?;
         self.round.cancel.check()?;
-        self.out.charge(vec![held])?;
-        self.out.fill(chunks)
+        self.out.fill_charged(chunks, vec![held])
     }
 }
 
