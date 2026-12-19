@@ -29,6 +29,8 @@ use brew_common::Value;
 
 use crate::refusals;
 
+mod analyze;
+
 /// The projection `querybrew` loads the file through, which turns the integer times and the
 /// day number into the types the DDL declares.
 const FIXUP: &str = "* REPLACE (make_date(EventDate) AS EventDate, epoch_ms(EventTime * 1000) AS \
@@ -635,23 +637,39 @@ fn corpus(dir: &Path, tier: &str, seed: u64, threads: Option<u32>) -> Result<(),
                 }
                 continue;
             };
-            let reference = format!("{:?}", runs[0].1.rows);
+            // Allow only the clocks to vary in an ANALYZE report. Both comparisons use
+            // the same view and retain the original rows for diagnostics.
+            let expected_plan = analyze::plan(&sql, expected);
+            let reference = &runs[0].1.rows;
+            let interp_plan = reference.as_ref().ok().and_then(|rows| analyze::plan(&sql, rows));
+            let reference = format!("{reference:?}");
             let mut odd = Vec::new();
             for (label, ran) in &runs {
-                let agrees = match &ran.rows {
-                    Ok(rows) => agree(expected, rows),
-                    Err(_) => false,
-                };
-                if !agrees {
+                let Ok(rows) = &ran.rows else {
                     odd.push(format!("{label} against vectorized"));
-                } else if format!("{:?}", ran.rows) != reference {
+                    continue;
+                };
+                let plan = analyze::plan(&sql, rows);
+                let same_result = plan.is_some() && plan == expected_plan || agree(expected, rows);
+                let same_tier =
+                    plan.is_some() && plan == interp_plan || format!("{:?}", ran.rows) == reference;
+                if !same_result {
+                    odd.push(format!("{label} against vectorized"));
+                } else if !same_tier {
                     odd.push(format!("{label} against interp"));
                 }
             }
             if odd.is_empty() {
                 same += 1;
             } else {
-                wrong.push(format!("{name}:{line} {sql}\n  differs: {}", odd.join(", ")));
+                let mut message = format!("{name}:{line} {sql}\n  differs: {}", odd.join(", "));
+                if expected_plan.is_some() || interp_plan.is_some() {
+                    message.push_str(&format!("\n  vectorized: {:?}", vectorized.rows));
+                    for (label, ran) in &runs {
+                        message.push_str(&format!("\n  {label}: {:?}", ran.rows));
+                    }
+                }
+                wrong.push(message);
             }
         }
         let after = database.tier_switches();
