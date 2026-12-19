@@ -762,6 +762,38 @@ fn recursive_rounds_share_the_seed_scan_context() {
 }
 
 #[test]
+fn interrupted_recursive_scan_releases_its_cursor_and_restarts_with_fresh_deltas() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = destination(None);
+        db.execute("INSERT INTO dst VALUES (1)").unwrap();
+        let connection = db.connect();
+        connection.execute("SET threads = 1").unwrap();
+        connection.execute(&format!("SET engine = '{backend}'")).unwrap();
+        let sql = "WITH RECURSIVE t(n) AS (
+            SELECT 1 UNION ALL SELECT n + id FROM t, dst WHERE n < 3
+        ) SELECT n FROM t ORDER BY n";
+        let counts = &table.cursors;
+        let before = db.memory().used();
+        // Only the recursive term reads dst, so the anchor has already finished.
+        *counts.interrupt.write().unwrap() = Some(connection.clone());
+        let error = connection.query(sql).unwrap_err();
+        assert_eq!(error.message(), "Interrupted!");
+        assert_eq!(counts.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(db.memory().used(), before);
+
+        let result = connection.query(sql).unwrap();
+        assert_eq!(result.rows().flatten().collect::<Vec<_>>(), [1, 2, 3].map(Value::Integer));
+        drop(result);
+        // Three new bindings, including the final round that produces no rows.
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 4);
+        assert_eq!(counts.opened.load(Ordering::Relaxed), 4);
+        assert_eq!(counts.dropped.load(Ordering::Relaxed), 4);
+        assert_eq!(db.memory().used(), before);
+    }
+}
+
+#[test]
 fn scan_occurrences_get_independent_cursors_on_one_statement_view() {
     for backend in ["vectorized", "compiled"] {
         let (db, table) = destination(None);

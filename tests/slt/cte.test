@@ -221,3 +221,18 @@ WITH c AS MATERIALIZED (
 ) SELECT x FROM c LIMIT 1;
 ----
 bad
+
+# A breaker in the term must start empty, with fresh readers for the delta,
+# the previous result and the same outer materialization on every iteration.
+query II
+WITH RECURSIVE step(k) AS MATERIALIZED (VALUES (1), (2)), t(n, total) AS (
+    VALUES (1, 0)
+    UNION ALL
+    SELECT d.n + 1, sum(r.n * s.k)::INT FROM t d, recurring.t r, step s
+    WHERE d.n < 4 GROUP BY d.n
+) SELECT n, total FROM t ORDER BY n;
+----
+1	0
+2	3
+3	9
+4	18

@@ -461,8 +461,7 @@ enum RootMode<'p, 'a> {
     PruneFilter,
 }
 
-/// One round of a recursive definition: the part of `plan` under `root`, built as a query of its
-/// own whose rows go into `sink`.
+/// Bind fresh execution state for the recursive term and forward its rows to `sink`.
 ///
 /// Append this round's bindings after the filled outer definitions so a scan
 /// finds the innermost binding first. Each scan opens its own cursor.
@@ -488,8 +487,16 @@ pub(crate) fn build_round<'a>(
         .chain(bindings)
         .map(|(cte, chunks)| Held { cte, chunks, filling: None })
         .collect();
-    let (plan, catalog, top) = (round.plan, round.catalog.as_ref(), round.recursive);
-    build_from(plan, catalog, under, Some(sink), RootMode::Execute, Vec::new(), top, held)
+    build_from(
+        round.plan,
+        round.catalog.as_ref(),
+        under,
+        Some(sink),
+        RootMode::Planned(&round.recursive, statistics::AggregateStatistics::default()),
+        Vec::new(),
+        round.recursive.root().logical_output(),
+        held,
+    )
 }
 
 /// What a recursive definition needs to build its rounds with, taken from the build of the query
@@ -498,8 +505,8 @@ pub(crate) fn build_round<'a>(
 pub(crate) struct Round<'a> {
     pub(crate) plan: &'a Plan,
     pub(crate) catalog: Arc<dyn TableResolver<'a> + 'a>,
-    /// The side that runs once per round.
-    pub(crate) recursive: NodeRef,
+    /// Immutable term shared by all rounds of this execution.
+    pub(crate) recursive: brew_physical_planner::PhysicalPlan,
     pub(crate) cancel: Cancel,
     pub(crate) memory: Memory,
     pub(crate) seams: Settings,
