@@ -992,7 +992,11 @@ impl<'a> Building<'a, '_> {
         let id = self.shape.operator(reference);
         let pipeline = self.shape.pipeline(reference);
         let plan = self.plan;
-        let recursive = physical.operators()[rec_op.inputs[1]].logical_output();
+        let (term, operator) = physical
+            .nodes()
+            .nth(rec_op.inputs[1])
+            .ok_or_else(|| Error::internal("missing recursive term"))?;
+        let recursive = physical.subplan(term, plan)?;
         let mut below = self.lower_physical_node(physical, rec_op.inputs[0])?;
         below.after.extend(self.held.iter().filter_map(|held| held.filling));
         let round = Round {
@@ -1009,7 +1013,7 @@ impl<'a> Building<'a, '_> {
         let context = PrepareContext {
             plan,
             logical: reference,
-            inputs: &[&below.schema, physical.operators()[rec_op.inputs[1]].output()],
+            inputs: &[&below.schema, operator.output()],
             seams: self.seams,
             session: self.session,
             marking: false,
@@ -1017,7 +1021,7 @@ impl<'a> Building<'a, '_> {
         let state = rec_op.prepare_iterations(
             &context,
             &self.resources(Some(&counters)),
-            recursive,
+            operator.logical_output(),
             Box::new(round),
         )?;
         self.connect_breaker(below, pipeline, state, rec_op.output.clone(), counters)
@@ -1153,6 +1157,56 @@ mod tests {
 
     pub(super) fn record_prepared_plan(root: NodeRef) {
         PREPARED_PLANS.with_borrow_mut(|roots| roots.push(root));
+    }
+
+    #[test]
+    fn recursive_rounds_bind_the_selected_physical_term() -> Result<()> {
+        use brew_physical_planner::{Limit, plan_physical};
+
+        let plan = Plan::parse(concat!(
+            "RecursiveCte c @0 @1 ALL WANTED 4 #2 [x::INTEGER]\n",
+            "  Values #0 [x::INTEGER] rows=[[7::INTEGER]]\n",
+            "  Limit 0 offset 0\n",
+            "    CteScan c @0 #1 [x::INTEGER]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        // A fixed limit owns no expression roots. Replanning would restore zero,
+        // and reusing the limit state would stop after the first delta.
+        let rewritten = original.rewrite(&plan, &mut |node, context| {
+            if let Some(limit) = node.downcast_ref::<Limit>() {
+                return Ok(Arc::new(Limit { count: logical::Bound::Rows(1), ..limit.clone() }));
+            }
+            node.with_new_expressions(node.expressions(), context)
+        })?;
+        let catalog = TestStore::new();
+        let resolver = TestCatalog(&catalog);
+        let pool = brew_pipeline::Pool::new(1);
+        let memory = Memory::unlimited();
+        for (physical, expected) in [(&rewritten, 4), (&original, 1), (&rewritten, 4)] {
+            let cancel = Cancel::new();
+            PREPARED_PLANS.with_borrow_mut(Vec::clear);
+            let query = build_physical(
+                &plan,
+                physical,
+                BuildContext::new(
+                    &resolver,
+                    brew_pipeline::Execution {
+                        query_id: 1,
+                        cancel: &cancel,
+                        budget: brew_pipeline::Budget { memory: &memory, pool: &pool },
+                        session: &Session::new(),
+                    },
+                    &Settings::new(),
+                    &Report::new(),
+                ),
+            )?;
+            let chunks = query.collect(&cancel, &pool)?;
+            assert_eq!(chunks.iter().map(Chunk::len).sum::<usize>(), expected);
+            assert!(PREPARED_PLANS.with_borrow(Vec::is_empty));
+            drop((chunks, query));
+            assert_eq!(memory.used(), 0);
+        }
+        Ok(())
     }
 
     #[test]
