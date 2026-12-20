@@ -93,6 +93,7 @@ struct ExternalCursor {
 
 #[derive(Default, Debug)]
 struct CursorCounts {
+    init_calls: AtomicUsize,
     opened: AtomicUsize,
     dropped: AtomicUsize,
     reads: AtomicUsize,
@@ -154,8 +155,8 @@ impl TableScanner for ExternalScan {
     }
 
     fn prepare(&self, hints: &ScanHints) -> Result<MorselPlan> {
-        self.prepare_calls.fetch_add(1, Ordering::Relaxed);
-        if self.fail == Some("prepare") {
+        let call = self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail == Some("prepare") || (self.fail == Some("prepare_once") && call == 0) {
             return Err(Error::internal("injected prepare failure"));
         }
         let rows: u64 = self.chunks.iter().map(|c| c.len() as u64).sum();
@@ -167,6 +168,10 @@ impl TableScanner for ExternalScan {
     }
 
     fn init_local(&self) -> Result<Box<dyn LocalScanCursor>> {
+        self.cursors.init_calls.fetch_add(1, Ordering::Relaxed);
+        if self.fail == Some("init") {
+            return Err(Error::internal("injected init failure"));
+        }
         self.cursors.opened.fetch_add(1, Ordering::Relaxed);
         Ok(Box::new(ExternalCursor {
             fail: self.fail,
@@ -1208,9 +1213,40 @@ fn column_access_is_shared_within_one_execution_but_scan_state_is_per_occurrence
 }
 
 #[test]
+fn a_prepare_error_belongs_to_one_execution_of_the_statement() {
+    for backend in ["vectorized", "compiled"] {
+        let (db, table) = destination(Some("prepare_once"));
+        db.execute("INSERT INTO dst VALUES (1), (2)").unwrap();
+        db.execute("SET threads = 1").unwrap();
+        db.execute(&format!("SET engine = '{backend}'")).unwrap();
+        if backend == "compiled" && cfg!(target_arch = "x86_64") {
+            db.execute("SET qc_tier = 'direct'").unwrap();
+        }
+        let stmt = db.prepare("SELECT sum(id) FROM dst").unwrap();
+        let err = stmt.execute(&[]).unwrap_err();
+        assert!(err.message().contains("injected prepare failure"), "{err}");
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(table.cursors.opened.load(Ordering::Relaxed), 0);
+        let result = stmt.execute(&[]).unwrap();
+        assert_eq!(result.value_at(0, 0), Value::HugeInt(3));
+        let code = &result.metrics().unwrap().codegen;
+        assert_eq!(code.tier.is_some(), backend == "compiled");
+        if backend == "compiled" && cfg!(target_arch = "x86_64") {
+            assert_eq!(code.tier.as_deref(), Some("direct"));
+            assert!(code.native > 0, "{code:?}");
+        }
+        assert!(db.refusals().is_empty());
+        assert_eq!(table.scans.read().unwrap().len(), 2);
+        assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(table.cursors.opened.load(Ordering::Relaxed), 1);
+        assert_eq!(table.cursors.dropped.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
 fn plugin_failure_or_interrupt_releases_each_cursor_without_replaying() {
     for backend in ["compiled", "vectorized"] {
-        for phase in ["prepare", "read", "interrupt"] {
+        for phase in ["prepare", "init", "read", "interrupt"] {
             let (db, table) = destination(Some(phase));
             let connection = db.connect();
             connection.execute("SET threads = 1").unwrap();
@@ -1228,7 +1264,8 @@ fn plugin_failure_or_interrupt_releases_each_cursor_without_replaying() {
             assert!(db.refusals().is_empty());
             assert_eq!(table.scans.read().unwrap().len(), 1);
             assert_eq!(table.prepare_calls.load(Ordering::Relaxed), 1);
-            let opened = usize::from(phase != "prepare");
+            assert_eq!(counts.init_calls.load(Ordering::Relaxed), usize::from(phase != "prepare"));
+            let opened = usize::from(matches!(phase, "read" | "interrupt"));
             assert_eq!(counts.opened.load(Ordering::Relaxed), opened);
             assert_eq!(counts.reads.load(Ordering::Relaxed), opened);
             assert_eq!(counts.dropped.load(Ordering::Relaxed), opened);
