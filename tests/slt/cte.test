@@ -169,3 +169,70 @@ WITH t AS MATERIALIZED (
 ) SELECT count(*) FROM t a, t b;
 ----
 0
+
+# A volatile definition runs once even when separate pipelines read it.
+statement ok
+CREATE SEQUENCE cte_calls;
+
+query I
+WITH c AS MATERIALIZED (SELECT nextval('cte_calls') AS n)
+SELECT n FROM c UNION ALL SELECT n FROM c;
+----
+1
+1
+
+query I
+SELECT nextval('cte_calls');
+----
+2
+
+# An inner definition shadows the outer one only while its body is bound.
+query III
+WITH t AS MATERIALIZED (SELECT 3 AS n)
+SELECT a.n, b.n, c.n FROM t a,
+    (WITH t AS MATERIALIZED (SELECT 7 AS n) SELECT n FROM t) b, t c;
+----
+3	7	3
+
+# Stopping one scan leaves every chunk available to the next.
+query I
+WITH c AS MATERIALIZED (SELECT i FROM range(16385) r(i))
+SELECT count(*) FROM c UNION ALL SELECT count(*) FROM (SELECT i FROM c LIMIT 1) a;
+----
+16385
+1
+
+# Each round opens two scans of the same outer definition (the third sequence value).
+query I
+WITH RECURSIVE step(k) AS MATERIALIZED (SELECT nextval('cte_calls')::INT), t(n) AS (
+    SELECT 1 UNION ALL
+    SELECT t.n + a.k FROM t, step a, step b WHERE t.n < 8 AND a.k = b.k
+) SELECT n FROM t ORDER BY n;
+----
+1
+4
+7
+10
+
+# The first row must not escape before the last chunk has succeeded.
+statement error
+WITH c AS MATERIALIZED (
+    SELECT CASE WHEN i=16384 THEN 'bad' ELSE '1' END::INT AS x FROM range(16385) r(i)
+) SELECT x FROM c LIMIT 1;
+----
+bad
+
+# A breaker in the term must start empty, with fresh readers for the delta,
+# the previous result and the same outer materialization on every iteration.
+query II
+WITH RECURSIVE step(k) AS MATERIALIZED (VALUES (1), (2)), t(n, total) AS (
+    VALUES (1, 0)
+    UNION ALL
+    SELECT d.n + 1, sum(r.n * s.k)::INT FROM t d, recurring.t r, step s
+    WHERE d.n < 4 GROUP BY d.n
+) SELECT n, total FROM t ORDER BY n;
+----
+1	0
+2	3
+3	9
+4	18

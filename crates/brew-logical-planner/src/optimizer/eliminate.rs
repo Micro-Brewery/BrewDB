@@ -82,8 +82,7 @@ use crate::optimizer::walk;
 pub struct JoinElimination;
 
 impl Pass for JoinElimination {
-    /// DuckDB's name for the same rewrite, which is already in [`crate::optimizer::UPSTREAM`] and until now
-    /// named nothing here.
+    /// DuckDB's name for the same rewrite.
     fn name(&self) -> &'static str {
         "join_elimination"
     }

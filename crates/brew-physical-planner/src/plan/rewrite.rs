@@ -61,13 +61,14 @@ impl PhysicalPlan {
                 inputs.push(mapped);
                 changed |= dirty;
             }
-            // The vectorized recursive driver still plans the recursive
-            // term from its logical root on every round.
+            // The driver binds the physical term, but the fixpoint still derives
+            // delta/recurring reads and fold layouts from the original logical scope.
+            // Keep the conservative guard until those dependencies are validated.
             if let Some(recursive) = original.node.downcast_ref::<crate::RecursiveCte>()
                 && outputs[recursive.inputs[1]].1
             {
                 return Err(Error::not_implemented(
-                    "rewriting a recursive term requires a physical subplan",
+                    "rewriting a recursive term requires verifying its CTE bindings",
                 ));
             }
             let start = operators.len();

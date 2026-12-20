@@ -1,5 +1,7 @@
 use super::*;
-use brew_pipeline::{BufferId, root, watch_sink, watch_source};
+use crate::operators::distinct::Stage;
+use brew_pipeline::{BufferId, root, watch_sink, watch_source, watch_stream};
+use std::num::NonZeroUsize;
 
 // Opt in only at an unordered root. No inference through intervening
 // operators, even those preserving the input layout.
@@ -8,6 +10,16 @@ fn force_unordered(
     original: &PhysicalPlan,
     key: ExprRef,
     partitions: usize,
+) -> Result<Option<PhysicalPlan>> {
+    force_stages(plan, original, key, partitions, None)
+}
+
+fn force_stages(
+    plan: &Plan,
+    original: &PhysicalPlan,
+    key: ExprRef,
+    partitions: usize,
+    limit: Option<NonZeroUsize>,
 ) -> Result<Option<PhysicalPlan>> {
     let Some(distinct) = original.root().node.downcast_ref::<crate::Distinct>() else {
         return Ok(None);
@@ -18,12 +30,23 @@ fn force_unordered(
     let mut operators = original.operators().to_vec();
     let mut root = operators.pop().unwrap();
     let mut distinct = distinct.clone();
+    let projected = distinct.input;
+    if let Some(limit) = limit {
+        if !matches!(distinct.stage, Stage::Single) {
+            return Ok(None);
+        }
+        let mut local = distinct.clone();
+        local.stage = Stage::Local(limit);
+        distinct.input = operators.len();
+        operators.push(Operator { logical: root.logical, node: Arc::new(local) });
+    }
     let expressions = Expressions(plan);
     let ctx = OperatorContext::new(root.logical, &expressions, &operators);
     let child = ctx.input(distinct.input)?;
     let existing = child.node.downcast_ref::<HashExchange>();
     let input = existing.map_or(distinct.input, |exchange| exchange.input);
-    if ctx.input(input)?.node.downcast_ref::<crate::Project>().is_none() {
+    let project = if limit.is_some() { projected } else { input };
+    if ctx.input(project)?.node.downcast_ref::<crate::Project>().is_none() {
         return Ok(None);
     }
     let exchange = HashExchange::bind(input, key, partitions, &ctx)?;
@@ -35,7 +58,7 @@ fn force_unordered(
         distinct.input = operators.len();
         operators.push(Operator { logical: root.logical, node: Arc::new(exchange.clone()) });
     }
-    distinct.partitioning = Some(exchange);
+    distinct.stage = Stage::Final(exchange);
     root.node = Arc::new(distinct);
     operators.push(root);
     PhysicalPlan::new(operators, plan).map(Some)
@@ -64,6 +87,15 @@ fn run(
     pool: &Pool,
     memory: &Memory,
 ) -> Result<Vec<Option<i64>>> {
+    execute_distinct(plan, physical, pool, memory).map(|(result, _)| result)
+}
+
+fn execute_distinct(
+    plan: &Plan,
+    physical: &PhysicalPlan,
+    pool: &Pool,
+    memory: &Memory,
+) -> Result<(Vec<Option<i64>>, u64)> {
     physical.admit_execution(false)?;
     let cancel = Cancel::new();
     let report = Report::new();
@@ -74,6 +106,15 @@ fn run(
         |op, counters: &Arc<Counters>| prepare(plan, physical, op, memory, &cancel, counters);
     let mut source = prepare(values, &metrics)?.source.unwrap();
     let mut stream = prepare(project, &metrics)?.stream;
+    let (local, breakers) = match breakers {
+        [op, rest @ ..] if op.node.role() == PhysicalRole::Streaming => {
+            let counts = report.watch(Counters::new(1, 0, op.node.name()));
+            let states = prepare(op, &counts)?;
+            assert_eq!(states.capabilities(), ExecutionCapabilities::STREAM);
+            (Some((states.stream.unwrap(), counts)), rest)
+        }
+        _ => (None, breakers),
+    };
     let mut pipelines = Vec::new();
     let mut counters = Vec::new();
     for (i, op) in breakers.iter().enumerate() {
@@ -85,6 +126,9 @@ fn run(
             Pipeline::new(PipelineId(id), source, watch_sink(states.sink.unwrap(), counts.clone()));
         if let Some(project) = stream.take() {
             pipeline = pipeline.then(project);
+            if let Some((local, counts)) = &local {
+                pipeline = pipeline.then(watch_stream(local.clone(), counts.clone()));
+            }
         } else {
             pipeline = pipeline.after(PipelineId(id - 1));
         }
@@ -105,9 +149,24 @@ fn run(
         }
     }
     result.sort_unstable();
-    for ((op, counts), driver) in breakers.iter().zip(counters).zip(drivers) {
+    let final_input = if let Some((_, counts)) = local {
         let stats = counts.snapshot();
         assert_eq!(stats.rows_in, u64::from(rows));
+        assert!(stats.rows_out <= stats.rows_in);
+        eprintln!(
+            "LocalDistinct width={} in={} out={} peak={}",
+            drivers[0].instances(),
+            stats.rows_in,
+            stats.rows_out,
+            memory.peak()
+        );
+        stats.rows_out
+    } else {
+        u64::from(rows)
+    };
+    for ((op, counts), driver) in breakers.iter().zip(counters).zip(drivers) {
+        let stats = counts.snapshot();
+        assert_eq!(stats.rows_in, final_input);
         eprintln!(
             "{} width={} in={} out={} peak={}",
             op.node.name(),
@@ -122,7 +181,7 @@ fn run(
             assert_eq!(stats.rows_out, result.len() as u64);
         }
     }
-    Ok(result)
+    Ok((result, final_input))
 }
 
 #[test]
@@ -130,6 +189,7 @@ fn sparse_distinct_matches_single_stage() -> Result<()> {
     let keys = KEYS.repeat(2 * VECTOR_SIZE / KEYS.len() + 2);
     let (plan, key, original) = input(&keys)?;
     let forced = force_unordered(&plan, &original, key, PARTITIONS)?.unwrap();
+    let local = force_stages(&plan, &original, key, PARTITIONS, NonZeroUsize::new(64))?.unwrap();
     eprintln!("{}", forced.explain());
     assert!(forced.explain().starts_with("FinalDistinct"));
     assert!(!original.explain().contains("HashExchange"));
@@ -143,19 +203,27 @@ fn sparse_distinct_matches_single_stage() -> Result<()> {
         assert_eq!(single, expected);
         assert_eq!(memory.used(), 0);
         if threads == 1 {
-            let tight = Memory::with_limit(memory.peak());
-            let error = run(&plan, &forced, &pool, &tight).unwrap_err();
-            assert_eq!(error.code(), ErrorCode::OutOfMemory);
-            assert_eq!(tight.used(), 0);
-            eprintln!(
-                "forced limit={} error={:?} released={}",
-                memory.peak(),
-                error.code(),
-                tight.used()
-            );
+            for candidate in [&forced, &local] {
+                let tight = Memory::with_limit(memory.peak());
+                let error = run(&plan, candidate, &pool, &tight).unwrap_err();
+                assert_eq!(error.code(), ErrorCode::OutOfMemory);
+                assert_eq!(tight.used(), 0);
+                eprintln!(
+                    "local={} limit={} error={:?} released={}",
+                    candidate.explain().contains("LocalDistinct"),
+                    memory.peak(),
+                    error.code(),
+                    tight.used()
+                );
+            }
         }
         let memory = Memory::unlimited();
         assert_eq!(run(&plan, &forced, &pool, &memory)?, single);
+        assert_eq!(memory.used(), 0);
+        let memory = Memory::unlimited();
+        let (result, routed) = execute_distinct(&plan, &local, &pool, &memory)?;
+        assert_eq!(result, single);
+        assert!((5..=5 * threads as u64).contains(&routed));
         assert_eq!(memory.used(), 0);
     }
     Ok(())
@@ -177,6 +245,10 @@ fn empty_all_null_and_one_large_partition() -> Result<()> {
         assert_eq!(memory.used(), 0);
         let memory = Memory::unlimited();
         assert_eq!(run(&plan, &forced, &pool, &memory)?, expected);
+        assert_eq!(memory.used(), 0);
+        let local = force_stages(&plan, &single, key, 1, NonZeroUsize::new(64))?.unwrap();
+        let memory = Memory::unlimited();
+        assert_eq!(run(&plan, &local, &pool, &memory)?, expected);
         assert_eq!(memory.used(), 0);
     }
     Ok(())
@@ -228,18 +300,26 @@ fn only_a_matching_exchange_at_a_plain_unordered_root_is_reusable() -> Result<()
         let key = column(&mut plan, 1, 0);
         let physical = plan_physical(&plan, plan.root())?;
         assert!(force_unordered(&plan, &physical, key, PARTITIONS)?.is_none());
+        assert!(force_stages(&plan, &physical, key, PARTITIONS, NonZeroUsize::new(4))?.is_none());
     }
     Ok(())
 }
 
 #[test]
 fn two_producers_share_one_owner_and_failed_consumers_publish_nothing() -> Result<()> {
+    for limit in [None, NonZeroUsize::new(4)] {
+        check_two_producers(limit)?;
+    }
+    Ok(())
+}
+
+fn check_two_producers(limit: Option<NonZeroUsize>) -> Result<()> {
     use brew_common::memory::MemoryControl;
 
     let mut batch = KEYS.to_vec();
     batch.push(None);
     let (plan, key, single) = input(&batch.repeat(4))?;
-    let forced = force_unordered(&plan, &single, key, PARTITIONS)?.unwrap();
+    let forced = force_stages(&plan, &single, key, PARTITIONS, limit)?.unwrap();
     let keys = Vector::from_values(
         LogicalType::BigInt,
         &batch.iter().map(|v| v.map_or(Value::Null, Value::BigInt)).collect::<Vec<_>>(),
@@ -258,8 +338,10 @@ fn two_producers_share_one_owner_and_failed_consumers_publish_nothing() -> Resul
         {
             let cancel = Cancel::new();
             let metrics = Arc::new(Counters::new(2, 0, "HashExchange"));
-            let exchange =
-                prepare(&plan, &forced, &forced.operators()[2], &memory, &cancel, &metrics)?;
+            let prepare = |op| prepare(&plan, &forced, op, &memory, &cancel, &metrics);
+            let partial =
+                if limit.is_some() { prepare(&forced.operators()[2])?.stream } else { None };
+            let exchange = prepare(&forced.operators()[forced.root().node.inputs()[0]])?;
             let writer = exchange.sink.unwrap();
             let source = exchange.source.unwrap();
             // Force distinct producer states independently of OS scheduling.
@@ -267,26 +349,37 @@ fn two_producers_share_one_owner_and_failed_consumers_publish_nothing() -> Resul
             let mut first = writer.local_state();
             let mut second = writer.local_state();
             for local in [&mut first, &mut second] {
-                writer.sink_state(&chunk, local)?;
-                writer.sink_state(&chunk, local)?;
+                let mut seen = partial.as_ref().map(|stream| stream.local_state());
+                for batch in 0..2 {
+                    let mut input = chunk.clone();
+                    if let Some((stream, state)) = partial.as_ref().zip(seen.as_mut()) {
+                        stream.push_state(&mut input, state)?;
+                        // Each cap-four flush permits NULL to recur. The second
+                        // batch still suppresses the NULL at the boundary.
+                        assert_eq!(input.len(), 6 - batch);
+                    }
+                    writer.sink_state(&input, local)?;
+                }
             }
             writer.combine_state(first)?;
             writer.combine_state(second)?;
             writer.finalize_state(&Lease::alone())?;
             assert_eq!(source.morsels(8, 1), Some(ids.len()));
-            let states = prepare(&plan, &forced, forced.root(), &memory, &cancel, &metrics)?;
+            let states = prepare(forced.root())?;
             let sink = states.sink.unwrap();
             let output = states.source.unwrap();
             assert!(sink.keeps_order());
             let consume = || -> Result<()> {
                 let mut owner = sink.local_state();
                 let mut block = Chunk::empty(&[]);
+                let mut read = 0;
                 for (index, &id) in ids.iter().enumerate() {
                     let mut cursor = source.morsel().unwrap();
                     assert_eq!(cursor, Morsel::new(index as u64, id, id + 4));
                     sink.at_state(&cursor, &mut owner)?;
                     for nth in 0..4 {
                         source.read(&mut cursor, &mut block)?;
+                        read += block.len();
                         if index == 1 && nth == 1 && failure == Some(ErrorCode::Interrupt) {
                             cancel.cancel();
                         }
@@ -298,6 +391,7 @@ fn two_producers_share_one_owner_and_failed_consumers_publish_nothing() -> Resul
                         memory.set_limit(Some(0));
                     }
                 }
+                assert_eq!(read, if limit.is_some() { 22 } else { 24 });
                 assert!(source.morsel().is_none());
                 sink.combine_state(owner)?;
                 sink.finalize_state(&Lease::alone())
@@ -322,7 +416,7 @@ fn two_producers_share_one_owner_and_failed_consumers_publish_nothing() -> Resul
         }
         assert_eq!(memory.used(), 0);
         eprintln!(
-            "two producers failure={failure:?} peak={} released={}",
+            "two producers limit={limit:?} failure={failure:?} peak={} released={}",
             memory.peak(),
             memory.used()
         );
@@ -359,5 +453,101 @@ fn incomplete_or_repeated_partition_cannot_publish() -> Result<()> {
         assert!(states.source.unwrap().morsel().is_none());
     }
     assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
+#[test]
+fn compare_partitioned_work() -> Result<()> {
+    let pool = Pool::new(1);
+    let len = 16_390;
+    for (case, keys) in [
+        ("sparse", KEYS.repeat(len / KEYS.len())),
+        ("unique", (0..len).map(|i| Some(i as i64)).collect()),
+        ("skew", (0..len).map(|i| Some(if i % 32 == 0 { i as i64 } else { 0 })).collect()),
+    ] {
+        eprintln!("case={case}");
+        let (plan, key, single) = input(&keys)?;
+        let forced = force_unordered(&plan, &single, key, PARTITIONS)?.unwrap();
+        let memory = Memory::unlimited();
+        let expected = run(&plan, &single, &pool, &memory)?;
+        assert_eq!(memory.used(), 0);
+        let memory = Memory::unlimited();
+        assert_eq!(run(&plan, &forced, &pool, &memory)?, expected);
+        assert_eq!(memory.used(), 0);
+        let exchange_peak = memory.peak();
+        for cap in [4, 1024, VECTOR_SIZE] {
+            let local =
+                force_stages(&plan, &single, key, PARTITIONS, NonZeroUsize::new(cap))?.unwrap();
+            eprintln!("{}", local.explain());
+            assert!(local.explain().contains("LocalDistinct"));
+            let memory = Memory::unlimited();
+            let (actual, routed) = execute_distinct(&plan, &local, &pool, &memory)?;
+            assert_eq!(actual, expected);
+            assert_eq!(memory.used(), 0);
+            match (case, cap) {
+                ("unique", _) | ("sparse", 4) => assert_eq!(routed, len as u64),
+                // Each flush after three new cold keys readmits the hot zero.
+                ("skew", 4) => assert_eq!(routed, 513 + 512 / 3),
+                _ => assert_eq!(routed, expected.len() as u64),
+            }
+            // A large table on unique keys can turn a successful exchange
+            // into an OOM. The converse holds when almost all keys repeat.
+            let (over_budget, budget) = match (case, cap) {
+                ("unique", VECTOR_SIZE) => (&local, exchange_peak),
+                ("sparse", 1024) => (&forced, memory.peak()),
+                _ => continue,
+            };
+            let tight = Memory::with_limit(budget);
+            let error = run(&plan, over_budget, &pool, &tight).unwrap_err();
+            assert_eq!(error.code(), ErrorCode::OutOfMemory);
+            assert_eq!(tight.used(), 0);
+            eprintln!(
+                "case={case} local={} limit={budget} error={:?} released={}",
+                over_budget.explain().contains("LocalDistinct"),
+                error.code(),
+                tight.used()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_local_after_flush_aborts_unsealed_exchange() -> Result<()> {
+    use brew_common::memory::MemoryControl;
+
+    let (plan, key, single) = input(&KEYS.repeat(2))?;
+    let forced = force_stages(&plan, &single, key, PARTITIONS, NonZeroUsize::new(4))?.unwrap();
+    let metrics = Arc::new(Counters::new(1, 0, "LocalDistinct"));
+    for code in [ErrorCode::Interrupt, ErrorCode::OutOfMemory] {
+        let memory = MemoryControl::new(None, None);
+        {
+            let cancel = Cancel::new();
+            let prepare = |i: usize| {
+                prepare(&plan, &forced, &forced.operators()[i], &memory, &cancel, &metrics)
+            };
+            let partial = prepare(2)?.stream.unwrap();
+            let exchange = prepare(3)?;
+            let writer = exchange.sink.unwrap();
+            let mut producer = writer.local_state();
+            let mut seen = partial.local_state();
+            let mut batch = Chunk::new(vec![Vector::sequence(0, 1, 5)])?;
+            partial.push_state(&mut batch, &mut seen)?;
+            writer.sink_state(&batch, &mut producer)?;
+            assert!(memory.used() > 0);
+            if code == ErrorCode::Interrupt {
+                cancel.cancel();
+            } else {
+                memory.set_limit(Some(memory.used()));
+            }
+            let error = partial.push_state(&mut batch, &mut seen).unwrap_err();
+            assert_eq!(error.code(), code);
+            writer.abort_state(&error);
+            assert_eq!(writer.finalize_state(&Lease::alone()).unwrap_err().code(), code);
+            assert!(exchange.source.unwrap().morsel().is_none());
+        }
+        assert_eq!(memory.used(), 0);
+        eprintln!("producer failure={code:?} peak={} released={}", memory.peak(), memory.used());
+    }
     Ok(())
 }

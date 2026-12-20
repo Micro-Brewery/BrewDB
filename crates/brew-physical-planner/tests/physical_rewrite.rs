@@ -258,8 +258,13 @@ fn recursive_terms_do_not_reuse_outer_ids_or_silently_lose_rewrites() -> Result<
     let original = plan_physical(&plan, plan.root())?;
     assert!(original.execution_topology(false)?.is_none());
     let term = original.input_id(original.root_id(), 1)?;
-    let round = plan_physical(&plan, original.operator(term)?.logical)?;
+    let round = original.subplan(term, &plan)?;
+    assert_eq!(round.nodes().len(), 2);
+    assert_eq!(round.root().node.inputs(), &[0]);
+    assert_eq!(round.root().logical_output(), original.operator(term)?.logical_output());
     assert!(round.operator(term).is_err());
+    assert!(original.subplan(round.root_id(), &plan).is_err());
+    assert!(round.subplan(term, &plan).is_err());
     assert_eq!(
         original.root().node.properties().boundedness,
         brew_physical_planner::Boundedness::Unknown
