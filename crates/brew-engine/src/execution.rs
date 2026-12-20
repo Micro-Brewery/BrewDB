@@ -12,10 +12,11 @@ use brew_logical_planner::bind::Bound;
 use brew_logical_planner::{AggregateExpr, ColumnExpr, NodeRef, Plan};
 use brew_parser::ast::{self, Ast};
 use brew_parser::statement::{SelectStatement, SqlStatement};
+use brew_physical_planner::planner::ReadPurpose;
 use brew_vector::{Chunk, Vector};
 
 use crate::database::Shared;
-use crate::query_context::QueryContext;
+use crate::query_context::{QueryContext, StatementTableResolver};
 use crate::result::QueryResult;
 use crate::state::DatabaseState;
 
@@ -404,20 +405,8 @@ pub(crate) fn run(
     query_context: &QueryContext<'_>,
     under: Under<'_>,
 ) -> Result<QueryResult> {
-    query_context.record_reads(
-        plan,
-        &state.catalog,
-        under.session,
-        brew_physical_planner::planner::ReadPurpose::Query,
-    );
-    run_recorded(
-        sql,
-        plan,
-        &query_context.table_resolver(state),
-        query_context,
-        under,
-        Backend::Vectorized,
-    )
+    let tables = query_context.tables_for_read(state, plan, under.session, ReadPurpose::Query);
+    run_recorded(sql, plan, &tables, query_context, under, Backend::Vectorized)
 }
 
 /// Assemble the selected backend after recording the read. Only an explicit refusal during
@@ -425,7 +414,7 @@ pub(crate) fn run(
 pub(crate) fn run_recorded<'q>(
     sql: &str,
     plan: &'q Plan,
-    tables: &dyn brew_storage::TableResolver<'q>,
+    tables: &StatementTableResolver<'q>,
     query_context: &QueryContext<'_>,
     under: Under<'_>,
     backend: Backend<'_>,
@@ -667,12 +656,12 @@ pub(crate) fn explain_codegen(
 ) -> Result<QueryResult> {
     let mut inner = plan.clone();
     inner.set_root(input);
-    let tables = query_context.table_resolver(state);
-    let driver = brew_physical_planner::scan_driver(&inner, &tables);
-    let text = match compile_plan(&inner, Some(&driver), &query_context.cancel, qc_options) {
-        Ok(compiled) => compiled.explain(),
-        Err(refusal) => format!("refused: {refusal}"),
-    };
+    let text = query_context.with_explain_driver(state, &inner, |driver| {
+        match compile_plan(&inner, Some(driver), &query_context.cancel, qc_options) {
+            Ok(compiled) => compiled.explain(),
+            Err(refusal) => format!("refused: {refusal}"),
+        }
+    });
     explanation("codegen", text, session)
 }
 

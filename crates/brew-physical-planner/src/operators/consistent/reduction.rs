@@ -93,7 +93,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use brew_common::metrics::{Counters, KeySets};
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
 use brew_functions::aggregate::aggregate::Accumulator;
-use brew_logical_planner::Reducer;
+use brew_logical_planner::{LeafSchedule, Reducer};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::Sink;
 use brew_pipeline::{Lease, Morsel, Progress};
@@ -243,9 +243,8 @@ struct Role {
     /// the relation's input: the parent's key, the keys of the children that trail it, the keys of
     /// `down` and the columns of `extremes`, in that order.
     held: Option<Vec<usize>>,
-    /// The keys whose kept sets go to other relations' scans, each with the relations and the
-    /// column of each that is in the same class. See the module documentation.
-    published: Vec<(usize, Vec<(usize, u32)>)>,
+    /// Slots whose keys feed the next scan, in filter publication order.
+    published: Vec<usize>,
 }
 
 /// What every relation of one node shares: the sets, the held rows and the running extremes.
@@ -297,7 +296,12 @@ impl Reduction {
     /// # Errors
     ///
     /// If an extreme's type is one no accumulator can hold.
-    pub(crate) fn new(tree: &Reducer, types: Vec<LogicalType>, memory: &Memory) -> Result<Self> {
+    pub(crate) fn new(
+        tree: &Reducer,
+        schedule: &[LeafSchedule],
+        types: Vec<LogicalType>,
+        memory: &Memory,
+    ) -> Result<Self> {
         let count = tree.leaves.len();
         let mut roles = Vec::with_capacity(count);
         for (at, leaf) in tree.leaves.iter().enumerate() {
@@ -336,34 +340,7 @@ impl Reduction {
                 columns.extend(extremes.iter().map(|&(_, column)| column));
                 columns
             });
-            let published = leaf
-                .keys
-                .iter()
-                .enumerate()
-                .filter_map(|(slot, key)| {
-                    // Only the next relation in the class to be scanned. The scans run in the
-                    // order of the leaves and each waits for the ones that hand it keys, so that
-                    // relation is read against these keys and keeps a subset of them, which it
-                    // hands on in turn. The relations further on would test their rows against
-                    // this set and then against a smaller one, and the ones already scanned
-                    // would be handed keys they never read. A relation that trails this one is
-                    // under it and is read after it all the same.
-                    let readers: Vec<(usize, u32)> = (at + 1..count)
-                        .filter(|&other| {
-                            !below(tree, other, at)
-                                || tree.leaves[other]
-                                    .parent
-                                    .is_some_and(|edge| edge.leaf as usize == at)
-                        })
-                        .find_map(|other| {
-                            let column = tree.key(u32::try_from(other).ok()?, key.class)?;
-                            Some((other, column))
-                        })
-                        .into_iter()
-                        .collect();
-                    (!readers.is_empty()).then_some((slot, readers))
-                })
-                .collect();
+            let published = schedule[at].published.iter().map(|&(slot, _, _)| slot).collect();
             roles.push(Role { keys, children, trailing, parent, down, extremes, held, published });
         }
         // Backwards through the stored order, which puts parents before children, with each
@@ -407,12 +384,6 @@ impl Reduction {
         })
     }
 
-    /// The relations whose scans the keys of relation `at` go to, each with the column of that
-    /// relation they are about, in the order [`ConsistentSink::new`] wants its edges in.
-    pub(crate) fn readers(&self, at: usize) -> impl Iterator<Item = (usize, u32)> + '_ {
-        self.roles[at].published.iter().flat_map(|(_, readers)| readers.iter().copied())
-    }
-
     /// What the roots have folded in so far, which is where the second sweep starts from.
     /// Counts a finished key set, and the keys of it the bitmap did not take.
     fn tally(&self, keys: &Keys) {
@@ -433,7 +404,7 @@ pub(crate) struct ConsistentSink<'a> {
     shared: Arc<Reduction>,
     at: usize,
     /// Where the keys this relation kept go for other scans, one edge per reader in the order of
-    /// [`Reduction::readers`].
+    /// [`LeafSchedule::published`].
     feeds: Vec<Arc<Sideways<'a>>>,
     /// Per extreme, the table and column it is read from when it is read late, for the second
     /// sweep when this relation is the last to finish.
@@ -601,7 +572,7 @@ impl Sink for ConsistentSink<'_> {
         if let Some(parent) = role.parent {
             local.up.insert_rows(&local.values[parent], &kept);
         }
-        for (slot, &(key, _)) in role.published.iter().enumerate() {
+        for (slot, &key) in role.published.iter().enumerate() {
             if Some(key) == role.parent {
                 continue;
             }
@@ -663,21 +634,16 @@ impl Sink for ConsistentSink<'_> {
         if role.parent.is_some() {
             shared.tally(&up);
         }
-        for (&(key, _), keys) in role.published.iter().zip(&published) {
-            if Some(key) != role.parent {
+        for ((&key, keys), feed) in role.published.iter().zip(&published).zip(&self.feeds) {
+            let keys = if Some(key) == role.parent {
+                &up
+            } else {
                 shared.tally(keys);
-            }
-        }
-        let mut feeds = self.feeds.iter();
-        for ((key, readers), keys) in role.published.iter().zip(&published) {
-            let keys = if Some(*key) == role.parent { &up } else { keys };
-            for _ in readers {
-                let Some(feed) = feeds.next() else { break };
-                // A key outside the bitmap would be one the scan's bitmap turns away, so a set with
-                // any is not handed over and the sink alone tests it.
-                if feed.binding().is_some() && keys.spread.is_empty() {
-                    feed.found(Found::kept(keys.words.clone(), feed.exact()));
-                }
+                keys
+            };
+            // Values outside the bitmap must be checked by the sink alone.
+            if feed.binding().is_some() && keys.spread.is_empty() {
+                feed.found(Found::kept(keys.words.clone(), feed.exact()));
             }
         }
         let _ = shared.up[self.at].set(up);
@@ -702,18 +668,6 @@ impl Sink for ConsistentSink<'_> {
     fn finalize_degree(&self, ceiling: usize) -> usize {
         if self.last() { ceiling } else { 1 }
     }
-}
-
-/// Whether relation `leaf` is `ancestor` or somewhere under it.
-fn below(tree: &Reducer, leaf: usize, ancestor: usize) -> bool {
-    let mut at = Some(leaf);
-    while let Some(here) = at {
-        if here == ancestor {
-            return true;
-        }
-        at = tree.leaves[here].parent.map(|edge| edge.leaf as usize);
-    }
-    false
 }
 
 /// Reads one column of join keys as `i64`, and says whether any of them is null.

@@ -1,6 +1,6 @@
 //! One physical operator's validation and replacement scope.
 
-use crate::{InputBindings, Operator};
+use crate::{InputBindings, Operator, PhysicalOperator};
 use brew_common::{Error, LogicalType, Result};
 use brew_expr::{BoundSchema, ExprAccess, ExprRef};
 use brew_logical_planner::NodeRef;
@@ -48,6 +48,13 @@ pub trait ExpressionBinder {
     ) -> Result<()>;
 }
 
+#[derive(Debug)]
+struct Rewrite<'a> {
+    original: &'a dyn PhysicalOperator,
+    inputs: &'a [usize],
+    changed: bool,
+}
+
 /// A node's validation scope, limited to already constructed predecessors.
 pub struct OperatorContext<'a> {
     /// Original logical identity for diagnostics.
@@ -55,7 +62,7 @@ pub struct OperatorContext<'a> {
     /// Binding service backed by the original expression owner.
     pub expressions: &'a dyn ExpressionBinder,
     predecessors: &'a [Operator],
-    rewrite: Option<(&'a [usize], bool)>,
+    rewrite: Option<Rewrite<'a>>,
 }
 
 impl<'a> OperatorContext<'a> {
@@ -69,21 +76,31 @@ impl<'a> OperatorContext<'a> {
         Self { logical, expressions, predecessors, rewrite: None }
     }
 
-    pub(crate) fn for_rewrite(mut self, inputs: &'a [usize], changed: bool) -> Self {
-        self.rewrite = Some((inputs, changed));
+    pub(crate) fn for_rewrite(
+        mut self,
+        original: &'a dyn PhysicalOperator,
+        inputs: &'a [usize],
+        changed: bool,
+    ) -> Self {
+        self.rewrite = Some(Rewrite { original, inputs, changed });
         self
+    }
+
+    /// Previous consumer, when checking a rewrite against an implicit input guarantee.
+    pub(crate) fn original(&self) -> Option<&dyn PhysicalOperator> {
+        self.rewrite.as_ref().map(|rewrite| rewrite.original)
     }
 
     /// Whether a rewrite replaced an input or changed roots or layout below it.
     /// Operators use this to discard proofs tied to the original input.
     #[must_use]
     pub fn inputs_changed(&self, inputs: &[usize]) -> bool {
-        self.rewrite.is_some_and(|(expected, changed)| changed || expected != inputs)
+        self.rewrite.as_ref().is_some_and(|rewrite| rewrite.changed || rewrite.inputs != inputs)
     }
 
     /// Outside a rebuild even a position change must invalidate cached proofs.
     pub(crate) fn replaced_input(&self, previous: usize, input: usize) -> bool {
-        self.rewrite.map_or(previous != input, |_| self.inputs_changed(&[input]))
+        self.rewrite.as_ref().map_or(previous != input, |_| self.inputs_changed(&[input]))
     }
 
     /// Resolve a preceding physical input.

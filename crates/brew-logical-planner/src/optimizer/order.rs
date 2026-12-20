@@ -106,7 +106,7 @@ use crate::optimizer::walk;
 pub struct JoinOrder;
 
 impl Pass for JoinOrder {
-    /// DuckDB's name for the same job, which is one of the forty four `duckdb_optimizers()` lists.
+    /// DuckDB lists this name in `duckdb_optimizers()`.
     fn name(&self) -> &'static str {
         "join_order"
     }

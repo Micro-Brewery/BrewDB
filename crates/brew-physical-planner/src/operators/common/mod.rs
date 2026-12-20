@@ -12,6 +12,7 @@ pub(crate) mod parallel;
 pub(crate) mod partition;
 pub(crate) mod reserved_vec;
 pub(crate) mod rows;
+pub(crate) mod spill_file;
 pub(crate) mod ties;
 use crate::OperatorStates;
 use brew_expr::BoundSchema;

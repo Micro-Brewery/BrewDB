@@ -54,7 +54,9 @@ impl PhysicalOperator for Insert {
         &self.output
     }
     fn properties(&self) -> Properties {
-        Properties { boundedness: crate::Boundedness::Finite }
+        // Even a single affected-row count waits for the input to finish.
+        // This terminal descriptor carries no proof about that input.
+        Properties { boundedness: crate::Boundedness::Unknown }
     }
     fn expressions(&self) -> &[ExprRef] {
         &[]

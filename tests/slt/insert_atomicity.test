@@ -59,3 +59,55 @@ SELECT id, amount FROM ledger WHERE id IN (3, 4, 19999, 20000) ORDER BY id;
 4	4
 19999	19999
 20000	20000
+
+# A late element conversion must also discard the earlier vectors on an unkeyed table.
+statement ok
+CREATE TABLE batches (xs TINYINT[]);
+
+statement ok
+INSERT INTO batches VALUES ([7]);
+
+statement error
+INSERT INTO batches SELECT [(CASE WHEN i = 20000 THEN 300 ELSE 2 END)::TINYINT] FROM range(20001) r(i);
+----
+out of range for the destination type INT8
+
+query I
+SELECT xs[1] FROM batches;
+----
+7
+
+# A failed text-key batch must leave both the rows and the lookup index usable.
+statement ok
+CREATE TABLE labels (label VARCHAR PRIMARY KEY, payload VARCHAR);
+
+statement ok
+INSERT INTO labels VALUES ('seed', 'original');
+
+query T
+SELECT payload FROM labels WHERE label = 'seed';
+----
+original
+
+statement error
+INSERT INTO labels SELECT CASE WHEN i = 9000 THEN 'seed' ELSE 'key' || i::VARCHAR END, 'new' FROM range(9001) r(i);
+----
+Duplicate key "label: seed" violates primary key constraint
+
+query TT
+SELECT label, payload FROM labels;
+----
+seed	original
+
+statement ok
+INSERT INTO labels SELECT 'key' || i::VARCHAR, 'new' FROM range(9001) r(i);
+
+query IITT
+SELECT count(*), count(DISTINCT label), min(payload), max(payload) FROM labels;
+----
+9002	9002	new	original
+
+query T
+SELECT payload FROM labels WHERE label = 'key9000';
+----
+new

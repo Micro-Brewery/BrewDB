@@ -79,6 +79,7 @@ impl PhysicalOperator for Window {
             ctx.input(0)?,
             &self,
             resources.memory,
+            resources.cancel,
             ctx.session.semantics().frame_offsets(),
         )?;
         Ok(crate::OperatorStates::breaker(

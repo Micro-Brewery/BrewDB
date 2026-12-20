@@ -254,7 +254,16 @@ impl PhysicalOperator for TableScan {
     }
 
     fn properties(&self) -> Properties {
-        Properties { boundedness: Boundedness::Finite }
+        let boundedness = match &self.source {
+            // Series schedules a fixed range and metadata is materialized before scanning.
+            TableScanSource::Series(_) | TableScanSource::Metadata(_) => Boundedness::Finite,
+            // Catalog resolution is per execution. Neither storage nor a scanner
+            // guarantees eventual exhaustion, even with a pushed limit or known morsel count.
+            TableScanSource::Catalog { .. }
+            | TableScanSource::Bound { .. }
+            | TableScanSource::Scanner(_) => Boundedness::Unknown,
+        };
+        Properties { boundedness }
     }
 
     fn expressions(&self) -> &[ExprRef] {
@@ -366,8 +375,10 @@ impl PhysicalOperator for TableScan {
         match (&mut scan.predicate, roots) {
             (None, []) => {}
             (Some(predicate), [expr]) => {
-                if *expr != predicate.predicate {
-                    // Bounds, LIKE needles and complete-predicate proofs refer to the old root.
+                if *expr != predicate.predicate
+                    || context.expressions.validate(roots, &scan.output, &predicate.inputs).is_err()
+                {
+                    // Bounds and proofs refer to both the old root and its input slots.
                     if let TableScanSource::Catalog { request: Some(request), .. } =
                         &mut scan.source
                     {
@@ -375,8 +386,8 @@ impl PhysicalOperator for TableScan {
                     }
                     predicate.bounds = Default::default();
                     predicate.predicate = *expr;
+                    predicate.inputs = context.expressions.bind(roots, &scan.output)?;
                 }
-                predicate.inputs = context.expressions.bind(roots, &scan.output)?;
             }
             _ => return Err(Error::internal("physical scan predicate rewrite changed its arity")),
         }

@@ -22,6 +22,7 @@ use brew_logical_planner::{
     bind::{Checks, Parameters, bind_checks, bind_insert_batches},
 };
 use brew_physical_planner::InsertGlobalState;
+use brew_physical_planner::planner::ReadPurpose;
 use brew_storage::{
     KeySpec,
     engine::{
@@ -342,15 +343,9 @@ impl InsertOperation<'_> {
         let memory = shared.budget().memory;
         let (global, pending) = self.prepare(&insert.target, conflict.is_some(), capture)?;
         let state: &DatabaseState = self.state;
-        query_context.record_reads(
-            plan,
-            &state.catalog,
-            session,
-            brew_physical_planner::planner::ReadPurpose::Query,
-        );
+        let tables = query_context.tables_for_read(state, plan, session, ReadPurpose::Query);
         let execution = query_context.execution(shared.budget(), session);
         let mut metrics = query_context.document(self.sql);
-        let tables = query_context.table_resolver(state);
         let host = brew_physical_planner::scan_driver(plan, &tables).with_physical_plan(&physical);
         let compiled = if shared.config_snapshot().engine == COMPILED_ENGINE {
             match brew_exec_compiled::compile_insert(

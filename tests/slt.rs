@@ -61,8 +61,8 @@ fn every_file_in_the_committed_corpus_passes_body() {
     assert_eq!(summary.skipped.total(), 0, "nothing here should need a directive we do not have");
     // A corpus that silently stopped being read would pass every assertion above it, so the count
     // is pinned. Raise it when a file is added, which is the point at which somebody is looking.
-    assert_eq!(summary.files, 65, "the corpus gained or lost a file");
-    assert_eq!(summary.passed, 1528, "the corpus gained or lost a record");
+    assert_eq!(summary.files, 68, "the corpus gained or lost a file");
+    assert_eq!(summary.passed, 1730, "the corpus gained or lost a record");
 }
 
 /// The same corpus with every optimizer pass turned off, which has to answer the same.
@@ -201,7 +201,7 @@ fn the_shell_matches_the_library_on_single_connection_records_body() {
                 Skipped::Changes {
                     what: "a record on connection con1".to_owned(),
                     gap: Gap::Harness,
-                    records: 53,
+                    records: 64,
                 }
             )
         ]
@@ -296,6 +296,18 @@ fn the_four_shards_of_a_corpus_add_up_to_the_corpus() {
     assert_eq!(merged.skips, whole.skips);
     assert_eq!(merged.failures.len(), whole.failures.len());
     assert_eq!(merged.kinds, whole.kinds);
+}
+
+#[test]
+fn duckdb_reproduces_the_engine_fixture() {
+    let shell = Shell::duckdb().expect("cargo xtask conform requires the pinned DuckDB CLI");
+    let mut session = Session::new(shell).on_a_file();
+    let summary = run_path(&mut session, Path::new("slt/engine.test"), false)
+        .expect("run the engine fixture on DuckDB");
+    assert!(summary.failures.is_empty(), "{:?}", summary.failures);
+    assert!(summary.skipped_files.is_empty(), "{:?}", summary.skipped_files);
+    assert_eq!(summary.skipped.total(), 0);
+    assert_eq!(summary.passed, 31);
 }
 
 #[test]

@@ -1,6 +1,9 @@
-//! Fixed-width radix ownership for grouped `COUNT(DISTINCT BIGINT)` with a TopN parent.
+//! Radix ownership for grouped `COUNT(DISTINCT BIGINT)`.
 //!
-//! The group key here is four bytes wide whatever the query said it was. A signed integer column
+//! Without TopN, [`WideExchange`] partitions by a 64-bit group code and counts distinct
+//! values inside each group partition. The TopN path below partitions first by pair.
+//!
+//! The TopN group key is four bytes wide whatever the query said it was. A signed integer column
 //! already fits, and a string column fits when it arrives with a stable dictionary, because then
 //! the code and the string it stands for pick out the same groups and the code is what this can put
 //! in a record. That is the whole of why `GROUP BY SearchPhrase` reaches this at all: the dictionary
@@ -469,9 +472,7 @@ impl Exchange {
             Shape::Alone(_) => nulls_of(keys[0].vector),
             Shape::Many(_) => None,
         };
-        if local.partitions.is_empty() {
-            local.partitions = Run::partitions(&local.memory, &mut local.scratch)?;
-        }
+        let pairs = Run::partitions(&mut local.partitions, &local.memory, &mut local.scratch)?;
         let mut repeat = Repeat::default();
         if !nulled {
             match group_nulls {
@@ -479,7 +480,7 @@ impl Exchange {
                     for (row, &user) in held_user.iter().enumerate() {
                         let group = reader.at(row);
                         if repeat.fresh(group, true, user) {
-                            scatter(&mut local.partitions, group, true, user)?;
+                            scatter(pairs, group, true, user)?;
                         }
                     }
                 }
@@ -488,7 +489,7 @@ impl Exchange {
                         let valid = !nulls.is_null_at(row);
                         let group = if valid { reader.at(row) } else { 0 };
                         if repeat.fresh(group, valid, user) {
-                            scatter(&mut local.partitions, group, valid, user)?;
+                            scatter(pairs, group, valid, user)?;
                         }
                     }
                 }
@@ -506,10 +507,10 @@ impl Exchange {
                 let valid = group_nulls.is_none_or(|nulls| !nulls.is_null_at(row));
                 let group = if valid { reader.at(row) } else { 0 };
                 if user.is_null_at(row) {
-                    let at = pairs::split_of(pairs::group_hash(group, valid), PARTITIONS);
+                    let at = pairs::group_partition(pairs::group_hash(group, valid));
                     local.null_arguments[at].record(group, valid)?;
                 } else if repeat.fresh(group, valid, held) {
-                    scatter(&mut local.partitions, group, valid, held)?;
+                    scatter(pairs, group, valid, held)?;
                 }
             }
         }
@@ -611,11 +612,12 @@ impl Exchange {
         // probe into a table of groups usually does not. That is what makes the second half of
         // [`pairs::finish_degree`] matter here, since a pass that is waiting on memory is the one a
         // thread past the machine's memory level parallelism does nothing for.
-        let degree = pairs::finish_degree(partitions.records(), PARTITIONS.min(threads.degree()));
+        let tasks = pairs::PairTasks::new(partitions, threads);
+        let degree = tasks.degree;
         // A single worker needs only one group split. Otherwise retain the
         // full spread of the pair pass so skewed groups can be counted in parallel.
-        let splits = if degree > 1 { pairs::used(partitions.records(), degree) } else { 1 };
-        let counted = pairs::deduplicate(partitions, threads, degree, splits, memory)?;
+        let splits = if degree > 1 { tasks.count } else { 1 };
+        let counted = tasks.deduplicate(threads, splits, memory)?;
         let pieces = counting_pieces(&sizes_of(&counted, splits), counted.len(), degree);
         let tallied = in_parallel(threads, pieces.len(), degree, "counted the groups of", |at| {
             let piece = &pieces[at];
@@ -716,7 +718,7 @@ struct Output {
 /// an index into them rather than a key, so the whole cost of growing is bounded by the group count
 /// and the group count is what was too small to be worth the big table in the first place.
 fn count_groups(
-    counted: &[Counted],
+    counted: &[Option<Counted>],
     piece: &Piece,
     null_arguments: &[NullArguments],
     shape: &Shape,
@@ -728,6 +730,7 @@ fn count_groups(
     let reserving = stage::Timing::start(Stage::Reserve);
     let input = parts
         .iter()
+        .flatten()
         .map(|part| part.splits[split].len() + part.tallied[split].len())
         .sum::<usize>();
     let input = input.saturating_add(null_arguments.iter().map(NullArguments::len).sum());
@@ -735,7 +738,8 @@ fn count_groups(
     reserving.stop(0);
 
     let timing = stage::Timing::start(Stage::Count);
-    for part in parts {
+    let mut nulls = 0_i64;
+    for part in parts.iter().flatten() {
         for pair in &part.splits[split] {
             table.add(*pair, 1)?;
         }
@@ -743,13 +747,13 @@ fn count_groups(
         for (pair, by) in &part.tallied[split] {
             table.add(*pair, i64::from(*by))?;
         }
-    }
-    // Every null group pair went to its split as a count. See [`Counted::nulls`].
-    if parts.first().is_some_and(|part| pairs::null_split(part.splits.len()) == split) {
-        let nulls = parts.iter().map(|part| i64::from(part.nulls)).sum::<i64>();
-        if nulls > 0 {
-            table.add_null(nulls)?;
+        // Preserve the NULL group even if the first task in this piece was empty.
+        if part.nulls > 0 && pairs::null_split(part.splits.len()) == split {
+            nulls += i64::from(part.nulls);
         }
+    }
+    if nulls > 0 {
+        table.add_null(nulls)?;
     }
     for run in null_arguments {
         for group in &run.groups {
@@ -763,7 +767,9 @@ fn count_groups(
     drop(table.working);
     timing.stop(0);
 
-    if !piece.whole {
+    // Only a piece covering every pair partition can select final rows.
+    // The last piece also owns the NULL arguments, even when it is partial.
+    if parts.len() != counted.len() {
         // Move the reservation with the vectors. Only the buckets were temporary.
         return Ok(Tallied::Part(Partial {
             split,
@@ -958,14 +964,12 @@ struct Partial {
 struct Piece {
     split: usize,
     parts: std::ops::Range<usize>,
-    /// Whether this piece has the whole split and so can take its own top rows.
-    whole: bool,
 }
 
 /// How many pairs each split was handed, which is what decides how the counting pass is cut up.
-fn sizes_of(counted: &[Counted], splits: usize) -> Vec<usize> {
+fn sizes_of(counted: &[Option<Counted>], splits: usize) -> Vec<usize> {
     let mut sizes = vec![0_usize; splits];
-    for part in counted {
+    for part in counted.iter().flatten() {
         for (split, held) in part.splits.iter().enumerate().take(splits) {
             sizes[split] += held.len() + part.tallied[split].len();
         }
@@ -996,16 +1000,12 @@ fn counting_pieces(sizes: &[usize], parts: usize, degree: usize) -> Vec<Piece> {
     let fair = total.div_ceil(degree.max(1)).max(1);
     let mut pieces = Vec::with_capacity(sizes.len());
     for (split, &size) in sizes.iter().enumerate() {
-        let ways = if size > fair { size.div_ceil(fair).min(parts) } else { 1 };
-        if ways < 2 {
-            pieces.push(Piece { split, parts: 0..parts, whole: true });
-            continue;
-        }
+        let ways = size.div_ceil(fair).min(parts).max(1);
         let per = parts.div_ceil(ways);
         let mut from = 0;
         while from < parts {
             let to = (from + per).min(parts);
-            pieces.push(Piece { split, parts: from..to, whole: false });
+            pieces.push(Piece { split, parts: from..to });
             from = to;
         }
     }
@@ -1161,112 +1161,137 @@ impl WideComposite {
         Some(Self { columns, lows, spans, strides, total_span: total as u64 })
     }
 
-    fn emit_chunk(&self, groups: &[(u64, i64)]) -> Result<Chunk> {
+    fn emit_chunk(&self, groups: &[(u64, i64)], held: &mut Reservation) -> Result<Chunk> {
         let rows = groups.len();
-        let mut cols = Vec::with_capacity(self.columns.len() + 1);
+        let mut cols = buffer::with_capacity(self.columns.len() + 1, held)?;
         for (at, column) in self.columns.iter().enumerate() {
             let stride = self.strides[at];
             let span = self.spans[at];
             let low = self.lows[at];
-            let mut any_null = false;
-            match column {
+            let start = held.bytes();
+            let mut valid = buffer::with_capacity(rows, held)?;
+            // Decode straight into the final width. Zero denotes a NULL in
+            // this column, including for a dictionary with a valid code 0.
+            let values = groups.iter().map(|&(code, _)| {
+                let here = (code / stride) % span;
+                valid.push(here != 0);
+                if here == 0 { 0 } else { (here - 1) as i64 + low }
+            });
+            let mut vector = match column {
                 Column::Dictionary(dict) => {
-                    let mut codes = Vec::with_capacity(rows);
-                    let mut valid = Vec::with_capacity(rows);
-                    for &(code, _) in groups {
-                        let here = (code / stride) % span;
-                        if here == 0 {
-                            any_null = true;
-                            codes.push(0u32);
-                            valid.push(false);
-                        } else {
-                            codes.push((here - 1) as u32);
-                            valid.push(true);
-                        }
-                    }
-                    let mut vec = Vector::stable_dictionary(codes, Arc::clone(dict))?;
-                    if any_null {
-                        vec = vec.with_validity(Validity::from_run(&valid));
-                    }
-                    cols.push(vec);
+                    let mut codes = buffer::with_capacity(rows, held)?;
+                    codes.extend(values.map(|v| v as u32));
+                    Vector::stable_dictionary(codes, Arc::clone(dict))?
                 }
                 Column::Signed(kind) => {
-                    let mut valid = Vec::with_capacity(rows);
-                    let mut vals = Vec::with_capacity(rows);
-                    for &(code, _) in groups {
-                        let here = (code / stride) % span;
-                        if here == 0 {
-                            any_null = true;
-                            vals.push(0i64);
-                            valid.push(false);
-                        } else {
-                            let v = (here - 1) as i128 + i128::from(low);
-                            vals.push(v as i64);
-                            valid.push(true);
-                        }
-                    }
                     let data = match kind {
                         LogicalType::TinyInt => {
-                            Data::Int8(vals.iter().map(|&v| v as i8).collect::<Vec<_>>().into())
+                            let mut vals = buffer::with_capacity(rows, held)?;
+                            vals.extend(values.map(|v| v as i8));
+                            Data::Int8(vals.into())
                         }
                         LogicalType::SmallInt => {
-                            Data::Int16(vals.iter().map(|&v| v as i16).collect::<Vec<_>>().into())
+                            let mut vals = buffer::with_capacity(rows, held)?;
+                            vals.extend(values.map(|v| v as i16));
+                            Data::Int16(vals.into())
                         }
                         LogicalType::Integer => {
-                            Data::Int32(vals.iter().map(|&v| v as i32).collect::<Vec<_>>().into())
+                            let mut vals = buffer::with_capacity(rows, held)?;
+                            vals.extend(values.map(|v| v as i32));
+                            Data::Int32(vals.into())
                         }
-                        _ => Data::Int64(vals.into()),
+                        _ => return Err(Error::internal("unsupported wide distinct key type")),
                     };
-                    let mut vec = Vector::flat(kind.clone(), data)?;
-                    if any_null {
-                        vec = vec.with_validity(Validity::from_run(&valid));
-                    }
-                    cols.push(vec);
+                    Vector::flat(kind.clone(), data)?
                 }
+            };
+            if valid.contains(&false) {
+                held.grow(width(rows.div_ceil(64) * size_of::<u64>()))?;
+                vector = vector.with_validity(Validity::from_run(&valid));
             }
+            drop(valid);
+            // Release staging and normalized masks, and include the same
+            // share of a stable dictionary as the finished chunk.
+            let reserved = held.bytes() - start;
+            let payload = width(vector.footprint() - size_of::<Vector>());
+            if reserved > payload {
+                held.shrink(reserved - payload);
+            } else if reserved < payload {
+                held.grow(payload - reserved)?;
+            }
+            cols.push(vector);
         }
-        let counts = Vector::flat(
-            LogicalType::BigInt,
-            Data::Int64(groups.iter().map(|&(_, c)| c).collect::<Vec<_>>().into()),
-        )?;
-        cols.push(counts);
+        let mut counts = buffer::with_capacity(rows, held)?;
+        counts.extend(groups.iter().map(|&(_, count)| count));
+        cols.push(Vector::flat(LogicalType::BigInt, Data::Int64(counts.into()))?);
         Chunk::with_rows(cols, rows)
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct WideRun {
     pairs: Vec<(u64, i64)>,
     null_groups: Vec<u64>,
+    held: Reservation,
 }
 
 impl WideRun {
-    fn is_empty(&self) -> bool {
-        self.pairs.is_empty() && self.null_groups.is_empty()
+    fn pair_bytes(capacity: usize) -> Result<u64> {
+        capacity
+            .checked_mul(size_of::<(u64, i64)>())
+            .map(|bytes| bytes as u64)
+            .ok_or_else(|| Error::out_of_memory("wide distinct run too large"))
     }
 
-    fn footprint(&self) -> usize {
-        self.pairs.capacity() * size_of::<(u64, i64)>()
-            + self.null_groups.capacity() * size_of::<u64>()
+    fn with_capacity(capacity: usize, batch: &mut Reservation) -> Result<Self> {
+        let requested = Self::pair_bytes(capacity)?;
+        let mut held = batch.split(requested)?;
+        let mut pairs = Vec::new();
+        pairs
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::out_of_memory("could not allocate wide distinct run"))?;
+        let extra = buffer::bytes(&pairs) - requested;
+        if extra != 0 {
+            held.grow(extra)?;
+        }
+        Ok(Self { pairs, null_groups: Vec::new(), held })
+    }
+
+    fn len(&self) -> usize {
+        self.pairs.len() + self.null_groups.len()
+    }
+
+    // Keep the fallible allocation and budget update off the common scatter path.
+    #[inline]
+    fn push_pair(&mut self, group: u64, user: i64) -> Result<()> {
+        if self.pairs.len() == self.pairs.capacity() {
+            return buffer::push(&mut self.pairs, (group, user), &mut self.held);
+        }
+        self.pairs.push((group, user));
+        Ok(())
+    }
+
+    fn push_null(&mut self, group: u64) -> Result<()> {
+        buffer::push(&mut self.null_groups, group, &mut self.held)
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct WideLocal {
-    used: bool,
     partitions: Vec<WideRun>,
-    memory: Reservation,
+    memory: Memory,
     blocks: Vec<SignedBlock>,
     user: SignedBlock,
     codes: Vec<u64>,
+    scratch: Reservation,
 }
 
 impl WideLocal {
     pub(crate) fn new(memory: &Memory) -> Self {
         Self {
-            used: false,
-            partitions: (0..PARTITIONS).map(|_| WideRun::default()).collect(),
-            memory: memory.reservation(),
+            partitions: Vec::new(),
+            memory: memory.clone(),
+            scratch: memory.reservation(),
             blocks: Vec::new(),
             user: SignedBlock::default(),
             codes: Vec::new(),
@@ -1274,24 +1299,19 @@ impl WideLocal {
     }
 
     pub(crate) fn used(&self) -> bool {
-        self.used
+        !self.partitions.is_empty()
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct WideExchange {
     composite: WideComposite,
-    partitions: Vec<Mutex<Vec<WideRun>>>,
-    held: Mutex<Vec<Reservation>>,
+    partitions: PartitionedRuns<WideRun>,
 }
 
 impl WideExchange {
-    fn new(composite: WideComposite) -> Self {
-        Self {
-            composite,
-            partitions: (0..PARTITIONS).map(|_| Mutex::new(Vec::new())).collect(),
-            held: Mutex::new(Vec::new()),
-        }
+    fn new(composite: WideComposite, memory: &Memory) -> Self {
+        Self { composite, partitions: PartitionedRuns::new(PARTITIONS, WideRun::len, memory) }
     }
 
     pub(crate) fn buffer(
@@ -1310,42 +1330,38 @@ impl WideExchange {
             ));
         }
         validate_input(keys, user, rows)?;
-        let state = slot.get_or_init(|| WideComposite::plan(keys).map(Self::new));
+        let state = slot.get_or_init(|| {
+            WideComposite::plan(keys).map(|composite| Self::new(composite, &local.memory))
+        });
         let Some(state) = state else { return Ok(false) };
-        let mut blocks = std::mem::take(&mut local.blocks);
-        let mut user_block = std::mem::take(&mut local.user);
-        let mut codes = std::mem::take(&mut local.codes);
-        let outcome =
-            state.scatter_chunk(keys, user, rows, &mut blocks, &mut user_block, &mut codes, local);
-        local.blocks = blocks;
-        local.user = user_block;
-        local.codes = codes;
-        outcome?;
+        state
+            .scatter_chunk(keys, user, rows, local)
+            .map_err(|error| state.partitions.abort(error))?;
         Ok(true)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn scatter_chunk(
         &self,
         keys: &[Key<'_>],
         user: &Vector,
         rows: usize,
-        blocks: &mut Vec<SignedBlock>,
-        user_block: &mut SignedBlock,
-        codes: &mut Vec<u64>,
         local: &mut WideLocal,
     ) -> Result<()> {
+        let WideLocal { memory, partitions, blocks, user: user_block, codes, scratch } = local;
         if keys.len() != self.composite.columns.len() {
             return Err(Error::internal("wide distinct exchange received wrong key width"));
         }
-        user_block.read(rows, user)?;
+        user_block.read_reserved(rows, user, scratch)?;
         let user_nulled = user_block.nulled();
         let user_vals = user_block.cut(rows)?;
 
-        blocks.resize_with(keys.len(), SignedBlock::default);
+        if blocks.is_empty() {
+            *blocks = buffer::with_capacity(keys.len(), scratch)?;
+            blocks.resize_with(keys.len(), SignedBlock::default);
+        }
         for ((key, col), block) in keys.iter().zip(&self.composite.columns).zip(blocks.iter_mut()) {
             if matches!(col, Column::Signed(_)) {
-                block.read(rows, key.vector)?;
+                block.read_reserved(rows, key.vector, scratch)?;
             }
         }
         let mut readers = Vec::with_capacity(keys.len());
@@ -1354,6 +1370,9 @@ impl WideExchange {
         }
 
         codes.clear();
+        if codes.capacity() < rows {
+            buffer::set_capacity(codes, rows, scratch)?;
+        }
         codes.resize(rows, 0);
         for (at, (reader, key)) in readers.iter().zip(keys).enumerate() {
             let low = i128::from(self.composite.lows[at]);
@@ -1390,45 +1409,75 @@ impl WideExchange {
             }
         }
 
-        let before: usize = local.partitions.iter().map(WideRun::footprint).sum();
+        // The local array and decode buffers die at combine. Each nonempty
+        // run carries both payloads and their charge through the last read.
         let dense_width = self.dense_part_width();
+        let shift = u64::BITS - PARTITIONS.ilog2();
+        let partition = |g| (spread(mix(0, g)) >> shift) as usize;
+        if partitions.is_empty() {
+            *partitions = buffer::with_capacity(PARTITIONS, scratch)?;
+            if dense_width.is_none() && !user_nulled && rows > 4 {
+                // Skip intermediate doublings without paying for empty partitions.
+                // Reserve once per worker, then give each run its own charge.
+                let mut capacities = [0usize; PARTITIONS];
+                for &g in codes.iter() {
+                    capacities[partition(g)] += 1;
+                }
+                let mut bytes = 0u64;
+                for count in &mut capacities {
+                    if *count != 0 {
+                        *count = count.next_power_of_two().max(4);
+                        bytes = bytes
+                            .checked_add(WideRun::pair_bytes(*count)?)
+                            .ok_or_else(|| Error::out_of_memory("wide distinct batch too large"))?;
+                    }
+                }
+                let mut batch = memory.reserve(bytes)?;
+                for capacity in capacities {
+                    // Only a complete directory may mark the local as used.
+                    let run = WideRun::with_capacity(capacity, &mut batch)
+                        .inspect_err(|_| partitions.clear())?;
+                    partitions.push(run);
+                }
+            } else {
+                partitions.resize_with(PARTITIONS, || WideRun {
+                    pairs: Vec::new(),
+                    null_groups: Vec::new(),
+                    held: memory.reservation(),
+                });
+            }
+        }
         if let Some(part_w) = dense_width {
             if !user_nulled {
                 for (&g, &u) in codes.iter().zip(user_vals) {
                     let p = ((g / part_w) as usize).min(PARTITIONS - 1);
-                    local.partitions[p].pairs.push((g, u));
+                    partitions[p].push_pair(g, u)?;
                 }
             } else {
                 for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
                     let p = ((g / part_w) as usize).min(PARTITIONS - 1);
                     if user.is_null_at(row) {
-                        local.partitions[p].null_groups.push(g);
+                        partitions[p].push_null(g)?;
                     } else {
-                        local.partitions[p].pairs.push((g, u));
+                        partitions[p].push_pair(g, u)?;
                     }
                 }
             }
+        } else if !user_nulled {
+            for (&g, &u) in codes.iter().zip(user_vals) {
+                let p = partition(g);
+                partitions[p].push_pair(g, u)?;
+            }
         } else {
-            let shift = u64::BITS - PARTITIONS.ilog2();
-            if !user_nulled {
-                for (&g, &u) in codes.iter().zip(user_vals) {
-                    let p = (spread(mix(0, g)) >> shift) as usize;
-                    local.partitions[p].pairs.push((g, u));
-                }
-            } else {
-                for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
-                    let p = (spread(mix(0, g)) >> shift) as usize;
-                    if user.is_null_at(row) {
-                        local.partitions[p].null_groups.push(g);
-                    } else {
-                        local.partitions[p].pairs.push((g, u));
-                    }
+            for (row, (&g, &u)) in codes.iter().zip(user_vals).enumerate() {
+                let p = partition(g);
+                if user.is_null_at(row) {
+                    partitions[p].push_null(g)?;
+                } else {
+                    partitions[p].push_pair(g, u)?;
                 }
             }
         }
-        let after: usize = local.partitions.iter().map(WideRun::footprint).sum();
-        local.memory.grow(width(after.saturating_sub(before)))?;
-        local.used = true;
         Ok(())
     }
 
@@ -1444,40 +1493,44 @@ impl WideExchange {
         }
     }
 
-    pub(crate) fn combine(&self, mut local: WideLocal) -> Result<()> {
-        for (at, run) in local.partitions.iter_mut().enumerate() {
-            if !run.is_empty() {
-                let run = std::mem::take(run);
-                self.partitions[at].lock().map_err(poisoned)?.push(run);
-            }
-        }
-        self.held.lock().map_err(poisoned)?.push(local.memory);
-        Ok(())
+    pub(super) fn abort(&self, error: &Error) {
+        self.partitions.abort(error.clone());
     }
 
-    pub(crate) fn finish(&self, threads: &Lease<'_>, memory: &Memory) -> Result<Vec<Chunk>> {
+    pub(super) fn combine(&self, local: WideLocal) -> Result<()> {
+        self.partitions.combine(local.partitions)
+    }
+
+    pub(super) fn finish(
+        &self,
+        threads: &Lease<'_>,
+        memory: &Memory,
+    ) -> Result<(Vec<Chunk>, Vec<Reservation>)> {
         let timing = stage::Timing::start(Stage::Fold);
         let dense_width = self.dense_part_width();
+        let partitions = self.partitions.seal()?;
         let parts = in_parallel(threads, PARTITIONS, threads.degree(), "wide distinct", |at| {
-            let runs = std::mem::take(&mut *self.partitions[at].lock().map_err(poisoned)?);
-            let total_pairs: usize = runs.iter().map(|r| r.pairs.len()).sum();
-            let total_nulls: usize = runs.iter().map(|r| r.null_groups.len()).sum();
-            if total_pairs == 0 && total_nulls == 0 {
-                return Ok((Vec::new(), 0u64));
+            let mut runs = partitions.take(at)?;
+            if runs.as_ref().is_empty() {
+                return Ok(None);
             }
-            let mut working = memory.reservation();
+            let total_pairs: usize = runs.as_ref().iter().map(|r| r.pairs.len()).sum();
+            let total_nulls: usize = runs.as_ref().iter().map(|r| r.null_groups.len()).sum();
+            let mut group_charge = memory.reservation();
             let mut groups: Vec<(u64, i64)> = Vec::new();
             if let Some(part_w) = dense_width {
                 let base = (at as u64) * part_w;
                 let end = (base + part_w).min(self.composite.total_span);
                 let local_span = (end.saturating_sub(base)) as usize;
-                working.grow(width(
-                    total_pairs * size_of::<i64>()
-                        + (local_span + 1) * size_of::<u32>()
-                        + if total_nulls > 0 { local_span } else { 0 },
-                ))?;
-                let mut counts = vec![0u32; local_span + 1];
-                for run in &runs {
+                if total_pairs > u32::MAX as usize {
+                    return Err(Error::out_of_memory(
+                        "too many pairs in a dense distinct partition",
+                    ));
+                }
+                let mut working = memory.reservation();
+                let mut counts = buffer::with_capacity::<u32>(local_span + 1, &mut working)?;
+                counts.resize(local_span + 1, 0);
+                for run in runs.as_ref() {
                     for &(g, _) in &run.pairs {
                         counts[(g - base) as usize + 1] += 1;
                     }
@@ -1485,11 +1538,16 @@ impl WideExchange {
                 for i in 1..=local_span {
                     counts[i] += counts[i - 1];
                 }
-                let mut cursor = counts[..local_span].to_vec();
-                let mut values = vec![0i64; total_pairs];
-                let mut has_null =
-                    if total_nulls > 0 { vec![false; local_span] } else { Vec::new() };
-                for run in runs {
+                let mut cursor = buffer::with_capacity(local_span, &mut working)?;
+                cursor.extend_from_slice(&counts[..local_span]);
+                let mut values = buffer::with_capacity(total_pairs, &mut working)?;
+                values.resize(total_pairs, 0i64);
+                let mut has_null = Vec::new();
+                if total_nulls > 0 {
+                    has_null = buffer::with_capacity(local_span, &mut working)?;
+                    has_null.resize(local_span, false);
+                }
+                for run in runs.drain() {
                     for &(g, u) in &run.pairs {
                         let lg = (g - base) as usize;
                         let pos = cursor[lg] as usize;
@@ -1502,12 +1560,13 @@ impl WideExchange {
                         }
                     }
                 }
+                drop(runs);
                 for lg in 0..local_span {
                     let s = counts[lg] as usize;
                     let e = counts[lg + 1] as usize;
                     if s == e {
                         if !has_null.is_empty() && has_null[lg] {
-                            groups.push((base + lg as u64, 0));
+                            buffer::push(&mut groups, (base + lg as u64, 0), &mut group_charge)?;
                         }
                         continue;
                     }
@@ -1528,19 +1587,17 @@ impl WideExchange {
                             c
                         }
                     };
-                    groups.push((base + lg as u64, count));
+                    buffer::push(&mut groups, (base + lg as u64, count), &mut group_charge)?;
                 }
-                drop(values);
             } else {
-                working.grow(width(
-                    total_pairs * size_of::<(u64, i64)>() + total_nulls * size_of::<u64>(),
-                ))?;
-                let mut pairs = Vec::with_capacity(total_pairs);
-                let mut nulls = Vec::with_capacity(total_nulls);
-                for mut run in runs {
+                let mut working = memory.reservation();
+                let mut pairs = buffer::with_capacity(total_pairs, &mut working)?;
+                let mut nulls = buffer::with_capacity(total_nulls, &mut working)?;
+                for mut run in runs.drain() {
                     pairs.append(&mut run.pairs);
                     nulls.append(&mut run.null_groups);
                 }
+                drop(runs);
                 pairs.sort_unstable();
                 let mut i = 0;
                 while i < pairs.len() {
@@ -1556,41 +1613,38 @@ impl WideExchange {
                         }
                         i += 1;
                     }
-                    groups.push((g, count));
+                    buffer::push(&mut groups, (g, count), &mut group_charge)?;
                 }
                 if !nulls.is_empty() {
                     nulls.sort_unstable();
                     nulls.dedup();
+                    // Appended zero counts may be smaller than the last
+                    // counted key. Only the original prefix is sorted.
+                    let counted = groups.len();
                     for g in nulls {
-                        if groups.binary_search_by_key(&g, |&(key, _)| key).is_err() {
-                            groups.push((g, 0));
+                        if groups[..counted].binary_search_by_key(&g, |&(key, _)| key).is_err() {
+                            buffer::push(&mut groups, (g, 0), &mut group_charge)?;
                         }
                     }
                 }
-                drop(pairs);
             }
-            let mut out_chunks = Vec::with_capacity(groups.len().div_ceil(VECTOR_SIZE));
-            let mut bytes = 0u64;
+            let mut held = memory.reservation();
+            let mut chunks = buffer::with_capacity(groups.len().div_ceil(VECTOR_SIZE), &mut held)?;
             for batch in groups.chunks(VECTOR_SIZE) {
-                let chunk = self.composite.emit_chunk(batch)?;
-                bytes = bytes.saturating_add(width(chunk.footprint()));
-                out_chunks.push(chunk);
+                chunks.push(self.composite.emit_chunk(batch, &mut held)?);
             }
-            Ok((out_chunks, bytes))
-        })?;
+            Ok(Some(Output { chunks, held }))
+        })
+        .map_err(|error| self.partitions.abort(error))?;
+        drop(partitions);
         timing.stop(0);
-        let mut held = self.held.lock().map_err(poisoned)?;
-        held.clear();
-        let mut charge = memory.reservation();
         let mut chunks = Vec::new();
-        let mut total_bytes = 0u64;
-        for (part_chunks, bytes) in parts {
-            total_bytes = total_bytes.saturating_add(bytes);
-            chunks.extend(part_chunks);
+        let mut charges = Vec::new();
+        for part in parts.into_iter().flatten() {
+            chunks.extend(part.chunks);
+            charges.push(part.held);
         }
-        charge.grow(total_bytes)?;
-        held.push(charge);
-        Ok(chunks)
+        Ok((chunks, charges))
     }
 }
 
@@ -1695,8 +1749,9 @@ mod tests {
         let mut run = Run::new(&input);
         run.push(Record { group: 1, user: 2 }, true).unwrap();
         let counted = distinct_pairs(vec![run], 1, &input).unwrap();
-        let piece = super::Piece { split: 0, parts: 0..1, whole: false };
-        let part = count_groups(&[counted], &piece, &[], &signed(), 1, &memory).unwrap();
+        let piece = super::Piece { split: 0, parts: 1..2 };
+        let part =
+            count_groups(&[None, Some(counted)], &piece, &[], &signed(), 1, &memory).unwrap();
         // 64 buckets, four i32 keys and four i64 counts.
         assert_eq!(memory.peak(), 304);
         assert_eq!(memory.used(), 48);
@@ -2045,8 +2100,9 @@ mod tests {
         let make_runs = || {
             // Build only the payload against this deliberately tight limit.
             let mut local: Vec<_> = (0..super::PARTITIONS).map(|_| Run::new(&memory)).collect();
-            for (i, run) in local.iter_mut().take(8).enumerate() {
-                run.push(Record { group: 3, user: i as i64 }, true).unwrap();
+            // Leave an empty prefix and gaps before the last bucket.
+            for i in (7..super::PARTITIONS).step_by(8) {
+                local[i].push(Record { group: 3, user: i as i64 }, true).unwrap();
             }
             local
         };
@@ -2079,9 +2135,296 @@ mod tests {
         assert_eq!(memory.used(), payload + descriptors);
         memory.set_limit(None);
         let result = distinct_pairs(claimed, 1, &memory).unwrap();
-        drop(result);
+        assert_eq!(
+            rows_of(&[Some(result)], 1, &signed()),
+            [vec![Value::Integer(3), Value::BigInt(8)]]
+        );
         assert_eq!(memory.used(), 0);
         assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
+    fn wide_distinct_routes_both_payloads_by_composite_group() {
+        use super::{Key, WideExchange, WideLocal};
+        // INTEGER uses the high six bits of the unmodified 64-bit group
+        // hash. TINYINT has 257 codes including NULL, five per range.
+        let memory = Memory::unlimited();
+        for (kind, groups, owners) in [
+            (
+                LogicalType::Integer,
+                [
+                    Value::Null,
+                    Value::Integer(i32::MIN),
+                    Value::Integer(0),
+                    Value::Integer(7),
+                    Value::Integer(i32::MAX),
+                ],
+                [0, 13, 14, 43, 9],
+            ),
+            (
+                LogicalType::TinyInt,
+                [
+                    Value::Null,
+                    Value::TinyInt(i8::MIN),
+                    Value::TinyInt(-125),
+                    Value::TinyInt(-124),
+                    Value::TinyInt(i8::MAX),
+                ],
+                [0, 0, 0, 1, 51],
+            ),
+        ] {
+            let column = Vector::from_values(kind.clone(), &groups).unwrap();
+            let keys = [Key::new(&column, &kind)];
+            let slot = std::sync::OnceLock::new();
+            let mut local = WideLocal::new(&memory);
+            for users in
+                [Vector::sequence(0, 1, 5), Vector::constant(LogicalType::BigInt, Value::Null, 5)]
+            {
+                assert!(WideExchange::buffer(&slot, &keys, &users, 5, &mut local).unwrap());
+            }
+            for (row, owner) in owners.into_iter().enumerate() {
+                let run = &local.partitions[owner];
+                let index = owners[..row].iter().filter(|&&p| p == owner).count();
+                assert_eq!(run.pairs[index], (run.null_groups[index], row as i64));
+            }
+        }
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_sizes_the_first_hot_run_then_charges_both_buffers_on_growth() {
+        use super::{Key, WideExchange, WideLocal};
+        let limit = 1 << 20;
+        let memory = Memory::with_limit(limit);
+        let mut local = WideLocal::new(&memory);
+        let slot = std::sync::OnceLock::new();
+        let key = Vector::constant(LogicalType::Integer, Value::Integer(7), 17);
+        let keys = [Key::new(&key, &LogicalType::Integer)];
+        let users = Vector::sequence(0, 1, 17);
+        let append =
+            |local: &mut WideLocal, rows| WideExchange::buffer(&slot, &keys, &users, rows, local);
+        assert!(append(&mut local, 17).unwrap());
+        let pair_bytes = size_of::<(u64, i64)>() as u64;
+        let payload = 32 * pair_bytes;
+        let hot = local.partitions.iter().find(|run| run.len() != 0).unwrap();
+        assert_eq!(hot.held.bytes(), payload);
+        let used = memory.used();
+        assert_eq!(used, local.scratch.bytes() + payload);
+        assert_eq!(memory.peak(), used);
+
+        // A full budget still permits the remaining slots to be written.
+        let mut pressure = memory.reserve(limit - used).unwrap();
+        assert!(append(&mut local, 15).unwrap());
+        pressure.shrink(64 * pair_bytes - 1);
+        let error = append(&mut local, 1).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        drop(pressure);
+        assert_eq!(memory.used(), used);
+        assert_eq!(local.partitions.iter().map(super::WideRun::len).sum::<usize>(), 32);
+        let exchange = slot.into_inner().unwrap().unwrap();
+        assert_eq!(exchange.combine(local).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_first_batch_failure_discards_reserved_and_published_runs() {
+        use super::{Key, WideExchange, WideLocal};
+        let limit = 1 << 20;
+        let memory = Memory::with_limit(limit);
+        let slot = std::sync::OnceLock::new();
+        // Two distinct partitions, four pairs each.
+        let groups = Vector::from_values(
+            LogicalType::Integer,
+            &[0, 1, 0, 1, 0, 1, 0, 1].map(Value::Integer),
+        )
+        .unwrap();
+        let keys = [Key::new(&groups, &LogicalType::Integer)];
+        let users = Vector::sequence(0, 1, 8);
+        let buffer = |local: &mut WideLocal| WideExchange::buffer(&slot, &keys, &users, 8, local);
+        let mut done = WideLocal::new(&memory);
+        assert!(buffer(&mut done).unwrap());
+        let batch = memory.used();
+        let exchange = slot.get().unwrap().as_ref().unwrap();
+        exchange.combine(done).unwrap();
+        assert_eq!(exchange.partitions.records().unwrap(), 8);
+
+        // Both partitions must fit before allocating the first pair buffer.
+        let pressure = memory.reserve(limit - memory.used() - (batch - 1)).unwrap();
+        let mut local = WideLocal::new(&memory);
+        let error = buffer(&mut local).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        drop(pressure);
+        assert!(local.partitions.is_empty());
+        assert_eq!(memory.used(), local.scratch.bytes());
+        assert_eq!(exchange.combine(local).unwrap_err(), error);
+        assert_eq!(exchange.finish(&brew_pipeline::Lease::alone(), &memory).unwrap_err(), error);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_failed_allocation_refunds_only_the_failed_split() {
+        use super::WideRun;
+        let memory = Memory::unlimited();
+        let pair = size_of::<(u64, i64)>();
+        // The byte count fits usize but exceeds Vec's isize limit.
+        let too_many = isize::MAX as usize / pair + 1;
+        let mut batch = memory.reserve(((too_many + 8) * pair) as u64).unwrap();
+        let first = WideRun::with_capacity(4, &mut batch).unwrap();
+        let error = WideRun::with_capacity(too_many, &mut batch).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(memory.used(), (8 * pair) as u64);
+        drop(batch);
+        assert_eq!(memory.used(), (4 * pair) as u64);
+        drop(first);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_claim_moves_payload_and_releases_each_run_after_use() {
+        use super::{Key, PARTITIONS, WideExchange, WideLocal, WideRun};
+        let memory = Memory::unlimited();
+        let groups = Vector::from_values(
+            LogicalType::TinyInt,
+            &[Value::Null, Value::TinyInt(-128), Value::TinyInt(127)],
+        )
+        .unwrap();
+        let users =
+            Vector::from_values(LogicalType::BigInt, &[Value::BigInt(8), Value::Null, Value::Null])
+                .unwrap();
+        let keys = [Key::new(&groups, &LogicalType::TinyInt)];
+        let slot = std::sync::OnceLock::new();
+        let mut addresses = Vec::new();
+        for _ in 0..2 {
+            let mut local = WideLocal::new(&memory);
+            assert!(WideExchange::buffer(&slot, &keys, &users, 3, &mut local).unwrap());
+            let first = &local.partitions[0];
+            assert_eq!(first.pairs, [(0, 8)]);
+            assert_eq!(first.null_groups, [1]);
+            addresses.push((first.pairs.as_ptr(), first.null_groups.as_ptr()));
+            slot.get().unwrap().as_ref().unwrap().combine(local).unwrap();
+        }
+        let exchange = slot.into_inner().unwrap().unwrap();
+        let sealed = exchange.partitions.seal().unwrap();
+        assert_eq!(sealed.records(), 6);
+        let directory = PARTITIONS * size_of::<Option<Partition<WideRun>>>();
+        let descriptor = size_of::<WideRun>();
+        let payload = 4 * (size_of::<(u64, i64)>() + size_of::<u64>());
+        let unread = 4 * size_of::<u64>();
+        let combined = directory + 2 * (2 * descriptor + payload + unread);
+        assert_eq!(memory.used(), combined as u64);
+        let start = std::sync::Barrier::new(2);
+        let mut claimed = std::thread::scope(|scope| {
+            let peer = scope.spawn(|| {
+                start.wait();
+                sealed.take(0)
+            });
+            start.wait();
+            let mine = sealed.take(0);
+            let other = peer.join().unwrap();
+            assert_ne!(mine.is_ok(), other.is_ok());
+            mine.or(other).unwrap()
+        });
+        assert_eq!(memory.used(), combined as u64);
+        drop(sealed);
+        assert_eq!(memory.used(), (2 * (payload + descriptor)) as u64);
+        for (run, pointers) in claimed.drain().zip(addresses) {
+            assert_eq!((run.pairs.as_ptr(), run.null_groups.as_ptr()), pointers);
+            assert_eq!(run.held.bytes(), payload as u64);
+        }
+        assert_eq!(memory.used(), (2 * descriptor) as u64);
+        drop(claimed);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn wide_distinct_last_output_failure_releases_earlier_dictionary_chunks() {
+        use super::{Key, WideExchange, WideLocal};
+        let groups = Vector::stable_dictionary(vec![0, 0, 2, 2], words())
+            .unwrap()
+            .with_validity(brew_vector::Validity::from_run(&[false, true, true, true]));
+        let keys = [Key::new(&groups, &LogicalType::Varchar)];
+        let users = Vector::sequence(1, 1, 4);
+        let threads = brew_pipeline::Lease::alone();
+        let memory = Memory::unlimited();
+        let mut limit = None;
+        for deny in [false, true] {
+            let mut local = WideLocal::new(&memory);
+            let slot = std::sync::OnceLock::new();
+            assert!(WideExchange::buffer(&slot, &keys, &users, 4, &mut local).unwrap());
+            let exchange = slot.into_inner().unwrap().unwrap();
+            exchange.combine(local).unwrap();
+            // Three dense partitions, one row each. Only the third output
+            // reaches the peak, with the previous chunks still live.
+            let workspace = memory.child(limit);
+            let result = exchange.finish(&threads, &workspace);
+            if deny {
+                let error = result.unwrap_err();
+                assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+                assert_eq!(exchange.finish(&threads, &memory).unwrap_err(), error);
+            } else {
+                let (chunks, charges) = result.unwrap();
+                assert_eq!(charges.len(), 3);
+                assert_eq!(chunks.len(), 3);
+                for (chunk, (key, count)) in chunks.iter().zip([
+                    (Value::Null, 1),
+                    (Value::Varchar("zero".into()), 1),
+                    (Value::Varchar("two".into()), 2),
+                ]) {
+                    assert_eq!(chunk.value_at(0, 0), key);
+                    assert_eq!(chunk.value_at(0, 1), Value::BigInt(count));
+                }
+                limit = Some(workspace.peak() - 1);
+            }
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn wide_distinct_budget_failure_is_terminal_at_growth_publication_or_fold() {
+        use super::{Key, WideExchange, WideLocal};
+        let groups = Vector::stable_dictionary(vec![0, 0, 2, 2], words()).unwrap();
+        let keys = [Key::new(&groups, &LogicalType::Varchar)];
+        let users = Vector::sequence(1, 1, 4);
+        let threads = brew_pipeline::Lease::alone();
+        let parent = Memory::unlimited();
+        let _other = parent.reserve(173).unwrap();
+        for phase in ["grow", "combine", "finish"] {
+            let limit = 1 << 20;
+            let memory = parent.child(Some(limit));
+            let slot = std::sync::OnceLock::new();
+            let buffer =
+                |local: &mut WideLocal| WideExchange::buffer(&slot, &keys, &users, 4, local);
+            let mut done = WideLocal::new(&memory);
+            assert!(buffer(&mut done).unwrap());
+            let exchange = slot.get().unwrap().as_ref().unwrap();
+            exchange.combine(done).unwrap();
+            let mut local = WideLocal::new(&memory);
+            assert!(buffer(&mut local).unwrap());
+            assert!(buffer(&mut local).unwrap());
+            let exhaust = || memory.reserve(limit - memory.used()).unwrap();
+            let first = match phase {
+                "grow" => {
+                    let _pressure = exhaust();
+                    let error = buffer(&mut local).unwrap_err();
+                    assert_eq!(local.partitions.iter().map(super::WideRun::len).sum::<usize>(), 8);
+                    assert_eq!(exchange.combine(local).unwrap_err(), error);
+                    error
+                }
+                "combine" => {
+                    let _pressure = exhaust();
+                    exchange.combine(local).unwrap_err()
+                }
+                _ => {
+                    exchange.combine(local).unwrap();
+                    let _pressure = exhaust();
+                    exchange.finish(&threads, &memory).unwrap_err()
+                }
+            };
+            assert_eq!(first.code(), brew_common::ErrorCode::OutOfMemory);
+            assert_eq!(memory.used(), 0);
+            assert_eq!(exchange.finish(&threads, &memory).unwrap_err(), first);
+            assert_eq!(parent.used(), 173);
+        }
     }
 
     #[test]
@@ -2252,8 +2595,8 @@ mod tests {
             let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(right, splits, &memory).expect("a pair partition"),
+                Some(distinct_pairs(left, splits, &memory).expect("a pair partition")),
+                Some(distinct_pairs(right, splits, &memory).expect("a pair partition")),
             ];
             assert_eq!(
                 rows_of(&counted, splits, &signed()),
@@ -2290,8 +2633,10 @@ mod tests {
             let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(right, splits, &memory).expect("a pair partition"),
+                None,
+                Some(distinct_pairs(left, splits, &memory).expect("a pair partition")),
+                None,
+                Some(distinct_pairs(right, splits, &memory).expect("a pair partition")),
             ];
             let whole = rows_of(&counted, splits, &signed());
             assert_eq!(
@@ -2330,15 +2675,15 @@ mod tests {
 
     /// One partition finished and flattened into rows, sorted so the partition order does not show.
     fn finished(partition: Vec<Run>, shape: &Shape) -> Vec<Vec<Value>> {
-        let counted = vec![
+        let counted = vec![Some(
             distinct_pairs(partition, SPLITS, &Memory::unlimited()).expect("a pair partition"),
-        ];
+        )];
         rows_of(&counted, SPLITS, shape)
     }
 
     /// Every split merged and flattened into rows, sorted so the split order does not show.
     fn rows_of(
-        counted: &[crate::operators::aggregate::pairs::Counted],
+        counted: &[Option<super::Counted>],
         splits: usize,
         shape: &Shape,
     ) -> Vec<Vec<Value>> {
@@ -2347,7 +2692,7 @@ mod tests {
 
     /// The same, finishing on `degree` threads, which is what decides whether a split gets cut up.
     fn rows_at(
-        counted: &[crate::operators::aggregate::pairs::Counted],
+        counted: &[Option<super::Counted>],
         splits: usize,
         shape: &Shape,
         degree: usize,

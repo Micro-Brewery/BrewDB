@@ -45,9 +45,10 @@ use crate::{
 };
 use brew_common::stage::{self, Stage};
 use brew_common::{
-    Error, ErrorCode, LogicalType, PhysicalType, Result, Session, SessionTimeZone, Span, Value,
+    Cancel, Error, ErrorCode, LogicalType, PhysicalType, Result, Session, SessionTimeZone, Span,
+    Value,
 };
-use brew_vector::{Assembly, Chunk, Selection, Vector};
+use brew_vector::{Assembly, Builder, Chunk, Form, Selection, Vector};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -658,6 +659,79 @@ impl ExpressionExecutor {
     ) -> Result<()> {
         self.run(&chunk, scratch)?;
         self.hand_over(chunk, scratch, out)
+    }
+
+    /// Run one scalar call with literal arguments once per row, alongside bare
+    /// input columns. Only the arguments are reusable, never the result.
+    ///
+    /// Returns None before executing anything if a row could need other work.
+    /// A later error accompanies the completed prefix. The caller must be able
+    /// to consume that prefix without stopping partway through the input.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation, failure on the first row, or failure assembling the result.
+    pub fn project_repeated_call(
+        &self,
+        chunk: &Chunk,
+        scratch: &mut ExpressionState,
+        cancel: &Cancel,
+    ) -> Result<Option<(Chunk, Option<Error>)>> {
+        // Even slicing an unused input can fail (external text). Only bypass
+        // slicing and rebuilding columns with infallible integer storage.
+        if chunk.kept().is_some()
+            || chunk.is_empty()
+            || !chunk.columns().iter().all(|v| {
+                v.form() == Form::Flat
+                    && matches!(v.logical_type(), LogicalType::Integer | LogicalType::BigInt)
+            })
+        {
+            return Ok(None);
+        }
+        let mut calls = self.roots.iter().copied().filter(
+            |&i| !matches!(self.steps[i], Step::Column(position) if position < chunk.width()),
+        );
+        let Some(root) = calls.next() else { return Ok(None) };
+        let Step::Function { start, len, .. } = self.steps[root] else { return Ok(None) };
+        let args = &self.operands[start..start + len];
+        if calls.next().is_some()
+            || !args.iter().all(|&i| matches!(self.steps[i], Step::Constant(_)))
+        {
+            return Ok(None);
+        }
+
+        let one = Chunk::with_rows(Vec::new(), 1)?;
+        scratch.slots.clear();
+        scratch.slots.resize_with(self.steps.len(), || None);
+        for &arg in args {
+            self.run_step(arg, &one, scratch)?;
+        }
+        let mut result = Builder::new(self.types[root].clone(), 0);
+        let mut append = || {
+            let value = self.compute_step(root, &one, scratch)?.ok_or_else(|| missing(root))?;
+            result.push(&value.try_value_at(0)?)
+        };
+        let mut failed = None;
+        for row in 0..chunk.len() {
+            cancel.check()?;
+            if let Err(error) = append() {
+                if row == 0 {
+                    return Err(error);
+                }
+                failed = Some(error);
+                break;
+            }
+        }
+        scratch.slots.clear();
+        let rows = result.len();
+        let mut columns = Vec::with_capacity(self.len());
+        for &index in &self.roots {
+            columns.push(match self.steps[index] {
+                Step::Column(position) => chunk.column(position)?.slice(0, rows)?,
+                _ => result.finish()?,
+            });
+        }
+        Ok(Some((Chunk::with_rows(columns, rows)?, failed)))
     }
 
     /// Run every step while keeping the input available on failure.
@@ -1354,12 +1428,7 @@ impl ExpressionExecutor {
 
     /// Runs one step and empties the slot of every operand this was the last step to read.
     fn run_step(&self, index: usize, chunk: &Chunk, scratch: &mut ExpressionState) -> Result<()> {
-        let timing = self.strings[index].then(|| stage::Timing::start(Stage::Strings));
-        let produced = self.step(index, chunk, &scratch.slots);
-        if let Some(timing) = timing {
-            timing.stop(0);
-        }
-        let produced = produced.map_err(|error| error.with_fallback_span(self.spans[index]))?;
+        let produced = self.compute_step(index, chunk, scratch)?;
         scratch.slots[index] = produced;
         let slots = &mut scratch.slots;
         self.for_each_operand(index, |operand| {
@@ -1368,6 +1437,22 @@ impl ExpressionExecutor {
             }
         });
         Ok(())
+    }
+
+    /// Evaluate without retiring the operands, so literal arguments can be reused.
+    #[inline]
+    fn compute_step(
+        &self,
+        index: usize,
+        chunk: &Chunk,
+        scratch: &ExpressionState,
+    ) -> Result<Option<Vector>> {
+        let timing = self.strings[index].then(|| stage::Timing::start(Stage::Strings));
+        let produced = self.step(index, chunk, &scratch.slots);
+        if let Some(timing) = timing {
+            timing.stop(0);
+        }
+        produced.map_err(|error| error.with_fallback_span(self.spans[index]))
     }
 
     /// Runs one step, given what the steps before it produced.

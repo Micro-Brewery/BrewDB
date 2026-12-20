@@ -21,7 +21,7 @@ pub(super) fn plan_explain(
         .ok_or_else(|| Error::internal("Explain physical input is out of range"))?;
     let logical::Explain { index, analyze, statistics, codegen, postgres, .. } = *op;
     let fields = op.output_fields();
-    Ok(Arc::new(Explain {
+    let mut explain = Explain {
         input,
         logical_input: child.logical_output(),
         index,
@@ -31,5 +31,9 @@ pub(super) fn plan_explain(
         postgres,
         output: BoundSchema::numbered(fields, index),
         provided: Properties { boundedness: Boundedness::Finite },
-    }))
+    };
+    if explain.measures_input() {
+        explain.provided = child.node.properties();
+    }
+    Ok(Arc::new(explain))
 }
