@@ -78,7 +78,7 @@ pub(crate) struct Feed<'a, 'sink> {
     folds: Vec<merge::Fold>,
     sets: Vec<u64>,
     /// Whether the workers are kept until the last one finishes and then merged a part of the
-    /// groups to a thread, which a table with keys and no distinct sets is.
+    /// groups or distinct pairs to a thread.
     split: bool,
     /// The keys and the row count of a top N that is all that reads this pipeline's rows, so a
     /// merge that makes its groups into chunks keeps only the rows of each chunk that could make
@@ -319,7 +319,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         if self.split {
             for &h in &self.sets {
                 if let Some(set) = rt.distinct_mut(h) {
-                    set.spill();
+                    set.spill_with_budget(self.execution.budget.memory);
                 }
             }
         }
@@ -551,12 +551,15 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             }
         }
         let total = inner.rt.table(g.table).map_or(0, GroupTable::len);
-        for (&h, list) in self.sets.iter().zip(&sets) {
+        for (&h, mut list) in self.sets.iter().zip(sets) {
             // Parts of their own, few enough pairs each that the repeats are found in the cache.
             let held: usize = list.iter().map(Distinct::held).sum();
             let parts = (held / PART_PAIRS).next_power_of_two().clamp(16, 4096);
             let bits = parts.trailing_zeros();
             let splits = pieces(threads, list.len(), |w| list[w].split(&maps[w], bits))?;
+            for set in &mut list {
+                set.release_spill();
+            }
             let counts: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
             pieces(threads, parts, |part| {
                 let sources: Vec<SetPart<'_>> = list
@@ -1077,8 +1080,11 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             // reads the sets.
             let st = bytes(state);
             for acc in &g.accs {
-                if let AccOp::Distinct(h, Some(at)) = acc.op {
-                    rt.take_appended(h, &mut st[at as usize..at as usize + 16]);
+                if let AccOp::Distinct(h, at) = acc.op {
+                    if let Some(at) = at {
+                        rt.take_appended(h, &mut st[at as usize..at as usize + 16]);
+                    }
+                    rt.distinct(h).ok_or_else(|| gone(h))?.check_spill()?;
                 }
             }
             // So are the rows it appended to the table's lanes without looking, which count as
