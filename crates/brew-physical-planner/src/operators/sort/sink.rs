@@ -109,6 +109,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering as Atomic};
 use std::sync::{Arc, Mutex, RwLock};
 
+use brew_common::metrics::Counters;
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Session, TieOrder, Value};
 use brew_logical_planner::{Plan, SortKey};
 use brew_pipeline::Sink;
@@ -176,6 +177,7 @@ pub(crate) struct SortSink {
     /// The input's types, which are also the output's, since a sort changes no column.
     types: Vec<LogicalType>,
     memory: Memory,
+    counters: Option<Arc<Counters>>,
     /// Every instance's rows and the chunks they point into, waiting for the sort.
     gathered: Mutex<Combined>,
     /// What those rows are charged, taken from the instances that gathered them and given back
@@ -708,6 +710,7 @@ impl SortSink {
         input: &BoundSchema,
         keys: Vec<SortKey>,
         memory: &Memory,
+        counters: Option<Arc<Counters>>,
     ) -> Result<(Self, SortSource)> {
         let exprs: Vec<_> = keys.iter().map(|key| key.expr).collect();
         let types: Vec<_> = exprs.iter().map(|&expr| plan.expr_type(expr).clone()).collect();
@@ -725,6 +728,7 @@ impl SortSink {
             keys,
             types: input.types(),
             memory: memory.clone(),
+            counters,
             gathered: Mutex::new(Combined { chunks: Vec::new(), rows, sorted: Vec::new() }),
             charged: Mutex::new(Vec::new()),
             held: Mutex::new(memory.reservation()),
@@ -775,18 +779,13 @@ impl SortSink {
 
     /// Sorts what this instance is holding, writes it out as a run, and leaves it empty.
     ///
-    /// The instance's whole reservation goes in and comes back out, because everything it is
-    /// charged for is what is being spilled: the chunks that arrived and the rows pointing into
-    /// them. What is left in it afterwards is whatever rounding the give back did not account for,
-    /// and it carries on from there.
+    /// The reservation belongs to the input batch. Dropping it after the write also releases
+    /// chunk headers and any difference between the shared pages' initial and final footprints.
     fn spill(&self, local: &mut Gathered) -> Result<()> {
         let empty = Combined::empty(&local.held.rows);
         let Combined { chunks, rows, .. } = std::mem::replace(&mut local.held, empty);
         let mut charged = vec![std::mem::replace(&mut local.charged, self.memory.reservation())];
         let file = self.run(chunks, rows, &mut charged)?;
-        if let Some(left) = charged.pop() {
-            local.charged = left;
-        }
         local.runs.push(file);
         Ok(())
     }
@@ -821,7 +820,7 @@ impl SortSink {
         give(charged, taken);
         let mut types = self.types.clone();
         types.push(LogicalType::Blob);
-        let mut file = Runs::new("sort", types)?;
+        let mut file = Runs::new("sort", types, self.counters.clone())?;
         // Cut where the leading key changes, so that a merge can be split into pieces by that key
         // and each piece reads only its own blocks of this run. See [`crate::operators::sort::source::Pieces`].
         let lead = self.widths.as_ref().and_then(|widths| widths.first().copied()).unwrap_or(0);
@@ -844,6 +843,7 @@ impl SortSink {
         // thing it cannot do on the way out is hold a second copy of what it is holding, and a run
         // built as chunks would: no chunk is finished until every column has been laid. See #1347.
         lay(&self.types, chunks, &order, total, charged, |whole| file.column(whole))?;
+        drop(order);
         // The ordering column, a block at a time, because `orders` is already the bytes and turning
         // the whole of it into a column would be those bytes twice over.
         let blocks: Vec<_> = file.blocks().collect();
@@ -853,6 +853,9 @@ impl SortSink {
             };
             file.part(&ordering(orders)?)?;
         }
+        // No more columns can follow. Flush here so completed runs do not each retain a
+        // writer buffer while other batches are gathered. A failed flush publishes no run.
+        file.finish()?;
         Ok(Run { file, stretches })
     }
 }
@@ -1684,6 +1687,39 @@ mod tests {
 
     use super::{Normalized, Ranked, in_order, merged};
     use crate::operators::sort::normal::{self, WIDTH};
+
+    #[test]
+    fn a_spill_releases_the_input_and_finishes_its_writer_before_the_next_batch() {
+        use brew_common::{Field, Memory, metrics::Counters};
+        use brew_expr::{BoundSchema, ColumnExpr};
+        use brew_logical_planner::{Plan, SortKey};
+        use brew_pipeline::Sink;
+        use brew_vector::Chunk;
+
+        let schema = BoundSchema::numbered(vec![Field::new("i", LogicalType::BigInt)], 0);
+        let mut plan = Plan::new();
+        let expr = plan.add_expression(ColumnExpr::new(schema.bindings()[0]), LogicalType::BigInt);
+        let keys = vec![SortKey { expr, descending: false, nulls_first: false }];
+        let memory = Memory::with_limit(2 << 20);
+        let counters = Arc::new(Counters::new(0, 0, "Sort"));
+        let (sort, _) =
+            super::SortSink::new(&plan, &schema, keys, &memory, Some(counters.clone())).unwrap();
+        let other = memory.reserve(123).unwrap();
+        let mut local = sort.local();
+        let chunk = Chunk::new(vec![
+            Vector::from_values(LogicalType::BigInt, &[Value::BigInt(3)]).unwrap(),
+        ])
+        .unwrap();
+        for _ in 0..2 {
+            sort.sink(&chunk, &mut local).unwrap();
+            assert!(memory.used() > other.bytes());
+            sort.spill(&mut local).unwrap();
+            assert_eq!(memory.used(), other.bytes());
+            let written: u64 = local.runs.iter().map(|run| run.file.bytes()).sum();
+            assert!(written > 0);
+            assert_eq!(counters.snapshot().bytes_spilled, written);
+        }
+    }
 
     /// A key held as codes into one dictionary ranks its rows the way hashing their strings does,
     /// with a string the dictionary holds twice taking one rank and a null row taking any.

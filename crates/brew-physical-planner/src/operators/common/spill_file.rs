@@ -2,17 +2,97 @@
 //! the first read. Consumers never reopen or delete a path.
 
 use std::fs::{File, OpenOptions};
-use std::io;
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use brew_common::{Error, Result};
+use brew_common::{Error, Result, metrics::Counters};
 
-pub(crate) fn create(tag: &str) -> Result<File> {
+/// Keep the same counters when handing a file from writer to reader.
+/// Count below both buffers, where short transfers and read-ahead are visible.
+#[derive(Debug)]
+pub(crate) struct SpillFile<T = File> {
+    inner: T,
+    counters: Option<Arc<Counters>>,
+}
+
+impl<T> SpillFile<T> {
+    pub(crate) fn new(inner: T, counters: Option<Arc<Counters>>) -> Self {
+        Self { inner, counters }
+    }
+
+    fn record_read(&self, bytes: usize) {
+        if bytes != 0
+            && let Some(counters) = &self.counters
+        {
+            counters.read_back(bytes as u64);
+        }
+    }
+}
+
+impl<T: Read> Read for SpillFile<T> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(bytes)?;
+        self.record_read(n);
+        Ok(n)
+    }
+}
+
+impl SpillFile {
+    pub(crate) fn rewind(&mut self) -> io::Result<()> {
+        self.inner.rewind()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_len(&self, len: u64) -> io::Result<()> {
+        self.inner.set_len(len)
+    }
+
+    /// Sort readers share a handle but always supply their own offset. Count
+    /// each returned prefix even if the rest of the block fails to arrive.
+    pub(crate) fn read_exact_at(&self, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+        while !bytes.is_empty() {
+            #[cfg(unix)]
+            let result = std::os::unix::fs::FileExt::read_at(&self.inner, bytes, offset);
+            #[cfg(windows)]
+            let result = std::os::windows::fs::FileExt::seek_read(&self.inner, bytes, offset);
+            let n = match result {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            self.record_read(n);
+            offset += n as u64;
+            bytes = &mut bytes[n..];
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for SpillFile<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        if written != 0
+            && let Some(counters) = &self.counters
+        {
+            counters.spilled(written as u64);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+pub(crate) fn create(tag: &str, counters: Option<Arc<Counters>>) -> Result<BufWriter<SpillFile>> {
     let dir = std::env::temp_dir();
-    create_in(&dir, tag).map_err(|e| {
+    let file = create_in(&dir, tag).map_err(|e| {
         Error::io(format!("could not create a spill file for {tag} in {}: {e}", dir.display()))
-    })
+    })?;
+    Ok(BufWriter::with_capacity(1 << 20, SpillFile::new(file, counters)))
 }
 
 fn create_in(dir: &Path, tag: &str) -> io::Result<File> {
@@ -95,6 +175,70 @@ pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::io::{Read, Seek, Write};
+
+    #[test]
+    fn a_failed_read_keeps_the_prefix_and_the_original_error() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("injected spill failure"))
+            }
+        }
+        let counts = Arc::new(Counters::new(0, 0, "Aggregate"));
+        let mut file = SpillFile::new(b"abc".as_slice().chain(Broken), Some(counts.clone()));
+        let error = file.read_exact(&mut [0; 8]).unwrap_err();
+        assert_eq!(error.to_string(), "injected spill failure");
+        assert_eq!(counts.bytes_read_back(), 3);
+    }
+
+    #[test]
+    fn concurrent_positional_reads_count_overlapping_ranges() {
+        let counts = Arc::new(Counters::new(0, 0, "Sort"));
+        let mut writer = create("overlap", Some(counts.clone())).unwrap();
+        writer.write_all(b"abcdef").unwrap();
+        let file = writer.into_inner().unwrap();
+        std::thread::scope(|scope| {
+            for offset in 0..4 {
+                let file = &file;
+                scope.spawn(move || {
+                    let mut bytes = [0; 3];
+                    file.read_exact_at(&mut bytes, offset as u64).unwrap();
+                    assert_eq!(bytes, b"abcdef"[offset..offset + 3]);
+                });
+            }
+        });
+        assert_eq!(counts.bytes_read_back(), 12);
+        assert_eq!(counts.snapshot().bytes_spilled, 6);
+    }
+
+    #[test]
+    fn a_short_write_charges_only_the_prefix_even_if_the_retry_fails() {
+        let counts = Arc::new(Counters::new(0, 0, "Sort"));
+        let mut bytes = [0; 3];
+        let mut writer = SpillFile::new(bytes.as_mut_slice(), Some(counts.clone()));
+        let error = writer.write_all(b"payload").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+        assert_eq!(&bytes, b"pay");
+        assert_eq!(counts.snapshot().bytes_spilled, 3);
+    }
+
+    #[test]
+    fn concurrent_buffers_charge_their_own_writes_even_on_drop() {
+        let counts = Arc::new(Counters::new(0, 0, "Aggregate"));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let mut writer =
+                        BufWriter::new(SpillFile::new(io::sink(), Some(counts.clone())));
+                    writer.write_all(b"first").unwrap();
+                    writer.flush().unwrap();
+                    writer.flush().unwrap();
+                    writer.write_all(b"last").unwrap();
+                });
+            }
+        });
+        assert_eq!(counts.snapshot().bytes_spilled, 4 * (5 + 4));
+    }
 
     // Each test owns a fresh directory. Do not change TMPDIR under other threads.
     fn in_directory(tag: &str, test: impl FnOnce(&Path)) {

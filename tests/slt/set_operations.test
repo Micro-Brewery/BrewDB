@@ -272,6 +272,21 @@ SELECT nextval('offset_error');
 ----
 3
 
+# Without a limit, the final cast fails on the second sequence value.
+statement ok
+CREATE SEQUENCE projection_error;
+
+statement error
+SELECT (x || nextval('projection_error')::VARCHAR)::INT
+FROM (VALUES ('1'), ('bad')) t(x);
+----
+bad2
+
+query I
+SELECT nextval('projection_error');
+----
+3
+
 # A scalar OFFSET is read once and the skipped row still takes a value.
 statement ok
 CREATE SEQUENCE offset_bound;

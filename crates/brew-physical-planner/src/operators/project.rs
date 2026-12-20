@@ -2,7 +2,7 @@
 
 use crate::plan::validation::single_input;
 use crate::{InputBindings, OperatorContext, PhysicalOperator, Properties};
-use brew_common::{Error, Result};
+use brew_common::{Cancel, Error, Result};
 use brew_expr::{BoundSchema, ColumnBinding, ExprRef};
 use std::sync::Arc;
 
@@ -32,10 +32,21 @@ impl PhysicalOperator for Project {
         self: Arc<Self>,
         context: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'a>> {
-        let input = context.input(0)?;
-        let expressions = self.bindings.expressions(context.plan);
-        let prepared = ExpressionExecutor::new(&expressions, &self.exprs, input)?;
+        let prepared = self.executor(context)?;
         Ok(crate::OperatorStates::stream(self.prepare_state(context, prepared)))
+    }
+
+    fn prepare_state_for_query<'q>(
+        self: Arc<Self>,
+        context: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        let prepared = self.executor(context)?;
+        Ok(crate::OperatorStates::stream(self.prepare_with_cancel(
+            context,
+            prepared,
+            Some(resources.cancel),
+        )))
     }
 
     fn name(&self) -> &str {
@@ -108,20 +119,25 @@ impl PhysicalOperator for Project {
 
 use brew_expr::{ExpressionExecutor, ExpressionState};
 use brew_pipeline::Progress;
-use brew_vector::{Chunk, Selection};
+use brew_vector::{Builder, Chunk, Selection, Vector};
 
 /// Shared projection program and error policy for one execution of the original operator.
 #[derive(Debug)]
 pub struct ProjectState {
     operator: Arc<Project>,
     exprs: ExpressionExecutor,
-    /// Whether a chunk with a row that fails hands on the rows before that row, as PostgreSQL
-    /// sends the rows it made before an error.
-    before: bool,
-    /// A PostgreSQL projection with observable calls must respect downstream demand.
-    volatile: bool,
-    /// All prepared steps can run ahead when the root orders errors.
-    read_ahead: bool,
+    mode: ProjectionMode,
+}
+
+#[derive(Debug)]
+enum ProjectionMode {
+    Batch,
+    /// PostgreSQL needs the rows before an error. These expressions can be retried.
+    RetryPrefix {
+        read_ahead: bool,
+    },
+    /// Evaluate observable calls once, in order, with cancellation between rows.
+    Volatile(Cancel),
 }
 
 /// What one instance of a projection holds between two chunks.
@@ -135,6 +151,11 @@ pub struct Projecting {
 }
 
 impl Project {
+    fn executor(&self, context: &crate::PrepareContext<'_, '_>) -> Result<ExpressionExecutor> {
+        let expressions = self.bindings.expressions(context.plan);
+        ExpressionExecutor::new(&expressions, &self.exprs, context.input(0)?)
+    }
+
     /// Current input expression for an output binding, using the same slot as execution.
     pub(crate) fn expression_for(&self, binding: ColumnBinding) -> Option<ExprRef> {
         self.exprs.get(self.output.position_of(binding)?).copied()
@@ -147,25 +168,97 @@ impl Project {
         context: &crate::PrepareContext<'_, '_>,
         exprs: ExpressionExecutor,
     ) -> Arc<ProjectState> {
-        let before = context.session.postgres().is_some()
+        self.prepare_with_cancel(context, exprs, None)
+    }
+
+    fn prepare_with_cancel(
+        self: Arc<Self>,
+        context: &crate::PrepareContext<'_, '_>,
+        exprs: ExpressionExecutor,
+        cancel: Option<&Cancel>,
+    ) -> Arc<ProjectState> {
+        let preserve_prefix = context.session.postgres().is_some()
             && self.exprs.iter().any(|&expr| context.plan.bound_expr(expr).can_throw());
-        let volatile = before
-            && self
-                .exprs
-                .iter()
-                .any(|&expr| brew_functions::scalar::evaluation::volatile(context.plan, expr));
-        let read_ahead = before && !volatile && exprs.supports_read_ahead();
-        let state = ProjectState {
-            operator: self,
-            exprs: exprs.in_session(context.session),
-            before,
-            volatile,
-            read_ahead,
+        let mode = if !preserve_prefix {
+            ProjectionMode::Batch
+        } else if self
+            .exprs
+            .iter()
+            .any(|&expr| brew_functions::scalar::evaluation::volatile(context.plan, expr))
+        {
+            ProjectionMode::Volatile(cancel.cloned().unwrap_or_default())
+        } else {
+            ProjectionMode::RetryPrefix { read_ahead: exprs.supports_read_ahead() }
         };
-        Arc::new(state)
+        Arc::new(ProjectState { operator: self, exprs: exprs.in_session(context.session), mode })
     }
 }
+
+fn row_slice(chunk: &Chunk, row: usize, mut columns: Vec<Vector>) -> Result<Chunk> {
+    columns.clear();
+    for column in chunk.columns() {
+        columns.push(column.slice(row, 1)?);
+    }
+    Chunk::with_rows(columns, 1)
+}
+
 impl ProjectState {
+    /// Run all targets of one row before advancing to the next. A failed vectorized
+    /// attempt could already have called nextval for rows past the error.
+    fn project_volatile(
+        &self,
+        chunk: &mut Chunk,
+        local: &mut Projecting,
+        cancel: &Cancel,
+    ) -> Result<Progress> {
+        if let Some((prefix, failed)) =
+            self.exprs.project_repeated_call(chunk, &mut local.scratch, cancel)?
+        {
+            *chunk = prefix;
+            local.failed = failed;
+            return Ok(if local.failed.is_some() { Progress::Again } else { Progress::More });
+        }
+        let mut builders: Vec<_> = self
+            .operator
+            .output
+            .fields()
+            .iter()
+            .map(|field| Builder::new(field.ty.clone(), 0))
+            .collect();
+        let mut input = Vec::with_capacity(chunk.width());
+        let mut output = Vec::with_capacity(builders.len());
+        let mut append = |row| {
+            let one = row_slice(chunk, row, std::mem::take(&mut input))?;
+            output.clear();
+            self.exprs.evaluate(&one, &mut local.scratch, &mut output)?;
+            input = one.into_columns();
+            for (builder, column) in builders.iter_mut().zip(&output) {
+                builder.push(&column.try_value_at(0)?)?;
+            }
+            Ok(())
+        };
+        let mut rows = chunk.len();
+        for row in 0..chunk.len() {
+            cancel.check()?;
+            if let Err(error) = append(row) {
+                if row == 0 {
+                    return Err(error);
+                }
+                rows = row;
+                local.failed = Some(error);
+                break;
+            }
+        }
+        output.clear();
+        for mut builder in builders {
+            // A later column can fail after this one has appended the row.
+            builder.truncate(rows);
+            output.push(builder.finish()?);
+        }
+        *chunk = Chunk::with_rows(output, rows)?;
+        Ok(if local.failed.is_some() { Progress::Again } else { Progress::More })
+    }
+
     /// The rows of `chunk` before the first row that fails, and the error of that row.
     ///
     /// The steps run over longer and longer starts of the chunk, cut in half each time, so a chunk
@@ -204,26 +297,32 @@ impl Project {
         &self,
         state: &ProjectState,
         chunk: &mut Chunk,
-        row_at_a_time: bool,
+        downstream_may_stop: bool,
         local: &mut Projecting,
     ) -> Result<Progress> {
         if let Some(error) = local.failed.take() {
             return Err(error);
         }
-        // A skipped row can fail, and a downstream limit can finish before the next row.
-        // Deliver each volatile result once, without speculating past either boundary.
         let mut progress = Progress::More;
-        if row_at_a_time && (local.pending.is_some() || chunk.len() > 1) {
-            let (input, row) = match local.pending.take() {
-                Some(pending) => pending,
-                None => (std::mem::replace(chunk, Chunk::empty(&[])).settled()?, 0),
-            };
-            if input.is_empty() {
-                *chunk = input;
-            } else {
-                let columns =
-                    input.columns().iter().map(|v| v.slice(row, 1)).collect::<Result<Vec<_>>>()?;
-                *chunk = Chunk::with_rows(columns, 1)?;
+        if let ProjectionMode::Volatile(cancel) = &state.mode {
+            if chunk.kept().is_some() && local.pending.is_none() {
+                *chunk = std::mem::replace(chunk, Chunk::empty(&[])).settled()?;
+            }
+            if local.pending.is_none() && chunk.is_empty() {
+                *chunk = Chunk::empty(&self.output.types());
+                return Ok(Progress::More);
+            }
+            if !downstream_may_stop && chunk.len() > 1 {
+                return state.project_volatile(chunk, local, cancel);
+            }
+            // OFFSET can skip a failing row and LIMIT can finish before the next one.
+            // Give the consumer a chance to stop after each row.
+            if local.pending.is_some() || chunk.len() > 1 {
+                let (input, row) = local
+                    .pending
+                    .take()
+                    .unwrap_or_else(|| (std::mem::replace(chunk, Chunk::empty(&[])), 0));
+                *chunk = row_slice(&input, row, Vec::with_capacity(input.width()))?;
                 if row + 1 < input.len() {
                     local.pending = Some((input, row + 1));
                     progress = Progress::Again;
@@ -235,7 +334,9 @@ impl Project {
         match state.exprs.project(chunk, &mut local.scratch) {
             Ok(result) => result.finish(&mut columns)?,
             Err(error) => {
-                if !state.before || row_at_a_time || chunk.kept().is_some() {
+                if !matches!(state.mode, ProjectionMode::RetryPrefix { .. })
+                    || chunk.kept().is_some()
+                {
                     return Err(error);
                 }
                 // The rows before the error go on, and the error comes at the next call, which is
@@ -269,10 +370,10 @@ impl brew_pipeline::GlobalOperatorState for ProjectState {
     }
     fn parallel(&self) -> bool {
         // Without an ordered error path, a later failure would truncate the prefix.
-        !self.before
+        matches!(self.mode, ProjectionMode::Batch)
     }
     fn parallel_with_ordered_errors(&self) -> bool {
-        self.read_ahead
+        matches!(self.mode, ProjectionMode::RetryPrefix { read_ahead: true })
     }
     fn prepare_once(&self, _: &brew_pipeline::Lease<'_>) -> Result<()> {
         Ok(())
@@ -291,8 +392,12 @@ impl brew_pipeline::GlobalOperatorState for ProjectState {
         chunk: &mut Chunk,
         local: &mut brew_pipeline::OperatorState,
     ) -> Result<Progress> {
-        let row_at_a_time = self.volatile && local.downstream_may_stop();
-        self.operator.execute(self, chunk, row_at_a_time, local.downcast_mut::<Projecting>()?)
+        self.operator.execute(
+            self,
+            chunk,
+            local.downstream_may_stop(),
+            local.downcast_mut::<Projecting>()?,
+        )
     }
     fn row_weight(&self) -> usize {
         self.operator.weight(self)

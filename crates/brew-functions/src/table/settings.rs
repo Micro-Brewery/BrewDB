@@ -5,7 +5,7 @@
 //!
 //! # A setting brew does not read still has to answer
 //!
-//! brew acts on twenty three of these names and the other hundred and sixty nine name parts of DuckDB it has no counterpart for.
+//! Some names describe parts of DuckDB that brew has no counterpart for.
 //! The obvious thing to do with a name the engine does not read is to refuse it, and that was what this table did until the corpus was measured.
 //! Refusing them costs 7079 records over 584 files, more files than any other single cause in the run, because a test file sets a knob in its preamble and everything after the refusal goes down with it.
 //! So the answer is not one rule but three, and [`Behaviour`] is which of the three a setting gets.
@@ -834,7 +834,7 @@ pub static SETTINGS: &[SettingEntry] = &[
         input_type: "BOOLEAN",
         scope: GLOBAL,
         aliases: &[],
-        behaviour: Behaviour::Knob("true"),
+        behaviour: Behaviour::Honoured,
     },
     SettingEntry {
         name: "enable_profiling",
@@ -2101,7 +2101,7 @@ mod tests {
         assert_eq!(setting_named("nothing_called_this"), None);
     }
 
-    /// Twenty eight names are read by the engine and the rest are taken and kept, or taken at one
+    /// Twenty nine names are read by the engine and the rest are taken and kept, or taken at one
     /// value and refused at the others. The counts are here so that moving a setting from one case
     /// to another is a line in a diff rather than something nobody notices.
     #[test]
@@ -2109,8 +2109,8 @@ mod tests {
         let count = |wanted: fn(&Behaviour) -> bool| {
             SETTINGS.iter().filter(|entry| wanted(&entry.behaviour)).count()
         };
-        assert_eq!(count(|b| matches!(b, Behaviour::Honoured)), 28);
-        assert_eq!(count(|b| matches!(b, Behaviour::Knob(_))), 136);
+        assert_eq!(count(|b| matches!(b, Behaviour::Honoured)), 29);
+        assert_eq!(count(|b| matches!(b, Behaviour::Knob(_))), 135);
         assert_eq!(count(|b| matches!(b, Behaviour::DefaultOnly(_))), 28);
         assert_eq!(
             setting_named("memory_limit").expect("a setting").behaviour,

@@ -5126,14 +5126,12 @@ fn a_view_reports_itself_and_the_statement_it_was_written_as() {
 fn the_engine_answers_for_its_optimizer_passes_and_its_extensions() {
     let db = database();
     let text = |value: &str| Value::Varchar(value.to_string());
-    // Forty four on the pin and forty four here, because the table is the set of names
-    // `SET disabled_optimizers` takes and brew takes every one of them.
+    // The pinned table lists upstream names, including passes without a local implementation.
     assert_eq!(
         rows(&db, "SELECT count(*) FROM duckdb_optimizers()"),
-        vec![vec![Value::BigInt(44)]]
+        vec![vec![Value::BigInt(46)]]
     );
-    // The eight brew has actually written are all in that list rather than names of its own, which
-    // is what makes a corpus file written against DuckDB turn off the pass it meant.
+    // These local passes use upstream spellings.
     assert_eq!(
         rows(
             &db,
@@ -6808,8 +6806,7 @@ fn every_name_the_pass_list_publishes_is_a_name_the_statement_accepts() {
     }
     let all = names.join(",");
     db.execute(&format!("SET disabled_optimizers = '{all}'")).expect("every pass off at once");
-    // Read back in alphabetical order rather than in the order they run, because that is the order
-    // the binary reads them back in and the setting is a compatibility surface.
+    // Lists with BrewDB-only names retain their alphabetical order.
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(db.setting("disabled_optimizers").unwrap(), sorted.join(","));
@@ -6835,7 +6832,13 @@ fn a_pass_duckdb_has_and_brew_has_not_built_is_taken_and_does_nothing() {
     // absence changes no answer.
     let db = Database::new();
     let folded = db.plan("SELECT 1 + 2").unwrap();
-    for name in ["compressed_materialization", "join_filter_pushdown", "common_subexpressions"] {
+    for name in [
+        "compressed_materialization",
+        "join_filter_pushdown",
+        "common_subexpressions",
+        "projection_placement",
+        "redundant_order_keys",
+    ] {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
         assert_eq!(db.plan("SELECT 1 + 2").unwrap(), folded, "{name} turned something off");
@@ -6866,18 +6869,15 @@ fn every_name_the_binary_accepts_is_a_name_the_statement_accepts() {
     // The list is written down rather than discovered, so the thing that can go wrong with it is a
     // typo, and a typo in it is a corpus file that fails on a name the binary is happy with.
     let db = Database::new();
-    for name in brew_logical_planner::optimizer::UPSTREAM {
+    let names = brew_logical_planner::optimizer::upstream_optimizers();
+    for &name in names {
         db.execute(&format!("SET disabled_optimizers = '{name}'")).expect(name);
         assert_eq!(db.setting("disabled_optimizers").unwrap(), name);
     }
-    assert_eq!(
-        brew_logical_planner::optimizer::UPSTREAM.len(),
-        44,
-        "the pinned binary lists forty four"
-    );
+    assert_eq!(names.len(), 46, "pinned DuckDB v2.0.0");
     // The table remains DuckDB's list. A local pass may have a local name, but adding one must not
     // make an introspection query claim that DuckDB has it too.
-    assert!(!brew_logical_planner::optimizer::UPSTREAM.contains(&"dependent_group_keys"));
+    assert!(!names.contains(&"dependent_group_keys"));
 }
 
 #[test]
@@ -7655,6 +7655,79 @@ fn operator<'a>(
         .iter()
         .find(|operator| operator.kind == kind)
         .unwrap_or_else(|| panic!("a {kind} in {:?}", metrics.operators))
+}
+
+#[test]
+fn spill_metrics_belong_to_the_writer_and_reset_between_queries() {
+    let db = threaded(1);
+    for (kind, sql, limit) in [
+        (
+            "Sort",
+            "SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(40000) t(r) ORDER BY b, a",
+            2,
+        ),
+        (
+            "Aggregate",
+            "SELECT r::VARCHAR AS k, min(r), count(*) FROM range(30000) t(r) GROUP BY k",
+            6,
+        ),
+    ] {
+        for budget in [limit, 64] {
+            db.execute(&format!("SET memory_limit='{budget}MiB'")).unwrap();
+            let result = db.query(sql).unwrap();
+            let metrics = result.metrics().unwrap();
+            let written = operator(metrics, kind).bytes_spilled;
+            assert_eq!(written > 0, budget == limit, "{kind} at {budget} MiB");
+            assert_eq!(metrics.resource.bytes_spilled, written);
+            assert_eq!(metrics.resource.bytes_read_back > 0, budget == limit);
+            assert_eq!(metrics.resource.bytes_read, 0);
+        }
+    }
+}
+
+#[test]
+fn a_compiled_refusal_counts_both_vectorized_spill_readers() {
+    let db = threaded(1);
+    db.execute("SET memory_limit='6MiB'").unwrap();
+    db.execute("SET engine='compiled'").unwrap();
+    let sort = "SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(120000) t(r) ORDER BY b, a";
+    let aggregate = "SELECT min(r), count(*) FROM range(30000) t(r) GROUP BY r::VARCHAR";
+    let sql = format!("({sort}) UNION ALL ({aggregate})");
+    let result = db.query(&sql).unwrap();
+    assert_eq!(result.len(), 150_000);
+    let refusals = db.refusals();
+    assert_eq!(refusals.len(), 1, "{refusals:?}");
+    assert!(refusals[0].ends_with(&sql));
+    let metrics = result.metrics().unwrap();
+    for kind in ["Sort", "Aggregate"] {
+        assert!(operator(metrics, kind).bytes_spilled > 0);
+    }
+    assert_eq!(metrics.resource.bytes_read, 0);
+    let combined = metrics.resource.bytes_read_back;
+    // Release the result's reservations before giving each branch the same budget.
+    drop(result);
+    db.execute("SET engine='vectorized'").unwrap();
+    let reads = [sort, aggregate]
+        .map(|branch| db.query(branch).unwrap().metrics().unwrap().resource.bytes_read_back);
+    assert!(reads.iter().all(|&bytes| bytes > 0));
+    assert_eq!(combined, reads[0] + reads[1]);
+}
+
+#[test]
+fn failure_after_a_spilled_sort_does_not_publish_a_statement() {
+    let db = threaded(1);
+    db.execute("SET memory_limit='2MiB'").unwrap();
+    let before = brew_common::metrics::remembered_here();
+    let error = db
+        .query(
+            "SELECT CAST(CASE WHEN a=0 THEN 'bad' ELSE '1' END AS INTEGER)
+             FROM (SELECT r AS a, (r * 7919) % 1000003 AS b FROM range(40000) t(r) ORDER BY b, a) t",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("Could not convert string 'bad'"), "{error}");
+    assert_eq!(brew_common::metrics::remembered_here(), before);
+    let result = db.query("SELECT 1").unwrap();
+    assert_eq!(result.metrics().unwrap().resource.bytes_read_back, 0);
 }
 
 #[test]

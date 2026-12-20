@@ -403,6 +403,8 @@ pub(crate) fn drain(
         })?;
         // Before the next operator drains, since what it drains comes after what this one did.
         released(pipeline, cancel, &mut locals)?;
+        // The last delivery can cancel without another callback before combine.
+        cancel.check()?;
     }
     pipeline.sink().combine_state(locals.sink)
 }
