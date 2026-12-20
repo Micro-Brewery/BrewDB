@@ -201,6 +201,62 @@ fn executing_a_named_statement_with_overrides_preserves_its_cached_plan() {
 }
 
 #[test]
+fn optimizer_pragmas_override_the_database_default_for_one_session() {
+    let db = Database::new();
+    let a = db.connect();
+    let b = db.connect();
+    let sql = "SELECT 1 + 2";
+    let folded = a.plan(sql).unwrap();
+    let before = a.config_snapshot();
+    a.execute("PRAGMA disable_optimizer").unwrap();
+    let unfolded = a.plan(sql).unwrap();
+    assert!(unfolded.contains("\"+\""));
+    assert_eq!(before.text("enable_optimizer").unwrap(), "true");
+    assert_eq!(a.config_snapshot().source("enable_optimizer").unwrap(), Some(Scope::Session));
+    assert_eq!(b.plan(sql).unwrap(), folded);
+    assert!(a.execute("SET SESSION enable_optimizer = 'invalid'").is_err());
+    assert_eq!(a.plan(sql).unwrap(), unfolded);
+    // The list is global. The two upstream-only names leave folding enabled on b.
+    a.execute("SET disabled_optimizers = 'projection_placement,redundant_order_keys'").unwrap();
+    assert_eq!(b.plan(sql).unwrap(), folded);
+    assert_eq!(a.plan(sql).unwrap(), unfolded);
+    b.execute("SET disabled_optimizers = 'redundant_order_keys,expression_rewriter'").unwrap();
+    assert_eq!(b.plan(sql).unwrap(), unfolded);
+    assert!(a.execute("SET disabled_optimizers = 'top_n,no_such_pass'").is_err());
+    assert_eq!(
+        a.config_snapshot().text("disabled_optimizers").unwrap(),
+        "expression_rewriter,redundant_order_keys"
+    );
+    a.execute("PRAGMA enable_optimizer").unwrap();
+    assert_eq!(a.plan(sql).unwrap(), unfolded);
+    a.execute("RESET disabled_optimizers").unwrap();
+    assert_eq!(a.plan(sql).unwrap(), folded);
+    b.execute("SET enable_optimizer = false").unwrap();
+    assert_eq!(b.plan(sql).unwrap(), unfolded);
+    assert_eq!(a.plan(sql).unwrap(), folded);
+    a.execute("RESET SESSION enable_optimizer").unwrap();
+    assert_eq!(a.plan(sql).unwrap(), unfolded);
+}
+
+#[test]
+fn prepared_queries_use_the_current_optimizer_setting() {
+    let db = Database::new();
+    db.execute("CREATE SEQUENCE calls").unwrap();
+    let sql = "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t WHERE n<$1)
+               SELECT nextval('calls') FROM t LIMIT 1 OFFSET 1";
+    let prepared = db.prepare(sql).unwrap();
+    let run = || prepared.value(&[Value::Integer(6)]).unwrap();
+    // The limit stops the recursion after two rows only with limit pushdown.
+    assert_eq!(run(), Value::BigInt(2));
+    db.execute("PRAGMA disable_optimizer").unwrap();
+    assert_eq!(run(), Value::BigInt(4));
+    assert_eq!(run(), Value::BigInt(10));
+    db.execute("PRAGMA enable_optimizer").unwrap();
+    assert_eq!(run(), Value::BigInt(16));
+    assert_eq!(run(), Value::BigInt(18));
+}
+
+#[test]
 fn local_sql_and_pragma_writes_stay_on_the_connection() {
     let db = Database::new();
     let a = db.connect();

@@ -209,8 +209,12 @@ impl PhysicalPlan {
                         role
                     } else if operator.downcast_ref::<crate::CrossProduct>().is_some() {
                         ExecutionCapabilities::STREAM
-                    } else if operator.downcast_ref::<crate::SetOp>().is_some() {
-                        ExecutionCapabilities::BREAKER
+                    } else if let Some(set) = operator.downcast_ref::<crate::SetOp>() {
+                        if set.can_stream(self, at) {
+                            ExecutionCapabilities::STREAM
+                        } else {
+                            ExecutionCapabilities::BREAKER
+                        }
                     } else {
                         return Ok(None);
                     };
@@ -259,25 +263,31 @@ impl PhysicalPlan {
                 build,
                 pipeline,
                 output_pipeline: (capabilities != ExecutionCapabilities::SINK).then_some(output),
-                cutoff_scan: operator
-                    .downcast_ref::<crate::TopN>()
-                    .and_then(|top| self.cutoff_scan(top.input)),
+                cutoff_scan: match (operator.downcast_ref::<crate::TopN>(), driving) {
+                    (Some(_), Some(edge)) => self.cutoff_scan(edge.source)?,
+                    _ => None,
+                },
             });
         }
         graph.stages.reverse();
         Ok(Some(graph))
     }
 
-    // Only a routing candidate. arm_physical still has to prove the key mapping.
-    fn cutoff_scan(&self, mut at: usize) -> Option<PhysicalNodeId> {
+    /// Resolve the scan reachable from a TopN's input through filters and projections.
+    /// Legacy binding and external TopN sinks use the same route as the graph.
+    /// This only identifies a candidate. Binding still has to prove the ordering key.
+    ///
+    /// # Errors
+    /// Reject a foreign input or a missing unary port.
+    pub fn cutoff_scan(&self, mut input: PhysicalNodeId) -> Result<Option<PhysicalNodeId>> {
         loop {
-            let op = &self.operators()[at].node;
-            if let Some(project) = op.downcast_ref::<crate::Project>() {
-                at = project.input;
-            } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
-                at = filter.input;
+            let op = &self.operator(input)?.node;
+            if op.downcast_ref::<crate::Project>().is_some()
+                || op.downcast_ref::<crate::Filter>().is_some()
+            {
+                input = self.input_id(input, 0)?;
             } else {
-                return op.downcast_ref::<crate::TableScan>().map(|_| self.node_id(at));
+                return Ok(op.downcast_ref::<crate::TableScan>().map(|_| input));
             }
         }
     }

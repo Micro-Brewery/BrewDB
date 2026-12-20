@@ -6,11 +6,8 @@
 //! In push terms that is two pipelines and a dependency between them, and the pipeline that is
 //! depended on ends in a sink that keeps its rows and does nothing else.
 //!
-//! This is that sink, and there are two of it. [`Gather`] takes its input apart into rows, which
-//! come out through a [`Rows`] handle, and [`Keep`] holds the chunks as they were given to it and
-//! fills a [`Buffered`]. Which one an operator wants is decided by what it does with the side: one
-//! that answers a row at a time wants rows, and one that replays the side as it stands wants the
-//! chunks it was handed.
+//! [`Gathering`] stores individual rows for operators that consume them one at
+//! a time. [`Keep`] keeps the input chunks intact for replay through [`Buffered`].
 
 use std::sync::{Arc, Mutex};
 
@@ -24,40 +21,6 @@ use crate::operators::Buffered;
 use crate::operators::common::rows;
 use crate::operators::join::sideways::{self, Sideways};
 
-/// Rows somebody gathered, readable once the pipeline that filled them has finished.
-///
-/// Cloning one gives another handle on the same rows.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct Rows {
-    held: Arc<Mutex<Vec<Vec<Value>>>>,
-}
-
-impl Rows {
-    /// Take the rows out, leaving nothing behind.
-    ///
-    /// Taking rather than borrowing, because the one caller is a `finalize` that is about to turn
-    /// them into something else and holding two copies of a side of a join is the thing the memory
-    /// budget exists to stop.
-    ///
-    /// # Errors
-    ///
-    /// [`ErrorCode::Internal`](brew_common::ErrorCode::Internal) if a thread panicked while holding
-    /// them.
-    pub(crate) fn take(&self) -> Result<Vec<Vec<Value>>> {
-        Ok(std::mem::take(&mut *self.held.lock().map_err(poisoned)?))
-    }
-}
-
-/// A sink that keeps every row it is given.
-#[derive(Debug)]
-pub(crate) struct Gather {
-    memory: Memory,
-    out: Rows,
-    /// What the gathered rows are charged, kept until this sink is dropped, which is when the
-    /// operator that depended on them is done with them.
-    charged: Mutex<Vec<Reservation>>,
-}
-
 /// What one instance of a gather is holding.
 #[derive(Debug)]
 pub(crate) struct Gathering {
@@ -66,50 +29,6 @@ pub(crate) struct Gathering {
     /// What the vector holding the rows has been charged for, so that its doubling is charged once
     /// per growth rather than once per chunk. See [`rows::capacity`].
     counted: u64,
-}
-
-impl Gather {
-    /// A gather and the handle its rows come out of.
-    pub(crate) fn new(memory: &Memory) -> (Self, Rows) {
-        let out = Rows::default();
-        let gather =
-            Self { memory: memory.clone(), out: out.clone(), charged: Mutex::new(Vec::new()) };
-        (gather, out)
-    }
-}
-
-impl Sink for Gather {
-    type Local = Gathering;
-
-    fn local(&self) -> Gathering {
-        Gathering { rows: Vec::new(), charged: self.memory.reservation(), counted: 0 }
-    }
-
-    /// Not yet, because the rows come back out in the order they went in.
-    ///
-    /// A join reads this side row by row and a set operation walks it, so the order two instances
-    /// combined in is the order of part of the answer. Nothing here is wrong with more than one
-    /// instance, it is just that the answer would come out in an order that depends on which thread
-    /// read which morsel. What unblocks it is either a hash join, which does not care what order it
-    /// built in, or a gather that keeps the morsel each row came from the way the root does.
-    fn parallel(&self) -> bool {
-        false
-    }
-
-    fn sink(&self, chunk: &Chunk, local: &mut Gathering) -> Result<Progress> {
-        take(chunk, local)?;
-        Ok(Progress::More)
-    }
-
-    fn combine(&self, local: Gathering) -> Result<()> {
-        self.out.held.lock().map_err(poisoned)?.extend(local.rows);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
-        Ok(())
-    }
-
-    fn finalize(&self, _threads: &Lease<'_>) -> Result<()> {
-        Ok(())
-    }
 }
 
 /// Reads one chunk into rows and charges what they took.
@@ -160,11 +79,7 @@ pub(crate) fn take(chunk: &Chunk, local: &mut Gathering) -> Result<()> {
 #[derive(Debug)]
 pub(crate) struct Keep<'a> {
     memory: Memory,
-    chunks: Mutex<Vec<Chunk>>,
-    /// What the kept chunks are charged, until they are finished and the charge goes with them to
-    /// the [`Buffered`] that holds them from then on.
-    charged: Mutex<Vec<Reservation>>,
-    out: Buffered,
+    input: Mutex<Result<Option<KeptChunks>>>,
     /// The runtime filter of the join this side is about to be looked up by, where the operator on
     /// the other side of the dependency edge is a join that can use one. Empty for everything else,
     /// including every cross product, which is the other operator that keeps its side this way.
@@ -177,11 +92,36 @@ pub(crate) struct Keep<'a> {
     ordered: bool,
 }
 
+/// Combine the chunks and their reservations under the same lock so an abort drops both.
+#[derive(Debug)]
+struct KeptChunks {
+    /// Finalization consumes the publisher along with the input. A finished sink
+    /// must not keep the result alive after all its consumers have gone.
+    out: Buffered,
+    chunks: Vec<Chunk>,
+    charged: Vec<Reservation>,
+}
+
 /// What one instance of a keep is holding.
 #[derive(Debug)]
 pub(crate) struct Kept {
     chunks: Vec<Chunk>,
     charged: Reservation,
+}
+
+impl Kept {
+    /// Skip empty batches and charge before either cloning or moving the input.
+    fn reserve(&mut self, chunk: &Chunk) -> Result<bool> {
+        if chunk.is_empty() {
+            return Ok(false);
+        }
+        self.charged.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
+        Ok(true)
+    }
+}
+
+fn finished() -> Error {
+    Error::internal("kept chunks already finalized")
 }
 
 impl<'a> Keep<'a> {
@@ -200,13 +140,50 @@ impl<'a> Keep<'a> {
         let out = Buffered::new();
         let keep = Self {
             memory: memory.clone(),
-            chunks: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
-            out: out.clone(),
+            input: Mutex::new(Ok(Some(KeptChunks {
+                out: out.clone(),
+                chunks: Vec::new(),
+                charged: Vec::new(),
+            }))),
             sideways,
             ordered,
         };
         (keep, out)
+    }
+
+    /// Take the combined input for finalization, including any reservations for it.
+    fn take_input(&self) -> Result<KeptChunks> {
+        let mut input = self.input.lock().map_err(poisoned)?;
+        input.as_mut().map_err(|error| error.clone())?.take().ok_or_else(finished)
+    }
+
+    /// Publish a subset of the ordered input. Whole chunks move unchanged, while a
+    /// boundary selection can add dictionary storage even when it returns fewer rows.
+    pub(crate) fn finish_subset(
+        &self,
+        select: impl FnOnce(Vec<Chunk>, u64) -> Result<Vec<Chunk>>,
+    ) -> Result<()> {
+        let KeptChunks { out, chunks, mut charged } = self.take_input()?;
+        let rows = chunks.iter().map(|chunk| chunk.len() as u64).sum();
+        let kept = select(chunks, rows)?;
+        let bytes = kept.iter().map(|chunk| chunk.footprint() as u64).sum::<u64>();
+        let held = charged.iter().map(Reservation::bytes).sum::<u64>();
+        if bytes > held {
+            charged
+                .first_mut()
+                .ok_or_else(|| Error::internal("uncharged subset of kept chunks"))?
+                .grow(bytes - held)?;
+        } else if bytes < held && kept.iter().map(|chunk| chunk.len() as u64).sum::<u64>() < rows {
+            // A live input alias can temporarily reduce a shared page's footprint.
+            // Only release a reservation if the selection actually removed rows.
+            let mut release = held - bytes;
+            for charge in &mut charged {
+                let bytes = charge.bytes().min(release);
+                charge.shrink(bytes);
+                release -= bytes;
+            }
+        }
+        out.fill_charged(kept, charged)
     }
 
     /// Fills the runtime filter from the chunks this side turned out to hold.
@@ -260,19 +237,33 @@ impl Sink for Keep<'_> {
     }
 
     fn sink(&self, chunk: &Chunk, local: &mut Kept) -> Result<Progress> {
-        // An empty chunk is dropped rather than kept, because an operator replaying this side would
-        // pair every one of its rows with it and produce nothing each time.
-        if !chunk.is_empty() {
-            local.charged.grow(u64::try_from(chunk.footprint()).unwrap_or(u64::MAX))?;
+        if local.reserve(chunk)? {
             local.chunks.push(chunk.clone());
         }
         Ok(Progress::More)
     }
 
+    fn sink_taking(&self, chunk: &mut Chunk, local: &mut Kept) -> Result<Progress> {
+        if local.reserve(chunk)? {
+            local.chunks.push(std::mem::replace(chunk, Chunk::empty(&[])));
+        }
+        Ok(Progress::More)
+    }
+
     fn combine(&self, local: Kept) -> Result<()> {
-        self.chunks.lock().map_err(poisoned)?.extend(local.chunks);
-        self.charged.lock().map_err(poisoned)?.push(local.charged);
+        let mut input = self.input.lock().map_err(poisoned)?;
+        let kept = input.as_mut().map_err(|error| error.clone())?.as_mut().ok_or_else(finished)?;
+        kept.chunks.extend(local.chunks);
+        kept.charged.push(local.charged);
         Ok(())
+    }
+
+    fn abort(&self, error: &Error) {
+        if let Ok(mut input) = self.input.lock()
+            && matches!(*input, Ok(Some(_)))
+        {
+            *input = Err(error.clone());
+        }
     }
 
     fn finalize_degree(&self, ceiling: usize) -> usize {
@@ -280,12 +271,11 @@ impl Sink for Keep<'_> {
     }
 
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
-        let chunks = std::mem::take(&mut *self.chunks.lock().map_err(poisoned)?);
+        let KeptChunks { out, chunks, charged } = self.take_input()?;
         // Before the chunks are handed on, because handing them on is what lets the pipeline that
         // depends on this one start, and the scan in that pipeline reads the filter as it starts.
         self.fill(&chunks, threads)?;
-        self.out.charge(std::mem::take(&mut *self.charged.lock().map_err(poisoned)?))?;
-        self.out.fill(chunks)
+        out.fill_charged(chunks, charged)
     }
 }
 
@@ -324,10 +314,10 @@ pub(crate) fn widen(
 
 #[cfg(test)]
 mod tests {
-    use brew_common::{LogicalType, Memory, Value};
+    use brew_common::{LogicalType, Memory};
     use brew_vector::{Data, Vector};
 
-    use super::{Chunk, Gather, Keep, Sink};
+    use super::{Chunk, Keep, Sink};
 
     fn chunk(values: &[i32]) -> Chunk {
         let column = Vector::flat(LogicalType::Integer, Data::Int32(values.to_vec().into()))
@@ -335,58 +325,7 @@ mod tests {
         Chunk::new(vec![column]).expect("one column is one length")
     }
 
-    fn first(rows: &[Vec<Value>]) -> Vec<Value> {
-        rows.iter().map(|row| row[0].clone()).collect()
-    }
-
-    #[test]
-    fn what_goes_in_comes_out_in_the_order_it_was_combined() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-
-        let mut local = gather.local();
-        gather.sink(&chunk(&[1, 2]), &mut local).expect("two rows");
-        gather.sink(&chunk(&[3]), &mut local).expect("one more");
-        gather.combine(local).expect("the one instance");
-        gather.finalize(&brew_pipeline::Lease::alone()).expect("nothing to do");
-
-        assert_eq!(
-            first(&rows.take().expect("readable")),
-            [Value::Integer(1), Value::Integer(2), Value::Integer(3)]
-        );
-    }
-
-    /// Every instance's rows end up in the one list. What order the instances combine in is what
-    /// decides the order of the list, which is why the operator that reads it either does not care
-    /// or has to sort it, and a set operation does not care.
-    #[test]
-    fn two_instances_both_end_up_in_the_one_list() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-
-        let mut left = gather.local();
-        let mut right = gather.local();
-        gather.sink(&chunk(&[1]), &mut left).expect("one row");
-        gather.sink(&chunk(&[2]), &mut right).expect("one row");
-        gather.combine(left).expect("the first instance");
-        gather.combine(right).expect("the second instance");
-
-        assert_eq!(first(&rows.take().expect("readable")), [Value::Integer(1), Value::Integer(2)]);
-    }
-
-    /// Taking leaves nothing behind, because the caller is about to turn the rows into something
-    /// else and two copies of a side of a join is what the memory budget exists to stop.
-    #[test]
-    fn taking_the_rows_empties_them() {
-        let memory = Memory::unlimited();
-        let (gather, rows) = Gather::new(&memory);
-        gather.combine(gather.local()).expect("an instance that saw nothing");
-
-        assert!(rows.take().expect("readable").is_empty());
-        assert!(rows.take().expect("readable").is_empty());
-    }
-
-    /// The other sink in here. What goes in comes back as the chunks it went in as, and an empty
+    /// What goes in comes back as the chunks it went in as, and an empty
     /// one is not one of them, because an operator replaying this side would pair every row it has
     /// with it and produce nothing each time.
     #[test]
@@ -440,5 +379,20 @@ mod tests {
 
         let (looked_up, _) = Keep::watching(&memory, None, false);
         assert!(looked_up.parallel(), "a hash join reads these through a table of its own");
+    }
+
+    #[test]
+    fn abort_releases_input_and_rejects_late_workers() -> brew_common::Result<()> {
+        let memory = Memory::unlimited();
+        let (keep, out) = Keep::new(&memory);
+        let mut local = keep.local();
+        keep.sink(&chunk(&[1]), &mut local)?;
+        keep.combine(local)?;
+        keep.abort(&brew_common::Error::internal("cancelled"));
+        assert_eq!(memory.used(), 0);
+        assert!(keep.combine(keep.local()).is_err());
+        assert!(keep.finalize(&brew_pipeline::Lease::alone()).is_err());
+        assert!(out.is_empty()?);
+        Ok(())
     }
 }

@@ -12,9 +12,17 @@ pub struct OperatorState {
     inner: Box<dyn Any + Send>,
     /// Metrics must not charge resumed output as fresh input.
     resuming: bool,
+    pub(crate) downstream_may_stop: bool,
 }
 
 impl OperatorState {
+    /// Whether a later stream in this pipeline can stop before consuming the whole input.
+    /// A streaming sink's backpressure or disconnect does not impose a SQL row bound.
+    #[must_use]
+    pub const fn downstream_may_stop(&self) -> bool {
+        self.downstream_may_stop
+    }
+
     /// Whether the previous call still owes output from the same input chunk.
     #[must_use]
     pub const fn resuming(&self) -> bool {
@@ -28,7 +36,7 @@ impl OperatorState {
     /// Wrap some state.
     #[must_use]
     pub fn new<T: Send + 'static>(state: T) -> Self {
-        Self { inner: Box::new(state), resuming: false }
+        Self { inner: Box::new(state), resuming: false, downstream_may_stop: false }
     }
 
     /// Inspect the worker's current position without consuming a blocked delivery.

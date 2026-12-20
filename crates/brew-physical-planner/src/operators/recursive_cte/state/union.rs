@@ -1,8 +1,9 @@
-//! Append-only rows for an ordinary recursive UNION. Each iteration reads a
-//! frozen suffix of the list. Only its newly accepted rows extend that list.
+//! Ordinary UNION appends to one list across rounds and can deduplicate or
+//! stop at a cap. USING KEY gathers every row of one term in a fresh list.
+//! Only the keyed table subsequently applies replacements and folds.
 
-use super::{pack, poisoned};
-use crate::operators::common::{key, reserved_vec, rows};
+use super::{index::RowIndex, pack, poisoned};
+use crate::operators::common::{reserved_vec, rows};
 use brew_common::{Cancel, LogicalType, Memory, Reservation, Result, Value};
 use brew_pipeline::{Lease, Progress, Sink};
 use brew_vector::{Chunk, VECTOR_SIZE};
@@ -19,13 +20,18 @@ pub(super) struct UnionSink {
 #[derive(Debug)]
 pub(super) struct UnionRows {
     pub(super) out: Vec<Vec<Value>>,
-    held: Reservation,
-    seen: Option<Seen>,
+    pub(super) held: Reservation,
+    seen: Option<RowIndex>,
 }
 
 impl UnionSink {
     pub(super) fn new(memory: &Memory, all: bool, wanted: Option<usize>) -> Self {
         Self { rows: Mutex::new(UnionRows::new(memory, all)), wanted }
+    }
+
+    /// A keyed round carries its table reservation into the next gather.
+    pub(super) fn gather(held: Reservation) -> Self {
+        Self { rows: Mutex::new(UnionRows::all(Vec::new(), held)), wanted: None }
     }
 
     pub(super) fn take(&self, memory: &Memory) -> Result<UnionRows> {
@@ -70,13 +76,20 @@ impl UnionRows {
         Self {
             out: Vec::new(),
             held: memory.reservation(),
-            seen: (!all).then(|| Seen { slots: Vec::new(), held: memory.reservation() }),
+            seen: (!all).then(|| RowIndex::new(memory)),
         }
+    }
+
+    pub(super) fn all(out: Vec<Vec<Value>>, held: Reservation) -> Self {
+        Self { out, held, seen: None }
     }
 
     fn push(&mut self, row: Vec<Value>) -> Result<()> {
         let slot = if let Some(seen) = &mut self.seen {
-            let Some(slot) = seen.vacant(&self.out, &row)? else { return Ok(()) };
+            let slot = seen.entry(&self.out, &row, &[])?;
+            if *slot != usize::MAX {
+                return Ok(());
+            }
             Some(slot)
         } else {
             None
@@ -117,51 +130,8 @@ impl UnionRows {
     }
 }
 
-fn row_bytes(row: &Vec<Value>) -> u64 {
+pub(super) fn row_bytes(row: &Vec<Value>) -> u64 {
     rows::heap(row) + ((row.capacity() - row.len()) * size_of::<Value>()) as u64
-}
-
-/// Linear probing with the output itself as key storage. Row numbers survive
-/// growth of the outer vector. At most half the slots are occupied.
-#[derive(Debug)]
-struct Seen {
-    slots: Vec<usize>,
-    held: Reservation,
-}
-
-impl Seen {
-    fn vacant(&mut self, out: &[Vec<Value>], row: &[Value]) -> Result<Option<&mut usize>> {
-        if !self.slots.is_empty() {
-            let slot = Self::find(&self.slots, out, row);
-            if self.slots[slot] != usize::MAX {
-                return Ok(None);
-            }
-            if out.len() < self.slots.len() / 2 {
-                return Ok(Some(&mut self.slots[slot]));
-            }
-        }
-        let len = (self.slots.len() * 2).max(8);
-        let mut slots = reserved_vec::with_capacity(len, &mut self.held)?;
-        slots.resize(len, usize::MAX);
-        for (index, existing) in out.iter().enumerate() {
-            let at = Self::find(&slots, out, existing);
-            slots[at] = index;
-        }
-        let at = Self::find(&slots, out, row);
-        let old = reserved_vec::bytes(&self.slots);
-        self.slots = slots;
-        self.held.shrink(old);
-        Ok(Some(&mut self.slots[at]))
-    }
-
-    fn find(slots: &[usize], out: &[Vec<Value>], row: &[Value]) -> usize {
-        let mask = slots.len() - 1;
-        let mut at = key::digest(row) as usize & mask;
-        while slots[at] != usize::MAX && !key::same_row(&out[slots[at]], row) {
-            at = (at + 1) & mask;
-        }
-        at
-    }
 }
 
 #[cfg(test)]

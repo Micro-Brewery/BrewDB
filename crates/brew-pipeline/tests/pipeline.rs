@@ -489,6 +489,74 @@ fn a_limit_filled_during_drain_skips_later_upstream_tails() {
     assert_eq!(*sink.global.lock().unwrap(), 20);
 }
 
+#[derive(Debug, Default)]
+struct DrainReceiver {
+    cancel: Option<Cancel>,
+    calls: AtomicUsize,
+    combines: AtomicUsize,
+    aborts: AtomicUsize,
+}
+
+impl Sink for DrainReceiver {
+    type Local = ();
+
+    fn local(&self) {}
+
+    fn sink(&self, chunk: &Chunk, (): &mut ()) -> brew_common::Result<Progress> {
+        assert_eq!(self.calls.fetch_add(1, Ordering::Relaxed), 0);
+        assert_eq!(rows(std::slice::from_ref(chunk)), [10]);
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+            Ok(Progress::More)
+        } else {
+            Err(brew_common::Error::invalid_input("drain rejected"))
+        }
+    }
+
+    fn combine(&self, (): ()) -> brew_common::Result<()> {
+        self.combines.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn finalize(&self, _: &Lease<'_>) -> brew_common::Result<()> {
+        panic!("a failed drain must not finalize")
+    }
+
+    fn abort(&self, _: &brew_common::Error) {
+        self.aborts.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn an_interrupted_or_rejected_drain_never_combines_its_local_state() {
+    for instances in [1, 2] {
+        for interrupt in [false, true] {
+            let cancel = Cancel::new();
+            let sink = Arc::new(DrainReceiver {
+                cancel: interrupt.then(|| cancel.clone()),
+                ..Default::default()
+            });
+            let counters = Arc::new(Counters::new(0, 0, "Tail"));
+            let built = pipeline(Arc::new(Counting::new(vec![], 1, 1)), sink.clone())
+                .then(watch_stream(Arc::new(Tail::default()), counters.clone()));
+            let error = if instances == 1 {
+                run_serial(&built, &cancel)
+            } else {
+                run_parallel(&built, &cancel, &Pool::new(2).lease_all(2), instances).map(|_| ())
+            }
+            .unwrap_err();
+            assert_eq!(
+                error.code(),
+                if interrupt { ErrorCode::Interrupt } else { ErrorCode::InvalidInput }
+            );
+            assert_eq!(counters.snapshot().rows_out, 1);
+            assert_eq!(sink.calls.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.aborts.load(Ordering::Relaxed), 1);
+            assert_eq!(sink.combines.load(Ordering::Relaxed), instances);
+        }
+    }
+}
+
 /// Like a projection that yields the prefix preceding a bad row and fails on its next call.
 #[derive(Debug)]
 struct DeferredError(Option<Cancel>);

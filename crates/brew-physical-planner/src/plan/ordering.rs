@@ -17,6 +17,12 @@ enum OutputOrdering<'a> {
 
 impl<'a> OutputOrdering<'a> {
     fn of(node: &'a dyn PhysicalOperator) -> Self {
+        // An extension normally inherits the binder's implicit guarantee for
+        // unchanged WITH TIES. A hash exchange breaks even an explicit sort.
+        #[cfg(test)]
+        if node.downcast_ref::<crate::operators::exchange::HashExchange>().is_some() {
+            return Self::Unordered;
+        }
         if let Some(sort) = node.downcast_ref::<Sort>() {
             Self::Full(sort)
         } else if let Some(top) = node.downcast_ref::<TopN>() {
@@ -114,6 +120,10 @@ pub(super) fn ordering_changed(
                 || a.offset != b.offset
                 || !same_keys(source, a.effective_keys(source)?, b.effective_keys(source)?)
         }
+        // Keeping a HashExchange still destroys global order, but does
+        // not itself change the guarantee on a no-op rebuild.
+        #[cfg(test)]
+        (OutputOrdering::Unordered, OutputOrdering::Unordered) => false,
         (Unknown, Unknown) => false,
         _ => true,
     })

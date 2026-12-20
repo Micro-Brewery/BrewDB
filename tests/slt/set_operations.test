@@ -104,3 +104,208 @@ SELECT * FROM (
 1	2
 1	NULL
 2	3
+
+# One LIMIT and OFFSET span a full chunk and the change of input.
+query IT
+SELECT x, typeof(x) FROM (
+  SELECT i::INTEGER x FROM range(8192) t(i)
+  UNION ALL SELECT j AS other_name FROM range(20000,28193) u(j)
+) t LIMIT 3 OFFSET 8191;
+----
+8191	BIGINT
+20000	BIGINT
+20001	BIGINT
+
+# The first right chunk straddles an output boundary. The aggregate sees both inputs.
+query IIII
+SELECT count(*), sum(x), count(y), sum(length(y)) FROM (
+  SELECT i x, CASE WHEN i = 8192 THEN NULL ELSE repeat('l', 257) END y FROM range(8193) t(i)
+  UNION ALL SELECT i, repeat('r', 257) FROM range(8193,16385) t(i)
+) s;
+----
+16385	134225920	16384	4210688
+
+query I
+SELECT count(*) FROM (SELECT 1 WHERE false UNION ALL SELECT 2 WHERE false) t;
+----
+0
+
+query I
+SELECT 1 WHERE false UNION ALL VALUES (2), (NULL), (2);
+----
+2
+NULL
+2
+
+query I
+VALUES (3), (NULL) UNION ALL SELECT 1 WHERE false;
+----
+3
+NULL
+
+# The build runs first, but the probe's rows are returned first.
+statement ok
+CREATE SEQUENCE union_calls;
+
+query I
+SELECT nextval('union_calls') UNION ALL SELECT nextval('union_calls');
+----
+2
+1
+
+query I
+SELECT nextval('union_calls') UNION ALL SELECT nextval('union_calls') LIMIT 1;
+----
+4
+
+# Both rows reach the volatile filter before LIMIT stops this output batch.
+query I
+SELECT x FROM (SELECT 1 x UNION ALL SELECT 2) t WHERE nextval('union_calls') > 0 LIMIT 1;
+----
+1
+
+query I
+SELECT nextval('union_calls');
+----
+7
+
+statement error
+SELECT ('left' || i)::INT FROM range(1) t(i)
+UNION ALL SELECT ('right' || i)::INT FROM range(1) t(i) LIMIT 1;
+----
+right0
+
+statement error
+SELECT x FROM (SELECT '1' x UNION ALL SELECT 'bad') t WHERE x::INT > 0 LIMIT 1;
+----
+bad
+
+# Eager VALUES evaluate right before left even when the consumer stops.
+query I
+VALUES (nextval('union_calls')) UNION ALL VALUES (nextval('union_calls')) LIMIT 1;
+----
+9
+
+query I
+SELECT x FROM (VALUES (1) UNION ALL VALUES (2)) t(x)
+WHERE nextval('union_calls') > 0 LIMIT 1;
+----
+1
+
+query I
+SELECT nextval('union_calls');
+----
+12
+
+statement error
+VALUES (('left' || nextval('union_calls')::VARCHAR)::INT)
+UNION ALL VALUES (('right' || nextval('union_calls')::VARCHAR)::INT) LIMIT 1;
+----
+right13
+
+statement error
+SELECT x FROM (VALUES ('1') UNION ALL VALUES ('bad')) t(x)
+WHERE x::INT > 0 LIMIT 1;
+----
+bad
+
+query II
+SELECT x,y FROM (VALUES (1,10),(2,20) UNION ALL VALUES (3,30),(4,40)) t(x,y)
+LIMIT 2 OFFSET 1;
+----
+2	20
+3	30
+
+query III
+SELECT x,count(*),sum(y) FROM (
+  VALUES (1,10),(2,20) UNION ALL VALUES (1,30),(2,NULL)
+) t(x,y) GROUP BY x;
+----
+1	2	40
+2	2	20
+
+# Filter the entire batch before OFFSET skips the first match.
+statement ok
+CREATE SEQUENCE union_filter;
+
+query I
+SELECT x FROM (
+  VALUES (1),(2) UNION ALL VALUES (3),(4)
+) t(x) WHERE nextval('union_filter') % 2 = 0 LIMIT 1 OFFSET 1;
+----
+4
+
+query I
+SELECT nextval('union_filter');
+----
+5
+
+# The filter spends 1..4, then the projection spends 5 on the skipped match.
+statement ok
+CREATE SEQUENCE union_offset;
+
+query II
+SELECT x, nextval('union_offset') FROM (
+  VALUES (1),(2) UNION ALL VALUES (3),(4)
+) t(x) WHERE nextval('union_offset') % 2 = 0 LIMIT 1 OFFSET 1;
+----
+4	6
+
+query I
+SELECT nextval('union_offset');
+----
+7
+
+# The first failing cast belongs to the skipped row. Both strings were
+# produced before the cast failed, and the same connection is usable again.
+statement ok
+CREATE SEQUENCE offset_error;
+
+statement error
+SELECT (x || nextval('offset_error')::VARCHAR)::INT
+FROM (VALUES ('skip'), ('keep')) t(x) LIMIT 1 OFFSET 1;
+----
+skip1
+
+query I
+SELECT nextval('offset_error');
+----
+3
+
+# Without a limit, the final cast fails on the second sequence value.
+statement ok
+CREATE SEQUENCE projection_error;
+
+statement error
+SELECT (x || nextval('projection_error')::VARCHAR)::INT
+FROM (VALUES ('1'), ('bad')) t(x);
+----
+bad2
+
+query I
+SELECT nextval('projection_error');
+----
+3
+
+# A scalar OFFSET is read once and the skipped row still takes a value.
+statement ok
+CREATE SEQUENCE offset_bound;
+
+statement ok
+CREATE SEQUENCE offset_target;
+
+query II
+SELECT x, nextval('offset_target') FROM (VALUES (1),(2)) t(x)
+LIMIT 1 OFFSET (SELECT nextval('offset_bound'));
+----
+2	2
+
+query II
+SELECT nextval('offset_bound'), nextval('offset_target');
+----
+2	3
+
+query I
+SELECT x FROM (VALUES (1),(2) UNION ALL VALUES (3),(4)) t(x)
+WHERE x > 4 LIMIT 1;
+----

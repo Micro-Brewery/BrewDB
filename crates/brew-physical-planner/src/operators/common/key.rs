@@ -50,13 +50,13 @@ pub(crate) fn same_row(left: &[Value], right: &[Value]) -> bool {
     left.len() == right.len() && left.iter().zip(right).all(|(a, b)| same(a, b))
 }
 
-pub(crate) fn digest(row: &[Value]) -> u64 {
+pub(crate) fn digest<'a>(row: impl IntoIterator<Item = &'a Value>) -> u64 {
     let mut state = Digest::default();
     hash_row(row, &mut state);
     state.finish()
 }
 
-fn hash_row<H: Hasher>(row: &[Value], state: &mut H) {
+fn hash_row<'a, H: Hasher>(row: impl IntoIterator<Item = &'a Value>, state: &mut H) {
     for value in row {
         hash_value(value, state);
     }
