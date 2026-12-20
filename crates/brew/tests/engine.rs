@@ -477,6 +477,47 @@ fn switching_tiers_at_every_morsel_answers_what_one_tier_answers() {
 }
 
 #[test]
+fn compiled_distinct_budget_failure_does_not_replay_on_the_vectorized_engine() {
+    let db = Database::new();
+    db.execute("SET threads = 1").unwrap();
+    db.execute("CREATE TABLE numbers AS SELECT i FROM range(160000) t(i)").unwrap();
+    let sql = "SELECT count(DISTINCT i) FROM numbers";
+    db.execute("SET engine = 'vectorized'").unwrap();
+    db.execute("SET memory_limit = '3MiB'").unwrap();
+    let expected = rows(&db, sql);
+    assert_eq!(expected, vec![vec![Value::BigInt(160000)]]);
+    db.execute("SET engine = 'compiled'").unwrap();
+    // One worker replaces a full 2 MiB pair buffer with a 4 MiB one.
+    let peak = 6 * 1024 * 1024;
+    for tier in ["auto", "clif"] {
+        if tier == "clif" && !cfg!(feature = "qc-clif") {
+            continue;
+        }
+        db.execute(&format!("SET qc_tier = '{tier}'")).unwrap();
+        for ablate in ["none", "append"] {
+            db.execute(&format!("SET qc_ablate = '{ablate}'")).unwrap();
+            for limit in [3 * 1024 * 1024, peak - 1] {
+                db.execute(&format!("SET memory_limit = '{limit}B'")).unwrap();
+                assert_eq!(db.query(sql).unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                assert_eq!(db.memory().used(), 0);
+            }
+            db.execute(&format!("SET memory_limit = '{peak}B'")).unwrap();
+            let result = db.query(sql).unwrap();
+            assert_eq!(result.rows().collect::<Vec<_>>(), expected);
+            let code = &result.metrics().unwrap().codegen;
+            assert!(code.functions > 0);
+            if cfg!(target_arch = "x86_64") || tier == "clif" {
+                assert_eq!(code.native, code.functions, "{code:?}");
+            }
+            drop(result);
+            assert_eq!(db.memory().peak(), peak);
+            assert_eq!(db.memory().used(), 0);
+        }
+    }
+    assert!(db.refusals().is_empty());
+}
+
+#[test]
 fn compiled_top_n_budget_failure_does_not_replay_on_the_vectorized_engine() {
     use brew_vector::{Chunk, Vector};
 
