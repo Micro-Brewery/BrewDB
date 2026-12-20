@@ -11,7 +11,7 @@ pub(super) fn try_prepare<'a>(
     at: usize,
     context: &brew_physical_planner::PrepareContext<'_, 'a>,
     counters: Option<Arc<Counters>>,
-    options: pipeline_builder::InputOptions<'_>,
+    options: pipeline_builder::InputOptions<'_, 'a>,
 ) -> Result<Option<OperatorStates<'a>>> {
     let erased: Arc<dyn std::any::Any + Send + Sync> = operator.node.clone();
     let Ok(scan) = erased.downcast::<TableScan>() else {
@@ -25,13 +25,13 @@ pub(super) fn try_prepare<'a>(
 
     let accepts =
         matches!(scan.source, TableScanSource::Catalog { .. } | TableScanSource::Bound { .. });
-    let mut also = std::mem::take(&mut building.above);
+    let mut also = options.above;
     also.retain(|filter| accepts && filter.attach(occurrence));
     let mut filters = Filters {
         pushed: scan.predicate.clone(),
         preserve_columns: building.join_dependencies[at].preserve_columns(),
         marks: context.marking,
-        sideways: building.sideways.take().filter(|filter| accepts && filter.attach(occurrence)),
+        sideways: options.sideways.filter(|filter| accepts && filter.attach(occurrence)),
         also,
         cutoff: options
             .cutoff

@@ -47,6 +47,18 @@ SELECT * FROM (
 65420	-65420
 65419	-65419
 
+# Read a wide string column followed by a narrow key across an output boundary.
+query II
+SELECT length(s), r FROM (
+    SELECT CASE WHEN r % 2 = 0 THEN repeat('x', 97) ELSE 'a' END AS s, r
+    FROM range(40000) t(r) ORDER BY r DESC OFFSET 1
+) t LIMIT 4 OFFSET 8189;
+----
+1	31809
+97	31808
+1	31807
+97	31806
+
 statement ok
 SET memory_limit = '6MiB';
 
@@ -55,6 +67,17 @@ EXPLAIN ANALYZE SELECT r::VARCHAR AS k, min(r), count(*)
 FROM range(30000) t(r) GROUP BY k;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Aggregate\) spilled .*
+
+# Check the groups and filtered values across replay, including NULL and long arguments.
+query III
+SELECT count(*), sum(m), sum(n) FROM (
+    SELECT r::VARCHAR AS k, min(r) AS m,
+           count(CASE WHEN r % 11 = 0 THEN NULL ELSE repeat('x', 97) END)
+               FILTER (WHERE r % 3 = 0) AS n
+    FROM range(30000) t(r) GROUP BY k
+) g;
+----
+30000	449985000	9090
 
 statement ok
 RESET memory_limit;

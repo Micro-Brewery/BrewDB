@@ -26,6 +26,9 @@ impl TableScan {
     ) -> Result<Arc<ScanState<'q>>> {
         let scan = self;
         filters.cutoff = filters.cutoff.filter(|cut| cut.accepts_scan(context.logical, &scan));
+        filters.sideways =
+            filters.sideways.filter(|feed| feed.accepts_scan(context.logical, &scan));
+        filters.also.retain(|feed| feed.accepts_scan(context.logical, &scan));
         let cursor: Box<dyn crate::ScanCursor + 'q> = match &scan.source {
             TableScanSource::Series(call) => Box::new(Series::new(
                 context.plan,

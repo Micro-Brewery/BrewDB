@@ -55,6 +55,17 @@ ORDER BY 1, 2, 3;
 ----
 ann	dog	fish
 
+# The same table drives both semi joins. Only the outer probe requires a cat.
+query IT
+SELECT p.owner, p.pet FROM pets p
+SEMI JOIN (
+    SELECT q.owner FROM pets q SEMI JOIN people r ON q.owner = r.id
+    WHERE q.pet = 'dog'
+) s ON p.owner = s.owner + 1
+SEMI JOIN (SELECT owner FROM pets WHERE pet = 'cat') t ON p.owner = t.owner;
+----
+2	cat
+
 # Mixing a range join and a hash join still consumes each input once.
 query TTT
 SELECT p.name, a.pet, b.pet

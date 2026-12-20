@@ -178,7 +178,7 @@ pub fn build_measured<'a>(
         BuildUnder { cancel, memory, seams, session, report, cutoff: None, explain: None },
         None,
         false,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -241,7 +241,7 @@ pub fn build_measured_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         false,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -274,7 +274,7 @@ pub fn build_pruned_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         true,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -310,7 +310,7 @@ pub fn build_cut_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -321,6 +321,8 @@ pub fn build_cut_into<'a>(
 /// A caller running a join's build side itself fills each handoff
 /// from the keys its own table holds, before the scan is built, and the scan reads it as it would
 /// read one the vectorized engine's build side filled. See [`Handoff`].
+/// Create fresh handoffs for the matching scan and statement view. A change of
+/// scan origin, catalog table or key column disables the affected handoff.
 ///
 /// # Errors
 ///
@@ -349,7 +351,7 @@ pub fn build_handed_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned,
-        handoffs.iter().map(Handoff::filter).collect(),
+        handoffs,
     )
 }
 
@@ -404,7 +406,7 @@ fn build_measured_with_sink<'a>(
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: bool,
-    handoffs: Vec<Arc<Sideways<'a>>>,
+    handoffs: &[Handoff<'a>],
 ) -> Result<Query<'a>> {
     let mode = if pruning_only { RootMode::PruneFilter } else { RootMode::Execute };
     build_from(plan, catalog, under, sink, mode, handoffs, plan.root(), Vec::new())
@@ -451,7 +453,7 @@ fn build_root<'a>(
         cutoff: None,
         explain: ctx.explain,
     };
-    build_from(plan, ctx.resolver, under, None, mode, Vec::new(), plan.root(), Vec::new())
+    build_from(plan, ctx.resolver, under, None, mode, &[], plan.root(), Vec::new())
 }
 
 enum RootMode<'p, 'a> {
@@ -493,7 +495,7 @@ pub(crate) fn build_round<'a>(
         under,
         Some(sink),
         RootMode::Planned(&round.recursive, statistics::AggregateStatistics::default()),
-        Vec::new(),
+        &[],
         round.recursive.root().logical_output(),
         held,
     )
@@ -535,13 +537,12 @@ fn build_from<'a>(
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     mode: RootMode<'_, 'a>,
-    handoffs: Vec<Arc<Sideways<'a>>>,
+    handoffs: &[Handoff<'a>],
     top: NodeRef,
     held: Vec<Held>,
 ) -> Result<Query<'a>> {
     let BuildUnder { cancel, memory, seams, session, report, cutoff, explain } = under;
     let shape = Shape::under(plan, top);
-    let mut handoffs = handoffs.into_iter();
     let mut building = Building {
         join_dependencies: Vec::new(),
         aggregate_statistics: statistics::AggregateStatistics::default(),
@@ -561,12 +562,10 @@ fn build_from<'a>(
         done: Vec::new(),
         reads: false,
         drivers: Vec::new(),
-        sideways: handoffs.next(),
-        above: handoffs.collect(),
         armed: Vec::new(),
         held,
     };
-    let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff)? {
+    let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff, handoffs)? {
         pipeline_builder::PreparedRoot::Open(segment) => segment,
         pipeline_builder::PreparedRoot::Terminal(schema) => {
             return Ok(
@@ -744,20 +743,8 @@ struct Building<'a, 'b> {
     reads: bool,
     /// One per entry of `done`, in the same order.
     drivers: Vec<Arc<Driver>>,
-    /// Runtime feedback from a join for its driving scan. Unlike static
-    /// predicate bounds this can travel through filters and projections.
-    sideways: Option<Arc<Sideways<'a>>>,
-    /// The runtime filters of joins further up, for the same scan.
-    ///
-    /// A join's own filter stops at the next join down, and these are the ones that went on through
-    /// it because that join lets a driving row's columns through unchanged. See
-    /// [`sideways::through_physical`] for which joins do. Cleared by every node that `sideways` is cleared
-    /// by and that is not such a join.
-    above: Vec<Arc<Sideways<'a>>>,
-    /// Every join's runtime filter, in the order the joins were built.
-    ///
-    /// A join reads the ones its driving side added to narrow its own table. See
-    /// [`crate::join::hash_join::Probe::narrowed_by`].
+    /// Armed filters returned by the probe input for narrowing a parent hash table.
+    /// Reuse one buffer across driving paths. Only the current path's suffix is visible.
     armed: Vec<Arc<Sideways<'a>>>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,

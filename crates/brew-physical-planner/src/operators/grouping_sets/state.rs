@@ -64,10 +64,10 @@ impl<'a> GroupingSetsSink<'a> {
                 plan,
                 input,
                 operator.index,
-                &keys,
-                calls,
+                (&keys, calls),
                 resources.memory,
                 resources.counters.cloned(),
+                resources.cancel.clone(),
             )?;
             let aggregate = aggregate.in_session(session);
             let aggregate = if session.rules().enabled(brew_common::Rule::MemoryReservation) {
