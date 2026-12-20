@@ -300,3 +300,55 @@ fn values_is_a_definition_like_any_other() {
     assert_eq!(result.names(), ["col0"]);
     assert_eq!(result.len(), 2);
 }
+
+#[test]
+fn a_prepared_definition_starts_fresh_after_failure_and_reexecution() {
+    for engine in ["vectorized", "compiled"] {
+        let db = Database::new();
+        db.execute(&format!("SET engine='{engine}'")).unwrap();
+        db.execute("SET threads=1").unwrap();
+        let statement = db
+            .prepare(
+                "WITH c AS MATERIALIZED (SELECT i + CAST(? AS BIGINT) AS k FROM range(16385) r(i)) \
+                 SELECT sum(a.k) FROM c a JOIN c b ON a.k=b.k",
+            )
+            .unwrap();
+
+        db.execute("SET memory_limit='32KiB'").unwrap();
+        let before = db.memory().used();
+        let error = statement.execute(&[Value::Integer(0)]).unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(db.memory().used(), before);
+        db.execute("RESET memory_limit").unwrap();
+        for offset in [1, -2, 0] {
+            assert_eq!(
+                statement.value(&[Value::Integer(offset)]).unwrap(),
+                Value::HugeInt(16_385 * (8192 + i128::from(offset))),
+            );
+            assert_eq!(db.memory().used(), before);
+        }
+    }
+}
+
+#[test]
+fn cancellation_discards_an_unfinished_definition() {
+    let db = Database::new();
+    db.execute("SET threads=1").unwrap();
+    db.execute("SET max_execution_time=10").unwrap();
+    let before = db.memory().used();
+    for sql in [
+        "WITH c AS MATERIALIZED (SELECT i FROM range(100000000) r(i)) SELECT i FROM c LIMIT 1",
+        "WITH RECURSIVE step(k) AS MATERIALIZED (SELECT 1), \
+         t(n) AS (SELECT 1 UNION ALL SELECT n+k FROM t, step) SELECT count(*) FROM t",
+    ] {
+        let error = db.query(sql).unwrap_err();
+        assert!(error.to_string().contains("maximum execution time"), "{error}");
+        assert_eq!(db.memory().used(), before);
+    }
+    db.execute("RESET max_execution_time").unwrap();
+    assert_eq!(
+        integers(&db, "WITH step(k) AS MATERIALIZED (SELECT 7) SELECT k FROM step LIMIT 1"),
+        [7]
+    );
+    assert_eq!(db.memory().used(), before);
+}

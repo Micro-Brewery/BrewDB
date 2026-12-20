@@ -70,3 +70,26 @@ fn prepared_windows_keep_frames_null_policies_and_compiled_fallback() {
         );
     }
 }
+
+#[test]
+fn a_prepared_window_recovers_after_an_invalid_frame_in_the_last_row() {
+    let database = Database::new();
+    let statement = database
+        .prepare(
+            "SELECT count(*) OVER (ORDER BY i RANGE BETWEEN d PRECEDING AND CURRENT ROW)
+             FROM (VALUES (1, 0), (2, 1), (3, CAST(? AS INTEGER))) t(i, d) ORDER BY i",
+        )
+        .unwrap();
+    for distance in [0, -1, 2, 1] {
+        let result = statement.execute(&[Value::Integer(distance)]);
+        if distance < 0 {
+            assert_eq!(result.unwrap_err().message(), "Invalid RANGE PRECEDING value");
+        } else {
+            let counts: Vec<_> = result.unwrap().rows().map(|row| row[0].clone()).collect();
+            assert_eq!(
+                counts,
+                vec![Value::BigInt(1), Value::BigInt(2), Value::BigInt(i64::from(distance) + 1)]
+            );
+        }
+    }
+}

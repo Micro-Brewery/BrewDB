@@ -1021,15 +1021,12 @@ impl<'a> Gen<'a> {
                 }
                 self.define(v, d);
             }
-            Op::Fneg | Op::Fabs if from == Ty::F64 && to == Ty::F64 => {
+            Op::Fneg | Op::Fabs if from == to && from.is_float() => {
                 let d = self.take(a)?;
-                let (op, m) = if i.op == Op::Fneg {
-                    (Alu::Xor, 1u64 << 63)
-                } else {
-                    (Alu::And, !(1u64 << 63))
-                };
+                let sign = 1u64 << (w - 1);
+                let (op, m) = if i.op == Op::Fneg { (Alu::Xor, sign) } else { (Alu::And, !sign) };
                 self.asm.mov_imm(T1, m);
-                self.asm.alu(op, Size::Q, d, T1);
+                self.asm.alu(op, size(from), d, T1);
                 self.define(v, d);
             }
             Op::Fsqrt if from == to && from.is_float() => {

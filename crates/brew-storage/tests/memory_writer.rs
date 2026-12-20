@@ -358,3 +358,105 @@ fn parallel_statistics_and_sealing_use_owned_text() -> Result<()> {
     assert_eq!(source.reads.load(Ordering::Relaxed), VECTOR_SIZE * count);
     Ok(())
 }
+
+#[test]
+fn repeated_dictionary_text_shares_owned_bytes_after_sealing() -> Result<()> {
+    const FIRST: &[u8] = b"first long value";
+    const LAST: &[u8] = b"the last long value";
+
+    #[derive(Debug)]
+    struct Sparse {
+        reads: AtomicUsize,
+        readable: usize,
+    }
+
+    impl brew_vector::TextSource for Sparse {
+        fn len(&self) -> usize {
+            1_000_000
+        }
+
+        fn bytes_at(&self, index: usize) -> Result<Option<&[u8]>> {
+            if self.reads.fetch_add(1, Ordering::Relaxed) >= self.readable {
+                return Err(brew_common::Error::internal("external read failed"));
+            }
+            match index {
+                7 => Ok(Some(FIRST)),
+                999_999 => Ok(Some(LAST)),
+                _ => Err(brew_common::Error::internal("unused dictionary entry")),
+            }
+        }
+
+        fn footprint(&self) -> usize {
+            0
+        }
+    }
+
+    let groups = 2;
+    let chunks = groups * brew_storage::memory::ROWS_PER_GROUP / VECTOR_SIZE;
+    for workers in [1, 4] {
+        let mut table = MemoryTable::new(vec![LogicalType::Varchar]);
+        let old = table.clone();
+        for readable in [chunks * 2 - 1, chunks * 2] {
+            let source = Arc::new(Sparse { reads: AtomicUsize::new(0), readable });
+            let codes = [999_999, 7].into_iter().cycle().take(VECTOR_SIZE).collect();
+            let leaf = Vector::external_text(LogicalType::Varchar, source.clone())?;
+            let column = Vector::stable_dictionary(codes, Arc::new(leaf))?;
+            let result = table.append_all(vec![Chunk::new(vec![column])?; chunks], workers);
+            assert_eq!(Arc::strong_count(&source), 1);
+            if readable < chunks * 2 {
+                assert_eq!(result.unwrap_err().message(), "external read failed");
+                assert!(table.is_empty());
+                assert_eq!(table.group_count(), 0);
+                continue;
+            }
+            result?;
+            assert_eq!(table.group_count(), groups);
+            assert_eq!(table.distinct_values(0), Some(2));
+            for at in 0..chunks {
+                let page = table.read(at, &[0])?;
+                let column = page.column(0)?;
+                let (_, arena) = column.text_parts().expect("sealed text");
+                assert!(arena.len() <= chunks / groups * (FIRST.len() + LAST.len()));
+                assert_eq!(column.try_bytes_at(0)?, Some(LAST));
+                assert_eq!(column.try_bytes_at(VECTOR_SIZE - 1)?, Some(FIRST));
+            }
+            assert_eq!(source.reads.load(Ordering::Relaxed), chunks * 2);
+            assert!(old.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn indirect_dictionary_text_skips_nulls_and_preserves_binary_values() -> Result<()> {
+    use brew_vector::{NO_ROW, Validity};
+
+    let bytes = b"long binary value \xff";
+    for ty in [LogicalType::Varchar, LogicalType::Blob] {
+        let source =
+            Arc::new(Text { len: 3, reads: AtomicUsize::new(0), readable: 1, bytes: Some(bytes) });
+        let leaf = Vector::external_text(ty.clone(), source.clone())?
+            .with_validity(Validity::from_run(&[true, false, true]));
+        let dict = Vector::dictionary(vec![2, 2, 1, 0], leaf)?
+            .with_validity(Validity::from_run(&[false, true, true, true]));
+        let runs = Vector::runs(vec![2, 4, 6, 8], dict)?;
+        // The first two runs share a code but only one is valid. Never visit the last run.
+        let column = Vector::gathered(Arc::new(runs), Arc::new(vec![0, 3, 4, NO_ROW, 2, 3]))?;
+        let mut table = MemoryTable::new(vec![ty.clone()]);
+        let result = table.append(Chunk::new(vec![column])?);
+        if ty == LogicalType::Varchar {
+            assert!(result.unwrap_err().message().contains("invalid UTF-8"));
+            assert!(table.is_empty());
+        } else {
+            result?;
+            assert_eq!(table.null_count(0)?, 3);
+            let page = table.read(0, &[0])?;
+            for row in 0..6 {
+                let expected = if matches!(row, 1 | 4 | 5) { Some(bytes.as_slice()) } else { None };
+                assert_eq!(page.column(0)?.try_bytes_at(row)?, expected);
+            }
+        }
+        assert_eq!(source.reads.load(Ordering::Relaxed), 1);
+    }
+    Ok(())
+}

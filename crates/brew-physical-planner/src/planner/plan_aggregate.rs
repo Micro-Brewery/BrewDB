@@ -52,7 +52,8 @@ pub(super) fn plan_consistent(
         columns,
         reducer,
         output: BoundSchema::numbered(fields, index),
-        provided: Properties { boundedness: Boundedness::Finite },
+        // The reducer's hidden leaves are planned only at execution.
+        provided: Properties { boundedness: Boundedness::Unknown },
     }))
 }
 

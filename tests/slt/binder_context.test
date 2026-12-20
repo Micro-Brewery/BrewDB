@@ -73,3 +73,17 @@ query I
 EXECUTE picked(0);
 ----
 100
+
+# The argument and the prepared predicate must see the same transaction on every execution.
+statement ok
+PREPARE matching_txn AS SELECT id FROM items WHERE txid_current() = ?;
+
+query I
+EXECUTE matching_txn(txid_current());
+----
+100
+
+query I
+EXECUTE matching_txn(txid_current());
+----
+100

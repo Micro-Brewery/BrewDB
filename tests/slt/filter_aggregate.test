@@ -1,0 +1,66 @@
+# name: slt/filter_aggregate.test
+# description: Only rows retained by WHERE reach grouped expressions.
+# group: [smoke]
+
+statement ok
+CREATE TABLE selected_rows (keep_row BOOLEAN, k INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO selected_rows VALUES (false, 9, 'bad'), (true, 1, '7'),
+    (true, 1, '7'), (true, NULL, NULL), (true, NULL, '2');
+
+# Four of five rows survive. The rejected cast must not fail the group.
+query III
+SELECT k, min(v::INTEGER), count(*) FROM selected_rows
+WHERE keep_row GROUP BY k ORDER BY k NULLS LAST;
+----
+1	7	2
+NULL	2	2
+
+# Both groups have two rows but different minima. The outer aggregation
+# must consume the completed inner result, including the NULL key's row.
+query III
+SELECT n, count(*), min(m) FROM (
+    SELECT k, count(*) AS n, min(v::INTEGER) AS m
+    FROM selected_rows WHERE keep_row GROUP BY k
+) q GROUP BY n;
+----
+2	2	2
+
+query II
+SELECT k, count(DISTINCT v::INTEGER) FROM selected_rows
+WHERE keep_row GROUP BY k ORDER BY k NULLS LAST;
+----
+1	1
+NULL	1
+
+query II
+SELECT k, min(v::INTEGER) FROM selected_rows WHERE k < 0 GROUP BY k;
+----
+
+query II
+SELECT count(*), min(v::INTEGER) FROM selected_rows WHERE k < 0;
+----
+0	NULL
+
+# Errors from rows that survive still propagate.
+statement error
+SELECT k, min(v::INTEGER) FROM selected_rows WHERE k IS NOT NULL GROUP BY k;
+
+statement ok
+CREATE SEQUENCE only_kept START 1;
+
+# Nest the sequence call inside the aggregate argument. The second aggregate
+# observes the sum across keys regardless of the order of sequence allocation.
+query I
+SELECT sum(s) FROM (
+    SELECT k, sum(nextval('only_kept') + 0) AS s
+    FROM selected_rows WHERE keep_row GROUP BY k
+) q;
+----
+10
+
+query I
+SELECT nextval('only_kept');
+----
+5
