@@ -230,7 +230,16 @@ impl<'q> IterationDriver<'q> for Replace {
         }
         let mut local = sink.local_state();
         if step < 8 {
-            sink.sink_state(&keyed_batch(step + 1, self.copies)?, &mut local)?;
+            let next = keyed_batch(step + 1, self.copies)?;
+            sink.sink_state(&next, &mut local)?;
+            // The frozen previous round is still readable while gathering the next rows.
+            // Each projected VARCHAR owns its bytes, including duplicate keys.
+            let row = next.row(0).collect::<Vec<_>>();
+            let slots = self.copies.next_power_of_two().max(4) * size_of::<Vec<Value>>();
+            let gathered = slots as u64 + self.copies as u64 * union::row_bytes(&row);
+            assert_eq!(charged[0].bytes(), delta[0].footprint() as u64);
+            assert_eq!(self.memory.used(), retained + charged[0].bytes() + gathered);
+            eprintln!("step={step} gathered={gathered} live={}", self.memory.used());
         }
         sink.combine_state(local)?;
         sink.finalize_state(lease)
@@ -432,6 +441,31 @@ fn folded_keys_compare_answers_and_reserve_state() -> Result<()> {
             assert_eq!(chunks[0].value_at(0, 0), Value::Integer(2));
         }
         assert_eq!(memory.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn keyed_replacement_snapshot_budget() -> Result<()> {
+    for all in [false, true] {
+        for kib in [512, 1024] {
+            let memory = MemoryControl::new(Some(kib * 1024), None);
+            let (sink, out) = keyed(&memory, all, 64);
+            sink.sink(&keyed_batch(0, 1)?, &mut ())?;
+            let result = sink.finalize(&Lease::alone());
+            eprintln!("all={all} kib={kib} result={result:?} peak={}", memory.peak());
+            if all && kib == 512 {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+                assert!(out.is_empty()?);
+            } else {
+                result?;
+                let (chunks, held) = out.take()?;
+                assert_eq!(chunks[0].len(), 1);
+                assert_eq!(chunks[0].value_at(0, 1), Value::Varchar(format!("{:04096}", 8)));
+                assert_eq!(memory.used(), held[0].bytes());
+            }
+            assert_eq!(memory.used(), 0);
+        }
     }
     Ok(())
 }

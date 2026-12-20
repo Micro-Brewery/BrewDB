@@ -906,13 +906,16 @@ impl Shared {
                     brew_functions::config::toggle(warnings, &setting.name)?
                 {
                     let mut local = self.conn.local.lock().unwrap_or_else(PoisonError::into_inner);
+                    // Statement pragmas write session settings. In particular, DuckDB
+                    // spells both optimizer pragmas as SET SESSION even though a bare
+                    // SET enable_optimizer changes the database default.
                     self.instance.settings.apply_from(
                         &mut local,
                         &self.instance.memory,
                         &self.instance.pool,
                         &mut state,
                         name,
-                        ast::Scope::Unwritten,
+                        ast::Scope::Session,
                         Some(&Value::Varchar(value.to_string())),
                     )?;
                 }

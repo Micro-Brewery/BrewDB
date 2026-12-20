@@ -1,11 +1,11 @@
-//! Keep the two serial inputs behind the existing build/probe barrier. Only
-//! the probe publishes, after both sides (including their drains) succeeded.
+//! Build the right input first. Prepared VALUES can share the driving
+//! pipeline with the consumer. Other probes publish only after both drains.
 
 use std::sync::{Arc, Mutex};
 
 use brew_common::{Error, LogicalType, Memory, Reservation, Result, Value};
 use brew_expr::BoundSchema;
-use brew_pipeline::{Lease, Progress, Sink};
+use brew_pipeline::{Lease, Progress, Sink, Stream};
 use brew_vector::{Chunk, Form, VECTOR_SIZE, Vector, picked};
 
 use crate::OperatorStates;
@@ -23,26 +23,91 @@ struct UnionAll {
     types: Arc<[LogicalType]>,
     memory: Memory,
     batches: Mutex<Vec<Batch>>,
-    // Only the left sink consumes the right side and fills the shared source.
+    // Only a blocking left sink fills the shared source.
     finish: Option<(Arc<UnionAll>, Buffered)>,
 }
 
-pub(super) fn prepare(schema: BoundSchema, memory: &Memory) -> BinaryStates<'static> {
-    let types: Arc<[LogicalType]> = schema.types().into();
-    let input = |finish| UnionAll {
-        types: types.clone(),
+fn build(schema: &BoundSchema, memory: &Memory) -> Arc<UnionAll> {
+    Arc::new(UnionAll {
+        types: schema.types().into(),
         memory: memory.clone(),
         batches: Mutex::default(),
-        finish,
-    };
-    let right = Arc::new(input(None));
+        finish: None,
+    })
+}
+
+pub(super) fn prepare(schema: BoundSchema, memory: &Memory) -> BinaryStates<'static> {
+    let right = build(&schema, memory);
     let out = Buffered::new();
-    let left = input(Some((right.clone(), out.clone())));
+    let left = UnionAll {
+        types: right.types.clone(),
+        memory: memory.clone(),
+        batches: Mutex::default(),
+        finish: Some((right.clone(), out.clone())),
+    };
     BinaryStates {
         build: right,
         build_name: "Gather",
         schema,
         probe: OperatorStates::breaker(Arc::new(left), Arc::new(out)),
+    }
+}
+
+pub(super) fn stream(schema: BoundSchema, memory: &Memory) -> BinaryStates<'static> {
+    let right = build(&schema, memory);
+    BinaryStates {
+        build: right.clone(),
+        build_name: "Gather",
+        schema,
+        probe: OperatorStates::stream(Arc::new(UnionAllStream(right))),
+    }
+}
+
+/// One left morsel. A resume stays in the same instance, including its
+/// LIMIT and sink locals. Stopping after the left drops the pending batch.
+#[derive(Debug)]
+struct UnionAllStream(Arc<UnionAll>);
+
+impl Stream for UnionAllStream {
+    type Local = Option<(Chunk, Reservation)>;
+
+    fn local(&self) -> Self::Local {
+        None
+    }
+
+    fn parallel(&self) -> bool {
+        false
+    }
+
+    fn push(&self, chunk: &mut Chunk, pending: &mut Self::Local) -> Result<Progress> {
+        let build = &self.0;
+        if let Some((right, _held)) = pending.take() {
+            *chunk = right;
+            return Ok(Progress::More);
+        }
+        let mut batches = build.take()?;
+        let Some(right) = batches.pop() else { return Ok(Progress::More) };
+        if !batches.is_empty() {
+            return Err(Error::internal("unexpected second UNION ALL build batch"));
+        }
+        if chunk.len() == VECTOR_SIZE {
+            *pending = Some(right.into_chunk(&build.types, &build.memory)?);
+            return Ok(Progress::Again);
+        }
+        // A filter before LIMIT must still evaluate the entire old batch.
+        // The left chunk is in flight only and is never retained by the stream.
+        let len = chunk.len() + right.len();
+        if len > VECTOR_SIZE {
+            return Err(Error::internal("unaligned UNION ALL stream exceeds one chunk"));
+        }
+        let mut scratch = build.memory.reservation();
+        let mut picks = reserved_vec::with_capacity(len, &mut scratch)?;
+        picks.extend((0..chunk.len()).map(|row| (0, row as u32)));
+        picks.extend((0..right.len()).map(|row| (1, row as u32)));
+        let left =
+            Batch::Owned(std::mem::replace(chunk, Chunk::empty(&[])), build.memory.reservation());
+        *chunk = assemble(&build.types, &[left, right], &picks)?;
+        Ok(Progress::More)
     }
 }
 

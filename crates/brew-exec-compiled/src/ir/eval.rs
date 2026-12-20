@@ -124,8 +124,9 @@ pub fn unary(op: Op, ty: Ty, to: Ty, a: u128) -> Result<u128, Fault> {
         Op::Fext => unfloat(to, f64::from(f32of(a))),
         Op::Ftrunc => unfloat(to, f64of(a)),
         Op::Bitcast => a,
-        Op::Fneg => unfloat(ty, -float(ty, a)),
-        Op::Fabs => unfloat(ty, float(ty, a).abs()),
+        // Widening an f32 to f64 can quiet a signaling NaN. Only touch the sign bit.
+        Op::Fneg if ty.is_float() => a ^ (1 << (w - 1)),
+        Op::Fabs if ty.is_float() => a & !(1 << (w - 1)),
         Op::Fsqrt => {
             if ty == Ty::F32 {
                 u128::from(f32of(a).sqrt().to_bits())

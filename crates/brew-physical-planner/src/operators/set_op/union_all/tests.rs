@@ -23,6 +23,110 @@ fn text(value: &str, len: usize) -> Result<Vector> {
     Vector::from_values(LogicalType::Varchar, &vec![Value::Varchar(value.into()); len])
 }
 
+#[derive(Debug, Default)]
+struct Consumer {
+    events: Mutex<Vec<&'static str>>,
+    batches: Mutex<Vec<usize>>,
+    interrupt: Option<Cancel>,
+}
+
+impl Sink for Consumer {
+    type Local = Vec<usize>;
+
+    fn local(&self) -> Self::Local {
+        Vec::new()
+    }
+
+    fn prepare(&self, _: &Lease<'_>) -> Result<()> {
+        self.events.lock().unwrap().push("prepare");
+        Ok(())
+    }
+
+    fn sink(&self, chunk: &Chunk, local: &mut Self::Local) -> Result<Progress> {
+        self.events.lock().unwrap().push("borrow");
+        local.push(chunk.len());
+        if let Some(cancel) = &self.interrupt {
+            cancel.cancel();
+        }
+        Ok(Progress::More)
+    }
+
+    fn sink_taking(&self, chunk: &mut Chunk, local: &mut Self::Local) -> Result<Progress> {
+        self.events.lock().unwrap().push("take");
+        local.push(chunk.len());
+        *chunk = Chunk::empty(&[]);
+        Ok(Progress::More)
+    }
+
+    fn combine(&self, local: Self::Local) -> Result<()> {
+        self.events.lock().unwrap().push("combine");
+        *self.batches.lock().unwrap() = local;
+        Ok(())
+    }
+
+    fn finalize(&self, _: &Lease<'_>) -> Result<()> {
+        self.events.lock().unwrap().push("finalize");
+        Ok(())
+    }
+
+    fn abort(&self, _: &Error) {
+        self.events.lock().unwrap().push("abort");
+    }
+}
+
+#[test]
+fn one_consumer_and_limit_span_the_resume_even_without_columns() -> Result<()> {
+    use crate::operators::limit::state::{Edge, LimitStream};
+    for (left, right, offset, expected) in [
+        (VECTOR_SIZE, 3, VECTOR_SIZE - 1, vec![1, 2]),
+        (VECTOR_SIZE, 3, VECTOR_SIZE, vec![0, 3]),
+        (VECTOR_SIZE, 3, 0, vec![3]),
+        (2, 1, 0, vec![3]),
+        (2, 0, 0, vec![2]),
+    ] {
+        let cancel = Cancel::new();
+        let memory = Memory::unlimited();
+        let BinaryStates { build, probe, .. } = stream(BoundSchema::empty(), &memory);
+        run(build, vec![Chunk::with_rows(vec![], right)?], &cancel)?;
+        let source = Buffered::new();
+        source.fill(vec![Chunk::with_rows(vec![], left)?])?;
+        let sink = Arc::new(Consumer::default());
+        let limit = LimitStream::new(Edge::Rows(3), Edge::Rows(offset as u64));
+        let pipeline = Pipeline::new(PipelineId(1), Arc::new(source), sink.clone())
+            .then(probe.stream.unwrap())
+            .then(Arc::new(limit));
+        run_serial(&pipeline, &cancel)?;
+        assert_eq!(*sink.batches.lock().unwrap(), expected);
+        let mut events = vec!["prepare"];
+        if expected.len() == 2 {
+            events.push("borrow");
+        }
+        events.extend(["take", "combine", "finalize"]);
+        assert_eq!(*sink.events.lock().unwrap(), events);
+        assert_eq!(memory.used(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupt_before_resume_drops_the_held_right_and_aborts_once() -> Result<()> {
+    let cancel = Cancel::new();
+    let memory = Memory::unlimited();
+    let schema = BoundSchema::numbered(vec![Field::new("s", LogicalType::Varchar)], 2);
+    let BinaryStates { build, probe, .. } = stream(schema, &memory);
+    run(build, vec![Chunk::new(vec![text("right", 2)?])?], &cancel)?;
+    assert!(memory.used() > 0);
+    let source = Buffered::new();
+    source.fill(vec![Chunk::new(vec![text("left", VECTOR_SIZE)?])?])?;
+    let sink = Arc::new(Consumer { interrupt: Some(cancel.clone()), ..Consumer::default() });
+    let pipeline =
+        Pipeline::new(PipelineId(1), Arc::new(source), sink.clone()).then(probe.stream.unwrap());
+    assert_eq!(run_serial(&pipeline, &cancel).unwrap_err().code(), ErrorCode::Interrupt);
+    assert_eq!(*sink.events.lock().unwrap(), ["prepare", "borrow", "abort"]);
+    assert_eq!(memory.used(), 0);
+    Ok(())
+}
+
 #[test]
 fn aligned_batches_move_with_their_pages_and_reservations() -> Result<()> {
     let memory = MemoryControl::new(None, None);

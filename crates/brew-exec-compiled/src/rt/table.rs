@@ -21,6 +21,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::rt::text::{self, Heap};
+use brew_common::{Error, Memory, Reservation};
 
 /// One key column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1157,6 +1158,11 @@ pub struct Split {
 #[derive(Debug)]
 struct Spill {
     pairs: Vec<[u64; 2]>,
+    /// A worker owns the capacity of its in-memory pairs through partitioning.
+    held: Option<Reservation>,
+    /// A failed growth stops further appends. Report it at the chunk boundary,
+    /// including when generated code filled the buffer through a runtime call.
+    error: Option<Error>,
     recent: Vec<[u64; 2]>,
     squeeze: usize,
 }
@@ -1168,8 +1174,58 @@ const RECENT: usize = 1 << 10;
 const SQUEEZE: usize = 1 << 20;
 
 impl Spill {
-    fn new() -> Spill {
-        Spill { pairs: Vec::new(), recent: vec![[0; 2]; RECENT], squeeze: SQUEEZE }
+    fn new(held: Option<Reservation>) -> Spill {
+        Spill {
+            pairs: Vec::new(),
+            held,
+            error: None,
+            recent: vec![[0; 2]; RECENT],
+            squeeze: SQUEEZE,
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) -> bool {
+        let Some(held) = &mut self.held else {
+            self.pairs.reserve(1);
+            return true;
+        };
+        if self.error.is_some() {
+            return false;
+        }
+        match Self::grow_pairs(&mut self.pairs, held) {
+            Ok(()) => true,
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
+    // Charge both capacities in case the allocator must move the pairs. Growing the
+    // existing vector also lets the allocator extend it without copying every pair.
+    fn grow_pairs(pairs: &mut Vec<[u64; 2]>, held: &mut Reservation) -> brew_common::Result<()> {
+        let next = pairs.capacity().saturating_mul(2).max(4);
+        let bytes = next
+            .checked_mul(size_of::<[u64; 2]>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| Error::out_of_memory("operator buffer too large"))?
+            as u64;
+        held.grow(bytes)?;
+        if pairs.try_reserve_exact(next - pairs.len()).is_err() {
+            held.shrink(bytes);
+            return Err(Error::out_of_memory("could not allocate operator buffer"));
+        }
+        let actual = (pairs.capacity() * size_of::<[u64; 2]>()) as u64;
+        if actual > bytes
+            && let Err(error) = held.grow(actual - bytes)
+        {
+            *pairs = Vec::new();
+            held.release();
+            return Err(error);
+        }
+        held.shrink(held.bytes() - actual);
+        Ok(())
     }
 
     fn add(&mut self, gid: u64, v: u64, hash: u64) {
@@ -1179,6 +1235,9 @@ impl Spill {
             return;
         }
         *last = pair;
+        if self.pairs.len() == self.pairs.capacity() && !self.grow() {
+            return;
+        }
         self.pairs.push([v, gid]);
         if self.pairs.len() >= self.squeeze {
             self.squeeze();
@@ -1360,7 +1419,27 @@ impl Distinct {
     /// Keeps the numbers that fit in 64 bits as they come from here on, for a set whose count
     /// only [`gather`](Distinct::gather) reads. [`count`](Distinct::count) does not see them.
     pub fn spill(&mut self) {
-        self.spill.get_or_insert_with(Spill::new);
+        self.spill.get_or_insert_with(|| Spill::new(None));
+    }
+
+    /// Start a fresh worker's set. The driver checks for failed growth after
+    /// settling each chunk, before a worker can publish any partial counts.
+    pub(crate) fn spill_with_budget(&mut self, memory: &Memory) {
+        self.spill.get_or_insert_with(|| Spill::new(Some(memory.reservation())));
+    }
+
+    pub(crate) fn check_spill(&self) -> brew_common::Result<()> {
+        if let Some(error) = self.spill.as_ref().and_then(|s| s.error.as_ref()) {
+            return Err(error.clone());
+        }
+        Ok(())
+    }
+
+    /// All workers have stopped and split copied their narrow pairs. Gather
+    /// still needs the wide entries and the strings referenced by its picks.
+    pub(crate) fn release_spill(&mut self) {
+        self.spill = None;
+        self.appended = Vec::new();
     }
 
     /// How many pairs the sets hold, some of them the same when they spill.
@@ -1984,6 +2063,59 @@ mod tests {
     fn a_scalar_table_has_its_group_before_any_row() {
         let t = GroupTable::new(Layout { init: vec![0; 16], ..Layout::default() });
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn failed_pair_growth_keeps_the_first_error_and_the_existing_charge() {
+        let memory = Memory::with_limit(192);
+        let other = memory.reserve(1).unwrap();
+        let mut set = Distinct::new();
+        set.spill_with_budget(&memory);
+        for i in 0..4 {
+            set.add_int(0, i);
+        }
+        assert_eq!(memory.used(), 65);
+        set.add_int(0, 4);
+        let error = set.check_spill().unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(set.held(), 4);
+        assert_eq!(memory.used(), 65);
+        drop(other);
+        set.add_int(0, 5);
+        assert_eq!(set.check_spill(), Err(error));
+        assert_eq!(set.held(), 4);
+        drop(set);
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn split_releases_worker_pairs_but_keeps_wide_values_for_gather() {
+        let memory = Memory::with_limit(192);
+        let mut set = Distinct::new();
+        set.spill_with_budget(&memory);
+        assert_eq!(memory.used(), 0);
+        let mut words = [0; 2];
+        set.room(&mut words);
+        let start = words[0];
+        for i in 0..5 {
+            set.appended[0] = [i, 0];
+            words[0] += 16;
+            set.settle(&mut words);
+            set.check_spill().unwrap();
+            assert_eq!(words[0], start);
+            assert_eq!(set.appended.as_ptr() as u64, start);
+        }
+        assert_eq!(memory.peak(), 192);
+        assert_eq!(memory.used(), 128);
+        set.add_int(0, 1 << 100);
+        set.add_text(0, b"a value longer than twelve bytes");
+        let split = set.split(&[0], 0);
+        assert_eq!(memory.used(), 128);
+        set.release_spill();
+        assert_eq!(memory.used(), 0);
+        let counts = [AtomicU64::new(0)];
+        Distinct::gather(&[(&set, &[0], &split.pairs[0], &split.picks[0])], &counts);
+        assert_eq!(counts[0].load(Relaxed), 7);
     }
 
     #[test]

@@ -120,7 +120,7 @@ const WORTH_IT: u64 = 10;
 pub struct GroupKeyPushdown;
 
 impl Pass for GroupKeyPushdown {
-    /// Local rather than one of DuckDB's forty four, which reaches the same plan a different way.
+    /// BrewDB uses a local name for this rewrite.
     ///
     /// DuckDB leaves the delim join in place for this shape and lets the subquery's side read the
     /// duplicate eliminated keys out of it, so the name it would answer to over there is the

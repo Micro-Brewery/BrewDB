@@ -3328,6 +3328,9 @@ impl ScanCursor for ColumnarScanCursor<'_> {
     }
 }
 
+#[cfg(test)]
+mod scanner_tests;
+
 #[derive(Debug)]
 struct PreparedTableScanner {
     workers: usize,
@@ -3355,8 +3358,7 @@ pub(crate) struct ScannerCursor<'a> {
     sideways: Option<Arc<Sideways<'a>>>,
     also: Vec<(Arc<Sideways<'a>>, Paying)>,
     paying: Paying,
-    prepared: OnceLock<PreparedTableScanner>,
-    prepare_error: Mutex<Option<Error>>,
+    prepared: OnceLock<Result<PreparedTableScanner>>,
     next_worker: AtomicU64,
     counters: Option<Arc<Counters>>,
 }
@@ -3381,7 +3383,7 @@ impl<'a> ScannerCursor<'a> {
             &scan.output,
             (0..scan.output.width()).map(Some).collect(),
         );
-        cursor.prepared = OnceLock::from(PreparedTableScanner::new(plan.max_threads.max(1)));
+        cursor.prepared = OnceLock::from(Ok(PreparedTableScanner::new(plan.max_threads.max(1))));
         Ok(cursor)
     }
 
@@ -3407,7 +3409,6 @@ impl<'a> ScannerCursor<'a> {
             also: Vec::new(),
             paying: Paying::default(),
             prepared: OnceLock::new(),
-            prepare_error: Mutex::new(None),
             next_worker: AtomicU64::new(0),
             counters: None,
         }
@@ -3509,28 +3510,19 @@ impl<'a> ScannerCursor<'a> {
         self
     }
 
-    fn ensure_prepared(&self, threads: usize, weight: usize) -> &PreparedTableScanner {
+    fn ensure_prepared(&self, threads: usize, weight: usize) -> &Result<PreparedTableScanner> {
         self.prepared.get_or_init(|| {
             let max_threads = if self.has_row_number { 1 } else { threads.max(1) };
             let hints =
                 ScanHints { max_threads, target_morsel_rows: 0, pipeline_weight: weight.max(1) };
-            match self.source.prepare(&hints) {
-                Ok(plan) => {
-                    let workers = if self.has_row_number {
-                        1
-                    } else {
-                        plan.max_threads.clamp(1, max_threads)
-                    };
-                    PreparedTableScanner::new(workers)
-                }
-                Err(err) => {
-                    if let Ok(mut slot) = self.prepare_error.lock() {
-                        *slot = Some(err);
-                    }
-                    PreparedTableScanner::new(1)
-                }
-            }
+            let plan = self.source.prepare(&hints)?;
+            Ok(PreparedTableScanner::new(plan.max_threads.clamp(1, max_threads)))
         })
+    }
+
+    // Only read can return an error. Issue one morsel to report a failed preparation.
+    fn workers(&self, threads: usize, weight: usize) -> usize {
+        self.ensure_prepared(threads, weight).as_ref().map_or(1, |plan| plan.workers)
     }
 
     fn project_chunk(&self, raw: Chunk) -> Result<Chunk> {
@@ -3628,13 +3620,13 @@ impl<'a> ScannerCursor<'a> {
 
 impl ScanCursor for ScannerCursor<'_> {
     fn morsel(&self) -> Option<Morsel> {
-        let prepared = self.ensure_prepared(1, 1);
+        let workers = self.workers(1, 1);
         let at = self.next_worker.fetch_add(1, Ordering::Relaxed);
-        (at < prepared.workers as u64).then(|| Morsel::new(at, at, at + 1))
+        (at < workers as u64).then(|| Morsel::new(at, at, at + 1))
     }
 
     fn morsels(&self, threads: usize, weight: usize) -> Option<usize> {
-        Some(self.ensure_prepared(threads, weight).workers)
+        Some(self.workers(threads, weight))
     }
 
     fn read(&self, morsel: &mut Morsel, out: &mut Chunk) -> Result<Progress> {
@@ -3642,12 +3634,11 @@ impl ScanCursor for ScannerCursor<'_> {
             *out = Chunk::empty(&self.schema.types());
             return Ok(Progress::Done);
         }
-        if let Some(err) = self.prepare_error.lock().map_err(poisoned)?.take() {
+        let prepared = self.ensure_prepared(1, 1).as_ref().map_err(|err| {
             *out = Chunk::empty(&self.schema.types());
             morsel.advance(1);
-            return Err(err);
-        }
-        let prepared = self.ensure_prepared(1, 1);
+            err.clone()
+        })?;
         let slot = usize::try_from(morsel.index()).unwrap_or(0);
         let Some(mutex) = prepared.cursors.get(slot) else {
             *out = Chunk::empty(&self.schema.types());

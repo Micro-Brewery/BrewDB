@@ -113,7 +113,7 @@ pub(crate) fn extensions() -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     Ok((extension_fields(), rows))
 }
 
-/// Every name `SET disabled_optimizers` takes, supplied via [`brew_storage::SystemTableContext`].
+/// Pinned DuckDB names in registration order, supplied via [`brew_storage::SystemTableContext`].
 pub(crate) fn optimizers(names: &[&str]) -> Result<(Vec<Field>, Vec<Vec<Value>>)> {
     let rows: Vec<Vec<Value>> = names.iter().map(|name| vec![text(name)]).collect();
     Ok((optimizer_fields(), rows))
