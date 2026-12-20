@@ -1037,12 +1037,11 @@ impl<'a> Building<'a, '_> {
         } else {
             None
         };
-        let state = agg_op.prepare_bounded_with_counters(
+        let state = agg_op.prepare_bounded_for_query(
             &context,
-            self.memory,
+            &self.resources(Some(&counters)),
             bound,
             counted_input,
-            Some(&counters),
         )?;
         self.connect_breaker(below, pipeline, state, schema, counters)
     }

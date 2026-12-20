@@ -68,6 +68,17 @@ FROM range(30000) t(r) GROUP BY k;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Aggregate\) spilled .*
 
+# Check the groups and filtered values across replay, including NULL and long arguments.
+query III
+SELECT count(*), sum(m), sum(n) FROM (
+    SELECT r::VARCHAR AS k, min(r) AS m,
+           count(CASE WHEN r % 11 = 0 THEN NULL ELSE repeat('x', 97) END)
+               FILTER (WHERE r % 3 = 0) AS n
+    FROM range(30000) t(r) GROUP BY k
+) g;
+----
+30000	449985000	9090
+
 statement ok
 RESET memory_limit;
 
