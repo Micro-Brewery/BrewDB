@@ -14,6 +14,51 @@ FROM range(40000) t(r) ORDER BY b, a;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Sort\) spilled .*
 
+# Uneven runs must fit the materialized budget. Hash all rows in key order.
+query II
+SELECT r, r % 8 AS k FROM range(120000) t(r) ORDER BY k DESC, r ASC;
+----
+240000 values hashing to 3091aef5c5b33c8f74de5bd6bacbe9e9
+
+# Keep a full sort below the two limits. The answer straddles a merge output boundary.
+query II
+SELECT * FROM (
+    SELECT r, CASE WHEN r % 7 = 0 THEN NULL ELSE r % 113 END AS k
+    FROM range(40000) t(r) ORDER BY k DESC NULLS FIRST, r DESC OFFSET 1
+) s LIMIT 6 OFFSET 8189;
+----
+33326	104
+33213	104
+33100	104
+32987	104
+32874	104
+32761	104
+
+# Drain a run before the outer limit stops a merge of long descending stretches.
+query II
+SELECT * FROM (
+    SELECT r AS a, -r AS b FROM range(90000) t(r) ORDER BY a DESC OFFSET 1
+) s LIMIT 6 OFFSET 24574;
+----
+65424	-65424
+65423	-65423
+65422	-65422
+65421	-65421
+65420	-65420
+65419	-65419
+
+# Read a wide string column followed by a narrow key across an output boundary.
+query II
+SELECT length(s), r FROM (
+    SELECT CASE WHEN r % 2 = 0 THEN repeat('x', 97) ELSE 'a' END AS s, r
+    FROM range(40000) t(r) ORDER BY r DESC OFFSET 1
+) t LIMIT 4 OFFSET 8189;
+----
+1	31809
+97	31808
+1	31807
+97	31806
+
 statement ok
 SET memory_limit = '6MiB';
 
@@ -22,6 +67,17 @@ EXPLAIN ANALYZE SELECT r::VARCHAR AS k, min(r), count(*)
 FROM range(30000) t(r) GROUP BY k;
 ----
 analyzed_plan	<REGEX>:.*read back from spill files.*\(Aggregate\) spilled .*
+
+# Check the groups and filtered values across replay, including NULL and long arguments.
+query III
+SELECT count(*), sum(m), sum(n) FROM (
+    SELECT r::VARCHAR AS k, min(r) AS m,
+           count(CASE WHEN r % 11 = 0 THEN NULL ELSE repeat('x', 97) END)
+               FILTER (WHERE r % 3 = 0) AS n
+    FROM range(30000) t(r) GROUP BY k
+) g;
+----
+30000	449985000	9090
 
 statement ok
 RESET memory_limit;

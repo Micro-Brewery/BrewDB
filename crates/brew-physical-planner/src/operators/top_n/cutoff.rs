@@ -85,6 +85,15 @@ use brew_vector::{Chunk, Vector};
 use brew_expr::{BoundSchema, ExpressionExecutor};
 use brew_logical_planner::{BuildSide, JoinKind};
 
+/// A caller can plan the input separately after arming a logical TopCut.
+/// A relation index and a slot alone do not identify the same stored column.
+#[derive(Debug)]
+struct ScanColumn {
+    origin: NodeRef,
+    table: Option<crate::TableReference>,
+    field: Field,
+}
+
 /// The cutoff one top N shares with the scan under it.
 ///
 /// Armed once while the query is built, then written by every instance of the top N and read by
@@ -98,6 +107,8 @@ pub struct Cutoff {
     /// Written while the query is built and read afterwards. `None` on everything this refuses, and
     /// a cutoff that was never armed answers nothing to everything.
     about: OnceLock<(ColumnBinding, Op)>,
+    /// Logical caller only. Physical cutoffs bind against the actual scan layout.
+    logical_scan: OnceLock<Box<ScanColumn>>,
     /// How the key is worked out from that column, when the first sort key is an expression over it
     /// rather than the column itself. Written while the query is built, like `about`.
     through: OnceLock<Through>,
@@ -120,6 +131,16 @@ impl Cutoff {
     /// that makes one of these.
     pub fn about(&self, binding: ColumnBinding, op: Op) {
         let _ = self.about.set((binding, op));
+    }
+
+    pub(crate) fn accepts_scan(&self, origin: NodeRef, scan: &crate::TableScan) -> bool {
+        self.logical_scan.get().is_none_or(|column| {
+            column.origin == origin
+                && column.table.as_ref() == scan.catalog_source()
+                && self
+                    .ordered(scan.index)
+                    .is_some_and(|(slot, _)| scan.output.fields().get(slot) == Some(&column.field))
+        })
     }
 
     /// Whether a top N should bother working out its worst candidate for this.
@@ -280,11 +301,15 @@ pub fn arm(cutoff: &Cutoff, plan: &Plan, input: NodeRef, keys: Slice) -> Option<
             } else if let Some(child) = self::through(node) {
                 at = child;
             } else {
-                let index = node
-                    .catalog_scan()
-                    .map(|s| s.index)
-                    .or_else(|| node.function_scan().map(|s| s.index))?;
-                return (binding.table == index).then_some(binding);
+                let scan = node.downcast_ref::<logical::TableScan>()?;
+                if binding.table != scan.index() {
+                    return None;
+                }
+                let table = node.catalog_scan().map(|s| crate::TableReference::from_scan(plan, s));
+                let field = plan.field_list(scan.columns()).get(binding.column as usize)?;
+                let column = ScanColumn { origin: at, table, field: field.clone() };
+                cutoff.logical_scan.set(Box::new(column)).ok()?;
+                return Some(binding);
             }
         }
     })

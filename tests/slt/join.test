@@ -55,6 +55,17 @@ ORDER BY 1, 2, 3;
 ----
 ann	dog	fish
 
+# The same table drives both semi joins. Only the outer probe requires a cat.
+query IT
+SELECT p.owner, p.pet FROM pets p
+SEMI JOIN (
+    SELECT q.owner FROM pets q SEMI JOIN people r ON q.owner = r.id
+    WHERE q.pet = 'dog'
+) s ON p.owner = s.owner + 1
+SEMI JOIN (SELECT owner FROM pets WHERE pet = 'cat') t ON p.owner = t.owner;
+----
+2	cat
+
 # Mixing a range join and a hash join still consumes each input once.
 query TTT
 SELECT p.name, a.pet, b.pet
@@ -195,3 +206,55 @@ DROP TABLE pets;
 
 statement ok
 DROP TABLE people;
+
+# The first join's unmatched 2 must reach the second join before it pads 3.
+# The limit ends the input, while both joins still owe rows.
+query III rowsort
+SELECT a.k, b.k, c.k FROM (SELECT 1 AS k FROM range(8193) LIMIT 3) a
+FULL JOIN (VALUES (1), (2)) b(k) ON a.k = b.k
+FULL JOIN (VALUES (2), (3)) c(k) ON b.k = c.k;
+----
+1	1	NULL
+1	1	NULL
+1	1	NULL
+NULL	2	2
+NULL	NULL	3
+
+# Only one duplicate satisfies the residual. The two NULL keys never match.
+query III rowsort
+SELECT a.k, b.k, b.v FROM (VALUES (7, 5), (NULL, 6)) a(k, v)
+FULL JOIN (VALUES (7, 1), (7, 9), (NULL, 2)) b(k, v)
+ON a.k = b.k AND a.v > b.v;
+----
+7	7	1
+NULL	7	9
+NULL	NULL	2
+NULL	NULL	NULL
+
+# The last unmatched key conflicts with a match from the first vector.
+statement ok
+CREATE TABLE padded_keys (k BIGINT PRIMARY KEY);
+
+statement error
+INSERT INTO padded_keys
+SELECT CASE WHEN a.i IS NULL THEN 0 ELSE b.i END
+FROM range(16384) a(i) RIGHT JOIN range(8193) b(i) ON a.i = b.i AND a.i < 8192;
+----
+PRIMARY KEY or UNIQUE constraint violation: duplicate key "0"
+
+query I
+SELECT count(*) FROM padded_keys;
+----
+0
+
+statement ok
+INSERT INTO padded_keys
+SELECT b.i FROM range(16384) a(i) RIGHT JOIN range(8193) b(i) ON a.i = b.i AND a.i < 8192;
+
+query III
+SELECT count(*), min(k), max(k) FROM padded_keys;
+----
+8193	0	8192
+
+statement ok
+DROP TABLE padded_keys;

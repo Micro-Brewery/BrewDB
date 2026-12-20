@@ -54,6 +54,23 @@ SELECT count(*) FROM read_parquet('data/people.parquet');
 ----
 5
 
+# Each metadata scan gets its own cursor. Limiting one occurrence leaves all
+# four columns available to the second one.
+query T
+SELECT path_in_schema FROM (
+    SELECT path_in_schema FROM parquet_metadata('data/people.parquet')
+    ORDER BY path_in_schema LIMIT 1
+) first_column
+UNION ALL
+SELECT path_in_schema FROM parquet_metadata('data/people.parquet')
+ORDER BY 1;
+----
+id
+id
+member
+name
+score
+
 query RR
 SELECT sum(score), avg(score) FROM read_parquet('data/people.parquet');
 ----

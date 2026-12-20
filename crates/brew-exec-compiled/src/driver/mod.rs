@@ -32,6 +32,7 @@ mod merge;
 mod output;
 mod tier;
 
+use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::codegen::{Known, Out, Query};
@@ -49,7 +50,7 @@ use brew_pipeline::{MaterializedResult, Progress};
 use brew_vector::Chunk;
 
 use crate::driver::feed::Feed;
-use crate::driver::output::StageOutput;
+use crate::driver::output::{Destination, StageOutput};
 use crate::driver::tier::Tiers;
 pub use crate::driver::tier::{Options, Report, Switch, Switches, Tier, moved_up};
 use brew_physical_planner::aggregate_statistics::AggregateStatistics;
@@ -482,9 +483,13 @@ impl Compiled {
             // The final batches are either streamed or charged once, in their
             // final encoding, by MaterializedResult. Only charge owned outputs.
             // Fetch may return shared host pages. Limit moves its input below.
-            let mut held = (at < last
-                && !matches!(stage, Stage::Limit { .. } | Stage::Fetch { .. }))
-            .then(|| under.execution.budget.memory.reservation());
+            let held = (at < last && !matches!(stage, Stage::Limit { .. } | Stage::Fetch { .. }))
+                .then(|| Mutex::new(under.execution.budget.memory.reservation()));
+            let destination = match (target, &held) {
+                (Some(target), _) => Destination::Stream(target),
+                (_, Some(held)) => Destination::Retain(held),
+                _ => Destination::Collect,
+            };
             let chunks = match stage {
                 Stage::Pipeline(p) => {
                     let body = self.query.bodies[at]
@@ -503,7 +508,7 @@ impl Compiled {
                         && let Some(chunk) = summary(values, stage.columns())
                     {
                         let mut chunks = Vec::new();
-                        output::emit(target, &mut chunks, chunk)?;
+                        destination.emit(&mut chunks, chunk)?;
                         outputs.push(Some(StageOutput::new(chunks, held)?));
                         continue;
                     }
@@ -543,7 +548,7 @@ impl Compiled {
                         under.execution,
                         unordered[at],
                     )?;
-                    let feed = feed.sized(rows).forward_to(target);
+                    let feed = feed.sized(rows).forward_to(destination);
                     let feed = match &topped[at] {
                         Some((keys, count)) => feed.topped(keys, *count),
                         None => feed,
@@ -594,7 +599,7 @@ impl Compiled {
                     keys,
                     None,
                     0,
-                    target,
+                    destination,
                 )?,
                 Stage::TopN { input, keys, count, offset, .. } => finish::sort(
                     under.execution,
@@ -602,15 +607,14 @@ impl Compiled {
                     keys,
                     Some(*count),
                     *offset,
-                    target,
+                    destination,
                 )?,
                 Stage::Limit { input, count, offset, .. } => {
                     let input = take(&mut outputs, *input)?;
-                    let chunks = finish::limit(input.chunks, *count, *offset, target)?;
-                    if at < last {
-                        held = input.held;
-                    }
-                    chunks
+                    let chunks = finish::limit(input.chunks, *count, *offset, destination)?;
+                    let held = if at < last { input.held } else { None };
+                    outputs.push(Some(StageOutput::limited(chunks, held)?));
+                    continue;
                 }
                 Stage::Marked { build, semi, columns, .. } => {
                     let Some(Out::Build(b)) = self.query.bodies[*build].as_ref().map(|b| &b.sink)
@@ -621,7 +625,7 @@ impl Compiled {
                         .rt
                         .join(b.table)
                         .ok_or_else(|| brew_common::Error::internal("a join table is gone"))?;
-                    finish::kept(&table.kept(*semi), &b.layout, columns, target)?
+                    finish::kept(&table.kept(*semi), &b.layout, columns, destination)?
                 }
                 Stage::Fetch { input, table_ref, row, columns, .. } => {
                     let Kind::Column(ordinal) = row.kind else {
@@ -633,7 +637,7 @@ impl Compiled {
                         columns,
                         ordinal,
                         under.host,
-                        target,
+                        destination,
                     )?
                 }
             };

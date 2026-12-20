@@ -355,6 +355,64 @@ fn every_tier_the_build_has_answers_what_the_vectorized_engine_answers() {
 }
 
 #[test]
+fn unary_float_projections_preserve_signaling_nan_bits() -> brew::Result<()> {
+    for (suffix, count) in [("", 2), (", (NULL, NULL)", 3)] {
+        let db = Database::new();
+        db.execute("SET threads = 1")?;
+        db.execute("CREATE TABLE floats (f FLOAT, d DOUBLE)")?;
+        // Bind raw bits and repeat the row so both sides of a switch see the same NaNs.
+        let f = Value::Float(f32::from_bits(0xff80_1234));
+        let d = Value::Double(f64::from_bits(0x7ff0_0000_0000_5678));
+        let insert = db.prepare(&format!("INSERT INTO floats VALUES (?, ?), (?, ?){suffix}"))?;
+        insert.execute(&[f.clone(), d.clone(), f, d])?;
+        db.execute("SET qc_morsel = 1")?;
+        db.execute("SET qc_switch = 'every:1'")?;
+        for tier in ["vectorized", "interp", "direct", "clif"] {
+            if tier == "direct" && !cfg!(target_arch = "x86_64")
+                || tier == "clif" && !cfg!(feature = "qc-clif")
+            {
+                continue;
+            }
+            if tier == "vectorized" {
+                db.execute("SET engine = 'vectorized'")?;
+            } else {
+                db.execute("SET engine = 'compiled'")?;
+                db.execute(&format!("SET qc_tier = '{tier}'"))?;
+            }
+            let before = db.tier_switches().result;
+            let result = db.query("SELECT -f, abs(f), -d, abs(d) FROM floats")?;
+            let code = &result.metrics().unwrap().codegen;
+            if tier != "vectorized" {
+                assert_eq!(code.tier.as_deref(), Some(tier));
+            }
+            if matches!(tier, "direct" | "clif") {
+                assert!(code.native > 0, "{code:?}");
+                assert!(db.tier_switches().result > before, "{tier}");
+            }
+            let rows: Vec<_> = result.rows().collect();
+            assert_eq!(rows.len(), count);
+            for row in &rows[..2] {
+                let [Value::Float(a), Value::Float(b), Value::Double(c), Value::Double(d)] =
+                    row.as_slice()
+                else {
+                    panic!("{tier}: {row:?}");
+                };
+                assert_eq!([a.to_bits(), b.to_bits()], [0x7f80_1234; 2], "{tier}");
+                assert_eq!(
+                    [c.to_bits(), d.to_bits()],
+                    [0xfff0_0000_0000_5678, 0x7ff0_0000_0000_5678],
+                    "{tier}"
+                );
+            }
+            if count == 3 {
+                assert_eq!(rows[2], vec![Value::Null; 4]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn leaving_a_technique_out_answers_the_same() {
     let database = Database::new();
     for sql in [
@@ -419,37 +477,109 @@ fn switching_tiers_at_every_morsel_answers_what_one_tier_answers() {
 }
 
 #[test]
+fn compiled_distinct_budget_failure_does_not_replay_on_the_vectorized_engine() {
+    let db = Database::new();
+    db.execute("SET threads = 1").unwrap();
+    db.execute("CREATE TABLE numbers AS SELECT i FROM range(160000) t(i)").unwrap();
+    let sql = "SELECT count(DISTINCT i) FROM numbers";
+    db.execute("SET engine = 'vectorized'").unwrap();
+    db.execute("SET memory_limit = '3MiB'").unwrap();
+    let expected = rows(&db, sql);
+    assert_eq!(expected, vec![vec![Value::BigInt(160000)]]);
+    db.execute("SET engine = 'compiled'").unwrap();
+    // One worker replaces a full 2 MiB pair buffer with a 4 MiB one.
+    let peak = 6 * 1024 * 1024;
+    for tier in ["auto", "clif"] {
+        if tier == "clif" && !cfg!(feature = "qc-clif") {
+            continue;
+        }
+        db.execute(&format!("SET qc_tier = '{tier}'")).unwrap();
+        for ablate in ["none", "append"] {
+            db.execute(&format!("SET qc_ablate = '{ablate}'")).unwrap();
+            for limit in [3 * 1024 * 1024, peak - 1] {
+                db.execute(&format!("SET memory_limit = '{limit}B'")).unwrap();
+                assert_eq!(db.query(sql).unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                assert_eq!(db.memory().used(), 0);
+            }
+            db.execute(&format!("SET memory_limit = '{peak}B'")).unwrap();
+            let result = db.query(sql).unwrap();
+            assert_eq!(result.rows().collect::<Vec<_>>(), expected);
+            let code = &result.metrics().unwrap().codegen;
+            assert!(code.functions > 0);
+            if cfg!(target_arch = "x86_64") || tier == "clif" {
+                assert_eq!(code.native, code.functions, "{code:?}");
+            }
+            drop(result);
+            assert_eq!(db.memory().peak(), peak);
+            assert_eq!(db.memory().used(), 0);
+        }
+    }
+    assert!(db.refusals().is_empty());
+}
+
+#[test]
 fn compiled_top_n_budget_failure_does_not_replay_on_the_vectorized_engine() {
+    use brew_vector::{Chunk, Vector};
+
     let db = Database::new();
     db.execute("SET threads = 1").unwrap();
     db.execute("CREATE TABLE tied AS SELECT CAST(i % 2 AS INTEGER) AS k FROM range(40000) t(i)")
         .unwrap();
-    // Thousands of ties survive the compiled scan's first-key cutoff. A replay
-    // on the vectorized heap would succeed under the same limit.
     let sql = "SELECT k FROM tied ORDER BY k DESC LIMIT 17 OFFSET 4";
+    // NULLS FIRST prevents a scan cutoff. The multi-batch sort must still
+    // fail under either budget, while a replay on the vectorized heap would fit.
+    let uncut = "SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 17 OFFSET 4";
     db.execute("SET memory_limit = '32KiB'").unwrap();
     db.execute("SET engine = 'vectorized'").unwrap();
     let expected = rows(&db, sql);
     assert_eq!(expected, vec![vec![Value::Integer(1)]; 17]);
+    assert_eq!(rows(&db, uncut), expected);
     db.execute("SET engine = 'compiled'").unwrap();
-    let error = db.query(sql).unwrap_err();
-    eprintln!("compiled TopN error={error} peak={}", db.memory().peak());
-    assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
-    assert_eq!(db.memory().used(), 0);
-
-    db.execute("RESET memory_limit").unwrap();
-    for _ in 0..2 {
-        let result = db.query(sql).unwrap();
-        assert_eq!(result.rows().collect::<Vec<_>>(), expected);
-        let code = &result.metrics().unwrap().codegen;
-        eprintln!("compiled TopN {code:?} peak={}", db.memory().peak());
-        assert!(code.functions > 0);
-        if cfg!(target_arch = "x86_64") {
-            assert!(code.native > 0, "{code:?}");
+    // At the fifth local cut, four retained batches and one new batch
+    // occupy two four-slot buffers alongside a 1024-entry permutation.
+    let values = vec![Value::Integer(1); 17 + 4];
+    let batch = Vector::from_values(brew_common::LogicalType::Integer, &values).unwrap();
+    let peak = (5 * batch.footprint() + 8 * size_of::<Chunk>() + 1024 * size_of::<u32>()) as u64;
+    for tier in ["auto", "clif"] {
+        if tier == "clif" && !cfg!(feature = "qc-clif") {
+            continue;
         }
-        assert!(db.memory().peak() > 32 * 1024);
-        drop(result);
+        db.execute(&format!("SET qc_tier = '{tier}'")).unwrap();
+        let check = |query: &str, count: usize| {
+            db.memory().forget_peak();
+            let result = db.query(query).unwrap();
+            assert_eq!(result.rows().collect::<Vec<_>>(), expected[..count]);
+            let code = &result.metrics().unwrap().codegen;
+            eprintln!("compiled TopN {code:?} peak={}", db.memory().peak());
+            assert!(code.functions > 0);
+            if cfg!(target_arch = "x86_64") || tier == "clif" {
+                assert_eq!(code.native, code.functions, "{code:?}");
+            }
+            drop(result);
+            assert_eq!(db.memory().used(), 0);
+            db.memory().peak()
+        };
+        for kib in [32, 72] {
+            db.execute(&format!("SET memory_limit = '{kib}KiB'")).unwrap();
+            let error = db.query(uncut).unwrap_err();
+            assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+            assert_eq!(db.memory().used(), 0);
+            assert_eq!(check(sql, 17), peak);
+            // The regression corpus also runs with TopN rewriting disabled.
+            // Check the low-budget result of its optimized query here.
+            let short = "SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4";
+            assert!(check(short, 3) < peak);
+        }
+        db.execute(&format!("SET memory_limit = '{}B'", peak - 1)).unwrap();
+        assert_eq!(db.query(sql).unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
         assert_eq!(db.memory().used(), 0);
+        db.execute(&format!("SET memory_limit = '{peak}B'")).unwrap();
+        assert_eq!(check(sql, 17), peak);
+        db.execute("RESET memory_limit").unwrap();
+        for _ in 0..2 {
+            assert!(check(uncut, 17) > 72 * 1024);
+            assert_eq!(check(sql, 17), peak);
+        }
     }
     assert!(db.refusals().is_empty());
 }
