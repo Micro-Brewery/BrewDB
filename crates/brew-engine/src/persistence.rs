@@ -1404,6 +1404,9 @@ impl Shared {
         let Some(path) = self.instance.path.as_ref().filter(|_| self.instance.writable) else {
             return Ok(());
         };
+        // A wait without locks may have to resume under a new writer guard.
+        // Declare it first so the state and journal are released before it.
+        let _resumed;
         let mut state = self.committed();
         let mut journal = self.committed_journal();
         let Some(held) = journal.as_mut() else { return Ok(()) };
@@ -1411,55 +1414,40 @@ impl Shared {
         // short again.
         land(&mut state, held, false, self.budget().pool.threads())?;
         stage_counters(&state.catalog, held);
-        // A block the lane refused is followed by the checkpoint, which makes the same rows
-        // durable the slow way.
-        if !held.needs_checkpoint() {
-            match held.enqueue(
+        let logged = !held.needs_checkpoint()
+            && match held.enqueue(
                 self.commit_sync(),
                 self.conn.worker,
                 self.config_snapshot().log_lanes(),
             ) {
-                Ok(None) if !self.over(held) => return Ok(()),
-                Ok(None) => return self.checkpoint(path, &mut state, &mut journal),
-                Ok(Some(pending)) => {
-                    if self.config_snapshot().visibility() == Visibility::Committed {
-                        drop(journal);
-                        drop(state);
-                        drop(writing);
-                        let waited = pending.wait();
-                        if waited.is_ok() && !self.log_full() {
-                            return Ok(());
-                        }
-                        let _writing = self.writing();
-                        self.check_catalog_available()?;
-                        let mut state = self.committed();
-                        let mut journal = self.committed_journal();
-                        // Another commit may have checkpointed while this one waited.
-                        if waited.is_ok() && !journal.as_ref().is_some_and(|held| self.over(held)) {
-                            return Ok(());
-                        }
-                        if waited.is_ok() {
-                            return self.checkpoint(path, &mut state, &mut journal);
-                        }
-                        return persist_main(
-                            path,
-                            &mut state,
-                            &self.instance.pages,
-                            &mut journal,
-                            false,
-                            &Upkeep::of(&self.config_snapshot()),
-                        );
+                Ok(None) => true,
+                Err(_) => false,
+                Ok(Some(pending))
+                    if self.config_snapshot().visibility() == Visibility::Committed =>
+                {
+                    drop(journal);
+                    drop(state);
+                    drop(writing);
+                    let waited = pending.wait();
+                    if waited.is_ok() && !self.log_full() {
+                        return Ok(());
                     }
-                    if pending.wait().is_ok() {
-                        if !journal.as_ref().is_some_and(|held| self.over(held)) {
-                            return Ok(());
-                        }
-                        return self.checkpoint(path, &mut state, &mut journal);
-                    }
+                    _resumed = self.writing();
+                    self.check_catalog_available()?;
+                    state = self.committed();
+                    journal = self.committed_journal();
+                    waited.is_ok()
                 }
-                Err(_) => {}
+                Ok(Some(pending)) => pending.wait().is_ok(),
+            };
+        if logged {
+            // Another commit may have checkpointed while this one waited.
+            if journal.as_ref().is_some_and(|held| self.over(held)) {
+                return self.checkpoint(path, &mut state, &mut journal);
             }
+            return Ok(());
         }
+        // Unlogged changes and failed log writes both need a synchronous checkpoint.
         let upkeep = Upkeep::of(&self.config_snapshot());
         persist_main(path, &mut state, &self.instance.pages, &mut journal, false, &upkeep)
     }

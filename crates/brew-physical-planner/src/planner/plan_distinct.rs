@@ -23,5 +23,7 @@ pub(super) fn plan_distinct(
         exprs,
         output: operators[input].output().clone(),
         provided: operators[input].node.properties(),
+        #[cfg(test)]
+        stage: crate::operators::distinct::Stage::Single,
     }))
 }

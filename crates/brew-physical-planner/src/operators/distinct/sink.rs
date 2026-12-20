@@ -1,4 +1,7 @@
 //! Per-worker and global duplicate elimination.
+#[cfg(test)]
+pub(super) mod partitioned;
+
 use crate::operators::Buffered;
 use crate::operators::common::{
     key::{Key, RowSet, fill},

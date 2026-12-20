@@ -2152,6 +2152,8 @@ impl Binder<'_> {
         }
         if bound.is_empty() && brew_catalog::same_name(&written, "txid_current") {
             self.read_per_transaction();
+            // A prepared plan would carry this folded ID into the next transaction.
+            self.plan_mut().spoil_parameters();
             return Ok(self.add_constant(Value::UBigInt(self.context.bind.session.transaction())));
         }
         // `getvariable` is folded for the reason `current_setting` is: it is declared to return

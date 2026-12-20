@@ -196,6 +196,7 @@ dependencies = [
  "brew-storage",
  "brew-txn",
  "brew-vector",
+ "libc",
 ]
 
 [[package]]

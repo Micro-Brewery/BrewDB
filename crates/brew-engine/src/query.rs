@@ -10,6 +10,7 @@ use brew_common::{Error, LogicalType, Result, Rule, Session};
 use brew_logical_planner::Plan;
 use brew_logical_planner::bind::{Bound, Parameters};
 use brew_parser::statement::{SqlStatement, single_statement};
+use brew_physical_planner::planner::ReadPurpose;
 
 use crate::query_context::QueryContext;
 use crate::result::QueryResult;
@@ -174,13 +175,7 @@ impl Shared {
         if is_explain(plan) {
             return run(sql, plan, state, query_context, under);
         }
-        query_context.record_reads(
-            plan,
-            &state.catalog,
-            under.session,
-            brew_physical_planner::planner::ReadPurpose::Query,
-        );
-        let tables = query_context.table_resolver(state);
+        let tables = query_context.tables_for_read(state, plan, under.session, ReadPurpose::Query);
         let walked = brew_physical_planner::operators::join::bindings::sibling_reads(
             plan,
             &tables,
@@ -529,13 +524,17 @@ impl Shared {
         state: &DatabaseState,
     ) -> Result<brew_logical_planner::optimizer::pass::Context> {
         self.check_catalog_available()?;
+        let snapshot = self.config_snapshot();
         let mut context = brew_logical_planner::optimizer::pass::Context::without(
-            self.config_snapshot().config.text("disabled_optimizers")?,
+            snapshot.config.text("disabled_optimizers")?,
         )?;
+        if !*snapshot.config.get(brew_logical_planner::config::ENABLE_OPTIMIZER)? {
+            context.disable_all();
+        }
         context.measure(self.estimates(state));
         context.relate(self.relationships(state));
-        context.size(self.config_snapshot().sizes);
-        context.govern(self.config_snapshot().rules);
+        context.size(snapshot.sizes);
+        context.govern(snapshot.rules);
         context.unread_queries(self.session().semantics().unread_queries());
         context.skipped_rows(self.session().semantics().skipped_rows());
         Ok(context)
@@ -825,6 +824,36 @@ pub(crate) fn timed<T>(what: impl FnOnce() -> Result<T>) -> Result<(T, u64)> {
     let span = Span::wall();
     let out = what()?;
     Ok((out, span.stop().0))
+}
+
+#[cfg(test)]
+mod optimizer_tests {
+    use super::*;
+
+    #[test]
+    fn cached_plans_follow_the_optimizer_setting() -> Result<()> {
+        let db = Database::new();
+        let sql = "SELECT 1 + 2";
+        let cached = || -> Result<_> {
+            db.query(sql)?;
+            let plans = db.shared.conn.simple.lock().unwrap();
+            Ok(Arc::clone(plans.iter().find(|p| p.sql == sql).unwrap()))
+        };
+        let folded = cached()?;
+        assert!(Arc::ptr_eq(&folded, &cached()?));
+        let options = crate::QueryConfig::new().with_setting("enable_optimizer", false);
+        let private = db.shared.with_query_config(&options)?.plan(sql)?;
+        assert!(private.contains("\"+\""));
+        assert!(Arc::ptr_eq(&folded, &cached()?));
+        db.execute("PRAGMA disable_optimizer")?;
+        let unfolded = cached()?;
+        assert_eq!(unfolded.plan.to_string(), private);
+        assert_ne!(folded.plan.to_string(), unfolded.plan.to_string());
+        assert!(Arc::ptr_eq(&unfolded, &cached()?));
+        db.execute("PRAGMA enable_optimizer")?;
+        assert_eq!(cached()?.plan.to_string(), folded.plan.to_string());
+        Ok(())
+    }
 }
 
 #[cfg(test)]

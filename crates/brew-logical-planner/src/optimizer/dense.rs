@@ -93,8 +93,7 @@ const SPARSEST: u64 = 8;
 
 /// Records the range of every grouped aggregate whose key is one integer column with known ends.
 ///
-/// A brew name rather than a DuckDB one, because DuckDB has no pass that does this and
-/// [`crate::optimizer::UPSTREAM`] is the list of names it does have.
+/// This pass uses a local name outside [`crate::optimizer::upstream_optimizers`].
 ///
 /// Two settings turn it off and they mean different things. `SET disabled_optimizers =
 /// 'aggregate_dense'` is the pass, which is the door DuckDB's name for a pass goes through. `SET

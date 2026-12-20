@@ -8,6 +8,7 @@ use brew_common::{Cancel, Field, Result, Value};
 use crate::connection::single;
 use crate::prepared::Prepared;
 use crate::result::QueryResult;
+use crate::state::DatabaseState;
 
 use crate::database::*;
 
@@ -132,6 +133,21 @@ impl Database {
     }
 }
 
+// The writer and state locks cover the whole edit. Restore the previous tables on
+// error or unwind, keeping any OIDs already handed out to the callback reserved.
+struct CatalogEdit<'a> {
+    state: &'a mut DatabaseState,
+    before: Option<DatabaseState>,
+}
+
+impl Drop for CatalogEdit<'_> {
+    fn drop(&mut self) {
+        if let Some(before) = self.before.take() {
+            self.state.restore(before);
+        }
+    }
+}
+
 impl Database {
     /// Writes the catalog.
     ///
@@ -142,7 +158,8 @@ impl Database {
     /// A checkpoint that fails is tried again by the next commit.
     ///
     /// # Panics
-    /// If a load requires reopening the database. Use [`Self::try_with_catalog_mut`] to handle this error.
+    /// If the database requires reopening or table storage cannot be prepared.
+    /// Use [`Self::try_with_catalog_mut`] to handle these errors.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         require_catalog(self.try_with_catalog_mut(write))
     }
@@ -151,16 +168,21 @@ impl Database {
     ///
     /// # Errors
     /// If a load requires reopening the database, the closure is never called.
+    /// If preparing storage fails after the call, the old catalog and tables are restored.
+    /// The closure's return value is opaque, including when it is itself a `Result`.
     pub fn try_with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> Result<T> {
+        // Drop a rejected callback result only after releasing both locks.
+        let written;
         let writing = self.shared.writing();
         self.shared.check_catalog_available()?;
-        self.shared.conn.txn.unlogged();
-        let written = {
+        {
             let mut state = self.shared.write();
-            let written = write(&mut state.catalog);
-            state.reconcile_after_catalog_mut();
-            written
-        };
+            let mut edit = CatalogEdit { before: Some(state.clone()), state: &mut state };
+            written = write(&mut edit.state.catalog);
+            edit.state.reconcile_after_catalog_mut()?;
+            self.shared.conn.txn.unlogged();
+            edit.before = None;
+        }
         let _ = self.shared.settle(writing);
         Ok(written)
     }

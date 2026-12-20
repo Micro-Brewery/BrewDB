@@ -95,7 +95,57 @@ pub struct Extreme {
     pub fetch: Option<u32>,
 }
 
+/// One scan in the first sweep, in leaf order. All positions are local to one reducer.
+#[derive(Debug, Clone)]
+pub struct LeafSchedule {
+    /// Logical root to plan independently for this occurrence.
+    pub input: NodeRef,
+    /// Positions of the collectors whose keys must be ready before this scan.
+    pub after: Vec<usize>,
+    /// For each published key slot, the next leaf and its scan column.
+    pub published: Vec<(usize, usize, u32)>,
+}
+
 impl Reducer {
+    /// Each parent edge waits from the later scan to the earlier, including
+    /// trailing leaves. A filter also orders consecutive scans in a key class,
+    /// even across siblings. Record that order once alongside the immutable tree.
+    pub(super) fn schedule(&self) -> Result<Vec<LeafSchedule>> {
+        self.validate()?;
+        let mut stages: Vec<_> = self
+            .leaves
+            .iter()
+            .map(|leaf| LeafSchedule {
+                input: leaf.input,
+                after: Vec::new(),
+                published: Vec::new(),
+            })
+            .collect();
+        let mut next = std::collections::HashMap::new();
+        for (at, leaf) in self.leaves.iter().enumerate().rev() {
+            if let Some(edge) = leaf.parent {
+                let parent = edge.leaf as usize;
+                stages[at.max(parent)].after.push(at.min(parent));
+            }
+            // In a valid tree a later descendant can only be a direct
+            // trailing child, which also reads the parent's filter.
+            for (slot, key) in leaf.keys.iter().enumerate() {
+                if let Some(&(reader, column)) = next.get(&key.class) {
+                    stages[at].published.push((slot, reader, column));
+                    stages[reader].after.push(at);
+                }
+            }
+            for key in leaf.keys.iter().rev() {
+                next.insert(key.class, (at, key.column));
+            }
+        }
+        for stage in &mut stages {
+            stage.after.sort_unstable();
+            stage.after.dedup();
+        }
+        Ok(stages)
+    }
+
     /// The relations directly under `leaf`, each with the class it shares with `leaf`.
     pub fn children(&self, leaf: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.leaves.iter().enumerate().filter_map(move |(child, held)| match held.parent {
@@ -224,6 +274,19 @@ mod tests {
             classes: 2,
             extremes: vec![Extreme { leaf: 0, column: 1, max: false, fetch: None }],
         }
+    }
+
+    #[test]
+    fn each_filter_goes_to_the_next_scan_column_and_waits_only_once() {
+        let mut tree = line();
+        tree.leaves[0].keys.push(Key { class: 1, column: 2 });
+        tree.leaves[1].keys[0].column = 3;
+        let schedule = tree.schedule().unwrap();
+        assert_eq!(schedule[0].published, [(0, 1, 3), (1, 1, 1)]);
+        assert_eq!(schedule[1].published, [(1, 2, 0)]);
+        assert_eq!(schedule[1].after, [0]);
+        assert_eq!(schedule[2].after, [1]);
+        assert!(schedule[2].published.is_empty());
     }
 
     #[test]

@@ -221,9 +221,16 @@ struct MemoryTableWriter {
 
 impl TableWriter for MemoryTableWriter {
     fn append(&mut self, chunk: &Chunk) -> Result<u64> {
+        if chunk.is_empty() {
+            return Ok(0);
+        }
+        self.append_owned(chunk.clone())
+    }
+
+    fn append_owned(&mut self, chunk: Chunk) -> Result<u64> {
         let count = chunk.len() as u64;
         if count > 0 {
-            self.staged.push(chunk.clone());
+            self.staged.push(chunk);
         }
         Ok(count)
     }
@@ -244,9 +251,9 @@ impl TableWriter for MemoryTableWriter {
             .table
             .write()
             .map_err(|_| Error::internal("memory table storage lock poisoned"))?;
-        for chunk in self.staged {
-            guard.append(chunk)?;
-        }
+        // Validate the entire batch against the current table under the same
+        // lock that protects publication and its single revision change.
+        guard.append_all(self.staged, 1)?;
         self.revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }

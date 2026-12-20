@@ -119,9 +119,9 @@ pub fn null_in(schema: &str, table: &str, column: &str, row: &[Value]) -> Error 
 ///
 /// # Errors
 ///
-/// Always succeeds; returns `Result` for ergonomic chaining in storage validation paths.
+/// Returns an error if a storage-backed value cannot be read.
 pub fn row_of(chunk: &Chunk, row: usize) -> Result<Vec<Value>> {
-    chunk.columns().iter().map(|column| Ok(column.value_at(row))).collect()
+    chunk.columns().iter().map(|column| crate::external_text::try_value_at(column, row)).collect()
 }
 
 /// The longest length up to `at` that ends on a character of `text`.
@@ -408,7 +408,7 @@ impl Held {
 fn named(chunk: &Chunk, key: &KeySpec, columns: &[Field], row: usize) -> Result<String> {
     let mut parts = Vec::with_capacity(key.columns.len());
     for &column in &key.columns {
-        let value = chunk.column(column)?.value_at(row);
+        let value = crate::external_text::try_value_at(chunk.column(column)?, row)?;
         parts.push(format!("{}: {value}", columns[column].name));
     }
     Ok(parts.join(", "))
@@ -429,7 +429,7 @@ fn repeated(
     let names = names.collect::<Vec<_>>().join(", ");
     let mut values = Vec::with_capacity(key.columns.len());
     for &column in &key.columns {
-        values.push(pg_text(&chunk.column(column)?.value_at(row)));
+        values.push(pg_text(&crate::external_text::try_value_at(chunk.column(column)?, row)?));
     }
     let values = values.join(", ");
     Ok(Error::constraint(message)
@@ -452,7 +452,7 @@ fn identifier(name: &str) -> String {
 fn bare(chunk: &Chunk, key: &KeySpec, row: usize) -> Result<String> {
     let mut parts = Vec::with_capacity(key.columns.len());
     for &column in &key.columns {
-        parts.push(chunk.column(column)?.value_at(row).to_string());
+        parts.push(crate::external_text::try_value_at(chunk.column(column)?, row)?.to_string());
     }
     Ok(parts.join(", "))
 }

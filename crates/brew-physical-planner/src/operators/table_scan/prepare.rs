@@ -21,10 +21,14 @@ impl TableScan {
         self: Arc<Self>,
         context: &PrepareContext<'_, 'q>,
         tables: &dyn TableResolver<'q>,
-        filters: Filters<'q>,
+        mut filters: Filters<'q>,
         counters: Arc<Counters>,
     ) -> Result<Arc<ScanState<'q>>> {
         let scan = self;
+        filters.cutoff = filters.cutoff.filter(|cut| cut.accepts_scan(context.logical, &scan));
+        filters.sideways =
+            filters.sideways.filter(|feed| feed.accepts_scan(context.logical, &scan));
+        filters.also.retain(|feed| feed.accepts_scan(context.logical, &scan));
         let cursor: Box<dyn crate::ScanCursor + 'q> = match &scan.source {
             TableScanSource::Series(call) => Box::new(Series::new(
                 context.plan,
@@ -49,7 +53,6 @@ impl TableScan {
                 if let Some(rows) = tables.row_access(table) {
                     // Static tests use original column IDs. Fusion and dynamic
                     // filters use the scan output layout, including any row ID.
-                    let mut filters = filters;
                     if let Some(request) = request {
                         for test in &request.filters {
                             if let Some(at) =

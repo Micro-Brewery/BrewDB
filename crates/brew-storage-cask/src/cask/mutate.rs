@@ -156,24 +156,11 @@ impl CaskTable {
         workers: usize,
         committing: bool,
     ) -> Result<()> {
-        self.append_checked_with(chunks, workers, committing, None)
-    }
-
-    fn append_checked_with(
-        &mut self,
-        chunks: Vec<Chunk>,
-        workers: usize,
-        committing: bool,
-        values: Option<&[Vec<Value>]>,
-    ) -> Result<()> {
         let seen = self.appended_keys(&chunks, committing)?;
         let appending = self.points.appending(&chunks)?;
         let before = self.rows.len() as u64;
         let from = self.rows.chunk_count().saturating_sub(1);
-        let appended = self.rows.append_buffer().and_then(|rows| match values {
-            Some(values) => rows.append_rows(values),
-            None => rows.append_all(chunks, workers),
-        });
+        let appended = self.rows.append_buffer().and_then(|rows| rows.append_all(chunks, workers));
         if let Err(error) = appended {
             self.points = Points::default();
             return Err(error);
@@ -378,10 +365,7 @@ impl CaskTable {
     pub fn append_rows(&mut self, rows: &[Vec<Value>]) -> Result<()> {
         if !self.guards.is_empty() {
             let chunks = rows_to_chunks(&self.types(), rows)?;
-            for chunk in &chunks {
-                self.refuse_nulls(chunk)?;
-            }
-            return self.append_checked_with(chunks, 1, false, Some(rows));
+            return self.append_all(chunks, 1);
         }
         for row in rows {
             for (at, column) in self.columns.iter().enumerate() {

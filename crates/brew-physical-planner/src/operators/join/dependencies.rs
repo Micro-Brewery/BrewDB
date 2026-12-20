@@ -4,7 +4,9 @@ use super::{
     probe::{Equalities, equalities},
     siblings::Walk,
 };
-use crate::{Join, Operator, PhysicalNodeId, PhysicalPlan, TableScan, TableScanSource};
+use crate::{
+    ExecutionCapabilities, Join, Operator, PhysicalNodeId, PhysicalPlan, TableScan, TableScanSource,
+};
 use brew_expr::BoundSchema;
 use brew_logical_planner::{
     self as logical, ColumnBinding, ColumnExpr, CompareExpr, CompareOp, ExprRef, Plan,
@@ -18,13 +20,13 @@ pub struct JoinDependencies {
     walk: Option<PhysicalNodeId>,
     link_lookup: bool,
     preserve: bool,
-    pub(super) probe: Option<Box<InnerProbe>>,
+    pub(super) probe: Option<Box<PlannedProbe>>,
 }
 
 /// The same key split drives topology admission and probe construction.
 /// Unvisited joins (including hidden plans) still select their kernel at binding.
 #[derive(Clone, Debug)]
-pub(super) struct InnerProbe {
+pub(super) struct PlannedProbe {
     pub node: PhysicalNodeId,
     /// A checked condition without usable keys requires a nested loop.
     pub keys: Option<Equalities>,
@@ -122,21 +124,30 @@ impl PhysicalPlan {
 }
 
 impl JoinDependencies {
-    pub(crate) fn plan_inner_probe(
+    pub(crate) fn plan_probe(
         &mut self,
         plan: &Plan,
         node: PhysicalNodeId,
         join: &Join,
         build: &BoundSchema,
         probe: &BoundSchema,
-    ) -> bool {
-        if join.kind != logical::JoinKind::Inner {
-            return false;
+    ) -> Option<ExecutionCapabilities> {
+        use logical::JoinKind;
+        if !matches!(join.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Anti) {
+            return None;
         }
         let keys = equalities(plan, &join.exprs, probe, build);
-        let hash = keys.is_some();
-        self.probe = Some(Box::new(InnerProbe { node, keys }));
-        hash
+        // A left build holds the subject of a semi or anti join. Only after all
+        // probe rows have marked it can a dependent source emit its rows.
+        let role = keys.as_ref().map(|_| {
+            if join.marks_build() {
+                ExecutionCapabilities::BREAKER
+            } else {
+                ExecutionCapabilities::STREAM
+            }
+        });
+        self.probe = Some(Box::new(PlannedProbe { node, keys }));
+        role
     }
 
     /// Both stored relations and the conditions still match the logical lookup.

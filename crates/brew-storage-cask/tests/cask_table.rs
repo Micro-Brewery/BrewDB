@@ -349,6 +349,43 @@ fn a_copy_reads_a_range_of_the_keys_it_appends_beside_the_original() {
 }
 
 #[test]
+fn failed_batch_keeps_point_lookups_and_releases_new_keys() -> brew_common::Result<()> {
+    let mut table = hits();
+    table.set_guards(
+        table.columns().to_vec(),
+        vec![KeySpec { columns: vec![0], primary: true }],
+        Vec::new(),
+    )?;
+    let row = |id| vec![Value::BigInt(id), Value::Varchar(format!("value{id}"))];
+    let point = |table: &CaskTable, id| table.point(&[0], &[Value::BigInt(id)], &[1]);
+    table.append_row(&row(1))?;
+    assert!(matches!(point(&table, 1)?, Some(Point::Found(_))));
+    let old = table.clone();
+    // Both keys are new. The second payload has the wrong type, so storage
+    // rejects the batch after the key and point lookup checks.
+    let valid = Chunk::new(vec![
+        Vector::sequence(2, 1, 1),
+        Vector::constant(LogicalType::Varchar, Value::Varchar("value2".into()), 1),
+    ])?;
+    let invalid = Chunk::new(vec![Vector::sequence(3, 1, 1), Vector::sequence(4, 1, 1)])?;
+    let error = table.append_all(vec![valid, invalid], 1).unwrap_err();
+    assert!(error.message().contains("column 1"), "{error}");
+    assert_eq!(table.rows().len(), 1);
+    assert_eq!(table.revision(), old.revision());
+    assert!(matches!(point(&table, 1)?, Some(Point::Found(_))));
+    assert!(matches!(point(&table, 2)?, Some(Point::Absent)));
+    table.append_rows(&[row(2), row(3)])?;
+    assert!(table.append_row(&row(2)).is_err());
+    assert_eq!(table.rows().len(), 3);
+    for id in 2..=3 {
+        let Some(Point::Found(chunk)) = point(&table, id)? else { panic!("missing {id}") };
+        assert_eq!(chunk.value_at(0, 0), row(id)[1]);
+        assert!(matches!(point(&old, id)?, Some(Point::Absent)));
+    }
+    Ok(())
+}
+
+#[test]
 fn cask_table_exposes_table_storage_as_any_and_point_lookup() {
     let mut table = CaskTable::new(
         "memory",
@@ -454,4 +491,88 @@ fn row_storage_mut_clone_cow_and_store_factories_work_via_traits() {
     let from_rows =
         store.table_from_rows("memory", "main", "seeded", cols, mem).expect("table_from_rows");
     assert_eq!(from_rows.row_storage().expect("RowStorage").rows().len(), 1);
+}
+
+#[test]
+fn a_transient_external_key_error_preserves_the_indexes() -> brew_common::Result<()> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct Key {
+        reads: AtomicUsize,
+        fail: usize,
+    }
+
+    impl brew_vector::TextSource for Key {
+        fn len(&self) -> usize {
+            1
+        }
+
+        fn bytes_at(&self, index: usize) -> brew_common::Result<Option<&[u8]>> {
+            if index != 0 {
+                return Ok(None);
+            }
+            if self.reads.fetch_add(1, Ordering::Relaxed) == self.fail {
+                return Err(brew_common::Error::internal("external key read failed"));
+            }
+            Ok(Some(b"new"))
+        }
+
+        fn footprint(&self) -> usize {
+            0
+        }
+    }
+
+    let old_key = Value::Varchar("old".into());
+    let new_key = Value::Varchar("new".into());
+    // Each read can fail independently. A later success must not hide
+    // an earlier error in the key set, point or prefix index, or append buffer.
+    for fail in 0..=5 {
+        let mut table = CaskTable::new(
+            "memory",
+            "main",
+            "t",
+            vec![Field::required("k", LogicalType::Varchar)],
+        )?;
+        table.set_guards(
+            table.columns().to_vec(),
+            vec![KeySpec { columns: vec![0], primary: true }],
+            vec![],
+        )?;
+        table.append_row(std::slice::from_ref(&old_key))?;
+        let point =
+            |table: &CaskTable, key: &Value| table.point(&[0], std::slice::from_ref(key), &[0]);
+        let prefix = |table: &CaskTable| -> brew_common::Result<usize> {
+            let rows =
+                table.prefix((&[0], std::slice::from_ref(&new_key)), None, None, (10, 10), &[0])?;
+            Ok(rows.expect("a text key supports prefix lookup").iter().map(Chunk::len).sum())
+        };
+        assert!(matches!(point(&table, &old_key)?, Some(Point::Found(_))));
+        assert_eq!(prefix(&table)?, 0);
+        let old = table.clone();
+        let source = Arc::new(Key { reads: AtomicUsize::new(0), fail });
+        let column = Vector::external_text(LogicalType::Varchar, source.clone())?;
+        let key = Vector::gathered(Arc::new(column), Arc::new(vec![0]))?;
+        let result = table.append_all(vec![Chunk::new(vec![key])?], 1);
+        if source.reads.load(Ordering::Relaxed) > fail {
+            assert_eq!(result.unwrap_err().message(), "external key read failed");
+            assert_eq!(table.rows().len(), 1);
+            assert_eq!(table.revision(), old.revision());
+            assert!(matches!(point(&table, &old_key)?, Some(Point::Found(_))));
+            assert!(matches!(point(&table, &new_key)?, Some(Point::Absent)));
+            assert_eq!(prefix(&table)?, 0);
+            table.append_row(std::slice::from_ref(&new_key))?;
+        } else {
+            result?;
+        }
+        assert!(table.append_row(std::slice::from_ref(&new_key)).is_err());
+        assert_eq!(table.rows().len(), 2);
+        assert!(matches!(point(&table, &new_key)?, Some(Point::Found(_))));
+        assert_eq!(prefix(&table)?, 1);
+        assert_eq!(old.rows().len(), 1);
+        assert_eq!(prefix(&old)?, 0);
+        assert!(matches!(point(&old, &new_key)?, Some(Point::Absent)));
+    }
+    Ok(())
 }

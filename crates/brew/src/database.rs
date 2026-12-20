@@ -255,7 +255,8 @@ impl Database {
     /// A checkpoint that fails is tried again by the next commit.
     ///
     /// # Panics
-    /// If a load requires reopening the database. Use [`Self::try_with_catalog_mut`] to handle this error.
+    /// If the database requires reopening or table storage cannot be prepared.
+    /// Use [`Self::try_with_catalog_mut`] to handle these errors.
     pub fn with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> T {
         self.engine.with_catalog_mut(write)
     }
@@ -264,6 +265,8 @@ impl Database {
     ///
     /// # Errors
     /// If a load requires reopening the database, the closure is never called.
+    /// If preparing storage fails after the call, the old catalog and tables are restored.
+    /// The closure's return value is opaque, including when it is itself a `Result`.
     pub fn try_with_catalog_mut<T>(&self, write: impl FnOnce(&mut Catalog) -> T) -> Result<T> {
         self.engine.try_with_catalog_mut(write)
     }

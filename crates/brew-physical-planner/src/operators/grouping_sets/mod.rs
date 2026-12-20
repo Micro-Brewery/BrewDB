@@ -41,14 +41,8 @@ impl PhysicalOperator for GroupingSets {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        let (sink, source) = state::GroupingSetsSink::new(
-            ctx.plan,
-            ctx.input(0)?,
-            &self,
-            resources.memory,
-            ctx.session,
-            resources.cancel,
-        )?;
+        let (sink, source) =
+            state::GroupingSetsSink::new(ctx.plan, ctx.input(0)?, &self, resources, ctx.session)?;
         Ok(crate::OperatorStates::breaker(Arc::new(sink), source))
     }
 

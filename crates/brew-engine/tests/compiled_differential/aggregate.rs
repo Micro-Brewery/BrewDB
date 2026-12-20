@@ -1,7 +1,7 @@
 use super::*;
 use brew_exec_compiled::plan::{Rel, lower_physical};
 use brew_logical_planner::{AggregateExpr, ColumnBinding, ColumnExpr};
-use brew_physical_planner::{Aggregate, PhysicalPlan, plan_physical, scan_driver};
+use brew_physical_planner::{Aggregate, Filter, PhysicalPlan, plan_physical, scan_driver};
 use std::sync::Arc;
 
 fn data() -> Result<DatabaseState> {
@@ -60,6 +60,67 @@ fn check(plan: &Plan, physical: &PhysicalPlan, expected: &[(i32, i32)]) -> Resul
         check_rows(&result.chunks);
     }
     Ok(())
+}
+
+#[test]
+fn only_the_filter_feeding_the_aggregate_can_leave_rows_marked() -> Result<()> {
+    for input in [
+        concat!(
+            "    Project #1 [#0.0::INTEGER AS id, #0.1::INTEGER AS v]\n",
+            "      Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+        ),
+        concat!(
+            "    Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+            "      Project #1 [#0.0::INTEGER AS id, #0.1::INTEGER AS v]\n",
+        ),
+    ] {
+        let plan = Plan::parse(&format!(
+            "Aggregate #2 groups=[#1.0::INTEGER] aggregates=[min(#1.1::INTEGER)::INTEGER]\n  Filter (#1.0::INTEGER < 4::INTEGER)::BOOLEAN\n{input}        TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        // Two physical predicates share an origin. The inner one keeps 3/4 rows,
+        // but its consumer is a projection or another filter, never the aggregate.
+        let mut operators = original.operators().to_vec();
+        let inner = operators
+            .iter()
+            .find(|op| {
+                op.node.fused_predicate().is_some() || op.node.downcast_ref::<Filter>().is_some()
+            })
+            .unwrap()
+            .logical_output();
+        let aggregate = original.root().node.downcast_ref::<Aggregate>().unwrap();
+        operators[aggregate.input].logical = inner;
+        let changed = PhysicalPlan::new(operators, &plan)?;
+        let expected = [(2, 20), (3, 10)];
+        check(&plan, &changed, &expected)?;
+        check(&plan, &original, &expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn aggregate_marks_do_not_reach_either_join_port() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Aggregate #4 groups=[#1.0::INTEGER] aggregates=[min(#3.1::INTEGER)::INTEGER]\n",
+        "  Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n",
+        "    Join INNER on=[(#1.0::INTEGER = #3.0::INTEGER)::BOOLEAN] build=right\n",
+        "      Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+        "        Project #1 [#0.0::INTEGER AS id]\n",
+        "          TableScan memory.main.pairs AS l #0 [id::INTEGER, v::INTEGER]\n",
+        "      Filter (#3.0::INTEGER < 4::INTEGER)::BOOLEAN\n",
+        "        Project #3 [#2.0::INTEGER AS id, #2.1::INTEGER AS v]\n",
+        "          TableScan memory.main.pairs AS r #2 [id::INTEGER, v::INTEGER]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let mut operators = original.operators().to_vec();
+    let origin = original.operator(original.input_id(original.root_id(), 0)?)?.logical;
+    for op in &mut operators {
+        if op.node.downcast_ref::<Filter>().is_some() {
+            op.logical = origin;
+        }
+    }
+    let changed = PhysicalPlan::new(operators, &plan)?;
+    check(&plan, &changed, &[(2, 20), (3, 10)])
 }
 
 #[test]
@@ -128,6 +189,53 @@ fn rewritten_aggregate_drops_logical_key_ranges_and_run_order() -> Result<()> {
         };
         assert!(runs.is_some());
         check(&plan, &original, &[(1, 1), (2, 2), (3, 3), (4, 4)])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn changing_sort_options_below_limit_discards_ascending_runs_and_ranges() -> Result<()> {
+    use brew_physical_planner::{Sort, TopN};
+    for order in ["Sort", "TopN 2 offset 0"] {
+        let mut plan = Plan::parse(&format!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[min(#0.1::INTEGER)::INTEGER]\n  Limit 2 offset 0\n    {order} [#0.0::INTEGER ASC NULLS LAST]\n      TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]"
+        ))?;
+        // Supply the known properties of the two smallest ids explicitly.
+        // The logical clustering pass does not look through a limit.
+        plan.cluster(1);
+        plan.densify(1, 1, 2);
+        plan.bound_key(1, 1, 2);
+        let original = plan_physical(&plan, plan.root())?;
+        let limit = original.input_id(original.root_id(), 0)?;
+        let input = original.operator(original.input_id(limit, 0)?)?;
+        for (descending, nulls_first) in [(true, false), (false, true), (false, false)] {
+            let keys = plan.add_sort_keys(&[brew_expr::SortKey {
+                expr: input.node.expressions()[0],
+                descending,
+                nulls_first,
+            }]);
+            let changed = original.rewrite(&plan, &mut |node, ctx| {
+                if let Some(sort) = node.downcast_ref::<Sort>() {
+                    return Ok(Arc::new(Sort { keys, ..sort.clone() }));
+                }
+                if let Some(top) = node.downcast_ref::<TopN>() {
+                    return Ok(Arc::new(TopN { keys, ..top.clone() }));
+                }
+                node.with_new_expressions(node.expressions(), ctx)
+            })?;
+            let reused = changed.rebuild(&plan, &mut |step| step.keep())?;
+            for physical in [&changed, &reused] {
+                let Rel::Aggregate { runs, .. } = lower_physical(physical, &plan).unwrap() else {
+                    panic!("aggregate")
+                };
+                assert_eq!(runs.is_none(), descending || nulls_first);
+                assert_eq!(physical.has_rewritten_aggregates(), descending || nulls_first);
+                let expected = if descending { [(3, 10), (4, 20)] } else { [(1, 10), (2, 20)] };
+                check(&plan, physical, &expected)?;
+            }
+        }
+        assert!(!original.has_rewritten_aggregates());
+        check(&plan, &original, &[(1, 10), (2, 20)])?;
     }
     Ok(())
 }

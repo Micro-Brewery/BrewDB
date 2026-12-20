@@ -20,7 +20,7 @@ pub enum Encoded {
 ///
 /// # Errors
 ///
-/// If `chunk` does not have one of the named columns.
+/// If a key column is missing or a storage-backed key cannot be read.
 #[inline]
 pub fn encode_columns(
     chunk: &Chunk,
@@ -30,7 +30,7 @@ pub fn encode_columns(
 ) -> Result<Encoded> {
     out.clear();
     if let &[column] = columns {
-        let value = chunk.column(column)?.value_at(row);
+        let value = crate::external_text::try_value_at(chunk.column(column)?, row)?;
         return Ok(match value {
             Value::Integer(v) => Encoded::Int(i64::from(v)),
             Value::BigInt(v) => Encoded::Int(v),
@@ -39,7 +39,7 @@ pub fn encode_columns(
         });
     }
     for &column in columns {
-        if !push(&chunk.column(column)?.value_at(row), out) {
+        if !push(&crate::external_text::try_value_at(chunk.column(column)?, row)?, out) {
             return Ok(Encoded::Null);
         }
     }
