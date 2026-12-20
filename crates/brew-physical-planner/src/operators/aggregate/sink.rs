@@ -26,9 +26,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 
+use brew_common::metrics::Counters;
 use brew_common::{
-    Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage, Value,
-    stage,
+    Cancel, Error, Field, LogicalType, Memory, PhysicalType, Reservation, Result, Session, Stage,
+    Value, stage,
 };
 use brew_functions::aggregate::{
     Accumulator, NOWHERE, PlaceSums, coded_run, finish_run, group_tally, holds_codes,
@@ -424,6 +425,11 @@ pub(crate) struct AggregateSink<'a> {
     /// Whether [`Agreed::keys`] is filled in, so the fold can ask without taking the lock.
     settled: AtomicBool,
     memory: Memory,
+    counters: Option<Arc<Counters>>,
+    cancel: Cancel,
+    /// All partitions must report the first failure, even if an earlier slot
+    /// encounters a later interrupt while the workers are joining.
+    failure: OnceLock<Error>,
     /// The chunks the passes have finished, and what they are charged.
     built: Mutex<Built>,
     /// One final table per radix partition. Different workers can merge different partitions at
@@ -1522,6 +1528,13 @@ const WINDOW_SLACK: usize = 4_096;
 const LOCAL_CACHE: u64 = 16 * 1024 * 1024;
 
 impl<'a> AggregateSink<'a> {
+    fn check_interrupt(&self) -> Result<()> {
+        if let Some(error) = self.failure.get() {
+            return Err(error.clone());
+        }
+        self.cancel.check()
+    }
+
     /// Applies the session semantics to group keys and aggregate inputs.
     #[must_use]
     pub(crate) fn in_session(mut self, session: &Session) -> Self {
@@ -1548,9 +1561,10 @@ impl<'a> AggregateSink<'a> {
             plan,
             input,
             index,
-            plan.expr_list(groups),
-            plan.expr_list(aggregates),
+            (plan.expr_list(groups), plan.expr_list(aggregates)),
             memory,
+            None,
+            Cancel::new(),
         )
     }
 
@@ -1559,9 +1573,10 @@ impl<'a> AggregateSink<'a> {
         plan: &'a Plan,
         input: &BoundSchema,
         index: u32,
-        groups: &[ExprRef],
-        aggregates: &[ExprRef],
+        (groups, aggregates): (&[ExprRef], &[ExprRef]),
         memory: &Memory,
+        counters: Option<Arc<Counters>>,
+        cancel: Cancel,
     ) -> Result<(Self, Buffered)> {
         let input_schema = input.clone();
         let groups = groups.to_vec();
@@ -1736,6 +1751,9 @@ impl<'a> AggregateSink<'a> {
             inputs,
             schema,
             memory: memory.clone(),
+            counters,
+            cancel,
+            failure: OnceLock::new(),
             built: Mutex::new(Built {
                 chunks: Vec::new(),
                 held: Vec::new(),
@@ -2757,6 +2775,7 @@ impl<'a> AggregateSink<'a> {
         chunks: &mut Vec<Chunk>,
         held: &mut Reservation,
     ) -> Result<Option<Spill>> {
+        self.check_interrupt()?;
         let mut spilled = Spilled::new(file.read()?, self.spilled_types());
         let mut local = self.partition();
         if let Some(error) = local.failure.take() {
@@ -3697,7 +3716,7 @@ impl<'a> AggregateSink<'a> {
     ) -> Result<()> {
         match over.as_ref() {
             None if !alone && closed.is_none() && crowded(&self.memory) => {
-                *over = Some(Spill::new("aggregate", self.spilled_types())?);
+                *over = Some(Spill::new("aggregate", self.spilled_types(), self.counters.clone())?);
             }
             Some(file) => hopeless(file, groups)?,
             None => {}
@@ -3723,6 +3742,7 @@ impl<'a> AggregateSink<'a> {
         chunks: &mut Vec<Chunk>,
         held: &mut Reservation,
     ) -> Result<Option<Spill>> {
+        self.check_interrupt()?;
         let timing = stage::Timing::start(Stage::Emit);
         let finished = self.finishing(local, chunks, held);
         timing.stop(0);
@@ -3852,6 +3872,7 @@ impl<'a> AggregateSink<'a> {
         // column at a time out of the table, so the only thing left here that is per group is asking
         // each accumulator for its result, which is 2g (#61).
         for start in (0..output_groups).step_by(VECTOR_SIZE) {
+            self.check_interrupt()?;
             let end = (start + VECTOR_SIZE).min(output_groups);
             let slots = selected.as_ref().map(|slots| &slots[start..end]);
             let picked: &[usize] = match slots {
@@ -4730,6 +4751,7 @@ impl<'a> AggregateSink<'a> {
         let leftover = from.over.take();
         self.scatter(from, spreading.spin)?;
         let Some(mut file) = leftover else { return Ok(()) };
+        self.check_interrupt()?;
         let mut spilled = Spilled::new(file.read()?, self.spilled_types());
         while let Some(rows) = spilled.next(self)? {
             self.spread(&rows, spreading)?;
@@ -6864,6 +6886,9 @@ impl<'s> Spilled<'s> {
 
     /// Up to [`VECTOR_SIZE`] rows, turned back into the vectors they were written out of.
     fn next(&mut self, pass: &AggregateSink<'_>) -> Result<Option<Rows>> {
+        // Both redistribution and finalization replay here. Stop before another
+        // read, and before folding a batch interrupted during decoding.
+        pass.check_interrupt()?;
         // Field by field, because the row being read and the columns it is being moved into are two
         // borrows of this and the loop below holds both.
         let Self { reader, types, row, columns } = self;
@@ -6887,6 +6912,7 @@ impl<'s> Spilled<'s> {
         for (values, ty) in columns.iter().zip(&*types) {
             built.push(Vector::from_values(ty.clone(), values)?);
         }
+        pass.check_interrupt()?;
         // Taken apart in the order `spilled_types` put them together in. A miscount here would hand
         // an argument to the wrong call rather than fail, so the two are written next to each other
         // on purpose.
@@ -7315,6 +7341,7 @@ impl Sink for AggregateSink<'_> {
     type Local = Partitioned;
 
     fn abort(&self, error: &Error) {
+        self.failure.get_or_init(|| error.clone());
         if let Some(Some(encoded)) = self.encoded_count.get() {
             encoded.abort(error.clone());
         }
@@ -7896,6 +7923,7 @@ impl Sink for AggregateSink<'_> {
         let degree = built.instances.min(threads.degree()).clamp(1, self.merged.len());
         let closed =
             if degree > 1 { self.close_together(threads, degree)? } else { self.close_in_turn()? };
+        self.check_interrupt()?;
         for part in closed {
             let Part { mut chunks, held } = part?;
             built.chunks.append(&mut chunks);
@@ -7921,6 +7949,7 @@ impl Sink for AggregateSink<'_> {
             }
             chunks = coalesced;
         }
+        self.check_interrupt()?;
         self.out.fill(chunks)
     }
 }
@@ -8777,14 +8806,19 @@ impl AggregateSink<'_> {
     /// belonging to that partition, so no other partition has anything to say about them and this is
     /// the whole of finishing them.
     fn close(&self, at: usize) -> Result<Part> {
+        let partition = std::mem::take(&mut *self.merged[at].lock().map_err(poisoned)?);
+        self.close_partition(partition).map_err(|error| self.failure.get_or_init(|| error).clone())
+    }
+
+    fn close_partition(&self, partition: Partition) -> Result<Part> {
         let mut part = Part { chunks: Vec::new(), held: self.memory.reservation() };
-        let mut partition = self.merged[at].lock().map_err(poisoned)?;
-        let Partition { table, carried, pending } = &mut *partition;
+        let Partition { table, mut carried, pending } = partition;
         // The tables the instances kept to themselves, folded into one. Each of them holds only
         // keys belonging to this partition, so this is the one place they can meet, and it is one
         // probe per group rather than per row. Sixteen of these run at once, one per partition.
-        let mut kept = table.take();
-        for arriving in std::mem::take(pending) {
+        let mut kept = table;
+        for arriving in pending {
+            self.check_interrupt()?;
             match &mut kept {
                 Some(into) => self.merge(arriving, into)?,
                 None => kept = Some(arriving),
@@ -9639,6 +9673,54 @@ mod tests {
         aggregate.combine(aggregate.local()).expect("an empty instance");
         aggregate.finalize(&brew_pipeline::Lease::alone()).expect("the zero count");
         assert_eq!(answer(&out), [vec![Value::BigInt(0)]]);
+    }
+
+    #[test]
+    fn cancelled_replay_does_not_read_the_next_batch() {
+        use brew_common::metrics::Counters;
+        use brew_vector::VECTOR_SIZE;
+
+        let plan = parsed("Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]");
+        let (sink, out) = aggregate(&plan);
+        let cancel = sink.cancel.clone();
+        let counters = Arc::new(Counters::new(0, 0, "Aggregate"));
+        let types = sink.spilled_types();
+        let mut file =
+            super::Spill::new("aggregate", types.clone(), Some(counters.clone())).unwrap();
+        // At five bytes per integer, batch 26 needs a second 1 MiB read.
+        for _ in 0..32 * VECTOR_SIZE {
+            file.write(&[Value::Integer(1)]).unwrap();
+        }
+        let mut replay = super::Spilled::new(file.read().unwrap(), types);
+        for _ in 0..25 {
+            assert_eq!(replay.next(&sink).unwrap().unwrap().rows, VECTOR_SIZE);
+        }
+        let before = counters.bytes_read_back();
+        assert!(before > 0 && before < counters.snapshot().bytes_spilled);
+        cancel.cancel();
+        assert_eq!(replay.next(&sink).unwrap_err(), cancel.check().unwrap_err());
+        assert_eq!(counters.bytes_read_back(), before);
+        assert!(out.take().is_err());
+    }
+
+    #[test]
+    fn parallel_close_preserves_the_first_abort_and_releases_the_tables() {
+        let plan = parsed("Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]");
+        let (sink, out) = aggregate(&plan);
+        let pool = brew_pipeline::Pool::new(2);
+        for keys in [[1, 2, 3], [2, 3, 4]] {
+            let mut local = sink.local();
+            sink.sink(&chunk(&keys), &mut local).unwrap();
+            sink.combine(local).unwrap();
+        }
+        assert!(sink.memory.used() > 0);
+        let first = brew_common::Error::io("short spill");
+        sink.abort(&first);
+        sink.cancel.cancel();
+        sink.abort(&sink.cancel.check().unwrap_err());
+        assert_eq!(sink.finalize(&pool.lease(2)).unwrap_err(), first);
+        assert!(out.take().is_err());
+        assert_eq!(sink.memory.used(), 0);
     }
 
     /// The point of the whole thing. Two instances see different rows of the same group, and what

@@ -111,7 +111,10 @@ fn execute(
         assert_eq!(doc.pipelines.len(), graph.dependencies().len());
     } else {
         assert_eq!(doc.pipelines.len(), brew_logical_planner::Shape::of(plan).pipelines());
-        // The same physical plan must admit ordinary probes when walks are disabled.
+    }
+    let reduced = doc.operators.iter().any(|op| op.reduced.is_some());
+    if walks > 0 || reduced {
+        // The same plan must keep its result without walks or exact row sets.
         let mut session = Session::new();
         let mut rules = session.rules();
         rules.set(brew_common::Rule::GraphReduction, false);
@@ -129,7 +132,7 @@ fn execute(
         let mut metrics = brew_common::metrics::Document::new("");
         ordinary.fill(&mut metrics);
         assert_eq!(metrics.pipelines.len(), graph.dependencies().len());
-        assert!(!metrics.operators.iter().any(|op| op.kind == "Siblings"));
+        assert!(!metrics.operators.iter().any(|op| op.kind == "Siblings" || op.reduced.is_some()));
     }
     let legacy = scan_driver(plan, &db);
     let host = legacy.with_physical_plan(physical);
@@ -157,7 +160,7 @@ fn execute(
         }
         verify(&result.chunks);
     }
-    Ok(doc.operators.iter().any(|op| op.reduced.is_some()))
+    Ok(reduced)
 }
 
 fn condition(plan: &mut Plan, tables: [u32; 2], column: u32, op: CompareOp) -> ExprRef {

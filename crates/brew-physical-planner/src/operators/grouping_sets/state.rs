@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Cancel, Error, LogicalType, Memory, Result, Session, Value};
+use brew_common::{Cancel, Error, LogicalType, Result, Session, Value};
 use brew_expr::{BoundSchema, ExpressionExecutor, ExpressionState};
 use brew_logical_planner::Plan;
 use brew_pipeline::Lease;
@@ -47,9 +47,8 @@ impl<'a> GroupingSetsSink<'a> {
         plan: &'a Plan,
         input: &BoundSchema,
         operator: &crate::GroupingSets,
-        memory: &Memory,
+        resources: &crate::ExecutionResources<'_, 'a>,
         session: &Session,
-        cancel: &Cancel,
     ) -> Result<(Self, Arc<GroupingSetsSource>)> {
         let key_count = operator.groups.len as usize;
         let (groups, calls) = operator.exprs.split_at(key_count);
@@ -61,8 +60,15 @@ impl<'a> GroupingSetsSink<'a> {
         let mut input_maps = Vec::with_capacity(operator.sets.len());
         for set in operator.sets.iter() {
             let keys: Vec<_> = set.iter().map(|&key| groups[key as usize]).collect();
-            let (aggregate, buffer) =
-                AggregateSink::new_expressions(plan, input, operator.index, &keys, calls, memory)?;
+            let (aggregate, buffer) = AggregateSink::new_expressions(
+                plan,
+                input,
+                operator.index,
+                (&keys, calls),
+                resources.memory,
+                resources.counters.cloned(),
+                resources.cancel.clone(),
+            )?;
             let aggregate = aggregate.in_session(session);
             let aggregate = if session.rules().enabled(brew_common::Rule::MemoryReservation) {
                 aggregate.reserved()
@@ -106,7 +112,7 @@ impl<'a> GroupingSetsSink<'a> {
                 aggregates,
                 inputs,
                 input_maps,
-                cancel: cancel.clone(),
+                cancel: resources.cancel.clone(),
                 output: Arc::clone(&output),
             },
             output,
