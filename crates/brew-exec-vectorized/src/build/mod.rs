@@ -59,7 +59,6 @@ pub(crate) use test_support::{TestCatalog, TestStore};
 
 use std::sync::Arc;
 
-use brew_common::bounds::{Bound, Op};
 use brew_common::metrics::{Counters, Driver, Report};
 use brew_common::seam::Settings;
 use brew_common::{Cancel, Error, Field, LogicalType, Memory, Result, Rule, Session, Value};
@@ -179,7 +178,7 @@ pub fn build_measured<'a>(
         BuildUnder { cancel, memory, seams, session, report, cutoff: None, explain: None },
         None,
         false,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -242,7 +241,7 @@ pub fn build_measured_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         false,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -250,10 +249,8 @@ pub fn build_measured_into<'a>(
 /// filter only tells the scan which parts its zone maps rule out and is not applied to a row.
 ///
 /// Every row of every part the zone maps leave alive goes to `sink`, filtered or not, so the sink
-/// has to run the predicate itself. The compiled engine is the caller: its body runs the filter as
-/// part of the pipeline, and what it wants from the vectorized engine is only to not be handed the parts
-/// that cannot hold a row it keeps. A filter that ran here as well would be compared twice, which on
-/// ClickBench cost the queries whose filter keeps most rows 10 to 25%.
+/// has to run the predicate itself. Compiled pipelines now obtain the same
+/// separation through the physical scan driver.
 ///
 /// # Errors
 ///
@@ -277,12 +274,15 @@ pub fn build_pruned_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff: None, explain: None },
         Some(sink),
         true,
-        Vec::new(),
+        &[],
     )
 }
 
 /// [`build_measured_into`], or [`build_pruned_into`] when `pruned`, with the scan skipping the
 /// parts that `cut` rules out as the top N the caller runs over its rows fills up.
+///
+/// Use the input of the TopN that created the cut. The caller owns its candidate set
+/// and must create a fresh cut when starting a new ordering or execution.
 ///
 /// # Errors
 ///
@@ -310,7 +310,7 @@ pub fn build_cut_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned,
-        Vec::new(),
+        &[],
     )
 }
 
@@ -318,9 +318,11 @@ pub fn build_cut_into<'a>(
 /// the first as its own and the rest as set aside, the way a scan on the driving side of joins
 /// reads the handoffs of the joins above it.
 ///
-/// The compiled engine is the caller. It runs a join's build side itself, so it fills each handoff
+/// A caller running a join's build side itself fills each handoff
 /// from the keys its own table holds, before the scan is built, and the scan reads it as it would
 /// read one the vectorized engine's build side filled. See [`Handoff`].
+/// Create fresh handoffs for the matching scan and statement view. A change of
+/// scan origin, catalog table or key column disables the affected handoff.
 ///
 /// # Errors
 ///
@@ -349,7 +351,7 @@ pub fn build_handed_into<'a>(
         BuildUnder { cancel, memory, seams, session, report: &report, cutoff, explain: None },
         Some(sink),
         pruned,
-        handoffs.iter().map(Handoff::filter).collect(),
+        handoffs,
     )
 }
 
@@ -404,7 +406,7 @@ fn build_measured_with_sink<'a>(
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     pruning_only: bool,
-    handoffs: Vec<Arc<Sideways<'a>>>,
+    handoffs: &[Handoff<'a>],
 ) -> Result<Query<'a>> {
     let mode = if pruning_only { RootMode::PruneFilter } else { RootMode::Execute };
     build_from(plan, catalog, under, sink, mode, handoffs, plan.root(), Vec::new())
@@ -451,7 +453,7 @@ fn build_root<'a>(
         cutoff: None,
         explain: ctx.explain,
     };
-    build_from(plan, ctx.resolver, under, None, mode, Vec::new(), plan.root(), Vec::new())
+    build_from(plan, ctx.resolver, under, None, mode, &[], plan.root(), Vec::new())
 }
 
 enum RootMode<'p, 'a> {
@@ -493,7 +495,7 @@ pub(crate) fn build_round<'a>(
         under,
         Some(sink),
         RootMode::Planned(&round.recursive, statistics::AggregateStatistics::default()),
-        Vec::new(),
+        &[],
         round.recursive.root().logical_output(),
         held,
     )
@@ -535,13 +537,12 @@ fn build_from<'a>(
     under: BuildUnder<'_>,
     sink: Option<Arc<dyn GlobalSinkState + 'a>>,
     mode: RootMode<'_, 'a>,
-    handoffs: Vec<Arc<Sideways<'a>>>,
+    handoffs: &[Handoff<'a>],
     top: NodeRef,
     held: Vec<Held>,
 ) -> Result<Query<'a>> {
     let BuildUnder { cancel, memory, seams, session, report, cutoff, explain } = under;
     let shape = Shape::under(plan, top);
-    let mut handoffs = handoffs.into_iter();
     let mut building = Building {
         join_dependencies: Vec::new(),
         aggregate_statistics: statistics::AggregateStatistics::default(),
@@ -561,15 +562,10 @@ fn build_from<'a>(
         done: Vec::new(),
         reads: false,
         drivers: Vec::new(),
-        pruning: Vec::new(),
-        needles: Vec::new(),
-        sideways: handoffs.next(),
-        above: handoffs.collect(),
         armed: Vec::new(),
-        scan_cutoff: None,
         held,
     };
-    let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff)? {
+    let segment = match building.prepare_root(top, sink.is_none(), mode, cutoff, handoffs)? {
         pipeline_builder::PreparedRoot::Open(segment) => segment,
         pipeline_builder::PreparedRoot::Terminal(schema) => {
             return Ok(
@@ -747,41 +743,9 @@ struct Building<'a, 'b> {
     reads: bool,
     /// One per entry of `done`, in the same order.
     drivers: Vec<Arc<Driver>>,
-    /// The bounds tests the filter arm worked out for the scan it is about to walk into.
-    ///
-    /// A scan is built before the filter above it, because the filter needs the schema the scan
-    /// produces, so by the time there is a filter to read there is already a scan that cannot be
-    /// told anything. This carries the tests the other way, down the one step from a filter to its
-    /// own input, and the scan arm takes them. It is empty every other time it is read, and empty
-    /// means hand out every row group, which is what every scan did before pruning existed.
-    pruning: Vec<(usize, Op, Bound)>,
-    /// The text the `LIKE` conjuncts of that same filter need every row to hold, travelling the same
-    /// one step down and cleared everywhere `pruning` is.
-    needles: Vec<(usize, Vec<u8>)>,
-    /// The runtime filter of the join whose driving side is being walked into, for the scan at the
-    /// bottom of it.
-    ///
-    /// The same one step down that `pruning` is, except that it survives more than one step: a scan
-    /// under a filter under a join is the shape this is worth the most on. What it does not survive
-    /// is anything that decides which rows come out by counting rather than by value, because a scan
-    /// that drops rows under a `LIMIT` changes which rows reach the limit. [`Builder::node`] clears
-    /// it for every node that is not a scan, a filter or a projection.
-    sideways: Option<Arc<Sideways<'a>>>,
-    /// The runtime filters of joins further up, for the same scan.
-    ///
-    /// A join's own filter stops at the next join down, and these are the ones that went on through
-    /// it because that join lets a driving row's columns through unchanged. See
-    /// [`sideways::through`] for which joins do. Cleared by every node that `sideways` is cleared
-    /// by and that is not such a join.
-    above: Vec<Arc<Sideways<'a>>>,
-    /// Every join's runtime filter, in the order the joins were built.
-    ///
-    /// A join reads the ones its driving side added to narrow its own table. See
-    /// [`crate::join::hash_join::Probe::narrowed_by`].
+    /// Armed filters returned by the probe input for narrowing a parent hash table.
+    /// Reuse one buffer across driving paths. Only the current path's suffix is visible.
     armed: Vec<Arc<Sideways<'a>>>,
-    /// Only a unary filter/project chain can connect a TopN to its scan, so
-    /// at most one feedback edge is active during recursive binding.
-    scan_cutoff: Option<(brew_physical_planner::PhysicalNodeId, Arc<Cutoff>)>,
     /// The materialisations whose bodies are being walked, innermost last.
     held: Vec<Held>,
 }

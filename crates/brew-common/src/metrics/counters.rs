@@ -44,6 +44,7 @@ pub struct Counters {
     bytes_read: AtomicU64,
     bytes_decoded: AtomicU64,
     bytes_spilled: AtomicU64,
+    bytes_read_back: AtomicU64,
     /// Parts of the table read, and parts the statistics ruled out. See
     /// [`Operator::parts_pruned`](crate::metrics::Operator::parts_pruned) for why the second one is here.
     parts_read: AtomicU64,
@@ -96,6 +97,7 @@ impl Counters {
             bytes_read: AtomicU64::new(0),
             bytes_decoded: AtomicU64::new(0),
             bytes_spilled: AtomicU64::new(0),
+            bytes_read_back: AtomicU64::new(0),
             reserved: AtomicU64::new(0),
             high_water: AtomicU64::new(0),
             joined: OnceLock::new(),
@@ -211,6 +213,17 @@ impl Counters {
     /// Count each write once, excluding buffered data and reads during a merge.
     pub fn spilled(&self, bytes: u64) {
         self.bytes_spilled.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes returned by one spill file read, including read-ahead and short reads.
+    pub fn read_back(&self, bytes: u64) {
+        self.bytes_read_back.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Read-back is reported only at query level.
+    #[must_use]
+    pub fn bytes_read_back(&self) -> u64 {
+        self.bytes_read_back.load(Ordering::Relaxed)
     }
 
     /// Slow paths taken inside one call of this operator.

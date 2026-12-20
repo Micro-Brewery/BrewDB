@@ -54,13 +54,7 @@ impl PhysicalOperator for Aggregate {
         ctx: &crate::PrepareContext<'_, 'q>,
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
-        self.prepare_bounded_with_counters(
-            ctx,
-            resources.memory,
-            AggregateBound::default(),
-            None,
-            resources.counters,
-        )
+        self.prepare_bounded_for_query(ctx, resources, AggregateBound::default(), None)
     }
 
     fn accept(&self, visitor: &mut dyn crate::PhysicalOperatorVisitor) {
@@ -225,7 +219,7 @@ impl Aggregate {
         self.prepare_bounded_with_counters(ctx, memory, bound, counted_input, None)
     }
 
-    /// Prepare as in [`Self::prepare_bounded`], charging spill writes to the
+    /// Prepare as in [`Self::prepare_bounded`], charging spill I/O to the
     /// same operator counters as the sink and source when available.
     ///
     /// # Errors
@@ -238,6 +232,39 @@ impl Aggregate {
         counted_input: Option<u64>,
         counters: Option<&Arc<Counters>>,
     ) -> Result<crate::OperatorStates<'q>> {
+        self.prepare_aggregate(ctx, memory, bound, counted_input, counters, Default::default())
+    }
+
+    /// Bind bounds and the execution's cancellation token to the same aggregate.
+    ///
+    /// # Errors
+    /// Returns invalid expression or grouping errors before execution starts.
+    pub fn prepare_bounded_for_query<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        resources: &crate::ExecutionResources<'_, 'q>,
+        bound: AggregateBound,
+        counted_input: Option<u64>,
+    ) -> Result<crate::OperatorStates<'q>> {
+        self.prepare_aggregate(
+            ctx,
+            resources.memory,
+            bound,
+            counted_input,
+            resources.counters,
+            resources.cancel.clone(),
+        )
+    }
+
+    fn prepare_aggregate<'q>(
+        &self,
+        ctx: &crate::PrepareContext<'_, 'q>,
+        memory: &Memory,
+        bound: AggregateBound,
+        counted_input: Option<u64>,
+        counters: Option<&Arc<Counters>>,
+        cancel: brew_common::Cancel,
+    ) -> Result<crate::OperatorStates<'q>> {
         let index = self.index;
         let (groups, calls) = self.effective_expressions()?;
         // Dense ranges can depend on the call shape as well as the key. The
@@ -248,10 +275,10 @@ impl Aggregate {
             ctx.plan,
             ctx.input(0)?,
             index,
-            groups,
-            calls,
+            (groups, calls),
             memory,
             counters.cloned(),
+            cancel,
         )?;
         let aggregate = aggregate.in_session(ctx.session);
         let aggregate = match bound.max_groups {

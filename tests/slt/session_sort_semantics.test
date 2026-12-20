@@ -258,3 +258,27 @@ SELECT k FROM (
 ) picked ORDER BY k DESC NULLS LAST LIMIT 1;
 ----
 1
+
+# An offset beyond one batch leaves a tie and the next signed key for projection.
+
+statement ok
+CREATE TABLE sort_batches AS SELECT CAST(i % 5001 - 2500 AS INTEGER) AS k FROM range(10002) t(i);
+
+query I
+SELECT k + 1 FROM (SELECT k FROM sort_batches ORDER BY k DESC LIMIT 3 OFFSET 9999) picked;
+----
+-2498
+-2499
+-2499
+
+# A null in a later batch must still participate in the ordering.
+
+statement ok
+INSERT INTO sort_batches VALUES (NULL);
+
+query I
+SELECT k FROM sort_batches ORDER BY k ASC NULLS FIRST LIMIT 3;
+----
+NULL
+-2500
+-2500
