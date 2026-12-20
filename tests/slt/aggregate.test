@@ -257,6 +257,17 @@ GROUP BY k ORDER BY n DESC LIMIT 2;
 NULL	32768	65536	1.5	32768
 0	16384	49152	1	0
 
+# All pair partitions are empty. Both numeric owners must still finish.
+query IIIRI
+SELECT k, sum(s), count(*) AS n, avg(s), count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 3 = 0 THEN NULL ELSE 7 END)::INTEGER AS k,
+             (i % 3)::SMALLINT AS s, NULL::BIGINT AS v
+      FROM range(24576) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 2;
+----
+7	24576	16384	1.5	0
+NULL	0	8192	0	0
+
 # A NULL argument leaves the group present with count zero. The zero key
 # also sees real BIGINT zeros and duplicates across batches.
 query II
@@ -384,3 +395,15 @@ GROUP BY k, m, label ORDER BY n DESC LIMIT 2;
 ----
 7	31	hot	16384
 7	-1	hot	4096
+
+# Scatter non-NULL arguments into skewed wide groups. Duplicates cross
+# batch boundaries and the NULL key has its own count.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 4 <> 0 THEN 7 END)::INTEGER AS k,
+             (i % 20)::BIGINT AS v
+      FROM range(20000) t(i))
+GROUP BY k;
+----
+7	15
+NULL	5

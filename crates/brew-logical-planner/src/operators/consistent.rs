@@ -83,7 +83,7 @@ impl LogicalOperator for Consistent {
         {
             return fail("fetches a column whose name is not in the table");
         }
-        tree.validate()?;
+        plan.reduction_schedule(reducer)?;
 
         Ok(())
     }

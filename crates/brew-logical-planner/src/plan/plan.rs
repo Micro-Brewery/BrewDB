@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::plan::annotations::PlanAnnotations;
-use crate::plan::reducer::Reducer;
+use crate::plan::reducer::{LeafSchedule, Reducer};
 use crate::plan::{ExprRef, NodeRef, Slice, StrRef, ValueRef};
 use brew_common::bounds::{Frequencies, Zones};
 use brew_common::{ColumnFacts, Error, Field, LogicalType, Origin, Result, Span, Stat, Value};
@@ -59,7 +59,7 @@ pub struct Plan {
     /// Column positions, which is what a recursive definition's key is.
     positions: Vec<u32>,
     /// The join trees of the [`crate::plan::Consistent`] nodes, which each point at one by position.
-    reducers: Vec<Reducer>,
+    reducers: Vec<(Reducer, Result<Vec<LeafSchedule>>)>,
     /// Registered table-function bindings keyed by logical relation index (`TableFunction::index`).
     bound_table_functions: BTreeMap<u32, BoundTableScan>,
     pub(crate) catalog_requests: BTreeMap<u32, CatalogRequest>,
@@ -964,7 +964,8 @@ impl Plan {
     ///
     /// If the pool already holds `u32::MAX` of them.
     pub fn add_reducer(&mut self, reducer: Reducer) -> u32 {
-        self.reducers.push(reducer);
+        let schedule = reducer.schedule();
+        self.reducers.push((reducer, schedule));
         u32::try_from(self.reducers.len() - 1).expect("fewer than u32::MAX join trees")
     }
 
@@ -975,7 +976,19 @@ impl Plan {
     /// If the reference is not in the pool.
     #[must_use]
     pub fn reducer(&self, reference: u32) -> &Reducer {
-        &self.reducers[reference as usize]
+        &self.reducers[reference as usize].0
+    }
+
+    /// Collector dependencies and runtime filter destinations in reducer leaf order.
+    ///
+    /// # Errors
+    /// The reducer is outside this plan's pool or contains invalid edges.
+    pub fn reduction_schedule(&self, reference: u32) -> Result<&[LeafSchedule]> {
+        let (_, schedule) = self
+            .reducers
+            .get(reference as usize)
+            .ok_or_else(|| Error::internal("missing reduction schedule"))?;
+        schedule.as_deref().map_err(Clone::clone)
     }
 
     /// Writes down why a rewrite into a [`crate::plan::Consistent`] was declined, once per reason.

@@ -203,9 +203,16 @@ impl PhysicalPlan {
                 &self.operators[..at],
             ))?;
         }
-        let mut reached = vec![false; self.operators.len()];
-        reached[self.operators.len() - 1] = true;
-        for at in (0..self.operators.len()).rev() {
+        if self.reachable(self.root_id().index)?.contains(&false) {
+            return Err(Error::internal("physical plan has an unreachable operator"));
+        }
+        Ok(())
+    }
+
+    fn reachable(&self, root: usize) -> Result<Vec<bool>> {
+        let mut reached = vec![false; root + 1];
+        reached[root] = true;
+        for at in (0..=root).rev() {
             if reached[at] {
                 for &input in self.operators[at].node.inputs() {
                     if reached[input] {
@@ -217,11 +224,52 @@ impl PhysicalPlan {
                 }
             }
         }
-        if reached.iter().any(|&seen| !seen) {
-            return Err(Error::internal("physical plan has an unreachable operator"));
-        }
-        Ok(())
+        Ok(reached)
     }
+
+    /// Isolate a physical occurrence and its inputs in a fresh plan scope.
+    /// Input slots are local to the new plan, while expression roots keep their owner.
+    ///
+    /// # Errors
+    /// Reject a foreign root or an operator that cannot preserve its bindings.
+    pub fn subplan(&self, root: PhysicalNodeId, source: &impl ExprAccess) -> Result<Self> {
+        self.operator(root)?;
+        // Topological order does not require the subtree to be contiguous.
+        let reached = self.reachable(root.index)?;
+        let mut mapped = vec![0; reached.len()];
+        let mut operators = Vec::with_capacity(reached.iter().filter(|&&used| used).count());
+        let expressions = Expressions(source);
+        let mut inputs = Vec::new();
+        for (at, included) in reached.into_iter().enumerate() {
+            if !included {
+                continue;
+            }
+            let Operator { logical, node } = &self.operators[at];
+            mapped[at] = operators.len();
+            inputs.clear();
+            inputs.extend(node.inputs().iter().map(|&input| mapped[input]));
+            let rebound =
+                if inputs == node.inputs() {
+                    node.clone()
+                } else {
+                    // Renumbering alone does not invalidate input-dependent proofs.
+                    let context = OperatorContext::new(*logical, &expressions, &operators)
+                        .for_rewrite(node.as_ref(), &inputs, false);
+                    node.with_new_inputs(&inputs, &context)?
+                };
+            if rebound.inputs() != inputs
+                || rebound.schema() != node.schema()
+                || rebound.expressions() != node.expressions()
+                || rebound.properties() != node.properties()
+                || rebound.fused_predicate() != node.fused_predicate()
+            {
+                return Err(Error::internal("physical subplan changed an operator binding"));
+            }
+            operators.push(Operator { logical: *logical, node: rebound });
+        }
+        Self::new(operators, source)
+    }
+
     /// Explain each node from `0..=root` using the common contract and stable physical/logical
     /// source mapping, treating `self.operators[root]` as the logical root.
     #[must_use]

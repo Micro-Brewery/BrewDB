@@ -245,6 +245,10 @@ impl<K: Sink> Sink for Watched<K> {
         noted
     }
 
+    fn wants_full(&self) -> bool {
+        self.inner.wants_full()
+    }
+
     fn keeps_morsels(&self) -> bool {
         self.inner.keeps_morsels()
     }

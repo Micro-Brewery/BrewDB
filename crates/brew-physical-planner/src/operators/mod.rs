@@ -10,6 +10,8 @@ pub(crate) mod cte_scan;
 pub(crate) mod dependent_join;
 pub(crate) mod distinct;
 pub(crate) mod dummy;
+#[cfg(test)]
+pub(crate) mod exchange;
 pub mod explain;
 pub(crate) mod fetch;
 pub(crate) mod filter;

@@ -1,35 +1,10 @@
 //! Fixed-width operator buffers. The caller owns the reservation for the
 //! vectors that move together. Replacements briefly own both allocations.
-use brew_common::{Error, Reservation, Result};
+pub(crate) use brew_common::memory::reserved_vec as with_capacity;
+use brew_common::{Reservation, Result};
 
 pub(crate) fn bytes<T>(values: &Vec<T>) -> u64 {
     (values.capacity() * size_of::<T>()) as u64
-}
-
-pub(crate) fn with_capacity<T>(capacity: usize, held: &mut Reservation) -> Result<Vec<T>> {
-    if capacity == 0 {
-        return Ok(Vec::new());
-    }
-    let requested = capacity
-        .checked_mul(size_of::<T>())
-        .filter(|&size| size <= isize::MAX as usize)
-        .ok_or_else(|| Error::out_of_memory("operator buffer too large"))?
-        as u64;
-    held.grow(requested)?;
-    let mut values = Vec::new();
-    if values.try_reserve_exact(capacity).is_err() {
-        held.shrink(requested);
-        return Err(Error::out_of_memory("could not allocate operator buffer"));
-    }
-    let extra = bytes(&values) - requested;
-    if extra != 0
-        && let Err(error) = held.grow(extra)
-    {
-        drop(values);
-        held.shrink(requested);
-        return Err(error);
-    }
-    Ok(values)
 }
 
 /// Retain the old buffer until allocation and calibration have succeeded.

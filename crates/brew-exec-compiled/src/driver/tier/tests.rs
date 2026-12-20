@@ -270,6 +270,56 @@ fn every_opcode_on(tier: Tier) {
 }
 
 #[test]
+fn float_sign_operations_preserve_all_other_bits() {
+    // Include distinct signaling and quiet NaN payloads. Comparing tiers alone
+    // would miss all of them quieting the same signaling NaN.
+    for (ty, sign, magnitudes) in [
+        (
+            Ty::F32,
+            0x8000_0000,
+            [0, 1, 0x3fc0_0000, 0x7f80_0000, 0x7f80_0001, 0x7fbf_1234, 0x7fc0_0001, 0x7fff_1234],
+        ),
+        (
+            Ty::F64,
+            0x8000_0000_0000_0000,
+            [
+                0,
+                1,
+                0x3ff8_0000_0000_0000,
+                0x7ff0_0000_0000_0000,
+                0x7ff0_0000_0000_0001,
+                0x7ff7_1234_5678_9abc,
+                0x7ff8_0000_0000_0001,
+                0x7fff_1234_5678_9abc,
+            ],
+        ),
+    ] {
+        for op in [Op::Fneg, Op::Fabs] {
+            let m = one(op, ty, Ty::Void, 0).unwrap();
+            let mut builder = crate::ir::Builder::new("sign", "generic", 1);
+            for tier in [Tier::Interp].into_iter().chain(natives()) {
+                let t = tiers(&m, Options { tier, ..Options::default() });
+                assert_eq!(t.has_native(0), tier != Tier::Interp, "{}", t.report());
+                for positive in magnitudes {
+                    let negative = positive | sign;
+                    for (input, negated) in [(positive, negative), (negative, positive)] {
+                        let expected = if op == Op::Fneg { negated } else { positive };
+                        let a = builder.konst(ty, input);
+                        let folded = builder.un(op, a);
+                        assert_eq!(builder.func().constant(folded).unwrap().bits, expected);
+                        assert_eq!(
+                            run(&t, input, 0),
+                            (0, expected),
+                            "{tier} {op:?} {ty} {input:#x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn integer_opcodes_cover_every_width() {
     // The narrow widths are where the machine and the interpreter's `u128` registers part ways, so
     // they are checked to be among the ones generated above.

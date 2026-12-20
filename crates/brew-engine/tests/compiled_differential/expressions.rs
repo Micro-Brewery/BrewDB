@@ -46,6 +46,9 @@ fn run(plan: &Plan, physical: &PhysicalPlan, refusal: Option<&str>) -> Result<Ve
             )
             .expect("supported plan");
             let result = compiled.run(Under { execution, seams, host: &host })?;
+            if tier != Tier::Interp {
+                assert!(result.report.native > 0 && result.report.fallbacks.is_empty());
+            }
             assert_eq!(rows(&result.chunks), actual);
         }
     }
@@ -172,6 +175,49 @@ fn ties_follow_the_rewritten_sort_or_require_replanning() -> Result<()> {
         if count == 2 {
             assert_eq!(rows[1], [Value::Integer(2), Value::Integer(8)]);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn projected_sort_and_ties_use_the_same_rewritten_column() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "LimitTies [#1.1::INTEGER DESC NULLS FIRST] count 1 offset 0\n",
+        "  Project #1 [#0.1::INTEGER AS x, #0.0::INTEGER AS k]\n",
+        "    Sort [#0.0::INTEGER DESC NULLS FIRST]\n",
+        "      Values #0 [a::INTEGER, b::INTEGER] rows=[[1::INTEGER, NULL::INTEGER], [3::INTEGER, 7::INTEGER], [2::INTEGER, NULL::INTEGER]]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let project = original.input_id(original.root_id(), 0)?;
+    let sort = original.input_id(project, 0)?;
+    let [b, a] = *original.operator(project)?.node.expressions() else { unreachable!() };
+    let changed = original.rebuild(&plan, &mut |step| {
+        if step.id() == sort {
+            step.with_new_expressions(&[b])
+        } else if step.id() == project {
+            step.with_new_expressions(&[a, b])
+        } else {
+            step.keep()
+        }
+    })?;
+    let kept = changed.rebuild(&plan, &mut |step| step.keep())?;
+    let mut input_plan = plan.clone();
+    input_plan.set_root(original.operator(project)?.logical);
+    let int = Value::Integer;
+    let first = vec![vec![int(7), int(3)], vec![Value::Null, int(2)], vec![Value::Null, int(1)]];
+    let second = vec![vec![int(1), Value::Null], vec![int(2), Value::Null], vec![int(3), int(7)]];
+    for (physical, expected, count) in
+        [(&changed, &second, 2), (&original, &first, 1), (&kept, &second, 2)]
+    {
+        // The two engines execute the same ordered input. Only vectorized can consume WITH TIES.
+        let input = physical.rebuild(&plan, &mut |step| {
+            if step.id() == physical.root_id() {
+                return Ok(step.inputs()[0]);
+            }
+            step.keep()
+        })?;
+        assert_eq!(run(&input_plan, &input, None)?, *expected);
+        assert_eq!(run(&plan, physical, Some("LimitTies"))?, expected[..count]);
     }
     Ok(())
 }

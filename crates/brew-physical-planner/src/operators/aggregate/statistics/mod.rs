@@ -109,6 +109,32 @@ fn consumer(nodes: &[Operator], input: usize) -> Option<(usize, &Operator)> {
     nodes.iter().enumerate().skip(input + 1).find(|(_, op)| op.node.inputs().contains(&input))
 }
 
+impl Aggregate {
+    /// Only admit a grouped breaker when lookup cannot replace its input.
+    /// Scalar summaries and covering distinct projections need no consumer
+    /// bound. Every grouped synopsis below needs a limit, TopN or HAVING.
+    pub(crate) fn requires_grouped_input(
+        &self,
+        plan: &Plan,
+        nodes: &[Operator],
+        at: usize,
+    ) -> bool {
+        if self.groups.len == 0 {
+            return false;
+        }
+        if !nodes[at].has_origin(plan) || !self.can_use_logical_statistics(plan) {
+            return true;
+        }
+        if let [call] = plan.expr_list(self.aggregates)
+            && plan.expr_as::<AggregateExpr>(*call).is_some_and(|call| call.distinct)
+        {
+            return false;
+        }
+        let bound = aggregate_bound(plan, nodes, at);
+        bound.max_groups.is_none() && bound.top_counts.is_none() && bound.having_count.is_none()
+    }
+}
+
 /// A stored result for a particular physical aggregate, before any source is opened.
 #[derive(Debug)]
 pub enum StoredAggregate<'a> {
@@ -426,6 +452,10 @@ mod tests {
         assert!(!original.preserve_columns());
         assert!(changed.has_rewritten_aggregates() && changed.preserve_columns());
         assert!(!changed.has_rewritten_joins());
+        assert!(original.execution_topology_with_joins(&plan, false).unwrap().0.is_none());
+        let graph = changed.execution_topology_with_joins(&plan, false).unwrap().0.unwrap();
+        assert_eq!(graph.dependencies(), &[vec![1], vec![2], vec![]]);
+        assert!(graph.stage(original.root_id()).is_err());
         let mut statistics =
             changed.aggregate_statistics(&plan, &NoTables, &Session::new()).unwrap();
         assert!(!statistics.is_exact());

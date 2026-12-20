@@ -19,17 +19,22 @@ pub(super) fn plan_table_scan(
             return super::plan_table_function::plan_table_function(plan, call);
         }
     };
-    let logical::CatalogScan { catalog, schema, table, index, columns, .. } = *scan;
-    let table = TableReference {
-        catalog: plan.string(catalog).to_owned(),
-        schema: plan.string(schema).to_owned(),
-        table: plan.string(table).to_owned(),
-    };
-    let fields = plan.field_list(columns).to_vec();
-    let output = BoundSchema::numbered(fields, index);
+    let logical::CatalogScan { index, columns, .. } = *scan;
+    let table = TableReference::from_scan(plan, scan);
+    let output = BoundSchema::numbered(plan.field_list(columns).to_vec(), index);
     let mut scan = TableScan::catalog(output, table, index);
     if let crate::TableScanSource::Catalog { request, .. } = &mut scan.source {
         *request = plan.catalog_request(index).cloned().map(Box::new);
     }
     Ok(Arc::new(scan))
+}
+
+impl TableReference {
+    pub(crate) fn from_scan(plan: &Plan, scan: &logical::CatalogScan) -> Self {
+        Self {
+            catalog: plan.string(scan.catalog).to_owned(),
+            schema: plan.string(scan.schema).to_owned(),
+            table: plan.string(scan.table).to_owned(),
+        }
+    }
 }

@@ -158,7 +158,7 @@ impl<'a> Handoff<'a> {
         column: u32,
         aside: bool,
     ) -> Self {
-        let sideways = Sideways::new();
+        let sideways = Sideways::for_scan(plan, get);
         if let Some(logical::CatalogScan { index, .. }) = (plan.node(get)).catalog_scan().copied() {
             let binding = ColumnBinding { table: index, column };
             if session.rules().enabled(Rule::GraphReduction)
