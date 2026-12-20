@@ -119,11 +119,16 @@ fn row_numbers_span_empty_and_blocked_batches_in_order() {
     assert!(scan.morsel().is_none());
     assert_eq!(source.opened.load(Ordering::Relaxed), 0);
     let mut out = Chunk::with_rows(vec![], 1).unwrap();
+    let mut numbers = Vec::new();
     for expected in [&[][..], &[], &[0, 1], &[2]] {
         assert_eq!(scan.read(&mut work, &mut out), Ok(Progress::More));
         assert_eq!(out.len(), expected.len());
-        for (i, &row) in expected.iter().enumerate() {
-            assert_eq!(out.value_at(i, 0), Value::BigInt(row));
+        if !out.is_empty() {
+            let column = out.column(0).unwrap();
+            assert_eq!(column.logical_type(), &LogicalType::BigInt);
+            assert!(column.none_null());
+            assert!(column.signed_block(&mut numbers));
+            assert_eq!(numbers, expected);
         }
         assert_eq!(source.dropped.load(Ordering::Relaxed), 0);
     }
