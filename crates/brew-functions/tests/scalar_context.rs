@@ -113,6 +113,10 @@ fn sequence_binding_keeps_its_counter_and_does_not_collapse_constant_rows() {
         (0..3).map(|row| values.value_at(row)).collect::<Vec<_>>(),
         vec![Value::BigInt(1), Value::BigInt(2), Value::BigInt(3)]
     );
+    let null = Vector::constant(LogicalType::Varchar, Value::Null, 1);
+    assert_eq!(function.evaluate(&[&null], 1).unwrap().value_at(0), Value::Null);
+    let one = name.slice(0, 1).unwrap();
+    assert_eq!(function.evaluate(&[&one], 1).unwrap().value_at(0), Value::BigInt(4));
 }
 #[test]
 fn scoped_factories_refuse_incorrect_final_signatures() {

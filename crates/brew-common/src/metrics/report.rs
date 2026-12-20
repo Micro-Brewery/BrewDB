@@ -154,6 +154,10 @@ impl Report {
         document.resource.bytes_spilled = operators
             .iter()
             .fold(0, |total, operator| total.saturating_add(operator.bytes_spilled));
+        document.resource.bytes_read_back = kept
+            .operators
+            .iter()
+            .fold(0, |total, counters| total.saturating_add(counters.bytes_read_back()));
         document.pipelines = pipelines;
         document.operators = operators;
     }
@@ -215,6 +219,27 @@ mod tests {
         assert_eq!(document.resource.bytes_read, 4096);
         assert_eq!(document.resource.bytes_decoded, 8192);
         assert_eq!(document.resource.bytes_spilled, 512);
+    }
+
+    #[test]
+    fn spill_reads_are_summed_once_and_replaced_on_refill() {
+        let report = Report::new();
+        let sort = report.watch(Counters::new(0, 0, "Sort"));
+        let aggregate = report.watch(Counters::new(1, 0, "Aggregate"));
+        sort.read_back(10);
+        aggregate.read_back(5);
+        let mut document = Document::new("select k from t group by k order by k");
+        for _ in 0..2 {
+            report.fill(&mut document);
+            assert_eq!(document.resource.bytes_read_back, 15);
+            assert_eq!(document.resource.bytes_read, 0);
+            assert_eq!(document.resource.bytes_spilled, 0);
+        }
+        sort.read_back(u64::MAX - 10);
+        report.fill(&mut document);
+        assert_eq!(document.resource.bytes_read_back, u64::MAX);
+        Report::new().fill(&mut document);
+        assert_eq!(document.resource.bytes_read_back, 0);
     }
 
     #[test]

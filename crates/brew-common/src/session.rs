@@ -1170,12 +1170,11 @@ pub enum SortedTargets {
 /// the projection calls something volatile, as `nextval` in `SELECT nextval('s') FROM t OFFSET 5`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum SkippedRows {
-    /// As on the pin: the limit goes under the projection, so the skipped rows are not computed.
+    /// DuckDB v2.0.0 keeps an offset above a volatile projection so skipped rows consume
+    /// sequence values too.
     #[default]
     Pin,
-    /// As in PostgreSQL: the limit reads the rows that it skips from the projection, so a
-    /// projection that calls something volatile computes them. A projection that does not cannot
-    /// show the difference, and the limit still goes under it.
+    /// PostgreSQL reads the skipped rows from the projection below the limit.
     Postgres,
 }
 

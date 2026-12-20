@@ -3,9 +3,21 @@
 
 use super::*;
 use brew_physical_planner::{
-    PhysicalPlan,
+    PhysicalNodeId, PhysicalPlan,
     plan::topology::{BuildStage, ExecutionTopology},
 };
+use std::collections::{HashMap, HashSet};
+
+pub(super) fn check_origins(shape: &Shape, physical: &PhysicalPlan) -> Result<()> {
+    for (_, op) in physical.nodes() {
+        if shape.operator_of(op.logical).is_none()
+            || shape.operator_of(op.logical_output()).is_none()
+        {
+            return Err(Error::internal("physical origin outside the logical subtree"));
+        }
+    }
+    Ok(())
+}
 
 struct CounterIds {
     operator: u32,
@@ -15,6 +27,8 @@ struct CounterIds {
 pub(super) struct BoundTopology {
     pub(super) graph: ExecutionTopology,
     counters: Vec<CounterIds>,
+    pub(super) root: PhysicalNodeId,
+    leaves: HashMap<PhysicalNodeId, (PipelineRef, Vec<u32>)>,
     consumers: Vec<Option<u32>>,
     closed: Vec<bool>,
 }
@@ -48,7 +62,29 @@ impl BoundTopology {
         }
         counters.reverse();
 
+        // The hidden plans are scan/filter chains. Allocate out of the
+        // same counter namespace, including when a scan origin repeats.
+        let mut leaves = HashMap::new();
+        let mut parents = Vec::new();
+        for (stage, here) in graph.stages().iter().zip(&counters) {
+            for leaf in graph.reduction_inputs(stage.node)? {
+                check_origins(shape, &leaf.input)?;
+                let mut parent = here.operator;
+                let mut ids = Vec::with_capacity(leaf.input.operators().len());
+                for op in leaf.input.operators().iter().rev() {
+                    let id = allocate(shape.operator_of(op.logical))?;
+                    parents.push((id, parent));
+                    ids.push(id);
+                    parent = id;
+                }
+                ids.reverse();
+                leaves.insert(leaf.input.root_id(), (leaf.pipeline, ids));
+            }
+        }
         let mut consumers = vec![None; used.len()];
+        for (id, parent) in parents {
+            consumers[id as usize] = Some(parent);
+        }
         for (stage, here) in graph.stages().iter().zip(&counters) {
             let inputs = plan.operator(stage.node)?.node.inputs();
             if let Some(edge) = stage.input {
@@ -60,11 +96,18 @@ impl BoundTopology {
             }
         }
         let closed = vec![false; graph.dependencies().len()];
-        Ok(Self { graph, counters, consumers, closed })
+        Ok(Self { graph, counters, root: plan.root_id(), leaves, consumers, closed })
     }
 
-    pub(super) fn operator(&self, at: usize) -> (u32, PipelineRef) {
-        (self.counters[at].operator, self.graph.stages()[at].pipeline)
+    fn operator(&self, plan: &PhysicalPlan, at: usize) -> Result<(u32, PipelineRef)> {
+        if plan.root_id() != self.root {
+            let (pipeline, ids) = self
+                .leaves
+                .get(&plan.root_id())
+                .ok_or_else(|| Error::internal("unknown physical input scope"))?;
+            return Ok((ids[at], *pipeline));
+        }
+        Ok((self.counters[at].operator, self.graph.stages()[at].pipeline))
     }
 
     pub(super) fn consumer(&self, counter: u32) -> Option<u32> {
@@ -103,10 +146,65 @@ impl BoundTopology {
 }
 
 impl Building<'_, '_> {
-    pub(super) fn position(&self, at: usize, origin: NodeRef) -> (u32, PipelineRef) {
+    // Shape has one slot per logical node. A fallback cannot distinguish
+    // repeated collectors or recover leaves from a replacement reducer.
+    pub(super) fn check_reduction_scope(&self, physical: &PhysicalPlan) -> Result<()> {
+        use brew_physical_planner::{Consistent, Explain};
+        if physical.root().node.downcast_ref::<Explain>().is_some_and(|op| !op.measures_input())
+            || !physical.operators().iter().any(|op| op.node.downcast_ref::<Consistent>().is_some())
+        {
+            return Ok(());
+        }
+        let mut used = HashSet::new();
+        let mut hidden = Vec::new();
+        for (_, op) in physical.nodes() {
+            if !used.insert(op.logical) {
+                return Err(Error::not_implemented("repeated origin in legacy reduction plan"));
+            }
+            if let Some(source) = op.node.downcast_ref::<Consistent>() {
+                if self
+                    .plan
+                    .node(op.logical)
+                    .downcast_ref::<logical::Consistent>()
+                    .is_none_or(|original| original.reducer != source.reducer)
+                {
+                    return Err(Error::not_implemented(
+                        "rewritten reducer requires physical topology",
+                    ));
+                }
+                let waits = self.shape.waits_for(self.shape.pipeline(op.logical));
+                for stage in self.plan.reduction_schedule(source.reducer)? {
+                    if !waits.contains(&self.shape.pipeline(stage.input)) {
+                        return Err(Error::not_implemented(
+                            "unresolved reduction collector pipeline",
+                        ));
+                    }
+                    hidden.push(stage.input);
+                }
+            }
+        }
+        while let Some(node) = hidden.pop() {
+            if !used.insert(node) {
+                return Err(Error::not_implemented(
+                    "shared reduction input requires physical topology",
+                ));
+            }
+            let op = self.plan.node(node);
+            if let Some(source) = op.downcast_ref::<logical::Consistent>() {
+                let stages = self.plan.reduction_schedule(source.reducer)?;
+                hidden.extend(stages.iter().map(|stage| stage.input));
+            } else {
+                hidden.extend(op.inputs());
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn position(&self, plan: &PhysicalPlan, at: usize) -> Result<(u32, PipelineRef)> {
+        let origin = plan.operators()[at].logical;
         match &self.topology {
-            Some(bound) => bound.operator(at),
-            None => (self.shape.operator(origin), self.shape.pipeline(origin)),
+            Some(bound) => bound.operator(plan, at),
+            None => Ok((self.shape.operator(origin), self.shape.pipeline(origin))),
         }
     }
 }
@@ -123,6 +221,8 @@ mod tests {
         let physical = brew_physical_planner::plan_physical(&plan, plan.root())?;
         let graph = physical.execution_topology(false)?.unwrap();
         let mut bound = BoundTopology::new(&physical, graph, &Shape::of(&plan))?;
+        let rebuilt = physical.rebuild(&plan, &mut |step| step.keep())?;
+        assert!(bound.operator(&rebuilt, 0).is_err());
         assert!(bound.close(ROOT, &mut [1]).is_err());
         bound.close(1, &mut [])?;
         assert!(bound.close(1, &mut []).is_err());

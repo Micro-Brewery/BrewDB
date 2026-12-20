@@ -29,6 +29,7 @@ struct Record {
     combines: usize,
     finishes: usize,
     peak_rows: usize,
+    first_held: Option<u64>,
     held_at_delivery: u64,
     digest: u64,
     rows: Vec<Vec<Value>>,
@@ -73,6 +74,9 @@ impl Sink for Consumer {
         let mut seen = self.record.lock().unwrap();
         seen.calls += 1;
         seen.held_at_delivery = self.memory.used();
+        if seen.calls == 1 {
+            seen.first_held = Some(seen.held_at_delivery);
+        }
         if self.action == Action::Block && seen.calls == 1 {
             return Ok(Progress::Blocked(Blocked::Downstream(BufferId(15))));
         }
@@ -115,13 +119,20 @@ fn execute(
     action: Action,
     threads: usize,
 ) -> (Record, Result<()>) {
-    execute_with_memory(db, text, compiled, action, threads, Memory::unlimited())
+    execute_with_memory(
+        db,
+        text,
+        compiled.then_some(Tier::Auto),
+        action,
+        threads,
+        Memory::unlimited(),
+    )
 }
 
 fn execute_with_memory(
     db: &DatabaseState,
     text: &str,
-    compiled: bool,
+    tier: Option<Tier>,
     action: Action,
     threads: usize,
     memory: Memory,
@@ -137,10 +148,15 @@ fn execute_with_memory(
         cancel: cancel.clone(),
         record: Mutex::default(),
     });
-    let result = if compiled {
+    let result = if let Some(tier) = tier {
         let host = brew_physical_planner::scan_driver(&plan, &db);
-        let query = brew_engine::compile_plan(&plan, Some(&host), &cancel, Options::default())
-            .expect("this test requires actual compiled execution");
+        let query = brew_engine::compile_plan(
+            &plan,
+            Some(&host),
+            &cancel,
+            Options { tier, ..Options::default() },
+        )
+        .expect("this test requires actual compiled execution");
         let under = Under {
             execution: Execution {
                 query_id: 1,
@@ -153,6 +169,10 @@ fn execute_with_memory(
         };
         query.run_into(under, consumer.as_ref()).map(|(_, report)| {
             assert!(report.functions > 0 && !report.tier.is_empty(), "{report}");
+            if matches!(tier, Tier::Direct | Tier::Clif) {
+                eprintln!("{report}");
+                assert!(report.native > 0 && report.fallbacks.is_empty(), "{report}");
+            }
         })
     } else {
         let query = brew_exec_vectorized::build_measured_into(
@@ -172,10 +192,11 @@ fn execute_with_memory(
     assert_eq!(memory.used(), 0);
     assert_eq!(seen.preparations, 1);
     eprintln!(
-        "compiled={compiled} threads={threads} action={action:?} batches={} peak_batch={} peak_memory={} held_at_delivery={} rows={}",
+        "tier={tier:?} threads={threads} action={action:?} batches={} peak_batch={} peak_memory={} first_held={:?} held_at_delivery={} rows={}",
         seen.batches,
         seen.peak_rows,
         memory.peak(),
+        seen.first_held,
         seen.held_at_delivery,
         seen.rows.len()
     );
@@ -369,26 +390,273 @@ fn compiled_admission_refuses_external_scans_before_execution() {
     assert_eq!(refusal.what, "Scan");
 }
 
+// Run just the producer. Raw CompiledResult exposes the allocation
+// transferred into the next stage, including unused Vec capacity.
+fn retained(text: &str) -> u64 {
+    let chunks = run_compiled(text, Options::default()).unwrap().chunks;
+    let spare = (chunks.capacity() - chunks.len()) * size_of::<Chunk>();
+    let batches = chunks.iter().map(Chunk::footprint).sum::<usize>();
+    eprintln!(
+        "batches={} capacity={} spare={spare} footprint={batches}",
+        chunks.len(),
+        chunks.capacity()
+    );
+    (spare + batches) as u64
+}
+
+#[test]
+fn compiled_scan_reserves_batches_before_worker_merge() {
+    let db = catalog();
+    let text = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}");
+    let batches = run_compiled(CLEAN, Options::default()).unwrap().chunks;
+    let first = batches[0].footprint() as u64;
+    let payload = first - size_of::<Chunk>() as u64;
+    // The worker can keep one full batch, but cannot fit two even without
+    // spare slots. Publishing only at finish would fail with a peak of zero.
+    let budget = first + payload - 1;
+    for tier in [Tier::Direct, Tier::Clif].into_iter().filter(|tier| tier.built()) {
+        for threads in [1, 4] {
+            let memory = Memory::with_limit(budget);
+            let (seen, result) = execute_with_memory(
+                &db,
+                &text,
+                Some(tier),
+                Action::Consume,
+                threads,
+                memory.clone(),
+            );
+            assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+            assert_eq!((seen.calls, seen.finishes), (0, 0));
+            assert!((first..=budget).contains(&memory.peak()));
+            if threads == 1 {
+                assert!(memory.peak() < 2 * payload);
+            }
+
+            let memory = Memory::unlimited();
+            let (seen, result) =
+                execute_with_memory(&db, &text, Some(tier), Action::Stop, threads, memory.clone());
+            result.unwrap();
+            assert_eq!(seen.calls, 1);
+            // Merging can leave spare slots. Only the published allocation
+            // survives alongside the sort indices at the first callback.
+            let held = seen.held_at_delivery - 40_000 * 12;
+            let occupied = batches.iter().map(Chunk::footprint).sum::<usize>() as u64;
+            assert!((occupied..=occupied + 3 * size_of::<Chunk>() as u64).contains(&held));
+            assert_eq!(memory.peak(), held + 40_000 * 29);
+        }
+    }
+}
+
+#[test]
+fn compiled_sort_keeps_owned_input_through_delivery() {
+    let db = catalog();
+    let input = "Values #0 [k::INTEGER, s::VARCHAR] rows=[[1::INTEGER, 'a long string stored outside the header'::VARCHAR]]";
+    let text = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {input}");
+    let bytes = retained(input);
+    for tier in [Tier::Interp, Tier::Direct, Tier::Clif].into_iter().filter(|tier| tier.built()) {
+        for budget in [0, bytes - 1, bytes + 20, bytes + 21] {
+            let memory = Memory::with_limit(budget);
+            let (seen, result) = execute_with_memory(
+                &db,
+                if budget == 0 { input } else { &text },
+                Some(tier),
+                Action::Consume,
+                1,
+                memory.clone(),
+            );
+            if budget != 0 && budget < bytes + 21 {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+                assert_eq!((seen.calls, seen.finishes), (0, 0));
+                assert_eq!(memory.peak(), if budget < bytes { 0 } else { bytes + 17 });
+            } else {
+                result.unwrap();
+                assert_eq!(memory.peak(), budget);
+                assert_eq!(seen.held_at_delivery, if budget == 0 { 0 } else { bytes + 4 });
+                assert_eq!(
+                    seen.rows,
+                    [vec![
+                        Value::Integer(1),
+                        Value::Varchar("a long string stored outside the header".into())
+                    ]]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn compiled_sort_reserves_rebuilt_batches_while_borrowing_input() {
+    let db = catalog();
+    let input = "Values #0 [k::INTEGER, s::VARCHAR] rows=[[1::INTEGER, 'a long string stored outside the header'::VARCHAR]]";
+    let sort = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {input}");
+    let text = format!(
+        "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  {}",
+        sort.replace('\n', "\n  ")
+    );
+    let sorted = retained(&sort);
+    // The comparisons are over, but the input and permutation still live
+    // while the reconstructed batch is kept for the next pipeline.
+    let peak = retained(input) + 4 + sorted;
+    for budget in [peak - 1, peak] {
+        let memory = Memory::with_limit(budget);
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
+        if budget < peak {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+            assert_eq!(seen.calls, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(memory.peak(), peak);
+            assert_eq!(seen.first_held, Some(sorted));
+            assert_eq!(seen.rows, [vec![Value::Integer(2)]]);
+        }
+    }
+}
+
+#[test]
+fn compiled_limit_transfers_owned_input_only_when_retained() {
+    let db = catalog();
+    let input = "Values #0 [k::INTEGER] rows=[[3::INTEGER], [1::INTEGER]]";
+    let limit = format!("Limit 1 offset 1\n  {input}");
+    let project = format!(
+        "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  Limit 1 offset 1\n    {input}"
+    );
+    let bytes = retained(&limit);
+    assert!(bytes > retained(input), "selection keeps its input and adds codes");
+    let (seen, result) = execute_with_memory(
+        &db,
+        &limit,
+        Some(Tier::Auto),
+        Action::Consume,
+        1,
+        Memory::with_limit(0),
+    );
+    result.unwrap();
+    assert_eq!(seen.rows, [vec![Value::Integer(1)]]);
+    assert_eq!(seen.first_held, Some(0));
+    for budget in [bytes - 1, bytes] {
+        let memory = Memory::with_limit(budget);
+        let (seen, result) = execute_with_memory(
+            &db,
+            &project,
+            Some(Tier::Auto),
+            Action::Consume,
+            1,
+            memory.clone(),
+        );
+        if budget < bytes {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+            assert_eq!(seen.calls, 0);
+        } else {
+            result.unwrap();
+            assert_eq!(memory.peak(), bytes);
+            assert_eq!(seen.first_held, Some(bytes));
+            assert_eq!(seen.rows, [vec![Value::Integer(2)]]);
+        }
+    }
+}
+
+#[test]
+fn compiled_result_retains_only_the_final_flat_batches() {
+    let db = &catalog();
+    let text = "Values #0 [k::INTEGER] rows=[[3::INTEGER], [1::INTEGER]]";
+    let plan = Plan::parse(&format!("Sort [#0.0::INTEGER ASC NULLS LAST]\n  {text}")).unwrap();
+    let host = brew_physical_planner::scan_driver(&plan, &db);
+    let cancel = Cancel::new();
+    let memory = Memory::with_limit(retained(text) + 2 * 21);
+    let under = Under {
+        execution: Execution {
+            query_id: 1,
+            cancel: &cancel,
+            budget: Budget { memory: &memory, pool: &Pool::new(1) },
+            session: &Session::new(),
+        },
+        host: &host,
+        seams: &Settings::new(),
+    };
+    for _ in 0..2 {
+        let query =
+            brew_engine::compile_plan(&plan, Some(&host), &cancel, Options::default()).unwrap();
+        let mut metrics = brew_common::metrics::Document::new("");
+        let result = query.execute(under, &mut metrics, |_| {}).unwrap();
+        let (_, _, chunks, held) = result.into_parts();
+        assert_eq!(rows(&chunks), [vec![Value::Integer(1)], vec![Value::Integer(3)]]);
+        assert_eq!(held.bytes(), chunks[0].footprint() as u64);
+        assert_eq!(memory.used(), held.bytes());
+        assert_eq!(Some(memory.peak()), memory.limit());
+        eprintln!("materialized peak={} result={}", memory.peak(), memory.used());
+        drop((chunks, held));
+        assert_eq!(memory.used(), 0);
+    }
+}
+
+#[test]
+fn compiled_stage_source_releases_payload_after_each_push() {
+    let db = catalog();
+    let sort = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}");
+    let text = format!(
+        "Project #1 [\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y]\n  {}",
+        sort.replace('\n', "\n  ")
+    );
+    let batches = run_compiled(&sort, Options::default()).unwrap().chunks;
+    let slots = (batches.capacity() * size_of::<Chunk>()) as u64;
+    let payload = |chunk: &Chunk| (chunk.footprint() - size_of::<Chunk>()) as u64;
+    let first = slots + batches.iter().map(payload).sum::<u64>();
+    let last = slots + payload(batches.last().unwrap());
+    assert!(first > last);
+    let memory = Memory::unlimited();
+    for action in [Action::Fail(2), Action::Cancel, Action::Consume] {
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(Tier::Auto), action, 1, memory.clone());
+        assert_eq!(seen.first_held, Some(first));
+        match action {
+            Action::Fail(2) => {
+                assert!(result.unwrap_err().message().contains("delivery failure"));
+                assert_eq!(seen.held_at_delivery, first - payload(&batches[0]));
+                assert_eq!((seen.calls, seen.finishes), (2, 0));
+            }
+            Action::Cancel => {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::Interrupt);
+                assert_eq!((seen.calls, seen.finishes), (1, 0));
+            }
+            _ => {
+                result.unwrap();
+                assert_eq!(seen.held_at_delivery, last);
+                assert!(
+                    seen.rows
+                        .iter()
+                        .map(Vec::as_slice)
+                        .eq((1..=40_000).rev().map(|i| [Value::Integer(i)]))
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn compiled_sort_releases_scratch_on_delivery_errors() {
     let db = catalog();
     let text = format!("Sort [#0.0::INTEGER DESC NULLS LAST]\n  {CLEAN}");
+    let input = retained(CLEAN);
     // Position, validity, signed key and permutation, in allocation order.
     for (before, bytes_per_row) in [(0, 8), (8, 9), (9, 25), (25, 29)] {
-        let memory = Memory::with_limit(40_000 * bytes_per_row - 1);
+        let memory = Memory::with_limit(input + 40_000 * bytes_per_row - 1);
         let (seen, result) =
-            execute_with_memory(&db, &text, true, Action::Consume, 1, memory.clone());
-        assert_eq!(memory.peak(), 40_000 * before);
+            execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
+        // Five pushes leave three spare worker slots until fold compacts them.
+        let worker = input + 3 * size_of::<Chunk>() as u64;
+        assert_eq!(memory.peak(), worker.max(input + 40_000 * before));
         assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
         assert_eq!((seen.calls, seen.finishes), (0, 0));
     }
-    let memory = Memory::unlimited();
-    for action in [Action::Fail(2), Action::Cancel, Action::Consume] {
+    let memory = Memory::with_limit(input + 40_000 * 29);
+    for action in [Action::Fail(2), Action::Cancel, Action::Consume, Action::Consume] {
         memory.forget_peak();
-        let (seen, result) = execute_with_memory(&db, &text, true, action, 1, memory.clone());
-        // Only the position and permutation remain live when the consumer runs.
-        assert_eq!(memory.peak(), 40_000 * 29);
-        assert_eq!(seen.held_at_delivery, 40_000 * 12);
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(Tier::Auto), action, 1, memory.clone());
+        // The input, positions and permutation survive through delivery.
+        assert_eq!(memory.peak(), input + 40_000 * 29);
+        assert_eq!(seen.held_at_delivery, input + 40_000 * 12);
         match action {
             Action::Fail(2) => {
                 assert!(result.unwrap_err().message().contains("delivery failure"));
@@ -427,18 +695,94 @@ fn compiled_top_n_slices_equal_keys_in_input_order() {
 }
 
 #[test]
+fn compiled_top_n_uses_row_indices_directly_in_one_chunk() {
+    let db = catalog();
+    // All five rows survive the first-key cutoff, including the ties at 2.
+    let text = concat!(
+        "TopN 2 offset 1 [#0.0::INTEGER DESC NULLS FIRST]\n",
+        "  Values #0 [k::INTEGER, id::INTEGER] rows=[[NULL::INTEGER, 4::INTEGER], ",
+        "[2::INTEGER, 3::INTEGER], [NULL::INTEGER, 2::INTEGER], ",
+        "[2::INTEGER, 1::INTEGER], [2::INTEGER, 0::INTEGER]]"
+    );
+    let input = retained(text.split_once('\n').unwrap().1.trim());
+    // Comparison borrows the mask and keys. Only the permutation needs space.
+    let peak = input + 5 * 4;
+    let memory = Memory::with_limit(peak - 1);
+    let (seen, result) =
+        execute_with_memory(&db, text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
+    assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
+    assert_eq!(memory.peak(), input);
+    assert_eq!(seen.calls, 0);
+
+    let memory = Memory::with_limit(peak);
+    for action in [Action::Cancel, Action::Consume] {
+        memory.forget_peak();
+        let (seen, result) =
+            execute_with_memory(&db, text, Some(Tier::Auto), action, 1, memory.clone());
+        assert_eq!(memory.peak(), peak);
+        assert_eq!(seen.held_at_delivery, input + 5 * 4);
+        if action == Action::Cancel {
+            assert_eq!(result.unwrap_err().code(), ErrorCode::Interrupt);
+            assert_eq!((seen.calls, seen.finishes), (1, 0));
+        } else {
+            result.unwrap();
+            assert_eq!(
+                seen.rows,
+                [vec![Value::Null, Value::Integer(2)], vec![Value::Integer(2), Value::Integer(3)]]
+            );
+        }
+    }
+}
+
+#[test]
+fn compiled_top_n_borrows_long_keys_and_their_null_mask() {
+    let db = catalog();
+    let a = "a common prefix longer than a string header A";
+    let b = "a common prefix longer than a string header B";
+    let input = format!(
+        "Values #0 [k::VARCHAR, id::INTEGER] rows=[[NULL::VARCHAR, 0::INTEGER], \
+         ['{b}'::VARCHAR, 1::INTEGER], ['{a}'::VARCHAR, 3::INTEGER], \
+         ['{a}'::VARCHAR, 2::INTEGER], [NULL::VARCHAR, 4::INTEGER]]"
+    );
+    let text = format!("TopN 3 offset 1 [#0.0::VARCHAR ASC NULLS FIRST]\n  {input}");
+    let peak = retained(&input) + 5 * 4;
+    for tier in [Tier::Direct, Tier::Clif].into_iter().filter(|tier| tier.built()) {
+        let memory = Memory::with_limit(peak);
+        let (seen, result) =
+            execute_with_memory(&db, &text, Some(tier), Action::Consume, 1, memory.clone());
+        result.unwrap();
+        assert_eq!((memory.peak(), seen.held_at_delivery), (peak, peak));
+        assert_eq!(
+            seen.rows,
+            [
+                vec![Value::Null, Value::Integer(4)],
+                vec![Value::Varchar(a.into()), Value::Integer(3)],
+                vec![Value::Varchar(a.into()), Value::Integer(2)],
+            ]
+        );
+    }
+}
+
+#[test]
 fn compiled_group_top_n_reserves_even_before_the_final_sort() {
     let db = catalog();
     let text = format!(
         "TopN 3 offset 1 [#1.0::INTEGER DESC NULLS LAST]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n    {CLEAN}"
     );
-    // The final sort sees only four rows per chunk. A full chunk of groups
-    // needs more than this budget during the local cut.
+    // A larger cut must still reserve its permutation before it can emit.
+    let large = text.replace("3 offset 1", "1023 offset 1");
     let memory = Memory::with_limit(32 * 1024);
-    let (seen, result) = execute_with_memory(&db, &text, true, Action::Consume, 1, memory);
+    let (seen, result) =
+        execute_with_memory(&db, &large, Some(Tier::Auto), Action::Consume, 1, memory.clone());
     assert_eq!(result.unwrap_err().code(), ErrorCode::OutOfMemory);
     assert_eq!(seen.calls, 0);
-    let (seen, result) = execute(&db, &text, true, Action::Consume, 1);
+    // At least one batch of 1024 (INTEGER, BIGINT) rows is already live.
+    assert!(memory.peak() > 1024 * (4 + 8));
+
+    memory.forget_peak();
+    let (seen, result) =
+        execute_with_memory(&db, &text, Some(Tier::Auto), Action::Consume, 1, memory.clone());
     result.unwrap();
+    assert!(memory.peak() > seen.held_at_delivery);
     assert_eq!(seen.rows, [39998, 39997, 39996].map(|i| vec![Value::Integer(i), Value::BigInt(1)]));
 }

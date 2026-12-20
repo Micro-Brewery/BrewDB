@@ -831,6 +831,13 @@ fn write_totals(measured: &Document, out: &mut String) {
         duration(measured.resource.cpu_ns),
         bytes(measured.resource.peak_bytes)
     );
+    if measured.resource.bytes_read_back > 0 {
+        let _ = writeln!(
+            out,
+            "  {} read back from spill files",
+            bytes(measured.resource.bytes_read_back)
+        );
+    }
     let warnings = measured.warnings();
     if !warnings.is_empty() {
         let _ = writeln!(out, "\nWarnings");

@@ -112,7 +112,7 @@ use crate::optimizer::walk;
 pub struct Deliminator;
 
 impl Pass for Deliminator {
-    /// DuckDB's name for the pass that removes a domain, which is already in [`crate::optimizer::UPSTREAM`].
+    /// DuckDB's name for the pass that removes a domain.
     fn name(&self) -> &'static str {
         "deliminator"
     }

@@ -5,6 +5,8 @@ use crate::operators::join::JoinDependencies;
 use crate::{ExecutionCapabilities, InputOrder, PhysicalNodeId, PhysicalPlan};
 use brew_common::{Error, Result};
 use brew_logical_planner::{PipelineRef, Plan, ROOT};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// A data edge. Ports retain semantic order even when execution starts on the right.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,11 +46,22 @@ pub struct ExecutionStage {
     pub cutoff_scan: Option<PhysicalNodeId>,
 }
 
+/// One hidden scan ending at a reducer collector. Each occurrence has
+/// its own physical scope but shares the enclosing pipeline namespace.
+#[derive(Debug, Clone)]
+pub struct ReductionStage {
+    /// The scan and any filters it did not absorb.
+    pub input: Arc<PhysicalPlan>,
+    /// Pipeline ending in this collector.
+    pub pipeline: PipelineRef,
+}
+
 /// Pure statement-local dependencies. No cursors, buffers or runtime counters.
 #[derive(Debug)]
 pub struct ExecutionTopology {
     stages: Vec<ExecutionStage>,
     waits: Vec<Vec<PipelineRef>>,
+    reductions: HashMap<PhysicalNodeId, Vec<ReductionStage>>,
 }
 
 impl ExecutionTopology {
@@ -75,8 +88,38 @@ impl ExecutionTopology {
         &self.waits
     }
 
-    // Only a fresh pipeline can be added as a prerequisite. Thus every edge points
-    // to a larger ID and every pipeline is reachable from ROOT.
+    /// Hidden collectors in leaf order, scoped to the physical source occurrence.
+    ///
+    /// # Errors
+    /// Reject an occurrence from another plan.
+    pub fn reduction_inputs(&self, node: PhysicalNodeId) -> Result<&[ReductionStage]> {
+        self.stage(node)?;
+        Ok(self.reductions.get(&node).map_or(&[], Vec::as_slice))
+    }
+
+    // Each fresh pipeline is reachable from ROOT. The only additional
+    // edges are within one reducer, strictly towards earlier collectors.
+    fn reduction(
+        &mut self,
+        plan: &Plan,
+        node: PhysicalNodeId,
+        source: &crate::Consistent,
+        output: PipelineRef,
+    ) -> Result<bool> {
+        let schedule = plan.reduction_schedule(source.reducer)?;
+        let Some(plans) = source.plan_inputs(plan, schedule)? else { return Ok(false) };
+        let mut inputs: Vec<ReductionStage> = Vec::with_capacity(schedule.len());
+        for (input, stage) in plans.into_iter().zip(schedule) {
+            let pipeline = self.prerequisite(output)?;
+            for &before in &stage.after {
+                self.waits[pipeline as usize].push(inputs[before].pipeline);
+            }
+            inputs.push(ReductionStage { input: Arc::new(input), pipeline });
+        }
+        self.reductions.insert(node, inputs);
+        Ok(true)
+    }
+
     fn prerequisite(&mut self, reader: PipelineRef) -> Result<PipelineRef> {
         let id = PipelineRef::try_from(self.waits.len())
             .map_err(|_| Error::internal("too many physical pipelines"))?;
@@ -96,7 +139,7 @@ impl PhysicalPlan {
         self.topology(allow_terminal, None)
     }
 
-    /// Resolve ordinary hash probes and grouped breakers against the statement's expression owner.
+    /// Resolve reducers, ordinary hash probes and grouped breakers against the statement's expression owner.
     /// A binder using sibling walks must rule them out before installing this graph.
     /// Keep their key splits even when a different node requires legacy binding.
     ///
@@ -118,15 +161,24 @@ impl PhysicalPlan {
         mut joins: Option<(&Plan, &mut [JoinDependencies])>,
     ) -> Result<Option<ExecutionTopology>> {
         let len = self.operators().len();
-        let mut graph = ExecutionTopology { stages: Vec::with_capacity(len), waits: vec![vec![]] };
+        let mut graph = ExecutionTopology {
+            stages: Vec::with_capacity(len),
+            waits: vec![vec![]],
+            reductions: HashMap::new(),
+        };
         // PhysicalPlan validates single consumption and child-before-parent order.
         // Walking backwards assigns each output pipeline before visiting its producer.
         let mut outputs = vec![ROOT; len];
         for (at, op) in self.operators().iter().enumerate().rev() {
             let node = self.node_id(at);
             let operator = &op.node;
-            if operator.downcast_ref::<crate::Consistent>().is_some()
-                || operator.downcast_ref::<crate::CteScan>().is_some()
+            if let Some(source) = operator.downcast_ref::<crate::Consistent>() {
+                let Some((plan, _)) = &joins else { return Ok(None) };
+                if !graph.reduction(plan, node, source, outputs[at])? {
+                    return Ok(None);
+                }
+            }
+            if operator.downcast_ref::<crate::CteScan>().is_some()
                 || operator.downcast_ref::<crate::Explain>().is_some()
                 || operator.downcast_ref::<crate::DependentJoin>().is_some()
             {
@@ -157,8 +209,12 @@ impl PhysicalPlan {
                         role
                     } else if operator.downcast_ref::<crate::CrossProduct>().is_some() {
                         ExecutionCapabilities::STREAM
-                    } else if operator.downcast_ref::<crate::SetOp>().is_some() {
-                        ExecutionCapabilities::BREAKER
+                    } else if let Some(set) = operator.downcast_ref::<crate::SetOp>() {
+                        if set.can_stream(self, at) {
+                            ExecutionCapabilities::STREAM
+                        } else {
+                            ExecutionCapabilities::BREAKER
+                        }
                     } else {
                         return Ok(None);
                     };
@@ -207,25 +263,31 @@ impl PhysicalPlan {
                 build,
                 pipeline,
                 output_pipeline: (capabilities != ExecutionCapabilities::SINK).then_some(output),
-                cutoff_scan: operator
-                    .downcast_ref::<crate::TopN>()
-                    .and_then(|top| self.cutoff_scan(top.input)),
+                cutoff_scan: match (operator.downcast_ref::<crate::TopN>(), driving) {
+                    (Some(_), Some(edge)) => self.cutoff_scan(edge.source)?,
+                    _ => None,
+                },
             });
         }
         graph.stages.reverse();
         Ok(Some(graph))
     }
 
-    // Only a routing candidate. arm_physical still has to prove the key mapping.
-    fn cutoff_scan(&self, mut at: usize) -> Option<PhysicalNodeId> {
+    /// Resolve the scan reachable from a TopN's input through filters and projections.
+    /// Legacy binding and external TopN sinks use the same route as the graph.
+    /// This only identifies a candidate. Binding still has to prove the ordering key.
+    ///
+    /// # Errors
+    /// Reject a foreign input or a missing unary port.
+    pub fn cutoff_scan(&self, mut input: PhysicalNodeId) -> Result<Option<PhysicalNodeId>> {
         loop {
-            let op = &self.operators()[at].node;
-            if let Some(project) = op.downcast_ref::<crate::Project>() {
-                at = project.input;
-            } else if let Some(filter) = op.downcast_ref::<crate::Filter>() {
-                at = filter.input;
+            let op = &self.operator(input)?.node;
+            if op.downcast_ref::<crate::Project>().is_some()
+                || op.downcast_ref::<crate::Filter>().is_some()
+            {
+                input = self.input_id(input, 0)?;
             } else {
-                return op.downcast_ref::<crate::TableScan>().map(|_| self.node_id(at));
+                return Ok(op.downcast_ref::<crate::TableScan>().map(|_| input));
             }
         }
     }

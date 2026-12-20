@@ -114,10 +114,10 @@ impl crate::Join {
             )
         };
         let arm = |keyed: Vec<(ExprRef, ColumnBinding)>| {
-            let Some((key, binding)) = keyed
-                .into_iter()
-                .find_map(|(key, binding)| beneath(binding).map(|binding| (key, binding)))
-            else {
+            let Some((key, binding)) = keyed.into_iter().find_map(|(key, binding)| {
+                let (scan, binding) = beneath(binding)?;
+                (sideways.scan() == Some(scan)).then_some((key, binding))
+            }) else {
                 return;
             };
             if let Some(exact) = (filters.exact)(key, binding) {
@@ -186,8 +186,12 @@ impl crate::Join {
                 .driving_columns()
                 .into_iter()
                 .filter_map(|(at, binding)| {
-                    let binding = beneath(binding)?;
-                    let found = below.iter().find(|below| below.binding() == Some(binding))?;
+                    // The driving subtree also built other joins. Only filters
+                    // on this very cursor constrain the rows that can reach us.
+                    let (scan, binding) = beneath(binding)?;
+                    let found = below.iter().find(|below| {
+                        below.scan() == Some(scan) && below.binding() == Some(binding)
+                    })?;
                     found.wanted();
                     Some((at, Arc::clone(found)))
                 })

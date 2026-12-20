@@ -115,6 +115,14 @@ fn within_dense_budget(range: u64, rows: usize, bytes: usize) -> bool {
         || (rows >= MEDIUM_MIN_ROWS && range <= MEDIUM)
 }
 
+#[derive(Debug)]
+enum ScanTarget<'a> {
+    Physical(crate::PhysicalNodeId),
+    /// External handoffs can precede physical planning. Borrow the original
+    /// column layout so reusing an index and slot cannot silently retarget one.
+    Logical(&'a Plan, NodeRef),
+}
+
 /// The edge one join's runtime filter crosses, shared between the join, its build side's sink and
 /// one scan.
 ///
@@ -123,6 +131,8 @@ fn within_dense_budget(range: u64, rows: usize, bytes: usize) -> bool {
 /// everything, which is what a join that cannot use one leaves behind.
 #[derive(Debug, Default)]
 pub struct Sideways<'a> {
+    /// Column bindings can repeat under different projections in one plan.
+    scan: OnceLock<ScanTarget<'a>>,
     /// How to read the build side's key out of its chunks. Written by the join while the query is
     /// being built, and read by the sink at the end of the build side.
     keyed: OnceLock<Keyed<'a>>,
@@ -1568,6 +1578,51 @@ impl<'a> Sideways<'a> {
         Arc::new(Self::default())
     }
 
+    pub(crate) fn for_scan(plan: &'a Plan, origin: NodeRef) -> Arc<Self> {
+        Arc::new(Self {
+            scan: OnceLock::from(ScanTarget::Logical(plan, origin)),
+            ..Self::default()
+        })
+    }
+
+    pub(crate) fn accepts_scan(&self, origin: NodeRef, scan: &crate::TableScan) -> bool {
+        let Some(&ScanTarget::Logical(plan, source)) = self.scan.get() else {
+            return true;
+        };
+        let (Some(old), Some(table), Some(binding)) =
+            (plan.node(source).catalog_scan(), scan.catalog_source(), self.binding())
+        else {
+            return false;
+        };
+        let slot = binding.column as usize;
+        source == origin
+            && old.index == scan.index
+            && table.catalog == plan.string(old.catalog)
+            && table.schema == plan.string(old.schema)
+            && table.table == plan.string(old.table)
+            && scan.output.bindings().get(slot) == Some(&binding)
+            && scan.output.fields().get(slot) == plan.field_list(old.columns).get(slot)
+    }
+
+    /// Record the receiving cursor before the join binds its key. Caller-provided
+    /// handoffs and reduction feeds already have a binding and are not join candidates.
+    #[must_use]
+    pub fn attach(&self, scan: crate::PhysicalNodeId) -> bool {
+        if let Some(target) = self.scan() {
+            return target == scan;
+        }
+        self.binding.get().is_some() || self.scan.set(ScanTarget::Physical(scan)).is_ok()
+    }
+
+    /// Physical consumer of this execution's join filter, if one was opened.
+    #[must_use]
+    pub fn scan(&self) -> Option<crate::PhysicalNodeId> {
+        match self.scan.get()? {
+            ScanTarget::Physical(id) => Some(*id),
+            ScanTarget::Logical(..) => None,
+        }
+    }
+
     /// Says how the build side's key is read, for the sink that is about to walk it.
     ///
     /// Called at most once, while the query is being built and before anything runs. A second call
@@ -1860,7 +1915,7 @@ pub fn beneath(plan: &Plan, node: NodeRef, binding: ColumnBinding) -> Option<Col
     }
 }
 
-pub use crate::operators::top_n::cutoff::through;
+pub use crate::operators::top_n::cutoff::{through, through_physical};
 
 /// What the build side holds, read off the chunks it was gathered into.
 ///
@@ -3125,6 +3180,31 @@ mod tests {
             sideways.tests(7),
             vec![(2, Op::GreaterOrEqual, Bound::Int(1)), (2, Op::LessOrEqual, Bound::Int(4)),]
         );
+    }
+
+    #[test]
+    fn only_exact_rows_placed_by_the_receiving_scan_settle_a_probe() {
+        let range = Some((Bound::Int(1), Bound::Int(4)));
+        for found in [
+            Found::of(range.clone(), None),
+            Found::of(range, Some(Blocked::sized(4, 1024).unwrap())),
+            Found::kept(vec![0b10010], None),
+        ] {
+            let filter = Sideways::new();
+            filter.about(ColumnBinding::new(0, 0));
+            filter.own();
+            filter.found(found);
+            assert!(!filter.settles());
+        }
+        let filter = Sideways::new();
+        filter.about(ColumnBinding::new(0, 0));
+        let rows = brew_storage::graph_model::Rids::from_sorted(4, vec![1]).unwrap();
+        filter.found(Found::exactly(None, rows));
+        assert!(!filter.settles());
+        filter.own();
+        assert!(filter.settles());
+        filter.set_aside();
+        assert!(!filter.settles());
     }
 
     /// A join that never armed one, and a build side that finished with no range, both answer

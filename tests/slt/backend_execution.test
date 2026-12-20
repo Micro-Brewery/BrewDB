@@ -119,6 +119,16 @@ SELECT k FROM sort_input ORDER BY k DESC;
 ----
 could not allocate
 
+# One 8192-row batch needs 168 KiB for the integer sort alone.
+# Its input is still live and adds at least 32 KiB.
+statement ok
+SET memory_limit = '192KiB';
+
+statement error
+SELECT k FROM sort_input ORDER BY k DESC;
+----
+could not allocate
+
 statement ok
 RESET memory_limit;
 
@@ -137,3 +147,85 @@ NULL
 query I
 SELECT v FROM readings ORDER BY v LIMIT 2 OFFSET 5;
 ----
+
+# The local TopN must keep the offset and resolve decimal ties by the second key.
+query I
+SELECT k FROM sort_input ORDER BY CAST(k % 2 AS DECIMAL(15,2)) DESC, k LIMIT 3 OFFSET 4;
+----
+9
+11
+13
+
+# Each inner TopN reads the same table in its own direction. The outer TopN
+# must see both candidate sets, including the rows behind its offset.
+query I
+SELECT k FROM (
+    (SELECT k FROM sort_input ORDER BY k DESC LIMIT 3)
+    UNION ALL
+    (SELECT k FROM sort_input ORDER BY k ASC NULLS FIRST LIMIT 3)
+) AS ends ORDER BY k LIMIT 3 OFFSET 2;
+----
+2
+8189
+8190
+
+# The full set of ties exceeds both budgets with NULLS FIRST, which
+# prevents a scan cutoff. With optimizers off the plan is a full Sort.
+statement ok
+SET threads = 1;
+
+statement ok
+CREATE TABLE tied AS SELECT CAST(i % 2 AS INTEGER) AS k FROM range(40000) t(i);
+
+statement ok
+SET memory_limit = '72KiB';
+
+statement error
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
+----
+could not allocate
+
+statement ok
+SET memory_limit = '32KiB';
+
+statement error
+SELECT count(DISTINCT k) FROM sort_input;
+----
+could not allocate
+
+statement error
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
+----
+could not allocate
+
+# Compare beyond the inline prefix and keep the order of equal keys.
+query I
+SELECT id FROM (VALUES ('a long common prefix B', 1), (NULL, 0), ('a long common prefix A', 3), ('a long common prefix A', 2)) t(k,id) ORDER BY k NULLS FIRST LIMIT 3 OFFSET 1;
+----
+3
+2
+1
+
+statement ok
+RESET memory_limit;
+
+query III
+SELECT k % 2 AS g, count(DISTINCT k), count(DISTINCT k % 8)
+FROM sort_input GROUP BY g ORDER BY g;
+----
+0	4096	4
+1	4096	4
+
+query I
+SELECT k FROM tied ORDER BY k DESC LIMIT 3 OFFSET 4;
+----
+1
+1
+1
+
+query I
+SELECT k FROM tied ORDER BY k DESC NULLS FIRST LIMIT 3 OFFSET 4;
+----
+1
+1
+1
