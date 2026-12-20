@@ -355,6 +355,64 @@ fn every_tier_the_build_has_answers_what_the_vectorized_engine_answers() {
 }
 
 #[test]
+fn unary_float_projections_preserve_signaling_nan_bits() -> brew::Result<()> {
+    for (suffix, count) in [("", 2), (", (NULL, NULL)", 3)] {
+        let db = Database::new();
+        db.execute("SET threads = 1")?;
+        db.execute("CREATE TABLE floats (f FLOAT, d DOUBLE)")?;
+        // Bind raw bits and repeat the row so both sides of a switch see the same NaNs.
+        let f = Value::Float(f32::from_bits(0xff80_1234));
+        let d = Value::Double(f64::from_bits(0x7ff0_0000_0000_5678));
+        let insert = db.prepare(&format!("INSERT INTO floats VALUES (?, ?), (?, ?){suffix}"))?;
+        insert.execute(&[f.clone(), d.clone(), f, d])?;
+        db.execute("SET qc_morsel = 1")?;
+        db.execute("SET qc_switch = 'every:1'")?;
+        for tier in ["vectorized", "interp", "direct", "clif"] {
+            if tier == "direct" && !cfg!(target_arch = "x86_64")
+                || tier == "clif" && !cfg!(feature = "qc-clif")
+            {
+                continue;
+            }
+            if tier == "vectorized" {
+                db.execute("SET engine = 'vectorized'")?;
+            } else {
+                db.execute("SET engine = 'compiled'")?;
+                db.execute(&format!("SET qc_tier = '{tier}'"))?;
+            }
+            let before = db.tier_switches().result;
+            let result = db.query("SELECT -f, abs(f), -d, abs(d) FROM floats")?;
+            let code = &result.metrics().unwrap().codegen;
+            if tier != "vectorized" {
+                assert_eq!(code.tier.as_deref(), Some(tier));
+            }
+            if matches!(tier, "direct" | "clif") {
+                assert!(code.native > 0, "{code:?}");
+                assert!(db.tier_switches().result > before, "{tier}");
+            }
+            let rows: Vec<_> = result.rows().collect();
+            assert_eq!(rows.len(), count);
+            for row in &rows[..2] {
+                let [Value::Float(a), Value::Float(b), Value::Double(c), Value::Double(d)] =
+                    row.as_slice()
+                else {
+                    panic!("{tier}: {row:?}");
+                };
+                assert_eq!([a.to_bits(), b.to_bits()], [0x7f80_1234; 2], "{tier}");
+                assert_eq!(
+                    [c.to_bits(), d.to_bits()],
+                    [0xfff0_0000_0000_5678, 0x7ff0_0000_0000_5678],
+                    "{tier}"
+                );
+            }
+            if count == 3 {
+                assert_eq!(rows[2], vec![Value::Null; 4]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn leaving_a_technique_out_answers_the_same() {
     let database = Database::new();
     for sql in [
@@ -416,6 +474,47 @@ fn switching_tiers_at_every_morsel_answers_what_one_tier_answers() {
     let error = database.execute("SET qc_switch = 'every:0'").expect_err("no such switch");
     assert!(error.to_string().contains("every:<n>"), "{error}");
     assert_eq!(database.refusals(), Vec::<String>::new());
+}
+
+#[test]
+fn compiled_distinct_budget_failure_does_not_replay_on_the_vectorized_engine() {
+    let db = Database::new();
+    db.execute("SET threads = 1").unwrap();
+    db.execute("CREATE TABLE numbers AS SELECT i FROM range(160000) t(i)").unwrap();
+    let sql = "SELECT count(DISTINCT i) FROM numbers";
+    db.execute("SET engine = 'vectorized'").unwrap();
+    db.execute("SET memory_limit = '3MiB'").unwrap();
+    let expected = rows(&db, sql);
+    assert_eq!(expected, vec![vec![Value::BigInt(160000)]]);
+    db.execute("SET engine = 'compiled'").unwrap();
+    // One worker replaces a full 2 MiB pair buffer with a 4 MiB one.
+    let peak = 6 * 1024 * 1024;
+    for tier in ["auto", "clif"] {
+        if tier == "clif" && !cfg!(feature = "qc-clif") {
+            continue;
+        }
+        db.execute(&format!("SET qc_tier = '{tier}'")).unwrap();
+        for ablate in ["none", "append"] {
+            db.execute(&format!("SET qc_ablate = '{ablate}'")).unwrap();
+            for limit in [3 * 1024 * 1024, peak - 1] {
+                db.execute(&format!("SET memory_limit = '{limit}B'")).unwrap();
+                assert_eq!(db.query(sql).unwrap_err().code(), brew_common::ErrorCode::OutOfMemory);
+                assert_eq!(db.memory().used(), 0);
+            }
+            db.execute(&format!("SET memory_limit = '{peak}B'")).unwrap();
+            let result = db.query(sql).unwrap();
+            assert_eq!(result.rows().collect::<Vec<_>>(), expected);
+            let code = &result.metrics().unwrap().codegen;
+            assert!(code.functions > 0);
+            if cfg!(target_arch = "x86_64") || tier == "clif" {
+                assert_eq!(code.native, code.functions, "{code:?}");
+            }
+            drop(result);
+            assert_eq!(db.memory().peak(), peak);
+            assert_eq!(db.memory().used(), 0);
+        }
+    }
+    assert!(db.refusals().is_empty());
 }
 
 #[test]

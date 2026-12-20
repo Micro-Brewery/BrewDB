@@ -35,7 +35,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{Error, LogicalType, Result};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Morsel, Progress};
 use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector, concat};
@@ -471,26 +471,21 @@ struct Head {
     file: Reader,
     /// The payload of the chunk being read, with the ordering column taken off.
     chunk: Chunk,
-    /// The ordering column of that chunk, which is what the merge compares.
-    order: Vector,
+    /// The ordering column of the current block, absent once the run is spent.
+    order: Option<Vector>,
     at: usize,
 }
 
 impl Head {
     /// A run with its first chunk read.
     fn opening(file: Reader) -> Result<Self> {
-        let empty = Vector::constant(LogicalType::Blob, Value::Null, 0);
-        let mut head = Self { file, chunk: Chunk::empty(&[]), order: empty, at: 0 };
+        let mut head = Self { file, chunk: Chunk::empty(&[]), order: None, at: 0 };
         head.refill()?;
         Ok(head)
     }
 
-    /// The ordering column may still hold the last block after the payload is spent.
     fn order_at(&self, at: usize) -> Option<&[u8]> {
-        if at >= self.chunk.len() {
-            return None;
-        }
-        self.order.bytes_at(at)
+        self.order.as_ref()?.bytes_at(at)
     }
 
     /// `len` rows of the payload starting at `from`, sharing the pages rather than copying them.
@@ -504,10 +499,13 @@ impl Head {
 
     /// Reads the next chunk of this run, leaving it spent when there is none.
     fn refill(&mut self) -> Result<()> {
+        // Winning slices own their payload. Release the block and its ordering bytes
+        // before decoding another, even if other runs keep the merge alive.
+        self.order = None;
+        self.chunk = Chunk::empty(&[]);
+        self.at = 0;
         loop {
             let Some(chunk) = self.file.next_chunk()? else {
-                self.chunk = Chunk::empty(&[]);
-                self.at = 0;
                 return Ok(());
             };
             if chunk.is_empty() {
@@ -518,9 +516,8 @@ impl Head {
             let Some(order) = columns.pop() else {
                 return Err(Error::internal("a sorted run with no ordering column in it"));
             };
-            self.order = order;
             self.chunk = Chunk::with_rows(columns, rows)?;
-            self.at = 0;
+            self.order = Some(order);
             return Ok(());
         }
     }
@@ -688,6 +685,27 @@ mod tests {
     }
 
     #[test]
+    fn a_spent_run_releases_its_order_while_the_merge_continues() {
+        let open = |mut file: Runs| {
+            file.finish().unwrap();
+            super::Head::opening(std::sync::Arc::new(file).reader(0..1).unwrap()).unwrap()
+        };
+        let mut merge = super::Merge {
+            heads: vec![open(run(0, &[1])), open(run(1, &vec![2; VECTOR_SIZE]))],
+            types: vec![LogicalType::BigInt],
+        };
+        let first = merge.next().unwrap().unwrap();
+        assert_eq!(first.value_at(0, 0), Value::BigInt(1));
+        assert!(merge.heads[0].order.is_none());
+        assert!(merge.heads[0].chunk.is_empty());
+        assert!(merge.heads[1].order.is_some());
+        let tail = merge.next().unwrap().unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail.value_at(0, 0), Value::BigInt(2));
+        assert!(merge.spent());
+    }
+
+    #[test]
     fn uneven_runs_fit_the_same_result_budget_as_one_full_block() {
         use brew_common::Memory;
         use brew_pipeline::MaterializedResult;
@@ -799,8 +817,9 @@ mod tests {
     }
 
     #[test]
-    fn runs_with_nothing_in_them_merge_to_nothing() {
+    fn empty_runs_contribute_no_rows() {
         assert!(merged(vec![run(0, &[]), run(1, &[])]).is_empty());
+        assert_eq!(merged(vec![run(0, &[]), run(1, &[1, 2])]), [1, 2]);
     }
 
     /// Negative keys sort below positive ones, which is the flipped sign bit doing its job and is

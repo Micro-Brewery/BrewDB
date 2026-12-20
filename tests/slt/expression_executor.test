@@ -81,6 +81,18 @@ SELECT nextval('projection_calls');
 statement ok
 SET engine = 'compiled';
 
+# Unary minus flips the sign of zero, abs clears it, and both propagate NULL.
+query TTTT
+SELECT signbit(-f), signbit(abs(f)), signbit(-d), signbit(abs(d))
+FROM (VALUES (1, '0'::FLOAT, '-0'::DOUBLE),
+             (2, '-0'::FLOAT, '0'::DOUBLE),
+             (3, NULL, NULL)) t(id, f, d)
+ORDER BY id;
+----
+true	false	false	false
+false	false	true	false
+NULL	NULL	NULL	NULL
+
 query I
 SELECT id FROM inputs WHERE try_cast(v AS INTEGER) > 10 AND v LIKE '1%' ORDER BY id;
 ----
