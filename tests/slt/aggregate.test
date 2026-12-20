@@ -257,6 +257,17 @@ GROUP BY k ORDER BY n DESC LIMIT 2;
 NULL	32768	65536	1.5	32768
 0	16384	49152	1	0
 
+# All pair partitions are empty. Both numeric owners must still finish.
+query IIIRI
+SELECT k, sum(s), count(*) AS n, avg(s), count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 3 = 0 THEN NULL ELSE 7 END)::INTEGER AS k,
+             (i % 3)::SMALLINT AS s, NULL::BIGINT AS v
+      FROM range(24576) t(i))
+GROUP BY k ORDER BY n DESC LIMIT 2;
+----
+7	24576	16384	1.5	0
+NULL	0	8192	0	0
+
 # A NULL argument leaves the group present with count zero. The zero key
 # also sees real BIGINT zeros and duplicates across batches.
 query II
@@ -332,3 +343,67 @@ GROUP BY k, m, label ORDER BY n DESC LIMIT 3;
 7	1	hot	32768
 7	-1	hot	24576
 0	4294967296	NULL	8192
+
+# All three keys hash to the same wide DISTINCT partition. NULL arguments
+# for smaller keys must not hide the existing non-NULL count for 17.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (VALUES (1, NULL::BIGINT), (8, NULL), (17, NULL), (17, 99::BIGINT)) t(k, v)
+GROUP BY k;
+----
+1	0
+17	1
+8	0
+
+# The composite spans more than 32 bits. Keep each NULL component
+# distinct from its minimum signed value across overlapping batches.
+query IIII rowsort
+SELECT a, b, c, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 4 <> 0 THEN -2147483648 END)::INTEGER AS a,
+             (CASE WHEN i % 4 <> 1 THEN -32768 END)::SMALLINT AS b,
+             (CASE WHEN i % 4 <> 2 THEN -128 END)::TINYINT AS c,
+             (CASE WHEN i % 4 <> 3 THEN i % 16 END)::BIGINT AS v
+      FROM range(16384) t(i))
+GROUP BY a, b, c;
+----
+-2147483648	-32768	-128	0
+-2147483648	-32768	NULL	4
+-2147483648	NULL	-128	4
+NULL	-32768	-128	4
+
+# Dense ranges keep a NULL key and an all-NULL argument group.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 3 = 1 THEN 0 WHEN i % 3 = 2 THEN 127 END)::TINYINT AS k,
+             (CASE WHEN i % 3 <> 1 THEN i % 6 END)::BIGINT AS v
+      FROM range(16384) t(i))
+GROUP BY k;
+----
+0	0
+127	2
+NULL	2
+
+# The second key first fits beside the string code, then needs a wide
+# record, then fits again. Count both stretches of the first group.
+query IITI
+SELECT k, m, label, count(*) AS n
+FROM (SELECT 7::BIGINT AS k,
+             (CASE WHEN i >= 8192 AND i < 12288 THEN -1 ELSE 31 END)::BIGINT AS m,
+             'hot' AS label
+      FROM range(20480) t(i))
+GROUP BY k, m, label ORDER BY n DESC LIMIT 2;
+----
+7	31	hot	16384
+7	-1	hot	4096
+
+# Scatter non-NULL arguments into skewed wide groups. Duplicates cross
+# batch boundaries and the NULL key has its own count.
+query II rowsort
+SELECT k, count(DISTINCT v)
+FROM (SELECT (CASE WHEN i % 4 <> 0 THEN 7 END)::INTEGER AS k,
+             (i % 20)::BIGINT AS v
+      FROM range(20000) t(i))
+GROUP BY k;
+----
+7	15
+NULL	5

@@ -2,6 +2,7 @@
 use brew::{Database, Value};
 use brew_common::{advisory::Locks, guc::Settings, session::Postgres};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 fn postgres(locks: &Arc<Locks>, backend: i32) -> Arc<Postgres> {
     Arc::new(Postgres {
         advisory: locks.clone(),
@@ -61,6 +62,218 @@ fn sequence_rows_run_once_when_compiled_admission_falls_back() {
         assert_eq!(db.value("SELECT currval('s')").unwrap(), Value::BigInt(5));
     }
 }
+
+#[test]
+fn offset_consumes_volatile_targets_in_both_dialects() {
+    for engine in ["vectorized", "compiled"] {
+        for pg in [false, true] {
+            let db = Database::new();
+            let c = db.connect();
+            c.execute(&format!("SET engine = '{engine}'")).unwrap();
+            c.execute("CREATE SEQUENCE s").unwrap();
+            if pg {
+                c.set_postgres(postgres(&Arc::default(), 1001));
+            }
+            let sql = "SELECT x, nextval('s') FROM (VALUES (1),(2) UNION ALL VALUES (3),(4)) t(x) \
+                       WHERE nextval('s') % 2 = 0 LIMIT 1 OFFSET 1";
+            assert!(c.plan(sql).unwrap().starts_with("Limit 1 offset 1"));
+            let before = db.memory().used();
+            let rows = c.query(sql).unwrap().rows().collect::<Vec<_>>();
+            assert_eq!(rows, [vec![Value::Integer(4), Value::BigInt(6)]]);
+            assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(7));
+            let error = c
+                .query(
+                    "SELECT (x || nextval('s')::VARCHAR)::INT FROM (VALUES ('skip'),('keep')) t(x) \
+                     LIMIT 1 OFFSET 1",
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("skip8"), "{error}");
+            assert_eq!(db.memory().used(), before);
+            if pg {
+                // No prefix retry on the skipped error, and no speculation past a full LIMIT.
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(9));
+                let sql = "SELECT (x || nextval('s')::VARCHAR)::INT \
+                           FROM (VALUES ('1'),('2'),('bad')) t(x) LIMIT 1 OFFSET 1";
+                assert_eq!(c.value(sql).unwrap(), Value::Integer(211));
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(12));
+                // Asking for one more row exposes the error, after the original prefix.
+                let error = c.query(&sql.replace("LIMIT 1", "LIMIT 2")).unwrap_err();
+                assert!(error.to_string().contains("bad15"), "{error}");
+                let prefix = c.rows_before_error().unwrap();
+                assert_eq!(prefix.rows().collect::<Vec<_>>(), [vec![Value::Integer(214)]]);
+                drop(prefix);
+                assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(16));
+                assert_eq!(db.memory().used(), before);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct Counted {
+    calls: AtomicUsize,
+    rows: AtomicUsize,
+    cancel: Option<brew_common::Cancel>,
+}
+
+impl brew::functions::ScalarFunction for Counted {
+    fn evaluate(
+        &self,
+        args: brew::functions::ScalarFunctionArgs<'_>,
+    ) -> brew::Result<brew::functions::Vector> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.rows.fetch_add(args.rows, Ordering::Relaxed);
+        if let Some(cancel) = &self.cancel {
+            cancel.cancel();
+        }
+        Ok(args.arguments[0].clone())
+    }
+}
+
+fn register_counted(db: &Database, cancel: Option<brew_common::Cancel>) -> Arc<Counted> {
+    use brew::LogicalType::BigInt;
+    use brew::functions::{ErrorBehavior, FunctionDescriptor};
+    let mut desc = FunctionDescriptor::scalar("counted", vec![BigInt], BigInt);
+    desc.errors = ErrorBehavior::ExecutionOnly;
+    let counted = Arc::new(Counted { cancel, ..Counted::default() });
+    db.register_scalar(desc, counted.clone()).unwrap();
+    counted
+}
+
+#[test]
+fn postgres_volatile_projection_stops_at_the_first_failing_row() {
+    for engine in ["vectorized", "compiled"] {
+        let db = Database::new();
+        let c = db.connect();
+        c.execute(&format!("SET engine = '{engine}'")).unwrap();
+        c.set_postgres(postgres(&Arc::default(), 1001));
+        c.execute("CREATE SEQUENCE s").unwrap();
+        let counted = register_counted(&db, None);
+        let before = db.memory().used();
+        // Only even rows reach the projection. The last column must not run on the failing row.
+        let error = c.query(
+            "SELECT i, counted(nextval('s')), (x || nextval('s')::text)::int, nextval('s') \
+             FROM (VALUES (1,'skip'),(2,'1'),(3,'skip'),(4,'bad'),(6,'late')) t(i,x) WHERE i % 2 = 0"
+        ).unwrap_err();
+        assert!(error.to_string().contains("bad5"), "{error}");
+        let prefix = c.rows_before_error().unwrap();
+        assert_eq!(
+            prefix.rows().collect::<Vec<_>>(),
+            [vec![Value::Integer(2), Value::BigInt(1), Value::Integer(12), Value::BigInt(3)]]
+        );
+        drop(prefix);
+        assert_eq!(counted.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(counted.rows.load(Ordering::Relaxed), 2);
+        assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(6));
+        let error = c.query(
+            "SELECT (x || counted(nextval('s'))::text)::int FROM (VALUES ('bad'),('late')) t(x)",
+        ).unwrap_err();
+        assert!(error.to_string().contains("bad7"), "{error}");
+        assert!(c.rows_before_error().is_none_or(|rows| rows.is_empty()));
+        assert_eq!(counted.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(counted.rows.load(Ordering::Relaxed), 3);
+        assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(8));
+        assert_eq!(db.memory().used(), before);
+    }
+}
+
+#[test]
+fn postgres_volatile_projection_keeps_the_prefix_at_the_end_of_a_full_batch() {
+    let db = Database::new();
+    let c = db.connect();
+    c.set_postgres(postgres(&Arc::default(), 1001));
+    c.execute("CREATE SEQUENCE s").unwrap();
+    let size = brew::VECTOR_SIZE;
+    let error = c
+        .query(&format!(
+            "SELECT nextval('s'), (CASE WHEN i = {size} THEN 'bad' ELSE '1' END)::int \
+             FROM generate_series(1, {}) t(i)",
+            size + 3,
+        ))
+        .unwrap_err();
+    assert!(error.to_string().contains("bad"), "{error}");
+    let prefix = c.rows_before_error().unwrap();
+    assert_eq!(prefix.chunk_count(), 1);
+    assert_eq!(prefix.len(), size - 1);
+    assert_eq!(prefix.value_at(size - 2, 0), Value::BigInt(size as i64 - 1));
+    assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(size as i64 + 1));
+}
+
+#[test]
+fn postgres_volatile_projection_checks_cancellation_between_rows() {
+    for engine in ["vectorized", "compiled"] {
+        let db = Database::new();
+        let c = db.connect();
+        c.execute(&format!("SET engine = '{engine}'")).unwrap();
+        c.set_postgres(postgres(&Arc::default(), 1001));
+        c.execute("CREATE SEQUENCE s").unwrap();
+        let counted = register_counted(&db, Some(c.cancel_flag()));
+        let before = db.memory().used();
+        let error =
+            c.query("SELECT counted(nextval('s')) FROM generate_series(1, 8195)").unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::Interrupt);
+        assert_eq!(counted.rows.load(Ordering::Relaxed), 1);
+        assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(2));
+        assert_eq!(db.memory().used(), before);
+    }
+}
+
+#[test]
+fn postgres_volatile_projection_reuses_only_the_literal_argument() {
+    use brew::LogicalType::BigInt;
+    use brew::functions::{ErrorBehavior, FunctionDescriptor, Volatility};
+    for cancel in [false, true] {
+        let db = Database::new();
+        let c = db.connect();
+        c.set_postgres(postgres(&Arc::default(), 1001));
+        let mut desc = FunctionDescriptor::scalar("observed", vec![BigInt], BigInt);
+        desc.volatility = Volatility::Volatile;
+        desc.errors = ErrorBehavior::ExecutionOnly;
+        let counted =
+            Arc::new(Counted { cancel: cancel.then(|| c.cancel_flag()), ..Counted::default() });
+        db.register_scalar(desc, counted.clone()).unwrap();
+        let result = c.query(
+            "SELECT i, observed(7::bigint) FROM (VALUES (1),(2),(3),(4),(6)) t(i) WHERE i%2=0",
+        );
+        if cancel {
+            assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::Interrupt);
+        } else {
+            assert_eq!(
+                result.unwrap().rows().collect::<Vec<_>>(),
+                [2, 4, 6].map(|i| vec![Value::Integer(i), Value::BigInt(7)])
+            );
+        }
+        let expected = if cancel { 1 } else { 3 };
+        assert_eq!(counted.calls.load(Ordering::Relaxed), expected);
+        assert_eq!(counted.rows.load(Ordering::Relaxed), expected);
+    }
+}
+
+#[test]
+fn postgres_volatile_projection_stops_at_the_requested_row_across_batches() {
+    let db = Database::new();
+    let c = db.connect();
+    c.set_postgres(postgres(&Arc::default(), 1001));
+    c.execute("CREATE SEQUENCE s").unwrap();
+    let size = brew::VECTOR_SIZE;
+    let sql = format!("SELECT nextval('s') FROM generate_series(1, {})", size + 3);
+    assert_eq!(
+        c.value(&format!("{sql} LIMIT 1 OFFSET {size}")).unwrap(),
+        Value::BigInt(size as i64 + 1)
+    );
+    assert_eq!(c.value("SELECT nextval('s')").unwrap(), Value::BigInt(size as i64 + 2));
+    // Without a stopping consumer, keep delivering complete batches.
+    let all = c.query(&sql).unwrap();
+    assert_eq!(all.len(), size + 3);
+    assert_eq!(all.chunk_count(), 2);
+    // A nonvolatile projection still calls its function once per batch.
+    let counted = register_counted(&db, None);
+    let sql = format!("SELECT counted(i::bigint) FROM generate_series(1, {}) t(i)", size + 3);
+    assert_eq!(c.query(&sql).unwrap().chunk_count(), 2);
+    assert_eq!(counted.calls.load(Ordering::Relaxed), 2);
+    assert_eq!(counted.rows.load(Ordering::Relaxed), size + 3);
+}
+
 #[test]
 fn prepared_insert_keeps_the_existing_sequence_default_fast_path() {
     let db = Database::new();

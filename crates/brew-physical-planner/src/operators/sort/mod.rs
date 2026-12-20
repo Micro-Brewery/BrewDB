@@ -52,7 +52,13 @@ impl PhysicalOperator for Sort {
         resources: &crate::ExecutionResources<'_, 'q>,
     ) -> Result<crate::OperatorStates<'q>> {
         let keys = self.effective_keys(ctx.plan)?.collect();
-        let (sort, output) = sink::SortSink::new(ctx.plan, ctx.input(0)?, keys, resources.memory)?;
+        let (sort, output) = sink::SortSink::new(
+            ctx.plan,
+            ctx.input(0)?,
+            keys,
+            resources.memory,
+            resources.counters.cloned(),
+        )?;
         Ok(crate::OperatorStates::breaker(Arc::new(sort.in_session(ctx.session)), Arc::new(output)))
     }
 

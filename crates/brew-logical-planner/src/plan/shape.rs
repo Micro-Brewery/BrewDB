@@ -442,20 +442,16 @@ impl Shape {
             {
                 {
                     self.of[node as usize] = Some(Placed { operator, gathered: None, pipeline });
-                    let tree = plan.reducer(reducer);
-                    let mut filling: Vec<PipelineRef> = Vec::with_capacity(tree.leaves.len());
-                    for (at, leaf) in tree.leaves.iter().enumerate() {
+                    // Plan validation reports invalid reducers. Never walk a bad edge.
+                    let Ok(stages) = plan.reduction_schedule(reducer) else { return };
+                    let mut filling = Vec::with_capacity(stages.len());
+                    for stage in stages {
                         let own = self.fresh();
-                        let at = u32::try_from(at).unwrap_or(u32::MAX);
-                        for (child, _) in tree.children(at).filter(|&(child, _)| child < at) {
-                            self.waits_on(own, filling[child as usize]);
-                        }
-                        // One that trails its parent is read against the keys the parent kept.
-                        if let Some(edge) = leaf.parent.filter(|_| tree.trailing(at)) {
-                            self.waits_on(own, filling[edge.leaf as usize]);
+                        for &before in &stage.after {
+                            self.waits_on(own, filling[before]);
                         }
                         self.waits_on(pipeline, own);
-                        self.walk(layout, leaf.input, own, Some(operator));
+                        self.walk(layout, stage.input, own, Some(operator));
                         filling.push(own);
                     }
                 }

@@ -106,6 +106,7 @@ fn file_scan_metrics_count_the_compressed_column_bytes_read() {
         .expect("the query contains a file scan");
     assert!(scan.bytes_read > 0, "the scan reports the Parquet column bytes it read");
     assert_eq!(metrics.resource.bytes_read, scan.bytes_read);
+    assert_eq!(metrics.resource.bytes_read_back, 0);
 }
 
 #[test]

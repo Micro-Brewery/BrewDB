@@ -713,6 +713,40 @@ fn a_whole_pipeline_runs_in_one_piece() {
 }
 
 #[test]
+fn cancelling_a_stream_after_the_first_sorted_chunk_keeps_partial_spill_counts() {
+    let catalog = crowd(40_000);
+    let text = "Sort [#0.0::INTEGER DESC NULLS LAST]\n  TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]";
+    let plan = Plan::parse(text).unwrap();
+    let report = brew_common::metrics::Report::new();
+    let cancel = Cancel::new();
+    let memory = Memory::with_limit(2 << 20);
+    let query = crate::build_measured(
+        &plan,
+        &TestCatalog(&catalog),
+        &cancel,
+        &memory,
+        &Settings::new(),
+        &brew_common::Session::new(),
+        &report,
+    )
+    .unwrap();
+    let error = query
+        .stream(&cancel, &Pool::new(1), 1, &mut |_| {
+            cancel.cancel();
+            cancel.check()
+        })
+        .unwrap_err();
+    assert_eq!(error.code().duckdb_name(), "INTERRUPT Error");
+    drop(query);
+    assert_eq!(memory.used(), 0);
+    let mut document = brew_common::metrics::Document::new(text);
+    report.fill(&mut document);
+    eprintln!("cancelled sort read back {} bytes", document.resource.bytes_read_back);
+    assert!(document.resource.bytes_read_back > 0);
+    assert!(document.resource.bytes_read_back < document.resource.bytes_spilled);
+}
+
+#[test]
 fn a_cancelled_token_stops_the_query_before_it_produces_a_chunk() {
     let catalog = catalog();
     let plan = Plan::parse(SCAN).expect("a well formed plan");
@@ -862,6 +896,31 @@ fn under(catalog: &TestStore, text: &str, memory: &Memory) -> Vec<Vec<Value>> {
     let mut rows = rows_of(&chunks);
     rows.sort_by_key(|row| format!("{row:?}"));
     rows
+}
+
+#[test]
+fn a_bounded_aggregate_can_still_be_prepared_without_counters() {
+    use brew_physical_planner::operators::AggregateBound;
+    use brew_physical_planner::{Aggregate, ExecutionCapabilities, PrepareContext, plan_physical};
+
+    let plan = Plan::parse(
+        "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]\n  \
+         TableScan memory.main.t AS t #0 [x::INTEGER]",
+    )
+    .unwrap();
+    let physical = plan_physical(&plan, plan.root()).unwrap();
+    let aggregate = physical.root().node.downcast_ref::<Aggregate>().unwrap();
+    let ctx = PrepareContext {
+        plan: &plan,
+        logical: plan.root(),
+        inputs: &[physical.operators()[aggregate.input].output()],
+        seams: &Settings::new(),
+        session: &brew_common::Session::new(),
+        marking: false,
+    };
+    let bound = AggregateBound { max_groups: Some(1), ..AggregateBound::default() };
+    let states = aggregate.prepare_bounded(&ctx, &Memory::unlimited(), bound, None).unwrap();
+    assert_eq!(states.capabilities(), ExecutionCapabilities::BREAKER);
 }
 
 #[test]
