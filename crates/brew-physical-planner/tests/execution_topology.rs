@@ -238,6 +238,12 @@ fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
     let graph = physical.execution_topology(false)?.unwrap();
     let root = graph.stage(physical.root_id())?;
     let scan = graph.stage(root.cutoff_scan.unwrap())?;
+    let input = physical.input_id(root.node, 0)?;
+    assert_eq!(physical.cutoff_scan(input)?, Some(scan.node));
+    let subplan = physical.subplan(input, &plan)?;
+    assert!(subplan.cutoff_scan(input).is_err());
+    let local = subplan.cutoff_scan(subplan.root_id())?.unwrap();
+    assert!(graph.stage(local).is_err());
     assert_eq!(scan.capabilities, ExecutionCapabilities::SOURCE);
     assert_eq!(scan.pipeline, root.pipeline);
     assert_eq!(graph.dependencies(), &[vec![1], vec![]]);
@@ -269,6 +275,14 @@ fn hidden_and_dynamic_inputs_require_whole_plan_legacy_binding() -> Result<()> {
     plan.set_root(root);
     let hidden = plan_physical(&plan, root)?;
     assert!(hidden.execution_topology(false)?.is_none());
+    let graph = hidden.execution_topology_with_joins(&plan, false)?.0.unwrap();
+    let stage = graph.stage(hidden.root_id())?;
+    assert!(stage.input.is_none() && stage.build.is_none());
+    let [leaf] = graph.reduction_inputs(stage.node)? else { panic!("one collector") };
+    assert_eq!(graph.dependencies(), &[vec![leaf.pipeline], vec![]]);
+    assert!(graph.stage(leaf.input.root_id()).is_err());
+    let rebuilt = hidden.rebuild(&plan, &mut |step| step.keep())?;
+    assert!(graph.reduction_inputs(rebuilt.root_id()).is_err());
     assert_eq!(hidden.root().node.properties().boundedness, Boundedness::Unknown);
     let mut stale = hidden.root().node.downcast_ref::<Consistent>().unwrap().clone();
     stale.provided.boundedness = Boundedness::Finite;

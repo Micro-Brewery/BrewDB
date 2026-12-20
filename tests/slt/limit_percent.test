@@ -184,3 +184,17 @@ query I
 SELECT count(*) FROM (SELECT i FROM big WHERE i > 100000 LIMIT 50 PERCENT);
 ----
 0
+
+# The retained chunk fits once. Keeping the whole input transfers its reservation.
+statement ok
+SET memory_limit = '1MiB';
+
+query I
+SELECT sum(length(s)) FROM (
+    SELECT repeat((i % 10)::VARCHAR, 64) AS s FROM range(8192) r(i) LIMIT 100 PERCENT
+) q;
+----
+524288
+
+statement ok
+RESET memory_limit;

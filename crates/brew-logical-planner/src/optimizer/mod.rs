@@ -2,7 +2,7 @@
 //!
 //! Rank 11 in the layer rule. See `xtask/layers.toml` and `docs/specs/18-package-layout.md`.
 //!
-//! Forty one passes so far. `docs/specs/history/09-optimizer.md` section 9.1 describes a sequence and [`PASSES`]
+//! `docs/specs/history/09-optimizer.md` section 9.1 describes a sequence and [`PASSES`]
 //! is the start of it. Column pruning came first, because it is the pass whose absence is measured
 //! in gigabytes: a scan that reads 105 columns to answer a question about three is the whole of the
 //! difference on ClickBench, and the Parquet reader has been able to read a subset since M1 with
@@ -285,68 +285,111 @@ pub static PASSES: [&(dyn Pass + Sync); 42] = [
     &span::LinkSpans,
 ];
 
-/// Every name `SET disabled_optimizers` accepts, which is every name DuckDB accepts.
-///
-/// `SELECT name FROM duckdb_optimizers()` on the pinned binary, sorted, all forty four of them.
-/// Sixteen of them name a pass [`PASSES`] holds, and every name here is one brew takes without
-/// complaint, because turning off a pass that does not exist is a thing that has already happened.
-///
-/// Accepting the other twenty nine is the whole point. Forty five files in the upstream corpus run a
-/// `SET disabled_optimizers`, and most of them name a pass brew has not written,
-/// `compressed_materialization` and `common_subexpressions` and the rest. Refusing those makes the
-/// `SET` fail, and a failed `SET` in a sqllogictest file ends the file, so every record after it
-/// goes unasked over a pass whose absence changes no answer.
-///
-/// The list is written down rather than discovered, because there is nothing to discover it from:
-/// DuckDB is a binary that may not be on the machine and this has to answer the same way when it is
-/// not. It is pinned to the same commit the rest of the compatibility work is pinned to, and a
-/// release that adds a pass adds a name here.
-pub static UPSTREAM: [&str; 44] = [
-    "aggregate_function_rewriter",
-    "aggregate_reuse",
-    "build_side_probe_side",
-    "column_lifetime",
-    "common_aggregate",
-    "common_subexpressions",
-    "common_subplan",
-    "compressed_materialization",
-    "cte_filter_pusher",
-    "cte_inlining",
-    "deliminator",
-    "distinct_aggregate_rewrite",
-    "duplicate_groups",
-    "empty_result_pullup",
-    "expression_rewriter",
-    "extension",
-    "filter_pullup",
-    "filter_pushdown",
-    "grouping_sets",
-    "in_clause",
-    "join_elimination",
-    "join_filter_pushdown",
-    "join_order",
-    "late_materialization",
-    "limit_pushdown",
-    "materialized_cte",
-    "outer_join_simplification",
-    "partial_aggregate_pushdown",
-    "partitioned_execution",
-    "projection_pullup",
-    "regex_range",
-    "remote_pushdown",
-    "reorder_filter",
-    "row_group_pruner",
-    "sampling_pushdown",
-    "scalar_fn_pushdown",
-    "statistics_propagation",
-    "top_n",
-    "top_n_window_elimination",
-    "type_pushdown",
-    "unnest_rewriter",
-    "unused_columns",
-    "window_rewriter",
-    "window_self_join",
+// DuckDB v2.0.0 (d54cbbe3df), src/common/enums/optimizer_type.cpp in registration
+// order. The numbers are OptimizerType values from optimizer_type.hpp, which
+// determine the order in which disabled_optimizers reads back.
+const OPTIMIZER_TYPES: [(&str, u8); 46] = [
+    ("expression_rewriter", 1),
+    ("filter_pullup", 2),
+    ("filter_pushdown", 3),
+    ("empty_result_pullup", 4),
+    ("cte_filter_pusher", 5),
+    ("regex_range", 6),
+    ("in_clause", 7),
+    ("join_order", 8),
+    ("deliminator", 9),
+    ("unnest_rewriter", 10),
+    ("unused_columns", 11),
+    ("statistics_propagation", 12),
+    ("common_subexpressions", 13),
+    ("common_aggregate", 14),
+    ("column_lifetime", 15),
+    ("limit_pushdown", 17),
+    ("row_group_pruner", 29),
+    ("top_n", 18),
+    ("top_n_window_elimination", 30),
+    ("build_side_probe_side", 16),
+    ("compressed_materialization", 19),
+    ("duplicate_groups", 20),
+    ("reorder_filter", 21),
+    ("sampling_pushdown", 22),
+    ("join_filter_pushdown", 23),
+    ("extension", 24),
+    ("materialized_cte", 25),
+    ("aggregate_function_rewriter", 26),
+    ("late_materialization", 27),
+    ("cte_inlining", 28),
+    ("common_subplan", 31),
+    ("join_elimination", 32),
+    ("window_self_join", 33),
+    ("projection_pullup", 34),
+    ("outer_join_simplification", 35),
+    ("window_rewriter", 36),
+    ("partitioned_execution", 37),
+    ("partial_aggregate_pushdown", 38),
+    ("remote_pushdown", 39),
+    ("grouping_sets", 40),
+    ("type_pushdown", 41),
+    ("scalar_fn_pushdown", 42),
+    ("distinct_aggregate_rewrite", 43),
+    ("aggregate_reuse", 44),
+    ("projection_placement", 45),
+    ("redundant_order_keys", 46),
 ];
+
+/// Legacy alphabetical view of the original 44 names. Its array length and
+/// indices are fixed for callers that rely on them or use binary search.
+/// Use [`upstream_optimizers`] for the current DuckDB catalog.
+pub static UPSTREAM: [&str; 44] = {
+    // String comparison and slice sorting are not const on the MSRV.
+    const fn precedes(a: &[u8], b: &[u8]) -> bool {
+        let mut i = 0;
+        while i < a.len() && i < b.len() {
+            if a[i] != b[i] {
+                return a[i] < b[i];
+            }
+            i += 1;
+        }
+        a.len() < b.len()
+    }
+
+    let mut names = [""; 44];
+    let mut len = 0;
+    let mut i = 0;
+    while i < OPTIMIZER_TYPES.len() {
+        let (name, id) = OPTIMIZER_TYPES[i];
+        if id <= 44 {
+            let mut pos = len;
+            while pos > 0 && precedes(name.as_bytes(), names[pos - 1].as_bytes()) {
+                names[pos] = names[pos - 1];
+                pos -= 1;
+            }
+            names[pos] = name;
+            len += 1;
+        }
+        i += 1;
+    }
+    assert!(len == names.len());
+    names
+};
+
+/// Names in the scan order of the pinned `duckdb_optimizers()`.
+///
+/// `SET disabled_optimizers` accepts these names and any additional local names
+/// in [`PASSES`]. Only a matching local pass has work to disable.
+#[must_use]
+pub const fn upstream_optimizers() -> &'static [&'static str] {
+    static NAMES: [&str; OPTIMIZER_TYPES.len()] = {
+        let mut names = [""; OPTIMIZER_TYPES.len()];
+        let mut i = 0;
+        while i < names.len() {
+            names[i] = OPTIMIZER_TYPES[i].0;
+            i += 1;
+        }
+        names
+    };
+    &NAMES
+}
 
 /// Rewrites a bound plan into the plan that runs, with every pass on.
 ///
@@ -684,6 +727,17 @@ mod tests {
     // release job on main since #1092.
     #[cfg(debug_assertions)]
     use crate::plan::Bound;
+
+    #[test]
+    fn legacy_upstream_keeps_its_array_type_and_alphabetical_indices() {
+        let legacy: [&str; 44] = UPSTREAM;
+        let mut expected: [&str; 44] = upstream_optimizers()[..44].try_into().unwrap();
+        expected.sort_unstable();
+        assert_eq!(legacy, expected);
+        for (index, name) in expected.iter().enumerate() {
+            assert_eq!(UPSTREAM.binary_search(name), Ok(index));
+        }
+    }
 
     /// How wide the plan a text prints is, before anything has run over it.
     fn width(text: &str) -> usize {

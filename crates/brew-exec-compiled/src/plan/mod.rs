@@ -970,6 +970,22 @@ mod tests {
     }
 
     #[test]
+    fn a_reduction_is_refused_before_lowering_its_hidden_scan() {
+        use brew_logical_planner::{Consistent, Extreme, Leaf, Reducer};
+        let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]").unwrap();
+        let columns = plan.node(plan.root()).catalog_scan().unwrap().columns;
+        let reducer = plan.add_reducer(Reducer {
+            leaves: vec![Leaf { input: plan.root(), keys: vec![], parent: None }],
+            classes: 0,
+            extremes: vec![Extreme { leaf: 0, column: 0, max: false, fetch: None }],
+        });
+        let root = plan.add_node(Consistent { index: 1, columns, reducer });
+        plan.set_root(root);
+        let physical = physical::plan_physical(&plan, root).unwrap();
+        assert_eq!(lower_physical(&physical, &plan).unwrap_err().what, "Consistent");
+    }
+
+    #[test]
     fn lowering_borrows_each_physical_output_even_when_a_join_reads_more_columns() {
         for kind in ["INNER", "SEMI", "ANTI"] {
             let plan = Plan::parse(&format!(

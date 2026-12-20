@@ -49,7 +49,7 @@ pub(super) fn validate_column(column: &Vector, kind: &LogicalType, rows: usize) 
     Ok(())
 }
 
-/// Rows one partition is worth, which is what [`used`] divides by.
+/// Rows one partition is worth, which is what [`task_count`] divides by.
 ///
 /// The number this wants to be is whatever keeps the table a partition builds inside the cache the
 /// thread building it has to itself. A row costs four bytes of bucket at the half load the table
@@ -122,7 +122,7 @@ const PIECES_PER_THREAD: usize = 4;
 /// query too small for the first to ask for anything. A query finishing on one thread has nothing to
 /// balance and is left with whatever the cache asked for, which for a small one is a single
 /// partition.
-pub(crate) fn used(rows: usize, degree: usize) -> usize {
+fn task_count(rows: usize, degree: usize) -> usize {
     let cache = rows.div_ceil(ROWS_PER_PARTITION);
     let balance = if degree > 1 { degree.saturating_mul(PIECES_PER_THREAD) } else { 1 };
     cache.max(balance).clamp(1, PARTITIONS).next_power_of_two()
@@ -239,12 +239,21 @@ impl Run {
         }
     }
 
-    /// The local array dies at combine. Each run carries its own payload
-    /// reservation into the shared partition until the final probe.
-    pub(super) fn partitions(memory: &Memory, scratch: &mut Reservation) -> Result<Vec<Self>> {
-        let mut runs = buffer::with_capacity(PARTITIONS, scratch)?;
-        runs.resize_with(PARTITIONS, || Self::new(memory));
-        Ok(runs)
+    /// Check the pair directory once per batch, before either caller updates
+    /// any group state, even when every DISTINCT argument is NULL. The local
+    /// array dies at combine. Each run keeps its own payload reservation.
+    pub(super) fn partitions<'a>(
+        runs: &'a mut Vec<Self>,
+        memory: &Memory,
+        scratch: &mut Reservation,
+    ) -> Result<&'a mut [Self; PARTITIONS]> {
+        if runs.is_empty() {
+            *runs = buffer::with_capacity(PARTITIONS, scratch)?;
+            runs.resize_with(PARTITIONS, || Self::new(memory));
+        }
+        runs.as_mut_slice()
+            .try_into()
+            .map_err(|_| Error::internal("wrong number of DISTINCT pair partitions"))
     }
 
     #[inline]
@@ -423,15 +432,13 @@ impl Run {
     }
 }
 
-/// The scatter partitions one piece of the finishing pass takes, when [`used`] wants fewer of them.
-///
-/// Both counts are powers of two, so every piece covers the same number of them and the whole set is
-/// covered exactly once.
-pub(super) fn partition_range(at: usize, used: usize) -> Result<std::ops::Range<usize>> {
-    if !used.is_power_of_two() || used > PARTITIONS || at >= used {
+/// Map a pair task or a group split to its complete logical partitions.
+/// Each pass uses its own count and hash. The worker index plays no role.
+pub(super) fn partition_range(at: usize, count: usize) -> Result<std::ops::Range<usize>> {
+    if !count.is_power_of_two() || count > PARTITIONS || at >= count {
         return Err(Error::internal("invalid grouped DISTINCT radix partition range"));
     }
-    let per = PARTITIONS / used;
+    let per = PARTITIONS / count;
     Ok((at * per)..((at + 1) * per))
 }
 
@@ -445,23 +452,25 @@ pub(super) fn partition_range(at: usize, used: usize) -> Result<std::ops::Range<
 /// range and the bounds check never fires. The partition takes the top bits and the table inside it
 /// probes with the low ones, so the bits the partition used are not the bits it then goes without.
 #[inline]
-pub(crate) fn scatter(partitions: &mut [Run], group: i32, valid: bool, user: i64) -> Result<()> {
+pub(super) fn scatter(
+    partitions: &mut [Run; PARTITIONS],
+    group: i32,
+    valid: bool,
+    user: i64,
+) -> Result<()> {
     scatter_seeded(partitions, group_seed(group, valid), group, valid, user)
 }
 
 /// The same scatter for a caller that already asked [`group_seed`] about this row's group.
 #[inline]
-pub(crate) fn scatter_seeded(
-    partitions: &mut [Run],
+pub(super) fn scatter_seeded(
+    partitions: &mut [Run; PARTITIONS],
     seed: u64,
     group: i32,
     valid: bool,
     user: i64,
 ) -> Result<()> {
     let pair_hash = pair_hash(seed, user);
-    let partitions: &mut [Run; PARTITIONS] = partitions
-        .try_into()
-        .map_err(|_| Error::internal("wrong number of DISTINCT pair partitions"))?;
     partitions[(pair_hash >> PAIR_SHIFT) as usize].push(Record { user, group }, valid)
 }
 
@@ -688,8 +697,16 @@ impl Tally {
 /// per query and can be one, and a shift that has to throw away all thirty two bits is not a shift
 /// Rust will do.
 #[inline]
-pub(crate) fn split_of(group_hash: u32, splits: usize) -> usize {
+fn split_of(group_hash: u32, splits: usize) -> usize {
     ((u64::from(group_hash) * splits as u64) >> u32::BITS) as usize
+}
+
+/// Numeric states and groups with a NULL argument belong to the group
+/// alone. Coalescing adjacent owners preserves the high bits used by
+/// `split_of` for any power-of-two number of counting splits.
+#[inline]
+pub(super) fn group_partition(group_hash: u32) -> usize {
+    split_of(group_hash, PARTITIONS)
 }
 
 /// The split the null group belongs to, out of `splits`. See [`Counted::nulls`].
@@ -698,21 +715,44 @@ pub(crate) fn null_split(splits: usize) -> usize {
     split_of(group_hash(0, false), splits)
 }
 
-/// Claim adjacent pair partitions once, in radix order within each task.
-/// The caller chooses group splits independently of pair task coalescing.
-/// Consuming the directory here releases any unread runs on error.
-pub(super) fn deduplicate(
+/// The lease limits concurrency. Each task still owns a complete range
+/// of pair partitions, independent of the number of group owners.
+pub(super) struct PairTasks {
     partitions: SealedPartitions<Run>,
-    threads: &Lease<'_>,
-    degree: usize,
-    splits: usize,
-    memory: &Memory,
-) -> Result<Vec<Counted>> {
-    let count = used(partitions.records(), degree);
-    in_parallel(threads, count, degree, "deduplicated the pairs of radix partition", |at| {
-        let partition = partitions.take_range(partition_range(at, count)?)?;
-        distinct_pairs(partition, splits, memory)
-    })
+    pub(super) degree: usize,
+    pub(super) count: usize,
+}
+
+impl PairTasks {
+    pub(super) fn new(partitions: SealedPartitions<Run>, threads: &Lease<'_>) -> Self {
+        let records = partitions.records();
+        let degree = finish_degree(records, PARTITIONS.min(threads.degree()));
+        Self { partitions, degree, count: task_count(records, degree) }
+    }
+
+    /// Keep one result slot per task, even when the entire range is empty.
+    /// Counting pieces use these ordinals to divide a skewed group split.
+    pub(super) fn deduplicate(
+        self,
+        threads: &Lease<'_>,
+        splits: usize,
+        memory: &Memory,
+    ) -> Result<Vec<Option<Counted>>> {
+        in_parallel(
+            threads,
+            self.count,
+            self.degree,
+            "deduplicated the pairs of radix partition",
+            |at| {
+                let range = partition_range(at, self.count)?;
+                let partition = self.partitions.take_range(range)?;
+                if partition.as_ref().is_empty() {
+                    return Ok(None);
+                }
+                distinct_pairs(partition, splits, memory).map(Some)
+            },
+        )
+    }
 }
 
 /// Deduplicates one pair partition and hands over the group of each pair that survived.
@@ -866,7 +906,7 @@ mod tests {
     use super::{
         CHUNK, COMPACT_FROM, Counted, Grouped, PARTITIONS, ROWS_PER_PARTITION, Record, Repeat, Run,
         distinct_pairs, folded, group_hash, group_seed, null_split, partition_range, scatter,
-        scatter_seeded, used,
+        scatter_seeded, task_count,
     };
     use brew_common::Memory;
 
@@ -890,24 +930,109 @@ mod tests {
     /// partition that no piece takes is a set of pairs nobody counts.
     #[test]
     fn the_partitions_the_finish_does_not_want_are_merged_into_the_ones_it_does() {
-        assert_eq!(used(0, 1), 1);
-        assert_eq!(used(1, 1), 1);
-        assert_eq!(used(ROWS_PER_PARTITION, 1), 1);
-        assert_eq!(used(ROWS_PER_PARTITION + 1, 1), 2);
-        assert_eq!(used(999_975, 32), PARTITIONS);
-        assert_eq!(used(usize::MAX, 32), PARTITIONS);
-        assert_eq!(used(0, usize::MAX), PARTITIONS);
+        assert_eq!(task_count(0, 1), 1);
+        assert_eq!(task_count(1, 1), 1);
+        assert_eq!(task_count(ROWS_PER_PARTITION, 1), 1);
+        assert_eq!(task_count(ROWS_PER_PARTITION + 1, 1), 2);
+        assert_eq!(task_count(999_975, 32), PARTITIONS);
+        assert_eq!(task_count(usize::MAX, 32), PARTITIONS);
+        assert_eq!(task_count(0, usize::MAX), PARTITIONS);
         // A query with threads to keep busy takes more pieces than the table size alone asks for.
-        assert_eq!(used(ROWS_PER_PARTITION, 4), 16);
-        assert_eq!(used(0, 32), PARTITIONS);
+        assert_eq!(task_count(ROWS_PER_PARTITION, 4), 16);
+        assert_eq!(task_count(0, 32), PARTITIONS);
         for rows in [0, 1, 40_000, 999_975, usize::MAX] {
             for degree in [1, 2, 4, 32, usize::MAX] {
-                let taken = used(rows, degree);
+                let taken = task_count(rows, degree);
                 let covered: Vec<usize> =
                     (0..taken).flat_map(|at| partition_range(at, taken).unwrap()).collect();
                 assert_eq!(covered, (0..PARTITIONS).collect::<Vec<_>>(), "{rows} rows, {degree}");
             }
         }
+    }
+
+    #[test]
+    fn empty_pair_tasks_need_no_probe_or_split_storage() {
+        use crate::operators::common::partition::PartitionedRuns;
+        let memory = Memory::unlimited();
+        let workspace = Memory::with_limit(0);
+        let partitions = PartitionedRuns::new(PARTITIONS, Run::len, &memory);
+        let threads = brew_pipeline::Lease::alone();
+        let sealed = partitions.seal().unwrap();
+        let tasks = super::PairTasks::new(sealed, &threads);
+        let result = tasks.deduplicate(&threads, PARTITIONS, &workspace).unwrap();
+        assert!(matches!(result.as_slice(), [None]));
+        assert_eq!(memory.used(), 0);
+        assert_eq!(workspace.peak(), 0);
+    }
+
+    #[test]
+    fn sparse_pair_ranges_keep_their_ordinals_on_a_smaller_lease() {
+        use crate::operators::common::partition::PartitionedRuns;
+        let pool = brew_pipeline::Pool::new(4);
+        for (busy, degree, count) in [(4, 1, 4), (3, 2, 8), (1, 4, 16)] {
+            let _other = pool.lease_all(busy);
+            let threads = pool.lease_all(4);
+            assert_eq!(threads.degree(), degree);
+            let memory = Memory::unlimited();
+            let partitions = PartitionedRuns::new(PARTITIONS, Run::len, &memory);
+            // Pair buckets 16 and 26 share a task only on the serial lease.
+            // Their mixed numeric owners remain 14 and 55 in every case.
+            for _ in 0..16 {
+                let mut runs = std::array::from_fn(|_| Run::new(&memory));
+                scatter(&mut runs, 0, false, 1).unwrap();
+                for _ in 1..COMPACT_FROM {
+                    scatter(&mut runs, 7, true, 1).unwrap();
+                }
+                partitions.combine(Vec::from(runs)).unwrap();
+            }
+            let tasks = super::PairTasks::new(partitions.seal().unwrap(), &threads);
+            assert_eq!((tasks.degree, tasks.count), (degree, count));
+            let result = tasks.deduplicate(&threads, PARTITIONS, &memory).unwrap();
+            for (at, part) in result.iter().enumerate() {
+                let range = partition_range(at, result.len()).unwrap();
+                assert_eq!(part.is_some(), range.contains(&16) || range.contains(&26));
+                if let Some(part) = part {
+                    assert_eq!(
+                        pairs_of(part, 14),
+                        if range.contains(&16) { vec![None] } else { vec![] }
+                    );
+                    assert_eq!(
+                        pairs_of(part, 55),
+                        if range.contains(&26) { vec![Some(7)] } else { vec![] }
+                    );
+                }
+            }
+            drop(result);
+            assert_eq!(memory.used(), 0);
+        }
+    }
+
+    #[test]
+    fn pair_partitions_and_group_owners_follow_different_hashes() {
+        // Fixed vectors from the original scatter. An invalid key is
+        // represented by zero plus a separate validity bit in the run.
+        let memory = Memory::unlimited();
+        for (group, valid, user, seed, partition, owner) in [
+            (0, false, 1, 0x30f3_a01e_0ba5_c66f, 16, 14),
+            (0, true, 1, 0, 22, 0),
+            (-7, true, -1, 0x45d7_655a_f748_0d96, 12, 44),
+            (i32::MIN, true, i64::MIN, 0xd895_0276_15c4_eedf, 12, 51),
+            (i32::MAX, true, i64::MAX, 0xf450_209b_2ffc_2abc, 12, 54),
+            (7, true, 0, 0xc380_d3ff_1d13_ae2d, 12, 55),
+            (7, true, 1, 0xc380_d3ff_1d13_ae2d, 26, 55),
+        ] {
+            assert_eq!(group_seed(group, valid), seed);
+            let mut runs = std::array::from_fn(|_| Run::new(&memory));
+            scatter(&mut runs, group, valid, user).unwrap();
+            assert_eq!(runs[partition].len(), 1);
+            let hash = group_hash(group, valid);
+            assert_eq!(super::group_partition(hash), owner);
+            for splits in [1, 2, 4, 8, 16, 32, 64] {
+                let split = super::split_of(hash, splits);
+                assert!(partition_range(split, splits).unwrap().contains(&owner));
+            }
+        }
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
@@ -920,15 +1045,19 @@ mod tests {
         for (at, count) in [(0, 3), (1, 1), (PARTITIONS, PARTITIONS), (usize::MAX, 2)] {
             assert!(partition_range(at, count).is_err());
         }
-        let mut runs: Vec<_> = (0..=PARTITIONS).map(|_| Run::new(&memory)).collect();
-        for count in [0, PARTITIONS - 1, PARTITIONS + 1] {
-            assert!(scatter(&mut runs[..count], 1, true, 2).is_err());
+        let mut scratch = memory.reservation();
+        for count in [PARTITIONS - 1, PARTITIONS + 1] {
+            let mut runs: Vec<_> = (0..count).map(|_| Run::new(&memory)).collect();
+            assert!(Run::partitions(&mut runs, &memory, &mut scratch).is_err());
             assert!(runs.iter().all(Run::is_empty));
         }
         assert_eq!(memory.used(), 0);
-        scatter(&mut runs[..PARTITIONS], 1, true, 2).unwrap();
+        let mut runs = Vec::new();
+        let partitions = Run::partitions(&mut runs, &memory, &mut scratch).unwrap();
+        scatter(partitions, 1, true, 2).unwrap();
         assert_eq!(runs.iter().map(Run::len).sum::<usize>(), 1);
         drop(runs);
+        drop(scratch);
         assert_eq!(memory.used(), 0);
     }
 
@@ -1287,10 +1416,8 @@ mod tests {
             for valid in [true, false] {
                 assert_eq!(group_hash(group, valid), folded(group_seed(group, valid)));
                 for user in [i64::MIN, -1, 0, 99, i64::MAX] {
-                    let mut plain: Vec<Run> =
-                        (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
-                    let mut seeded: Vec<Run> =
-                        (0..PARTITIONS).map(|_| Run::new(&Memory::unlimited())).collect();
+                    let mut plain = std::array::from_fn(|_| Run::new(&Memory::unlimited()));
+                    let mut seeded = std::array::from_fn(|_| Run::new(&Memory::unlimited()));
                     scatter(&mut plain, group, valid, user).unwrap();
                     scatter_seeded(&mut seeded, group_seed(group, valid), group, valid, user)
                         .unwrap();

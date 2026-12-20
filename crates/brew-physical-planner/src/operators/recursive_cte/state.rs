@@ -31,19 +31,23 @@
 //! one per key whose answer changed, so a state that moved and came back to the same answer is no
 //! work.
 
-use std::sync::{Arc, Mutex};
+mod index;
+mod keyed;
+mod union;
 
-use brew_common::{Error, LogicalType, Reservation, Result, Value};
-use brew_functions::aggregate::Accumulator;
-use brew_pipeline::Sink;
-use brew_pipeline::{Lease, Progress};
-use brew_vector::Chunk;
+#[cfg(test)]
+mod tests;
+
+use std::sync::Arc;
+use union::UnionSink;
+
+use brew_common::{Cancel, Error, LogicalType, Reservation, Result, Value};
+use brew_expr::BoundSchema;
+use brew_pipeline::{Lease, Progress, Sink};
+use brew_vector::{Builder, Chunk, VECTOR_SIZE, Vector};
 
 use crate::operators::Buffered;
-use crate::operators::common::gather::{self, Gather, Gathering};
-use crate::operators::common::key::{Key, RowMap, RowSet, same};
-use crate::operators::common::rows;
-use brew_expr::BoundSchema;
+use crate::operators::common::reserved_vec;
 
 /// Runs the recursive term once using the current lease and fresh CTE readers.
 pub trait IterationDriver<'q>: std::fmt::Debug + Send + Sync {
@@ -65,7 +69,7 @@ pub(crate) struct Round<'q> {
     pub(crate) recurring: Option<u32>,
     pub(crate) once: bool,
     pub(crate) memory: brew_common::Memory,
-    pub(crate) cancel: brew_common::Cancel,
+    pub(crate) cancel: Cancel,
     pub(crate) driver: Box<dyn IterationDriver<'q> + 'q>,
 }
 
@@ -82,15 +86,7 @@ pub(crate) struct RecursiveCteSink<'a> {
     /// The types of the rows a round reads, which are the anchor's with `ALL` and aggregates, and
     /// the table's otherwise.
     working: Vec<LogicalType>,
-    /// How many rows the query reads, when a limit says so. The rounds stop once this many are
-    /// produced and the rest are dropped. Never set with a key.
-    wanted: Option<usize>,
-    /// The anchor's rows, as every instance gathered them.
-    anchor: Mutex<Vec<Vec<Value>>>,
-    /// What the anchor's rows are charged, given back once the finished chunks are charged instead.
-    charged: Mutex<Vec<Reservation>>,
-    /// What the finished chunks are charged, held for as long as they are readable.
-    held: Mutex<Reservation>,
+    anchor: Arc<UnionSink>,
     out: Buffered,
 }
 
@@ -106,239 +102,133 @@ impl<'a> RecursiveCteSink<'a> {
         wanted: Option<usize>,
     ) -> (Self, Buffered) {
         let out = Buffered::new();
-        let held = Mutex::new(round.memory.reservation());
-        let fixpoint = Self {
-            round,
-            schema,
-            all,
-            key,
-            folds,
-            working,
-            wanted,
-            anchor: Mutex::new(Vec::new()),
-            charged: Mutex::new(Vec::new()),
-            held,
-            out: out.clone(),
+        let anchor = if key.is_empty() {
+            Arc::new(UnionSink::new(&round.memory, all, wanted))
+        } else {
+            // Every input row contributes, even if its key is replaced later.
+            Arc::new(UnionSink::gather(round.memory.reservation()))
         };
+        let fixpoint = Self { round, schema, all, key, folds, working, anchor, out: out.clone() };
         (fixpoint, out)
     }
 
-    /// The rows one round makes, given the rows the round before passed on and every row produced
-    /// so far.
-    fn round(
-        &self,
-        working: &[Vec<Value>],
-        so_far: &[Vec<Value>],
-        lease: &Lease<'_>,
-    ) -> Result<Vec<Vec<Value>>> {
-        let mut charged = self.round.memory.reservation();
-        let table = Buffered::new();
-        table.fill(rows::chunks(&self.working, working, &mut charged)?)?;
-        let mut held = Vec::with_capacity(2);
-        held.push((self.round.cte, table));
-        if let Some(recurring) = self.round.recurring {
-            let snapshot = Buffered::new();
-            snapshot.fill(rows::chunks(&self.schema.types(), so_far, &mut charged)?)?;
-            held.push((recurring, snapshot));
+    /// Each reader opens its own cursor over the same frozen chunks.
+    fn snapshot(&self, types: &[LogicalType], rows: &[impl AsRef<[Value]>]) -> Result<Buffered> {
+        let mut held = self.round.memory.reservation();
+        let mut chunks = reserved_vec::with_capacity(rows.len().div_ceil(VECTOR_SIZE), &mut held)?;
+        for batch in rows.chunks(VECTOR_SIZE) {
+            self.round.cancel.check()?;
+            chunks.push(pack(types, batch, &mut held)?);
         }
-        let (gather, made) = Gather::new(&self.round.memory);
-        self.round.driver.run(held, Arc::new(gather), lease)?;
-        made.take()
+        let table = Buffered::new();
+        table.fill_charged(chunks, vec![held])?;
+        Ok(table)
+    }
+
+    fn bindings(&self, working: Buffered, so_far: &[Vec<Value>]) -> Result<Vec<(u32, Buffered)>> {
+        let mut bindings = vec![(self.round.cte, working)];
+        if let Some(recurring) = self.round.recurring {
+            bindings.push((recurring, self.snapshot(&self.schema.types(), so_far)?));
+        }
+        Ok(bindings)
     }
 }
 
 impl Sink for RecursiveCteSink<'_> {
-    type Local = Gathering;
+    type Local = ();
 
-    fn local(&self) -> Gathering {
-        gather::gathering(&self.round.memory)
-    }
+    fn local(&self) {}
 
-    /// Not yet, because the anchor's rows come out first and in the order they arrived.
     fn parallel(&self) -> bool {
         false
     }
 
-    fn sink(&self, chunk: &Chunk, local: &mut Gathering) -> Result<Progress> {
-        gather::take(chunk, local)?;
-        Ok(Progress::More)
+    fn sink(&self, chunk: &Chunk, (): &mut ()) -> Result<Progress> {
+        self.anchor.sink(chunk, &mut ())
     }
 
-    fn combine(&self, local: Gathering) -> Result<()> {
-        let (rows, charged) = gather::into_parts(local);
-        self.anchor.lock().map_err(poisoned)?.extend(rows);
-        self.charged.lock().map_err(poisoned)?.push(charged);
+    fn combine(&self, (): ()) -> Result<()> {
         Ok(())
+    }
+
+    fn abort(&self, _: &Error) {
+        drop(self.anchor.take(&self.round.memory));
     }
 
     fn finalize(&self, threads: &Lease<'_>) -> Result<()> {
-        let anchor = std::mem::take(&mut *self.anchor.lock().map_err(poisoned)?);
-        let out = if self.key.is_empty() {
-            self.listed(anchor, threads)?
+        let mut held = self.round.memory.reservation();
+        let rows = if self.key.is_empty() {
+            let result = self.listed(threads);
+            // Take the accumulated rows even on cancellation or a driver failure.
+            let rows = self.anchor.take(&self.round.memory)?;
+            result?;
+            rows
         } else {
-            self.keyed(anchor, threads)?
+            self.keyed(threads)?
         };
-        let mut held = self.held.lock().map_err(poisoned)?;
-        let chunks = rows::chunks(&self.schema.types(), &out, &mut held)?;
-        self.out.fill(chunks)?;
-        self.charged.lock().map_err(poisoned)?.clear();
-        Ok(())
+        let chunks = rows.finish(&self.schema.types(), &self.round.cancel, &mut held)?;
+        self.round.cancel.check()?;
+        self.out.fill_charged(chunks, vec![held])
     }
 }
 
 impl RecursiveCteSink<'_> {
-    /// Every row every round produced, in the order they came, without a key.
-    fn listed(&self, mut working: Vec<Vec<Value>>, threads: &Lease<'_>) -> Result<Vec<Vec<Value>>> {
-        let mut seen = RowSet::default();
-        if !self.all {
-            working.retain(|row| seen.insert(Key(row.clone())));
-        }
-        let mut out = working.clone();
-        let enough = |out: &Vec<Vec<Value>>| self.wanted.is_some_and(|wanted| out.len() >= wanted);
-        while !working.is_empty() && !enough(&out) {
+    /// The suffix added by the last round is the next working table. A round
+    /// that appends nothing (including duplicates only) reaches the fixpoint.
+    fn listed(&self, threads: &Lease<'_>) -> Result<()> {
+        let union = &self.anchor;
+        let mut start = 0;
+        loop {
             self.round.cancel.check()?;
-            let mut made = self.round(&working, &out, threads)?;
-            if !self.all {
-                made.retain(|row| seen.insert(Key(row.clone())));
-            }
-            out.extend(made.iter().cloned());
-            working = made;
-        }
-        if let Some(wanted) = self.wanted {
-            out.truncate(wanted);
-        }
-        Ok(out)
-    }
-
-    /// The last row each key was given, keys in the order they first came, with a key.
-    fn keyed(&self, anchor: Vec<Vec<Value>>, threads: &Lease<'_>) -> Result<Vec<Vec<Value>>> {
-        let mut table = Keyed::default();
-        let mut working = self.apply(&mut table, anchor)?;
-        if self.round.once {
-            let made = self.round(&working, &table.rows, threads)?;
-            self.apply(&mut table, made)?;
-            return Ok(table.rows);
-        }
-        while !working.is_empty() {
-            self.round.cancel.check()?;
-            let made = self.round(&working, &table.rows, threads)?;
-            working = self.apply(&mut table, made)?;
-        }
-        Ok(table.rows)
-    }
-
-    /// Puts what a round made into the table and answers what the next round reads.
-    fn apply(&self, table: &mut Keyed, made: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>> {
-        if !self.folds.is_empty() {
-            return self.fold(table, made);
-        }
-        if self.all {
-            for row in &made {
-                table.put(self.key_of(row), row.clone(), &self.key);
-            }
-            return Ok(made);
-        }
-        // What each key this round touched held before it, in the order the keys came.
-        let mut touched: Vec<(usize, Option<Vec<Value>>)> = Vec::new();
-        let mut first = vec![false; table.rows.len()];
-        for row in made {
-            let key = self.key_of(&row);
-            match table.at.get(&key) {
-                Some(&slot) => {
-                    if slot < first.len() && !first[slot] {
-                        first[slot] = true;
-                        touched.push((slot, Some(table.rows[slot].clone())));
-                    }
-                    replace(&mut table.rows[slot], row, &self.key);
+            let bindings = {
+                let rows = union.rows.lock().map_err(poisoned)?;
+                let end = rows.out.len();
+                if start == end || union.wanted.is_some_and(|limit| end >= limit) {
+                    return Ok(());
                 }
-                None => {
-                    touched.push((table.rows.len(), None));
-                    table.put(key, row, &self.key);
-                }
-            }
-        }
-        Ok(touched
-            .into_iter()
-            .filter(|(slot, before)| {
-                before.as_ref().is_none_or(|before| {
-                    !before.iter().zip(&table.rows[*slot]).all(|(was, now)| same(was, now))
-                })
-            })
-            .map(|(slot, _)| table.rows[slot].clone())
-            .collect())
-    }
-
-    /// [`Self::apply`] with aggregates, where every row made goes into its key's states and the
-    /// key's row takes what they answer once the round's rows are all in.
-    fn fold(&self, table: &mut Keyed, made: Vec<Vec<Value>>) -> Result<Vec<Vec<Value>>> {
-        let width = self.working.len();
-        let mut touched: Vec<(usize, Option<Vec<Value>>)> = Vec::new();
-        let mut first = vec![false; table.rows.len()];
-        for row in &made {
-            let key = self.key_of(row);
-            let slot = match table.at.get(&key) {
-                Some(&slot) => {
-                    if slot < first.len() && !first[slot] {
-                        first[slot] = true;
-                        touched.push((slot, Some(table.rows[slot].clone())));
-                    }
-                    slot
-                }
-                None => {
-                    let states = self
-                        .folds
-                        .iter()
-                        .map(|fold| Accumulator::new(&fold.name, &fold.returns))
-                        .collect::<Result<Vec<_>>>()?;
-                    let slot = table.rows.len();
-                    touched.push((slot, None));
-                    table.put(key, row[..width].to_vec(), &self.key);
-                    table.states.push(states);
-                    slot
-                }
+                let delta = self.snapshot(&self.working, &rows.out[start..])?;
+                let bindings = self.bindings(delta, &rows.out)?;
+                start = end;
+                bindings
             };
-            let mut at = width;
-            for (fold, state) in self.folds.iter().zip(&mut table.states[slot]) {
-                state.update(&row[at..at + fold.args])?;
-                at += fold.args;
-            }
-            let kept = &mut table.rows[slot];
-            for (column, value) in row[..width].iter().enumerate() {
-                let folded = self.folds.iter().any(|fold| fold.into == column);
-                if !folded && !self.key.contains(&column) {
-                    kept[column] = value.clone();
-                }
-            }
+            self.round.driver.run(bindings, union.clone(), threads)?;
         }
-        for &(slot, _) in &touched {
-            for (fold, state) in self.folds.iter().zip(&table.states[slot]) {
-                table.rows[slot][fold.into] = state.finish()?;
-            }
-        }
-        if self.all {
-            return Ok(made
-                .into_iter()
-                .map(|mut row| {
-                    row.truncate(width);
-                    row
-                })
-                .collect());
-        }
-        Ok(touched
-            .into_iter()
-            .filter(|(slot, before)| {
-                before.as_ref().is_none_or(|before| {
-                    !before.iter().zip(&table.rows[*slot]).all(|(was, now)| same(was, now))
-                })
-            })
-            .map(|(slot, _)| table.rows[slot].clone())
-            .collect())
     }
+}
 
-    /// The values of a row's key columns, as one key.
-    fn key_of(&self, row: &[Value]) -> Key {
-        Key(self.key.iter().map(|&at| row[at].clone()).collect())
+/// Build the columns directly from borrowed rows. The caller has already
+/// reserved the chunk headers. A flat builder moves its payload to the vector.
+fn pack(
+    types: &[LogicalType],
+    batch: &[impl AsRef<[Value]>],
+    held: &mut Reservation,
+) -> Result<Chunk> {
+    let mut columns = reserved_vec::with_capacity(types.len(), held)?;
+    for (at, ty) in types.iter().enumerate() {
+        let start = held.bytes();
+        let mut builder = Builder::new(ty.clone(), 0);
+        let mut nullable = false;
+        for row in batch {
+            let value = row.as_ref().get(at).unwrap_or(&Value::Null);
+            nullable |= value.is_null();
+            builder.push_reserved(value, held)?;
+        }
+        // Validity is built while the builder still holds its own null bits.
+        if nullable {
+            held.grow((batch.len().div_ceil(64) * size_of::<u64>()) as u64)?;
+        }
+        let column = builder.finish()?;
+        drop(builder);
+        let reserved = held.bytes() - start;
+        let payload = (column.footprint() - size_of::<Vector>()) as u64;
+        if reserved > payload {
+            held.shrink(reserved - payload);
+        } else if reserved < payload {
+            held.grow(payload - reserved)?;
+        }
+        columns.push(column);
     }
+    Chunk::with_rows(columns, batch.len())
 }
 
 /// An aggregate in `USING KEY`.
@@ -353,38 +243,6 @@ pub(crate) struct Fold {
     /// How many of the columns after the definition's it reads, which come after those every
     /// aggregate before it reads.
     pub(crate) args: usize,
-}
-
-/// The rows of a keyed recursion, one per key, and where each key's row is.
-#[derive(Default)]
-struct Keyed {
-    rows: Vec<Vec<Value>>,
-    at: RowMap<usize>,
-    /// Each row's aggregate states, in the order of the rows, empty without aggregates.
-    states: Vec<Vec<Accumulator>>,
-}
-
-impl Keyed {
-    /// Gives `key` the row, replacing the one it had or adding it after every other.
-    fn put(&mut self, key: Key, row: Vec<Value>, columns: &[usize]) {
-        match self.at.get(&key) {
-            Some(&slot) => replace(&mut self.rows[slot], row, columns),
-            None => {
-                self.at.insert(key, self.rows.len());
-                self.rows.push(row);
-            }
-        }
-    }
-}
-
-/// Replaces a key's row with a later one, keeping the key columns as they were first stored,
-/// because a key equal to the stored one can be written differently, as `-0.0` and `0.0` are.
-fn replace(kept: &mut [Value], row: Vec<Value>, columns: &[usize]) {
-    for (column, value) in row.into_iter().enumerate() {
-        if !columns.contains(&column) {
-            kept[column] = value;
-        }
-    }
 }
 
 fn poisoned<T>(_: T) -> Error {

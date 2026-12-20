@@ -77,7 +77,7 @@ pub use brew_expr::{
     FunctionExpr, GENERATED, InputExpr, LambdaExpr, LambdaParamExpr, Slice, SortKey, StrRef,
     ValueRef, WindowExpr, incorrect_generated,
 };
-pub use reducer::{Edge, Extreme, Key, Leaf, Reducer};
+pub use reducer::{Edge, Extreme, Key, Leaf, LeafSchedule, Reducer};
 pub use rid::{Carried, rids_of};
 pub use seams::seams_of;
 pub use shape::{ROOT, Shape};

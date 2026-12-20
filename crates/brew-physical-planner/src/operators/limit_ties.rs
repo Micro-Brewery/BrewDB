@@ -3,8 +3,7 @@ use super::limit::{edge, state::LimitStream};
 use crate::plan::{ordering::satisfies_ties, validation::single_input};
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Result};
-use brew_expr::{BoundSchema, ExpressionExecutor};
-use brew_expr::{ExprRef, Slice};
+use brew_expr::{BoundSchema, ExprAccess, ExprRef, ExpressionExecutor, Slice, SortKey};
 use brew_logical_planner::Bound;
 use std::sync::Arc;
 
@@ -27,6 +26,22 @@ pub struct LimitTies {
     pub provided: Properties,
 }
 
+impl LimitTies {
+    fn split_expressions(&self) -> Result<(&[ExprRef], &[ExprRef])> {
+        self.exprs
+            .split_at_checked(self.keys.len as usize)
+            .ok_or_else(|| Error::internal("missing limit tie expressions"))
+    }
+
+    pub(crate) fn effective_keys<'a>(
+        &'a self,
+        source: &'a dyn ExprAccess,
+    ) -> Result<impl ExactSizeIterator<Item = SortKey> + 'a> {
+        let (keys, _) = self.split_expressions()?;
+        super::common::order::sort_keys(source, self.keys, keys)
+    }
+}
+
 impl PhysicalOperator for LimitTies {
     fn execution_capabilities(&self) -> Result<crate::ExecutionCapabilities> {
         Ok(crate::ExecutionCapabilities::STREAM)
@@ -37,10 +52,7 @@ impl PhysicalOperator for LimitTies {
         ctx: &crate::PrepareContext<'_, '_>,
     ) -> Result<crate::OperatorStates<'q>> {
         let input = ctx.input(0)?;
-        let keys = self
-            .exprs
-            .get(..self.keys.len as usize)
-            .ok_or_else(|| Error::internal("missing limit tie expressions"))?;
+        let (keys, _) = self.split_expressions()?;
         let limit = LimitStream::new(
             edge(ctx.plan, self.count, input)?,
             edge(ctx.plan, self.offset, input)?,
@@ -83,9 +95,7 @@ impl PhysicalOperator for LimitTies {
         if child.output() != &self.output || self.provided != child.node.properties() {
             return Err(Error::internal("physical LimitTies schema disagrees with its input"));
         }
-        let Some((keys, bounds)) = self.exprs.split_at_checked(self.keys.len as usize) else {
-            return Err(Error::internal("missing limit tie expressions"));
-        };
+        let (keys, bounds) = self.split_expressions()?;
         if self.count == Bound::All {
             return Err(Error::internal("physical LimitTies requires a count"));
         }
@@ -101,20 +111,15 @@ impl PhysicalOperator for LimitTies {
         // A replacement can supply a new options slice as well as new roots.
         // Its arena expressions alone cannot establish that a key is unchanged.
         if original.iter().zip(keys).enumerate().any(|(i, (key, &root))| {
-            (root != key.expr || previous.is_some_and(|old| old.exprs.get(i) != Some(&root)))
-                && !source.is_column(root)
+            !source.is_column(root)
                 && !source.expression(root).is::<brew_expr::ConstantExpr>()
+                && (root != key.expr
+                    || previous.is_some_and(|old| old.exprs.get(i) != Some(&root))
+                    || source.bound_expr(root).is_volatile())
         }) {
             return Err(Error::not_implemented("computed LimitTies keys require replanning"));
         }
-        let required = super::common::order::sort_keys(source, self.keys, keys)?;
-        // A bound subquery can hide the sort. Keep the binder's guarantee
-        // only for the same input and requirement, including ordering options.
-        let unchanged = (keys.is_empty() || !context.inputs_changed(self.inputs()))
-            && original.iter().map(|key| key.expr).eq(keys.iter().copied())
-            && (context.original().is_none()
-                || previous.is_some_and(|old| source.sort_key_list(old.keys) == original));
-        if !satisfies_ties(context, self.input, required, unchanged)? {
+        if !satisfies_ties(context, self)? {
             return Err(Error::not_implemented(
                 "physical LimitTies keys require a matching sort or replanning",
             ));

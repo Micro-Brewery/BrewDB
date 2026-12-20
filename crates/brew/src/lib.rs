@@ -175,8 +175,8 @@ pub mod heap {
 /// any query that answers differently with the passes on is a pass that changed an answer. The
 /// corpus in `brewdb-testing` runs both ways and compares, and it needs the names to do it.
 ///
-/// DuckDB spells the same question `SELECT name FROM duckdb_optimizers()`, which is a table
-/// function brew does not have yet. When it arrives it reads this.
+/// `SELECT name FROM duckdb_optimizers()` lists the pinned DuckDB names in registration
+/// order. This API lists the local passes, including BrewDB-specific names.
 ///
 /// ```
 /// use brew::Database;

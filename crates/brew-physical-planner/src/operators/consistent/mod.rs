@@ -4,7 +4,7 @@ use super::join::sideways::Sideways;
 use crate::{OperatorContext, PhysicalOperator, PhysicalRole, Properties};
 use brew_common::{Error, Memory, Result};
 use brew_expr::{BoundSchema, ExprRef, Slice};
-use brew_logical_planner::{NodeRef, Plan};
+use brew_logical_planner::{LeafSchedule, NodeRef, Plan};
 use brew_pipeline::{GlobalSinkState, GlobalSourceState};
 use reduction::{ConsistentSink, ConsistentSource, Reduction};
 use std::sync::Arc;
@@ -113,6 +113,55 @@ pub struct ReductionPlan<'q> {
 }
 
 impl Consistent {
+    // Only the catalog scan/filter chains emitted by the optimizer can be
+    // placed in a single collector pipeline before binding storage.
+    pub(crate) fn plan_inputs(
+        &self,
+        plan: &Plan,
+        schedule: &[LeafSchedule],
+    ) -> Result<Option<Vec<crate::PhysicalPlan>>> {
+        let tree = plan.reducer(self.reducer);
+        if tree.extremes.len() != self.output.width() {
+            return Err(Error::internal("reducer output disagrees with extremes"));
+        }
+        let mut inputs = Vec::with_capacity(schedule.len());
+        for (leaf, stage) in tree.leaves.iter().zip(schedule) {
+            if stage.input as usize >= plan.node_count() {
+                return Err(Error::internal("missing reducer input"));
+            }
+            let input = crate::plan_physical(plan, stage.input)?;
+            if !input.operators().iter().all(|op| {
+                op.node
+                    .downcast_ref::<crate::TableScan>()
+                    .is_some_and(|scan| scan.catalog_source().is_some())
+                    || op.node.downcast_ref::<crate::Filter>().is_some()
+            }) {
+                return Ok(None);
+            }
+            if leaf.keys.iter().any(|key| key.column as usize >= input.root().output().width()) {
+                return Err(Error::internal("reducer key outside scan output"));
+            }
+            inputs.push(input);
+        }
+        for (extreme, output) in tree.extremes.iter().zip(self.output.fields()) {
+            let schema = inputs[extreme.leaf as usize].root().output();
+            let column = schema
+                .fields()
+                .get(extreme.column as usize)
+                .ok_or_else(|| Error::internal("reducer extreme outside scan output"))?;
+            if extreme.fetch.is_some() {
+                if column.name != brew_storage::format::FILE_ROW_NUMBER
+                    || column.ty != brew_common::LogicalType::BigInt
+                {
+                    return Err(Error::internal("reducer fetch requires a row number"));
+                }
+            } else if column.ty != output.ty {
+                return Err(Error::internal("reducer extreme has a different output type"));
+            }
+        }
+        Ok(Some(inputs))
+    }
+
     /// Build one independent reducer and wire the forward and backward passes.
     ///
     /// # Errors
@@ -124,45 +173,24 @@ impl Consistent {
         fetches: Vec<Option<(&'q dyn brew_storage::engine::TableStorage, usize)>>,
         counters: Arc<brew_common::metrics::Counters>,
     ) -> Result<ReductionPlan<'q>> {
+        let schedule = plan.reduction_schedule(self.reducer)?;
         let tree = plan.reducer(self.reducer);
-        if fetches.len() != tree.extremes.len() {
+        if fetches.len() != tree.extremes.len() || self.output.width() != tree.extremes.len() {
             return Err(Error::internal("missing bindings for reducer extremes"));
         }
-        let shared = Arc::new(Reduction::new(tree, self.output.types(), memory)?);
+        let shared = Arc::new(Reduction::new(tree, schedule, self.output.types(), memory)?);
         let mut inputs = Vec::with_capacity(tree.leaves.len());
         let mut filters = vec![Vec::new(); tree.leaves.len()];
-        let mut dependencies = vec![Vec::new(); tree.leaves.len()];
-        for (at, leaf) in tree.leaves.iter().enumerate() {
-            let position =
-                u32::try_from(at).map_err(|_| Error::internal("too many reducer leaves"))?;
-            let after = &mut dependencies[at];
-            after.extend(
-                tree.children(position)
-                    .filter(|&(child, _)| child < position)
-                    .map(|(child, _)| child as usize),
-            );
-            if let Some(edge) = leaf.parent.filter(|_| tree.trailing(position)) {
-                after.push(edge.leaf as usize);
-            }
-            after.sort_unstable();
-            after.dedup();
-            if after.iter().any(|&source| source >= at) {
-                return Err(Error::internal("forward dependency in reducer"));
-            }
-            let after = std::mem::take(after);
-            let mut feeds = Vec::new();
-            for (reader, column) in shared.readers(at) {
-                if reader <= at || reader >= tree.leaves.len() {
-                    return Err(Error::internal("invalid reducer reader"));
-                }
+        for (at, stage) in schedule.iter().enumerate() {
+            let mut feeds = Vec::with_capacity(stage.published.len());
+            for &(_, reader, column) in &stage.published {
                 let feed = Sideways::new();
                 filters[reader].push((column, Arc::clone(&feed)));
-                dependencies[reader].push(at);
                 feeds.push(feed);
             }
             inputs.push(ReductionInput {
-                logical: leaf.input,
-                after,
+                logical: stage.input,
+                after: stage.after.clone(),
                 filters: std::mem::take(&mut filters[at]),
                 sink: Arc::new(ConsistentSink::new(
                     Arc::clone(&shared),

@@ -65,7 +65,8 @@ Operands are values or constants. `ty` is the operand type. The result type is `
 | decimal scale | `dup.t ty a, k, !E` | `a * 10^k`, checked, `k` a constant ≤ 38 |
 | | `ddown ty a, k` | `a / 10^k` rounded half away from zero; `i64` lowered as a constant-divisor multiply, `i128` as an `rtcall` |
 | conversion | `sext zext trunc ty a -> ty2`, `sitof uitof`, `ftosi.t ty a -> ty2, !E`, `fext ftrunc`, `bitcast` | `ftosi.t` traps on NaN and out of range |
-| float | `fadd fsub fmul fdiv fneg fabs fmin.tot fmax.tot fsqrt` | IEEE round-to-nearest; `.tot` uses the total order below |
+| float | `fadd fsub fmul fdiv fmin.tot fmax.tot fsqrt` | IEEE round-to-nearest; `.tot` uses the total order below |
+| float sign | `fneg fabs` | At the operand width, `fneg` flips the sign bit and `fabs` clears it. Both preserve every other bit, including the NaN quiet bit and payload. |
 | compare | `icmp.{eq,ne,slt,sle,sgt,sge,ult,ule,ugt,uge} ty a, b -> i1` | |
 | | `fcmp.{eq,lt,le}.tot ty a, b -> i1` | DuckDB's total order, NaN equal to itself and above every number [background; doc 12 pins it] |
 | select | `select ty c, a, b` | branch-free choice; `c` is `i1` |

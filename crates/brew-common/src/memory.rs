@@ -363,6 +363,39 @@ impl Drop for Reservation {
     }
 }
 
+/// Allocate an empty vector and charge its capacity to the caller's reservation.
+/// Keep the charge until the vector is dropped. Heap allocations owned by its
+/// elements are separate.
+///
+/// # Errors
+///
+/// Budget or allocation failure leaves the reservation unchanged.
+pub fn reserved_vec<T>(capacity: usize, held: &mut Reservation) -> Result<Vec<T>> {
+    if capacity == 0 {
+        return Ok(Vec::new());
+    }
+    let requested = capacity
+        .checked_mul(size_of::<T>())
+        .filter(|&size| size <= isize::MAX as usize)
+        .ok_or_else(|| Error::out_of_memory("operator buffer too large"))?
+        as u64;
+    held.grow(requested)?;
+    let mut values = Vec::new();
+    if values.try_reserve_exact(capacity).is_err() {
+        held.shrink(requested);
+        return Err(Error::out_of_memory("could not allocate operator buffer"));
+    }
+    let extra = (values.capacity() * size_of::<T>()) as u64 - requested;
+    if extra != 0
+        && let Err(error) = held.grow(extra)
+    {
+        drop(values);
+        held.shrink(requested);
+        return Err(error);
+    }
+    Ok(values)
+}
+
 /// A size the way an error message says one.
 ///
 /// The shape DuckDB prints, which is one decimal place and the binary units, so that

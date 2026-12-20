@@ -472,9 +472,7 @@ impl Exchange {
             Shape::Alone(_) => nulls_of(keys[0].vector),
             Shape::Many(_) => None,
         };
-        if local.partitions.is_empty() {
-            local.partitions = Run::partitions(&local.memory, &mut local.scratch)?;
-        }
+        let pairs = Run::partitions(&mut local.partitions, &local.memory, &mut local.scratch)?;
         let mut repeat = Repeat::default();
         if !nulled {
             match group_nulls {
@@ -482,7 +480,7 @@ impl Exchange {
                     for (row, &user) in held_user.iter().enumerate() {
                         let group = reader.at(row);
                         if repeat.fresh(group, true, user) {
-                            scatter(&mut local.partitions, group, true, user)?;
+                            scatter(pairs, group, true, user)?;
                         }
                     }
                 }
@@ -491,7 +489,7 @@ impl Exchange {
                         let valid = !nulls.is_null_at(row);
                         let group = if valid { reader.at(row) } else { 0 };
                         if repeat.fresh(group, valid, user) {
-                            scatter(&mut local.partitions, group, valid, user)?;
+                            scatter(pairs, group, valid, user)?;
                         }
                     }
                 }
@@ -509,10 +507,10 @@ impl Exchange {
                 let valid = group_nulls.is_none_or(|nulls| !nulls.is_null_at(row));
                 let group = if valid { reader.at(row) } else { 0 };
                 if user.is_null_at(row) {
-                    let at = pairs::split_of(pairs::group_hash(group, valid), PARTITIONS);
+                    let at = pairs::group_partition(pairs::group_hash(group, valid));
                     local.null_arguments[at].record(group, valid)?;
                 } else if repeat.fresh(group, valid, held) {
-                    scatter(&mut local.partitions, group, valid, held)?;
+                    scatter(pairs, group, valid, held)?;
                 }
             }
         }
@@ -614,11 +612,12 @@ impl Exchange {
         // probe into a table of groups usually does not. That is what makes the second half of
         // [`pairs::finish_degree`] matter here, since a pass that is waiting on memory is the one a
         // thread past the machine's memory level parallelism does nothing for.
-        let degree = pairs::finish_degree(partitions.records(), PARTITIONS.min(threads.degree()));
+        let tasks = pairs::PairTasks::new(partitions, threads);
+        let degree = tasks.degree;
         // A single worker needs only one group split. Otherwise retain the
         // full spread of the pair pass so skewed groups can be counted in parallel.
-        let splits = if degree > 1 { pairs::used(partitions.records(), degree) } else { 1 };
-        let counted = pairs::deduplicate(partitions, threads, degree, splits, memory)?;
+        let splits = if degree > 1 { tasks.count } else { 1 };
+        let counted = tasks.deduplicate(threads, splits, memory)?;
         let pieces = counting_pieces(&sizes_of(&counted, splits), counted.len(), degree);
         let tallied = in_parallel(threads, pieces.len(), degree, "counted the groups of", |at| {
             let piece = &pieces[at];
@@ -719,7 +718,7 @@ struct Output {
 /// an index into them rather than a key, so the whole cost of growing is bounded by the group count
 /// and the group count is what was too small to be worth the big table in the first place.
 fn count_groups(
-    counted: &[Counted],
+    counted: &[Option<Counted>],
     piece: &Piece,
     null_arguments: &[NullArguments],
     shape: &Shape,
@@ -731,6 +730,7 @@ fn count_groups(
     let reserving = stage::Timing::start(Stage::Reserve);
     let input = parts
         .iter()
+        .flatten()
         .map(|part| part.splits[split].len() + part.tallied[split].len())
         .sum::<usize>();
     let input = input.saturating_add(null_arguments.iter().map(NullArguments::len).sum());
@@ -738,7 +738,8 @@ fn count_groups(
     reserving.stop(0);
 
     let timing = stage::Timing::start(Stage::Count);
-    for part in parts {
+    let mut nulls = 0_i64;
+    for part in parts.iter().flatten() {
         for pair in &part.splits[split] {
             table.add(*pair, 1)?;
         }
@@ -746,13 +747,13 @@ fn count_groups(
         for (pair, by) in &part.tallied[split] {
             table.add(*pair, i64::from(*by))?;
         }
-    }
-    // Every null group pair went to its split as a count. See [`Counted::nulls`].
-    if parts.first().is_some_and(|part| pairs::null_split(part.splits.len()) == split) {
-        let nulls = parts.iter().map(|part| i64::from(part.nulls)).sum::<i64>();
-        if nulls > 0 {
-            table.add_null(nulls)?;
+        // Preserve the NULL group even if the first task in this piece was empty.
+        if part.nulls > 0 && pairs::null_split(part.splits.len()) == split {
+            nulls += i64::from(part.nulls);
         }
+    }
+    if nulls > 0 {
+        table.add_null(nulls)?;
     }
     for run in null_arguments {
         for group in &run.groups {
@@ -966,9 +967,9 @@ struct Piece {
 }
 
 /// How many pairs each split was handed, which is what decides how the counting pass is cut up.
-fn sizes_of(counted: &[Counted], splits: usize) -> Vec<usize> {
+fn sizes_of(counted: &[Option<Counted>], splits: usize) -> Vec<usize> {
     let mut sizes = vec![0_usize; splits];
-    for part in counted {
+    for part in counted.iter().flatten() {
         for (split, held) in part.splits.iter().enumerate().take(splits) {
             sizes[split] += held.len() + part.tallied[split].len();
         }
@@ -1748,9 +1749,9 @@ mod tests {
         let mut run = Run::new(&input);
         run.push(Record { group: 1, user: 2 }, true).unwrap();
         let counted = distinct_pairs(vec![run], 1, &input).unwrap();
-        let empty = distinct_pairs(Vec::<Run>::new(), 1, &input).unwrap();
         let piece = super::Piece { split: 0, parts: 1..2 };
-        let part = count_groups(&[empty, counted], &piece, &[], &signed(), 1, &memory).unwrap();
+        let part =
+            count_groups(&[None, Some(counted)], &piece, &[], &signed(), 1, &memory).unwrap();
         // 64 buckets, four i32 keys and four i64 counts.
         assert_eq!(memory.peak(), 304);
         assert_eq!(memory.used(), 48);
@@ -2134,9 +2135,60 @@ mod tests {
         assert_eq!(memory.used(), payload + descriptors);
         memory.set_limit(None);
         let result = distinct_pairs(claimed, 1, &memory).unwrap();
-        assert_eq!(rows_of(&[result], 1, &signed()), [vec![Value::Integer(3), Value::BigInt(8)]]);
+        assert_eq!(
+            rows_of(&[Some(result)], 1, &signed()),
+            [vec![Value::Integer(3), Value::BigInt(8)]]
+        );
         assert_eq!(memory.used(), 0);
         assert_eq!(parent.used(), 173);
+    }
+
+    #[test]
+    fn wide_distinct_routes_both_payloads_by_composite_group() {
+        use super::{Key, WideExchange, WideLocal};
+        // INTEGER uses the high six bits of the unmodified 64-bit group
+        // hash. TINYINT has 257 codes including NULL, five per range.
+        let memory = Memory::unlimited();
+        for (kind, groups, owners) in [
+            (
+                LogicalType::Integer,
+                [
+                    Value::Null,
+                    Value::Integer(i32::MIN),
+                    Value::Integer(0),
+                    Value::Integer(7),
+                    Value::Integer(i32::MAX),
+                ],
+                [0, 13, 14, 43, 9],
+            ),
+            (
+                LogicalType::TinyInt,
+                [
+                    Value::Null,
+                    Value::TinyInt(i8::MIN),
+                    Value::TinyInt(-125),
+                    Value::TinyInt(-124),
+                    Value::TinyInt(i8::MAX),
+                ],
+                [0, 0, 0, 1, 51],
+            ),
+        ] {
+            let column = Vector::from_values(kind.clone(), &groups).unwrap();
+            let keys = [Key::new(&column, &kind)];
+            let slot = std::sync::OnceLock::new();
+            let mut local = WideLocal::new(&memory);
+            for users in
+                [Vector::sequence(0, 1, 5), Vector::constant(LogicalType::BigInt, Value::Null, 5)]
+            {
+                assert!(WideExchange::buffer(&slot, &keys, &users, 5, &mut local).unwrap());
+            }
+            for (row, owner) in owners.into_iter().enumerate() {
+                let run = &local.partitions[owner];
+                let index = owners[..row].iter().filter(|&&p| p == owner).count();
+                assert_eq!(run.pairs[index], (run.null_groups[index], row as i64));
+            }
+        }
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
@@ -2543,8 +2595,8 @@ mod tests {
             let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(right, splits, &memory).expect("a pair partition"),
+                Some(distinct_pairs(left, splits, &memory).expect("a pair partition")),
+                Some(distinct_pairs(right, splits, &memory).expect("a pair partition")),
             ];
             assert_eq!(
                 rows_of(&counted, splits, &signed()),
@@ -2581,8 +2633,10 @@ mod tests {
             let right = vec![second];
             let memory = Memory::unlimited();
             let counted = vec![
-                distinct_pairs(left, splits, &memory).expect("a pair partition"),
-                distinct_pairs(right, splits, &memory).expect("a pair partition"),
+                None,
+                Some(distinct_pairs(left, splits, &memory).expect("a pair partition")),
+                None,
+                Some(distinct_pairs(right, splits, &memory).expect("a pair partition")),
             ];
             let whole = rows_of(&counted, splits, &signed());
             assert_eq!(
@@ -2621,15 +2675,15 @@ mod tests {
 
     /// One partition finished and flattened into rows, sorted so the partition order does not show.
     fn finished(partition: Vec<Run>, shape: &Shape) -> Vec<Vec<Value>> {
-        let counted = vec![
+        let counted = vec![Some(
             distinct_pairs(partition, SPLITS, &Memory::unlimited()).expect("a pair partition"),
-        ];
+        )];
         rows_of(&counted, SPLITS, shape)
     }
 
     /// Every split merged and flattened into rows, sorted so the split order does not show.
     fn rows_of(
-        counted: &[crate::operators::aggregate::pairs::Counted],
+        counted: &[Option<super::Counted>],
         splits: usize,
         shape: &Shape,
     ) -> Vec<Vec<Value>> {
@@ -2638,7 +2692,7 @@ mod tests {
 
     /// The same, finishing on `degree` threads, which is what decides whether a split gets cut up.
     fn rows_at(
-        counted: &[crate::operators::aggregate::pairs::Counted],
+        counted: &[Option<super::Counted>],
         splits: usize,
         shape: &Shape,
         degree: usize,

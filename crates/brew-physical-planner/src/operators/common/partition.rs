@@ -1,6 +1,9 @@
 //! Workers publish complete sets of runs. Each run owns its payload, each
 //! partition owns its run descriptors and the directory owns the slots.
 //! Readers start after combine, so a failed reservation cannot wait for them.
+//! A directory checks the number of runs, not their distribution. The caller
+//! owns the key and routing rules, including whether adjacent slots can be
+//! consumed together without separating equal keys.
 
 use std::ops::Range;
 use std::sync::Mutex;
@@ -182,26 +185,51 @@ impl<T> SealedPartitions<T> {
             .get_mut(range)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Error::internal("partition index out of range"))?;
+        if let [slot] = slots {
+            return slot.take().ok_or_else(|| Error::internal("partition already taken"));
+        }
         let mut total = 0_usize;
         let mut first = 0;
+        let mut largest = 0;
+        let mut capacity = 0;
         for (i, slot) in slots.iter().enumerate() {
             let partition =
                 slot.as_ref().ok_or_else(|| Error::internal("partition already taken"))?;
             if total == 0 && !partition.runs.is_empty() {
                 first = i;
             }
+            if partition.runs.capacity() > capacity {
+                largest = i;
+                capacity = partition.runs.capacity();
+            }
             total = total
                 .checked_add(partition.runs.len())
                 .ok_or_else(|| Error::out_of_memory("too many partition runs"))?;
         }
+        // Reuse an exact fit. A larger buffer would retain extra capacity
+        // during the probe, so use it only if the usual growth fails.
+        let mut target = first;
         let destination = slots[first].as_mut().expect("checked partition");
-        if destination.runs.capacity() < total {
-            reserved_vec::set_capacity(&mut destination.runs, total, &mut destination.held)?;
+        if capacity == total {
+            target = largest;
+        } else if destination.runs.capacity() < total
+            && let Err(error) =
+                reserved_vec::set_capacity(&mut destination.runs, total, &mut destination.held)
+        {
+            if capacity < total || error.code() != brew_common::ErrorCode::OutOfMemory {
+                return Err(error);
+            }
+            target = largest;
         }
-        let mut result = slots[first].take().expect("checked partition");
-        for slot in slots {
+        let mut result = slots[target].take().expect("checked partition");
+        let original = result.runs.len();
+        for (i, slot) in slots.iter_mut().enumerate() {
             if let Some(mut partition) = slot.take() {
                 result.runs.append(&mut partition.runs);
+            } else if i != first {
+                // Earlier runs were appended after the target's runs.
+                // Restore their order before appending the suffix.
+                result.runs.rotate_left(original);
             }
         }
         Ok(result)
@@ -300,6 +328,36 @@ mod tests {
         assert_eq!(memory.used(), 8 * RUN);
         drop(claimed);
         assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn a_later_partition_can_hold_the_whole_range_without_a_new_reservation() {
+        for (rows, limited) in [(5, true), (5, false), (6, true), (6, false)] {
+            let memory = MemoryControl::new(None, None);
+            let partitions = PartitionedRuns::new(5, |&value| usize::from(value != 0), &memory);
+            for value in 1_u64..=rows {
+                let side = if value == 1 { 9 } else { 0 };
+                partitions.combine(vec![0, side, 0, value, side * 2]).unwrap();
+            }
+            let sealed = partitions.seal().unwrap();
+            let input = sealed.slots.lock().unwrap()[3].as_ref().unwrap().runs.as_ptr();
+            let before = memory.used();
+            memory.forget_peak();
+            memory.set_limit(limited.then_some(before));
+            let claimed = sealed.take_range(0..5).unwrap();
+            let reuse = limited || rows == 6;
+            assert_eq!(claimed.runs.as_ptr() == input, reuse);
+            let expected = std::iter::once(9).chain(1..=rows).chain([18]).collect::<Vec<_>>();
+            assert_eq!(claimed.runs, expected);
+            assert_eq!(memory.peak(), before + if reuse { 0 } else { 7 * RUN });
+            for index in 0..5 {
+                assert!(sealed.take(index).is_err());
+            }
+            drop(sealed);
+            assert_eq!(memory.used(), if reuse { 8 * RUN } else { 7 * RUN });
+            drop(claimed);
+            assert_eq!(memory.used(), 0);
+        }
     }
 
     #[test]
