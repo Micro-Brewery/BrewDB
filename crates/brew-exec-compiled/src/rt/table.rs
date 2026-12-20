@@ -21,7 +21,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::rt::text::{self, Heap};
-use brew_common::memory::reserved_vec;
 use brew_common::{Error, Memory, Reservation};
 
 /// One key column.
@@ -1161,7 +1160,7 @@ struct Spill {
     pairs: Vec<[u64; 2]>,
     /// A worker owns the capacity of its in-memory pairs through partitioning.
     held: Option<Reservation>,
-    /// A failed growth leaves the buffer full. Report it at the chunk boundary,
+    /// A failed growth stops further appends. Report it at the chunk boundary,
     /// including when generated code filled the buffer through a runtime call.
     error: Option<Error>,
     recent: Vec<[u64; 2]>,
@@ -1194,19 +1193,39 @@ impl Spill {
         if self.error.is_some() {
             return false;
         }
-        let old = self.pairs.capacity();
-        match reserved_vec(old.saturating_mul(2).max(4), held) {
-            Ok(mut next) => {
-                next.append(&mut self.pairs);
-                self.pairs = next;
-                held.shrink((old * size_of::<[u64; 2]>()) as u64);
-                true
-            }
+        match Self::grow_pairs(&mut self.pairs, held) {
+            Ok(()) => true,
             Err(error) => {
                 self.error = Some(error);
                 false
             }
         }
+    }
+
+    // Charge both capacities in case the allocator must move the pairs. Growing the
+    // existing vector also lets the allocator extend it without copying every pair.
+    fn grow_pairs(pairs: &mut Vec<[u64; 2]>, held: &mut Reservation) -> brew_common::Result<()> {
+        let next = pairs.capacity().saturating_mul(2).max(4);
+        let bytes = next
+            .checked_mul(size_of::<[u64; 2]>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| Error::out_of_memory("operator buffer too large"))?
+            as u64;
+        held.grow(bytes)?;
+        if pairs.try_reserve_exact(next - pairs.len()).is_err() {
+            held.shrink(bytes);
+            return Err(Error::out_of_memory("could not allocate operator buffer"));
+        }
+        let actual = (pairs.capacity() * size_of::<[u64; 2]>()) as u64;
+        if actual > bytes
+            && let Err(error) = held.grow(actual - bytes)
+        {
+            *pairs = Vec::new();
+            held.release();
+            return Err(error);
+        }
+        held.shrink(held.bytes() - actual);
+        Ok(())
     }
 
     fn add(&mut self, gid: u64, v: u64, hash: u64) {
@@ -2044,6 +2063,29 @@ mod tests {
     fn a_scalar_table_has_its_group_before_any_row() {
         let t = GroupTable::new(Layout { init: vec![0; 16], ..Layout::default() });
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn failed_pair_growth_keeps_the_first_error_and_the_existing_charge() {
+        let memory = Memory::with_limit(192);
+        let other = memory.reserve(1).unwrap();
+        let mut set = Distinct::new();
+        set.spill_with_budget(&memory);
+        for i in 0..4 {
+            set.add_int(0, i);
+        }
+        assert_eq!(memory.used(), 65);
+        set.add_int(0, 4);
+        let error = set.check_spill().unwrap_err();
+        assert_eq!(error.code(), brew_common::ErrorCode::OutOfMemory);
+        assert_eq!(set.held(), 4);
+        assert_eq!(memory.used(), 65);
+        drop(other);
+        set.add_int(0, 5);
+        assert_eq!(set.check_spill(), Err(error));
+        assert_eq!(set.held(), 4);
+        drop(set);
+        assert_eq!(memory.used(), 0);
     }
 
     #[test]
