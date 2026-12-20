@@ -81,6 +81,18 @@ SELECT nextval('projection_calls');
 statement ok
 SET engine = 'compiled';
 
+# Unary minus flips the sign of zero, abs clears it, and both propagate NULL.
+query TTTT
+SELECT signbit(-f), signbit(abs(f)), signbit(-d), signbit(abs(d))
+FROM (VALUES (1, '0'::FLOAT, '-0'::DOUBLE),
+             (2, '-0'::FLOAT, '0'::DOUBLE),
+             (3, NULL, NULL)) t(id, f, d)
+ORDER BY id;
+----
+true	false	false	false
+false	false	true	false
+NULL	NULL	NULL	NULL
+
 query I
 SELECT id FROM inputs WHERE try_cast(v AS INTEGER) > 10 AND v LIKE '1%' ORDER BY id;
 ----
@@ -103,3 +115,13 @@ SELECT id, CASE WHEN v LIKE '1%' THEN CAST(v AS INTEGER) ELSE 0 END FROM inputs 
 3	0
 4	12
 5	0
+
+# Filtering before LIMIT would also return (4, 4). The other scan
+# of inputs must retain its own range and LIKE predicate.
+query II
+SELECT a.id, b.id
+FROM (SELECT 'tag' || v AS label, id FROM inputs WHERE id >= 1 ORDER BY id LIMIT 2) a
+CROSS JOIN (SELECT id FROM inputs WHERE id >= 4 AND v LIKE '%12%') b
+WHERE a.label LIKE '%tag12%';
+----
+1	4

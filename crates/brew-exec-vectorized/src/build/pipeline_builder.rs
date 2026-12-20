@@ -3,8 +3,8 @@
 
 use super::*;
 use brew_physical_planner::{
-    Aggregate, ExecutionCapabilities, OperatorStates, PhysicalOperator, PhysicalOperatorVisitor,
-    PhysicalPlan, PrepareContext, TopN,
+    Aggregate, ExecutionCapabilities, OperatorStates, PhysicalNodeId, PhysicalOperator,
+    PhysicalOperatorVisitor, PhysicalPlan, PrepareContext, Project, TopN,
 };
 
 /// A grouped aggregate may evaluate whole columns before excluding dropped rows.
@@ -26,6 +26,43 @@ fn can_mark_input(plan: &Plan, physical: &PhysicalPlan, aggregate: &Aggregate) -
             .iter()
             .chain(calls)
             .any(|&root| brew_logical_planner::optimizer::volatile(plan, root)))
+}
+
+/// What the immediate consumer permits on a single physical input edge.
+#[derive(Default)]
+pub(super) struct InputOptions<'c, 'a> {
+    marking: bool,
+    /// The consumer runs this predicate itself. Only a direct scan may use its bounds.
+    pub(super) pruning: Option<ExprRef>,
+    /// Borrow the producer's channel until the chosen scan takes its own handle.
+    pub(super) cutoff: Option<&'c (PhysicalNodeId, Arc<Cutoff>)>,
+    /// The immediate join may place exact rows. Earlier joins can only restrict them.
+    pub(super) sideways: Option<Arc<Sideways<'a>>>,
+    pub(super) above: Vec<Arc<Sideways<'a>>>,
+}
+
+impl<'a> InputOptions<'_, 'a> {
+    /// Only Filter and Project pass both kinds of feedback. Static bounds
+    /// and marking always stop at their immediate input.
+    fn forward(&mut self) -> Self {
+        Self {
+            cutoff: self.cutoff,
+            sideways: self.sideways.take(),
+            above: std::mem::take(&mut self.above),
+            ..Self::default()
+        }
+    }
+
+    /// Only the physical driving port can inherit filters. Reserve the
+    /// immediate slot for the join's own filter.
+    fn through_join(&mut self, node: &dyn PhysicalOperator, driving: usize) -> Self {
+        let mut input = Self::default();
+        if sideways::through_physical(node) == Some(driving) {
+            input.above = std::mem::take(&mut self.above);
+            input.above.extend(self.sideways.take());
+        }
+        input
+    }
 }
 
 /// A terminal operator already owns its consumer. Only an open segment needs a root.
@@ -58,28 +95,27 @@ impl<'a> Building<'a, '_> {
         allow_terminal: bool,
         mode: RootMode<'_, 'a>,
         cutoff: Option<Arc<Cutoff>>,
+        handoffs: &[Handoff<'a>],
     ) -> Result<PreparedRoot<'a>> {
         match mode {
             RootMode::Insert(physical, state) => {
                 self.insert = Some(state);
-                self.prepare_plan(physical, allow_terminal)
+                self.prepare_plan(physical, allow_terminal, InputOptions::default())
             }
             RootMode::Planned(physical, statistics) => {
                 self.aggregate_statistics = statistics;
-                self.prepare_plan(physical, allow_terminal)
+                self.prepare_plan(physical, allow_terminal, InputOptions::default())
             }
-            RootMode::Execute => self.prepare_physical(reference, allow_terminal, cutoff),
+            RootMode::Execute => {
+                self.prepare_physical(reference, allow_terminal, cutoff, handoffs, None)
+            }
             RootMode::PruneFilter => {
                 let Some(logical::Filter { input, predicate }) =
                     self.plan.node(reference).downcast_ref::<logical::Filter>().copied()
                 else {
                     return Err(Error::internal("a pruned scan whose root is not a filter"));
                 };
-                self.pruning =
-                    brew_logical_planner::optimizer::bounds::of(self.plan, input, predicate);
-                self.needles =
-                    brew_logical_planner::optimizer::bounds::needles(self.plan, input, predicate);
-                self.prepare_physical(input, false, cutoff)
+                self.prepare_physical(input, false, cutoff, handoffs, Some(predicate))
             }
         }
     }
@@ -89,13 +125,24 @@ impl<'a> Building<'a, '_> {
         reference: NodeRef,
         allow_terminal: bool,
         cutoff: Option<Arc<Cutoff>>,
+        handoffs: &[Handoff<'a>],
+        pruning: Option<ExprRef>,
     ) -> Result<PreparedRoot<'a>> {
         let physical = brew_physical_planner::plan_physical(self.plan, reference)?;
         // A caller-owned TopCut is already armed. Its input is this plan's root.
-        if let Some(cutoff) = cutoff {
-            self.scan_cutoff = physical.cutoff_scan(physical.root_id())?.map(|scan| (scan, cutoff));
-        }
-        let segment = self.prepare_plan(&physical, allow_terminal)?;
+        let feedback = match cutoff {
+            Some(cutoff) => physical.cutoff_scan(physical.root_id())?.map(|scan| (scan, cutoff)),
+            None => None,
+        };
+        let mut handoffs = handoffs.iter().map(Handoff::filter);
+        let options = InputOptions {
+            pruning,
+            cutoff: feedback.as_ref(),
+            sideways: handoffs.next(),
+            above: handoffs.collect(),
+            ..Default::default()
+        };
+        let segment = self.prepare_plan(&physical, allow_terminal, options)?;
         #[cfg(test)]
         tests::record_prepared_plan(reference);
         Ok(segment)
@@ -105,6 +152,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         allow_terminal: bool,
+        options: InputOptions<'_, 'a>,
     ) -> Result<PreparedRoot<'a>> {
         // Admit the complete graph before a cursor opens or any expression runs.
         let (graph, joins) = physical.execution_topology_with_joins(self.plan, allow_terminal)?;
@@ -116,7 +164,7 @@ impl<'a> Building<'a, '_> {
                     .iter()
                     .any(|facts| facts.sibling_walk(self.plan, self.catalog, physical).is_some())
         });
-        self.bind_plan(physical, allow_terminal, graph, joins)
+        self.bind_plan(physical, allow_terminal, graph, joins, options)
     }
 
     fn bind_plan(
@@ -125,6 +173,7 @@ impl<'a> Building<'a, '_> {
         allow_terminal: bool,
         graph: Option<brew_physical_planner::plan::topology::ExecutionTopology>,
         dependencies: Vec<JoinDependencies>,
+        options: InputOptions<'_, 'a>,
     ) -> Result<PreparedRoot<'a>> {
         let root_idx = physical.operators().len() - 1;
         topology::check_origins(&self.shape, physical)?;
@@ -163,8 +212,12 @@ impl<'a> Building<'a, '_> {
         }
         let outer = std::mem::replace(&mut self.join_dependencies, dependencies);
         let segment = if terminal {
-            let PreparedExecution { below, role: state, counters, .. } =
-                self.prepare_execution(physical, root_idx, ExecutionCapabilities::SINK, false)?;
+            let PreparedExecution { below, role: state, counters, .. } = self.prepare_execution(
+                physical,
+                root_idx,
+                ExecutionCapabilities::SINK,
+                InputOptions::default(),
+            )?;
             let sink = state.sink.ok_or_else(|| Error::internal("missing terminal sink"))?;
             let below = below.ok_or_else(|| Error::internal("missing terminal input"))?;
             self.close(
@@ -177,45 +230,27 @@ impl<'a> Building<'a, '_> {
             )?;
             PreparedRoot::Terminal(physical.root().output().clone())
         } else {
-            PreparedRoot::Open(self.lower_physical_node(physical, root_idx)?)
+            PreparedRoot::Open(self.lower_input(physical, root_idx, options)?)
         };
         self.join_dependencies = outer;
-        self.pruning.clear();
-        self.needles.clear();
         Ok(segment)
     }
 
     fn lower_physical_node(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
-        self.lower_with_marking(physical, at, false)
+        self.lower_input(physical, at, InputOptions::default())
     }
 
-    /// Permission belongs to this single physical output edge. Recursive calls
-    /// start with settled input requirements, even for the same logical origin.
-    fn lower_with_marking(
+    /// Only filters and projections forward a cutoff. Marking and static bounds
+    /// apply to one edge, even when a child shares its parent's logical origin.
+    fn lower_input(
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        marking: bool,
+        options: InputOptions<'_, 'a>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
         let (id, pipeline) = self.position(physical, at)?;
-
-        // A runtime filter reaches a scan through a filter, projection, or table function and
-        // through nothing else; a join that passes a driving row through unchanged passes its
-        // inherited filters into `above`.
-        let is_scan_like =
-            operator.node.downcast_ref::<brew_physical_planner::TableScan>().is_some()
-                || operator.node.downcast_ref::<brew_physical_planner::Filter>().is_some()
-                || operator.node.downcast_ref::<brew_physical_planner::Project>().is_some();
-        if !is_scan_like {
-            let inherited = self.sideways.take();
-            if sideways::through_physical(operator.node.as_ref()).is_some() {
-                self.above.extend(inherited);
-            } else {
-                self.above.clear();
-            }
-        }
 
         struct LowerVisitor<'b, 'a, 's> {
             builder: &'b mut Building<'a, 's>,
@@ -224,13 +259,17 @@ impl<'a> Building<'a, '_> {
             reference: NodeRef,
             id: u32,
             pipeline: u32,
-            marking: bool,
+            options: InputOptions<'b, 'a>,
             out: Option<Result<Segment<'a>>>,
         }
 
         impl<'a> LowerVisitor<'_, 'a, '_> {
             fn lower_executable(&mut self) -> Result<Segment<'a>> {
-                self.builder.lower_executable_operator(self.physical, self.at, self.marking)
+                self.builder.lower_executable_operator(
+                    self.physical,
+                    self.at,
+                    std::mem::take(&mut self.options),
+                )
             }
         }
 
@@ -301,12 +340,7 @@ impl<'a> Building<'a, '_> {
                             done: Vec::new(),
                             reads: false,
                             drivers: Vec::new(),
-                            pruning: Vec::new(),
-                            needles: Vec::new(),
-                            sideways: None,
-                            above: Vec::new(),
                             armed: Vec::new(),
-                            scan_cutoff: None,
                             held: Vec::new(),
                         };
                         let below = child.lower_physical_node(self.physical, explain_op.input)?;
@@ -361,24 +395,15 @@ impl<'a> Building<'a, '_> {
                 self.out = Some((|| {
                     let operator = &self.physical.operators()[self.at];
                     let plan = self.builder.plan;
-                    let input_idx = filter_op.input;
-                    let input_logical = self.physical.operators()[input_idx].logical_output();
-                    let logical_predicate = plan
+                    let pruning = plan
                         .node(self.reference)
-                        .downcast_ref::<logical::Filter>()
-                        .map(|_| filter_op.predicate);
-                    if let Some(pred) = logical_predicate {
-                        self.builder.pruning =
-                            brew_logical_planner::optimizer::bounds::of(plan, input_logical, pred);
-                        self.builder.needles = brew_logical_planner::optimizer::bounds::needles(
-                            plan,
-                            input_logical,
-                            pred,
-                        );
-                    }
-                    let below = self.builder.lower_physical_node(self.physical, input_idx)?;
-                    self.builder.pruning.clear();
-                    self.builder.needles.clear();
+                        .is::<logical::Filter>()
+                        .then_some(filter_op.predicate);
+                    let below = self.builder.lower_input(
+                        self.physical,
+                        filter_op.input,
+                        InputOptions { pruning, ..self.options.forward() },
+                    )?;
                     let counters = self.builder.watch_doing(
                         self.reference,
                         None,
@@ -394,7 +419,7 @@ impl<'a> Building<'a, '_> {
                         inputs: &[&schema],
                         seams: self.builder.seams,
                         session: self.builder.session,
-                        marking: self.marking,
+                        marking: self.options.marking,
                     };
                     let role = operator.node.clone().create_state(&context)?;
                     let OperatorStates { stream: Some(stream), .. } = role else {
@@ -442,12 +467,20 @@ impl<'a> Building<'a, '_> {
             }
 
             fn visit_link_join(&mut self, link_op: &brew_physical_planner::LinkJoin) {
-                self.out =
-                    Some(self.builder.lower_physical_link_join(self.physical, self.at, link_op));
+                self.out = Some(self.builder.lower_physical_link_join(
+                    self.physical,
+                    self.at,
+                    link_op,
+                    self.options.through_join(link_op, link_op.inputs[0]),
+                ));
             }
 
             fn visit_join(&mut self, _: &brew_physical_planner::Join) {
-                self.out = Some(self.builder.lower_physical_join(self.physical, self.at));
+                self.out = Some(self.builder.lower_physical_join(
+                    self.physical,
+                    self.at,
+                    std::mem::take(&mut self.options),
+                ));
             }
 
             fn visit_cross_product(&mut self, _: &brew_physical_planner::CrossProduct) {
@@ -513,7 +546,7 @@ impl<'a> Building<'a, '_> {
                 self.out = Some(self.lower_executable());
             }
 
-            fn visit_project(&mut self, _: &brew_physical_planner::Project) {
+            fn visit_project(&mut self, _: &Project) {
                 self.out = Some(self.lower_executable());
             }
 
@@ -529,7 +562,7 @@ impl<'a> Building<'a, '_> {
             reference,
             id,
             pipeline,
-            marking,
+            options,
             out: None,
         };
         operator.node.accept(&mut visitor);
@@ -540,7 +573,7 @@ impl<'a> Building<'a, '_> {
         &mut self,
         physical: &PhysicalPlan,
         at: usize,
-        marking: bool,
+        options: InputOptions<'_, 'a>,
     ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let kind = match &self.topology {
@@ -550,7 +583,7 @@ impl<'a> Building<'a, '_> {
             _ => operator.node.execution_capabilities()?,
         };
         let PreparedExecution { below, role, counters, filling } =
-            self.prepare_execution(physical, at, kind, marking)?;
+            self.prepare_execution(physical, at, kind, options)?;
         let (_, pipeline) = self.position(physical, at)?;
         match (kind, role, below) {
             (ExecutionCapabilities::BREAKER, state, Some(below)) => {
@@ -628,7 +661,7 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         at: usize,
         kind: ExecutionCapabilities,
-        marking: bool,
+        mut options: InputOptions<'_, 'a>,
     ) -> Result<PreparedExecution<'a>> {
         let (occurrence, operator) =
             physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical operator"))?;
@@ -643,14 +676,18 @@ impl<'a> Building<'a, '_> {
                 };
                 // The target proves the route. Only the effective key proves
                 // the scan can use it, before we open the cursor.
-                self.scan_cutoff = target.and_then(|scan| {
+                let feedback = target.and_then(|scan| {
                     let cutoff = Cutoff::new();
                     cutoff::arm_physical(&cutoff, self.plan, physical, top)?;
                     Some((scan, cutoff))
                 });
-                let below = self.lower_physical_node(physical, *child);
-                let feedback = self.scan_cutoff.take().map(|(_, cutoff)| cutoff);
-                (Some(below?), feedback)
+                let input = InputOptions { cutoff: feedback.as_ref(), ..Default::default() };
+                let below = self.lower_input(physical, *child, input)?;
+                (Some(below), feedback.map(|(_, cutoff)| cutoff))
+            }
+            ([child], None) if operator.node.downcast_ref::<Project>().is_some() => {
+                let input = options.forward();
+                (Some(self.lower_input(physical, *child, input)?), None)
             }
             ([child], None) => (Some(self.lower_physical_node(physical, *child)?), None),
             _ => {
@@ -669,10 +706,17 @@ impl<'a> Building<'a, '_> {
             inputs: input.as_slice(),
             seams: self.seams,
             session: self.session,
-            marking,
+            marking: options.marking,
         };
-        let scan_state =
-            table_scan::try_prepare(self, operator, occurrence, at, &context, counters.clone())?;
+        let scan_state = table_scan::try_prepare(
+            self,
+            operator,
+            occurrence,
+            at,
+            &context,
+            counters.clone(),
+            options,
+        )?;
         let held = operator
             .node
             .downcast_ref::<brew_physical_planner::CteScan>()
@@ -706,6 +750,7 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         at: usize,
         link_op: &brew_physical_planner::LinkJoin,
+        input: InputOptions<'_, 'a>,
     ) -> Result<Segment<'a>> {
         let reference = physical.operators()[at].logical;
         let id = self.shape.operator(reference);
@@ -714,7 +759,7 @@ impl<'a> Building<'a, '_> {
         let child_logical = physical.operators()[link_op.inputs[0]].logical_output();
         let parent_logical = physical.operators()[link_op.inputs[1]].logical_output();
         let found = self.linked(child_logical, parent_logical, link_op)?;
-        let below = self.lower_physical_node(physical, link_op.inputs[0])?;
+        let below = self.lower_input(physical, link_op.inputs[0], input)?;
         let context = PrepareContext {
             plan,
             logical: reference,
@@ -831,7 +876,12 @@ impl<'a> Building<'a, '_> {
         self.connect_breaker(below, pipeline, state, schema, counters)
     }
 
-    fn lower_physical_join(&mut self, physical: &PhysicalPlan, at: usize) -> Result<Segment<'a>> {
+    fn lower_physical_join(
+        &mut self,
+        physical: &PhysicalPlan,
+        at: usize,
+        mut options: InputOptions<'_, 'a>,
+    ) -> Result<Segment<'a>> {
         let operator = &physical.operators()[at];
         let reference = operator.logical;
         let Some(join_op) = operator.node.downcast_ref::<brew_physical_planner::Join>() else {
@@ -847,13 +897,15 @@ impl<'a> Building<'a, '_> {
             && graph
             && let Some(found) = facts.sibling_walk(plan, self.catalog, physical)
         {
+            let mut input = options.through_join(join_op, left_idx);
             if let Some(inner_join) =
                 physical.operators()[left_idx].node.downcast_ref::<brew_physical_planner::Join>()
                 && let Some(first) =
                     self.join_dependencies[left_idx].sibling_walk(plan, self.catalog, physical)
                 && first.fuses_with(plan, &found)
             {
-                let below = self.lower_physical_node(physical, inner_join.inputs[0])?;
+                let input = input.through_join(inner_join, inner_join.inputs[0]);
+                let below = self.lower_input(physical, inner_join.inputs[0], input)?;
                 let operator =
                     Siblings::new(plan, first, &below.schema, self.seams, self.cancel.clone())?
                         .also(plan, found, &below.schema)?
@@ -862,7 +914,7 @@ impl<'a> Building<'a, '_> {
                 let counters = self.watch(reference, id, pipeline, "Siblings", None);
                 return Ok(below.then(Arc::new(Watched::new(operator, counters)), schema));
             }
-            let below = self.lower_physical_node(physical, left_idx)?;
+            let below = self.lower_input(physical, left_idx, input)?;
             let operator =
                 Siblings::new(plan, found, &below.schema, self.seams, self.cancel.clone())?
                     .in_session(self.session);
@@ -874,18 +926,18 @@ impl<'a> Building<'a, '_> {
         let (build_id, gathering, [held_idx, driving_idx]) =
             self.build_probe_inputs(physical, at)?;
         let parent = physical.operators()[held_idx].logical_output();
-        let above = std::mem::take(&mut self.above);
         let held = self.lower_physical_node(physical, held_idx)?;
-        self.above = above;
         let held_schema = held.schema.clone();
         let built = join_op.prepare_build(memory);
         let watched = self.watch(reference, build_id, gathering, "Gather", None);
         self.close(held, gathering, brew_pipeline::watch_sink(Arc::clone(&built.sink), watched))?;
-        self.sideways = Some(Arc::clone(&built.filter));
+        let mut input = options.through_join(join_op, driving_idx);
+        // Caller handoffs and reduction feeds are already bound. Only a
+        // pending join on this path can use the filters we return.
+        let inherited = input.above.last().is_some_and(|filter| filter.binding().is_none());
+        input.sideways = Some(Arc::clone(&built.filter));
         let from = self.armed.len();
-        let mut driving = self.lower_physical_node(physical, driving_idx)?;
-        self.sideways = None;
-        self.above.clear();
+        let mut driving = self.lower_input(physical, driving_idx, input)?;
         let inputs = if held_idx == left_idx {
             [&held_schema, &driving.schema]
         } else {
@@ -914,7 +966,12 @@ impl<'a> Building<'a, '_> {
             join_op.prepare_probe(&ctx, &self.resources(None), built, facts, filters, |name| {
                 self.watch(reference, id, pipeline, name, None)
             })?;
-        self.armed.push(filter);
+        if !inherited {
+            // This ends the driving path. Keep capacity for the next one.
+            self.armed.truncate(from);
+        } else if filter.binding().is_some() {
+            self.armed.push(filter);
+        }
         driving.after.push(gathering);
         self.connect_probe(at, driving, pipeline, state, schema, counters)
     }
@@ -924,8 +981,6 @@ impl<'a> Building<'a, '_> {
         physical: &PhysicalPlan,
         at: usize,
     ) -> Result<Segment<'a>> {
-        self.sideways = None;
-        self.above.clear();
         let (occurrence, operator) =
             physical.nodes().nth(at).ok_or_else(|| Error::internal("absent physical aggregate"))?;
         let reference = operator.logical;
@@ -964,7 +1019,8 @@ impl<'a> Building<'a, '_> {
             return aggregate_statistics::into_segment(stored, self, reference, agg_op);
         }
         let marking = can_mark_input(self.plan, physical, agg_op)?;
-        let below = self.lower_with_marking(physical, child_at, marking)?;
+        let below =
+            self.lower_input(physical, child_at, InputOptions { marking, ..Default::default() })?;
         let schema = agg_op.output.clone();
         let (_, pipeline) = self.position(physical, at)?;
         let counters = self.watch_physical(physical, at)?;
@@ -981,12 +1037,11 @@ impl<'a> Building<'a, '_> {
         } else {
             None
         };
-        let state = agg_op.prepare_bounded_with_counters(
+        let state = agg_op.prepare_bounded_for_query(
             &context,
-            self.memory,
+            &self.resources(Some(&counters)),
             bound,
             counted_input,
-            Some(&counters),
         )?;
         self.connect_breaker(below, pipeline, state, schema, counters)
     }
@@ -1046,11 +1101,6 @@ impl<'a> Building<'a, '_> {
         let memory = self.memory;
         let reference = physical.operators()[at].logical;
         let (id, pipeline) = self.position(physical, at)?;
-        // A reducer does not pass through rows of any one scan. In particular,
-        // a reused logical origin must not route outer filters into its leaves.
-        self.above.clear();
-        self.pruning.clear();
-        self.needles.clear();
         let tree = plan.reducer(cons_op.reducer);
         let fetches = tree
             .extremes
@@ -1086,6 +1136,7 @@ impl<'a> Building<'a, '_> {
             } else {
                 None
             };
+            let mut input = InputOptions::default();
             for (column, feed) in stage.filters {
                 if let Some(binding) = relation_column(plan, stage.logical, column) {
                     if reducing
@@ -1094,7 +1145,7 @@ impl<'a> Building<'a, '_> {
                         feed.exactly(exact);
                     }
                     feed.about(binding);
-                    self.above.push(feed);
+                    input.above.push(feed);
                 }
             }
             let (own, mut below) = if let Some(leaf) = planned {
@@ -1104,18 +1155,18 @@ impl<'a> Building<'a, '_> {
                     &mut self.join_dependencies,
                     leaf.input.join_dependencies(plan),
                 );
-                let below = self.lower_physical_node(&leaf.input, leaf.input.operators().len() - 1);
+                let below = self.lower_input(&leaf.input, leaf.input.operators().len() - 1, input);
                 self.join_dependencies = outer;
                 (leaf.pipeline, below?)
             } else {
                 let own = self.shape.pipeline(stage.logical);
                 let leaf = brew_physical_planner::plan_physical(plan, stage.logical)?;
-                let below = self.bind_plan(&leaf, false, None, leaf.join_dependencies(plan))?;
+                let below =
+                    self.bind_plan(&leaf, false, None, leaf.join_dependencies(plan), input)?;
                 (own, below.into_segment()?)
             };
             #[cfg(test)]
             tests::record_prepared_plan(stage.logical);
-            self.above.clear();
             below.after.extend(stage.after.iter().map(|&at| filled[at]));
             self.close(below, own, brew_pipeline::watch_sink(stage.sink, Arc::clone(&counters)))?;
             filled.push(own);
@@ -2442,15 +2493,10 @@ mod tests {
                 done: vec![],
                 reads: false,
                 drivers: vec![],
-                pruning: vec![],
-                needles: vec![],
-                sideways: None,
-                above: vec![],
                 armed: vec![],
-                scan_cutoff: None,
                 held: vec![],
             };
-            let segment = match building.prepare_plan(physical, true)? {
+            let segment = match building.prepare_plan(physical, true, InputOptions::default())? {
                 PreparedRoot::Terminal(schema) => {
                     let query = Query::new(building.done, building.drivers, None, schema)?;
                     assert_eq!(query.pipelines(), 1);
@@ -2628,6 +2674,115 @@ mod tests {
     }
 
     #[test]
+    fn caller_feedback_rejects_a_different_column_in_the_same_slot() -> Result<()> {
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(
+            name.clone(),
+            vec![Field::new("x", LogicalType::Integer), Field::new("y", LogicalType::Integer)],
+        )?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Integer(1), Value::Integer(9)]])?;
+        let plan = Plan::parse(concat!(
+            "TopN 1 offset 0 [#0.0::INTEGER ASC NULLS LAST]\n",
+            "  TableScan memory.main.t AS t #0 [x::INTEGER, y::INTEGER]"
+        ))?;
+        let cut = TopCut::of(&plan, plan.root()).unwrap();
+        cut.reached(&Value::Integer(2));
+        // A caller planning the input separately can reuse both the index and slot.
+        // Applying x's threshold or join keys to y would drop the winning row.
+        let input = Plan::parse("TableScan memory.main.t AS t #0 [y::INTEGER, x::INTEGER]")?;
+        let cancel = Cancel::new();
+        let session = Session::new();
+        let resolver = TestCatalog(&catalog);
+        let source = plan.node(plan.root()).inputs().next().unwrap();
+        let own = Handoff::for_scan(&plan, &resolver, &session, source, 0, false);
+        own.fill(&LogicalType::Integer, &[1])?;
+        let also = Handoff::for_scan(&plan, &resolver, &session, source, 1, true);
+        also.fill(&LogicalType::Integer, &[9])?;
+        for hands in [vec![], vec![own, also]] {
+            let (sink, reader) = root(BufferId(0), None);
+            let query = build_handed_into(
+                &input,
+                &resolver,
+                &cancel,
+                &Memory::unlimited(),
+                &Settings::new(),
+                &session,
+                Arc::new(sink),
+                false,
+                Some(&cut),
+                &hands,
+            )?;
+            query.run(&cancel, &brew_pipeline::Pool::default())?;
+            let chunks = reader.drain()?;
+            assert_eq!(chunks.iter().map(Chunk::len).sum::<usize>(), 1);
+            assert_eq!(chunks[0].value_at(0, 1), Value::Integer(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn join_feedback_stops_at_an_unknown_stream() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "Join SEMI on=[(#0.0::INTEGER = #1.0::INTEGER)::BOOLEAN] build=right\n",
+            "  Limit 1 offset 0\n",
+            "    TableScan memory.main.t AS t #0 [x::INTEGER]\n",
+            "  Values #1 [k::INTEGER] rows=[[2::INTEGER]]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        ops[1].node = Arc::new(TakeFirst {
+            input: 0,
+            output: ops[0].output().clone(),
+            provided: ops[0].node.properties(),
+            capabilities: Some(ExecutionCapabilities::STREAM),
+            finished: Arc::default(),
+        });
+        let physical = PhysicalPlan::new(ops, &plan)?;
+        let catalog = reduction_catalog()?;
+        for candidate in [&original, &physical] {
+            let (rows, doc) = run_measured(&plan, candidate, &TestCatalog(&catalog), 1)?;
+            // Filtering before TakeFirst would turn the first row (1) into 2.
+            assert!(rows.is_empty());
+            assert_eq!(doc.operators.iter().find(|op| op.kind == "Scan").unwrap().rows_out, 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_n_feedback_stops_at_an_unknown_stream() -> Result<()> {
+        let plan = Plan::parse(concat!(
+            "TopN 1 offset 0 [#0.0::INTEGER DESC NULLS LAST]\n",
+            "  Limit 1 offset 0\n",
+            "    TableScan memory.main.t AS t #0 [x::INTEGER]"
+        ))?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        ops[1].node = Arc::new(TakeFirst {
+            input: 0,
+            output: ops[0].output().clone(),
+            provided: ops[0].node.properties(),
+            capabilities: Some(ExecutionCapabilities::STREAM),
+            finished: Arc::default(),
+        });
+        let physical = PhysicalPlan::new(ops, &plan)?;
+        let catalog = reduction_catalog()?;
+        for candidate in [&original, &physical] {
+            let graph = candidate.execution_topology(false)?.unwrap();
+            assert_eq!(graph.stage(candidate.root_id())?.cutoff_scan, None);
+            let rows =
+                run_plan_twice(&plan, &TestCatalog(&catalog), candidate, true, |pipelines| {
+                    assert!(pipelines[0].source().ordered_morsels());
+                })?;
+            assert_eq!(rows, vec![vec![Value::Integer(1)]; 2]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn top_n_feedback_follows_the_port_even_for_the_same_scan_and_origin() -> Result<()> {
         let plan = Plan::parse(concat!(
             "Project #3 [#2.0::INTEGER AS x]\n",
@@ -2670,6 +2825,118 @@ mod tests {
             }
         })?;
         assert_eq!(rows, vec![vec![Value::Integer(7), Value::Null]; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_stops_at_a_projection_with_the_scans_origin() -> Result<()> {
+        use brew_physical_planner::{Project, TableScan};
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        catalog.create_table(name.clone(), vec![Field::new("s", LogicalType::Varchar)])?;
+        catalog
+            .table_mut(&name)?
+            .rows_mut()
+            .append_rows(&[vec![Value::Varchar("absent".into())], vec![Value::Null]])?;
+        for predicate in [
+            "(#0.0::VARCHAR = 'found'::VARCHAR)::BOOLEAN",
+            "\"~~\"(#0.0::VARCHAR, '%found%'::VARCHAR)::BOOLEAN",
+        ] {
+            let plan = Plan::parse(&format!(
+                "Filter {predicate}\n  Project #0 ['found'::VARCHAR AS s]\n    TableScan memory.main.t AS t #0 [s::VARCHAR]"
+            ))?;
+            let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+            // A rewrite may emit a projection at the scan's logical origin.
+            let project = &original.operators()[1];
+            let physical = original.rebuild(&plan, &mut |step| {
+                if step.original().node.downcast_ref::<TableScan>().is_some() {
+                    let scan = step.keep()?;
+                    step.push(project.node.as_ref(), &[scan])
+                } else if step.original().node.downcast_ref::<Project>().is_some() {
+                    Ok(step.inputs()[0])
+                } else {
+                    step.keep()
+                }
+            })?;
+            let (rows, doc) = run_measured(&plan, &physical, &TestCatalog(&catalog), 1)?;
+            assert_eq!(rows, vec![vec![Value::Varchar("found".into())]; 2], "{predicate}");
+            let scan = doc.operators.iter().find(|op| op.kind == "Scan").unwrap();
+            assert_eq!((scan.rows_out, scan.parts_pruned), (2, 0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_uses_bound_slots_after_a_scan_reorders_columns() -> Result<()> {
+        use brew_physical_planner::{ScanPredicate, TableScan};
+        let mut catalog = TestStore::new();
+        let name = QualifiedName::new("memory", "main", "t");
+        let fields =
+            vec![Field::new("a", LogicalType::Integer), Field::new("b", LogicalType::Integer)];
+        catalog.create_table(name.clone(), fields.clone())?;
+        catalog.table_mut(&name)?.rows_mut().append_rows(&[
+            vec![Value::Integer(1), Value::Integer(2)],
+            vec![Value::Null, Value::Integer(3)],
+        ])?;
+        let plan = Plan::parse(
+            "Filter (#0.0::INTEGER = 1::INTEGER)::BOOLEAN\n  TableScan memory.main.t AS t #0 [a::INTEGER, b::INTEGER]",
+        )?;
+        let original = brew_physical_planner::plan_physical(&plan, plan.root())?;
+        let mut ops = original.operators().to_vec();
+        let mut scan = ops[0].node.downcast_ref::<TableScan>().unwrap().clone();
+        scan.output = BoundSchema::new(
+            fields.into_iter().rev().collect(),
+            vec![ColumnBinding::new(0, 1), ColumnBinding::new(0, 0)],
+        )?;
+        // Rebuilding an existing scan must invalidate old proofs even when
+        // the predicate expression itself stays the same.
+        let rebuilt = original.rebuild(&plan, &mut |step| step.push(&scan, &[]))?;
+        scan.predicate = ScanPredicate::bind(&plan, plan.root(), &scan.output)?;
+        ops[0].node = Arc::new(scan);
+        let physical = PhysicalPlan::new(ops, &plan)?;
+        for candidate in [&rebuilt, &physical] {
+            let (rows, _) = run_measured(&plan, candidate, &TestCatalog(&catalog), 1)?;
+            assert_eq!(rows, [vec![Value::Integer(2), Value::Integer(1)]]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pruning_only_leaves_exact_evaluation_to_the_sink() -> Result<()> {
+        let catalog = reduction_catalog()?;
+        let scan = "TableScan memory.main.t AS t #0 [x::INTEGER]";
+        for (predicate, input, expected) in [
+            ("< 0", scan.to_owned(), vec![]),
+            ("> 1", scan.to_owned(), vec![1, 2, 3]),
+            ("< 0", format!("Limit 1 offset 0\n    {scan}"), vec![1]),
+            (
+                "< 0",
+                format!("Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n    {scan}"),
+                vec![2, 3],
+            ),
+        ] {
+            let plan = Plan::parse(&format!(
+                "Filter (#0.0::INTEGER {predicate}::INTEGER)::BOOLEAN\n  {input}"
+            ))?;
+            let (sink, reader) = root(BufferId(0), None);
+            let cancel = Cancel::new();
+            let query = build_pruned_into(
+                &plan,
+                &TestCatalog(&catalog),
+                &cancel,
+                &Memory::unlimited(),
+                &Settings::new(),
+                &Session::new(),
+                Arc::new(sink),
+            )?;
+            query.run(&cancel, &brew_pipeline::Pool::default())?;
+            let chunks = reader.drain()?;
+            let rows: Vec<_> = chunks
+                .iter()
+                .flat_map(|chunk| (0..chunk.len()).map(|row| chunk.value_at(row, 0)))
+                .collect();
+            assert_eq!(rows, expected.into_iter().map(Value::Integer).collect::<Vec<_>>());
+        }
         Ok(())
     }
 

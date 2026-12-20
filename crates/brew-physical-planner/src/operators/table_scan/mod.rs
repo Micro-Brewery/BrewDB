@@ -375,8 +375,10 @@ impl PhysicalOperator for TableScan {
         match (&mut scan.predicate, roots) {
             (None, []) => {}
             (Some(predicate), [expr]) => {
-                if *expr != predicate.predicate {
-                    // Bounds, LIKE needles and complete-predicate proofs refer to the old root.
+                if *expr != predicate.predicate
+                    || context.expressions.validate(roots, &scan.output, &predicate.inputs).is_err()
+                {
+                    // Bounds and proofs refer to both the old root and its input slots.
                     if let TableScanSource::Catalog { request: Some(request), .. } =
                         &mut scan.source
                     {
@@ -384,8 +386,8 @@ impl PhysicalOperator for TableScan {
                     }
                     predicate.bounds = Default::default();
                     predicate.predicate = *expr;
+                    predicate.inputs = context.expressions.bind(roots, &scan.output)?;
                 }
-                predicate.inputs = context.expressions.bind(roots, &scan.output)?;
             }
             _ => return Err(Error::internal("physical scan predicate rewrite changed its arity")),
         }

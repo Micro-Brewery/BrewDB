@@ -35,10 +35,10 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{Error, LogicalType, Result, Value};
+use brew_common::{Error, LogicalType, Result};
 use brew_pipeline::GlobalSourceState;
 use brew_pipeline::{Morsel, Progress};
-use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector};
+use brew_vector::{Assembly, Chunk, Data, StringColumn, VECTOR_SIZE, Vector, concat};
 
 use crate::operators::sort::runs::{Reader, Runs};
 
@@ -432,12 +432,26 @@ impl Merge {
 
 /// The pieces written out as one chunk, each column laid once.
 ///
-/// The same [`Assembly`] the sort itself finishes with, and for the same reason: an interleave of
-/// several pieces into one column is a typed copy per physical layout rather than a value a field.
-/// The positions are consecutive here, because the pieces are already in the order they go in.
+/// The winning slices already cover the output in order. Concatenation sizes each flat
+/// column once. Growing it slice by slice can leave almost twice the payload charged to the
+/// result, depending on where the runs split. Keep assembly for forms such as constant nulls.
 fn laid(types: &[LogicalType], pieces: &[Chunk], rows: usize) -> Result<Chunk> {
     let mut columns = Vec::with_capacity(types.len());
+    let mut slices = Vec::new();
     for (position, ty) in types.iter().enumerate() {
+        // A lone slice can be the tail of a larger block. Concatenating it would keep
+        // the whole page alive in the result. Assembly copies just the selected rows.
+        if pieces.len() > 1 {
+            slices.clear();
+            slices.reserve(pieces.len());
+            for piece in pieces {
+                slices.push(piece.column(position)?);
+            }
+            if let Some(column) = concat(ty, &slices)? {
+                columns.push(column);
+                continue;
+            }
+        }
         let mut assembly = Assembly::new(ty.clone(), rows)?;
         let mut at = 0u32;
         for piece in pieces {
@@ -457,26 +471,21 @@ struct Head {
     file: Reader,
     /// The payload of the chunk being read, with the ordering column taken off.
     chunk: Chunk,
-    /// The ordering column of that chunk, which is what the merge compares.
-    order: Vector,
+    /// The ordering column of the current block, absent once the run is spent.
+    order: Option<Vector>,
     at: usize,
 }
 
 impl Head {
     /// A run with its first chunk read.
     fn opening(file: Reader) -> Result<Self> {
-        let empty = Vector::constant(LogicalType::Blob, Value::Null, 0);
-        let mut head = Self { file, chunk: Chunk::empty(&[]), order: empty, at: 0 };
+        let mut head = Self { file, chunk: Chunk::empty(&[]), order: None, at: 0 };
         head.refill()?;
         Ok(head)
     }
 
-    /// The ordering column may still hold the last block after the payload is spent.
     fn order_at(&self, at: usize) -> Option<&[u8]> {
-        if at >= self.chunk.len() {
-            return None;
-        }
-        self.order.bytes_at(at)
+        self.order.as_ref()?.bytes_at(at)
     }
 
     /// `len` rows of the payload starting at `from`, sharing the pages rather than copying them.
@@ -490,10 +499,13 @@ impl Head {
 
     /// Reads the next chunk of this run, leaving it spent when there is none.
     fn refill(&mut self) -> Result<()> {
+        // Winning slices own their payload. Release the block and its ordering bytes
+        // before decoding another, even if other runs keep the merge alive.
+        self.order = None;
+        self.chunk = Chunk::empty(&[]);
+        self.at = 0;
         loop {
             let Some(chunk) = self.file.next_chunk()? else {
-                self.chunk = Chunk::empty(&[]);
-                self.at = 0;
                 return Ok(());
             };
             if chunk.is_empty() {
@@ -504,9 +516,8 @@ impl Head {
             let Some(order) = columns.pop() else {
                 return Err(Error::internal("a sorted run with no ordering column in it"));
             };
-            self.order = order;
             self.chunk = Chunk::with_rows(columns, rows)?;
-            self.at = 0;
+            self.order = Some(order);
             return Ok(());
         }
     }
@@ -673,6 +684,65 @@ mod tests {
         drained(&sorted).concat()
     }
 
+    #[test]
+    fn a_spent_run_releases_its_order_while_the_merge_continues() {
+        let open = |mut file: Runs| {
+            file.finish().unwrap();
+            super::Head::opening(std::sync::Arc::new(file).reader(0..1).unwrap()).unwrap()
+        };
+        let mut merge = super::Merge {
+            heads: vec![open(run(0, &[1])), open(run(1, &vec![2; VECTOR_SIZE]))],
+            types: vec![LogicalType::BigInt],
+        };
+        let first = merge.next().unwrap().unwrap();
+        assert_eq!(first.value_at(0, 0), Value::BigInt(1));
+        assert!(merge.heads[0].order.is_none());
+        assert!(merge.heads[0].chunk.is_empty());
+        assert!(merge.heads[1].order.is_some());
+        let tail = merge.next().unwrap().unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail.value_at(0, 0), Value::BigInt(2));
+        assert!(merge.spent());
+    }
+
+    #[test]
+    fn uneven_runs_fit_the_same_result_budget_as_one_full_block() {
+        use brew_common::Memory;
+        use brew_pipeline::MaterializedResult;
+
+        let keys: Vec<i64> = (0..VECTOR_SIZE as i64).collect();
+        let split = VECTOR_SIZE * 3 / 4;
+        let mut second = keys[split..].to_vec();
+        second.extend([VECTOR_SIZE as i64; 10]);
+        let files = vec![run(0, &keys[..split]), run(1, &second)];
+        let sorted = SortSource::new();
+        let files = files.into_iter().map(|file| Run { file, stretches: None }).collect();
+        sorted.merge(files, vec![LogicalType::BigInt]).unwrap();
+        let mut chunk = Chunk::empty(&[]);
+        let mut morsel = sorted.morsel().unwrap();
+        sorted.read(&mut morsel, &mut chunk).unwrap();
+        assert_eq!(chunk.len(), keys.len());
+        for (row, &key) in keys.iter().enumerate() {
+            assert_eq!(chunk.value_at(row, 0), Value::BigInt(key));
+        }
+
+        let full = Vector::flat(LogicalType::BigInt, Data::Int64(keys.into())).unwrap();
+        let bytes = Chunk::new(vec![full]).unwrap().footprint() as u64;
+        let memory = Memory::with_limit(bytes);
+        let mut result =
+            MaterializedResult::new(vec!["k".into()], vec![LogicalType::BigInt], &memory);
+        result.append_flat(chunk).unwrap();
+        assert_eq!(memory.used(), bytes);
+        drop(result);
+        assert_eq!(memory.used(), 0);
+
+        // Only the last ten rows of the second block belong to the next chunk.
+        let mut tail = Chunk::empty(&[]);
+        sorted.read(&mut morsel, &mut tail).unwrap();
+        assert_eq!(tail.len(), 10);
+        assert_eq!(tail.footprint(), bytes as usize - (VECTOR_SIZE - 10) * size_of::<i64>());
+    }
+
     /// Runs that list their stretches merge as pieces, each piece a run of whole keys, and the
     /// pieces in the order they are handed out are the whole answer in order.
     #[test]
@@ -747,8 +817,9 @@ mod tests {
     }
 
     #[test]
-    fn runs_with_nothing_in_them_merge_to_nothing() {
+    fn empty_runs_contribute_no_rows() {
         assert!(merged(vec![run(0, &[]), run(1, &[])]).is_empty());
+        assert_eq!(merged(vec![run(0, &[]), run(1, &[1, 2])]), [1, 2]);
     }
 
     /// Negative keys sort below positive ones, which is the flipped sign bit doing its job and is
