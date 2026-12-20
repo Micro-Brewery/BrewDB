@@ -61,12 +61,11 @@
 //! and none of them is worth an encoding of its own on a file that lives for one query, so
 //! flattening on the way out keeps this to one payload per layout.
 
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::operators::common::spill_file;
+use crate::operators::common::spill_file::{self, SpillFile};
 use brew_common::{Error, LogicalType, Result, Value, metrics::Counters};
 use brew_vector::{Buffer, Chunk, Data, StringColumn, VECTOR_SIZE, Validity, Vector};
 
@@ -91,8 +90,8 @@ const VARLEN: u8 = 1;
 #[derive(Debug)]
 pub(crate) struct Runs {
     types: Vec<LogicalType>,
-    writer: Option<BufWriter<spill_file::Writer>>,
-    reader: Option<File>,
+    writer: Option<BufWriter<SpillFile>>,
+    reader: Option<SpillFile>,
     /// Whether [`Runs::begin`] has said how many rows are coming.
     begun: bool,
     rows: usize,
@@ -330,7 +329,7 @@ impl Runs {
         if self.read >= self.blocks {
             return Ok(None);
         }
-        let chunk = self.read_block(self.read, &mut Vec::new())?;
+        let chunk = self.read_block(self.read)?;
         self.read += 1;
         Ok(Some(chunk))
     }
@@ -350,7 +349,6 @@ impl Runs {
         writer.flush().map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
         let file = writer
             .into_inner()
-            .map(spill_file::Writer::into_inner)
             .map_err(|e| Error::io(format!("could not finish a run file: {e}")))?;
         if self.blocks > 0 && self.column != self.types.len() {
             return Err(Error::internal(format!(
@@ -392,9 +390,15 @@ impl Runs {
     }
 
     /// Reads block `block` of every column without moving a shared cursor.
-    fn read_block(&self, block: usize, bytes: &mut Vec<u8>) -> Result<Chunk> {
+    fn read_block(&self, block: usize) -> Result<Chunk> {
         let file = self.reader.as_ref().ok_or_else(|| Error::internal("an unfinished run file"))?;
         let (_, rows) = self.cut(block)?;
+        // Each decoded column owns its data. Size the scratch buffer once for this block,
+        // then overwrite just the prefix each column occupies. A wide block leaves no
+        // allocation behind in the reader while other runs win the merge.
+        let widest =
+            self.spans.iter().filter_map(|spans| spans.get(block)).max().copied().unwrap_or(0);
+        let mut buffer = vec![0; usize::try_from(widest).unwrap_or(usize::MAX)];
         let mut columns = Vec::with_capacity(self.types.len());
         for (position, ty) in self.types.iter().enumerate() {
             let (Some(span), Some(offset)) = (
@@ -403,9 +407,8 @@ impl Runs {
             ) else {
                 return Err(Error::internal("a run file was read before it was written"));
             };
-            bytes.clear();
-            bytes.resize(usize::try_from(*span).unwrap_or(usize::MAX), 0);
-            read_exact_at(file, bytes, *offset)
+            let bytes = &mut buffer[..usize::try_from(*span).unwrap_or(usize::MAX)];
+            file.read_exact_at(bytes, *offset)
                 .map_err(|e| Error::io(format!("could not read a run file: {e}")))?;
             let mut src: &[u8] = bytes;
             let validity = take_validity(&mut src, rows)?;
@@ -414,28 +417,6 @@ impl Runs {
         }
         Chunk::with_rows(columns, rows)
     }
-}
-
-#[cfg(unix)]
-fn read_exact_at(file: &File, bytes: &mut [u8], offset: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(bytes, offset)
-}
-
-// As in brew-storage-cask, every read specifies the offset. No reader uses
-// the file position left behind by seek_read.
-#[cfg(windows)]
-fn read_exact_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !bytes.is_empty() {
-        let n = file.seek_read(bytes, offset)?;
-        if n == 0 {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        offset += n as u64;
-        bytes = &mut bytes[n..];
-    }
-    Ok(())
 }
 
 /// Some of the blocks of a finished run, read in order.
@@ -456,7 +437,7 @@ impl Reader {
         if self.next >= self.end {
             return Ok(None);
         }
-        let chunk = self.runs.read_block(self.next, &mut Vec::new())?;
+        let chunk = self.runs.read_block(self.next)?;
         self.next += 1;
         Ok(Some(chunk))
     }
@@ -695,7 +676,7 @@ fn fill(src: &mut &[u8], into: &mut [u8]) -> Result<()> {
 
 /// A writer that counts what has gone through it.
 struct Sink<'a> {
-    writer: &'a mut BufWriter<spill_file::Writer>,
+    writer: &'a mut BufWriter<SpillFile>,
     written: u64,
 }
 
@@ -935,7 +916,7 @@ mod tests {
     fn a_failed_flush_never_publishes_a_run() {
         super::spill_file::tests::with_read_only_file("sort-flush", |file| {
             let mut runs = Runs::new("flush-error", vec![LogicalType::Integer], None).unwrap();
-            runs.writer = Some(std::io::BufWriter::new(super::spill_file::Writer::new(file, None)));
+            runs.writer = Some(std::io::BufWriter::new(super::SpillFile::new(file, None)));
             runs.begin(1).unwrap();
             runs.column(&ints(&[42])).unwrap();
             let error = runs.finish().unwrap_err();
@@ -972,24 +953,61 @@ mod tests {
         let weak = std::sync::Arc::downgrade(&runs);
         let mut first = runs.reader(0..2).unwrap();
         let mut last = runs.reader(2..4).unwrap();
+        let mut again = runs.reader(2..3).unwrap();
         drop(runs);
+        assert_eq!(counters.bytes_read_back(), 0);
         assert_eq!(last.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(3));
+        // Each single integer block has one validity byte and one layout byte.
+        assert_eq!(counters.bytes_read_back(), 6);
+        assert_eq!(again.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(3));
+        assert!(again.next_chunk().unwrap().is_none());
+        assert_eq!(counters.bytes_read_back(), 12);
+        drop(again);
         assert_eq!(first.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(1));
         drop(first);
+        assert_eq!(counters.bytes_read_back(), 18);
         assert_eq!(last.next_chunk().unwrap().unwrap().value_at(0, 0), Value::Integer(4));
         drop(last);
         assert!(weak.upgrade().is_none());
+        assert_eq!(counters.bytes_read_back(), 24);
         assert_eq!(counters.snapshot().bytes_spilled, bytes);
     }
 
     #[test]
+    fn a_wide_column_does_not_extend_reads_of_a_narrow_column_or_the_next_block() {
+        let counters = std::sync::Arc::new(brew_common::metrics::Counters::new(0, 0, "Sort"));
+        let types = vec![LogicalType::Varchar, LogicalType::Integer];
+        let mut runs = Runs::new("wide", types, Some(counters.clone())).unwrap();
+        let wide = "x".repeat(1 << 20);
+        runs.begin_at(2, &[1]).unwrap();
+        runs.column(&text(&[&wide, "y"])).unwrap();
+        runs.column(&ints(&[1, 2])).unwrap();
+        runs.finish().unwrap();
+        let mut reader = std::sync::Arc::new(runs).reader(0..2).unwrap();
+        let first = reader.next_chunk().unwrap().unwrap();
+        // Two column headers, one string length and one integer add twelve bytes per block.
+        assert_eq!(counters.bytes_read_back(), wide.len() as u64 + 12);
+        let last = reader.next_chunk().unwrap().unwrap();
+        assert_eq!(counters.bytes_read_back(), counters.snapshot().bytes_spilled);
+        assert_eq!(rows_in(&first), [[Value::Varchar(wide), Value::Integer(1)]]);
+        assert_eq!(rows_in(&last), [[Value::Varchar("y".into()), Value::Integer(2)]]);
+    }
+
+    #[test]
     fn a_short_run_does_not_advance_the_reader() {
-        let mut runs = wrote("short", &[ints(&[42])]);
+        let counters = std::sync::Arc::new(brew_common::metrics::Counters::new(0, 0, "Sort"));
+        let mut runs =
+            Runs::new("short", vec![LogicalType::Integer], Some(counters.clone())).unwrap();
+        runs.begin(1).unwrap();
+        runs.column(&ints(&[42])).unwrap();
         runs.finish().unwrap();
         runs.reader.as_ref().unwrap().set_len(1).unwrap();
         let mut reader = std::sync::Arc::new(runs).reader(0..1).unwrap();
         let error = reader.next_chunk().unwrap_err();
         assert!(error.to_string().contains("could not read a run file"), "{error}");
         assert_eq!(reader.next, 0);
+        assert_eq!(counters.bytes_read_back(), 1);
+        assert!(reader.next_chunk().is_err());
+        assert_eq!(counters.bytes_read_back(), 2);
     }
 }

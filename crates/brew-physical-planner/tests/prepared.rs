@@ -52,6 +52,34 @@ fn projection(exprs: &str) -> (Plan, Vec<ExprRef>) {
 }
 
 #[test]
+fn repeated_call_requires_literal_arguments_and_infallible_input() -> brew_common::Result<()> {
+    let (schema, input) = input();
+    let integers = Chunk::new(vec![input.column(0)?.clone()])?;
+    let cancel = brew_common::Cancel::new();
+    let (plan, roots) =
+        projection("#0.0::INTEGER AS x, \"+\"(1::INTEGER, 2::INTEGER)::INTEGER AS y");
+    let program = ExpressionExecutor::new(&plan, &roots, &schema)?;
+    let mut scratch = program.scratch();
+    let (out, failed) = program
+        .project_repeated_call(&integers, &mut scratch, &cancel)?
+        .expect("one call and an integer column");
+    assert!(failed.is_none());
+    assert_eq!(out.column(0)?, integers.column(0)?);
+    assert_eq!(out.value_at(2, 1), Value::Integer(3));
+    cancel.cancel();
+    // Reject before execution, even for an unused input outside the supported forms.
+    assert!(program.project_repeated_call(&input, &mut scratch, &cancel)?.is_none());
+    assert_eq!(
+        program.project_repeated_call(&integers, &mut scratch, &cancel).unwrap_err().code(),
+        brew_common::ErrorCode::Interrupt
+    );
+    let (plan, roots) = projection("\"+\"(#0.0::INTEGER, 1::INTEGER)::INTEGER AS y");
+    let program = ExpressionExecutor::new(&plan, &roots, &schema)?;
+    assert!(program.project_repeated_call(&integers, &mut scratch, &cancel)?.is_none());
+    Ok(())
+}
+
+#[test]
 fn postgres_volatile_projection_observes_only_selected_rows() -> brew_common::Result<()> {
     use brew_common::{Session, guc, seam, session::Postgres};
     use brew_physical_planner::{PrepareContext, plan_physical};

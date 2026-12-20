@@ -35,11 +35,10 @@
 //! with the operator that spills rather than here, because the question it answers is which disk a
 //! query should use and this file has no opinion about that.
 
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::sync::Arc;
 
-use crate::operators::common::spill_file;
+use crate::operators::common::spill_file::{self, SpillFile};
 use brew_common::{Error, LogicalType, Result, Value, metrics::Counters};
 
 /// A file of rows, written once and then read back.
@@ -51,8 +50,8 @@ use brew_common::{Error, LogicalType, Result, Value, metrics::Counters};
 #[derive(Debug)]
 pub(crate) struct Spill {
     types: Vec<LogicalType>,
-    writer: Option<BufWriter<spill_file::Writer>>,
-    reader: Option<BufReader<File>>,
+    writer: Option<BufWriter<SpillFile>>,
+    reader: Option<BufReader<SpillFile>>,
     rows: u64,
     bytes: u64,
 }
@@ -124,10 +123,8 @@ impl Spill {
             writer.flush().map_err(|e| Error::io(format!("could not finish a spill file: {e}")))?;
             let mut file = writer
                 .into_inner()
-                .map(spill_file::Writer::into_inner)
                 .map_err(|e| Error::io(format!("could not finish a spill file: {e}")))?;
-            file.seek(SeekFrom::Start(0))
-                .map_err(|e| Error::io(format!("could not rewind a spill file: {e}")))?;
+            file.rewind().map_err(|e| Error::io(format!("could not rewind a spill file: {e}")))?;
             self.reader = Some(BufReader::with_capacity(1 << 20, file));
         }
         let reader =
@@ -138,7 +135,7 @@ impl Spill {
 
 /// A pass over everything a [`Spill`] holds.
 pub(crate) struct Reader<'a> {
-    reader: &'a mut BufReader<File>,
+    reader: &'a mut BufReader<SpillFile>,
     types: &'a [LogicalType],
     left: u64,
 }
@@ -180,7 +177,7 @@ impl Reader<'_> {
 
 /// A writer that counts what went through it, so the caller learns the cost without a second pass.
 struct Sink<'a> {
-    writer: &'a mut BufWriter<spill_file::Writer>,
+    writer: &'a mut BufWriter<SpillFile>,
     written: u64,
 }
 
@@ -359,7 +356,7 @@ fn count_of(length: usize) -> Result<u32> {
 }
 
 /// Reads one value, putting it back into `reuse` when that buffer can be kept.
-fn get(reader: &mut BufReader<File>, ty: &LogicalType, reuse: Option<Value>) -> Result<Value> {
+fn get(reader: &mut BufReader<SpillFile>, ty: &LogicalType, reuse: Option<Value>) -> Result<Value> {
     let tag = one(reader)?;
     Ok(match tag {
         tag::NULL => Value::Null,
@@ -493,26 +490,26 @@ fn get(reader: &mut BufReader<File>, ty: &LogicalType, reuse: Option<Value>) -> 
 }
 
 /// One byte, or an error saying the file ended where a row did not.
-fn one(reader: &mut BufReader<File>) -> Result<u8> {
+fn one(reader: &mut BufReader<SpillFile>) -> Result<u8> {
     let mut byte = [0u8; 1];
     fill(reader, &mut byte)?;
     Ok(byte[0])
 }
 
 /// A fixed width payload.
-fn take<const N: usize>(reader: &mut BufReader<File>) -> Result<[u8; N]> {
+fn take<const N: usize>(reader: &mut BufReader<SpillFile>) -> Result<[u8; N]> {
     let mut buffer = [0u8; N];
     fill(reader, &mut buffer)?;
     Ok(buffer)
 }
 
 /// A four byte length as the size it stands for.
-fn length(reader: &mut BufReader<File>) -> Result<usize> {
+fn length(reader: &mut BufReader<SpillFile>) -> Result<usize> {
     Ok(u32::from_le_bytes(take(reader)?) as usize)
 }
 
 /// Exactly enough bytes to fill `into`.
-fn fill(reader: &mut BufReader<File>, into: &mut [u8]) -> Result<()> {
+fn fill(reader: &mut BufReader<SpillFile>, into: &mut [u8]) -> Result<()> {
     reader.read_exact(into).map_err(|e| Error::io(format!("could not read a spill file back: {e}")))
 }
 
@@ -755,7 +752,7 @@ mod tests {
     fn a_failed_write_does_not_count_the_row() {
         spill_file::tests::with_read_only_file("write-error", |file| {
             let mut spill = Spill::new("write-error", vec![LogicalType::Integer], None).unwrap();
-            spill.writer = Some(BufWriter::with_capacity(0, spill_file::Writer::new(file, None)));
+            spill.writer = Some(BufWriter::with_capacity(0, SpillFile::new(file, None)));
             let error = spill.write(&[Value::Integer(1)]).unwrap_err();
             assert!(error.to_string().contains("could not write to a spill file"), "{error}");
             assert_eq!((spill.rows(), spill.bytes()), (0, 0));
@@ -767,8 +764,7 @@ mod tests {
         spill_file::tests::with_read_only_file("aggregate-flush", |file| {
             let mut spill = Spill::new("flush-error", vec![LogicalType::Integer], None).unwrap();
             let counters = Arc::new(Counters::new(0, 0, "Aggregate"));
-            spill.writer =
-                Some(BufWriter::new(spill_file::Writer::new(file, Some(counters.clone()))));
+            spill.writer = Some(BufWriter::new(SpillFile::new(file, Some(counters.clone()))));
             spill.write(&[Value::Integer(1)]).unwrap();
             let error = spill.read().err().expect("flush failed");
             assert!(error.to_string().contains("could not finish a spill file"), "{error}");
@@ -778,12 +774,37 @@ mod tests {
     }
 
     #[test]
+    fn a_refill_counts_unconsumed_rows_once() {
+        let counters = Arc::new(Counters::new(0, 0, "Aggregate"));
+        let mut spill =
+            Spill::new("prefetch", vec![LogicalType::Integer], Some(counters.clone())).unwrap();
+        for i in 0..3 {
+            spill.write(&[Value::Integer(i)]).unwrap();
+        }
+        let mut reader = spill.read().unwrap();
+        assert_eq!(counters.bytes_read_back(), 0);
+        let mut row = Vec::new();
+        assert!(reader.next_into(&mut row).unwrap());
+        // A tag and four payload bytes per integer. Two rows are still buffered.
+        assert_eq!(reader.reader.buffer().len(), 10);
+        assert_eq!(counters.bytes_read_back(), 15);
+        assert!(reader.next_into(&mut row).unwrap());
+        drop(spill);
+        assert_eq!(counters.bytes_read_back(), 15);
+    }
+
+    #[test]
     fn a_short_spill_is_an_io_error() {
-        let mut spill = Spill::new("short", vec![LogicalType::Integer], None).unwrap();
+        let counters = Arc::new(Counters::new(0, 0, "Aggregate"));
+        let mut spill =
+            Spill::new("short", vec![LogicalType::Integer], Some(counters.clone())).unwrap();
         spill.write(&[Value::Integer(1)]).unwrap();
         let mut reader = spill.read().unwrap();
         reader.reader.get_ref().set_len(1).unwrap();
         let error = reader.next_into(&mut Vec::new()).unwrap_err();
         assert!(error.to_string().contains("could not read a spill file back"), "{error}");
+        assert_eq!(counters.bytes_read_back(), 1);
+        assert!(reader.next_into(&mut Vec::new()).is_err());
+        assert_eq!(counters.bytes_read_back(), 1);
     }
 }

@@ -211,6 +211,13 @@ impl ProjectState {
         local: &mut Projecting,
         cancel: &Cancel,
     ) -> Result<Progress> {
+        if let Some((prefix, failed)) =
+            self.exprs.project_repeated_call(chunk, &mut local.scratch, cancel)?
+        {
+            *chunk = prefix;
+            local.failed = failed;
+            return Ok(if local.failed.is_some() { Progress::Again } else { Progress::More });
+        }
         let mut builders: Vec<_> = self
             .operator
             .output

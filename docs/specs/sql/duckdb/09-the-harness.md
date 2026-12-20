@@ -74,7 +74,7 @@ We have the parse tree and an arena AST, so a tree aware reducer is a few hundre
 
 ## 9.6 The pass bisector
 
-`crates/brew-optimizer/src/lib.rs` line 67 has six passes, in a `PASSES` array. Upstream `duckdb_optimizers()` has 44 rows and upstream has a `disabled_optimizers` setting that takes a list of names.
+`crates/brew-optimizer/src/lib.rs` line 67 has six passes, in a `PASSES` array. The development snapshot listed 44 names in `duckdb_optimizers()`. For the current pin and the `disabled_optimizers` setting, see [the pass pipeline](../../planner/03-the-pass-pipeline.md).
 
 Add the same setting here, by name, over the same array. Then when a record disagrees the harness re runs it with each pass disabled in turn and reports which pass, if any, changes the answer. With six passes that is six extra runs on a failing record only, which is free, and it turns "wrong answer" into "wrong answer, and the filter pushdown pass causes it" without anybody reading a plan.
 

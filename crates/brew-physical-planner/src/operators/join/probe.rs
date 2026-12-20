@@ -2614,6 +2614,10 @@ impl Stream for Padding<'_> {
         let marked = self.marked.get().unwrap_or(&empty);
         let mut at: Vec<u32> = Vec::with_capacity(VECTOR_SIZE);
         for (word, bits) in marked.iter().enumerate() {
+            // Fully matched vectors never reach the driver's output callback.
+            if word.is_multiple_of(VECTOR_SIZE / u64::BITS as usize) {
+                self.probe.cancel.check()?;
+            }
             let bits = bits.load(Ordering::Relaxed);
             // A word that is all ones is sixty four gathered rows every one of which matched, and
             // on a join that mostly matches it is most of the words. The check is one comparison
@@ -4860,6 +4864,44 @@ mod tests {
         let answer = padding(JoinKind::Right, &rows, &[]);
         assert_eq!(answer.chunks, [VECTOR_SIZE, 5]);
         assert_eq!(answer.padded.len(), VECTOR_SIZE + 5);
+    }
+
+    #[test]
+    fn padding_checks_cancellation_even_when_the_remaining_words_are_all_matched() {
+        let mut plan = Plan::new();
+        let one = column(&mut plan, 1, LogicalType::Integer);
+        let other = column(&mut plan, 0, LogicalType::Integer);
+        let key = equal(&mut plan, one, other);
+        let cancel = Cancel::new();
+        let memory = Memory::unlimited();
+        let mut rows = vec![Some(1); 4 * VECTOR_SIZE];
+        rows[..VECTOR_SIZE].fill(None);
+        let side = Gathered {
+            schema: &schema("a", 0),
+            chunks: gathered_side(&rows, &memory),
+            marker: None,
+            swapped: true,
+        };
+        let pad =
+            Padding::new(&plan, &schema("b", 1), &side, JoinKind::Right, &[key], &cancel, &memory)
+                .unwrap();
+        pad.prepare(&brew_pipeline::Lease::alone()).unwrap();
+        let mut local = pad.local();
+        let mut input = chunk(&[1]);
+        for expected in [Progress::Again, Progress::Again, Progress::More] {
+            assert_eq!(pad.push(&mut input, &mut local).unwrap(), expected);
+            assert_eq!(input.len(), VECTOR_SIZE);
+            input = Chunk::empty(&[]);
+        }
+        let mut calls = 0;
+        let result = pad.drain(&mut |batch| {
+            calls += 1;
+            assert_eq!(batch.len(), VECTOR_SIZE);
+            cancel.cancel();
+            Ok(Progress::More)
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(result.unwrap_err().code(), brew_common::ErrorCode::Interrupt);
     }
 
     /// No key for the scan under the driving side, and this is the one thing turning an outer

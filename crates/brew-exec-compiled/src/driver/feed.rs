@@ -45,6 +45,7 @@ use brew_vector::{Chunk, Data, VECTOR_SIZE, Validity, Vector};
 use crate::driver::Under;
 use crate::driver::finish::{self, Cell, cell, vector};
 use crate::driver::merge;
+use crate::driver::output::Destination;
 use crate::driver::tier::{self, Tiers};
 
 /// For each worker table, the pairs of a worker group and the group it became in one part.
@@ -52,7 +53,7 @@ type Made = Vec<Vec<(u32, u32)>>;
 
 /// One pipeline being run.
 pub(crate) struct Feed<'a, 'sink> {
-    target: Option<&'a super::output::Output<'sink>>,
+    destination: Destination<'a, 'sink>,
     module: &'a Module,
     tiers: &'a Tiers,
     func: usize,
@@ -77,7 +78,7 @@ pub(crate) struct Feed<'a, 'sink> {
     folds: Vec<merge::Fold>,
     sets: Vec<u64>,
     /// Whether the workers are kept until the last one finishes and then merged a part of the
-    /// groups to a thread, which a table with keys and no distinct sets is.
+    /// groups or distinct pairs to a thread.
     split: bool,
     /// The keys and the row count of a top N that is all that reads this pipeline's rows, so a
     /// merge that makes its groups into chunks keeps only the rows of each chunk that could make
@@ -250,7 +251,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             _ => (false, Vec::new(), Vec::new()),
         };
         Ok(Feed {
-            target: None,
+            destination: Destination::Collect,
             module,
             tiers,
             func,
@@ -318,7 +319,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         if self.split {
             for &h in &self.sets {
                 if let Some(set) = rt.distinct_mut(h) {
-                    set.spill();
+                    set.spill_with_budget(self.execution.budget.memory);
                 }
             }
         }
@@ -349,13 +350,13 @@ impl<'a, 'sink> Feed<'a, 'sink> {
 
     /// The final consumer observes one ordered stream. Parallel result workers
     /// would retain their entire output until the scan ends to restore morsel order.
-    pub(super) fn forward_to(mut self, target: Option<&'a super::output::Output<'sink>>) -> Self {
-        if target.is_some() {
+    pub(super) fn forward_to(mut self, destination: Destination<'a, 'sink>) -> Self {
+        if matches!(destination, Destination::Stream(_)) {
             self.parallel = false;
             self.ordered = false;
             self.split = false;
         }
-        self.target = target;
+        self.destination = destination;
         self
     }
 
@@ -411,7 +412,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let g = match &self.body.sink {
             Out::Aggregate(g) => g,
             Out::Result { .. } => {
-                inner.out.append(&mut worker.out);
+                self.destination.append(&mut inner.out, worker.out)?;
                 inner.from.append(&mut worker.from);
                 inner.rt.retire(worker.rt);
                 return Ok(());
@@ -550,12 +551,15 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             }
         }
         let total = inner.rt.table(g.table).map_or(0, GroupTable::len);
-        for (&h, list) in self.sets.iter().zip(&sets) {
+        for (&h, mut list) in self.sets.iter().zip(sets) {
             // Parts of their own, few enough pairs each that the repeats are found in the cache.
             let held: usize = list.iter().map(Distinct::held).sum();
             let parts = (held / PART_PAIRS).next_power_of_two().clamp(16, 4096);
             let bits = parts.trailing_zeros();
             let splits = pieces(threads, list.len(), |w| list[w].split(&maps[w], bits))?;
+            for set in &mut list {
+                set.release_spill();
+            }
             let counts: Vec<AtomicU64> = (0..total).map(|_| AtomicU64::new(0)).collect();
             pieces(threads, parts, |part| {
                 let sources: Vec<SetPart<'_>> = list
@@ -585,13 +589,17 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let span = span(top, g, counting);
         let chunks = pieces(threads, table.len().div_ceil(span), |at| {
             let to = ((at + 1) * span).min(table.len());
-            piece(self.execution, table, &sets, g, columns, (top, counting), at * span..to)
+            piece(
+                self.execution,
+                table,
+                &sets,
+                g,
+                columns,
+                (top, counting, self.destination),
+                at * span..to,
+            )
         })?;
-        let mut out = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            out.append(&mut chunk?);
-        }
-        inner.out = out;
+        inner.out = self.destination.combine(chunks)?;
         inner.grouped = true;
         Ok(())
     }
@@ -622,13 +630,17 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let span = span(top, g, counting);
         let chunks = pieces(threads, table.len().div_ceil(span), |at| {
             let to = ((at + 1) * span).min(table.len());
-            piece(self.execution, table, &[], g, columns, (top, counting), at * span..to)
+            piece(
+                self.execution,
+                table,
+                &[],
+                g,
+                columns,
+                (top, counting, self.destination),
+                at * span..to,
+            )
         })?;
-        let mut out = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            out.append(&mut chunk?);
-        }
-        inner.out = out;
+        inner.out = self.destination.combine(chunks)?;
         inner.grouped = true;
         Ok(())
     }
@@ -706,11 +718,13 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                 .unwrap_or_else(|| (0..table.len()).collect());
                 let mut out = Vec::new();
                 for gids in gids.chunks(VECTOR_SIZE) {
-                    out.append(&mut cut(
+                    cut(
                         self.execution,
                         finish::group_rows(&table, &[], g, columns, gids)?,
                         top,
-                    )?);
+                        self.destination,
+                        &mut out,
+                    )?;
                 }
                 Ok::<_, Error>(out)
             })?;
@@ -729,11 +743,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         let mut kept = GroupTable::new(layout);
         kept.keep(pages);
         inner.rt.settle(workers, g.table, kept)?;
-        let mut out = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            out.append(&mut chunk?);
-        }
-        inner.out = out;
+        inner.out = self.destination.combine(chunks)?;
         inner.grouped = true;
         Ok(())
     }
@@ -765,7 +775,7 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         }
         let Inner { rt, state, out, done, headers, .. } = &mut *inner;
         let progress = self.run(chunk, rt, state, out, done, headers)?;
-        if let Some(target) = self.target {
+        if let Destination::Stream(target) = self.destination {
             for batch in out.drain(..) {
                 if target.push(batch)? == Progress::Done {
                     *done = true;
@@ -1070,8 +1080,11 @@ impl<'a, 'sink> Feed<'a, 'sink> {
             // reads the sets.
             let st = bytes(state);
             for acc in &g.accs {
-                if let AccOp::Distinct(h, Some(at)) = acc.op {
-                    rt.take_appended(h, &mut st[at as usize..at as usize + 16]);
+                if let AccOp::Distinct(h, at) = acc.op {
+                    if let Some(at) = at {
+                        rt.take_appended(h, &mut st[at as usize..at as usize + 16]);
+                    }
+                    rt.distinct(h).ok_or_else(|| gone(h))?.check_spill()?;
                 }
             }
             // So are the rows it appended to the table's lanes without looking, which count as
@@ -1126,12 +1139,21 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                     .collect();
                 vectors.push(vector(&slot.logical, &cells)?);
             }
+            // The compacted columns now have their own row numbers. Release
+            // the scan indices before the local TopN builds its permutation.
+            drop(picked);
             let n = rows;
             let chunk = Chunk::with_rows(vectors, n)?;
             match (&self.cutoff, self.top) {
                 (Some(cut), Some((keys, count))) if count > 0 && n as u64 >= count => {
-                    let mut kept =
-                        finish::sort(self.execution, vec![chunk], keys, Some(count), 0, None)?;
+                    let kept = finish::sort(
+                        self.execution,
+                        &[chunk],
+                        keys,
+                        Some(count),
+                        0,
+                        self.destination,
+                    )?;
                     let first = keys.first().and_then(|k| match k.expr.kind {
                         crate::plan::Kind::Column(c) => Some(c),
                         _ => None,
@@ -1141,9 +1163,9 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                     {
                         cut.reached(&last.value_at(last.len() - 1, c));
                     }
-                    out.append(&mut kept);
+                    self.destination.append(out, kept)?;
                 }
-                _ => out.push(chunk),
+                _ => self.destination.push(out, chunk)?,
             }
         }
         headers.out = buffers;
@@ -1159,9 +1181,11 @@ impl<'a, 'sink> Feed<'a, 'sink> {
         if self.ordered && inner.from.len() == out.len() {
             // A morsel is run by one worker from start to end, so a stable sort by morsel puts
             // the rows back in the order the scan cut them.
+            let before = out.capacity();
             let mut placed: Vec<(u64, Chunk)> = inner.from.into_iter().zip(out).collect();
             placed.sort_by_key(|&(morsel, _)| morsel);
             out = placed.into_iter().map(|(_, chunk)| chunk).collect();
+            self.destination.resize_slots(before, out.capacity())?;
         }
         for step in &self.steps {
             match step {
@@ -1182,29 +1206,29 @@ impl<'a, 'sink> Feed<'a, 'sink> {
                         let table = inner.rt.table(g.table).ok_or_else(|| gone(g.table))?;
                         let sets = finish::sets(inner.rt, g)?;
                         let mut span = span(self.top, g, counting);
-                        if self.target.is_some() {
+                        if matches!(self.destination, Destination::Stream(_)) {
                             span = span.min(VECTOR_SIZE);
                         }
                         let mut cuts = Vec::new();
                         for from in (0..table.len()).step_by(span) {
                             let to = (from + span).min(table.len());
-                            let mut batches = piece(
+                            let batches = piece(
                                 self.execution,
                                 table,
                                 &sets,
                                 g,
                                 self.columns,
-                                (self.top, counting),
+                                (self.top, counting, self.destination),
                                 from..to,
                             )?;
-                            if let Some(target) = self.target {
+                            if let Destination::Stream(target) = self.destination {
                                 for batch in batches {
                                     if target.push(batch)? == Progress::Done {
                                         return Ok(Vec::new());
                                     }
                                 }
                             } else {
-                                cuts.append(&mut batches);
+                                self.destination.append(&mut cuts, batches)?;
                             }
                         }
                         out = cuts;
@@ -1350,7 +1374,7 @@ fn piece(
     sets: &[(u64, &Distinct)],
     g: &Grouping,
     columns: &[Column],
-    (top, counting): (Option<(&[Key], u64)>, bool),
+    (top, counting, destination): (Option<(&[Key], u64)>, bool, Destination<'_, '_>),
     range: std::ops::Range<usize>,
 ) -> Result<Vec<Chunk>> {
     let kept = top.filter(|_| counting).and_then(|(keys, count)| {
@@ -1360,19 +1384,32 @@ fn piece(
     let gids = kept.unwrap_or_else(|| range.collect());
     let mut out = Vec::new();
     for gids in gids.chunks(VECTOR_SIZE) {
-        out.append(&mut cut(execution, finish::group_rows(table, sets, g, columns, gids)?, top)?);
+        cut(
+            execution,
+            finish::group_rows(table, sets, g, columns, gids)?,
+            top,
+            destination,
+            &mut out,
+        )?;
     }
     Ok(out)
 }
 
 /// A chunk of groups cut to its top N, when only a top N reads them. Every row of the answer is in
 /// the top N of the chunk it is in.
-fn cut(execution: Execution<'_>, chunk: Chunk, top: Option<(&[Key], u64)>) -> Result<Vec<Chunk>> {
+fn cut(
+    execution: Execution<'_>,
+    chunk: Chunk,
+    top: Option<(&[Key], u64)>,
+    destination: Destination<'_, '_>,
+    out: &mut Vec<Chunk>,
+) -> Result<()> {
     match top {
         Some((keys, count)) if (count as usize) < chunk.len() => {
-            finish::sort(execution, vec![chunk], keys, Some(count), 0, None)
+            let kept = finish::sort(execution, &[chunk], keys, Some(count), 0, destination)?;
+            destination.append(out, kept)
         }
-        _ => Ok(vec![chunk]),
+        _ => destination.push(out, chunk),
     }
 }
 

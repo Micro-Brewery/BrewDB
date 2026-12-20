@@ -713,6 +713,40 @@ fn a_whole_pipeline_runs_in_one_piece() {
 }
 
 #[test]
+fn cancelling_a_stream_after_the_first_sorted_chunk_keeps_partial_spill_counts() {
+    let catalog = crowd(40_000);
+    let text = "Sort [#0.0::INTEGER DESC NULLS LAST]\n  TableScan memory.main.crowd AS crowd #0 [x::INTEGER, s::VARCHAR]";
+    let plan = Plan::parse(text).unwrap();
+    let report = brew_common::metrics::Report::new();
+    let cancel = Cancel::new();
+    let memory = Memory::with_limit(2 << 20);
+    let query = crate::build_measured(
+        &plan,
+        &TestCatalog(&catalog),
+        &cancel,
+        &memory,
+        &Settings::new(),
+        &brew_common::Session::new(),
+        &report,
+    )
+    .unwrap();
+    let error = query
+        .stream(&cancel, &Pool::new(1), 1, &mut |_| {
+            cancel.cancel();
+            cancel.check()
+        })
+        .unwrap_err();
+    assert_eq!(error.code().duckdb_name(), "INTERRUPT Error");
+    drop(query);
+    assert_eq!(memory.used(), 0);
+    let mut document = brew_common::metrics::Document::new(text);
+    report.fill(&mut document);
+    eprintln!("cancelled sort read back {} bytes", document.resource.bytes_read_back);
+    assert!(document.resource.bytes_read_back > 0);
+    assert!(document.resource.bytes_read_back < document.resource.bytes_spilled);
+}
+
+#[test]
 fn a_cancelled_token_stops_the_query_before_it_produces_a_chunk() {
     let catalog = catalog();
     let plan = Plan::parse(SCAN).expect("a well formed plan");

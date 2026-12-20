@@ -588,7 +588,7 @@ pub struct Resource {
     pub bytes_decoded: u64,
     /// Bytes written out to make room.
     pub bytes_spilled: u64,
-    /// Bytes read back in again afterwards.
+    /// Bytes returned by spill file reads, including prefetch and repeated reads.
     pub bytes_read_back: u64,
     /// How many reads it took.
     pub io_requests: u64,

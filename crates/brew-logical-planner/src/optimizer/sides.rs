@@ -135,9 +135,7 @@ use crate::optimizer::tables::{Tables, produced};
 
 /// Sets the build side on every join that has an estimate for both of its inputs.
 ///
-/// DuckDB's name for this is `build_side_probe_side`, which is already in [`crate::optimizer::UPSTREAM`]
-/// because corpus files turn it off, so a file that did so was being answered with silence and is
-/// now being answered.
+/// Uses DuckDB's `build_side_probe_side` name so corpus files can disable it.
 #[derive(Debug)]
 pub struct BuildSideProbeSide;
 

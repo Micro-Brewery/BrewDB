@@ -8,7 +8,11 @@
 
 `PRAGMA disable_optimizer` sets `enable_optimizer` to false for the current session. The planner still lowers dependent joins and validates the plan. `PRAGMA enable_optimizer` resumes optional passes with the current `disabled_optimizers` list. A bare `SET enable_optimizer` changes the database default. [Session settings](../../../crates/brew-engine/src/command.rs), [optimizer context](../../../crates/brew-engine/src/query.rs)
 
-`SET disabled_optimizers` accepts supported upstream spellings and local names. An accepted upstream name does not establish a corresponding local pass. Rule controls are a separate axis and can affect several consumers. [Rules](../../../crates/brew-common/src/rules.rs)
+`duckdb_optimizers()` returns the 46 names from DuckDB v2.0.0 (`d54cbbe3df`) in registration order. [The planner](../../../crates/brew-logical-planner/src/optimizer/mod.rs) also uses the upstream enum values for `current_setting('disabled_optimizers')` readback. Lists containing BrewDB-specific names retain alphabetical order.
+
+The system table and setting validator share the static slice returned by `brew_logical_planner::optimizer::upstream_optimizers()`. Its length may change with the pin. The public `UPSTREAM` array preserves the original 44 names in alphabetical order for callers that depend on its type, indices or binary search. Both views are computed at compile time from the same declarations.
+
+`SET disabled_optimizers` is global. It accepts these upstream spellings and the local pass names returned by `brew::optimizers()`. Only matching local passes are disabled. Rule controls are a separate axis and can affect several consumers. [Rules](../../../crates/brew-common/src/rules.rs)
 
 ## 03.2 Mandatory lowering and ordered passes
 
