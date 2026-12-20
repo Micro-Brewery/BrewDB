@@ -1,1 +1,0 @@
-DELETE FROM t WHERE a = 1

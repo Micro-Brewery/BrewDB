@@ -1,1 +1,0 @@
-SELECT x, row_number() OVER (PARTITION BY a ORDER BY b) FROM t

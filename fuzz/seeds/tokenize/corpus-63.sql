@@ -1,1 +1,0 @@
-SELECT a FROM t GROUP BY CUBE (a, b)

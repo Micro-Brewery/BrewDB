@@ -1,9 +1,0 @@
-        echo: off
-     headers: on
-        mode: column
-   nullvalue: "NULL"
-      output: stdout
-colseparator: ";"
-rowseparator: "@"
-       width: 
-    filename: :memory:
