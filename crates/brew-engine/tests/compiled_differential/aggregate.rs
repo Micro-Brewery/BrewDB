@@ -1,7 +1,7 @@
 use super::*;
 use brew_exec_compiled::plan::{Rel, lower_physical};
 use brew_logical_planner::{AggregateExpr, ColumnBinding, ColumnExpr};
-use brew_physical_planner::{Aggregate, PhysicalPlan, plan_physical, scan_driver};
+use brew_physical_planner::{Aggregate, Filter, PhysicalPlan, plan_physical, scan_driver};
 use std::sync::Arc;
 
 fn data() -> Result<DatabaseState> {
@@ -60,6 +60,67 @@ fn check(plan: &Plan, physical: &PhysicalPlan, expected: &[(i32, i32)]) -> Resul
         check_rows(&result.chunks);
     }
     Ok(())
+}
+
+#[test]
+fn only_the_filter_feeding_the_aggregate_can_leave_rows_marked() -> Result<()> {
+    for input in [
+        concat!(
+            "    Project #1 [#0.0::INTEGER AS id, #0.1::INTEGER AS v]\n",
+            "      Filter (#0.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+        ),
+        concat!(
+            "    Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+            "      Project #1 [#0.0::INTEGER AS id, #0.1::INTEGER AS v]\n",
+        ),
+    ] {
+        let plan = Plan::parse(&format!(
+            "Aggregate #2 groups=[#1.0::INTEGER] aggregates=[min(#1.1::INTEGER)::INTEGER]\n  Filter (#1.0::INTEGER < 4::INTEGER)::BOOLEAN\n{input}        TableScan memory.main.pairs AS t #0 [id::INTEGER, v::INTEGER]"
+        ))?;
+        let original = plan_physical(&plan, plan.root())?;
+        // Two physical predicates share an origin. The inner one keeps 3/4 rows,
+        // but its consumer is a projection or another filter, never the aggregate.
+        let mut operators = original.operators().to_vec();
+        let inner = operators
+            .iter()
+            .find(|op| {
+                op.node.fused_predicate().is_some() || op.node.downcast_ref::<Filter>().is_some()
+            })
+            .unwrap()
+            .logical_output();
+        let aggregate = original.root().node.downcast_ref::<Aggregate>().unwrap();
+        operators[aggregate.input].logical = inner;
+        let changed = PhysicalPlan::new(operators, &plan)?;
+        let expected = [(2, 20), (3, 10)];
+        check(&plan, &changed, &expected)?;
+        check(&plan, &original, &expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn aggregate_marks_do_not_reach_either_join_port() -> Result<()> {
+    let plan = Plan::parse(concat!(
+        "Aggregate #4 groups=[#1.0::INTEGER] aggregates=[min(#3.1::INTEGER)::INTEGER]\n",
+        "  Filter (#1.0::INTEGER > 0::INTEGER)::BOOLEAN\n",
+        "    Join INNER on=[(#1.0::INTEGER = #3.0::INTEGER)::BOOLEAN] build=right\n",
+        "      Filter (#1.0::INTEGER > 1::INTEGER)::BOOLEAN\n",
+        "        Project #1 [#0.0::INTEGER AS id]\n",
+        "          TableScan memory.main.pairs AS l #0 [id::INTEGER, v::INTEGER]\n",
+        "      Filter (#3.0::INTEGER < 4::INTEGER)::BOOLEAN\n",
+        "        Project #3 [#2.0::INTEGER AS id, #2.1::INTEGER AS v]\n",
+        "          TableScan memory.main.pairs AS r #2 [id::INTEGER, v::INTEGER]"
+    ))?;
+    let original = plan_physical(&plan, plan.root())?;
+    let mut operators = original.operators().to_vec();
+    let origin = original.operator(original.input_id(original.root_id(), 0)?)?.logical;
+    for op in &mut operators {
+        if op.node.downcast_ref::<Filter>().is_some() {
+            op.logical = origin;
+        }
+    }
+    let changed = PhysicalPlan::new(operators, &plan)?;
+    check(&plan, &changed, &[(2, 20), (3, 10)])
 }
 
 #[test]

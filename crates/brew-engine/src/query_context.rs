@@ -3,9 +3,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_catalog::Catalog;
 use brew_common::{Cancel, Session};
 use brew_logical_planner::Plan;
+use brew_physical_planner::planner::{ReadPurpose, plan_reads};
 use brew_pipeline::{Budget, Execution};
 use brew_storage::engine::{TableResolver, TableStorage, TxnContext};
 use brew_storage::{RowAccess, SystemTableProvider};
@@ -165,10 +165,7 @@ impl QueryContext<'_> {
         self.txn.reads()
     }
 
-    pub(crate) fn table_resolver<'a>(
-        &self,
-        state: &'a DatabaseState,
-    ) -> StatementTableResolver<'a> {
+    fn table_resolver<'a>(&self, state: &'a DatabaseState) -> StatementTableResolver<'a> {
         StatementTableResolver {
             state,
             scan_context: self.txn.scan_context(),
@@ -176,19 +173,34 @@ impl QueryContext<'_> {
         }
     }
 
-    pub(crate) fn record_reads(
+    /// Register the plan's dependencies and capture the scan view under the same state
+    /// guard. Reuse this resolver on compiler refusal, but never across transaction retries.
+    pub(crate) fn tables_for_read<'a>(
         &self,
+        state: &'a DatabaseState,
         plan: &Plan,
-        catalog: &Catalog,
         session: &Session,
-        purpose: brew_physical_planner::planner::ReadPurpose,
-    ) {
-        if self.reads().active() {
-            for read in brew_physical_planner::planner::plan_reads(plan, catalog, session, purpose)
-            {
-                self.reads().record(read);
+        purpose: ReadPurpose,
+    ) -> StatementTableResolver<'a> {
+        let reads = self.reads();
+        if reads.active() {
+            for read in plan_reads(plan, &state.catalog, session, purpose) {
+                reads.record(read);
             }
         }
+        self.table_resolver(state)
+    }
+
+    /// Lend the driver for EXPLAIN metadata lookups only. Execution requires
+    /// `tables_for_read` because this resolver has no registered reads.
+    pub(crate) fn with_explain_driver<T>(
+        &self,
+        state: &DatabaseState,
+        plan: &Plan,
+        explain: impl FnOnce(&dyn brew_physical_planner::ScanDriver) -> T,
+    ) -> T {
+        let tables = self.table_resolver(state);
+        explain(&brew_physical_planner::scan_driver(plan, &tables))
     }
 }
 

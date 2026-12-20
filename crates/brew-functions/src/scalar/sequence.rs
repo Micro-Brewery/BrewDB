@@ -76,6 +76,11 @@ impl ScalarFunction for BoundSequence {
     fn evaluate(&self, call: brew_expr::function::ScalarFunctionArgs<'_>) -> Result<Vector> {
         let arguments = call.arguments;
         let rows = call.rows;
+        // A one-row call needs no heap buffer for its BIGINT. This describes
+        // only the value just obtained, never a range of future counter values.
+        if rows == 1 && matches!(self.operation, Operation::Next) && !arguments[0].is_null_at(0) {
+            return Ok(Vector::sequence(self.counter.next()?, 0, 1));
+        }
         let mut values = Vec::with_capacity(rows);
         // row at a time: each row performs the existing ordered counter effect, including constant SQL names.
         for row in 0..rows {

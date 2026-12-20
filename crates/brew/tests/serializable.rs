@@ -273,10 +273,11 @@ fn both_backends_and_named_execute_keep_the_serializable_read_set() {
 
 #[test]
 fn only_an_executed_explanation_registers_reads_for_commit() {
-    for analyze in [false, true] {
+    for (explain, analyze) in
+        [("EXPLAIN", false), ("EXPLAIN (CODEGEN)", false), ("EXPLAIN ANALYZE", true)]
+    {
         let (_db, reader, writer) = doctors();
         reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
-        let explain = if analyze { "EXPLAIN ANALYZE" } else { "EXPLAIN" };
         reader.query(&format!("{explain} SELECT count(*) FROM doctors WHERE on_call")).unwrap();
         writer.execute("INSERT INTO doctors VALUES ('phantom', true)").unwrap();
         reader.execute("INSERT INTO doctors VALUES ('observer', false)").unwrap();

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use brew_common::Result;
 use brew_logical_planner::{Plan, Shape};
 use brew_physical_planner::{
-    Consistent, ExecutionCapabilities, Operator, PhysicalPlan, Values, plan_physical,
+    Boundedness, Consistent, ExecutionCapabilities, PhysicalPlan, plan_physical,
 };
 
 fn closure(waits: &[Vec<u32>], root: u32) -> HashSet<u32> {
@@ -190,6 +190,44 @@ fn joins_without_supported_hash_probes_stay_out_of_the_graph() -> Result<()> {
 }
 
 #[test]
+fn grouped_breakers_need_a_fixed_input_before_storage_lookup() -> Result<()> {
+    let grouped = "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count_star()::BIGINT]";
+    let scan = "TableScan memory.main.t AS t #0 [x::INTEGER]";
+    let plan = Plan::parse(&format!("{grouped}\n  {scan}"))?;
+    let physical = plan_physical(&plan, plan.root())?;
+    assert!(physical.execution_topology(false)?.is_none());
+    let graph = physical.execution_topology_with_joins(&plan, false)?.0.unwrap();
+    let stage = graph.stage(physical.root_id())?;
+    assert_eq!(stage.capabilities, ExecutionCapabilities::BREAKER);
+    assert_eq!((stage.pipeline, stage.output_pipeline), (1, Some(0)));
+    let input = stage.input.unwrap();
+    assert_eq!(input.port, 0);
+    assert_eq!(input.source, physical.input_id(stage.node, 0)?);
+    assert_eq!(graph.stage(input.source)?.output_pipeline, Some(1));
+    assert_eq!(graph.dependencies(), &[vec![1], vec![]]);
+
+    for text in [
+        format!("Aggregate #1 groups=[] aggregates=[count_star()::BIGINT]\n  {scan}"),
+        format!(
+            "Aggregate #1 groups=[#0.0::INTEGER] aggregates=[count(DISTINCT #0.0::INTEGER)::BIGINT]\n  {scan}"
+        ),
+        format!("Limit 1 offset 0\n  {grouped}\n    {scan}"),
+        format!("Filter (#1.1::BIGINT > 1::BIGINT)::BOOLEAN\n  {grouped}\n    {scan}"),
+        format!(
+            "TopN 1 offset 0 [#2.0::BIGINT DESC NULLS LAST]\n  Project #2 [#1.1::BIGINT AS n]\n    {grouped}\n      {scan}"
+        ),
+        format!(
+            "Aggregate #2 groups=[] aggregates=[count(#1.0::INTEGER)::BIGINT]\n  Aggregate #1 groups=[#0.0::INTEGER] aggregates=[]\n    {scan}"
+        ),
+    ] {
+        let plan = Plan::parse(&text)?;
+        let physical = plan_physical(&plan, plan.root())?;
+        assert!(physical.execution_topology_with_joins(&plan, false)?.0.is_none(), "{text}");
+    }
+    Ok(())
+}
+
+#[test]
 fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
     let plan = Plan::parse(concat!(
         "TopN 1 offset 0 [#0.0::INTEGER ASC NULLS FIRST]\n",
@@ -200,6 +238,12 @@ fn feedback_has_no_completion_edge_back_to_the_reader() -> Result<()> {
     let graph = physical.execution_topology(false)?.unwrap();
     let root = graph.stage(physical.root_id())?;
     let scan = graph.stage(root.cutoff_scan.unwrap())?;
+    let input = physical.input_id(root.node, 0)?;
+    assert_eq!(physical.cutoff_scan(input)?, Some(scan.node));
+    let subplan = physical.subplan(input, &plan)?;
+    assert!(subplan.cutoff_scan(input).is_err());
+    let local = subplan.cutoff_scan(subplan.root_id())?.unwrap();
+    assert!(graph.stage(local).is_err());
     assert_eq!(scan.capabilities, ExecutionCapabilities::SOURCE);
     assert_eq!(scan.pipeline, root.pipeline);
     assert_eq!(graph.dependencies(), &[vec![1], vec![]]);
@@ -219,22 +263,29 @@ fn hidden_and_dynamic_inputs_require_whole_plan_legacy_binding() -> Result<()> {
         physical.admit_execution(false)?;
     }
     // Consistent looks like a source to ordinary inputs(), but the reducer owns hidden leaves.
-    let plan = Plan::parse("Values #0 [x::INTEGER] rows=[[1::INTEGER]]")?;
-    let physical = plan_physical(&plan, plan.root())?;
-    let values = physical.root().node.downcast_ref::<Values>().unwrap();
-    let hidden = PhysicalPlan::new(
-        vec![Operator {
-            logical: plan.root(),
-            node: Arc::new(Consistent {
-                index: values.index,
-                columns: values.columns,
-                reducer: 0,
-                output: values.output.clone(),
-                provided: values.provided,
-            }),
-        }],
-        &plan,
-    )?;
+    use brew_logical_planner::{Extreme, Leaf, Reducer};
+    let mut plan = Plan::parse("TableScan memory.main.t AS t #0 [x::INTEGER]")?;
+    let columns = plan.node(plan.root()).catalog_scan().unwrap().columns;
+    let reducer = plan.add_reducer(Reducer {
+        leaves: vec![Leaf { input: plan.root(), keys: vec![], parent: None }],
+        classes: 0,
+        extremes: vec![Extreme { leaf: 0, column: 0, max: false, fetch: None }],
+    });
+    let root = plan.add_node(brew_logical_planner::Consistent { index: 1, columns, reducer });
+    plan.set_root(root);
+    let hidden = plan_physical(&plan, root)?;
     assert!(hidden.execution_topology(false)?.is_none());
+    let graph = hidden.execution_topology_with_joins(&plan, false)?.0.unwrap();
+    let stage = graph.stage(hidden.root_id())?;
+    assert!(stage.input.is_none() && stage.build.is_none());
+    let [leaf] = graph.reduction_inputs(stage.node)? else { panic!("one collector") };
+    assert_eq!(graph.dependencies(), &[vec![leaf.pipeline], vec![]]);
+    assert!(graph.stage(leaf.input.root_id()).is_err());
+    let rebuilt = hidden.rebuild(&plan, &mut |step| step.keep())?;
+    assert!(graph.reduction_inputs(rebuilt.root_id()).is_err());
+    assert_eq!(hidden.root().node.properties().boundedness, Boundedness::Unknown);
+    let mut stale = hidden.root().node.downcast_ref::<Consistent>().unwrap().clone();
+    stale.provided.boundedness = Boundedness::Finite;
+    assert!(hidden.rewrite(&plan, &mut |_, _| Ok(Arc::new(stale.clone()))).is_err());
     Ok(())
 }

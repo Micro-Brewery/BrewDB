@@ -203,3 +203,51 @@ query I con1
 SELECT id FROM audit ORDER BY id;
 ----
 1
+
+# INSERT SELECT reads its source as a query. A new matching row invalidates
+# the copy, including rows already written to the destination.
+statement ok con1
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok con1
+INSERT INTO audit SELECT id FROM items WHERE units >= 11;
+
+query I con1
+SELECT id FROM audit ORDER BY id;
+----
+1
+8
+
+statement ok con2
+INSERT INTO items VALUES (9,2,12);
+
+statement error con1
+COMMIT
+----
+TransactionContext Error: Failed to commit: could not serialize access due to read/write dependencies among transactions
+
+query I con1
+SELECT id FROM audit ORDER BY id;
+----
+1
+
+# UPDATE reads only rows selected by its change flag. Inserting just
+# outside the predicate must not turn that read into a table-wide conflict.
+statement ok con1
+BEGIN ISOLATION LEVEL SERIALIZABLE
+
+statement ok con1
+UPDATE items SET amount = 42 WHERE units > 11;
+
+statement ok con2
+INSERT INTO items VALUES (10,3,11);
+
+statement ok con1
+COMMIT
+
+query III con1
+SELECT id, amount, units FROM items WHERE id >= 8 ORDER BY id;
+----
+8	1	11
+9	42	12
+10	3	11

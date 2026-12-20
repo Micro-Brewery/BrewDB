@@ -103,8 +103,7 @@ const ALREADY: u64 = 32;
 
 /// Writes the group count onto every aggregate that has a ceiling worth acting on.
 ///
-/// A brew name rather than a DuckDB one, because DuckDB has no pass that does this and [`crate::optimizer::UPSTREAM`]
-/// is the list of names it does have.
+/// This pass uses a local name outside [`crate::optimizer::upstream_optimizers`].
 ///
 /// Two settings turn it off and they mean different things. `SET disabled_optimizers =
 /// 'aggregate_presize'` is the pass, which is the door DuckDB's name for a pass goes through. `SET

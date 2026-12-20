@@ -1,30 +1,12 @@
 //! Child-first physical rewriting over the original expression owner.
 
-use super::{tree::PlanId, validation::Expressions};
+use super::{ordering::ordering_changed, tree::PlanId, validation::Expressions};
 use crate::{
     ExpressionBinder, Operator, OperatorContext, PhysicalNodeId, PhysicalOperator, PhysicalPlan,
 };
 use brew_common::{Error, Result};
 use brew_expr::{ExprAccess, ExprRef};
 use std::sync::Arc;
-
-// Direction and null placement live outside the expression roots. A new order
-// can even change which rows reach an aggregate through a limit.
-fn sort_options_changed(
-    source: &dyn ExprAccess,
-    before: &dyn PhysicalOperator,
-    after: &dyn PhysicalOperator,
-) -> bool {
-    let keys = |node: &dyn PhysicalOperator| {
-        node.downcast_ref::<crate::Sort>()
-            .map(|sort| sort.keys)
-            .or_else(|| node.downcast_ref::<crate::TopN>().map(|top| top.keys))
-    };
-    let Some(old) = keys(before) else { return false };
-    let Some(new) = keys(after) else { return true };
-    let options = |keys| source.sort_key_list(keys).iter().map(|k| (k.descending, k.nulls_first));
-    old != new && options(old).ne(options(new))
-}
 
 /// The replacement of one original occurrence. Every emitted operator retains
 /// that occurrence's logical origin. Only mapped inputs and earlier emissions
@@ -79,13 +61,14 @@ impl PhysicalPlan {
                 inputs.push(mapped);
                 changed |= dirty;
             }
-            // The vectorized recursive driver still plans the recursive
-            // term from its logical root on every round.
+            // The driver binds the physical term, but the fixpoint still derives
+            // delta/recurring reads and fold layouts from the original logical scope.
+            // Keep the conservative guard until those dependencies are validated.
             if let Some(recursive) = original.node.downcast_ref::<crate::RecursiveCte>()
                 && outputs[recursive.inputs[1]].1
             {
                 return Err(Error::not_implemented(
-                    "rewriting a recursive term requires a physical subplan",
+                    "rewriting a recursive term requires verifying its CTE bindings",
                 ));
             }
             let start = operators.len();
@@ -217,8 +200,11 @@ impl<'a> PhysicalRewrite<'a> {
             slots.push(input.index);
         }
         let logical = self.original.logical;
-        let context = OperatorContext::new(logical, self.expressions, self.operators)
-            .for_rewrite(&slots, inserted || self.changed);
+        let context = OperatorContext::new(logical, self.expressions, self.operators).for_rewrite(
+            template,
+            &slots,
+            inserted || self.changed,
+        );
         let rebound = template.with_new_inputs(&slots, &context)?;
         if rebound.inputs() != slots {
             return Err(Error::internal("operator did not rebind its physical inputs"));
@@ -230,12 +216,39 @@ impl<'a> PhysicalRewrite<'a> {
         node.validate(&context)?;
         self.changed |= inserted
             || node.as_ref().type_id() != template.type_id()
-            || node.expressions() != template.expressions()
-            || sort_options_changed(self.expressions.source()?, template, node.as_ref())
+            || expressions_changed(self.expressions.source()?, template, node.as_ref())?
             || node.schema() != template.schema()
             || node.properties() != template.properties()
             || node.fused_predicate() != template.fused_predicate();
         self.operators.push(Operator { logical, node });
         Ok(self.scope.node(at))
     }
+}
+
+// For ordering and direct projections a new reference to the same input
+// column has the same meaning. Keep identity checks for computed expressions
+// and for other operators whose proofs can depend on the original roots.
+fn expressions_changed(
+    source: &dyn ExprAccess,
+    before: &dyn PhysicalOperator,
+    after: &dyn PhysicalOperator,
+) -> Result<bool> {
+    let old = before.expressions();
+    let new = after.expressions();
+    if old != new {
+        let columns = before.downcast_ref::<crate::Project>().is_some()
+            || before.downcast_ref::<crate::Sort>().is_some()
+            || before.downcast_ref::<crate::TopN>().is_some()
+            || before.downcast_ref::<crate::LimitTies>().is_some();
+        if !columns
+            || old.len() != new.len()
+            || old
+                .iter()
+                .zip(new)
+                .any(|(&a, &b)| a != b && !(source.is_column(a) && source.same_expr(a, b)))
+        {
+            return Ok(true);
+        }
+    }
+    ordering_changed(source, before, after)
 }

@@ -15,6 +15,10 @@
 
 use std::mem::size_of;
 
+use brew_common::{Reservation, Result};
+
+use super::buffer;
+
 /// How many values the first block of a list holds. Small, because most runs of a small input stay
 /// small.
 const FIRST: usize = 128;
@@ -81,6 +85,32 @@ impl<T: Copy> Blocks<T> {
             self.grow();
         }
         self.tail.push(value);
+    }
+
+    /// Reserve both block headers and payload on the run that owns them.
+    #[inline]
+    pub(super) fn try_push(&mut self, value: T, held: &mut Reservation) -> Result<()> {
+        if self.tail.len() == self.tail.capacity() {
+            self.try_grow(held)?;
+        }
+        self.tail.push(value);
+        Ok(())
+    }
+
+    #[cold]
+    fn try_grow(&mut self, held: &mut Reservation) -> Result<()> {
+        let first = self.tail.is_empty();
+        if !first && self.full.len() == self.full.capacity() {
+            let capacity = (self.full.len() * 2).max(4);
+            buffer::set_capacity(&mut self.full, capacity, held)?;
+        }
+        let next = buffer::with_capacity(size(self.full.len() + usize::from(!first)), held)?;
+        let previous = std::mem::replace(&mut self.tail, next);
+        if !first {
+            self.held += previous.len();
+            self.full.push(previous);
+        }
+        Ok(())
     }
 
     #[cold]

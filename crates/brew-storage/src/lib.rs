@@ -14,6 +14,7 @@ pub mod arena;
 pub mod count;
 pub mod deletes;
 pub mod engine;
+mod external_text;
 pub mod format;
 pub mod freezer;
 pub mod gone;

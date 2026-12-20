@@ -4,12 +4,8 @@
 //! keep the same rows. Below is the cheaper of the two, because the expressions are then evaluated
 //! for the rows that come out rather than for the rows that were going to be thrown away.
 //!
-//! The size of that is one chunk of work and not one table of it. Every operator here is pulled a
-//! chunk at a time, so `LIMIT 10` over a scan of a hundred million rows already reads one chunk and
-//! stops, and what this pass removes is the difference between projecting the 1024 rows of that
-//! chunk and projecting the ten that were asked for. The reason to do it anyway is that it is the
-//! plan the binary produces, `EXPLAIN` is meant to agree with it, and #102 wants the committed plan
-//! baselines to be a reviewed diff rather than a running disagreement.
+//! For a scan feeding a projection, `LIMIT 10` can avoid projecting the tail of the last chunk.
+//! An offset can also skip whole chunks before evaluating the projection.
 //!
 //! # What it refuses
 //!
@@ -19,17 +15,11 @@
 //! different query too. The binary refuses the same list, which is what `EXPLAIN` on the pinned
 //! build says for a limit over a union and for a limit over a `DISTINCT`.
 //!
-//! It is not refused for a projection that calls a volatile function. `SELECT random() FROM t LIMIT
-//! 10` is ten calls afterwards and 1024 before, and both of them are ten random numbers, because
-//! nothing above the projection is reading the value to decide anything. That is the difference from
-//! filter pushdown, where copying a volatile call into two places means the row that passed the test
-//! is not the row that comes out.
-//!
-//! A limit with an offset over a projection that calls something volatile stays where it is in a
-//! PostgreSQL session. The limit of PostgreSQL reads the rows that it skips from the node under it,
-//! so `SELECT nextval('s') FROM t OFFSET 5` takes a value of the sequence for the five rows it
-//! skips too, and gives the sixth value first. Under the limit, the projection would not see those
-//! rows at all.
+//! Without an offset, `SELECT random() FROM t LIMIT 10` can still project only the ten rows
+//! requested. With a positive offset, both DuckDB v2.0.0 and PostgreSQL keep the limit above a
+//! volatile projection. For example, `SELECT nextval('s') FROM t LIMIT 1 OFFSET 5` consumes the
+//! first five values before returning the sixth. Moving the limit would return the first value
+//! and could also hide an error evaluating a skipped row.
 //!
 //! # A limit over a recursion
 //!
@@ -205,7 +195,7 @@ fn limit_over(plan: &Plan, body: NodeRef, cte: u32) -> Option<u64> {
 /// Each limit is walked all the way down rather than one level per run, so a run of projections is
 /// crossed once and the plan this leaves behind is the plan it would leave behind again.
 pub fn push(plan: &mut Plan) {
-    push_computing(plan, false);
+    push_computing(plan, Context::new().computes_skipped_rows());
 }
 
 /// [`push`], keeping a limit with an offset over a projection that calls something volatile when
@@ -334,6 +324,28 @@ mod tests {
                 "    TableScan memory.main.t AS t #0 [a::INTEGER]\n",
             )
         );
+    }
+
+    #[test]
+    fn an_offset_crosses_only_the_projections_above_a_volatile_target() {
+        let text = concat!(
+            "Limit 1 offset 1\n",
+            "  Project #2 [#1.0::DOUBLE AS r]\n",
+            "    Project #1 [random()::DOUBLE AS r]\n",
+            "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+        );
+        let once = pushed(text);
+        assert_eq!(
+            once,
+            concat!(
+                "Project #2 [#1.0::DOUBLE AS r]\n",
+                "  Limit 1 offset 1\n",
+                "    Project #1 [random()::DOUBLE AS r]\n",
+                "      TableScan memory.main.t AS t #0 [a::INTEGER]\n",
+            )
+        );
+        assert_eq!(pushed(&once), once);
+        assert!(pushed(&text.replace("offset 1", "offset 0")).contains("    Limit 1 offset 0"));
     }
 
     /// A run of projections is crossed in one run, which is what makes the pass settle.
