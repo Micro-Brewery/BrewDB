@@ -31,7 +31,7 @@ Engine (one per service process)
          |         | ===== write ====> |   |
          v                                 v
   Runtime (shared by all sessions and attached databases)
-    Worker Pool, Memory Manager, Buffer Manager, I/O budget
+    Worker Pool, Memory Manager, Buffer Manager, I/O scheduling
 ```
 
 The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
@@ -126,17 +126,27 @@ The first release does not require time slicing, dynamic scaling, or the ability
 
 **A single Memory Manager in the Runtime manages the Engine’s memory budget.** Caches, writes, query execution, and background work across all attached databases share a single memory budget dynamically. The Memory Manager keeps working space available for commits, Flush, and essential reclamation. Hierarchical query and operator budgets fall within the Engine limit. This limit covers only managed memory. Process resident set size (RSS) is measured separately.
 
-A reservation reduces the available budget. Allocation converts the corresponding reservation into actual usage. Unused reservations must be returned promptly. Shared buffers count once per underlying allocation. Only freeing that allocation returns the corresponding capacity to the budget.
+The Memory Manager handles reservations and accounting centrally. Components allocate memory themselves within their grants. Before growing an allocation, a component must obtain approval for any additional capacity it needs. A reservation reduces the available budget. Allocation converts the corresponding reservation into actual usage. Return unused reservations promptly. Shared buffers count once per underlying allocation. Only freeing that allocation returns the corresponding capacity to the budget.
+
+**Before an exclusive buffer changes hands, the Memory Manager checks the recipient’s budget.** On success, ownership and the memory charge move together to the recipient. Total Engine usage stays unchanged. If the transfer fails, the original owner retains both the buffer and the charge.
 
 **The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cask supplies block identifiers that distinguish databases and physical versions, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
 
-When layouts are compatible, a Vector can hold a read-only reference to a pinned cache block. If a copy is needed, reserve execution memory before copying and release the pin as soon as the original block is no longer needed. Each query has a separate limit on pinned bytes. Multiple references to the same block count once per query until that query drops its last pin on the block. The block becomes eligible for eviction only after all users release their pins and the safety conditions hold.
+When layouts are compatible, a Vector can hold a read-only reference to a pinned cache block. Pinning a shared block leaves ownership and the memory charge unchanged. If a copy is needed, reserve execution memory before copying and release the pin as soon as the original block is no longer needed. Each query has a separate limit on pinned bytes. Multiple references to the same block count once per query until that query drops its last pin on the block. The block becomes eligible for eviction only after all users release their pins and the safety conditions hold.
 
 ### Memory pressure and reclamation across queries
 
-The Memory Manager can coordinate reclamation across queries. The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. Spill writes intermediate operator state to temporary files used solely by that execution. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
+When there is no contention, a query may borrow idle capacity. Under contention, the Memory Manager limits further growth for queries using more than their current share and coordinates reclamation across queries. There is no guarantee of a fixed allocation ratio or a specific wait time.
 
-The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied. On failure or cancellation, release the execution’s reservations, memory, and block pins and remove its temporary files. L2 will cover thresholds, algorithms, interfaces, and implementation details.
+The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. Spill writes intermediate operator state to temporary files used solely by that execution. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
+
+The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied.
+
+### I/O scheduling and buffer lifetime
+
+I/O buffers share the Engine’s total memory budget dynamically with other managed allocations. The Runtime issues a request only when both buffer memory and I/O concurrency are available. It must avoid holding one resource for extended periods while waiting for the other. Under pressure, it cuts back on read-ahead first and adjusts I/O concurrency so that commits, Flush, and essential reclamation have both working memory and opportunities to issue I/O.
+
+On failure or cancellation, return unused reservations and request cancellation of outstanding I/O. Buffers must remain valid and charged while the underlying operation still accesses them. Only after that access ends may the execution drop the related pins, free the buffers, or reuse them. By the end of cleanup, the execution has released its memory and pins and removed its temporary files. L2 will cover thresholds, algorithms, interfaces, and implementation details.
 
 ### Background maintenance for native storage
 
@@ -179,14 +189,18 @@ Run acceptance tests against one standalone service process. The first release d
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
 | Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that each acknowledged correction and append appears exactly once. |
 
-### Memory and cache acceptance scenarios
+### Memory, cache, and I/O acceptance scenarios
 
 | Scenario | Procedure and expected result |
 | --- | --- |
+| Reservation, allocation, and growth | Reserve 4 MiB and allocate it in full. Verify that the available budget falls by only 4 MiB. Attempt to grow to 6 MiB, first denying and then granting the additional 2 MiB. Usage must stay at 4 MiB after denial and reach 6 MiB after approval and growth. Freeing the buffer restores the budget. |
+| Exclusive buffer transfer | Transfer an exclusive buffer from A to B. First give B insufficient capacity and verify that A retains the buffer and the full charge. Then give B enough capacity and verify that ownership and the charge move to B together. Total Engine usage must stay unchanged throughout both attempts. |
 | Block identity and rereads | Use the same block number with different contents in two native databases and in two physical versions within one database. Check each read view on cache hits and after eviction and reread. Each must return the contents for the correct database and version. |
 | Shared cache block | Query A pins the same 8 MiB block twice and B pins it once. The block occupies 8 MiB in the Engine and counts as 8 MiB against each query’s pin limit. As A drops its pins, its count stays at 8 MiB after the first release and falls to 0 after the second. B can still read the block. Once B drops its pin, the block is eligible for eviction. Only freeing it returns 8 MiB to the budget. |
 | Reclamation across queries and commit progress | Run continuous writes and count successful commits over successive intervals. Constrain memory so a request from query A causes an operator in query B to spill at a safe point. Record when B returns capacity and when A receives its grant. Verify that A receives it only after B has returned enough to cover the shortfall, both queries produce correct results, and commits keep progressing. Repeat with insufficient reclaimable memory. Verify that the request is throttled or rejected within a bounded time and committed data remains intact. |
-| Cancellation and temporary I/O failure | In separate runs, cancel a query during Spill and inject a temporary file write error. After the query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
+| Idle capacity and query contention | Run a large query alone and record the idle capacity it borrows, its wait time, and rows processed. Once it has borrowed memory, introduce a steady stream of short queries and concurrent writes to create memory contention. Verify that the large query faces limits on further growth and participates in reclamation when it exceeds its current share. Track waits for both query classes over successive intervals. Rows processed by the large query, completed short queries, and successful commits must all keep increasing. |
+| Memory and I/O contention | Run concurrent read-ahead and writes across attached databases. Exhaust available memory and I/O concurrency in separate runs. Verify that requests start only when both resources are available and that neither is held for extended periods while waiting for the other. Check that read-ahead shrinks, concurrency adjusts, managed memory including I/O buffers stays within the Engine’s total budget, and commits, Flush, and essential reclamation continue to complete. |
+| Cancellation and temporary I/O failure | Delay completion of a Spill write and cancel the query during the write. Until the underlying operation stops accessing the buffer, verify that the buffer remains charged, any related pins remain in place, and the buffer is neither freed nor reused. In a separate run, inject a temporary file write error. After each query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
 
 ### Proposed single-node benchmark methodology
 
