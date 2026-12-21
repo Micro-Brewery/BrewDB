@@ -2,40 +2,34 @@
 
 [中文](../../zh/arch/goal.md) · English
 
-BrewDB is an embeddable real-time analytics database for application developers. Applications can continuously append records, correct existing records by primary key, and use SQL to analyze the latest committed data directly.
+BrewDB is an embedded columnar database designed for analytics under sustained writes. The goal is to let applications continuously append rows, update them by primary key, and query the same data with SQL as soon as changes commit, without waiting for a refresh or copying data into another analytics system.
 
-## Core use case
+The first release will run inside the application process on a single machine. BrewDB’s own columnar engine will use vectorized execution and multiple CPU cores to accelerate large scans, joins, and aggregations. The aim is to keep interactive queries responsive while complex queries make steady progress.
 
-An application accepts new orders and updates the amounts or statuses of existing orders while serving aggregate queries for a dashboard and running long reports. Continuous appends and updates by primary key are equally important, though their proportions may vary across workloads.
+## Commits and snapshots
 
-## Correctness and visibility
+- All changes in a transaction take effect atomically. Once a commit succeeds, every new snapshot on any connection to the same engine immediately reflects that commit or a later update.
+- Once a long-running query acquires a snapshot, it uses that view of both table definitions and data until it finishes.
+- In durable mode, all acknowledged commits must survive a process crash.
 
-- Once a commit succeeds, every new read view acquired by any connection to the same database instance sees that commit or a subsequent update. No manual refresh is necessary.
-- Once a query acquires a snapshot, it uses the same view of the data until it finishes. Concurrent updates cannot cause a report to mix old and new versions.
-- In durable mode, writes acknowledged as successful must be recoverable after a process crash.
+## Compatibility and migration
 
-### Acceptance example for the order dashboard
+**Analytical SQL.** Priorities include filters, multi-table joins, grouped aggregations, sorting, and subqueries. To help developers assess migration costs, BrewDB will continue to use a pinned version of DuckDB as its SQL reference. Differential tests compare values, column names and types, row order where specified, and error categories. Reports identify differences and gaps in coverage.
 
-The database initially holds two orders for 100 yuan and 50 yuan. Report A acquires a snapshot before the correction and keeps running. After each successful commit, another connection queries the dashboard using a fresh read view.
+**Writes.** SQL and the structured batch API must apply the same rules for type conversion, constraints, conflict handling, and transactions to both appends and updates by primary key. Equivalent writes through either interface must produce the same results and errors and behave identically on commit and rollback.
 
-| Operation | Order count and total in Report A | Order count and total in a new query |
-|---|---|---|
-| Initial state | 2 orders, 150 yuan | 2 orders, 150 yuan |
-| Correct the first order from 100 yuan to 80 yuan by primary key and commit | 2 orders, 150 yuan | 2 orders, 130 yuan |
-| Append an order for 20 yuan and commit | 2 orders, 150 yuan | 3 orders, 150 yuan |
+**Data exchange.** BrewDB will use Apache Arrow to exchange columnar data with external tools. Round-trip tests check column definitions, values, and NULLs for supported types. Conversions at the boundary may require copying data.
 
-The corrected order must count exactly once. Since the initial and final totals are the same, the acceptance test must check both the order count and the total. In durable mode, terminate the process immediately after the final commit succeeds and reopen the database. A query must still return 3 orders totaling 150 yuan, with individual amounts of 80 yuan, 50 yuan, and 20 yuan.
+**Legacy and external interfaces.** Earlier versions also supported the PostgreSQL dialect and wire protocol and could read CSV and Parquet files. Compatibility claims for the first release require separate tests for SQL statements, driver versions, and sample files in each format. Reusing legacy APIs and opening native database files from earlier releases each require independent verification.
 
-## Priorities and acceptance criteria
+## Performance goals
 
-1. Correctness, snapshot consistency, and the recoverability of acknowledged writes are mandatory.
-2. The top performance goal is fast queries under sustained writes. Run dashboard aggregations and long queries concurrently under three workloads covering appends only, updates by primary key only, and a mix of both. Record sustained write throughput, P95 and P99 latencies for commits and for each query class, peak memory usage, and the failure rate. Report results separately when updates concentrate on a few primary keys.
-3. Preserve support for complex SQL analytics on a single machine. Separately compare analytical performance against the original BrewDB using the same environment and workload.
+**Sustained writes and fairness.** Write throughput should remain steady while short and long queries run concurrently, and all three classes of work must keep making progress. For appends only, updates by primary key only, and a mix of both, measure write throughput, P95 and P99 latency for commits and each query class, peak memory, and failure rate. Track wait times and completions over successive intervals for each class. Report results separately when updates concentrate on a few keys. Numerical targets will be set once the hardware and workloads are fixed.
 
-Numerical thresholds will be set once the hardware configuration and test workloads are fixed.
+**Single-machine analytics.** Pin a baseline commit on BrewDB’s `main` branch and a candidate commit. Alternate between the two builds in separate single-threaded and multithreaded runs on identical hardware and data with default production settings. Compare median latency and interquartile range for each TPC-H and ClickBench query. A reproducible regression on any query fails the performance criterion, even if the overall score improves.
 
-## Product scope
+## Future directions
 
-Embedded deployments on a single machine can run independently. The architecture leaves room for a standalone service and distributed deployments. A future object storage deployment will use S3 as its only external dependency for persistence.
+Future extensions include a standalone service, support for attaching Iceberg-backed databases, distributed execution, and separate compute and storage with S3 as the only external dependency for persistence. Highly concurrent transactions across multiple tables are outside the scope of the first release.
 
-Acceptance of the first release does not require a distributed cluster, support for highly concurrent transactions across multiple tables, or full replication of the legacy interfaces.
+See the [System Architecture (L1)](architecture.md) for details.
