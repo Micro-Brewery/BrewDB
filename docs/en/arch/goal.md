@@ -2,13 +2,17 @@
 
 [中文](../../zh/arch/goal.md) · English
 
-BrewDB is an embedded columnar database designed for analytics under sustained writes. The goal is to let applications continuously append rows, update them by primary key, and query the same data with SQL as soon as changes commit, without waiting for a refresh or copying data into another analytics system.
+BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability, with both single-node and distributed deployments.
 
-The first release will run inside the application process on a single machine. BrewDB’s own columnar engine will use vectorized execution and multiple CPU cores to accelerate large scans, joins, and aggregations. The aim is to keep interactive queries responsive while complex queries make steady progress.
+- **General-purpose OLAP** centers on large scans, joins, and aggregations. BrewDB’s columnar engine will use vectorized execution and multiple CPU cores to keep long reports moving while interactive queries stay responsive.
+- **AI agent observability** requires continuous ingestion of traces, spans, and events from model and tool calls while users concurrently query the latest committed data. Users should be able to reconstruct a complete call chain by trace ID and analyze latency percentiles, error rates, token usage, and costs over time windows.
+
+**BrewDB aims to run queries at least ten times as fast as DuckDB on a single node (≥10×). This target is unverified.** TPC-H, ClickBench, and the agent query suite will be evaluated separately. Distributed scaling efficiency will be measured independently.
 
 ## Commits and snapshots
 
-- All changes in a transaction take effect atomically. Once a commit succeeds, every new snapshot on any connection to the same engine immediately reflects that commit or a later update.
+- All changes in a transaction take effect atomically. On a single node, once a commit succeeds, every new snapshot on any connection to the same Engine immediately reflects that commit or a later update.
+- Distributed execution must propagate a consistent read view across participating nodes and coordinate commits among them.
 - Once a long-running query acquires a snapshot, it uses that view of both table definitions and data until it finishes.
 - In durable mode, all acknowledged commits must survive a process crash.
 
@@ -22,14 +26,16 @@ The first release will run inside the application process on a single machine. B
 
 **Legacy and external interfaces.** Earlier versions also supported the PostgreSQL dialect and wire protocol and could read CSV and Parquet files. Compatibility claims for the first release require separate tests for SQL statements, driver versions, and sample files in each format. Reusing legacy APIs and opening native database files from earlier releases each require independent verification.
 
-## Performance goals
+## Sustained writes and performance regressions
 
-**Sustained writes and fairness.** Write throughput should remain steady while short and long queries run concurrently, and all three classes of work must keep making progress. For appends only, updates by primary key only, and a mix of both, measure write throughput, P95 and P99 latency for commits and each query class, peak memory, and failure rate. Track wait times and completions over successive intervals for each class. Report results separately when updates concentrate on a few keys. Numerical targets will be set once the hardware and workloads are fixed.
+Writes, interactive queries, and long reports should all make steady progress under sustained appends, updates by primary key, or a mix of both. Measure write throughput, the delay from ingestion to query visibility, and tail latency for commits and each query class separately.
 
-**Single-machine analytics.** Pin a baseline commit on BrewDB’s `main` branch and a candidate commit. Alternate between the two builds in separate single-threaded and multithreaded runs on identical hardware and data with default production settings. Compare median latency and interquartile range for each TPC-H and ClickBench query. A reproducible regression on any query fails the performance criterion, even if the overall score improves.
+Independently of the DuckDB target, no TPC-H or ClickBench query may show a reproducible regression against the baseline on BrewDB’s original `main` branch.
 
-## Future directions
+## Deployment and extensions
 
-Future extensions include a standalone service, support for attaching Iceberg-backed databases, distributed execution, and separate compute and storage with S3 as the only external dependency for persistence. Highly concurrent transactions across multiple tables are outside the scope of the first release.
+A single-node deployment runs as a standalone database service with one Engine per service process. A distributed deployment runs one Engine per compute node. Each Engine owns a separate Runtime. Single-node validation can come first. The timeline for cluster delivery remains open.
+
+Future extensions include attaching Iceberg-backed databases and separating compute from storage with S3 as the only external dependency for persistence. Highly concurrent transactions across multiple tables are outside the scope of the first release.
 
 See the [System Architecture (L1)](architecture.md) for details.

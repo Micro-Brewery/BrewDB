@@ -2,23 +2,25 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
-BrewDB targets embedded real-time analytics on a single machine. Applications continuously write orders through SQL or a structured batch API while querying the latest committed data with SQL. Long-running reports retain the snapshot they acquire at the start.
+BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability, with both single-node and distributed deployments.
 
 This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. L2 will cover the division into crates, API signatures, and algorithms.
 
-## 1. Engine lifecycle and attached databases
+## 1. Deployment, sessions, and attached databases
 
-**An Engine represents a running instance of BrewDB.** Each connection to an Engine establishes its own session. The Engine owns a Runtime and uses the Database Manager to manage multiple attached databases. Each attached database is a Database.
+- **Single-node deployment.** BrewDB runs as a standalone database service. Each service process creates and manages one Engine.
+- **Distributed deployment.** Each compute node runs one Engine. Nodes cooperate on queries and writes while managing their own resources.
 
-- **Embedded mode.** The host application creates and shuts down each Engine. It can create and manage multiple independent Engines in one process. BrewDB requires no process-wide singleton.
-- **Standalone service.** Each service process has exactly one Engine. Its Runtime manages compute, memory, and I/O resources across the process.
-- **Distributed deployment.** In the future, each compute node will run one Engine.
+Each Engine owns a Runtime and uses the Database Manager to manage multiple attached databases. Each client connection to the service establishes an independent session. The session maintains transaction context for SQL queries, SQL writes, and structured batch writes.
 
-The diagram shows the request path within one Engine and expands only one attached database. Thin arrows represent requests and control flow. Thick arrows represent data batches.
+The top half of the diagram shows the Engine receiving a request and expands one attached database. The bottom half shows how two compute nodes cooperate. Thin arrows represent requests and control flow. Thick arrows represent data batches.
 
 ```text
-Engine
-  Sessions (one per connection)
+Clients (SQL or structured batch writes)
+  |
+  v
+Engine (one per service process or compute node)
+  Sessions (one per client connection)
     |
     +--> Database Manager ----------> Database (one of many)
     |                                   |
@@ -28,10 +30,14 @@ Engine
          |         |                    |
          |         | <===== read ====== |  Storage
          |         | ===== write =====> |
-     +---+
-     v
-  Runtime (shared by all sessions and databases)
-    Task scheduling, Worker Pool, memory, I/O
+         v
+  Runtime (local scheduling, Worker Pool, memory, I/O)
+
+Distributed execution
+  Engine A (Runtime A)                       Engine B (Runtime B)
+    Coordinator -------- read view ---------> Participant
+    Coordinator <----- commit coordination -> Participant
+    Query Engine <======== Exchange ========> Query Engine
 ```
 
 A session initiates a request. The Database Manager resolves the database name, and the Transaction Coordinator determines the scope of reads and writes for the request. The Query Engine binds objects against the read view, runs the plan using the Runtime, and reads batches directly from Storage or writes them directly to Storage. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
@@ -39,7 +45,7 @@ A session initiates a request. The Database Manager resolves the database name, 
 | Component | Responsibilities |
 | --- | --- |
 | Database Manager | Manages attachment, detachment, and the lifecycle of attached databases. Resolves database names, routes requests to the corresponding databases, and keeps references valid while in use. |
-| Transaction Coordinator | Manages the scope of a SQL transaction from start to commit or rollback. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
+| Transaction Coordinator | Manages the transaction lifecycle for both interfaces. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read from and write to Storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
 | Catalog | Resolves object names within a database and provides stable object identities, versioned table definitions, and constraint definitions. |
@@ -53,9 +59,9 @@ The first release will support native databases. In the future, the same Engine 
 ## 2. Two entry points with shared execution semantics
 
 - **SQL.** Queries and DML both go through parsing, binding, optimization, and physical planning. Read operators can feed write operators directly, as in `INSERT ... SELECT`.
-- **Structured batch API.** This API directly accepts requests to append records or update them by primary key and can skip SQL text parsing. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
+- **Structured batch API.** The service accepts structured requests to append records or update them by primary key and can skip SQL text parsing. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
 
-After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, and commit. The Query Engine executes writes, Storage holds pending changes, and the Transaction Protocol determines when to publish them. The first release has no separate Write Engine.
+After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, and commit. The Query Engine executes writes, Storage holds pending changes, and the Transaction Protocol determines when to publish them. The design calls for no separate Write Engine in the first release.
 
 A physical plan describes operators, their inputs and outputs, and their dependencies. Cursors, aggregation tables, and buffers belong to an individual execution. Vectorized and compiled execution share physical operators and their semantics. The choice of execution mode leaves query results, error handling, and transaction boundaries unchanged.
 
@@ -65,9 +71,11 @@ A physical plan describes operators, their inputs and outputs, and their depende
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
-**Publication must be atomic.** The Transaction Protocol checks for concurrent conflicts and publishes data and related metadata together in one atomic step. In durable mode, a commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. After success, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
+**Publication must be atomic.** The Transaction Protocol checks for concurrent conflicts and publishes data and related metadata together in one atomic step. In durable mode, a commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
 
-### Read and write paths for the order dashboard
+**Cross-node transactions require coordinated commit.** For each attached database, the Transaction Coordinator must propagate a consistent read view to all participating nodes so they use the same table definitions and data snapshot. When writes span nodes, the coordinator and all participants must agree on a single commit or rollback outcome to prevent partial visibility. Atomicity across databases still depends on each database’s transaction protocol.
+
+### Read and write paths for a single-node order dashboard
 
 The report, writer, and dashboard access the same attached database through separate connections on one Engine. Report A first acquires a snapshot and binds the orders table against that view. The scan operator reads visible orders from Storage and sends batches to the aggregation operator. The writer corrects the first order by primary key and commits, then appends the third order in a separate commit. Each write produces pending changes that the Transaction Protocol then validates and publishes. Each dashboard query acquires a fresh read view.
 
@@ -82,7 +90,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 ### Failure, cancellation, and recovery
 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
-- **The commit decision is made but the response is lost.** The committed append stands even if the caller times out or requests cancellation. Before retrying, the caller must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
+- **The commit decision is made but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
 - **The process crashes in durable mode.** When the database reopens, recovery uses durable transaction decisions to restore committed data and metadata. Uncommitted changes must remain invisible. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
 
 ## 4. Types and batches
@@ -101,28 +109,37 @@ Producers must specify who owns each buffer and how long it can be borrowed. Whe
 
 Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
 
-## 5. Single-machine runtime
+## 5. Runtime on each node
 
-Each Engine owns one Runtime. Work across all its sessions and attached databases shares the Runtime’s task scheduler, Worker Pool, memory, and I/O resources. The first release follows the execution model on BrewDB’s main branch, where the calling thread participates directly in execution.
+Each Engine’s Runtime schedules local session requests, tasks from other nodes, and background work. All attached databases share the local Worker Pool and the node’s memory and I/O budgets.
 
-1. Pipelines run in dependency order. Each Pipeline can borrow additional worker threads from the Worker Pool through a Lease. It returns them when it finishes. The lease limit applies only to additional workers. It places no cap on the total number of calling threads entering the Engine concurrently.
-2. The calling thread and borrowed workers claim Morsels (independently processable units of work) on demand and execute the same immutable operator definitions. Tasks share Global State within a single execution. Each execution task has exclusive use of its Local State.
+1. The Runtime schedules Pipelines in dependency order. Each Pipeline borrows workers from the local Worker Pool through a Lease and returns them when it finishes.
+2. Workers claim Morsels (independently processable units of work) on demand and execute the same immutable operator definitions. Tasks share Global State within a single execution on one node. Each execution task has exclusive use of its Local State.
 3. When merging is necessary, operators merge local results into shared state during Combine. Once all inputs are complete, Finalize finishes processing so that Pipelines that depend on the results can proceed. On cancellation, tasks stop claiming new work, clean up local and shared resources, and return the Lease.
 
-The Runtime manages hierarchical memory budgets at the Engine, query, and operator levels. It manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation.
+The Runtime manages hierarchical memory budgets at the Engine, query, and operator levels. It manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the node’s resource budgets even when it runs on dedicated threads.
 
-The first release allows background tasks to use dedicated threads. The owning Engine’s Runtime still manages their resource consumption. The first release does not require time slicing, dynamic scaling, or the ability to suspend and resume every Driver. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for blocked tasks, and scheduling policies.
+The first release does not require time slicing, dynamic scaling, or the ability to suspend and resume every Driver. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for blocked tasks, and scheduling policies.
 
-## 6. Scope for future extensions
+## 6. Distributed execution
 
-In the future, a plan may be divided into independently deployable Fragments that pass batches through Exchange. Data and references that cross process boundaries must be independent of execution location and cannot rely on local memory addresses. Retries must preserve the original read view. When writes are involved, the commit outcome must be established before retrying to avoid publishing the same changes twice.
+The Query Engine divides plans into Fragments and assigns them to participating nodes. Nodes transfer batches through Exchange and account for execution tasks and transfer buffers within their local budgets. Data and references that cross process boundaries cannot rely on local memory addresses. Retries must preserve the original read view. When writes are involved, the commit outcome must be established before retrying to avoid publishing the same changes twice.
 
-Embedded deployments on a single machine can run independently. A standalone service, distributed clusters, and an object storage deployment with S3 as its only external dependency for persistence are future extensions. Acceptance of the first release also does not require support for highly concurrent transactions across multiple tables or full replication of the legacy interfaces.
+Both single-node and distributed deployments are architectural goals. Single-node validation can come first. The timeline for cluster delivery remains open. A future deployment with separate compute and storage would depend only on S3 for external persistence. Acceptance of the first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
 
 ## 7. Acceptance criteria
 
 1. **Correctness and recovery.** Apply the same set of order changes separately through SQL and the batch API. Compare results, constraint errors, conflicts, and rollback behavior. Cover old snapshots, new read views, table definition changes, incompatible cross-database writes, cancellation before commit, lost responses, and reopening after a crash. After a failure, check every affected table to verify that no partial changes became visible.
-2. **Mixed workloads and fairness.** Run dashboard aggregations and long reports concurrently under workloads consisting of appends only, updates by primary key only, and a mix of both. Report results separately when updates concentrate on a few primary keys. Record sustained write throughput, P95 and P99 latencies for commits and for each query class, peak memory usage, and the failure rate. Examine waits and completion progress over successive intervals for writes, short queries, and long queries to identify any class of requests that makes no progress for an extended period.
-3. **Single-machine analytical performance.** Pin both the baseline commit on BrewDB’s `main` branch and the candidate commit. Use default production settings and identical hardware, data, and test conditions for separate single-threaded and multithreaded tests. For each TPC-H and ClickBench query, alternate runs of the baseline and the candidate. Retain samples, failure records, medians, and interquartile ranges. An aggregate score cannot offset a reproducible regression in any query. Mark results as pending verification wherever noise remains a possible explanation.
+2. **General-purpose OLAP and write fairness.** Run large scans, joins, and aggregations alongside interactive queries. Test appends only, updates by primary key only, and a mix of both. Record sustained write throughput, P95 and P99 latencies for commits and each query class, peak memory usage, and failure rate. Track waits and completions over successive intervals for writes, short queries, and long queries. Report results separately when updates concentrate on a few primary keys.
+3. **AI agent observability.** Continuously ingest traces, spans, and events from model and tool calls. Run concurrent queries to verify complete call chains by trace ID and check latency percentiles, error rates, token usage, and costs over time windows. Measure the delay from ingestion to query visibility and verify that fresh read views reflect newly committed data.
+4. **Distributed execution.** Verify that nodes share a consistent read view and agree on commit or rollback, retries never publish changes twice, and every node releases resources after cancellation. Report node counts, total resources, and scaling efficiency separately. Speedups from adding nodes do not count toward the single-node target.
 
-These are acceptance requirements. No performance experiments have been run yet. Numerical thresholds will be set once the hardware configuration and test workloads are fixed.
+### Proposed single-node benchmark methodology
+
+**BrewDB aims to run queries at least ten times as fast as DuckDB on a single node (≥10×). This target is unverified.** The following measurement approach is a proposal.
+
+- Pin both versions and configurations, the data, and the full query sets. Use the same machine and identical CPU, memory, and I/O budgets. Match query semantics, timing boundaries, warmups, and repetition counts. Compare cold and warm runs separately at each concurrency level. Verify result correctness first.
+- For each query, divide DuckDB’s median elapsed time by BrewDB’s. Take the geometric mean of all query ratios separately for TPC-H, ClickBench, and the agent query suite. Each suite must reach ≥10×. Retain every query’s samples, median, interquartile range, and failures. No query may be omitted. A failed query or incorrect result prevents the suite from passing.
+- For mixed agent workloads, hold write pressure and visibility requirements constant and compare queries over the same visible data. Report sustained ingestion throughput and P95 and P99 write and query latencies separately. Evaluate throughput and latency independently.
+
+**The regression criterion against the original `main` branch applies independently.** Pin both the baseline commit on BrewDB’s original `main` branch and the candidate commit. Use default production settings and identical hardware, data, and test conditions for separate single-threaded and multithreaded tests. For each TPC-H and ClickBench query, alternate runs of the baseline and the candidate. Retain samples, failure records, medians, and interquartile ranges. An aggregate score cannot offset a reproducible regression in any query. Mark results as pending verification wherever noise remains a possible explanation.
