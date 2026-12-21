@@ -8,9 +8,9 @@ This document translates the [Product Positioning and Design Goals (L0)](goal.md
 
 ## 1. Deployment, sessions, and attached databases
 
-Each service process creates one Engine that manages multiple attached databases through DatabaseManager. Each client connection establishes an independent session with its own transaction context. All sessions and attached databases share the Engine’s single Runtime.
+Each service process creates one Engine that manages multiple attached databases (AttachedDatabase) through DatabaseManager. Each client connection establishes an independent session with its own transaction context. All sessions and attached databases share the Engine’s single Runtime.
 
-The diagram shows one attached Database in detail. Thin arrows represent requests and control flow. Thick arrows represent data batches.
+The diagram shows one native attached database in detail. Thin arrows represent requests and control flow. Thick arrows represent data batches.
 
 ```text
 Clients (SQL or structured batch writes)
@@ -21,13 +21,13 @@ Engine (one per service process)
     |
     +--> DatabaseManager <---------> MetaStore (local registry)
     |         |
-    |         +-- open or reuse ---> Database (one of many)
+    |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Transaction Protocol
+    +--> Transaction Coordinator ----> | Transaction Manager
     |                                  |
     +--> Query Engine ---------------> | Catalog
          |         |                   |
-         |         | <===== read ===== | Storage (local persistence)
+         |         | <===== read ===== | Cask
          |         | ===== write ====> |
          v
   Runtime (shared Worker Pool, memory and I/O budgets)
@@ -35,43 +35,49 @@ Engine (one per service process)
 
 The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
 
-**The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly from Storage or write them directly to Storage. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
+**The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly from Cask or write them directly to it. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
 
 | Component | Responsibilities |
 | --- | --- |
 | MetaStore | Persists the service-wide database registry locally. |
 | DatabaseManager | Manages attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Manages the transaction lifecycle for both interfaces. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
-| Query Engine | Builds and executes physical plans for queries and writes. Its operators read from and write to Storage directly. |
+| Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
-| Catalog | Resolves object names within a database and provides stable object identities, versioned table definitions, and constraint definitions. |
-| Transaction Protocol | Checks for conflicts among concurrent changes, decides whether to commit or roll back, ensures atomic visibility, and determines transaction outcomes during recovery. |
-| Storage | Supports scans, index access, appends, and updates by primary key. Manages data versions, physical layout, persistence, and background maintenance. |
+| Transaction Manager | Implements the Transaction Protocol within a native database. Supplies the database’s read view, checks for conflicts, and makes a single commit or rollback decision for catalog and data changes. |
+| Catalog | Resolves names within the database, manages stable object identifiers, versioned table definitions, and constraints, and interprets metadata changes. |
+| Cask (native storage) | Supports scans, index access, appends, and updates by primary key. Manages physical data versions, layouts, and indexes. Handles write-ahead logging (WAL), checkpoints, and physical recovery. |
 
-**An attached database is a first-class unit of extension.** Each database owns or delegates its Catalog, Transaction Protocol, and Storage. Sharing a Runtime leaves each database’s commit boundary intact. Whether writes across databases can commit atomically depends on the transaction protocols of all participating databases.
+**An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. Whether writes across databases can commit atomically depends on the transaction protocols of all participating databases.
 
-The first release will support native databases. In the future, the same Engine may attach both native and Iceberg-backed databases. When integrating Iceberg or a lake table format developed in-house, BrewDB must publish changes to external tables through a protocol that other readers and writers also follow. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
+The first release focuses on native databases. All persistent tables in a native database use Cask. The Transaction Manager, Catalog, and Cask are peers within the database. The Catalog manages logical definitions and Cask independently manages physical data. The native database coordinates DDL that affects both.
+
+In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Changes to Iceberg tables or an in-house lake table format must follow the respective protocol shared by readers and writers. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
 ## 2. Two entry points with shared execution semantics
 
 - **SQL.** Queries and DML both go through parsing, binding, optimization, and physical planning. Read operators can feed write operators directly, as in `INSERT ... SELECT`.
 - **Structured batch API.** The service accepts structured requests to append records or update them by primary key and can skip SQL text parsing. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
 
-After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, commit, and rollback. The Query Engine executes writes, Storage holds pending changes, and the Transaction Protocol determines when to publish them. In durable mode, the target native database persists writes from both interfaces locally. The design calls for no separate Write Engine in the first release.
+After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, commit, and rollback. In durable mode, the target native database persists writes from both interfaces locally. The design calls for no separate Write Engine in the first release.
+
+**The Query Engine performs relational operations and evaluates expressions. Cask applies physical changes.** For an update with a general predicate, the Query Engine can scan data, filter rows, and compute new values. For corrections by primary key, the write operator can pass a batch of keys and replacement values directly to Cask. Cask locates the rows and stages the changes without requiring the caller to obtain physical locations first. If a key is absent, an ordinary update leaves it absent. An Upsert inserts a row subject to the table’s constraints.
 
 A physical plan describes operators, their inputs and outputs, and their dependencies. Cursors, aggregation tables, and buffers belong to an individual execution. Vectorized and compiled execution share physical operators and their semantics. The choice of execution mode leaves query results, error handling, and transaction boundaries unchanged.
 
 ## 3. Read views and atomic commit
 
-**A read view governs both table definitions and data.** Binding resolves columns and constraints using stable object identities and table definition versions. Execution can access only data versions compatible with the bound definition. Before reusing a plan, check compatibility and either rebind or report an error if the plan is invalid. A query that has acquired a snapshot keeps its original view. Background maintenance must retain the versions that the query still needs. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
+**Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cask. A long-lived TableStorage manages the physical data for a given table in Cask. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
+
+**A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cask must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. Before reusing a plan, check compatibility and either rebind or report an error if the plan is invalid. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
-**Publication must be atomic.** The Transaction Protocol checks for concurrent conflicts and publishes data and related metadata together in one atomic step. In durable mode, a commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
+**Catalog and data changes share one atomic boundary for publication and recovery.** The native database publishes both sets of changes together and follows the same Transaction Manager decision during recovery. In durable mode, a commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
 
 ### Read and write paths for a single-node order dashboard
 
-The report, writer, and dashboard access the same attached database through separate connections on one Engine. Report A first acquires a snapshot and binds `sales.public.orders` against that view. The scan operator reads visible orders from Storage and sends batches to the aggregation operator. The writer corrects the first order by primary key and commits, then appends the third order in a separate commit. Each write produces pending changes that the Transaction Protocol then validates and publishes. Each dashboard query acquires a fresh read view.
+The report, writer, and dashboard access the same attached database through separate connections on one Engine. Report A first acquires a snapshot and binds `sales.public.orders` against that view. The scan operator reads visible orders from Cask and sends batches to the aggregation operator. The writer corrects the first order by primary key and commits, then appends the third order in a separate commit. Each dashboard query acquires a fresh read view.
 
 | Point in time | Report A | Dashboard | Order amounts visible to the dashboard (in primary key order) |
 | --- | --- | --- | --- |
@@ -85,7 +91,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
 - **The commit decision is made but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
-- **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. The database recovers committed data and metadata from locally persisted transaction decisions and changes. Uncommitted changes must remain invisible. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
+- **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. Cask restores physical data using the WAL and any available valid checkpoint. The Catalog interprets metadata changes. Both expose only committed results. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
 
 ## 4. Types and batches
 
@@ -101,7 +107,7 @@ The in-memory format builds on `brew-vector`, developed in-house on BrewDB’s m
 
 Producers must specify who owns each buffer and how long it can be borrowed. When passing data between tasks, transfer ownership, retain a valid shared reference, or copy the data. A shared buffer counts against the memory budget only once. Its allocation returns to the budget when the last holder releases it.
 
-Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
+Chunks carry data only within the Engine. The common write path neither depends on Cask’s physical layout nor constructs Row Groups. Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
 
 ## 5. Shared Runtime in the single-node service
 
@@ -114,6 +120,21 @@ The Runtime schedules session requests and background work. All sessions and att
 The Runtime manages hierarchical memory budgets at the Engine, query, and operator levels. It manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
 
 The first release does not require time slicing, dynamic scaling, or the ability to suspend and resume every Driver. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for blocked tasks, and scheduling policies.
+
+### Background maintenance for native storage
+
+Cask sets storage maintenance policy. The Runtime schedules maintenance tasks and charges their resource use to the budgets shared with foreground requests.
+
+| Operation | Responsibility |
+| --- | --- |
+| Flush | Writes in-memory data to local storage. Committed changes become visible without waiting for a flush. |
+| Compaction | Rewrites existing data to improve the physical layout. It can run through a Pipeline without SQL planning. |
+| Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. |
+| GC (garbage collection) | Reclaims obsolete versions and storage space. It runs as an ordinary Runtime background task and requires no Pipeline. |
+
+**Compaction changes only the physical layout.** Publishing a new layout must preserve changes committed while compaction was running. The same snapshot must yield the same logical results across the switch, and existing readers must be able to continue.
+
+The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cask reclaims physical data. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
 
 ## 6. Boundaries for future extensions
 
@@ -128,9 +149,18 @@ Separating compute from storage remains a future direction. Cluster topology, le
 
 Run acceptance tests against one standalone service process. The first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
 
-1. **Correctness and recovery.** Access the same table by its three-part name from multiple sessions and verify that the database opens on demand and sessions reuse its handle. Apply the same set of order changes separately through SQL and the batch API. Compare results, constraint errors, conflicts, and rollback behavior. Cover old snapshots, new read views, table definition changes, incompatible cross-database writes, cancellation before commit, lost responses, and reopening after a crash. After a failure, check every affected table to verify that no partial changes became visible.
+1. **Correctness and recovery.** Access the same table by its three-part name from multiple sessions and verify that the database opens on demand and sessions reuse its handle. Test incompatible cross-database writes, cancellation before commit, and lost responses. Check every affected table against the transaction decision to rule out partial publication. Also run the native database tests below.
 2. **General-purpose OLAP and write fairness.** Run large scans, joins, and aggregations alongside interactive queries. Test appends only, updates by primary key only, and a mix of both. Record sustained write throughput, P95 and P99 latencies for commits and each query class, peak memory usage, and failure rate. Track waits and completions over successive intervals for writes, short queries, and long queries. Report results separately when updates concentrate on a few primary keys.
 3. **AI agent observability.** Continuously ingest traces, spans, and events from model and tool calls. Run concurrent queries to verify complete call chains by trace ID and check latency percentiles, error rates, token usage, and costs over time windows. Measure the delay from ingestion to query visibility and verify that fresh read views reflect newly committed data.
+
+### Native database acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Batched writes by primary key | Run the same appends and corrections by primary key through SQL and the structured batch API from identical initial states. Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. |
+| Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
+| Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
+| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that each acknowledged correction and append appears exactly once. |
 
 ### Proposed single-node benchmark methodology
 
