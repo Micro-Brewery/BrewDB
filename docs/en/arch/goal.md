@@ -2,19 +2,18 @@
 
 [中文](../../zh/arch/goal.md) · English
 
-BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability, with both single-node and distributed deployments.
+BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
 - **General-purpose OLAP** centers on large scans, joins, and aggregations. BrewDB’s columnar engine will use vectorized execution and multiple CPU cores to keep long reports moving while interactive queries stay responsive.
 - **AI agent observability** requires continuous ingestion of traces, spans, and events from model and tool calls while users concurrently query the latest committed data. Users should be able to reconstruct a complete call chain by trace ID and analyze latency percentiles, error rates, token usage, and costs over time windows.
 
-**BrewDB aims to run queries at least ten times as fast as DuckDB on a single node (≥10×). This target is unverified.** TPC-H, ClickBench, and the agent query suite will be evaluated separately. Distributed scaling efficiency will be measured independently.
+**BrewDB aims to run queries at least ten times as fast as DuckDB on a single node (≥10×) with the same hardware, data, and test conditions. This target is unverified.** TPC-H, ClickBench, and the agent query suite will be evaluated separately.
 
 ## Commits and snapshots
 
 - All changes in a transaction take effect atomically. On a single node, once a commit succeeds, every new snapshot on any connection to the same Engine immediately reflects that commit or a later update.
-- Distributed execution must propagate a consistent read view across participating nodes and coordinate commits among them.
 - Once a long-running query acquires a snapshot, it uses that view of both table definitions and data until it finishes.
-- In durable mode, all acknowledged commits must survive a process crash.
+- In durable mode, the service must recover all acknowledged commits from local storage after a process crash.
 
 ## Compatibility and migration
 
@@ -34,8 +33,8 @@ Independently of the DuckDB target, no TPC-H or ClickBench query may show a repr
 
 ## Deployment and extensions
 
-A single-node deployment runs as a standalone database service with one Engine per service process. A distributed deployment runs one Engine per compute node. Each Engine owns a separate Runtime. Single-node validation can come first. The timeline for cluster delivery remains open.
+Each service process runs one Engine. Sessions and attached databases share its Runtime. Highly concurrent transactions across multiple tables are outside the scope of the first release.
 
-Future extensions include attaching Iceberg-backed databases and separating compute from storage with S3 as the only external dependency for persistence. Highly concurrent transactions across multiple tables are outside the scope of the first release.
+Distributed execution, Iceberg-backed databases, and separation of compute and storage are possible future extensions.
 
 See the [System Architecture (L1)](architecture.md) for details.
