@@ -28,9 +28,10 @@ Engine (one per service process)
     +--> Query Engine ---------------> | Catalog
          |         |                   |
          |         | <===== read ===== | Cask
-         |         | ===== write ====> |
-         v
-  Runtime (shared Worker Pool, memory and I/O budgets)
+         |         | ===== write ====> |   |
+         v                                 v
+  Runtime (shared by all sessions and attached databases)
+    Worker Pool, Memory Manager, Buffer Manager, I/O budget
 ```
 
 The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
@@ -105,7 +106,7 @@ The in-memory format builds on `brew-vector`, developed in-house on BrewDB’s m
 | Vector | Holds a LogicalType and one column of data, recording the actual validity of each value. |
 | Chunk | Contains equal-length Vectors, an independent row count, and an optional row selection. It can represent a row count even with no output columns. |
 
-Producers must specify who owns each buffer and how long it can be borrowed. When passing data between tasks, transfer ownership, retain a valid shared reference, or copy the data. A shared buffer counts against the memory budget only once. Its allocation returns to the budget when the last holder releases it.
+Producers must specify who owns each buffer and how long it can be borrowed. When passing data between tasks, transfer ownership, retain a valid shared reference, or copy the data. A borrowed cache block must remain pinned for the entire borrow.
 
 Chunks carry data only within the Engine. The common write path neither depends on Cask’s physical layout nor constructs Row Groups. Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
 
@@ -117,9 +118,25 @@ The Runtime schedules session requests and background work. All sessions and att
 2. Workers claim Morsels (independently processable units of work) on demand and execute the same immutable operator definitions. Tasks share Global State within a single execution. Each execution task has exclusive use of its Local State.
 3. When merging is necessary, operators merge local results into shared state during Combine. Once all inputs are complete, Finalize finishes processing so that Pipelines that depend on the results can proceed. On cancellation, tasks stop claiming new work, clean up local and shared resources, and return the Lease.
 
-The Runtime manages hierarchical memory budgets at the Engine, query, and operator levels. It manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
+The Runtime manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
 
 The first release does not require time slicing, dynamic scaling, or the ability to suspend and resume every Driver. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for blocked tasks, and scheduling policies.
+
+### Memory budgets and block caching
+
+**A single Memory Manager in the Runtime manages the Engine’s memory budget.** Caches, writes, query execution, and background work across all attached databases share a single memory budget dynamically. The Memory Manager keeps working space available for commits, Flush, and essential reclamation. Hierarchical query and operator budgets fall within the Engine limit. This limit covers only managed memory. Process resident set size (RSS) is measured separately.
+
+A reservation reduces the available budget. Allocation converts the corresponding reservation into actual usage. Unused reservations must be returned promptly. Shared buffers count once per underlying allocation. Only freeing that allocation returns the corresponding capacity to the budget.
+
+**The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cask supplies block identifiers that distinguish databases and physical versions, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
+
+When layouts are compatible, a Vector can hold a read-only reference to a pinned cache block. If a copy is needed, reserve execution memory before copying and release the pin as soon as the original block is no longer needed. Each query has a separate limit on pinned bytes. Multiple references to the same block count once per query until that query drops its last pin on the block. The block becomes eligible for eviction only after all users release their pins and the safety conditions hold.
+
+### Memory pressure and reclamation across queries
+
+The Memory Manager can coordinate reclamation across queries. The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. Spill writes intermediate operator state to temporary files used solely by that execution. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
+
+The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied. On failure or cancellation, release the execution’s reservations, memory, and block pins and remove its temporary files. L2 will cover thresholds, algorithms, interfaces, and implementation details.
 
 ### Background maintenance for native storage
 
@@ -127,7 +144,7 @@ Cask sets storage maintenance policy. The Runtime schedules maintenance tasks an
 
 | Operation | Responsibility |
 | --- | --- |
-| Flush | Writes in-memory data to local storage. Committed changes become visible without waiting for a flush. |
+| Flush | Cask persists data from write buffers to local storage. Committed changes become visible without waiting for a flush. |
 | Compaction | Rewrites existing data to improve the physical layout. It can run through a Pipeline without SQL planning. |
 | Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. |
 | GC (garbage collection) | Reclaims obsolete versions and storage space. It runs as an ordinary Runtime background task and requires no Pipeline. |
@@ -161,6 +178,15 @@ Run acceptance tests against one standalone service process. The first release d
 | Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
 | Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that each acknowledged correction and append appears exactly once. |
+
+### Memory and cache acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Block identity and rereads | Use the same block number with different contents in two native databases and in two physical versions within one database. Check each read view on cache hits and after eviction and reread. Each must return the contents for the correct database and version. |
+| Shared cache block | Query A pins the same 8 MiB block twice and B pins it once. The block occupies 8 MiB in the Engine and counts as 8 MiB against each query’s pin limit. As A drops its pins, its count stays at 8 MiB after the first release and falls to 0 after the second. B can still read the block. Once B drops its pin, the block is eligible for eviction. Only freeing it returns 8 MiB to the budget. |
+| Reclamation across queries and commit progress | Run continuous writes and count successful commits over successive intervals. Constrain memory so a request from query A causes an operator in query B to spill at a safe point. Record when B returns capacity and when A receives its grant. Verify that A receives it only after B has returned enough to cover the shortfall, both queries produce correct results, and commits keep progressing. Repeat with insufficient reclaimable memory. Verify that the request is throttled or rejected within a bounded time and committed data remains intact. |
+| Cancellation and temporary I/O failure | In separate runs, cancel a query during Spill and inject a temporary file write error. After the query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
 
 ### Proposed single-node benchmark methodology
 
