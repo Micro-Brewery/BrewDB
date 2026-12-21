@@ -4,7 +4,7 @@
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
-This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. L2 will cover the division into crates, API signatures, and algorithms.
+This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. L2 will cover implementation details such as crate boundaries, interfaces, thread pools, system calls, thresholds, and algorithms, including queue algorithms.
 
 ## 1. Deployment, sessions, and attached databases
 
@@ -31,7 +31,7 @@ Engine (one per service process)
          |         | ===== write ====> |   |
          v                                 v
   Runtime (shared by all sessions and attached databases)
-    Worker Pool, Memory Manager, Buffer Manager, I/O scheduling
+    Worker Pool, Memory Manager, Buffer Manager, I/O Manager
 ```
 
 The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
@@ -45,6 +45,7 @@ The single-node design follows the original `main` branch in keeping a local dat
 | Transaction Coordinator | Manages the transaction lifecycle for both interfaces. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
+| FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs I/O through bound file handles. |
 | Transaction Manager | Implements the Transaction Protocol within a native database. Supplies the database’s read view, checks for conflicts, and makes a single commit or rollback decision for catalog and data changes. |
 | Catalog | Resolves names within the database, manages stable object identifiers, versioned table definitions, and constraints, and interprets metadata changes. |
 | Cask (native storage) | Supports scans, index access, appends, and updates by primary key. Manages physical data versions, layouts, and indexes. Handles write-ahead logging (WAL), checkpoints, and physical recovery. |
@@ -74,7 +75,7 @@ A physical plan describes operators, their inputs and outputs, and their depende
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
-**Catalog and data changes share one atomic boundary for publication and recovery.** The native database publishes both sets of changes together and follows the same Transaction Manager decision during recovery. In durable mode, a commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
+**Catalog and data changes share one atomic boundary for publication and recovery.** The native database publishes both sets of changes together and follows the same Transaction Manager decision during recovery. In durable mode, Cask orders writes and synchronization according to recovery dependencies. A commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
 
 ### Read and write paths for a single-node order dashboard
 
@@ -91,7 +92,8 @@ The corrected order must count exactly once. Since the initial and final totals 
 ### Failure, cancellation, and recovery
 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
-- **The commit decision is made but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
+- **WAL synchronization fails and the commit outcome cannot be determined.** Return “outcome unknown,” preserve the recovery materials, and prohibit blind retries of the write. Suspend all writes and new transactions in the affected database. Existing read-only queries may finish only if the fault is isolated and continued reads are verified safe. Otherwise, stop reads there as well. Reopen the database only after recovery and successful validation. Independent, unaffected databases can continue serving requests.
+- **The transaction has committed but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
 - **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. Cask restores physical data using the WAL and any available valid checkpoint. The Catalog interprets metadata changes. Both expose only committed results. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
 
 ## 4. Types and batches
@@ -114,13 +116,13 @@ Chunks carry data only within the Engine. The common write path neither depends 
 
 The Runtime schedules session requests and background work. All sessions and attached databases share the Engine’s Worker Pool and its memory and I/O budgets.
 
-1. The Runtime schedules Pipelines in dependency order. Each Pipeline borrows workers from the local Worker Pool through a Lease and returns them when it finishes.
+1. The Runtime schedules Pipelines in dependency order. Each Pipeline borrows workers from the local Worker Pool through a Lease and yields compute threads to other tasks while waiting for slow I/O. It returns the Lease when it finishes.
 2. Workers claim Morsels (independently processable units of work) on demand and execute the same immutable operator definitions. Tasks share Global State within a single execution. Each execution task has exclusive use of its Local State.
 3. When merging is necessary, operators merge local results into shared state during Combine. Once all inputs are complete, Finalize finishes processing so that Pipelines that depend on the results can proceed. On cancellation, tasks stop claiming new work, clean up local and shared resources, and return the Lease.
 
-The Runtime manages I/O requests and records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
+The Runtime records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
 
-The first release does not require time slicing, dynamic scaling, or the ability to suspend and resume every Driver. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for blocked tasks, and scheduling policies.
+The first release requires tasks to suspend and resume for slow I/O. Time slicing, dynamic scaling, and general suspension and resumption of every Driver remain open for future evaluation. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for other blocking operations, and scheduling policies.
 
 ### Memory budgets and block caching
 
@@ -130,7 +132,7 @@ The Memory Manager handles reservations and accounting centrally. Components all
 
 **Before an exclusive buffer changes hands, the Memory Manager checks the recipient’s budget.** On success, ownership and the memory charge move together to the recipient. Total Engine usage stays unchanged. If the transfer fails, the original owner retains both the buffer and the charge.
 
-**The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cask supplies block identifiers that distinguish databases and physical versions, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
+**The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cask supplies block identifiers, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
 
 When layouts are compatible, a Vector can hold a read-only reference to a pinned cache block. Pinning a shared block leaves ownership and the memory charge unchanged. If a copy is needed, reserve execution memory before copying and release the pin as soon as the original block is no longer needed. Each query has a separate limit on pinned bytes. Multiple references to the same block count once per query until that query drops its last pin on the block. The block becomes eligible for eviction only after all users release their pins and the safety conditions hold.
 
@@ -138,15 +140,43 @@ When layouts are compatible, a Vector can hold a read-only reference to a pinned
 
 When there is no contention, a query may borrow idle capacity. Under contention, the Memory Manager limits further growth for queries using more than their current share and coordinates reclamation across queries. There is no guarantee of a fixed allocation ratio or a specific wait time.
 
-The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. Spill writes intermediate operator state to temporary files used solely by that execution. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
+The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. The operator manages its own temporary Spill files and writes its intermediate state to them for use by that execution alone. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
 
 The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied.
 
+### File systems and I/O paths
+
+FileSystem accepts a path or URI and can bind a backend to a handle when opening a file. It checks read, write, and durability capabilities separately according to the intended use. It must reject unsupported operations before any side effects such as creating, truncating, or writing a file. The first release supports only validated local backends. Future support for reading files from object storage would imply neither support for hosting a native database there nor support for lake table commits.
+
+**A path only locates a file.** Cached blocks, file handles, and in-flight requests in a native database must bind to the database identity, file identity, and physical version. When a new file replaces an old one at the same path, existing queries and in-flight I/O retain access to the old version. New read views use the new version. Repeatable reads are not guaranteed for external files modified arbitrarily in place.
+
+The diagram shows three request paths. The Runtime’s I/O Manager controls budgets, scheduling, and completion notifications for all actual file I/O. FileSystem executes requests through bound handles.
+
+```text
+Cask block read --> Buffer Manager -- hit --> pin and return
+                         |
+                        miss
+                         |
+                         v
+Cask WAL write/sync -> I/O Manager --> FileSystem (bound handle)
+                         ^
+                         |
+Operator Spill ----------+
+```
+
+Cask uses the physical layout to locate rereadable blocks and checks the Buffer Manager first. A hit pins and returns the block. Only a miss triggers a read. WAL writes and synchronization arranged by Cask and Spill reads and writes managed by operators bypass the shared block cache. Both still count against the shared I/O and memory budgets. Bypassing the shared block cache does not require operating system direct I/O.
+
 ### I/O scheduling and buffer lifetime
 
-I/O buffers share the Engine’s total memory budget dynamically with other managed allocations. The Runtime issues a request only when both buffer memory and I/O concurrency are available. It must avoid holding one resource for extended periods while waiting for the other. Under pressure, it cuts back on read-ahead first and adjusts I/O concurrency so that commits, Flush, and essential reclamation have both working memory and opportunities to issue I/O.
+A request may complete immediately or require a wait. A suspended Pipeline task retains its Local State and position in the batch stream. A completion racing with suspension must never cause a lost wakeup. For each wait, the task resumes exactly once when ready unless cancelled. It consumes each batch only once. Once cancellation takes effect, a late notification may trigger cleanup only. It must never restart the task.
 
-On failure or cancellation, return unused reservations and request cancellation of outstanding I/O. Buffers must remain valid and charged while the underlying operation still accesses them. Only after that access ends may the execution drop the related pins, free the buffers, or reuse them. By the end of cleanup, the execution has released its memory and pins and removed its temporary files. L2 will cover thresholds, algorithms, interfaces, and implementation details.
+I/O buffers share the Engine’s total memory budget dynamically with other managed allocations. The I/O Manager bounds both queued and concurrent requests. It issues a request only when both buffer memory and I/O concurrency are available, avoiding extended holds on one while waiting for the other. Under pressure, it first cuts back on read-ahead and then applies backpressure upstream if pressure persists. Concurrency adjustments must preserve working memory and opportunities to issue I/O for commits, Flush, and essential reclamation.
+
+On failure or effective cancellation, return unused reservations and request cancellation of the execution’s outstanding I/O. Only after the underlying operation stops accessing the resources may the execution release the associated handle references, drop pins, free or reuse buffers, and return capacity for memory actually freed. By the end of cleanup, the execution has released its memory and pins and removed its temporary files.
+
+### I/O observability
+
+By default, aggregate logical request counts and requested bytes, cache hits, bytes actually transferred by the backend, queue and execution times, errors, and cancellations by database and purpose. Execution plan analysis provides per-query summaries. Trace individual requests only on demand for diagnostics.
 
 ### Background maintenance for native storage
 
@@ -156,12 +186,12 @@ Cask sets storage maintenance policy. The Runtime schedules maintenance tasks an
 | --- | --- |
 | Flush | Cask persists data from write buffers to local storage. Committed changes become visible without waiting for a flush. |
 | Compaction | Rewrites existing data to improve the physical layout. It can run through a Pipeline without SQL planning. |
-| Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. |
+| Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. Cask may reclaim the WAL covered by the new checkpoint only once that checkpoint is usable for recovery. |
 | GC (garbage collection) | Reclaims obsolete versions and storage space. It runs as an ordinary Runtime background task and requires no Pipeline. |
 
 **Compaction changes only the physical layout.** Publishing a new layout must preserve changes committed while compaction was running. The same snapshot must yield the same logical results across the switch, and existing readers must be able to continue.
 
-The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cask reclaims physical data. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
+The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cask reclaims physical data, including old files. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
 
 ## 6. Boundaries for future extensions
 
@@ -187,7 +217,8 @@ Run acceptance tests against one standalone service process. The first release d
 | Batched writes by primary key | Run the same appends and corrections by primary key through SQL and the structured batch API from identical initial states. Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. |
 | Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
-| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that each acknowledged correction and append appears exactly once. |
+| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that Cask retains the covered WAL until the new checkpoint is recoverable and that each acknowledged correction and append appears exactly once. |
+| WAL synchronization failure | Inject a synchronization error at commit. Test both a durable and a missing commit record with the outcome initially indeterminate in both cases. Verify an “outcome unknown” response, retention of recovery materials, no automatic retry, and suspension of writes and new transactions in the affected database. Verify that existing read-only queries can finish with an isolated fault and verified safety, that reads stop if safety is uncertain, and that independent databases remain available. Failed validation must prevent reopening. After successful recovery and validation, verify that the entire transaction took effect exactly once or had no effect, respectively. |
 
 ### Memory, cache, and I/O acceptance scenarios
 
@@ -195,12 +226,16 @@ Run acceptance tests against one standalone service process. The first release d
 | --- | --- |
 | Reservation, allocation, and growth | Reserve 4 MiB and allocate it in full. Verify that the available budget falls by only 4 MiB. Attempt to grow to 6 MiB, first denying and then granting the additional 2 MiB. Usage must stay at 4 MiB after denial and reach 6 MiB after approval and growth. Freeing the buffer restores the budget. |
 | Exclusive buffer transfer | Transfer an exclusive buffer from A to B. First give B insufficient capacity and verify that A retains the buffer and the full charge. Then give B enough capacity and verify that ownership and the charge move to B together. Total Engine usage must stay unchanged throughout both attempts. |
-| Block identity and rereads | Use the same block number with different contents in two native databases and in two physical versions within one database. Check each read view on cache hits and after eviction and reread. Each must return the contents for the correct database and version. |
+| Backend capabilities | Open the same local file by path and by URI and compare read results. Simulate missing required read, write, and durability capabilities separately. Verify rejection without creating, truncating, or modifying files. |
+| Block identity and replacement at the same path | Reuse a block number with different contents across databases, files within one database, and physical versions of one file. Replace a native file at the same path while an old read is in flight. Existing queries and the late read must still see the old version. New read views must see only the new one. Check cache hits and rereads after eviction for the correct database, file, and version. Release the old file only when all reclamation conditions hold. |
+| Cold and warm scans and read amplification | Fix the data and query. Test with an empty and a warmed shared block cache. Verify identical results and no corresponding backend reads on hits. Record throughput and latency. For each scan, calculate read amplification as actual backend bytes read divided by logical bytes requested for reads. Separately trigger WAL writes and Spill. Verify that both bypass the shared block cache and count against I/O and memory budgets. |
+| Observability coverage and overhead | Under a repeatable workload, compare summaries by database and purpose, per-query summaries, and request traces. Check request counts and bytes, cache hits, backend bytes transferred, queue and execution times, and counts of injected errors and cancellations. Compare throughput and latency with instrumentation disabled, default aggregation, and tracing enabled. |
+| Slow reads and wakeups | With a single compute thread, delay a read after a cache miss in query A. Query B hits the cache and must finish while A waits. Release the read and verify that A resumes exactly once, with no missing or duplicate batches. Repeat with completion coinciding with suspension and check for a lost wakeup. |
 | Shared cache block | Query A pins the same 8 MiB block twice and B pins it once. The block occupies 8 MiB in the Engine and counts as 8 MiB against each query’s pin limit. As A drops its pins, its count stays at 8 MiB after the first release and falls to 0 after the second. B can still read the block. Once B drops its pin, the block is eligible for eviction. Only freeing it returns 8 MiB to the budget. |
 | Reclamation across queries and commit progress | Run continuous writes and count successful commits over successive intervals. Constrain memory so a request from query A causes an operator in query B to spill at a safe point. Record when B returns capacity and when A receives its grant. Verify that A receives it only after B has returned enough to cover the shortfall, both queries produce correct results, and commits keep progressing. Repeat with insufficient reclaimable memory. Verify that the request is throttled or rejected within a bounded time and committed data remains intact. |
 | Idle capacity and query contention | Run a large query alone and record the idle capacity it borrows, its wait time, and rows processed. Once it has borrowed memory, introduce a steady stream of short queries and concurrent writes to create memory contention. Verify that the large query faces limits on further growth and participates in reclamation when it exceeds its current share. Track waits for both query classes over successive intervals. Rows processed by the large query, completed short queries, and successful commits must all keep increasing. |
-| Memory and I/O contention | Run concurrent read-ahead and writes across attached databases. Exhaust available memory and I/O concurrency in separate runs. Verify that requests start only when both resources are available and that neither is held for extended periods while waiting for the other. Check that read-ahead shrinks, concurrency adjusts, managed memory including I/O buffers stays within the Engine’s total budget, and commits, Flush, and essential reclamation continue to complete. |
-| Cancellation and temporary I/O failure | Delay completion of a Spill write and cancel the query during the write. Until the underlying operation stops accessing the buffer, verify that the buffer remains charged, any related pins remain in place, and the buffer is neither freed nor reused. In a separate run, inject a temporary file write error. After each query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
+| Memory and I/O contention | Run concurrent read-ahead and writes across attached databases. Exhaust available memory and I/O concurrency in separate runs. Verify that requests start only when both resources are available and that neither is held for extended periods while waiting for the other. Sustain pressure and verify that read-ahead shrinks before upstream backpressure takes effect. Both queued and concurrent requests must stay bounded. Check that concurrency adjusts, managed memory including I/O buffers stays within the Engine’s total budget, and commits, Flush, and essential reclamation continue to complete. |
+| Cancellation and temporary I/O failure | Delay completion of a Spill write and cancel the query during the write. Until the underlying operation stops accessing the buffer, verify that the file handle stays valid, the buffer remains charged, any related pins remain in place, and the buffer is neither freed nor reused. Verify that a late completion cannot restart the cancelled task. In a separate run, inject a temporary file write error. After each query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
 
 ### Proposed single-node benchmark methodology
 
