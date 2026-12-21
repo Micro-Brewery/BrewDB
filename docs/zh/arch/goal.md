@@ -1,6 +1,6 @@
 # BrewDB 产品定位与设计目标（L0）
 
-中文 · [English](../../eu/arch/goal.md)
+中文 · [English](../../en/arch/goal.md)
 
 BrewDB 是面向应用开发者的可嵌入实时分析数据库。应用可以持续追加新记录、按主键更正已有记录，并直接用 SQL 分析最新已提交的数据。
 

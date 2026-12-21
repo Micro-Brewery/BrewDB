@@ -1,6 +1,6 @@
 # BrewDB 总体架构（L1）
 
-中文 · [English](../../eu/arch/architecture.md)
+中文 · [English](../../en/arch/architecture.md)
 
 BrewDB 面向单机嵌入式实时分析。应用通过 SQL 或结构化批量接口持续写入订单，同时用 SQL 查询最新已提交的数据。长报表保留开始时取得的快照。
 
