@@ -4,6 +4,7 @@
 
 - Keep development designs, refactor plans and task drafts under `docs/dev/`, which is ignored by Git.
 - Once the design is complete and validated, write a separate maintained specification under `docs/specs/`; do not publish an unfinished development draft there.
+- When adding or editing a document under `docs/`, update matching paths in `docs/zh/` (Chinese) and `docs/eu/` (English) and their reciprocal relative links in the same change.
 
 ## Code style and naming
 
