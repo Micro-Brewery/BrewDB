@@ -21,6 +21,7 @@ Engine (one per service process)
     |
     +--> DatabaseManager <---------> MetaStore (local registry)
     |         |
+    |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
     +--> Transaction Coordinator ----> | Transaction Manager
@@ -41,7 +42,7 @@ The single-node design follows the original `main` branch in keeping a local dat
 | Component | Responsibilities |
 | --- | --- |
 | MetaStore | Persists the service-wide database registry locally. |
-| DatabaseManager | Manages attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
+| DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Manages the transaction lifecycle for both interfaces. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
@@ -193,7 +194,34 @@ Cask sets storage maintenance policy. The Runtime schedules maintenance tasks an
 
 The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cask reclaims physical data, including old files. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
 
-## 6. Boundaries for future extensions
+## 6. System tables and diagnostic logs
+
+Each Engine manages one reserved `system` database through DatabaseManager. The Engine controls its lifecycle. Users have read-only access. Built-in views expose system tables through stable SQL schemas using the same `database.schema.table` namespace. The first release exposes only data from the local Engine and retains node identifiers and Query IDs for future aggregation across nodes.
+
+### Data sources and access control
+
+| System table contents | Source and read path |
+| --- | --- |
+| Databases and their objects | MetaStore supplies database registrations. Each database’s Catalog supplies object metadata. |
+| Running queries and resource use | The Engine and Runtime supply live snapshots with sampling timestamps. |
+| Configuration and metrics | Read current values from the components that manage settings or collect metrics, including I/O metrics by database and purpose. |
+| Query history and detailed Profiles | Scan internal native tables for committed records visible to the transaction’s read view. |
+
+A Table Function takes a snapshot from the component responsible for each virtual object, avoiding a separate copy of the source data. Virtual objects and history tables both use PhysicalTableScan and support ordinary SQL filters, projections, aggregations, and joins. Neither a dedicated Virtual Table Provider nor a special scan operator is needed.
+
+Catalog views filter objects by privilege. Across sessions, the same database account can see its own running queries and historical summaries. Monitoring other accounts, viewing sensitive SQL and parameters, reading detailed Profiles, and cancelling other users’ queries each require separate authorization. Direct access to underlying functions or internal tables must enforce the same restrictions.
+
+### Writing, recovering, and retaining history
+
+The same Query ID links a running query to its historical summary and detailed Profile. By default, the Engine records only summaries. It collects detailed Profiles on demand. The Engine manages a bounded buffer. The System Log Writer batches records in the background and commits them through the general Table Writer in an independent internal transaction. Log writes and cleanup tasks exclude themselves from logging.
+
+**User commits never wait for diagnostic logs to reach durable storage.** History becomes visible to new read views only after the internal transaction commits. When the buffer fills, the Engine may drop records but must count dropped records and prioritize summaries of slow and failed queries. Uncommitted batches may be lost in a crash. Diagnostic logs provide neither transaction recovery nor a reliable audit trail.
+
+New internal persistent tables use the native database’s default TableStorage. On restart, existing tables reopen using their persisted storage identifiers and locations. System tables have no dependency on a specific Cask version. Committed history that survives retention cleanup remains readable across restarts. Degraded startup is allowed only when the fault is confined to diagnostic history. User databases and live system tables remain available. The service must clearly indicate unavailable history or gaps in the records.
+
+Each diagnostic log category has a configurable retention period and storage budget. Exceeding the budget can trigger early deletion of older details first, followed by summaries starting with the oldest. Cleanup uses the general retention and safe reclamation mechanisms for native tables. Physical reclamation still requires all conditions on snapshots, references, and recovery to hold. Retention applies to user tables only under an explicit policy.
+
+## 7. Boundaries for future extensions
 
 Single-node queries, writes, and recovery run independently of distributed infrastructure. The design preserves the following boundaries for future distributed execution.
 
@@ -202,7 +230,7 @@ Single-node queries, writes, and recovery run independently of distributed infra
 
 Separating compute from storage remains a future direction. Cluster topology, leader selection and responsibilities, the shared storage design, and whether recovery from S3 alone is possible remain open questions.
 
-## 7. First-phase acceptance on a single node
+## 8. First-phase acceptance on a single node
 
 Run acceptance tests against one standalone service process. The first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
 
@@ -236,6 +264,16 @@ Run acceptance tests against one standalone service process. The first release d
 | Idle capacity and query contention | Run a large query alone and record the idle capacity it borrows, its wait time, and rows processed. Once it has borrowed memory, introduce a steady stream of short queries and concurrent writes to create memory contention. Verify that the large query faces limits on further growth and participates in reclamation when it exceeds its current share. Track waits for both query classes over successive intervals. Rows processed by the large query, completed short queries, and successful commits must all keep increasing. |
 | Memory and I/O contention | Run concurrent read-ahead and writes across attached databases. Exhaust available memory and I/O concurrency in separate runs. Verify that requests start only when both resources are available and that neither is held for extended periods while waiting for the other. Sustain pressure and verify that read-ahead shrinks before upstream backpressure takes effect. Both queued and concurrent requests must stay bounded. Check that concurrency adjusts, managed memory including I/O buffers stays within the Engine’s total budget, and commits, Flush, and essential reclamation continue to complete. |
 | Cancellation and temporary I/O failure | Delay completion of a Spill write and cancel the query during the write. Until the underlying operation stops accessing the buffer, verify that the file handle stays valid, the buffer remains charged, any related pins remain in place, and the buffer is neither freed nor reused. Verify that a late completion cannot restart the cancelled task. In a separate run, inject a temporary file write error. After each query exits, check that it leaves no reservations, execution memory, block pins, or temporary files. Other queries can still read shared blocks, and later requests can reuse the returned capacity. |
+
+### System table and diagnostic log acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Unified queries | Query `system` views by three-part name. Check catalog entries, settings, metrics, and sampling timestamps for live state. Join a live snapshot with history, filter, project, and aggregate the results. Verify the results and check that the plan uses PhysicalTableScan. Attempts to modify or detach `system` must fail. |
+| Sessions and privileges | From a second session under the same account, obtain the Query ID of a running query and find its summary by that ID after completion. Run with detailed collection off and on. Only the latter produces a Profile. Switch accounts and check that inaccessible objects are hidden. Grant monitoring, sensitive content, Profile, and cancellation privileges one at a time. Each grant must enable only the corresponding action, even with direct access to underlying functions and tables. |
+| Asynchronous commits and overload | Pause the System Log Writer and commit a user write. A fresh read view must see the data while the history entry is still absent. Run a mix of ordinary, slow, and failed queries until the buffer overflows. Resume the writer and reconcile committed history and drop counts against the submitted Query IDs. Verify that gaps are reported, summaries of slow and failed queries take priority, and logging and cleanup produce no recursive entries. |
+| Restart and fault isolation | Verify that new history tables use the native database’s default TableStorage. Force the process to exit with one committed batch and one awaiting write. Simulate a change in the storage default and restart. Verify that the original storage identifiers and locations recover the committed records. The pending batch may be lost. Separately, prevent only diagnostic history from opening. The service must report unavailable history, allow reads and writes on user databases, and serve live system tables. |
+| Retention and safe reclamation | Keep a read view of history open. Trigger expiry and budget pressure separately. Check that expired records disappear from new views and that early cleanup removes older details before the oldest summaries. The old view must remain readable. Space can be released only when reclamation is safe. User tables without a retention policy must be unaffected. |
 
 ### Proposed single-node benchmark methodology
 
