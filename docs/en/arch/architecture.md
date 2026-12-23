@@ -72,6 +72,12 @@ Queries and DML share the following intermediate representations (IR) and planni
 
 In `employees e JOIN employees m ON e.manager_id = m.id`, both `e.id` and `m.id` refer to the same base column. If an intermediate projection changes the next operator’s input from `[e.id, m.id]` to `[m.id, e.id]`, that operator must now read `e.id` from the second column. **Whenever an input layout changes, remap affected references or verify that the existing mapping still holds.** Type checks alone cannot detect a swap between these columns.
 
+### Registration and binding of built-in functions
+
+The function module supplies the definitions and implementations of built-in functions. During initialization, each Engine registers all built-ins in the system Catalog (the Catalog of the reserved `system` database). All attached databases and sessions share these entries. Attaching a database creates no copies. Registration is independent of MetaStore and diagnostic table persistence.
+
+The Binder uses the existing Catalog lookup to find candidates and bind the call. Execution reuses the binding without looking up the function name for each Chunk. No separate `FunctionRegistry` maintains a second index of built-ins.
+
 ### Prepared statements and plan reuse
 
 The Session manages prepared statements and can reuse immutable physical plans that describe operators, inputs, outputs, and dependencies. Before each execution, the Query Engine checks plan dependencies against the current read view. If a dependency is invalid, it rebinds the statement and builds a new plan. Execution can proceed if both the parameter and output contracts remain unchanged. If either changes, the client must prepare the statement again. Each execution creates its own state, including cursors, aggregation tables, and buffers.
@@ -265,6 +271,7 @@ Run acceptance tests against one standalone service process. The first release d
 | Scenario | Procedure and expected result |
 | --- | --- |
 | Self-join and projection reordering | Use the [self-join in section 2](#from-sql-to-a-physical-plan) to look up employee 7 and manager 3, keeping the output fixed at `e.id, m.id`. Swap the intermediate projection columns and verify that both runs return `(7, 3)`. Inject a stale position mapping and verify that planning corrects or rejects it before execution despite the matching types. |
+| [Shared built-in functions](#registration-and-binding-of-built-in-functions) | In one Engine, have two sessions use attached databases A and B respectively. Verify that calls with the same signature bind to the same built-in definition. Switch the first session to B, then detach A. After each step, verify that the second session still binds to the original definition and processes multiple Chunks without repeating the name lookup. |
 | Prepared statements | Invalidate a plan dependency. Verify that execution can proceed after rebinding with unchanged contracts. Change the parameter and output contracts in separate runs and check that each change requires preparing the statement again. Reuse the same plan with different parameters, cancel one run midway, and verify that no state leaks into later results. |
 | Execution dependencies and reclamation | Delay one of two Pipelines sharing the build Sink of a hash join. Verify that probing starts only after both Pipelines finish and the build side completes Finalize. Keep an I/O operation that accesses shared state in flight. Check that the state remains valid through the last access and can then be reclaimed while the query is still running. |
 
