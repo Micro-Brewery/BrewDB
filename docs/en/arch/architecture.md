@@ -72,15 +72,30 @@ Queries and DML share the following intermediate representations (IR) and planni
 
 In `employees e JOIN employees m ON e.manager_id = m.id`, both `e.id` and `m.id` refer to the same base column. If an intermediate projection changes the next operator’s input from `[e.id, m.id]` to `[m.id, e.id]`, that operator must now read `e.id` from the second column. **Whenever an input layout changes, remap affected references or verify that the existing mapping still holds.** Type checks alone cannot detect a swap between these columns.
 
-### Registration and binding of built-in functions
+### Functions
 
-The function module supplies the definitions and implementations of built-in functions. During initialization, each Engine registers all built-ins in the system Catalog (the Catalog of the reserved `system` database). All attached databases and sessions share these entries. Attaching a database creates no copies. Registration is independent of MetaStore and diagnostic table persistence.
+**Registration and lookup.** The first release supports only built-in functions. The function module supplies their definitions and implementations. Each Engine registers them in the system Catalog (the Catalog of the reserved `system` database) at startup. Definitions remain fixed for the lifetime of the Engine. All sessions and attached databases share these entries. Attaching a database creates no copies. Registration is independent of MetaStore and diagnostic table persistence. No separate `FunctionRegistry` maintains a second index.
 
-The Binder uses the existing Catalog lookup to find candidates and bind the call. Execution reuses the binding without looking up the function name for each Chunk. No separate `FunctionRegistry` maintains a second index of built-ins.
+**Binding and overload resolution.** The Catalog returns candidate signatures by name and call context. Functions may supply additional argument constraints. The Binder applies the common type rules to select an overload and insert any necessary implicit casts. If no candidate matches or several are equally good, binding fails with a diagnostic. Registration order cannot break a tie. Functions may derive their return type or output schema from the bound arguments. Execution reuses the binding without looking up the name for each Chunk.
+
+**Vectorized execution.** Functions supply the computation. The execution layer drives each call according to its context and manages parallel work and mutable state for each execution.
+
+| Function category | Function responsibilities | Execution responsibilities |
+| --- | --- | --- |
+| Scalar | Evaluate input Vectors in batches. | The expression executor orders evaluation and manages temporary Vectors. |
+| Aggregate | Define the aggregate state, initialization, updates, optional merging, and result production. | The aggregate operator manages grouping, hash tables, parallel merging, and spill. |
+| Dedicated window | Define window semantics for separately registered functions such as `rank` and `lag`. | The window operator manages partitioning, ordering, and window frames and selects the evaluation strategy. |
+| Table | Read or generate Chunks according to the bound output schema. | `PhysicalTableScan` feeds batches into the Pipeline. The execution layer handles scheduling and backpressure. |
+
+`SUM(x)` and `SUM(x) OVER (PARTITION BY k)` share the aggregate definition, type inference, and NULL semantics. The window operator drives the latter and can use a specialized algorithm without registering a second function.
+
+**Optimization.** Functions declare semantic properties such as volatility, NULL handling, whether evaluation can throw, and parallel safety. They may also support statistics derivation, partial aggregate merging, or predicate pushdown. The optimizer uses these declarations to decide when constant folding, expression reuse, and pushdown preserve semantics. The physical planner selects algorithms and kernels. Execution may specialize further based on Vector encoding. Planners cannot assume an optimization is safe without the necessary declarations. Functions do not rewrite relational plans directly.
 
 ### Prepared statements and plan reuse
 
 The Session manages prepared statements and can reuse immutable physical plans that describe operators, inputs, outputs, and dependencies. Before each execution, the Query Engine checks plan dependencies against the current read view. If a dependency is invalid, it rebinds the statement and builds a new plan. Execution can proceed if both the parameter and output contracts remain unchanged. If either changes, the client must prepare the statement again. Each execution creates its own state, including cursors, aggregation tables, and buffers.
+
+A physical plan can retain the selected overload and immutable binding data that are safe to share. Each execution creates its own mutable function state. Since built-in definitions remain fixed for the lifetime of the Engine, the Query Engine can skip checks for changes to those definitions. It must still validate other dependencies that affect binding.
 
 ### SQL writes and external batch streams
 
@@ -258,6 +273,8 @@ Single-node queries, writes, and recovery run independently of distributed infra
 
 Separating compute from storage remains a future direction. Cluster topology, leader selection and responsibilities, the shared storage design, and whether recovery from S3 alone is possible remain open questions.
 
+Future persistent user-defined functions (UDFs) will belong to the Catalog of their owning database and use the lookup, binding, execution, and plan invalidation rules in section 2. If overloads can be added or removed dynamically, dependency checks must cover candidates that could change resolution. For example, an `INTEGER` argument might initially bind to `f(BIGINT)` through an implicit cast. Adding `f(INTEGER)` requires rebinding even though the original definition is unchanged.
+
 ## 8. First-phase acceptance on a single node
 
 Run acceptance tests against one standalone service process. The first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
@@ -271,7 +288,10 @@ Run acceptance tests against one standalone service process. The first release d
 | Scenario | Procedure and expected result |
 | --- | --- |
 | Self-join and projection reordering | Use the [self-join in section 2](#from-sql-to-a-physical-plan) to look up employee 7 and manager 3, keeping the output fixed at `e.id, m.id`. Swap the intermediate projection columns and verify that both runs return `(7, 3)`. Inject a stale position mapping and verify that planning corrects or rejects it before execution despite the matching types. |
-| [Shared built-in functions](#registration-and-binding-of-built-in-functions) | In one Engine, have two sessions use attached databases A and B respectively. Verify that calls with the same signature bind to the same built-in definition. Switch the first session to B, then detach A. After each step, verify that the second session still binds to the original definition and processes multiple Chunks without repeating the name lookup. |
+| [Shared built-in functions](#functions) | In one Engine, have two sessions use attached databases A and B respectively. Verify that calls with the same signature bind to the same built-in definition. Switch the first session to B, then detach A. After each step, verify that the second session still binds to the original definition and processes multiple Chunks without repeating the name lookup. |
+| Aggregates and windows | Use `2, NULL, 3` in one partition. Verify that `SUM(x)` returns `5` and `SUM(x) OVER (PARTITION BY k)` returns `5` for each of the three rows. Check that both calls share the aggregate definition and that `rank` binds to a dedicated window function. |
+| Overloads and type inference | Register the same test candidates in two orders. Cover an exact match, an implicit cast, ambiguity, and no match. Verify that the first two cases yield identical signatures, casts, and result types across orders. Both error cases must report the corresponding diagnostic at binding time. |
+| Function optimization and state isolation | Project two calls to the same zero-argument test function declared volatile. Execute the same prepared statement repeatedly. Each completed run over 3 rows must invoke the function 6 times in total. Cancel one run midway and verify that the next run starts with fresh function state. |
 | Prepared statements | Invalidate a plan dependency. Verify that execution can proceed after rebinding with unchanged contracts. Change the parameter and output contracts in separate runs and check that each change requires preparing the statement again. Reuse the same plan with different parameters, cancel one run midway, and verify that no state leaks into later results. |
 | Execution dependencies and reclamation | Delay one of two Pipelines sharing the build Sink of a hash join. Verify that probing starts only after both Pipelines finish and the build side completes Finalize. Keep an I/O operation that accesses shared state in flight. Check that the state remains valid through the last access and can then be reclaimed while the query is still running. |
 
