@@ -28,16 +28,16 @@ Engine (one per service process)
     |                                  |
     +--> Query Engine ---------------> | Catalog
          |         |                   |
-         |         | <===== read ===== | Cask
-         |         | ===== write ====> |   |
-         v                                 v
+         |         | <===== read ===== | Cellar
+         |         | ===== write ====> |    |
+         v                                  v
   Runtime (shared by all sessions and attached databases)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager
 ```
 
 The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
 
-**The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly from Cask or write them directly to it. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
+**The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly from Cellar or write them directly to it. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
 
 | Component | Responsibilities |
 | --- | --- |
@@ -49,11 +49,11 @@ The single-node design follows the original `main` branch in keeping a local dat
 | FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs I/O through bound file handles. |
 | Transaction Manager | Implements the Transaction Protocol within a native database. Supplies the database’s read view, checks for conflicts, and makes a single commit or rollback decision for catalog and data changes. |
 | Catalog | Resolves names within the database, manages stable object identifiers, versioned table definitions, and constraints, and interprets metadata changes. |
-| Cask (native storage) | Supports scans, index access, appends, and updates by primary key. Manages physical data versions, layouts, and indexes. Handles write-ahead logging (WAL), checkpoints, and physical recovery. |
+| Cellar (native storage) | Supports scans, index access, appends, and updates by primary key. Manages physical data versions, layouts, and indexes. Handles write-ahead logging (WAL), checkpoints, and physical recovery. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. Whether writes across databases can commit atomically depends on the transaction protocols of all participating databases.
 
-The first release focuses on native databases. All persistent tables in a native database use Cask. The Transaction Manager, Catalog, and Cask are peers within the database. The Catalog manages logical definitions and Cask independently manages physical data. The native database coordinates DDL that affects both.
+The first release focuses on native databases. All persistent tables in a native database use Cellar. The Transaction Manager, Catalog, and Cellar are peers within the database. The Catalog manages logical definitions and Cellar independently manages physical data. The native database coordinates DDL that affects both.
 
 In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Changes to Iceberg tables or an in-house lake table format must follow the respective protocol shared by readers and writers. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
@@ -64,23 +64,23 @@ In the future, the same Engine may attach a writable Iceberg database as a separ
 
 After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, commit, and rollback. In durable mode, the target native database persists writes from both interfaces locally. The design calls for no separate Write Engine in the first release.
 
-**The Query Engine performs relational operations and evaluates expressions. Cask applies physical changes.** For an update with a general predicate, the Query Engine can scan data, filter rows, and compute new values. For corrections by primary key, the write operator can pass a batch of keys and replacement values directly to Cask. Cask locates the rows and stages the changes without requiring the caller to obtain physical locations first. If a key is absent, an ordinary update leaves it absent. An Upsert inserts a row subject to the table’s constraints.
+**The Query Engine performs relational operations and evaluates expressions. Cellar applies physical changes.** For an update with a general predicate, the Query Engine can scan data, filter rows, and compute new values. For corrections by primary key, the write operator can pass a batch of keys and replacement values directly to Cellar. Cellar locates the rows and stages the changes without requiring the caller to obtain physical locations first. If a key is absent, an ordinary update leaves it absent. An Upsert inserts a row subject to the table’s constraints.
 
 A physical plan describes operators, their inputs and outputs, and their dependencies. Cursors, aggregation tables, and buffers belong to an individual execution. Vectorized and compiled execution share physical operators and their semantics. The choice of execution mode leaves query results, error handling, and transaction boundaries unchanged.
 
 ## 3. Read views and atomic commit
 
-**Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cask. A long-lived TableStorage manages the physical data for a given table in Cask. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
+**Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cellar. A long-lived TableStorage manages the physical data for a given table in Cellar. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
 
-**A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cask must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. Before reusing a plan, check compatibility and either rebind or report an error if the plan is invalid. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
+**A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cellar must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. Before reusing a plan, check compatibility and either rebind or report an error if the plan is invalid. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
-**Catalog and data changes share one atomic boundary for publication and recovery.** The native database publishes both sets of changes together and follows the same Transaction Manager decision during recovery. In durable mode, Cask orders writes and synchronization according to recovery dependencies. A commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
+**Catalog and data changes share one atomic boundary for publication and recovery.** The native database publishes both sets of changes together and follows the same Transaction Manager decision during recovery. In durable mode, Cellar orders writes and synchronization according to recovery dependencies. A commit can be acknowledged as successful only when both the commit decision and the changes needed for recovery can survive a crash. On a single node, after a successful commit, every new read view acquired by any connection on the same Engine sees the commit or a subsequent update, without a refresh or a wait for background maintenance.
 
 ### Read and write paths for a single-node order dashboard
 
-The report, writer, and dashboard access the same attached database through separate connections on one Engine. Report A first acquires a snapshot and binds `sales.public.orders` against that view. The scan operator reads visible orders from Cask and sends batches to the aggregation operator. The writer corrects the first order by primary key and commits, then appends the third order in a separate commit. Each dashboard query acquires a fresh read view.
+The report, writer, and dashboard access the same attached database through separate connections on one Engine. Report A first acquires a snapshot and binds `sales.public.orders` against that view. The scan operator reads visible orders from Cellar and sends batches to the aggregation operator. The writer corrects the first order by primary key and commits, then appends the third order in a separate commit. Each dashboard query acquires a fresh read view.
 
 | Point in time | Report A | Dashboard | Order amounts visible to the dashboard (in primary key order) |
 | --- | --- | --- | --- |
@@ -95,7 +95,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
 - **WAL synchronization fails and the commit outcome cannot be determined.** Return “outcome unknown,” preserve the recovery materials, and prohibit blind retries of the write. Suspend all writes and new transactions in the affected database. Existing read-only queries may finish only if the fault is isolated and continued reads are verified safe. Otherwise, stop reads there as well. Reopen the database only after recovery and successful validation. Independent, unaffected databases can continue serving requests.
 - **The transaction has committed but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
-- **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. Cask restores physical data using the WAL and any available valid checkpoint. The Catalog interprets metadata changes. Both expose only committed results. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
+- **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. Cellar restores physical data using the WAL and any available valid checkpoint. The Catalog interprets metadata changes. Both expose only committed results. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
 
 ## 4. Types and batches
 
@@ -111,7 +111,7 @@ The in-memory format builds on `brew-vector`, developed in-house on BrewDB’s m
 
 Producers must specify who owns each buffer and how long it can be borrowed. When passing data between tasks, transfer ownership, retain a valid shared reference, or copy the data. A borrowed cache block must remain pinned for the entire borrow.
 
-Chunks carry data only within the Engine. The common write path neither depends on Cask’s physical layout nor constructs Row Groups. Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
+Chunks carry data only within the Engine. The common write path neither depends on Cellar’s physical layout nor constructs Row Groups. Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
 
 ## 5. Shared Runtime in the single-node service
 
@@ -133,7 +133,7 @@ The Memory Manager handles reservations and accounting centrally. Components all
 
 **Before an exclusive buffer changes hands, the Memory Manager checks the recipient’s budget.** On success, ownership and the memory charge move together to the recipient. Total Engine usage stays unchanged. If the transfer fails, the original owner retains both the buffer and the charge.
 
-**The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cask supplies block identifiers, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
+**The Runtime’s shared Buffer Manager caches, pins, and evicts blocks that native databases can reread.** Cellar supplies block identifiers, provides the means to reread blocks, and defines safe eviction conditions. It manages physical versions, write buffers, and Flush. Reclamation must never discard pinned blocks or unflushed writes.
 
 When layouts are compatible, a Vector can hold a read-only reference to a pinned cache block. Pinning a shared block leaves ownership and the memory charge unchanged. If a copy is needed, reserve execution memory before copying and release the pin as soon as the original block is no longer needed. Each query has a separate limit on pinned bytes. Multiple references to the same block count once per query until that query drops its last pin on the block. The block becomes eligible for eviction only after all users release their pins and the safety conditions hold.
 
@@ -141,7 +141,7 @@ When layouts are compatible, a Vector can hold a read-only reference to a pinned
 
 When there is no contention, a query may borrow idle capacity. Under contention, the Memory Manager limits further growth for queries using more than their current share and coordinates reclamation across queries. There is no guarantee of a fixed allocation ratio or a specific wait time.
 
-The Buffer Manager can evict unpinned blocks that are safe to reread. Cask can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. The operator manages its own temporary Spill files and writes its intermediate state to them for use by that execution alone. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
+The Buffer Manager can evict unpinned blocks that are safe to reread. Cellar can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. The operator manages its own temporary Spill files and writes its intermediate state to them for use by that execution alone. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
 
 The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied.
 
@@ -154,18 +154,18 @@ FileSystem accepts a path or URI and can bind a backend to a handle when opening
 The diagram shows three request paths. The Runtime’s I/O Manager controls budgets, scheduling, and completion notifications for all actual file I/O. FileSystem executes requests through bound handles.
 
 ```text
-Cask block read --> Buffer Manager -- hit --> pin and return
-                         |
-                        miss
-                         |
-                         v
-Cask WAL write/sync -> I/O Manager --> FileSystem (bound handle)
-                         ^
-                         |
-Operator Spill ----------+
+Cellar block read --> Buffer Manager -- hit --> pin and return
+                           |
+                          miss
+                           |
+                           v
+Cellar WAL write/sync -> I/O Manager --> FileSystem (bound handle)
+                           ^
+                           |
+Operator Spill ------------+
 ```
 
-Cask uses the physical layout to locate rereadable blocks and checks the Buffer Manager first. A hit pins and returns the block. Only a miss triggers a read. WAL writes and synchronization arranged by Cask and Spill reads and writes managed by operators bypass the shared block cache. Both still count against the shared I/O and memory budgets. Bypassing the shared block cache does not require operating system direct I/O.
+Cellar uses the physical layout to locate rereadable blocks and checks the Buffer Manager first. A hit pins and returns the block. Only a miss triggers a read. WAL writes and synchronization arranged by Cellar and Spill reads and writes managed by operators bypass the shared block cache. Both still count against the shared I/O and memory budgets. Bypassing the shared block cache does not require operating system direct I/O.
 
 ### I/O scheduling and buffer lifetime
 
@@ -181,18 +181,18 @@ By default, aggregate logical request counts and requested bytes, cache hits, by
 
 ### Background maintenance for native storage
 
-Cask sets storage maintenance policy. The Runtime schedules maintenance tasks and charges their resource use to the budgets shared with foreground requests.
+Cellar sets storage maintenance policy. The Runtime schedules maintenance tasks and charges their resource use to the budgets shared with foreground requests.
 
 | Operation | Responsibility |
 | --- | --- |
-| Flush | Cask persists data from write buffers to local storage. Committed changes become visible without waiting for a flush. |
+| Flush | Cellar persists data from write buffers to local storage. Committed changes become visible without waiting for a flush. |
 | Compaction | Rewrites existing data to improve the physical layout. It can run through a Pipeline without SQL planning. |
-| Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. Cask may reclaim the WAL covered by the new checkpoint only once that checkpoint is usable for recovery. |
+| Checkpoint | Records durable state from which the catalog and data can recover consistently, reducing the amount of WAL to replay on restart. Cellar may reclaim the WAL covered by the new checkpoint only once that checkpoint is usable for recovery. |
 | GC (garbage collection) | Reclaims obsolete versions and storage space. It runs as an ordinary Runtime background task and requires no Pipeline. |
 
 **Compaction changes only the physical layout.** Publishing a new layout must preserve changes committed while compaction was running. The same snapshot must yield the same logical results across the switch, and existing readers must be able to continue.
 
-The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cask reclaims physical data, including old files. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
+The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cellar reclaims physical data, including old files. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
 
 ## 6. System tables and diagnostic logs
 
@@ -217,7 +217,7 @@ The same Query ID links a running query to its historical summary and detailed P
 
 **User commits never wait for diagnostic logs to reach durable storage.** History becomes visible to new read views only after the internal transaction commits. When the buffer fills, the Engine may drop records but must count dropped records and prioritize summaries of slow and failed queries. Uncommitted batches may be lost in a crash. Diagnostic logs provide neither transaction recovery nor a reliable audit trail.
 
-New internal persistent tables use the native database’s default TableStorage. On restart, existing tables reopen using their persisted storage identifiers and locations. System tables have no dependency on a specific Cask version. Committed history that survives retention cleanup remains readable across restarts. Degraded startup is allowed only when the fault is confined to diagnostic history. User databases and live system tables remain available. The service must clearly indicate unavailable history or gaps in the records.
+New internal persistent tables use the native database’s default TableStorage. On restart, existing tables reopen using their persisted storage identifiers and locations. System tables have no dependency on a specific Cellar version. Committed history that survives retention cleanup remains readable across restarts. Degraded startup is allowed only when the fault is confined to diagnostic history. User databases and live system tables remain available. The service must clearly indicate unavailable history or gaps in the records.
 
 Each diagnostic log category has a configurable retention period and storage budget. Exceeding the budget can trigger early deletion of older details first, followed by summaries starting with the oldest. Cleanup uses the general retention and safe reclamation mechanisms for native tables. Physical reclamation still requires all conditions on snapshots, references, and recovery to hold. Retention applies to user tables only under an explicit policy.
 
@@ -245,7 +245,7 @@ Run acceptance tests against one standalone service process. The first release d
 | Batched writes by primary key | Run the same appends and corrections by primary key through SQL and the structured batch API from identical initial states. Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. |
 | Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
-| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that Cask retains the covered WAL until the new checkpoint is recoverable and that each acknowledged correction and append appears exactly once. |
+| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that Cellar retains the covered WAL until the new checkpoint is recoverable and that each acknowledged correction and append appears exactly once. |
 | WAL synchronization failure | Inject a synchronization error at commit. Test both a durable and a missing commit record with the outcome initially indeterminate in both cases. Verify an “outcome unknown” response, retention of recovery materials, no automatic retry, and suspension of writes and new transactions in the affected database. Verify that existing read-only queries can finish with an isolated fault and verified safety, that reads stop if safety is uncertain, and that independent databases remain available. Failed validation must prevent reopening. After successful recovery and validation, verify that the entire transaction took effect exactly once or had no effect, respectively. |
 
 ### Memory, cache, and I/O acceptance scenarios
