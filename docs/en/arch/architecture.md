@@ -57,6 +57,22 @@ The first release focuses on native databases. All persistent tables in a native
 
 In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Changes to Iceberg tables or an in-house lake table format must follow the respective protocol shared by readers and writers. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
+### Catalog and name resolution
+
+**Objects and namespaces.** Each database Catalog organizes `CatalogEntry` objects with independent identities and lifetimes by schema. Within a schema, names follow DuckDB’s `CatalogSet` grouping. Tables and views share one namespace. Scalar, aggregate, and dedicated window functions share another. Table functions have their own namespace. Indexes, sequences, and types each have a separate namespace. Columns and constraints belong to the table definition, and columns retain stable identifiers. These groups specify naming conflicts only. First-release coverage is determined separately.
+
+**Session search path.** Each Session maintains an ordered list of `database.schema` entries, initially containing only the current database’s default schema. Users can explicitly add schemas from other attached databases. `USE` resets the list to the specified database and schema, using the database default if the schema is omitted. `ATTACH` leaves the list unchanged. The first entry determines the current database, current schema, and target of an unqualified ordinary `CREATE TABLE`. `CREATE TEMP TABLE` creates a table in the session’s private temporary Catalog. Temporary objects expire with the session and are never restored after a restart.
+
+The Binder resolves existing tables and views within the transaction’s read view using the rules below. Queries and DML use the same lookup order. The first match determines the target. A write to a read-only object must fail even if a writable object with the same name appears later.
+
+| Reference | Resolution |
+| --- | --- |
+| `orders` | Search session-local temporary objects, the user search path, the current database’s default schema, then built-in and compatibility views in the system database. Implicit entries do not change where ordinary tables are created. |
+| `x.orders` | `x` can denote a database or a schema. If both interpretations apply, require a three-part name even if only one side contains the table. For a database, search its schemas in path order. Use its default schema only if that database has no path entries. For a schema, search matching path entries in order, using the current database if there are none. |
+| `sales.public.orders` | Look only in the specified database and schema, regardless of temporary tables or path order. |
+
+For example, with `sales.reporting,archive.raw` as the path and only `archive.raw.orders` present, `SELECT * FROM orders` reads that table. An ordinary `CREATE TABLE orders(id INTEGER)` creates a table in `sales.reporting`. Subsequent bindings of `orders` select the new table, while `archive.orders` still resolves to `archive.raw.orders`.
+
 ## 2. Query planning and writes
 
 ### From SQL to a physical plan
@@ -97,6 +113,8 @@ The Session manages prepared statements and can reuse immutable physical plans t
 
 A physical plan can retain the selected overload and immutable binding data that are safe to share. Each execution creates its own mutable function state. Since built-in definitions remain fixed for the lifetime of the Engine, the Query Engine can skip checks for changes to those definitions. It must still validate other dependencies that affect binding.
 
+Plan dependencies include stable object identifiers, definition versions, and the conditions that govern name resolution. Changing the path, creating or dropping a temporary table, or adding a matching object earlier in the path can invalidate a binding. Even if the original object is unchanged, reuse requires checking that the name still resolves to the same target. Otherwise, rebind as described above.
+
 ### SQL writes and external batch streams
 
 Clients can submit SQL directly or use a structured batch API for appends and updates by primary key. The Engine represents a batch request as **one SQL write statement with an external batch stream**. Write operators can consume query results, as in `INSERT ... SELECT`, or external batches. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
@@ -110,6 +128,8 @@ Both inputs follow the same rules for target table binding, type conversion, con
 **Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cellar. A long-lived TableStorage manages the physical data for a given table in Cellar. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
 
 **A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cellar must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
+
+**Catalog dependencies and DDL.** The Catalog tracks dependencies such as an index’s reference to a table by stable identifier. DDL checks affected objects and handles related definition and physical changes in the same transaction without leaving dangling references. Recreating a dropped object under the same name assigns a new identifier. Existing dependencies cannot transfer by name alone. L2 will cover dependency storage, cascade rules, and version management algorithms.
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
@@ -287,6 +307,10 @@ Run acceptance tests against one standalone service process. The first release d
 
 | Scenario | Procedure and expected result |
 | --- | --- |
+| Namespaces and ambiguity | Create a table and attempt to create a view of the same name in the same schema. The latter must fail. Let `x` denote both a database and a schema and create `orders` on only one side. Verify that `x.orders` is ambiguous and that a three-part name selects the intended table. |
+| Cross-database lookup and creation | Use the `sales.reporting,archive.raw` example in section 1 to verify read, write, and creation targets. Leave a matching table only in the default schema of `archive` and verify that `archive.orders` does not fall back to that table. |
+| Temporary tables and plan reuse | Have two sessions access a persistent table. In the first session, prepare a query, then create a temporary table with the same name and layout. Execute the query again and update by unqualified name. Only the temporary table should be read and updated. The second session and explicit three-part references still access the persistent table. Drop the temporary table and verify that the next execution reads the persistent table again. |
+| Catalog dependencies and recreation | Drop a table and recreate it under the same name in one transaction. Test rollback and commit separately. Rollback preserves the original identity and dependencies. After commit the new table has a new identity, and cached plans cannot reuse the old binding. |
 | Self-join and projection reordering | Use the [self-join in section 2](#from-sql-to-a-physical-plan) to look up employee 7 and manager 3, keeping the output fixed at `e.id, m.id`. Swap the intermediate projection columns and verify that both runs return `(7, 3)`. Inject a stale position mapping and verify that planning corrects or rejects it before execution despite the matching types. |
 | [Shared built-in functions](#functions) | In one Engine, have two sessions use attached databases A and B respectively. Verify that calls with the same signature bind to the same built-in definition. Switch the first session to B, then detach A. After each step, verify that the second session still binds to the original definition and processes multiple Chunks without repeating the name lookup. |
 | Aggregates and windows | Use `2, NULL, 3` in one partition. Verify that `SUM(x)` returns `5` and `SUM(x) OVER (PARTITION BY k)` returns `5` for each of the three rows. Check that both calls share the aggregate definition and that `rank` binds to a dedicated window function. |
