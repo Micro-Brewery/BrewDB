@@ -13,7 +13,7 @@ Each service process creates one Engine that manages multiple attached databases
 The diagram shows one native attached database in detail. Thin arrows represent requests and control flow. Thick arrows represent data batches.
 
 ```text
-Clients (SQL or structured batch writes)
+Clients (SQL with optional external batch stream for writes)
   |
   v
 Engine (one per service process)
@@ -43,7 +43,7 @@ The single-node design follows the original `main` branch in keeping a local dat
 | --- | --- |
 | MetaStore | Persists the service-wide database registry locally. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
-| Transaction Coordinator | Manages the transaction lifecycle for both interfaces. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
+| Transaction Coordinator | Manages the transaction lifecycle. Pins read views, registers participants, checks whether they can commit together, and coordinates failure handling. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
 | FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs I/O through bound file handles. |
@@ -57,22 +57,38 @@ The first release focuses on native databases. All persistent tables in a native
 
 In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Changes to Iceberg tables or an in-house lake table format must follow the respective protocol shared by readers and writers. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
-## 2. Two entry points with shared execution semantics
+## 2. Query planning and writes
 
-- **SQL.** Queries and DML both go through parsing, binding, optimization, and physical planning. Read operators can feed write operators directly, as in `INSERT ... SELECT`.
-- **Structured batch API.** The service accepts structured requests to append records or update them by primary key and can skip SQL text parsing. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
+### From SQL to a physical plan
 
-After binding the target table, both entry points use the same rules for type conversion, constraint checking, conflict handling, commit, and rollback. In durable mode, the target native database persists writes from both interfaces locally. The design calls for no separate Write Engine in the first release.
+Queries and DML share the following intermediate representations (IR) and planning steps. The first release supports only vectorized execution.
+
+| Stage | Responsibility |
+| --- | --- |
+| Parsing | The Parser produces an abstract syntax tree (AST) that preserves syntax such as names, aliases, and expressions. |
+| Binding | The Binder resolves names, types, and functions within the transaction’s read view and produces the initial logical plan directly. A logical column binding identifies a relation instance and its output column, distinguishing the two sides of a self-join. |
+| Logical optimization | The optimizer rewrites the logical plan while preserving query semantics and chooses the join tree. |
+| Physical planning | The physical planner chooses access paths, operator algorithms, join build sides, and input layouts for each operator. It then resolves logical column bindings to positions in each operator’s inputs. |
+
+In `employees e JOIN employees m ON e.manager_id = m.id`, both `e.id` and `m.id` refer to the same base column. If an intermediate projection changes the next operator’s input from `[e.id, m.id]` to `[m.id, e.id]`, that operator must now read `e.id` from the second column. **Whenever an input layout changes, remap affected references or verify that the existing mapping still holds.** Type checks alone cannot detect a swap between these columns.
+
+### Prepared statements and plan reuse
+
+The Session manages prepared statements and can reuse immutable physical plans that describe operators, inputs, outputs, and dependencies. Before each execution, the Query Engine checks plan dependencies against the current read view. If a dependency is invalid, it rebinds the statement and builds a new plan. Execution can proceed if both the parameter and output contracts remain unchanged. If either changes, the client must prepare the statement again. Each execution creates its own state, including cursors, aggregation tables, and buffers.
+
+### SQL writes and external batch streams
+
+Clients can submit SQL directly or use a structured batch API for appends and updates by primary key. The Engine represents a batch request as **one SQL write statement with an external batch stream**. Write operators can consume query results, as in `INSERT ... SELECT`, or external batches. The public batch contract specifies only columns, types, row count, and data lifetime. It keeps the internal Chunk layout private and makes no zero-copy guarantee.
+
+Both inputs follow the same rules for target table binding, type conversion, constraint checking, and conflict handling. All batches in the statement commit or roll back atomically with the enclosing transaction. In durable mode, the native database persists committed writes locally. The first release has no separate Write Engine.
 
 **The Query Engine performs relational operations and evaluates expressions. Cellar applies physical changes.** For an update with a general predicate, the Query Engine can scan data, filter rows, and compute new values. For corrections by primary key, the write operator can pass a batch of keys and replacement values directly to Cellar. Cellar locates the rows and stages the changes without requiring the caller to obtain physical locations first. If a key is absent, an ordinary update leaves it absent. An Upsert inserts a row subject to the table’s constraints.
-
-A physical plan describes operators, their inputs and outputs, and their dependencies. Cursors, aggregation tables, and buffers belong to an individual execution. Vectorized and compiled execution share physical operators and their semantics. The choice of execution mode leaves query results, error handling, and transaction boundaries unchanged.
 
 ## 3. Read views and atomic commit
 
 **Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cellar. A long-lived TableStorage manages the physical data for a given table in Cellar. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
 
-**A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cellar must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. Before reusing a plan, check compatibility and either rebind or report an error if the plan is invalid. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
+**A read view governs both table definitions and data.** Binding resolves the table definition, columns, and constraints against the read view. Even if the definition or layout changes, Cellar must provide access to data consistent with both the bound definition and the transaction snapshot until the query finishes. A cross-database query pins versions separately for each source. Independent systems offer no guarantee of a global snapshot at a single point in time.
 
 **The entire transaction is the unit of commit.** The Transaction Coordinator checks the actual capabilities of all participants to determine whether all changes can commit atomically. If it already knows that atomic commit is unsupported, it rejects the changes before executing them. If a later statement introduces an incompatible participant, the entire transaction must roll back. Earlier statements cannot commit independently.
 
@@ -117,13 +133,19 @@ Chunks carry data only within the Engine. The common write path neither depends 
 
 The Runtime schedules session requests and background work. All sessions and attached databases share the Engine’s Worker Pool and its memory and I/O budgets.
 
-1. The Runtime schedules Pipelines in dependency order. Each Pipeline borrows workers from the local Worker Pool through a Lease and yields compute threads to other tasks while waiting for slow I/O. It returns the Lease when it finishes.
-2. Workers claim Morsels (independently processable units of work) on demand and execute the same immutable operator definitions. Tasks share Global State within a single execution. Each execution task has exclusive use of its Local State.
-3. When merging is necessary, operators merge local results into shared state during Combine. Once all inputs are complete, Finalize finishes processing so that Pipelines that depend on the results can proceed. On cancellation, tasks stop claiming new work, clean up local and shared resources, and return the Lease.
+### From physical plans to ready tasks
+
+Physical operators build the execution graph through a restricted PipelineBuilder that lets them declare only Pipeline composition and dependencies. Each Pipeline reads batches from a Source, processes them through operators, and delivers them to a Sink. A MetaPipeline groups Pipelines that share a Sink. The PipelineSchedule describes execution stages and their dependencies.
+
+1. **The Query Executor** uses Events to advance each execution according to the PipelineSchedule. It submits ready Tasks to the Runtime when their dependencies are satisfied. For example, a hash join must finish building its hash table before probing it.
+2. **The Runtime** schedules ready Tasks. Each Pipeline borrows workers from the local Worker Pool through a Lease. Each PipelineTask owns its PipelineExecutor and Local State and claims Morsels (independently processable units of work) on demand. The task suspends and yields its worker while waiting for slow I/O. On resumption, the PipelineExecutor continues where it left off.
+3. **Operators** create shared state (Global State) on demand within each execution. When a merge is needed, Combine merges local results into shared state and Finalize finishes processing after all inputs complete. State can be reclaimed as soon as its last user, including any in-flight I/O, finishes accessing it, even if the query is still running.
+
+Once cancellation takes effect, tasks stop claiming work and clean up resources. A Pipeline returns its Lease on completion or cancellation.
 
 The Runtime records execution time, wait time, memory usage, and reasons for cancellation. Background work counts against the Engine’s resource budgets even when it runs on dedicated threads.
 
-The first release requires tasks to suspend and resume for slow I/O. Time slicing, dynamic scaling, and general suspension and resumption of every Driver remain open for future evaluation. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for other blocking operations, and scheduling policies.
+Time slicing, dynamic scaling, and general suspension and resumption of tasks remain open for future evaluation. Mixed workloads will first help identify starvation or resource contention. Those findings will guide extensions to admission control, wakeups for other blocking operations, and scheduling policies.
 
 ### Memory budgets and block caching
 
@@ -169,7 +191,7 @@ Cellar uses the physical layout to locate rereadable blocks and checks the Buffe
 
 ### I/O scheduling and buffer lifetime
 
-A request may complete immediately or require a wait. A suspended Pipeline task retains its Local State and position in the batch stream. A completion racing with suspension must never cause a lost wakeup. For each wait, the task resumes exactly once when ready unless cancelled. It consumes each batch only once. Once cancellation takes effect, a late notification may trigger cleanup only. It must never restart the task.
+A request may complete immediately or require a wait. A suspended PipelineTask retains its Local State and position within the current batch. A completion racing with suspension must never cause a lost wakeup. For each wait, the task resumes exactly once when ready unless cancelled. It consumes each batch only once. Once cancellation takes effect, a late notification may trigger cleanup only. It must never restart the task.
 
 I/O buffers share the Engine’s total memory budget dynamically with other managed allocations. The I/O Manager bounds both queued and concurrent requests. It issues a request only when both buffer memory and I/O concurrency are available, avoiding extended holds on one while waiting for the other. Under pressure, it first cuts back on read-ahead and then applies backpressure upstream if pressure persists. Concurrency adjustments must preserve working memory and opportunities to issue I/O for commits, Flush, and essential reclamation.
 
@@ -234,15 +256,23 @@ Separating compute from storage remains a future direction. Cluster topology, le
 
 Run acceptance tests against one standalone service process. The first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
 
-1. **Correctness and recovery.** Access the same table by its three-part name from multiple sessions and verify that the database opens on demand and sessions reuse its handle. Test incompatible cross-database writes, cancellation before commit, and lost responses. Check every affected table against the transaction decision to rule out partial publication. Also run the native database tests below.
+1. **Correctness and recovery.** Access the same table by its three-part name from multiple sessions and verify that the database opens on demand and sessions reuse its handle. Test incompatible cross-database writes, cancellation before commit, and lost responses. Check every affected table against the transaction decision to rule out partial publication. Also run the query execution and native database scenarios below.
 2. **General-purpose OLAP and write fairness.** Run large scans, joins, and aggregations alongside interactive queries. Test appends only, updates by primary key only, and a mix of both. Record sustained write throughput, P95 and P99 latencies for commits and each query class, peak memory usage, and failure rate. Track waits and completions over successive intervals for writes, short queries, and long queries. Report results separately when updates concentrate on a few primary keys.
 3. **AI agent observability.** Continuously ingest traces, spans, and events from model and tool calls. Run concurrent queries to verify complete call chains by trace ID and check latency percentiles, error rates, token usage, and costs over time windows. Measure the delay from ingestion to query visibility and verify that fresh read views reflect newly committed data.
+
+### Query planning and execution acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Self-join and projection reordering | Use the [self-join in section 2](#from-sql-to-a-physical-plan) to look up employee 7 and manager 3, keeping the output fixed at `e.id, m.id`. Swap the intermediate projection columns and verify that both runs return `(7, 3)`. Inject a stale position mapping and verify that planning corrects or rejects it before execution despite the matching types. |
+| Prepared statements | Invalidate a plan dependency. Verify that execution can proceed after rebinding with unchanged contracts. Change the parameter and output contracts in separate runs and check that each change requires preparing the statement again. Reuse the same plan with different parameters, cancel one run midway, and verify that no state leaks into later results. |
+| Execution dependencies and reclamation | Delay one of two Pipelines sharing the build Sink of a hash join. Verify that probing starts only after both Pipelines finish and the build side completes Finalize. Keep an I/O operation that accesses shared state in flight. Check that the state remains valid through the last access and can then be reclaimed while the query is still running. |
 
 ### Native database acceptance scenarios
 
 | Scenario | Procedure and expected result |
 | --- | --- |
-| Batched writes by primary key | Run the same appends and corrections by primary key through SQL and the structured batch API from identical initial states. Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. |
+| Batched writes by primary key | Run the same appends and corrections by primary key from identical initial states using plain SQL and the client batch API (a SQL write statement with an external batch stream). Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. Trigger a constraint violation in the last batch and verify that no earlier batch was published. |
 | Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
 | Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that Cellar retains the covered WAL until the new checkpoint is recoverable and that each acknowledged correction and append appears exactly once. |
