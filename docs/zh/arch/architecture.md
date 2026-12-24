@@ -8,13 +8,15 @@ BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列
 
 ## 1. 部署、会话与挂载库
 
+**BrewTap**（小写 `brewtap`）是 BrewDB 的原生客户端协议，用于返回列式查询结果和接收批量写入。服务同时保留 PG Wire 入口。
+
 每个服务进程创建一个 Engine，通过 DatabaseManager 管理多个挂载库（AttachedDatabase）。每条客户端连接建立独立会话，维护自己的事务上下文。所有会话和挂载库共享 Engine 的一个 Runtime。
 
 下图展开一个原生挂载库。细箭头表示请求和控制，粗箭头表示数据批次。
 
 ```text
 Clients (SQL with optional external batch stream for writes)
-  |
+  | BrewTap or PG Wire
   v
 Engine (one per service process)
   Sessions (one per connection)

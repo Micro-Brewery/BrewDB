@@ -8,13 +8,15 @@ This document translates the [Product Positioning and Design Goals (L0)](goal.md
 
 ## 1. Deployment, sessions, and attached databases
 
+**BrewTap** (lowercase `brewtap`) is BrewDB’s native client protocol for returning columnar query results and accepting batch writes. The service also retains PG Wire as a client entry point.
+
 Each service process creates one Engine that manages multiple attached databases (AttachedDatabase) through DatabaseManager. Each client connection establishes an independent session with its own transaction context. All sessions and attached databases share the Engine’s single Runtime.
 
 The diagram shows one native attached database in detail. Thin arrows represent requests and control flow. Thick arrows represent data batches.
 
 ```text
 Clients (SQL with optional external batch stream for writes)
-  |
+  | BrewTap or PG Wire
   v
 Engine (one per service process)
   Sessions (one per connection)
