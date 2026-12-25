@@ -75,6 +75,27 @@ The Binder resolves existing tables and views within the transaction’s read vi
 
 For example, with `sales.reporting,archive.raw` as the path and only `archive.raw.orders` present, `SELECT * FROM orders` reads that table. An ordinary `CREATE TABLE orders(id INTEGER)` creates a table in `sales.reporting`. Subsequent bindings of `orders` select the new table, while `archive.orders` still resolves to `archive.raw.orders`.
 
+### MetaStore persistence and recovery
+
+In the first release, MetaStore runs embedded inside the standalone service process without an external metadata service. L1 constrains it to a narrow storage contract: ordered prefix reads, atomic batched conditional writes, durable sync, and safe checkpointing. L2 selects the embedded storage engine. At most one Engine process may open the MetaStore in a data directory for writing at a time under an exclusive lock to prevent concurrent metadata corruption.
+
+MetaStore strictly separates two domains:
+
+| Domain | Contents | Corruption and recovery semantics |
+| --- | --- | --- |
+| Authoritative domain | Engine database registry, User and Token authentication records, and per-database prefixed atomic commit records (catalog changes and Cellar table metadata references for affected tables) | Fail-closed. Corruption of the Engine registry prevents startup. Failure to validate a database’s authoritative records or their Cellar references blocks reopening that database without affecting other healthy databases in the same Engine. |
+| Derived cache domain | Versioned table definitions and coarse statistics cached by the Catalog | Acceleration only. May be dropped safely and rebuilt losslessly from committed Cellar table metadata on reopen or access. |
+
+Each native database maintains its own monotonic commit versions and conflict validation independently, retaining commit history covering its active snapshots. When the backend supports group commit, ready transactions share only durable sync without coupling validation across databases. Once the Transaction Manager advances a database’s safe reclamation watermark, MetaStore may prune older entries before that watermark, while preserving the latest active baseline reference for every table and catalog object so unchanged cold objects are never lost. Reclamation follows a strict one-way order: logical references retire from new snapshots and history behind the watermark, and only after no protected snapshot or recovery point requires them may Cellar GC delete physical files.
+
+### Service access, authentication, and shutdown
+
+The Server drives asynchronous network I/O, connection and handshake limits, protocol framing, and control messages independently, delegating heavy encoding/decoding and SQL planning and execution to the Engine Runtime. Unauthenticated connections must not consume Engine sessions or execution budgets. The first phase defers complex query admission queuing while keeping basic resource caps, backpressure, cancellation, and transaction cleanup. One long-lived TCP connection maps to one Session sharing an identifier and executing requests serially within the session, with concurrency across connections via connection pools. Every request and execution uses a unified `Query ID`.
+
+- **Protocol coverage and observability ingestion.** BrewTap V1 reuses `brew-vector` Chunk/Vector serialization (governed by the negotiated protocol version and capabilities). Each Query or Prepare accepts a single SQL statement, Execute runs once returning at most one result set, and each request allows unidirectional data streaming only (combining external streaming input with `RETURNING` is rejected before execution), while bidirectional control messages remain allowed. Flow control uses bounded buffers counted in the global memory budget plus TCP backpressure. On mid-upload cancellation or failure, `Cancel` / `StopInput` drains in-flight input within byte and time bounds to reuse the session once framing and transaction state are clear, closing the connection otherwise. PG Wire covers Simple and Extended Query, prepared statements, `CancelRequest`, and minimal validated compatibility catalog views, deferring `COPY` streams. AI agent observability ingestion uses BrewTap clients or external collectors rather than a built-in OTLP endpoint in the first release.
+- **Listeners, security, and user management.** BrewTap, PG Wire, and read-only Ops HTTP use separate listeners enabled independently by configuration. BrewTap supports direct TLS wrapping, while PG Wire uses standard `SSLRequest` TLS upgrade; enforcing TLS for remote connections and API Tokens is supported. Ops HTTP is strictly read-only, exposing only liveness/readiness probes and metrics sourced from the same Engine/Runtime data as `system`; all management operations go through authenticated SQL sessions. The first phase targets a single trusted team: the Engine manages Users (SCRAM-SHA-256 passwords and account-bound API Tokens) with a pluggable authorization boundary reserved; ordinary users share read/write access to business tables and see their own queries, while user/token administration, cross-account diagnostics, sensitive details, and cancelling other users’ queries require admin or separate authorization.
+- **Timeouts and graceful shutdown.** A request deadline covers admission, execution, and data transfer. On shutdown signal, the Server stops accepting new connections, marks readiness unavailable, drains in-flight requests within a grace period, cancels remaining abortable work after timeout, and waits for commits already in progress to resolve and persist before closing MetaStore and handles. Unknown commit outcomes must never be reported as rolled back.
+
 ## 2. Query planning and writes
 
 ### From SQL to a physical plan
@@ -89,6 +110,21 @@ Queries and DML share the following intermediate representations (IR) and planni
 | Physical planning | The physical planner chooses access paths, operator algorithms, join build sides, and input layouts for each operator. It then resolves logical column bindings to positions in each operator’s inputs. |
 
 In `employees e JOIN employees m ON e.manager_id = m.id`, both `e.id` and `m.id` refer to the same base column. If an intermediate projection changes the next operator’s input from `[e.id, m.id]` to `[m.id, e.id]`, that operator must now read `e.id` from the second column. **Whenever an input layout changes, remap affected references or verify that the existing mapping still holds.** Type checks alone cannot detect a swap between these columns.
+
+Logical and physical stages **share one expression node definition**, distinguishing logical column bindings from physical input column positions and validating references at their respective stages. All queries and writes—including primary-key point lookups and batch writes—**execute uniformly through Pipelines** with no separate ShortCircuit mode; simple lookups and batch writes compile to a single lightweight Pipeline sharing scheduling, cancellation, memory accounting, and observability.
+
+### Optimizer, statistics, and runtime cooperation
+
+**Statistics tiers and lifecycle.** The kernel strictly separates pruning evidence (which must match the active read view and may never be stale) from cost-estimation statistics (which may lag and fall back safely to conservative defaults). Cellar generates file-level basic statistics natively when writing Vortex files (row count, null count, min/max, column widths, and a mergeable lightweight NDV sketch) and merges them incrementally into table and partition statistics via the Data Manifest and compaction. Advanced statistics such as histograms and Top-K are collected asynchronously in the background or via explicit `ANALYZE` and loaded on demand. Missing or pending statistics never block commits or queries.
+
+**Staged logical optimization and controlled shared materialization.** The logical optimizer runs a deterministic rule pipeline followed by dedicated cost-based join ordering: normalization, constant folding, and general correlated subquery unnesting (rewriting correlated subqueries into Semi, Anti, Mark, or Delim joins); projection and predicate pushdown, equivalence class propagation, and Limit/TopN pushdown; statistics-based cardinality estimation and selection of a single logical join tree; and post-processing to remove redundant sorts and projections. Single-reference CTEs inline by default so pruning and pushdown pass through. Multi-reference CTEs and shared unnesting subplans (such as `DelimJoin`) use a **controlled shared materialization boundary**, where the optimizer chooses inlining or materialization by cost or explicit `MATERIALIZED` / `NOT MATERIALIZED` hints. Physically, materialization is a per-execution spillable shared Sink reclaimed once its last consumer finishes per section 5, with no cross-query result caching.
+
+**Runtime cooperation (Runtime Filter and dynamic TopN).** The Physical Planner can schedule two toggleable, pure-acceleration dynamic pushdown paths:
+
+1. **Runtime Filter (dynamic join filtering).** When a Hash Join build side completes Finalize, it publishes compact filters (such as min/max bounds, small key sets, or Bloom filters) pushed down to probe-side scans or filters, potentially crossing inner joins to reach base fact scans. Because PipelineSchedule starts probing only after Build Finalize, filters are naturally ready before probe scans begin and directly drive `TableStorage.prune` and Vortex Reader file/Part pruning and early row filtering.
+2. **Dynamic TopN pruning and ordering.** Once a TopN operator fills `N` rows, it feeds its monotonically tightening heap boundary back to scans to skip files or Parts that cannot enter the top `N`. Cellar may order splits using file min/max statistics to tighten bounds faster. Global sorting can be skipped or replaced by ordered merging only when all candidate files are provably compatible in order and disjoint in key ranges.
+
+Dynamic filters must be conservative over-approximations (never producing false negatives) and never replace exact join matching or NULL and outer-join semantics. They disable automatically when build cardinality is too large, exceeds memory budgets, or shows poor selectivity, falling back to normal execution.
 
 ### Functions
 
@@ -124,6 +160,12 @@ Clients can submit SQL directly or use a structured batch API for appends and up
 Both inputs follow the same rules for target table binding, type conversion, constraint checking, and conflict handling. All batches in the statement commit or roll back atomically with the enclosing transaction. In durable mode, the native database persists committed writes locally. The first release has no separate Write Engine.
 
 **The Query Engine performs relational operations and evaluates expressions. Cellar applies physical changes.** For an update with a general predicate, the Query Engine can scan data, filter rows, and compute new values. For corrections by primary key, the write operator can pass a batch of keys and replacement values directly to Cellar. Cellar locates the rows and stages the changes without requiring the caller to obtain physical locations first. If a key is absent, an ordinary update leaves it absent. An Upsert inserts a row subject to the table’s constraints.
+
+### External data sources and file interoperability
+
+External files such as Parquet and CSV integrate into the unified Pipeline through Table Functions and `PhysicalTableScan`, without requiring a full AttachedDatabase or Catalog. The output schema is fixed at binding time from explicit declarations or file metadata and samples. Parquet supports column pruning, Row Group statistics pruning (including Runtime Filter pushdown), Morsel-parallel scanning, and direct decoding to `brew-vector`. CSV supports column pruning and parallel chunk splitting where quoting and newline semantics permit. All external file reads and writes go through `FileSystem`, the I/O Manager, and the Memory Manager in section 5 under shared budgets and cancellation, while **bypassing the native shared block cache**.
+
+External imports reuse normal `INSERT ... SELECT` write Pipelines, type conversions, constraint checks, Sort Order enforcement, and single-database atomic commit. External exports (`COPY (...) TO`) run through a file write Sink outside MetaStore transactions and crash recovery; on failure or cancellation they clean up incomplete output on a best-effort basis without promising cross-system atomic commits with database writes. External files are outside BrewDB MVCC: concurrent external modification, truncation, or deletion during a scan offers no repeatable-read guarantee, and corrupted or inconsistent data must fail explicitly.
 
 ## 3. Transaction management, read views, and atomic commit
 
@@ -229,6 +271,16 @@ Producers must specify who owns each buffer and how long it can be borrowed. Whe
 
 Chunks carry data only within the Engine. The common write path neither depends on Cellar’s physical layout nor constructs Row Groups. Storage layout, in-process batches, and interprocess transfer formats evolve independently. Arrow is used only at interoperability boundaries, where conversion takes place as needed.
 
+### Compressed execution and late materialization
+
+To achieve extreme single-node query performance, the execution engine uses **controlled compressed execution**, carrying compressed in-memory representations through an extensible set of physical forms owned by `brew-vector`: `Flat`, `Constant`, `Sequence`, `Dictionary` (distinguishing local and stable dictionaries from large-source `Gathered` views so kernels never fold over an entire parent table by mistake), SIMD-aligned `BitPacked`, `Rle` (optionally paired with a flat view when random access is needed), shared-arena `StringView`, `Fsst`, and nested `List` / `Struct` whose children may themselves be compressed. L2 specifies exact encoding details and thresholds.
+
+Compressed execution obeys three architectural guardrails:
+
+1. **`brew-vector` owns the encoding boundary.** At the scan boundary, the Vortex Reader maps aligned physical encodings zero-copy or lightly into core `brew-vector` compressed forms based on measured benefit, and simplifies overly deep cascades or non-core storage encodings into core forms or `Flat`, never exposing arbitrary file encoding trees directly to every operator.
+2. **Universal `Flat` fallback and telemetry-driven specialization.** Every operator and function kernel must provide a correct canonical fallback over `Flat` (with `Selection`). Hot paths (compressed filters, RLE run-wise aggregation, dictionary-coded grouping and string/regex evaluation, packed integer comparisons and sorting) specialize incrementally based on measured wins. Lightweight fallback telemetry counts only slow-path fallbacks (zero overhead on fast paths) so benchmarks guide which combinations to specialize without combinatorial explosion. Sparse selections or mixed multi-compressed expressions may canonicalize dynamically.
+3. **Two-layer late materialization and cache-pin detachment.** Scans evaluate static and Runtime Filter predicates first to build a `Selection` before fetching projected columns, and row-wise operators propagate `Selection` to defer compaction. Compressed Vectors borrowing shared cache blocks obey per-query pin limits in section 5 and detach from cache pins before entering long-lived materialization structures (Hash Table payloads, Sort/CTE buffers, or Spill).
+
 ## 5. Shared Runtime in the single-node service
 
 The Runtime schedules session requests and background work. All sessions and attached databases share the Engine’s Worker Pool and its memory and I/O budgets.
@@ -266,6 +318,21 @@ When there is no contention, a query may borrow idle capacity. Under contention,
 The Buffer Manager can evict unpinned blocks that are safe to reread. Cellar can perform a Flush and release eligible write buffers. The Runtime can also ask a spillable operator in another query to release its own memory at a safe point. The operator manages its own temporary Spill files and writes its intermediate state to them for use by that execution alone. These files play no role in commit or crash recovery. The first release does not require every operator to support Spill.
 
 The Memory Manager can reassign only the capacity actually returned. Requests must never wait indefinitely. If reclamation falls short, throttle or reject requests that cannot be satisfied.
+
+### Heavy operator parallelism and spill boundaries
+
+Heavy stateful operators (Hash Join, Hash Aggregation, Sort, Materialized CTE, and similar operators) use **partitioned parallelism aligned with Spill**: PipelineTasks buffer in Local State partitioned by hash or range to avoid global locks across cores, merge or build per partition in parallel, and under memory pressure or budget limits spill cold partitions at partition granularity to operator-private temporary files (via the I/O Manager, bypassing the shared block cache), reading partitions back or performing multi-way merges afterward. Entering internal materialization or Spill converts data into compact managed layouts and releases shared cache-block pins. Small build sides, low-cardinality direct-array aggregation, and bounded `TopN` keep lightweight in-memory fast paths without heavy partitioning overhead.
+
+First-release Spill coverage for core stateful operators is:
+
+| Operator | First-release Spill boundary | Notes |
+| --- | --- | --- |
+| Hash Join | Required | Spill by hash partition and probe in batches, preserving outer-join match state. |
+| Hash Aggregation (including `DISTINCT`) | Required | Spill intermediate aggregate states by hash partition and merge per partition. |
+| Sort (global `ORDER BY`) | Required | Write sorted runs to temporary files and merge via external multi-way merge. |
+| Materialized CTE / Delim buffer | Required | Sequential block spill so shared materialization stays within large-query budgets. |
+| TopN (`ORDER BY ... LIMIT N`) | No separate Spill | Bounded small `N` uses local heaps and global merge; above threshold, the planner degrades to `Sort + Limit` using external sort. |
+| Window | Uses external Sort for partitioning; no intra-partition Spill yet | Partitioning and ordering reuse external sort; oversized single-partition frame buffers stay bounded by memory limits and fail cleanly if exceeded, with intra-partition spill deferred. |
 
 ### File systems and I/O paths
 
@@ -460,6 +527,27 @@ Run acceptance tests against one standalone service process. The first release d
 | Function optimization and state isolation | Project two calls to the same zero-argument test function declared volatile. Execute the same prepared statement repeatedly. Each completed run over 3 rows must invoke the function 6 times in total. Cancel one run midway and verify that the next run starts with fresh function state. |
 | Prepared statements | Invalidate a plan dependency. Verify that execution can proceed after rebinding with unchanged contracts. Change the parameter and output contracts in separate runs and check that each change requires preparing the statement again. Reuse the same plan with different parameters, cancel one run midway, and verify that no state leaks into later results. |
 | Execution dependencies and reclamation | Delay one of two Pipelines sharing the build Sink of a hash join. Verify that probing starts only after both Pipelines finish and the build side completes Finalize. Keep an I/O operation that accesses shared state in flight. Check that the state remains valid through the last access and can then be reclaimed while the query is still running. |
+
+### Optimizer, compressed execution, and external source acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Incremental statistics and fallback | Query immediately after writes or imports and verify basic stats and mergeable NDV are available from written files without manual `ANALYZE`. Simulate missing advanced stats or inject stale stats; verify commits and queries proceed without blocking, results stay exact, and pruning uses only read-view-consistent evidence. |
+| Unnesting and controlled CTE materialization | Run queries with correlated subqueries and verify set-oriented join rewrites match reference results. Test single-reference and multi-reference CTEs (including volatile functions) to verify pushdown on inlined CTEs, single evaluation when materialized, spill under budget pressure, and early reclamation after the last consumer completes. |
+| Runtime Filter and dynamic TopN | Run inner and outer joins between a fact table and selective dimensions, comparing results with Runtime Filters on and off, verifying skipped files/Parts and confirming outer joins never filter preserved rows. Run descending `LIMIT N` queries and verify dynamic bounds skip trailing files while matching full-scan results. |
+| Compressed execution and fallback telemetry | Cover `BitPacked`, `Rle`, `Dictionary`, `StringView`, `Fsst`, `Constant`, and `Gathered` combined with `Selection` and NULLs; cross-check compressed execution row-for-row against forced `Flat` execution. Verify fallback counters increment only on unspecialized slow paths, materialized operators do not hold shared cache pins long term, and benchmarks confirm net gains. |
+| Heavy operator Spill and unified Pipeline | Constrain memory to trigger partitioned Spill in Hash Join, high-cardinality Hash Aggregation/`DISTINCT`, Sort, and Materialized CTE with exact results; verify large-`N` TopN degrades to external sort and an oversized single Window partition reports a clear memory limit error. Verify key point lookups and external batch writes execute through the unified Pipeline with cancellation, memory, and metrics intact. |
+| External files and Arrow interoperability | Scan Parquet and CSV files, verifying Parquet column pruning, Row Group and Runtime Filter pruning, parallel scans, and bypassing of the native shared block cache. Import via `INSERT ... SELECT` with atomic commit; cancel mid-`COPY TO` export and verify best-effort output cleanup without affecting database transactions. Truncate or corrupt an external file mid-scan and verify an explicit error. Run Arrow round-trip tests across supported types for schema, values, and NULLs. |
+
+### MetaStore and server acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Authoritative isolation and cache rebuild | Drop or corrupt MetaStore’s derived cache and reopen; verify table definitions and coarse statistics rebuild losslessly from Cellar. Corrupt authoritative commit records for one user database only; verify that database refuses to open while other healthy databases and live `system` views stay available. Corrupt the Engine registry and verify startup fails closed. |
+| Exclusive lock and watermark reclamation | Start a second writable Engine process against the same data directory and verify the exclusive lock rejects it. Hold an old snapshot while updating table A and leaving cold table B untouched; advance the watermark and prune history, verifying cold table B’s baseline remains intact, physical files stay until snapshots release, and reclamation runs strictly logical-before-physical. |
+| Cross-protocol parity and stream boundaries | Run identical queries, prepared statements, and transactions over BrewTap and PG Wire from identical initial states and verify matching results, error classes, and session states. Reject multi-statement requests and external streaming input combined with `RETURNING` in BrewTap before side effects; verify bounded buffer backpressure stays within memory budgets. |
+| Cancellation reuse and failed-transaction commit | Trigger client `Cancel` and server `StopInput` mid-upload in BrewTap; verify bounded drain preserves the connection and session when framing clears and closes the connection otherwise. Send `COMMIT` in a `Failed` explicit transaction and verify BrewTap returns an uncommitted error with `Idle`/`Aborted` while PG Wire returns a `ROLLBACK` tag. |
+| Auth, read-only ops, and graceful shutdown | Verify SCRAM-SHA-256 and API Token authentication, remote TLS enforcement, and ordinary vs admin privileges, with unauthenticated connections consuming no Engine sessions. Verify Ops HTTP is strictly read-only and shares metrics with `system`. Send a shutdown signal with concurrent queries and in-progress commits; verify new connections fail, readiness flips immediately, and in-progress commits resolve and persist before exit. |
 
 ### Transaction management acceptance scenarios
 
