@@ -21,14 +21,14 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> MetaStore (local registry)
+    +--> DatabaseManager <---------> MetaStore (registry and commits)
     |         |
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
     +--> Transaction Coordinator ----> | Transaction Manager
     |                                  |
-    +--> Query Engine ---------------> | Catalog
+    +--> Query Engine ---------------> | Catalog --> shared MetaStore
          |         |                   |
          |         | <===== read ===== | Cellar
          |         | ===== write ====> |    |
@@ -37,25 +37,25 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager
 ```
 
-The single-node design follows the original `main` branch in keeping a local database registry and opening databases on demand. MetaStore maintains the service-wide registry locally. It records database names, stable identifiers, and the information needed to locate each database. No separate metadata service is required. DatabaseManager manages the lifecycle of attached databases. The service can start without opening every registered database.
+DatabaseManager looks up names, stable database IDs, and locations in the local MetaStore. It opens or reuses attached databases on demand. Startup requires neither opening every database nor deploying a separate metadata service. The Engine shares one atomic write domain in MetaStore, with key prefixes based on stable database IDs. The single-database limit on persistent writes still applies.
 
 **The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view for that database. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly from Cellar or write them directly to it. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
 
 | Component | Responsibilities |
 | --- | --- |
-| MetaStore | Persists the service-wide database registry locally. |
+| MetaStore | Persists the Engine registry and each native database’s authoritative commit records. The Catalog resolves published table references by database version. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Enlists databases and pins their read views on demand, checks the persistent write target, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions and attached databases. Manages the Worker Pool, memory, and I/O resources shared within one Engine. |
 | FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs I/O through bound file handles. |
 | Transaction Manager | Implements the Transaction Protocol within a native database. Supplies the database’s read view, checks for conflicts, and makes a single commit or rollback decision for catalog and data changes. |
-| Catalog | Resolves names within the database, manages stable object identifiers, versioned table definitions, and constraints, and interprets metadata changes. |
-| Cellar (native storage) | Supports scans, index access, appends, and updates by primary key. Manages physical data versions, layouts, and indexes. Handles persistence, checkpoints, and physical recovery. |
+| Catalog | Resolves names, manages object IDs, constraints, and dependencies, builds table definitions from versioned Cellar metadata, and publishes database changes through MetaStore. |
+| Cellar (native storage) | Defines the native table format, persists table metadata, data, and indexes, and provides scans, keyed access, writes, and physical maintenance. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
 
-The first release focuses on native databases. All persistent tables in a native database use Cellar. The Transaction Manager, Catalog, and Cellar are peers within the database. The Catalog manages logical definitions and Cellar independently manages physical data. The native database coordinates DDL that affects both.
+Persistent tables in a native database use Cellar. The Transaction Manager, Catalog, and Cellar are peers. The native database coordinates logical and physical changes for DDL. Cellar table metadata is authoritative for the schema. The Catalog exposes the corresponding SQL definition for the same version, as described in section 6.
 
 In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Changes to Iceberg tables or an in-house lake table format must follow the respective protocol shared by readers and writers. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
@@ -172,13 +172,13 @@ Fail fast when another active transaction holds a conflicting claim on the row o
 
 The Transaction Manager orders commits within the database. The native database applies one decision to both catalog and data changes. Writes in durable mode complete in this order.
 
-1. **Validate and persist.** After final validation, the storage protocol ensures that the commit decision and all changes required for recovery can survive a crash. Roll back the entire transaction on a definitive rejection.
-2. **Publish atomically.** Make catalog and data changes visible together to new read views in commit order. If the process crashes after durable commit but before publication, recovery must complete that commit.
-3. **Acknowledge success.** Respond only after publication. Every fresh snapshot on any connection to the same Engine sees this commit or a later update without waiting for a flush or checkpoint.
+1. **Prepare and validate.** Cellar finishes the required flushes and ensures that immutable data, deletion information, synchronous indexes, and table metadata needed for recovery are durable. The Transaction Manager completes final validation and protects the result until the decision takes effect. A definitive failure rolls back the whole transaction.
+2. **Record and publish.** In database commit order, the Catalog atomically records catalog changes and version references for all affected tables in MetaStore. This database commit record alone establishes the outcome. The native database exposes all changes together to new read views. Recovery completes publication if the process crashes after the record becomes durable but before read views advance.
+3. **Acknowledge commit.** Acknowledge the commit only after publication. Fresh snapshots in the same Engine then see that commit or a later change. High-rate ingestion follows the same rule. Statement completion inside an explicit transaction does not confirm commit.
 
-Read-only transactions require no durable writes. The Transaction Manager has no dependency on a write-ahead log (WAL) interface. If Cellar uses a local WAL, group commit lets independent transactions share a synchronization operation. Start immediately when idle and group ready transactions under load without a fixed waiting window. Each transaction retains its own validation, decision, and outcome.
+Read-only transactions require no durable writes. Cellar maintains no separate transaction write-ahead log (WAL). The MetaStore backend provides durability. With group commit, it syncs immediately when idle and can share a sync among ready transactions under load. Each transaction retains independent validation, a separate decision, and its own private data files.
 
-The Cellar design will evaluate trading some durability for write performance. WAL selection, asynchronous acknowledgment, and configuration scope remain open. The current durable mode must recover all acknowledged commits.
+The first release must recover every acknowledged commit. It defers acknowledgment on receipt or enqueue alone. Indeterminate outcomes follow the failure handling below.
 
 ### Session states and transaction completion
 
@@ -211,7 +211,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
 - **A storage error leaves the commit outcome unknown.** Return “outcome unknown,” preserve the recovery materials, and prohibit blind retries of the write. Suspend all writes and new transactions in the affected database. Existing read-only queries may finish only if the fault is isolated and continued reads are verified safe. Otherwise, stop reads there as well. Reopen the database only after recovery and successful validation. Independent, unaffected databases can continue serving requests.
 - **The transaction has committed but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
-- **The process crashes in durable mode.** After restart, DatabaseManager uses the local MetaStore registry to reopen the target database on demand. Cellar restores physical data from valid recovery materials. The Catalog interprets metadata changes. Both expose only committed results. If the process terminates immediately after the final commit is acknowledged, reopening the database must yield 3 orders totaling 150 yuan, with amounts of 80, 50, and 20 yuan in that order.
+- **Process crash in durable mode.** DatabaseManager reopens the registered database. The Catalog recovers committed version references from MetaStore. Cellar validates and loads the corresponding metadata and file references. Directory listings and file timestamps cannot establish commit. Keep the affected database closed if the authoritative records or dependencies cannot be validated. A crash immediately after the last acknowledgment must leave three orders for 80, 50, and 20 yuan, totaling 150 yuan.
 
 ## 4. Types and batches
 
@@ -273,7 +273,7 @@ FileSystem accepts a path or URI and can bind a backend to a handle when opening
 
 **A path only locates a file.** Cached blocks, file handles, and in-flight requests in a native database must bind to the database identity, file identity, and physical version. When a new file replaces an old one at the same path, existing queries and in-flight I/O retain access to the old version. New read views use the new version. Repeatable reads are not guaranteed for external files modified arbitrarily in place.
 
-The diagram illustrates three request paths for the local WAL option. The Runtime’s I/O Manager controls budgets, scheduling, and completion notifications for all actual file I/O. FileSystem executes requests through bound handles.
+The diagram shows local block reads, file writes, and Spill. The Runtime’s I/O Manager controls budgets, scheduling, and completion notifications for all actual file I/O. FileSystem executes requests through bound handles.
 
 ```text
 Cellar block read --> Buffer Manager -- hit --> pin and return
@@ -281,13 +281,13 @@ Cellar block read --> Buffer Manager -- hit --> pin and return
                           miss
                            |
                            v
-Cellar WAL write/sync -> I/O Manager --> FileSystem (bound handle)
+Cellar writes/syncs ---> I/O Manager --> FileSystem (bound handle)
                            ^
                            |
 Operator Spill ------------+
 ```
 
-Cellar uses the physical layout to locate rereadable blocks and checks the Buffer Manager first. A hit pins and returns the block. Only a miss triggers a read. In this design, WAL writes and synchronization arranged by Cellar and Spill reads and writes managed by operators bypass the shared block cache. Both still count against the shared I/O and memory budgets. Bypassing the shared block cache does not require operating system direct I/O.
+Cellar locates rereadable blocks by physical layout and checks the Buffer Manager first. A hit pins and returns the block. Only a miss triggers a read. When Cellar writes or syncs private files or operators perform Spill I/O, the requests bypass the shared block cache but count against shared I/O and memory budgets. Bypassing the cache does not require OS direct I/O.
 
 ### I/O scheduling and buffer lifetime
 
@@ -301,22 +301,105 @@ On failure or effective cancellation, return unused reservations and request can
 
 By default, aggregate logical request counts and requested bytes, cache hits, bytes actually transferred by the backend, queue and execution times, errors, and cancellations by database and purpose. Execution plan analysis provides per-query summaries. Trace individual requests only on demand for diagnostics.
 
-### Background maintenance for native storage
+### Native storage writes and background maintenance
 
 Cellar sets storage maintenance policy. The Runtime schedules maintenance tasks and charges their resource use to the budgets shared with foreground requests.
 
 | Operation | Responsibility |
 | --- | --- |
-| Flush | Cellar persists data from write buffers to local storage. Committed changes become visible without waiting for a flush. |
+| Flush | Cellar can flush private files repeatedly to release buffers during a transaction. Required writes must be durable before commit. |
 | Compaction | Rewrites existing data to improve the physical layout. It can run through a Pipeline without SQL planning. |
-| Checkpoint | Records durable state from which the catalog and data can recover consistently, shortening restart recovery. If using a WAL, Cellar may reclaim the WAL covered by the new checkpoint only once that checkpoint is usable for recovery. |
+| Checkpoint | If the MetaStore backend uses checkpoints, it retains the recovery material covered by a checkpoint until that checkpoint is recoverable. |
 | GC (garbage collection) | Reclaims obsolete versions and storage space. It runs as an ordinary Runtime background task and requires no Pipeline. |
 
 **Compaction changes only the physical layout.** Publishing a new layout must preserve changes committed while compaction was running. The same snapshot must yield the same logical results across the switch, and existing readers must be able to continue.
 
 The Transaction Manager establishes a safe reclamation boundary based on the historical snapshots that must be retained. The Catalog reclaims old definitions and Cellar reclaims physical data, including old files. A resource may be released only when retained snapshots, active references, valid layouts, and crash recovery no longer require it.
 
-## 6. System tables and diagnostic logs
+## 6. Cellar table format and storage management
+
+### Commit records and table snapshots
+
+**The Catalog locates the published table version. Cellar describes its contents.** A transaction pins the database ID and commit version on first access. For each table, the Catalog resolves the most recent committed reference at or before that version and builds a TableSnapshot on demand. A commit records only changed objects and reuses unchanged references without copying a database snapshot root. Native databases call the Catalog in process. External writes go through the native REST Catalog under the same commit protocol. Writers cannot publish by placing files directly in storage.
+
+```text
+Database read view (database ID, commit version)
+  +-- Catalog lookup in MetaStore
+      +-- Table A -> committed Cellar table metadata
+      |   +-- Schema history, partition specs, sort orders, TTL, index definitions
+      |   +-- Data Manifest
+      |   |   +-- File ID -> immutable Vortex file, schema, partition, order, stats
+      |   |   +-- File ID -> visible Delete Vector (inline or block references)
+      |   +-- Index Section
+      |       +-- Primary index -> Sorted Runs -> immutable SSTs
+      |       +-- Optional secondary indexes -> segments and coverage
+      +-- Table B -> previously committed reference if unchanged
+```
+
+Given a retained, committed table reference and file access, a standalone reader can scan using the Cellar format alone, including column mapping and row visibility. Discovering the latest version and publishing changes require the Catalog. External reader leases and user-facing time travel are outside the first release.
+
+The Data Manifest draws on the Iceberg v4 adaptive metadata tree (AMT) proposal to reuse unchanged branches and load candidate ranges on demand. Cellar owns statistics. The Catalog can cache versioned definitions and coarse statistics in MetaStore and load column and advanced statistics on demand. File statistics follow the manifest cache. The Buffer Manager handles finer blocks. All caches share Runtime budgets. Stale statistics may guide estimates only. Pruning requires evidence valid for the read view. Cache misses fall back to authoritative metadata. Commit validation should avoid scanning unrelated tables’ statistics.
+
+### Files, row identity, and batch access
+
+Each Cellar data object is an immutable `.vortex` file for one table. BrewDB’s own Vortex Reader and Writer convert directly between compressed data and `brew-vector` without constructing Vortex Arrays. Vortex Layout alone defines row groups and aligned Part ranges across columns. Upper layers use file identities and row ranges. Parts within a group have a fixed row count except for a possibly short final Part. Wide columns can split further.
+
+**Identity is independent of location.** Tables with or without a primary key retain stable logical Row IDs, represented implicitly where possible. An update preserves identity, changes the logical row version, writes a replacement, and hides the old copy. A file ID and row offset locate each physical copy. Pure compaction moves rows without changing identity or logical version or emitting logical changes. A table-wide reverse index on Row ID is optional.
+
+A Delete Vector (DV) identifies invalid copies by physical row offset within one file. Each committed table version directly references the cumulative DV for that version. Small DVs may be inline. Changed blocks of larger DVs can share a transaction object while unchanged blocks are reused. Readers must recover the full snapshot view with an empty local cache and overlay their transaction’s private changes.
+
+| Access path | Responsibility |
+| --- | --- |
+| Scan | `TableStorage.prune` returns a ScanSplit per candidate file or range bound to the read view. Cellar skips fully invisible ranges and passes visible rows to the Reader, which combines them with pushed predicates before reading projected columns. Scan and execution filters share an ordered, duplicate-free batch Selection. |
+| Key lookup | MultiGet probes transaction-local changes and snapshot indexes in batches, preserving input positions, duplicates, and misses. Writes reuse the lookup and still perform the conflict checks in section 3. |
+| Column fetch | Batch Fetch groups reads by file and range under the original view and can read private rows. It materializes distinct hits within a bounded batch and uses a separate row mapping to restore order and duplicates. Physical locations stay inside Cellar. |
+
+### Writes and indexes
+
+Statements in one transaction share private Cellar write state per table. The Table Writer uses parallel tasks in the write Pipeline to produce files. The Runtime schedules I/O and applies backpressure. Small batches can coalesce and bulk loads can flush multiple files early. Each foreground file belongs to one transaction. Later statements see their transaction’s completed changes. Other transactions wait for publication as defined in section 3. A confirmed rollback permits safe cleanup of private files. An unknown outcome requires retaining them. Background maintenance can combine files from multiple committed transactions.
+
+The Index Section maps index IDs to index state in the same snapshot as the data. Small descriptors can be inline and larger directories can reference immutable leaf manifests. The primary index must be complete at publication. Future vector or inverted indexes can record file coverage separately. Reads must enforce visibility and scan uncovered data as needed.
+
+The primary index uses an LSM tree with leveled compaction. The first release splits ranges by an order-preserving byte encoding of the full key without preassigned hash buckets. Each Sorted Run contains one or more ordered SSTs with disjoint key ranges. L0 permits multiple overlapping runs. Each deeper level holds at most one run. Dedicated SSTs use sorted key-value blocks, a block index, optional filters, and a fixed-size footer. They share Runtime file I/O and block caching.
+
+The manifest pins the SST set and lookup precedence for each active snapshot. Each key probes at most one candidate SST per run. The first matching Put supplies row identity, logical version, and location. A Delete stops the search with a miss. Leveled compaction preserves precedence and removes tombstones only when older values cannot resurface.
+
+### Partitioning, sorting, and retention
+
+**Partitioning is optional within a table.** The Partition Spec combines transforms defined by the format. Cellar routes rows and manages partitions automatically without requiring named partition objects. Queries can filter source columns directly. Pruning skips only provably disjoint partitions. Partition columns can be independent of the declared primary key, which remains unique across the table. A caller can correct a timestamp by key alone. Moving a row across partitions hides its old copy, writes its replacement, and updates its key location in one transaction.
+
+**Sort Order applies per file.** When set, each new data file must satisfy the order before publication. Key ranges may overlap across files. Without a declared order, unsorted files are allowed. The manifest records each file’s actual partition spec and order. Ordering within a file cannot establish global query order. Data file ordering is independent of the primary SST order.
+
+**TTL is independent of partitioning.** A table may specify a non-null time column and a retention interval. A row expires when its timestamp plus the interval is at or before the evaluation time for the run. For ingestion-based retention, populate an explicit column on first insert. Changing that column changes expiry. Other updates and compaction do not renew retention. Even expired late arrivals follow normal write semantics, including primary key and other constraints.
+
+Cellar can run TTL maintenance independently of compaction with a fixed evaluation time per run. Expiry makes a row eligible for cleanup. Until publication it remains visible and occupies its key. Remove entire partitions or files when all rows qualify and use DVs for partial expiry. Each maintenance batch publishes visibility and table-wide index changes atomically. New snapshots see progress batch by batch. Remove only selected versions that still qualify. Preserve concurrent moves and appends for later evaluation. Old views remain valid. Physical reclamation follows section 5.
+
+### Schema evolution and data rewrites
+
+A snapshot can reference files written under different schemas, partition specs, and sort orders. These evolve independently. Compatible changes publish only metadata. The Catalog checks dependencies by stable column ID and Cellar checks storage compatibility. Changes that break key, index, constraint, partition, ordering, or TTL semantics require explicit resolution before commit. Readers map each file’s write schema to the schema of the read view regardless of rewrite progress.
+
+| Change | First-release behavior |
+| --- | --- |
+| Rename, reorder, or drop | Renaming and reordering preserve column IDs. Recreating a dropped name assigns a new ID and cannot expose values of the old column. Old snapshots retain the old definition. |
+| Add a column or change a default | Missing fields in older rows use the initial NULL for a nullable column or a fixed constant set at addition. Later changes to the write default affect new writes only. A stored NULL is never a missing field. |
+| Type promotion | Permit only format-defined widening that provably preserves all old values and comparison semantics without a scan. Dependencies must remain compatible. Full validation, index rebuilds, or conversions of existing values require explicit migration. |
+| Change partitioning or ordering | New writes follow the new rules. Prune existing files under their original specs and rely only on their actual order. A change does not automatically reorder the entire table. |
+
+**Routine and manual rewrites share Data Compaction.** Adapt columns in selected files to the current definition and route rows to the target partitions. When ordering is required, merge compatible sorted inputs and sort incompatible ones first. Cold files can keep their old layouts indefinitely. Rewrites preserve logical results. The first release does not automate incompatible online type conversions.
+
+Before publication the maintenance transaction validates the target definition and inputs. Update key locations only for rows that still match the original identity, version, and location. If concurrent corrections or deletes invalidate output copies, hide those copies with a DV and preserve the concurrent changes. Switch the layout, DVs, and indexes together. Even tables without primary keys distinguish identical rows. Relocation alone cannot cause user write conflicts. Discard unsafe output and retry the maintenance task when reconciliation fails.
+
+Maintenance transactions can compact primary SSTs or repack DV objects independently by replacing references without rewriting Vortex files. Copy only DV blocks referenced by the current layout. Reclaim the whole old shared object only after all protected references are gone.
+
+### Cellar format versions and compatibility
+
+**The first release targets Cellar Format V1.** Each table version declares a base format version and separate capabilities required to read correctly and write safely. Schema, partition spec, sort order, database commit version, and physical Vortex, SST, and DV encodings evolve independently. Ordinary commits do not bump the table format version.
+
+1. Reject reads and writes for an unsupported base version or missing required read capability. For example, a reader unable to interpret DVs cannot establish visibility.
+2. If reads are supported but a required write capability is missing, allow reads only. Block mutations and background maintenance. Skip accelerators only when a correct fallback exists.
+3. A software update leaves existing table requirements intact. An explicit per-table upgrade atomically publishes new requirements and dependencies. Recheck compatibility before commit so stale writers cannot undo the upgrade. Protected read views retain their original version. Implicit downgrade is prohibited.
+
+## 7. System tables and diagnostic logs
 
 Each Engine manages one reserved `system` database through DatabaseManager. The Engine controls its lifecycle. Users have read-only access. Built-in views expose system tables through stable SQL schemas using the same `database.schema.table` namespace. The first release exposes only data from the local Engine and retains node identifiers and Query IDs for future aggregation across nodes.
 
@@ -343,7 +426,7 @@ New internal persistent tables use the native database’s default TableStorage.
 
 Each diagnostic log category has a configurable retention period and storage budget. Exceeding the budget can trigger early deletion of older details first, followed by summaries starting with the oldest. Cleanup uses the general retention and safe reclamation mechanisms for native tables. Physical reclamation still requires all conditions on snapshots, references, and recovery to hold. Retention applies to user tables only under an explicit policy.
 
-## 7. Boundaries for future extensions
+## 8. Boundaries for future extensions
 
 Single-node queries, writes, and recovery run independently of distributed infrastructure. The design preserves the following boundaries for future distributed execution.
 
@@ -354,7 +437,7 @@ Separating compute from storage remains a future direction. Cluster topology, le
 
 Future persistent user-defined functions (UDFs) will belong to the Catalog of their owning database and use the lookup, binding, execution, and plan invalidation rules in section 2. If overloads can be added or removed dynamically, dependency checks must cover candidates that could change resolution. For example, an `INTEGER` argument might initially bind to `f(BIGINT)` through an implicit cast. Adding `f(INTEGER)` requires rebinding even though the original definition is unchanged.
 
-## 8. First-phase acceptance on a single node
+## 9. First-phase acceptance on a single node
 
 Run acceptance tests against one standalone service process. The first release does not require highly concurrent transactions across multiple tables or full replication of legacy interfaces.
 
@@ -388,7 +471,7 @@ Run acceptance tests against one standalone service process. The first release d
 | Definition validation | In separate runs, read a table or stage a write under an old snapshot, then have another transaction add a nullable column and commit. The reader can continue, but the write against the old definition must fail. Repeat with compaction alone and verify that a layout change by itself causes no write conflict. |
 | Failure and early reclamation | After a write in an explicit transaction, trigger a binding error or cancel execution. Leave the connection idle. Verify rollback starts and releases write claims and snapshots once safe while ordinary SQL remains blocked. End with `ROLLBACK` and `COMMIT` in separate runs. Both return to `Idle`, and the latter explicitly reports that nothing committed. |
 | Commit and acknowledgment | Pause after durable commit and before publication. A fresh snapshot must not see the change. Crash at this point and verify that recovery applies catalog and data changes together exactly once. Separately, drop the response and disconnect after publication. Verify that the commit is neither undone nor replayed. |
-| Local WAL option (if adopted) | A single commit on an idle database starts synchronization without waiting for a batch. Stall one synchronization and submit several requests. After resuming, verify that ready transactions share the next synchronization and that conflicting writes cannot both succeed in the same group. |
+| MetaStore group commit (if supported) | Under no load a commit syncs without waiting for peers. Stall one sync, submit several requests, and resume. Ready transactions can share the next sync, but conflicting writes cannot both succeed. |
 
 ### Native database acceptance scenarios
 
@@ -397,8 +480,23 @@ Run acceptance tests against one standalone service process. The first release d
 | Batched writes by primary key | Run the same appends and corrections by primary key from identical initial states using plain SQL and the client batch API (a SQL write statement with an external batch stream). Mix existing and missing keys in the correction batch without supplying physical locations. Verify corrected values for matches and confirm that only Upsert inserts missing keys. Compare conversion results, constraint errors, conflict handling, and table contents after commit or rollback. Trigger a constraint violation in the last batch and verify that no earlier batch was published. |
 | Snapshots and reclamation | Keep report A’s initial snapshot open. Rename the amount column and correct the first order, then commit and run GC. Report A must still read 100 and 50 yuan under the original column name. A fresh query must read 80 and 50 yuan under the new name. Verify that old resources are released only after all reclamation conditions hold. |
 | Concurrent compaction | After compaction selects its inputs and before it publishes the new layout, commit the dashboard example’s correction and append in sequence. Check report A and fresh queries both before and after publication. Report A must always read 100 and 50 yuan. Fresh queries must read 80, 50, and 20 yuan, with each key appearing exactly once. |
-| Crash recovery | Create and populate a table in one transaction. In separate runs, terminate the process before the commit decision and immediately after acknowledgment. On reopen, the table must be absent in the first case and have its complete definition and data in the second. Also simulate crashes during a checkpoint and during publication of a compacted layout. Verify that Cellar retains the previous recovery materials until the new checkpoint is recoverable and that each acknowledged correction and append appears exactly once. |
-| Unknown commit outcome | Inject a storage failure at commit, such as a WAL synchronization error. Test both a committed and an uncommitted transaction with the outcome initially indeterminate in both cases. Verify an “outcome unknown” response, retention of recovery materials, no automatic retry, and suspension of writes and new transactions in the affected database. Verify that existing read-only queries can finish with an isolated fault and verified safety, that reads stop if safety is uncertain, and that independent databases remain available. Failed validation must prevent reopening. After successful recovery and validation, verify that the entire transaction took effect exactly once or had no effect, respectively. |
+| Crash recovery | Create and populate a table in one transaction. Crash after private files become durable but before the commit record exists. The table must be absent on reopen. A crash immediately after acknowledgment must preserve the definition and data. Crash during compaction publication and backend checkpointing (if used). Each acknowledged correction and append must appear exactly once. |
+| Unknown commit outcome | Inject a storage failure at commit, such as loss of the MetaStore commit response. Test both a committed and an uncommitted transaction with the outcome initially indeterminate in both cases. Verify an “outcome unknown” response, retention of recovery materials, no automatic retry, and suspension of writes and new transactions in the affected database. Verify that existing read-only queries can finish with an isolated fault and verified safety, that reads stop if safety is uncertain, and that independent databases remain available. Failed validation must prevent reopening. After successful recovery and validation, verify that the entire transaction took effect exactly once or had no effect, respectively. |
+
+### Cellar table format and evolution acceptance scenarios
+
+| Scenario | Procedure and expected result |
+| --- | --- |
+| Version references and caches | Update two tables in one database together. Drop caches and inject stale statistics. Compare database-version reads with direct scans from retained references. Leave uncommitted files in storage and verify they cannot affect the latest version. |
+| Private writes | Write repeatedly and flush early in one transaction. Verify visibility only within that transaction. Exercise duplicate primary keys across parallel tasks. Test rollback and commit separately and verify the entire outcome and file ownership. Vary batch count and size per transaction and record throughput, tail commit latency, time to visibility, and file counts. |
+| Vortex and visibility | Cross-read files produced by BrewDB and a reference implementation for supported layouts and encodings. Exercise a short final Part and fully and partially deleted ranges. Compare predicate pushdown and deferred column reads with a full scan of visible rows. |
+| Batch lookup and fetch | Mix duplicate and missing keys, deletes, and private updates. Verify mappings and column values. Compare lookups with scans for both old and new snapshots across compaction. Old SSTs must never resurrect deleted keys. |
+| Relocation and independent compaction | Insert identical rows in a table without a primary key and delete one during compaction. Exactly one must remain. Compact SSTs and repack a DV object shared by multiple files separately. Verify unchanged data files, readable old snapshots, and reclamation only after the last dependency clears. |
+| Partition routing and table-wide keys | Partition by event day with an independent event ID as primary key. Reject a duplicate across days. Correct the time across days by ID alone. Each snapshot must see exactly one row. Switch from daily to hourly partitions and compare pruning with a full scan. |
+| TTL publication and reclamation | Test an unpartitioned table, whole partitions, and partial expiry. During batched cleanup append expired rows and correct an old row into the retention window. Verify occupied keys before cleanup, matching lookups and scans after each batch, and preservation of concurrent appends outside the batch and the corrected row. Retain dependencies for old snapshots. |
+| Column identity and types | Add a column with initial value 1 and change the write default to 2. Before and after manual rewrite, verify 1 for old rows, 2 for new rows omitting the column, and unchanged explicit NULLs. Rename without losing values, then drop and recreate without inheriting old data. Check safe integer widening and rejection of incompatible dependencies. |
+| Order evolution | Change the sort key and retain existing files. Verify that all new files follow the new order. Compact a subset and check actual file orders, globally ordered query results, and key locations without rewriting unselected files. |
+| Format compatibility | Simulate an unknown version, missing required read support, missing write support alone, and an unsupported optional accelerator. Verify rejection of all access in the first two cases, read-only access in the third, and correct fallback in the fourth. Race an upgrade with a stale writer. The writer must not overwrite new requirements or affect other tables. |
 
 ### Memory, cache, and I/O acceptance scenarios
 
@@ -408,7 +506,7 @@ Run acceptance tests against one standalone service process. The first release d
 | Exclusive buffer transfer | Transfer an exclusive buffer from A to B. First give B insufficient capacity and verify that A retains the buffer and the full charge. Then give B enough capacity and verify that ownership and the charge move to B together. Total Engine usage must stay unchanged throughout both attempts. |
 | Backend capabilities | Open the same local file by path and by URI and compare read results. Simulate missing required read, write, and durability capabilities separately. Verify rejection without creating, truncating, or modifying files. |
 | Block identity and replacement at the same path | Reuse a block number with different contents across databases, files within one database, and physical versions of one file. Replace a native file at the same path while an old read is in flight. Existing queries and the late read must still see the old version. New read views must see only the new one. Check cache hits and rereads after eviction for the correct database, file, and version. Release the old file only when all reclamation conditions hold. |
-| Cold and warm scans and read amplification | Fix the data and query. Test with an empty and a warmed shared block cache. Verify identical results and no corresponding backend reads on hits. Record throughput and latency. For each scan, calculate read amplification as actual backend bytes read divided by logical bytes requested for reads. Trigger Spill and, if using a local WAL, log writes. Verify that these operations bypass the shared block cache and count against I/O and memory budgets. |
+| Cold and warm scans and read amplification | Fix the data and query. Test with an empty and a warmed shared block cache. Verify identical results and no corresponding backend reads on hits. Record throughput and latency. For each scan, calculate read amplification as actual backend bytes read divided by logical bytes requested for reads. Trigger Spill and private file writes by Cellar. Verify that these operations bypass the shared block cache and count against I/O and memory budgets. |
 | Observability coverage and overhead | Under a repeatable workload, compare summaries by database and purpose, per-query summaries, and request traces. Check request counts and bytes, cache hits, backend bytes transferred, queue and execution times, and counts of injected errors and cancellations. Compare throughput and latency with instrumentation disabled, default aggregation, and tracing enabled. |
 | Slow reads and wakeups | With a single compute thread, delay a read after a cache miss in query A. Query B hits the cache and must finish while A waits. Release the read and verify that A resumes exactly once, with no missing or duplicate batches. Repeat with completion coinciding with suspension and check for a lost wakeup. |
 | Shared cache block | Query A pins the same 8 MiB block twice and B pins it once. The block occupies 8 MiB in the Engine and counts as 8 MiB against each query’s pin limit. As A drops its pins, its count stays at 8 MiB after the first release and falls to 0 after the second. B can still read the block. Once B drops its pin, the block is eligible for eviction. Only freeing it returns 8 MiB to the budget. |
