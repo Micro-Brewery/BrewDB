@@ -17,7 +17,7 @@ Phase 1 plans to maintain the following 7 subsystem detailed design documents (a
 | --- | --- | --- | --- |
 | 1 | `workspace.md` | Finalized (this document) | Cargo workspace crate layout, dependency topology, and foundational contracts |
 | 2 | [runtime.md](runtime.md) | Finalized | Runtime, memory management, block cache, FileSystem, and I/O engine |
-| 3 | `vector-engine.md` | Planned | `brew-vector` in-memory model, compressed execution kernels, and function dispatch |
+| 3 | [vector-engine.md](vector-engine.md) | Finalized | `brew-vector` in-memory model, compressed execution kernels, and function dispatch |
 | 4 | `metastore-txn.md` | Planned | MetaStore engine selection and persistence, Catalog, and transaction management |
 | 5 | `cellar.md` | Planned | Cellar Format V1, in-house Vortex reader/writer, and Compaction/TTL/GC |
 | 6 | `query-engine.md` | Planned | Optimizer, statistics and cardinality estimation, heavy-operator parallelism and Spill, and external format integration |

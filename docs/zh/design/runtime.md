@@ -120,7 +120,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 - **Morsel/Chunk 边界快速让出**：
   - `WorkerPool` 维护 `fg_waiting_tasks: AtomicU32`（`Interactive` + `Analytical` 全局队列及活跃待调度计数）与 `active_bg_workers: AtomicU32`；
   - 任意高优先级任务入队时递增 `fg_waiting_tasks`；
-  - 后台 `PipelineTask` 在每处理完一个 `Chunk`（2048 行）或领取下一个 Morsel 前调用 `lease.should_yield()`：若 `fg_waiting_tasks > 0` 且当前 `active_bg_workers > bg_quota`（或处于 `BackgroundBorrowed` 租约且存在 `Interactive` 等待任务），后台任务立即保留 `LocalState` 进度、将自身重新投入 `Background` 队列并销毁 `WorkerLease` 归还计算核。
+  - 后台 `PipelineTask` 在每处理完一个 `Chunk`（默认 `8192` 行，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`）或领取下一个 Morsel 前调用 `lease.should_yield()`：若 `fg_waiting_tasks > 0` 且当前 `active_bg_workers > bg_quota`（或处于 `BackgroundBorrowed` 租约且存在 `Interactive` 等待任务），后台任务立即保留 `LocalState` 进度、将自身重新投入 `Background` 队列并销毁 `WorkerLease` 归还计算核。
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
@@ -307,7 +307,7 @@ pub trait Sink: Send + Sync {
 
 执行图的核心调度对象与生命周期约束如下：
 
-- **`Pipeline`**：由唯一 `Source`、有序 `Vec<Arc<dyn Operator>>` 与唯一 `Sink` 组成的线性执行链。单条 `Pipeline` 按并行度派生若干并发 `PipelineTask`（受活跃并行度上限控制），共同向 `Source` 领取独立 Morsel（默认 `scan_morsel_rows = 65536` 行，内部再按 `vector_chunk_size = 2048` 行流式切分，适配 L1/L2 Cache）。
+- **`Pipeline`**：由唯一 `Source`、有序 `Vec<Arc<dyn Operator>>` 与唯一 `Sink` 组成的线性执行链。单条 `Pipeline` 按并行度派生若干并发 `PipelineTask`（受活跃并行度上限控制），共同向 `Source` 领取独立 Morsel（默认 `scan_morsel_rows = 65536` 行，内部再按 `vector_chunk_size = 8192` 行流式切分，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`，摊薄批调度开销并适配 L2 Cache）。
 - **`MetaPipeline`**：将共享同一 `Sink` 及其 `GlobalState` 的一组 `Pipeline` 归为一个逻辑阶段（例如 `UNION ALL` 多分支写入同一聚合/连接构建侧 Sink）。
 - **`PipelineBuilder` & `PipelineSchedule`**：物理算子仅通过受限 `PipelineBuilder` 声明 Pipeline 组成与上游依赖关系，禁止直接操作线程池；构建产物 `PipelineSchedule` 为不可变有向无环阶段图（DAG）。
 - **`Event` 依赖推进**：每个执行阶段封装为 `Event`（包括 `PipelineEvent`、`FinalizeEvent` 与 `CompleteEvent`），内部维护原子计数器 `pending_dependencies: AtomicU32` 与 `pending_pipelines: AtomicU32`：
@@ -397,7 +397,7 @@ pub struct TaskControlBlock {
 ### 3.3 协作式取消与资源安全清理
 
 - **高频低开销取消检查**：`CancelToken` 为跨查询共享的 `AtomicBool`（辅以 `CancelReason`）。`PipelineExecutor` 在以下三个安全点以 `Relaxed` 读检查取消标记（热点循环零锁）：
-  1. 每处理完一个 `Chunk`（默认 `2048` 行，紧贴 L1/L2 Cache 容量）；
+  1. 每处理完一个 `Chunk`（默认 `8192` 行，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`，兼顾 SIMD 吞吐与 L2 Cache 驻留）；
   2. 每次向 `Source` 领取新 Morsel 之前；
   3. 每次任务被唤醒（`Ready -> Running`）的入口处。
 - **取消后的在途 I/O 与迟到回调处理**：
@@ -711,8 +711,8 @@ pub trait IoBackend: Send + Sync {
 | --- | --- | --- | --- | --- |
 | 1 | `worker_threads` | 物理 CPU 核心数 | 启动冻结 | `WorkerPool` 同步计算 OS 线程数；过小浪费算力，超过物理核数易加剧超线程争抢与 L1/L2 Cache 抖动 |
 | 2 | `background_max_workers_ratio` | `0.25`（25%） | 运行可调 | 后台任务（Compaction/TTL/GC/Checkpoint）在有前台竞争时的最大并发核占比（最少 1 核）；前台空闲时允许弹性借用 |
-| 3 | `vector_chunk_size` | `2048` 行 | 启动冻结 | 向量化算子单批处理行数与取消/让出检查粒度；平衡 SIMD 吞吐与 L1/L2 Cache 驻留 |
-| 4 | `scan_morsel_rows` | `65536` 行 | 运行可调 | `Source` 单次派发给 `PipelineTask` 的并行扫描工作单元行数（通常为 32 个 Chunk）；过小增大派发开销，过大降低负载倾斜均衡性 |
+| 3 | `vector_chunk_size` | `8192` 行 | 启动冻结 | 向量化算子单批处理行数与取消/让出检查粒度（对齐 [vector-engine.md](vector-engine.md) 中 `brew-vector` 的 `VECTOR_SIZE = 8192`，FastLanes 1024 整数倍）；支持配置调整，摊薄批调度开销同时避免字符串视图溢出 L2 Cache |
+| 4 | `scan_morsel_rows` | `65536` 行 | 运行可调 | `Source` 单次派发给 `PipelineTask` 的并行扫描工作单元行数（默认对齐 8 个 Chunk）；过小增大派发开销，过大降低负载倾斜均衡性 |
 | 5 | `memory_limit_ratio` | `0.80`（推荐范围 `0.75`–`0.80`） | 启动冻结 | `EngineBudget` 占系统可用物理内存的比例；为 OS 内核、非受控元数据与网络缓冲保留余量 |
 | 6 | `memory_thread_slab_bytes` | `524288`（`512 KiB`） | 启动冻结 | 每工作线程 `ThreadLocalSlab` 本地批借桶大小；过大增加空转预占，过小增加全局 CAS 频次 |
 | 7 | `memory_soft_limit_ratio` | `0.75`（75%） | 运行可调 | 软限水位：停止空闲借用，依次收缩 I/O 预读、淘汰 S3-FIFO 未固定块、触发 Cellar 可回收写缓冲 Flush |
@@ -751,4 +751,4 @@ pub trait IoBackend: Send + Sync {
 | 5 | **S3-FIFO 抗大表扫描污染对比测试** | 预热占缓存容量 60% 的热点工作集（模拟主键 SST 与高频字典页）进入 `Main Queue`，随后执行总量为缓存容量 5 倍的一次性顺序全表冷扫描，统计扫描期间及扫描后热点集的缓存命中率，并与同容量传统 LRU 对照 | S3-FIFO 将一次性冷扫块隔离在 10% `Small Queue` 内消化，热点工作集保留率与命中率显著高于传统 LRU（热点命中率无断崖式下跌），且无全局链表锁争抢 |
 | 6 | **按 Query 去重 Pin 上限验证** | 设定单查询固定上限为 12 MiB；让 Query A 对同一个 8 MiB 缓存块固定两次、Query B 固定一次；随后 A 尝试额外固定另一个 8 MiB 块；接着 A 依次解除两次固定，最后 B 解除固定并触发淘汰 | 两次固定后 Engine 总缓存仅占 8 MiB，A 与 B 的 `pinned_bytes` 均为 8 MiB；A 申请第二个 8 MiB 块超过 12 MiB 上限被拒绝（`ErrorKind::ResourceExhausted`）；A 第一次解固定后仍计 8 MiB，第二次解固定后归零而 B 仍可读；B 解固定且块淘汰释放后 Engine 归还 8 MiB |
 | 7 | **`O_DIRECT` 4 KiB 非对齐读/尾块截断精确性及 `tmpfs` 降级测试** | 在支持 `O_DIRECT` 的 Linux 本地文件系统上，对随机非对齐偏移与长度（如 `offset = 13, len = 5000`、`offset = 4095, len = 2`）执行读校验；执行结尾不足 4 KiB（如 `8192 + 37` B）的顺序写与最终 Flush/重开校验；再将目标路径指向 `tmpfs`（或关闭 `io_direct_enabled`）重复读写 | 非对齐读返回字节与源数据逐字节一致且准确上报 `backend_read_bytes >= logical_read_bytes`；尾块写入后磁盘精确文件长度为 `8229` B 且重开校验和通过；`tmpfs` 环境记录清晰降级告警并经 Buffered I/O + `posix_fadvise` 无报错通过 |
-| 8 | **后台 Compaction 遇高优交互查询在 Morsel 边界快速让出测试** | 先仅运行后台 `Background` Compaction Pipeline 使其通过弹性借用占满 100% 计算核；稳定后突发注入一批 `Interactive` 点查任务，测量交互任务从提交到获取 `WorkerLease` 的排队尾延迟与后台活跃核数变化 | 后台任务在当前 Morsel/Chunk（2048 行）边界立即检测到前台压力信号并归还借用的 `WorkerLease`，后台并发快速回落至 `<= 25%` 配额，`Interactive` 任务 P99 调度排队延迟受单 Chunk 计算耗时严格封顶 |
+| 8 | **后台 Compaction 遇高优交互查询在 Morsel 边界快速让出测试** | 先仅运行后台 `Background` Compaction Pipeline 使其通过弹性借用占满 100% 计算核；稳定后突发注入一批 `Interactive` 点查任务，测量交互任务从提交到获取 `WorkerLease` 的排队尾延迟与后台活跃核数变化 | 后台任务在当前 Morsel/Chunk（默认 `8192` 行）边界立即检测到前台压力信号并归还借用的 `WorkerLease`，后台并发快速回落至 `<= 25%` 配额，`Interactive` 任务 P99 调度排队延迟受单 Chunk 计算耗时严格封顶 |
