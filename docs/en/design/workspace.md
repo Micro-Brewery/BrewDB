@@ -31,7 +31,7 @@ The BrewDB rewrite workspace consists of **19 library crates (`lib`) and 2 binar
 
 | # | Crate | Kind | Core Responsibilities | Direct Internal Dependencies |
 | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | `lib` | Globally stable IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `FileId`, `BlockId`, `TxnId`, `CommitVersion`, `QueryId`, `UserId`), `LogicalType` with logical comparison/hashing/casting rules, unified `BrewError` model (including SQLSTATE and BrewTap error-code classification mapping), minimal `RawBufferPin` abstraction, read-only `ReadView`/`Visibility` contracts, unified `FileFormat`/`FileSource` metadata and management-policy foundational types, and configuration primitives | None |
+| 1 | `brew-common` | `lib` | Strongly typed stable identifiers (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `FileId`, `FileSeq`, `BlockId`, `TxnId`, `CommitVersion`, `QueryId`, `UserId`), `LogicalType` with logical comparison/hashing/casting rules, unified `BrewError` model (including SQLSTATE and BrewTap error-code classification mapping), minimal `RawBufferPin` abstraction, read-only `ReadView`/`Visibility` contracts, unified `FileFormat`/`FileSource` metadata and management-policy foundational types, and configuration primitives | None |
 | 2 | `brew-vector` | `lib` | In-process columnar memory format: `Schema`, multi-form compressed `Vector` (`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`), `Chunk`, `Selection`, buffer ownership and read-only `RawBufferPin` borrowing, and canonicalization/slicing primitives | `brew-common` |
 | 3 | `brew-runtime` | `lib` | Single-node shared resource foundation: `WorkerPool` (worker pool and Leases), `MemoryManager` (hierarchical reservation/accounting, exclusive buffer transfer, cross-query reclamation, and Spill hooks), `BufferManager` (rereadable block cache, per-query byte pin caps, safe eviction, and `RawBufferPin` implementation), `FileSystem` (path/URI backend selection and capability validation), `IoManager` (block/private-write/Spill scheduling and backpressure), and shared metrics interfaces | `brew-common` |
 | 4 | `brew-pipeline` | `lib` | Standalone Morsel-driven execution skeleton: `Source`/`Operator`/`Sink` traits, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event`-driven dependency advancement, and `PipelineTask`/`PipelineExecutor` (suspension with lost-wakeup-free resumption, Lease release on cancellation, and early Global State reclamation by the last user) | `brew-common`, `brew-vector`, `brew-runtime` |
@@ -144,22 +144,29 @@ Layer 0 · Data Plane & Execution Skeleton                           |    |
 
 `brew-common` sits at the bottom of Layer 0 so upper layers share stable semantics without cross-coupling. Implementation must adhere to the following contract shapes:
 
-### 4.1 Strongly Typed Stable IDs
+### 4.1 Strongly Typed Stable Identifiers
 
-Every identifier passed across modules, snapshots, or persistent storage must be a zero-cost `#[repr(transparent)]` newtype; passing raw `u64` (or bare integer) IDs across module boundaries is prohibited. Stable identifiers carry no process-local addresses, preserving clean serialization boundaries for future distributed execution.
+Every identifier passed across modules, snapshots, or persistent storage must be a strongly typed wrapper (a zero-cost `#[repr(transparent)]` newtype for scalar IDs and a dedicated struct for composite IDs); passing bare integers (`u32`, `u64`, `u128`) across module boundaries is prohibited. Stable identifiers carry no process-local addresses, preserving clean boundaries for both standalone efficiency and future distributed execution or cross-cluster migration of standalone Cellar lake tables.
 
-| ID Type | Underlying Representation | Scope and Invariants |
+BrewDB adopts a **hybrid, layered identifier scheme designed for standalone efficiency and distributed evolution**, governed by the following core design principles:
+
+- **No globally auto-incremented IDs for entities created concurrently or across nodes:** Databases, schemas, tables, users, queries, transactions, and immutable physical file objects all use 128-bit `UUIDv7` (time-ordered high bits plus random low bits, providing local temporal ordering and negligible collision risk). This eliminates centralized ID-allocator bottlenecks during multi-node concurrent writes to object storage, concurrent transaction starts, and cross-cluster attach or migration of standalone Cellar lake tables.
+- **External `UUIDv7` identity paired with compact commit-time `FileSeq` on data-plane hot paths:** Physical files are named globally without coordination using `FileId` (UUIDv7) when written to local disk or object storage. When files are atomically committed into a table's Data Manifest, the table's authoritative metadata assigns a monotonic, compact per-table sequence number `FileSeq` (`u64`) at the table-level atomic commit point with zero extra coordination while maintaining the `FileSeq ↔ FileId` mapping. This combines decentralized zero-coordination file creation with space efficiency on primary-key index, Delete Vector, and cache/metadata hot paths.
+- **Complete decoupling of transaction identity from commit order:** `TxnId` (UUIDv7) identifies a transaction only and must never be compared to determine MVCC visibility. Logical commit ordering and snapshot visibility are governed solely by the strictly monotonic `CommitVersion` assigned at the atomic commit point by the database-level commit protocol.
+
+| ID Type | Underlying Representation | Scope and Distributed Invariants |
 | --- | --- | --- |
-| `DatabaseId` | `u64` | Engine-wide monotonically increasing; dropping and recreating allocates a new ID without reuse |
-| `SchemaId` | `u64` | Per-database monotonically increasing stable schema ID |
-| `TableId` | `u64` | Per-database monotonically increasing stable table/view ID; recreating a dropped name allocates a new ID |
-| `ColumnId` | `u32` | Per-table monotonically increasing stable column ID; rename and reorder preserve ID, drop-and-recreate allocates a new ID |
-| `FileId` | `u64` | Per-table monotonically increasing immutable physical file ID (covering `.vortex`, SST, and shared DV objects) |
-| `BlockId` | `(DatabaseId, FileId, u64, u32)` or equivalent composite | Combines database ID, file ID, physical version generation, and in-file block offset/index to uniquely identify cached blocks and prevent stale reads across same-path replacements |
-| `TxnId` | `u64` | Per-database monotonically increasing transaction ID (`0` reserved for no transaction) |
-| `CommitVersion` | `u64` | Per-database strictly monotonic commit sequence governing `ReadView` snapshots and MVCC visibility |
-| `QueryId` | `u128` (UUIDv7) | Global query ID linking Server, Session, Runtime, live `system` views, and diagnostic history |
-| `UserId` | `u64` | Engine-wide stable account ID binding SCRAM-SHA-256 credentials, API Tokens, and authorization checks |
+| `DatabaseId` | `u128` (UUIDv7) | Globally unique stable database identifier with zero central coordination, supporting cross-cluster attach and migration; dropping and recreating generates a new UUIDv7 without reuse |
+| `SchemaId` | `u128` (UUIDv7) | Globally unique stable schema identifier with zero central coordination |
+| `TableId` | `u128` (UUIDv7) | Globally unique stable table/view identifier supporting cross-database and cross-cluster attach or migration of standalone Cellar lake tables; recreating a dropped name generates a new UUIDv7 |
+| `UserId` | `u128` (UUIDv7) | Globally unique stable account identifier binding SCRAM-SHA-256 credentials, API Tokens, and authorization checks |
+| `QueryId` | `u128` (UUIDv7) | Global query identifier linking Server, Session, Runtime, live `system` views, and diagnostic history (128-bit, compatible with OpenTelemetry TraceID) |
+| `TxnId` | `u128` (UUIDv7) | Globally unique transaction identity generated without coordination on any node; **identifies the transaction only, completely decoupled from commit order—comparing `TxnId` values to determine MVCC visibility is strictly forbidden** |
+| `FileId` | `u128` (UUIDv7) | Immutable physical file object identity (persistent naming for `.vortex`, SST, and shared DV objects); any writer node or external engine can write concurrently to disk or object storage with zero coordination and zero filename collisions |
+| `FileSeq` | `u64` | **Compact per-table file sequence number** monotonically assigned by the table's authoritative metadata when files are atomically committed into the Data Manifest (commit is already a table-level atomic operation, requiring zero extra coordination; `u64` prevents 32-bit wraparound under high-frequency ingestion). Used in primary-key LSM locator values `(FileSeq, RowIdx)`, Delete Vectors, and metadata hot paths (further compressible in on-disk index encodings), with the `FileSeq ↔ FileId` mapping maintained in the Data Manifest |
+| `ColumnId` | `u32` | Stable per-table column identifier (aligned with the Iceberg Field ID model), allocated monotonically from `next_column_id` only during atomic table metadata schema evolution; rename and reorder preserve the ID, while drop-and-recreate allocates a new ID |
+| `CommitVersion` | `u64` | **Logical commit version number (not an entity ID)** assigned a strictly monotonic sequence at the atomic commit point by the database-level commit protocol (`MetaStore` in standalone mode, or a commit-coordination/consensus layer in future distributed deployments); serves as the sole baseline for `ReadView` snapshots and MVCC visibility |
+| `BlockId` | `(DatabaseId, FileId, u64, u32)` or equivalent composite | Combines database ID, file ID (UUIDv7), physical version generation (`FileVersion`), and in-file block index to form a globally unique cache block identity; immutable native files are already globally unique by `FileId`, while `FileVersion` additionally safeguards path-reuse scenarios |
 
 ### 4.2 Unified Error Classification (`BrewError` / `ErrorKind`)
 

@@ -31,7 +31,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | `lib` | 全局稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`FileId`、`BlockId`、`TxnId`、`CommitVersion`、`QueryId`、`UserId`）、`LogicalType` 与逻辑比较/哈希/转换规则、统一错误体系 `BrewError`（含 SQLSTATE 与 BrewTap 错误码分类映射）、极简 `RawBufferPin` 抽象、只读 `ReadView`/`Visibility` 契约、统一 `FileFormat`/`FileSource` 元信息与托管策略基础类型、配置基元 | 无 |
+| 1 | `brew-common` | `lib` | 强类型稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`FileId`、`FileSeq`、`BlockId`、`TxnId`、`CommitVersion`、`QueryId`、`UserId`）、`LogicalType` 与逻辑比较/哈希/转换规则、统一错误体系 `BrewError`（含 SQLSTATE 与 BrewTap 错误码分类映射）、极简 `RawBufferPin` 抽象、只读 `ReadView`/`Visibility` 契约、统一 `FileFormat`/`FileSource` 元信息与托管策略基础类型、配置基元 | 无 |
 | 2 | `brew-vector` | `lib` | 进程内列式内存格式：`Schema`、多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、`Chunk`、`Selection`、缓冲区所有权与 `RawBufferPin` 只读借用、规整与切片原语 | `brew-common` |
 | 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、按查询字节固定上限、安全淘汰、提供 `RawBufferPin` 实现）、`FileSystem`（路径/URI 后端选择与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口 | `brew-common` |
 | 4 | `brew-pipeline` | `lib` | 独立 Morsel 驱动执行骨架：`Source`/`Operator`/`Sink` trait、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、`PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒、取消归还 Lease、末用方提前释放 Global State） | `brew-common`, `brew-vector`, `brew-runtime` |
@@ -146,20 +146,27 @@ Layer 0 · 基础数据面与执行骨架 |   |                                |
 
 ### 4.1 强类型稳定 ID
 
-所有跨模块、跨快照或持久化传递的标识必须定义为零开销 `#[repr(transparent)]` Newtype，严禁跨接口传递裸 `u64`（或裸整数）混用。稳定标识不携带进程内内存地址，为后续分布式执行保留序列化边界。
+所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`u128`）混用。稳定标识不携带进程内内存地址，为单机高效运行及后续分布式执行、独立 Cellar 湖表跨集群迁移保留清晰边界。
 
-| ID 类型 | 底层表示 | 作用域与不变式 |
+BrewDB 采用**面向单机高效与分布式演进的混合分层 ID 体系**，遵循以下核心设计原则：
+
+- **禁止对跨节点/并发创建的实体依赖全局自增 ID**：数据库、Schema、表、账号、查询、事务及不可变物理文件对象统一使用 128-bit `UUIDv7`（高位时间戳有序 + 低位随机，兼具局部时间有序性与极低碰撞概率），彻底消除分布式多节点并发写对象存储、并发开事务以及独立 Cellar 湖表跨集群挂载/迁移时的中心发号器瓶颈。
+- **外部身份 `UUIDv7` + 数据面热路径提交态紧凑序号 `FileSeq`**：物理文件落盘或写入对象存储时凭 `FileId`（UUIDv7）实现零协调全局唯一命名；文件随事务原子提交进入表 Data Manifest 时，由该表权威元数据在表级原子提交点零额外协调地分配表内紧凑序号 `FileSeq`（`u64`）并维护 `FileSeq ↔ FileId` 映射，兼顾去中心化零协调与主键索引、Delete Vector 及缓存/元数据热路径的空间效率。
+- **提交顺序与事务身份彻底解耦**：`TxnId`（UUIDv7）仅标识事务本身，严禁通过比较 `TxnId` 大小判定 MVCC 可见性；逻辑提交顺序与快照可见性完全由库级提交协议在原子提交点赋予的严格单调 `CommitVersion` 决定。
+
+| ID 类型 | 底层表示 | 作用域与分布式不变式 |
 | --- | --- | --- |
-| `DatabaseId` | `u64` | Engine 级单调递增；删库重建分配新 ID，不复用 |
-| `SchemaId` | `u64` | 库内单调递增稳定 Schema 标识 |
-| `TableId` | `u64` | 库内单调递增稳定表/视图标识；删除后同名重建分配新 ID |
-| `ColumnId` | `u32` | 表内单调递增稳定列标识；改名与调序保留原 ID，删除后同名重建分配新 ID |
-| `FileId` | `u64` | 表内单调递增不可变物理文件标识（覆盖 `.vortex`、SST 与共享 DV 对象） |
-| `BlockId` | `(DatabaseId, FileId, u64, u32)` 或等价复合结构 | 联合库标识、文件标识、物理版本代号与文件内块偏移/序号构成缓存块全局唯一身份，防止同路径替换串读 |
-| `TxnId` | `u64` | 库内单调递增事务标识（保留 `0` 表示无事务） |
-| `CommitVersion` | `u64` | 库内严格单调递增提交序号，作为 `ReadView` 快照与 MVCC 可见性判定基准 |
-| `QueryId` | `u128`（UUIDv7） | 贯穿 Server、Session、Runtime、`system` 实时视图与诊断历史的全局查询标识 |
-| `UserId` | `u64` | Engine 级账号稳定标识，关联 SCRAM-SHA-256 凭据、API Token 与授权判断 |
+| `DatabaseId` | `u128`（UUIDv7） | 全局唯一稳定库标识，零中心协调，支持跨集群挂载与迁移；删库重建生成新 UUIDv7，不复用 |
+| `SchemaId` | `u128`（UUIDv7） | 全局唯一稳定 Schema 标识，零中心协调 |
+| `TableId` | `u128`（UUIDv7） | 全局唯一稳定表/视图标识，支持独立 Cellar 湖表跨库/跨集群挂载与迁移；删除后同名重建生成新 UUIDv7 |
+| `UserId` | `u128`（UUIDv7） | 全局唯一稳定账号标识，关联 SCRAM-SHA-256 凭据、API Token 与授权判断 |
+| `QueryId` | `u128`（UUIDv7） | 贯穿 Server、Session、Runtime、`system` 实时视图与诊断历史的全局查询标识（128-bit，兼容 OpenTelemetry TraceID） |
+| `TxnId` | `u128`（UUIDv7） | 任意节点零协调生成的全局唯一事务身份；**仅标识事务本身，与提交顺序彻底解耦，严禁比较 `TxnId` 大小判定 MVCC 可见性** |
+| `FileId` | `u128`（UUIDv7） | 不可变物理文件对象身份（`.vortex`、SST 与共享 DV 对象的持久化命名）；任意写节点或外部引擎可零协调并发落盘或写入对象存储，绝不撞文件名 |
+| `FileSeq` | `u64` | 文件随事务原子提交进入表 Data Manifest 时，由该表权威元数据单调分配的**表内紧凑文件序号**（提交本就是表级原子操作，零额外协调；采用 `u64` 避免高频摄取下 32-bit 回绕）。供主键 LSM 定位值 `(FileSeq, RowIdx)`、Delete Vector 与元数据热路径使用（磁盘索引编码可进一步压缩），并在 Data Manifest 中维护 `FileSeq ↔ FileId` 映射 |
+| `ColumnId` | `u32` | 表内稳定列标识（对齐 Iceberg Field ID 范式），仅在表元数据原子演进 Schema 时由 `next_column_id` 递增分配；改名与调序保留原 ID，删除后同名重建分配新 ID |
+| `CommitVersion` | `u64` | **逻辑提交版本号（非实体 ID）**，由库级提交协议（单机为 `MetaStore`，未来分布式为提交协调/共识层）在原子提交点赋予严格单调序号，作为 `ReadView` 快照与 MVCC 可见性判定的唯一基准 |
+| `BlockId` | `(DatabaseId, FileId, u64, u32)` 或等价复合结构 | 联合库标识、文件标识（UUIDv7）、物理版本代号（`FileVersion`）与文件内块序号构成缓存块全局唯一身份；不可变原生文件凭 `FileId` 已天然全局唯一，`FileVersion` 额外兜底路径复用场景 |
 
 ### 4.2 统一错误分类（`BrewError` / `ErrorKind`）
 
