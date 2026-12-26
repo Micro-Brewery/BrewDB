@@ -16,7 +16,7 @@
 | 序号 | 目标文件 | 状态 | 覆盖范围 |
 | --- | --- | --- | --- |
 | 1 | `workspace.md` | 已定稿（本文） | Cargo Workspace Crate 划分、依赖拓扑与基础契约 |
-| 2 | `runtime.md` | 待设计 | Runtime、内存管理、块缓存、FileSystem 与 I/O 引擎 |
+| 2 | [runtime.md](runtime.md) | 已定稿 | Runtime、内存管理、块缓存、FileSystem 与 I/O 引擎 |
 | 3 | `vector-engine.md` | 待设计 | `brew-vector` 内存模型、压缩态执行内核与函数分派 |
 | 4 | `metastore-txn.md` | 待设计 | MetaStore 引擎选型与持久化、Catalog 与事务管理 |
 | 5 | `cellar.md` | 待设计 | Cellar Format V1、自研 Vortex 读写与 Compaction/TTL/GC |

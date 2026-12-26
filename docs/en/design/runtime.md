@@ -1,0 +1,754 @@
+# BrewDB Runtime, Memory, Block Cache, I/O, and Pipeline Execution Skeleton Detailed Design
+
+[中文](../../zh/design/runtime.md) · English
+
+This is the second subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md), Section 5 of [System Architecture (L1)](../arch/architecture.md), and [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md) into an implementation-ready engineering design for the two Layer 0 foundation crates `brew-runtime` and `brew-pipeline`. It covers thread and worker-pool scheduling, the lost-wakeup-free Pipeline execution skeleton, hierarchical memory accounting and cross-query reclamation, the S3-FIFO scan-resistant block cache, `FileSystem` and the Linux `io_uring` + default `O_DIRECT` asynchronous I/O engine, default parameters and observability metrics, and module-level acceptance tests.
+
+## 1. Module Boundaries and Overall Collaboration Architecture
+
+### 1.1 Crate Responsibilities and Dependency Guardrails
+
+Following the Layer 0 topology rules defined in [workspace.md](workspace.md), the single-node shared resource foundation and the Morsel-driven execution skeleton are strictly separated into two independent library crates, preserving unidirectional/mutual decoupling from the columnar memory format `brew-vector` through `brew-common`:
+
+| Crate | Layer | Direct Internal Dependencies | Core Responsibility Boundary | Prohibited Boundary Crossings |
+| --- | --- | --- | --- | --- |
+| `brew-common` | Layer 0 | None | Provides strongly typed stable identifiers (`DatabaseId`, `FileId`, `BlockId`, `QueryId`, etc.), `BrewError`/`ErrorKind`, the minimal `RawBufferPin` borrowing contract, and configuration primitives | Contains no thread pools, memory allocators, cache eviction policies, or I/O implementations |
+| `brew-runtime` | Layer 0 | `brew-common` | Single-node shared resource and scheduling foundation: `WorkerPool`, `MemoryManager`, `BufferManager` (S3-FIFO providing the `RawBufferPin` implementation), `FileSystem`, `IoManager` (`IoBackend`), and shared `Metrics` interfaces | Must never depend directly or transitively on `brew-vector`, any SQL/storage crate, or any networking/protocol crate |
+| `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | Pure Morsel-driven dataflow execution skeleton: `Source`/`Operator`/`Sink`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event`-driven dependency advancement, and `PipelineTask`/`PipelineExecutor` (suspension, lost-wakeup-free resumption, cancellation, and early state reclamation) | Must never depend on SQL parsing, Catalog, Planner, `brew-exec`, or `brew-cellar` |
+
+This split enforces two critical architectural boundaries:
+
+1. **Mutual independence between `brew-runtime` and `brew-vector`.** `brew-runtime`'s `BufferManager` implements `brew-common::RawBufferPin` (`Send + Sync + 'static`, exposing only read-only `as_bytes(&self) -> &[u8]` and automatic unpinning on `Drop`); `brew-vector` depends solely on `brew-common` to hold `RawBufferPin` for zero-copy scan borrowing, preventing client and protocol crates from pulling in the single-node Runtime.
+2. **`brew-pipeline` lives in Layer 0 and is reused by both `brew-cellar` and `brew-exec`.** Both `brew-cellar`'s background Data Compaction (including manual Rewrite) and `brew-exec`'s SQL queries, primary-key point lookups, DML, and batch writes program against the exact same `brew-pipeline` execution skeleton—sharing Morsel scheduling, lost-wakeup-free suspension, cancellation, memory accounting, and profiling while permanently eliminating any `brew-cellar ↔ brew-exec` cycle.
+
+### 1.2 Overall Collaboration Diagram
+
+The diagram below depicts control flow (thin arrows) and data/I/O flow (thick arrows) across the server network pool, the Pipeline execution skeleton, and the internal subsystems of `brew-runtime`:
+
+```text
++-----------------------------------------------------------------------------+
+| brew-server (lightweight Tokio net pool: TCP / TLS / framing / backpressure)|
++--------------------------------------+--------------------------------------+
+                                       | bounded request & batch channels (budgeted)
+                                       v
++-----------------------------------------------------------------------------+
+| brew-engine / brew-exec (SQL query & write) | brew-cellar (Data Compaction) |
++--------------------------------------+------+-------------------------------+
+                                       | builds PipelineSchedule / Event / Task
+                                       v
++-----------------------------------------------------------------------------+
+| brew-pipeline (Layer 0 · pure Morsel-driven execution skeleton)             |
+|   Source / Operator / Sink  |  MetaPipeline / Event  |  PipelineTask/Exec   |
+|   (LocalState keeps suspend progress · GlobalState early free · 7-state SM) |
++---------+-----------------------+-----------------------+-------------------+
+          | submit ready Tasks &  | reserve/transfer/     | zero-copy RawBufferPin
+          | return WorkerLease    | Spill callbacks       | & block/private/Spill I/O
+          v                       v                       v
++-----------------------------------------------------------------------------+
+| brew-runtime (Layer 0 · single-node resource base; depends on brew-common)  |
+|                                                                             |
+|  +-----------------------+   +-----------------------+   +---------------+  |
+|  | WorkerPool            |   | MemoryManager         |   | Metrics &     |  |
+|  | - fixed sync OS pool  |   | - EngineBudget(75-80%)|   | Profiler Hook |  |
+|  | - 3-tier priorities   |   | - Pool/QueryBudget    |   | (shared with  |  |
+|  | - per-core Chase-Lev  |   | - Thread-Local Slab   |   |  system &     |  |
+|  | - 25% bg cap & yield  |   | - 4 tiers + 8% reserve|   |  EXPLAIN)     |  |
+|  +-----------------------+   +-----------+-----------+   +---------------+  |
+|                                          | unified managed budget & reclaim |
+|  +---------------------------------------+-------------------------------+  |
+|  | BufferManager (sharded S3-FIFO)       | IoManager (dual admission)    |  |
+|  | - 64–256 concurrent shards            | - requires IoBuffer + Permit  |  |
+|  | - BlockId=(Db,File,Ver,Idx)           | - 4 KiB aligned page pool     |  |
+|  | - Small(10%)/Main(90%)/Ghost          | - dynamic readahead shrink    |  |
+|  | - per-QueryId dedup Pin cap           | - 15% reserved commit slots   |  |
+|  | - miss ==========> load via IoManager | - private write/Spill/ext dir |  |
+|  +---------------------------------------+---------------+---------------+  |
+|                                                          |                  |
+|                                                          v                  |
+|  +-----------------------------------------------------------------------+  |
+|  | FileSystem (path/URI entry · preflight capability check · bound handle)|  |
+|  +-----------------------------------+-----------------------------------+  |
+|                                      | pluggable IoBackend                  |
+|             +------------------------+------------------------+             |
+|             v                                                 v             |
+|  +-----------------------------------+   +-------------------------------+  |
+|  | IoUringBackend (Linux default)    |   | PosixPoolBackend (fallback)   |  |
+|  | - io_uring async batch submit/reap|   | - pread / pwrite / fdatasync  |  |
+|  | - default O_DIRECT (aligned I/O)  |   | - dedicated small I/O pool    |  |
+|  | - fixed buf/FD opt · tmpfs degrade|   | - macOS / non-Linux / no uring|  |
+|  +-----------------------------------+   +-------------------------------+  |
++-----------------------------------------------------------------------------+
+```
+
+## 2. Threading Model and `WorkerPool` Scheduling (`brew-runtime`)
+
+### 2.1 Complete Decoupling of Compute from Network and Disk
+
+BrewDB separates the standalone service into three isolated execution domains so jitter in one domain never cascades into another:
+
+1. **Network domain (independent lightweight Tokio runtime in `brew-server`):** Dedicated exclusively to TCP listeners, TLS handshakes and encryption, BrewTap / PG Wire / Ops HTTP framing, connection timeouts, cancel forwarding, and flow-control backpressure. It runs on a small number of async reactor threads (e.g., 2–4 threads) and never runs SQL planning, vectorized kernels, or blocking disk I/O. Communication with `brew-engine` passes through **bounded channels** for requests and columnar batch streams (buffered bytes count toward the global memory budget), ensuring long analytical operators never stall network reactors or cancel frames.
+2. **Compute domain (dedicated synchronous OS thread pool in `brew-runtime::WorkerPool`):** Maintains a fixed number of dedicated synchronous OS threads (default `worker_threads` equals the physical CPU core count to avoid SMT contention and L1/L2 cache thrashing; optional CPU core affinity pinning is supported). Worker hot paths execute 100% synchronously with zero `async`/`Future` state-machine polling or heap-boxed future switching overhead.
+3. **I/O domain (`brew-runtime::IoManager`):** Uses `io_uring` asynchronous batch submission and completion harvesting on Linux (via a lightweight completion harvester or event loop), or a small dedicated `PosixPoolBackend` thread pool executing `pread`/`pwrite`/`fdatasync` on fallback platforms. Slow disk operations suspend the `PipelineTask` and immediately release the compute core; compute workers never block in place on disk I/O.
+
+### 2.2 Three-Tier Priorities and Per-Core Work-Stealing
+
+`WorkerPool` schedules all compute tasks under a strict three-tier priority model balancing low-tail-latency interactive lookups, high-throughput analytical scans, and background physical maintenance:
+
+| Priority | Enum Variant | Typical Workloads | Scheduling and Preemption Policy |
+| --- | --- | --- | --- |
+| High | `TaskPriority::Interactive` | Primary-key point lookups, short interactive queries, explicit transaction commit finalization, critical MetaStore metadata reads | Highest dequeue priority; enqueue sets the foreground-pressure signal and wakes idle cores, suppressing background core borrowing |
+| Medium | `TaskPriority::Analytical` | Large columnar scans, multi-table Hash Joins, high-cardinality grouped aggregations, global Sort/Window, and long reports | Prioritized over `Background`; scales across cores when `Interactive` is empty, bounded by per-Pipeline active parallelism caps |
+| Low | `TaskPriority::Background` | Cellar Data/Index/Metadata Compaction, TTL expiry cleanup, physical GC, MetaStore Checkpoint, and System Log Writer | Concurrency capped by `background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
+
+The scheduling queues combine **per-core local Chase-Lev Work-Stealing Deques** with **priority-partitioned Global Injection Queues**:
+
+- **Lock-free local fast path:** Each worker thread `i` owns a `LocalDeque[i]` (single-producer, multi-consumer Chase-Lev deque). Follow-up work produced by the same Pipeline pushes locally and pops LIFO to maximize L1/L2 cache locality.
+- **Priority-partitioned global injection queues:** Cross-thread submissions (new requests from the network pool, I/O completion wakeups, downstream Pipelines unlocked by an `Event`) push into `GlobalQueues[Interactive | Analytical | Background]`.
+- **Deterministic task polling order (`poll_next_task`):**
+  1. If the `Interactive` global queue is non-empty (or every `K = 16` consecutive local slices as a fairness check), pop from `Interactive` first so analytical local loops never starve interactive requests;
+  2. Pop from the local `LocalDeque[i]` (LIFO);
+  3. Poll global queues in strict order: `Interactive` → `Analytical` → `Background` (checking the background core quota or elastic borrowing condition before taking `Background`);
+  4. Steal FIFO from peer `LocalDeque[j]` tails in randomized victim order (stealing older, coarser-grained tasks to amortize steal overhead);
+  5. If all queues are empty, perform brief spin backoff (e.g., 32 `spin_loop` iterations) before parking on `futex`/`Condvar` until woken on enqueue.
+
+### 2.3 Background Core Quota, Elastic Borrowing, and Fast Yielding
+
+Background maintenance shares the same `WorkerPool` as foreground queries and enforces **full idle utilization with jitter-free foreground yield** via two atomic counters:
+
+- **Static quota:** `bg_quota = max(1, floor(worker_threads * background_max_workers_ratio))` (default `25%` of physical cores, minimum 1 core so Compaction/GC never completely starves).
+- **Elastic borrowing:** When `fg_pending == 0` and idle foreground cores exist, background tasks may acquire `LeaseKind::BackgroundBorrowed` beyond `bg_quota` to accelerate Compaction and Checkpointing during quiet windows.
+- **Fast yield at Morsel/Chunk boundaries:**
+  - `WorkerPool` tracks `fg_waiting_tasks: AtomicU32` (pending `Interactive` + `Analytical` tasks) and `active_bg_workers: AtomicU32`;
+  - Enqueuing any higher-priority task increments `fg_waiting_tasks`;
+  - Background `PipelineTask`s call `lease.should_yield()` after every `Chunk` (2048 rows) or before claiming the next Morsel: if `fg_waiting_tasks > 0` and `active_bg_workers > bg_quota` (or on a `BackgroundBorrowed` lease with `Interactive` work waiting), the background task preserves its `LocalState`, re-enqueues itself into `Background`, and drops its `WorkerLease` immediately.
+
+### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
+
+Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by one Morsel or a small batch of Chunks). `WorkerLease`'s `Drop` guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use brew_common::{BrewError, QueryId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum TaskPriority {
+    Interactive = 0,
+    Analytical = 1,
+    Background = 2,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkerPoolConfig {
+    pub worker_threads: usize,                 // Default: physical CPU core count
+    pub pin_cpu_affinity: bool,                // Default: false (optional affinity pinning)
+    pub background_max_workers_ratio: f64,     // Default: 0.25
+    pub allow_background_elastic_borrow: bool, // Default: true
+}
+
+pub trait RunnableTask: Send + Sync + 'static {
+    fn query_id(&self) -> QueryId;
+    fn priority(&self) -> TaskPriority;
+    /// Executes one slice while holding WorkerLease; caller drops Lease upon return.
+    fn run_slice(&self, lease: &WorkerLease);
+}
+
+pub struct WorkerLease {
+    pool: Arc<WorkerPoolInner>,
+    worker_id: usize,
+    priority: TaskPriority,
+    borrowed_for_bg: bool,
+    pipeline_concurrency_slot: Option<Arc<AtomicU32>>,
+}
+
+impl WorkerLease {
+    #[inline]
+    pub fn worker_id(&self) -> usize { self.worker_id }
+
+    /// Polled by background tasks at Morsel/Chunk boundaries to yield cores promptly.
+    #[inline]
+    pub fn should_yield(&self) -> bool {
+        if self.priority != TaskPriority::Background {
+            return false;
+        }
+        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
+        if fg_waiting == 0 {
+            return false;
+        }
+        self.borrowed_for_bg
+            || self.pool.active_bg_workers.load(Ordering::Relaxed) > self.pool.bg_quota
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.pipeline_concurrency_slot {
+            slot.fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.priority == TaskPriority::Background {
+            self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct WorkerPool {
+    inner: Arc<WorkerPoolInner>,
+}
+
+impl WorkerPool {
+    pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError>;
+    pub fn submit(&self, task: Arc<dyn RunnableTask>);
+    pub fn worker_count(&self) -> usize;
+    pub fn shutdown_graceful(&self);
+}
+```
+
+## 3. `brew-pipeline` Execution Skeleton and Lost-Wakeup-Free State Machine
+
+### 3.1 Core Traits and Execution Graph Abstractions
+
+`brew-pipeline` exposes a minimal, orthogonal set of operator and execution-graph contracts to upper layers (`brew-exec` and `brew-cellar`), completely hiding worker-pool scheduling and asynchronous I/O concurrency races:
+
+```rust
+use std::any::Any;
+use std::sync::Arc;
+use brew_common::{BrewError, QueryId};
+use brew_vector::Chunk;
+
+/// Blocking cause categories (matching the three L1 Section 5 blocking scenarios)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitCause {
+    SlowIo(IoToken),
+    ExternalInput,
+    OutputBackpressure,
+}
+
+pub struct WaitToken {
+    pub cause: WaitCause,
+    pub waker_slot: Arc<TaskWaker>,
+}
+
+pub enum SourceResult {
+    HaveMore(Chunk),
+    Finished,
+    Blocked(WaitToken),
+}
+
+pub enum OperatorResult {
+    NeedMoreInput,          // Input Chunk fully consumed; pull next batch
+    HaveMoreOutput,         // Output Chunk produced; current input still has pending rows
+    Finished,               // Operator terminated early (e.g., Limit reached)
+    Blocked(WaitToken),
+}
+
+pub enum SinkResult {
+    NeedMoreInput,
+    Finished,
+    Blocked(WaitToken),
+}
+
+pub enum FinalizeResult {
+    Finished,
+    Blocked(WaitToken),
+}
+
+pub trait Source: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn init_global(&self, ctx: &ExecutionContext) -> Result<Arc<dyn Any + Send + Sync>, BrewError>;
+    fn init_local(&self, ctx: &ExecutionContext, global: &dyn Any) -> Result<Box<dyn Any + Send>, BrewError>;
+    fn next_chunk(
+        &self,
+        ctx: &TaskContext,
+        global: &dyn Any,
+        local: &mut dyn Any,
+    ) -> Result<SourceResult, BrewError>;
+}
+
+pub trait Operator: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn init_global(&self, ctx: &ExecutionContext) -> Result<Arc<dyn Any + Send + Sync>, BrewError>;
+    fn init_local(&self, ctx: &ExecutionContext, global: &dyn Any) -> Result<Box<dyn Any + Send>, BrewError>;
+    fn execute(
+        &self,
+        ctx: &TaskContext,
+        global: &dyn Any,
+        local: &mut dyn Any,
+        input: &Chunk,
+        output: &mut Chunk,
+    ) -> Result<OperatorResult, BrewError>;
+}
+
+pub trait Sink: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn init_global(&self, ctx: &ExecutionContext) -> Result<Arc<dyn Any + Send + Sync>, BrewError>;
+    fn init_local(&self, ctx: &ExecutionContext, global: &dyn Any) -> Result<Box<dyn Any + Send>, BrewError>;
+    fn sink(
+        &self,
+        ctx: &TaskContext,
+        global: &dyn Any,
+        local: &mut dyn Any,
+        input: &Chunk,
+    ) -> Result<SinkResult, BrewError>;
+    fn combine(
+        &self,
+        ctx: &TaskContext,
+        global: &dyn Any,
+        local: Box<dyn Any + Send>,
+    ) -> Result<(), BrewError>;
+    fn finalize(
+        &self,
+        ctx: &ExecutionContext,
+        global: Arc<dyn Any + Send + Sync>,
+    ) -> Result<FinalizeResult, BrewError>;
+}
+```
+
+Core execution-graph abstractions and lifetime rules:
+
+- **`Pipeline`:** A linear chain consisting of one `Source`, an ordered `Vec<Arc<dyn Operator>>`, and one `Sink`. A Pipeline spawns parallel `PipelineTask`s (bounded by its active parallelism cap) that claim independent Morsels from `Source` (default `scan_morsel_rows = 65536` rows, streamed internally in `vector_chunk_size = 2048`-row Chunks sized for L1/L2 cache).
+- **`MetaPipeline`:** Groups Pipelines that share the same `Sink` and `GlobalState` into one logical stage (for example, `UNION ALL` branches feeding the same aggregation or join-build Sink).
+- **`PipelineBuilder` & `PipelineSchedule`:** Physical operators declare Pipeline composition and upstream dependencies solely through a restricted `PipelineBuilder` without direct worker-pool access; the output `PipelineSchedule` is an immutable DAG of execution stages.
+- **`Event`-driven dependency advancement:** Each stage is represented as an `Event` (`PipelineEvent`, `FinalizeEvent`, `CompleteEvent`) carrying atomic counters `pending_dependencies: AtomicU32` and `pending_pipelines: AtomicU32`:
+  - As each `Pipeline` in a `MetaPipeline` completes all Tasks and finishes `Sink::combine`, it executes `pending_pipelines.fetch_sub(1, AcqRel)`;
+  - The unique thread observing the transition to `0` triggers the stage's `FinalizeEvent` (e.g., Hash Join Build Finalize constructs and publishes compact Runtime Filters, or Sort Finalize seals local run metadata);
+  - Upon completion, `FinalizeEvent` decrements `pending_dependencies` on all downstream dependent `Event`s, submitting Probe/Merge `PipelineTask`s to `WorkerPool` once their dependency counts reach `0`—naturally guaranteeing build completion before probing begins.
+- **Early reclamation of `LocalState` and `GlobalState`:**
+  - `LocalState` is exclusively owned by a single `PipelineTask`, completely lock-free, and preserves exact operator index, current input `Chunk`, and intra-batch cursor across `Blocked` suspensions; it drops immediately when the Task finishes or cancels.
+  - `GlobalState` is managed via `Arc<dyn Any + Send + Sync>`. Upstream `MetaPipeline`s, `FinalizeEvent`, downstream consumer Pipelines, and any **in-flight I/O callback** accessing the state each hold an `Arc`. As soon as the last user (including in-flight I/O) drops its `Arc`, `GlobalState` and its hash tables, materialization buffers, and memory reservations are reclaimed immediately without waiting for the entire query to finish.
+
+### 3.2 Lost-Wakeup-Free Atomic State Machine (Core Concurrency Invariant)
+
+A `PipelineTask`'s lifecycle spans **4 core logical phases**—`Idle/Ready`, `Running`, `Suspension & Race Transition (Suspending / Suspended / WokenWhileSuspending)`, and `Done`—encoded precisely as **7 atomic `TaskState` discriminants (`AtomicU8`)**, paired with an independent `CancelToken` (`Arc<AtomicBool>` + cancel reason) and an in-flight I/O counter `inflight_io: AtomicU32` to form a lock-free, provably lost-wakeup-free control block:
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TaskState {
+    Idle = 0,                 // Newly created, not yet scheduled
+    Ready = 1,                // Enqueued and waiting for a worker thread
+    Running = 2,              // Actively executing on a worker holding WorkerLease
+    Suspending = 3,           // Preparing to suspend while registering async wait, still on worker
+    Suspended = 4,            // Fully suspended with WorkerLease returned, awaiting unique waker
+    WokenWhileSuspending = 5, // Completion callback raced ahead while task was in Suspending
+    Done = 6,                 // Terminal state (completed, errored, or cancelled); never re-enqueued
+}
+
+pub struct TaskControlBlock {
+    pub state: AtomicU8,
+    pub cancel: Arc<CancelToken>,
+    pub inflight_io: AtomicU32, // Count of all in-flight async I/Os (including cancelled ones still in kernel)
+}
+```
+
+#### State Transition Diagram
+
+```text
+                    submit()
+  [Idle] -----------------------------> [Ready] <-----------------------------------+
+                                          |                                         |
+                                    worker pop                                      |
+                                          v                                         |
+                                      [Running] <---+                               |
+                                      /   |   \     | (continue slice / self-resume)|
+               complete/error/cancel /    |    \    |                               |
+                                    v     |     \   |                               |
+                                 [Done]   |      +--+                               |
+                                    ^     | prepare_suspend()                       |
+                                    |     v                                         |
+                                    | [Suspending] --- early wake() ------> [WokenWhileSuspending]
+                                    |     |                                         |
+                                    |     | commit_suspend()                        | worker detects early wake
+                                    |     v                                         | -> submit() or continue
+                                    | [Suspended] -------- normal wake() -----------+
+                                    |     |
+                                    +-----+ (converges directly to Done on cancel())
+```
+
+#### Complete State Transition Table and Memory Orderings
+
+| Current State | Triggering Event | Acting Thread | Atomic Operation & Ordering | Next State | Action and Invariant |
+| --- | --- | --- | --- | --- | --- |
+| `Idle` | `schedule()` | Scheduler | CAS `Idle -> Ready` (`AcqRel`) | `Ready` | Submits Task to `WorkerPool` |
+| `Ready` | `begin_slice()` | Worker | CAS `Ready -> Running` (`AcqRel`) | `Running` | Immediately checks `CancelToken`; if cancelled, runs cleanup and transitions to `Done` |
+| `Running` | Slice yield / bg yield | Worker | CAS `Running -> Ready` (`AcqRel`) | `Ready` | Preserves `LocalState`, releases `WorkerLease` first, then re-enqueues to `WorkerPool` |
+| `Running` | Complete / error / cancel | Worker | `store(Done, Release)` | `Done` | Triggers cleanup (reclaims immediately if `inflight_io == 0`; otherwise deferred to last I/O completion) |
+| `Running` | Before issuing blocking op (`enter_suspending`) | Worker | CAS `Running -> Suspending` (`AcqRel`) | `Suspending` | **Must execute before exposing `TaskWaker` to `IoManager`/channel**, fencing the race window |
+| `Suspending` | Async callback races `wake()` | I/O or channel thread | CAS `Suspending -> WokenWhileSuspending` (`AcqRel`) | `WokenWhileSuspending` | **Callback does NOT enqueue**; worker still owns execution and takes over resumption, preventing double wakeup |
+| `Suspending` | After `Blocked`, commit suspension (`commit_suspend`) | Worker | CAS `Suspending -> Suspended` (`AcqRel`) | `Suspended` | On success, immediately drops `WorkerLease` and exits slice, yielding the compute core |
+| `WokenWhileSuspending` | Worker's `commit_suspend` fails | Worker | CAS `WokenWhileSuspending -> Ready` (`AcqRel`) | `Ready` | Transitions to `Done` if `CancelToken` is set; otherwise releases `WorkerLease` and enqueues exactly once (or transitions directly back to `Running`) |
+| `Suspended` | Normal async callback `wake()` | I/O or channel thread | CAS `Suspended -> Ready` (`AcqRel`) | `Ready` | If `CancelToken` is set, transitions `Suspended -> Done` and triggers cleanup (**never re-enqueues**); otherwise enqueues into `WorkerPool` exactly once |
+| `Ready`/`Running`/`WokenWhileSuspending`/`Done` | Duplicate or late `wake()` | Any callback thread | Failed CAS observes state (`Acquire`) | Unchanged | Safe no-op (if `Done` and triggered by I/O completion, executes only `inflight_io.fetch_sub(1, AcqRel)`) |
+
+#### Proof of Correctness Under Same-Nanosecond Concurrency (No Lost Wakeup, No Double Wakeup, No Duplicate Consumption)
+
+Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or `Operator::execute` and returns `Blocked(IoToken)` while I/O completion thread `C` invokes `wake()` in the exact same nanosecond:
+
+1. **Ordering precondition:** Before registering `TaskWaker` with `IoManager` (or an external input/output channel), `W` must complete CAS `Running -> Suspending` (`AcqRel`) and execute `inflight_io.fetch_add(1, AcqRel)`.
+2. **Single-variable total-order linearization point:** Both `W`'s `commit_suspend` (CAS `Suspending -> Suspended`) and `C`'s `wake` (CAS `Suspending -> WokenWhileSuspending` or `Suspended -> Ready`) operate as atomic RMWs on the exact same `TaskControlBlock::state`, establishing a strict hardware-enforced total order:
+   - **Case 1 (`W` linearizes before `C`):** `W` sets `state` to `Suspended` and drops `WorkerLease`; `C`'s subsequent CAS observes `Suspended`, transitions it uniquely to `Ready`, and submits the Task to `WorkerPool` **exactly once**.
+   - **Case 2 (`C` linearizes before `W`):** `C` sets `state` to `WokenWhileSuspending` and returns without enqueuing; `W`'s subsequent `commit_suspend` CAS must fail and observe `WokenWhileSuspending`, whereupon `W` transitions the state to `Ready` (or `Running`) and submits **exactly once**.
+3. **Resulting invariants:**
+   - **Zero lost wakeups:** `C`'s completion either causes `C` itself to enqueue via `Suspended -> Ready` or is recorded in `WokenWhileSuspending` for `W` to observe and act upon; both threads can never exit without scheduling resumption.
+   - **Zero double wakeups:** At any instant at most one thread can transition the task to `Ready` or hold `Running`, so the same `PipelineTask` never runs concurrently on two workers.
+   - **Zero duplicate batch consumption:** Because `PipelineTask` exclusively owns `LocalState` on a single thread, intra-batch cursors and input Chunks remain frozen across suspension and resume exactly once; any duplicate or late `wake()` is filtered out by the state machine.
+
+### 3.3 Cooperative Cancellation and Safe Resource Cleanup
+
+- **Frequent, low-overhead cancellation checks:** `CancelToken` is a query-shared `AtomicBool` (paired with `CancelReason`). `PipelineExecutor` polls it with `Relaxed` loads at three lock-free safe points:
+  1. After processing every `Chunk` (default `2048` rows, matching L1/L2 cache);
+  2. Before claiming each new Morsel from `Source`;
+  3. At every task wakeup entry (`Ready -> Running`).
+- **In-flight I/O and late completion handling on cancellation:**
+  - Upon observing cancellation, the task stops claiming new Morsels, requests best-effort cancellation of abortable in-flight I/O via `IoManager::cancel_io(token)` (preserving operations required for commit resolution or recovery), converges to `Done`, and immediately returns its `WorkerLease`;
+  - If an already-submitted kernel I/O completes late after cancellation, the completion handler observes `cancel.is_cancelled()` or `state == Done` and **must never re-enqueue the task**—it solely decrements counts and drives cleanup.
+- **Deterministic cleanup barrier (`inflight_io == 0`):**
+  - Each in-flight I/O's `IoCompletionGuard` holds `Arc` references to the `FileHandle`, any `RawBufferPin`, the aligned I/O buffer, and `GlobalState`, decrementing `inflight_io` (`fetch_sub(1, AcqRel)`) only on `Drop`;
+  - File handles are released, cache blocks unpinned, aligned buffers returned to the pool/`MemoryManager`, and operator-private Spill temporary files unlinked **only after** the kernel ceases accessing the buffer and `inflight_io == 0`.
+
+## 4. `MemoryManager` Hierarchical Accounting, Transfer, and Cross-Query Reclamation
+
+### 4.1 Three-Tier Budget Tree and RAII Reservations
+
+`MemoryManager` centrally governs all managed memory across the standalone process, measured independently from OS process resident set size (RSS, which is observed separately). Budgets form a strict three-tier hierarchy:
+
+```text
+EngineBudget (total managed cap: default 75%–80% of available RAM, configurable; includes 8% ReservedHeadroom)
+ ├── PoolBudget::BufferManager      (shared block cache rereadable blocks)
+ ├── PoolBudget::MetaStore          (MetaStore caches, checkpoints, and compaction buffers)
+ ├── PoolBudget::IoBuffer           (IoManager 4 KiB aligned page pool and bounded channel buffers)
+ ├── PoolBudget::Background         (Compaction / TTL / GC / System Log buffers)
+ └── QueryBudget[QueryId]           (per-query budget node with per-query pin cap & Spill hook registry)
+      └── MemoryReservation         (RAII reservation token held by operators/structures)
+```
+
+All managed allocations obey four accounting invariants:
+
+1. **Reserve before allocate:** Acquiring a `MemoryReservation` immediately reduces available capacity; allocating from the system allocator converts reservation into actual usage without double counting;
+2. **Approve delta before growth:** Growing a buffer or hash table must first call `reservation.try_grow(delta)` to secure the delta; on rejection, existing allocations stay intact;
+3. **Prompt return and `Drop` safety:** Shrinking buffers returns capacity immediately via `shrink(bytes)`, and `MemoryReservation::drop` deterministically releases any remaining bytes;
+4. **Single accounting for shared buffers:** Multiple read-only references sharing one underlying buffer (e.g., a cached block or shared dictionary) charge `EngineBudget` once and return capacity only when the underlying allocation is actually freed.
+
+### 4.2 Thread-Local Slab Lock-Free Hot Path
+
+On 64–128 core servers running vectorized workloads, performing a global atomic CAS on `EngineBudget` for every `Chunk` buffer or hash bucket causes severe cache-line bouncing. `MemoryManager` eliminates hot-path contention via a **Thread-Local Slab**:
+
+- **Default slab size:** Each worker thread maintains a `ThreadLocalSlab` with default capacity `memory_thread_slab_bytes = 512 KiB` (tunable by core count; total cached slabs count against `EngineBudget`).
+- **Lock-free fast path:** Small reserve/release requests (e.g., `< 256 KiB`) within the same `QueryBudget` update only the thread-local integer `slab_cached_bytes` with **zero cross-core atomic operations**.
+- **Batched CAS refill and return:**
+  - On slab underflow (insufficient local balance), batch-borrow `max(request_bytes, slab_size)` via atomic CAS from `QueryBudget` and `EngineBudget`;
+  - On slab overflow (balance exceeds `2 * slab_size` after releases), batch-return `slab_size` back to `QueryBudget` and `EngineBudget`.
+- **Deterministic flush on task switch:** Whenever a `WorkerLease` completes or switches to a different `QueryId`, any remaining balance in `ThreadLocalSlab` is flushed back to the previous `QueryBudget`, keeping per-query accounting exact and preventing idle threads from hoarding capacity.
+
+### 4.3 Exclusive Buffer Transfer (`transfer_to`)
+
+When exclusive ownership of a buffer moves between operators or subsystems (e.g., `IoManager` handing a freshly loaded exclusive block to `BufferManager`, or a scan passing an owned materialization buffer to a Sink), accounting transfers atomically via `MemoryReservation::transfer_to(&target_budget)`:
+
+1. **Zero net Engine delta:** Both `source` and `target` belong to the same `EngineBudget`, so `EngineBudget.used` remains **strictly unchanged** throughout the handoff;
+2. **Pre-flight recipient validation:** First execute `target.try_accept_transfer(bytes)` atomically to verify `target`'s own quota cap (without incrementing `EngineBudget.used`);
+3. **Atomic commit or rollback:**
+   - On approval: atomically decrement `source`'s usage by `bytes` and rebind `MemoryReservation` to `target`, transferring ownership and billing together;
+   - On rejection: return `ErrorKind::ResourceExhausted`; `source` retains both buffer ownership and billing with no partial state.
+
+### 4.4 Four-Tier Watermarks and Cross-Query Reclamation
+
+`MemoryManager` enforces four watermark bands relative to the `EngineBudget` ceiling `L`, reserving the top **8% `ReservedHeadroom`** as an inviolable operational safety margin:
+
+| Watermark Band | Parameter & Default | Triggered Actions and Reclamation Flow | Safety Invariant |
+| --- | --- | --- | --- |
+| **Normal Zone** `0%–75%` | `< memory_soft_limit_ratio` | Uncontended queries may elastically borrow idle capacity to maximize throughput and cache hits | `EngineBudget.used < 0.75 * L` |
+| **Soft Limit** `75%–85%` | `memory_soft_limit_ratio = 0.75` | Stop idle borrowing immediately; run three ordered low-cost reclamation steps: **① Shrink `IoManager` read-ahead windows → ② Evict unpinned, safely evictable S3-FIFO blocks from `BufferManager` → ③ Trigger Cellar Flush of reclaimable write buffers** | Reclaims rereadable and flushable memory first before disturbing active compute operators |
+| **Spill Limit** `85%–92%` | `memory_spill_limit_ratio = 0.85` | Coordinate cross-query reclamation: rank target queries by excess ratio (`usage / fair_share`) and spillability priority, and send async `ReclaimRequest` to registered `SpillHandle`s; spillable operators (Hash Join, Hash Aggregation, Sort, Materialized CTE) spill cold partitions at safe points and actually release memory | **Waiting requesters are granted only after real capacity is returned**, never on anticipated releases |
+| **Hard Limit & Reserved Headroom** `92%–100%` | `memory_hard_limit_ratio = 0.92` (leaving **8% `ReservedHeadroom`**) | Normal query/analytical/background growth cannot exceed 92% and waits in a bounded queue up to `memory_reclaim_timeout_ms = 5000 ms`, failing with `ErrorKind::ResourceExhausted` if reclamation falls short; the remaining **8% `ReservedHeadroom`** is strictly reserved for `AllocationPriority::CriticalCommit` (commits, Flush, MetaStore sync, and essential recovery) | Never waits indefinitely; **normal queries must never overdraw `ReservedHeadroom`**, keeping commits and recovery viable under pressure |
+
+#### Core Rust Interface Outline
+
+```rust
+use std::sync::Arc;
+use std::time::Duration;
+use brew_common::{BrewError, QueryId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetDomain {
+    Query(QueryId),
+    BufferManager,
+    MetaStore,
+    IoBuffer,
+    Background,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationPriority {
+    Normal,         // Bounded by the 92% HardLimit
+    CriticalCommit, // Reserved for commits, Flush, MetaStore sync, and recovery (may use 8% ReservedHeadroom)
+}
+
+pub struct ReclaimRequest {
+    pub target_bytes: usize,
+    pub urgency: u8,
+}
+
+/// Async reclamation hook registered by spillable operators with their QueryBudget
+pub trait SpillHandle: Send + Sync {
+    fn spillable_bytes(&self) -> usize;
+    fn request_reclaim(&self, req: ReclaimRequest);
+}
+
+pub struct MemoryReservation {
+    budget: Arc<BudgetNode>,
+    reserved_bytes: usize,
+    priority: AllocationPriority,
+}
+
+impl MemoryReservation {
+    pub fn try_grow(&mut self, delta: usize) -> Result<(), BrewError>;
+    pub fn grow_or_reclaim(&mut self, delta: usize, timeout: Duration) -> Result<(), BrewError>;
+    pub fn shrink(&mut self, bytes: usize);
+    /// Atomically transfers exclusive buffer ownership and billing; leaves source intact on failure.
+    pub fn transfer_to(&mut self, target: &Arc<BudgetNode>) -> Result<(), BrewError>;
+}
+
+impl Drop for MemoryReservation {
+    fn drop(&mut self) { /* Returns remaining reserved_bytes via Thread-Local Slab or directly */ }
+}
+```
+
+## 5. `BufferManager` Scan-Resistant Block Cache and `RawBufferPin` Contract
+
+### 5.1 Sharded Concurrent Index and `BlockId` Identity Isolation
+
+`BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, primary-key LSM SST blocks, and shared DV/Manifest blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
+
+- **Globally unique `BlockId`:** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
+  ```rust
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+  pub struct BlockId {
+      pub db_id: DatabaseId,    // u128 (UUIDv7)
+      pub file_id: FileId,      // u128 (UUIDv7)
+      pub file_version: u64,    // Physical generation safeguarding path-reuse scenarios
+      pub block_index: u32,     // In-file logical block index
+  }
+  ```
+- **Sharded concurrent hash table:** Horizontally partitions the index and eviction rings into `buffer_shards` independent shards (default power of two in `64–256`, auto-sized via `next_pow2(worker_threads * 4).clamp(64, 256)`), routed by `mix64(hash(BlockId)) & (shards - 1)`. Each shard owns an independent lightweight lock and S3-FIFO state, reducing multi-core contention by two orders of magnitude.
+- **Single-flight load coalescing:** Each slot tracks `Loading` / `Resident` / `Evicting`. When multiple concurrent scans miss on the same `BlockId`, only the first miss issues a backend read through `IoManager`; peers wait on the slot's waiter list and share the loaded block, avoiding thundering-herd read amplification.
+
+### 5.2 S3-FIFO Scan-Resistant Eviction Policy
+
+BrewDB serves mixed workloads combining hot primary-key lookups / recent-window observability metrics with large full-table OLAP scans. Traditional LRU suffers from global doubly-linked-list lock contention under high concurrency and allows a single large scan to flush the entire hot cache. `BufferManager` therefore adopts **S3-FIFO** within each shard:
+
+```text
+Newly loaded block (Ghost miss)          Cache miss hitting Ghost fingerprint
+        |                                         |
+        v                                         v
++-------------------+   on evict freq >= 1 +---------------------------+
+| Small Queue (10%) | -------------------> | Main Queue (90%)          |
+| FIFO ring queue   |                      | FIFO + freq second-chance |
++---------+---------+                      +-------------+-------------+
+          |                                              |
+          | on evict freq == 0                           | on evict freq == 0 and
+          | (and pin_count == 0                          | pin_count == 0 and
+          |  and safe to evict)                          | safe to evict
+          v                                              v
++-------------------+                          Free underlying buffer and
+| Ghost Queue       |                          return bytes to MemoryManager
+| (BlockId only)    |
++-------------------+
+```
+
+Core algorithmic rules:
+
+1. **Three-queue sizing and lock-free hit updates:**
+   - **`Small Queue`:** Occupies ~**10%** of shard byte capacity (`buffer_s3fifo_small_ratio = 0.10`). Ordinary cache misses enter `Small` tail with atomic `freq: AtomicU8 = 0`;
+   - **`Main Queue`:** Occupies ~**90%** of shard byte capacity and holds proven multi-access hot blocks;
+   - **`Ghost Queue`:** Metadata-only FIFO (zero payload bytes; slot count comparable to `Main`), storing only `BlockId` fingerprints evicted from `Small` with `freq == 0`;
+   - **Zero-list-mutation hit fast path:** A cache hit never takes a global write lock or relinks list pointers—it simply performs a saturating atomic increment on `freq` (`min(freq + 1, 3)` with `Relaxed` ordering), preserving near-linear multi-core read scalability.
+2. **Eviction and promotion rules:**
+   - Evict from `Small` head first: skip blocks with `pin_count > 0` or failing safety checks; if `freq >= 1`, reset `freq` to `0` and promote to `Main` tail; if `freq == 0`, free the buffer, return bytes to `MemoryManager`, and insert the `BlockId` fingerprint into `Ghost`;
+   - When `Main` exceeds capacity, scan from `Main` head: if `freq > 0`, decrement `freq` and reinsert at `Main` tail (second-chance clock); if `freq == 0`, `pin_count == 0`, and eviction safety holds, evict and free the underlying buffer;
+   - If a missed `BlockId` hits `Ghost`, it represents a warm working-set block larger than `Small` and is admitted directly into `Main` tail upon load.
+3. **Mixed-workload benefit:** One-pass OLAP full-table scans stream strictly through the 10% `Small Queue` without displacing hot primary-key LSM SST blocks, hot partition AMT Manifest nodes, or frequently accessed dictionary pages residing in the 90% `Main Queue`.
+
+### 5.3 Per-Query Deduplicated Pinning and `RawBufferPin` Implementation
+
+To support zero-copy `brew-vector` scan borrowing while preventing a single query from pinning the entire cache (pin exhaustion), `BufferManager` implements **per-query deduplicated pinning** and the `brew-common::RawBufferPin` contract:
+
+- **Two-level block and per-query pin tracking:**
+  - Each cached block maintains an atomic `pin_count: AtomicU32`;
+  - `BufferManager` maintains a per-active-query `QueryPinTracker` keyed by `QueryId` (`HashMap<BlockId, u32>` local refcount plus `pinned_bytes: usize` vs. `max_query_pin_bytes`);
+  - **Deduplicated accounting:** When the same query pins the same `BlockId` multiple times (e.g., multiple column Vectors borrowing slices of one block), `block.size` is charged to `QueryPinTracker.pinned_bytes` only on the first pin; subsequent pins increment only the local refcount and `block.pin_count`. `pinned_bytes` is decremented only when that query drops its last pin on the block (`local_refcount == 0`).
+  - **Cap enforcement:** If pinning a new distinct block would make `pinned_bytes + block.size > max_query_pin_bytes`, pinning fails with `ErrorKind::ResourceExhausted`.
+- **`RawBufferPin` implementation and safe eviction:**
+  - `CachedBlockPin` implements `brew_common::RawBufferPin` (`Send + Sync + 'static`), exposing only a read-only `&[u8]` slice without leaking shard locks, S3-FIFO state, or `MemoryManager` internals;
+  - `Drop` decrements `QueryPinTracker` and `block.pin_count` while leaving the block resident in cache for reuse;
+  - S3-FIFO may evict a block only when `pin_count == 0` **and** Cellar's safe eviction predicate holds (never discarding unflushed writes). Memory capacity is returned to `MemoryManager` **only when the underlying buffer is actually freed upon eviction**.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32};
+use brew_common::{BlockId, BrewError, QueryId, RawBufferPin};
+
+pub struct CachedBlockPin {
+    manager: Arc<BufferManagerInner>,
+    shard_idx: usize,
+    block_id: BlockId,
+    query_id: QueryId,
+    entry: Arc<BlockEntry>,
+    offset: usize,
+    len: usize,
+}
+
+impl RawBufferPin for CachedBlockPin {
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.entry.payload.as_slice()[self.offset..self.offset + self.len]
+    }
+}
+
+impl Drop for CachedBlockPin {
+    fn drop(&mut self) {
+        self.manager.unpin_for_query(self.shard_idx, self.query_id, self.block_id, &self.entry);
+    }
+}
+```
+
+## 6. `FileSystem` and `IoManager` (Linux `io_uring` + Default `O_DIRECT`)
+
+### 6.1 `FileSystem` Capability Validation and Handle Binding
+
+`FileSystem` provides a single path/URI entry point (local paths or `file://` URIs) and enforces three invariants at open time:
+
+1. **Backend and physical identity binding:** `FileSystem::open` returns a `FileHandle` bound to the concrete backend instance and stable physical identity `(DatabaseId, FileId, FileVersion)` (plus the OS file descriptor). Even if a newer file replaces the same path atomically, existing handles and in-flight I/O continue accessing the original file version cleanly.
+2. **Pre-flight capability checks (zero-side-effect rejection):** Callers declare an `OpenPurpose` (`ReadOnlyBlock`, `PrivateDurableWrite`, `TempSpill`, `ExternalScan`). `FileSystem` checks required capabilities (`READ`, `WRITE`, `DURABLE_SYNC`, `DIRECT_IO`) **before** any `create`, `truncate`, or `write` side effects, rejecting unsupported operations immediately with `ErrorKind::Unsupported`.
+3. **Phase 1 backend boundary:** Phase 1 registers only the validated local filesystem backend (`LocalFsBackend`). Future object-storage read backends will carry capability masks that exclude native-database hosting and atomic commit durability.
+
+### 6.2 Dual-Path Routing
+
+`IoManager` routes all file operations strictly by management ownership and operation class (logical cache bypass is independent of whether OS `O_DIRECT` is enabled):
+
+| I/O Workload | Routing Path | Uses Shared `BufferManager`? | Budget & Flow Control |
+| --- | --- | --- | --- |
+| Cellar rereadable block reads (`.vortex` blocks, primary-key LSM SST blocks, shared DV/Manifest blocks) | `BufferManager` → pin & return on hit; load via `IoManager` → `FileSystem` on miss | **Yes** | Shared cache budget + `IoManager` dual admission + per-`QueryId` Pin cap |
+| Cellar private file writes and `fsync`/`fdatasync` | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `IoBuffer` / write-buffer budget + reserved commit I/O slots |
+| MetaStore log writes, Checkpoints, and durable syncs | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `MetaStore` budget + reserved commit I/O slots |
+| Heavy operator Spill temp file reads/writes | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `QueryBudget` / `IoBuffer` budget + cancellation cleanup |
+| External raw file scans (external raw `.vortex`, Parquet, CSV) and `COPY TO` exports | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `QueryBudget` / `IoBuffer` budget + read-ahead shrink & backpressure |
+
+### 6.3 Pluggable `IoBackend` and Linux Default `O_DIRECT` Engineering Design
+
+`IoManager` isolates OS-specific asynchronous I/O primitives behind a pluggable `IoBackend` trait:
+
+```rust
+pub enum IoOp {
+    Read { handle: Arc<FileHandle>, offset: u64, buf: AlignedIoBuf, len: usize },
+    Write { handle: Arc<FileHandle>, offset: u64, buf: AlignedIoBuf, len: usize },
+    Fdatasync { handle: Arc<FileHandle> },
+    Fsync { handle: Arc<FileHandle> },
+    Truncate { handle: Arc<FileHandle>, exact_len: u64 },
+}
+
+pub trait IoBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn supports_direct_io(&self) -> bool;
+    fn submit_batch(&self, ops: &[IoSubmission]) -> Result<usize, BrewError>;
+    fn poll_completions(&self, out: &mut Vec<IoCompletion>, max_wait_us: u64) -> Result<usize, BrewError>;
+    fn cancel(&self, token: IoToken) -> Result<(), BrewError>;
+}
+```
+
+#### 1. Linux Production Backend (`IoUringBackend`)
+
+- **Asynchronous batched submission and completion harvesting:** Manages Linux `io_uring` Submission Queues (SQ) and Completion Queues (CQ). `IoManager` coalesces concurrent read/write/sync submissions into batches via a single `io_uring_enter` syscall and reaps completions in bulk, amortizing syscall overhead and saturating deep NVMe queues.
+- **Registered fixed buffers and fixed file descriptors:** When kernel support and `RLIMIT_MEMLOCK` permit, registers the pre-allocated 4 KiB-aligned page pool regions via `IORING_REGISTER_BUFFERS` (`READ_FIXED`/`WRITE_FIXED`) and hot data/SST file descriptors via `IORING_REGISTER_FILES`, eliminating per-I/O kernel page pinning (`get_user_pages`) and file-table refcounting; transparently falls back to standard `io_uring` `READ`/`WRITE` when limits are reached.
+
+#### 2. Linux Default `O_DIRECT` and 4 KiB Aligned Buffer Pool
+
+Although logically bypassing the shared `BufferManager` does not require OS Direct I/O, on Linux production deployments `IoUringBackend` **enables `O_DIRECT` by default (`io_direct_enabled = true`)** for three engineering reasons: (1) eliminating double caching between `BufferManager` and the Linux OS Page Cache, (2) keeping process RSS closely aligned with `EngineBudget` to avoid OOM-killer surprises, and (3) maximizing direct NVMe DMA throughput with predictable tail latency.
+
+Three deterministic mechanisms handle alignment and edge cases cleanly:
+
+- **4 KiB Aligned Page Buffer Pool (`AlignedBufferPool`):**
+  - At startup, `IoManager` probes the target filesystem's logical block/sector alignment (`STATX_DIOALIGN` / `BLKSSZGET` / `fstat`) and sets `A = max(probed_align, io_align_bytes)` (power of two, default `4096` bytes);
+  - Allocates `A`-aligned size-classed buffers (`4 KiB`, `16 KiB`, `64 KiB`, `256 KiB`, `1 MiB`) via `posix_memalign` / aligned `Layout`, fully accounted under `PoolBudget::IoBuffer` inside `EngineBudget`.
+- **Unaligned Read Alignment Expansion and Exact Slicing:**
+  - For any logical read `[offset, offset + len)`, `IoManager` computes:
+    - `aligned_off = offset & !(A - 1)` (round down to `A`);
+    - `aligned_end = (offset + len + A - 1) & !(A - 1)` (round up to `A`);
+    - `aligned_len = aligned_end - aligned_off`;
+  - Acquires an `aligned_len` buffer from the aligned pool, executes the `O_DIRECT` read, returns a zero-copy logical slice `[offset - aligned_off .. offset - aligned_off + len]`, and records both `logical_read_bytes += len` and `backend_read_bytes += aligned_len` to track read amplification accurately.
+- **Sequential / Spill Aligned Writes and Exact Unaligned Tail Handling:**
+  - Cellar private writes and operator Spill flush full `N * A` aligned blocks along the hot path with zero extra copy;
+  - Only on file close or final Flush when a trailing tail (`tail_len % A != 0`) remains, exact logical file length is preserved via one of two strategies:
+    1. **Default strategy (zero-pad + `ftruncate` + `fdatasync`):** Zero-pad `[tail_len .. align_up(tail_len, A)]` in the aligned buffer, issue the final aligned `O_DIRECT` write, immediately invoke `ftruncate(fd, exact_logical_file_len)` to trim the file to its exact logical length, and issue `fdatasync` as required;
+    2. **Short-tail buffered fallback:** On filesystems where `ftruncate` after `O_DIRECT` is restricted or for tiny single-shot metadata files, temporarily clear `O_DIRECT` (or use a non-direct descriptor) to write the exact `tail_len` bytes followed by `fdatasync`, guaranteeing byte-exact file length and durability.
+
+#### 3. Restricted Filesystem Degradation and Cross-Platform Fallback
+
+- **Restricted filesystem probing and degradation:** During startup/open probing, if the kernel rejects `O_DIRECT` with `EINVAL` (e.g., `tmpfs`, certain container `OverlayFS` mounts) or `io_direct_enabled = false`, `FileSystem` and `IoManager` emit a structured warning log and transparently degrade to **Buffered I/O**. Under Buffered I/O, large sequential writes and Spill files invoke `posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED)` after flush/read completion to curb OS Page Cache growth.
+- **Cross-platform transparent fallback (`PosixPoolBackend`):** On macOS, other non-Linux platforms, or Linux environments where `io_uring` is disabled (e.g., container `seccomp` returning `ENOSYS`/`EPERM`), `IoManager` transparently falls back to `PosixPoolBackend`, running `pread`/`pwrite`/`fdatasync` on a small dedicated I/O thread pool behind the exact same admission, buffer-pool, and wakeup contracts.
+
+### 6.4 Dual-Resource Admission, Read-Ahead Shrinking, and Commit Protection
+
+`IoManager` enforces three admission and fairness controls to prevent resource deadlocks and commit starvation:
+
+1. **Atomic dual-resource admission (no hold-and-wait):**
+   - Issuing any backend I/O requires acquiring BOTH (1) an `IoBuffer` `MemoryReservation` AND (2) a concurrency slot `IoPermit`;
+   - If either resource is unavailable, the admission controller immediately releases the other held resource and places the request in the bounded `PendingIoQueue`, preventing tasks from holding memory while blocked on I/O slots or vice versa.
+2. **Two-stage pressure control (shrink read-ahead first, then backpressure):**
+   - When `MemoryManager` reaches `>= 75% SoftLimit` or `IoManager` queue depth crosses its high watermark, all scan streams exponentially halve `readahead_window` down to `0` (demand reads only) and increment `io_readahead_shrink_total`;
+   - If pressure persists, `IoManager` throttles normal scan `IoPermit` grants and returns `WaitToken(WaitCause::SlowIo)` to suspend upstream `PipelineTask`s, applying clean end-to-end backpressure.
+3. **Reserved commit and recovery I/O lane:**
+   - Total I/O concurrency slots split into a general pool (default 85%) and a **reserved commit/recovery lane** (default `io_reserved_commit_ratio = 15%`, minimum 2 slots);
+   - Transaction commit durable syncs (`fsync`/`fdatasync`), required Cellar Flushes, MetaStore syncs, and urgent memory-reclamation Spills draw from the reserved lane alongside `MemoryManager`'s 8% `ReservedHeadroom`, ensuring heavy scans or Spill storms never starve foreground commits.
+
+## 7. Default Configurable Parameters and Observability Metrics Inventory
+
+### 7.1 Core Configurable Parameters, Defaults, and Tuning Bounds
+
+The table below specifies all 15 core configurable parameters for `brew-runtime` and `brew-pipeline` (startup-frozen parameters require restart; runtime-tunable parameters support controlled online adjustment):
+
+| # | Parameter Name | Default Value | Scope | Purpose and Tuning Bounds |
+| --- | --- | --- | --- | --- |
+| 1 | `worker_threads` | Physical CPU cores | Startup-frozen | Number of synchronous compute OS threads in `WorkerPool`; too few underutilizes CPU, while exceeding physical cores worsens SMT and L1/L2 cache contention |
+| 2 | `background_max_workers_ratio` | `0.25` (25%) | Runtime-tunable | Maximum fraction of compute cores held by background work (Compaction/TTL/GC/Checkpoint) under foreground contention (min 1 core); elastic borrowing applies when foreground is idle |
+| 3 | `vector_chunk_size` | `2048` rows | Startup-frozen | Vectorized operator batch row count and cancellation/yield check granularity; balances SIMD efficiency against L1/L2 cache residency |
+| 4 | `scan_morsel_rows` | `65536` rows | Runtime-tunable | Parallel scan work unit dispatched by `Source` to a `PipelineTask` (typically 32 Chunks); too small increases dispatch overhead, too large hurts skew balance |
+| 5 | `memory_limit_ratio` | `0.80` (recommended `0.75`–`0.80`) | Startup-frozen | Fraction of available system RAM assigned to `EngineBudget`; leaves headroom for OS kernel, unmanaged metadata, and network buffers |
+| 6 | `memory_thread_slab_bytes` | `524288` (`512 KiB`) | Startup-frozen | Per-worker `ThreadLocalSlab` batch-borrow size; too large hoards idle quota, too small increases global CAS traffic |
+| 7 | `memory_soft_limit_ratio` | `0.75` (75%) | Runtime-tunable | Soft watermark: stops idle borrowing and triggers ordered read-ahead shrink → S3-FIFO eviction → Cellar reclaimable write-buffer Flush |
+| 8 | `memory_spill_limit_ratio` | `0.85` (85%) | Runtime-tunable | Spill watermark: dispatches async `ReclaimRequest` to spillable operators ranked by excess usage; must sit strictly between soft and hard limits |
+| 9 | `memory_hard_limit_ratio` | `0.92` (92%) | Runtime-tunable | Hard watermark ceiling for normal queries; leaves **8% `ReservedHeadroom`** exclusively for commits, Flush, MetaStore sync, and recovery (must not be `>= 0.96`) |
+| 10 | `memory_reclaim_timeout_ms` | `5000` ms | Runtime-tunable | Bounded wait timeout under the hard limit before rejecting growth with `ErrorKind::ResourceExhausted`, preventing indefinite blocking |
+| 11 | `buffer_s3fifo_small_ratio` | `0.10` (10%) | Startup-frozen | Fraction of shared block cache capacity allocated to S3-FIFO `Small Queue` (remaining 90% is `Main Queue`) to absorb one-pass scan pollution |
+| 12 | `buffer_shards` | `64`–`256` (auto `next_pow2(cores * 4).clamp(64, 256)`) | Startup-frozen | Number of concurrent index and eviction shards in `BufferManager` (power of two) to isolate high-core lock contention |
+| 13 | `io_direct_enabled` | `true` on Linux (`false` on non-Linux) | Startup-frozen | Enables OS `O_DIRECT`; automatically warns and degrades to Buffered I/O on unsupported filesystems such as `tmpfs` or container OverlayFS |
+| 14 | `io_align_bytes` | `4096` B (`4 KiB`) | Startup-frozen | Minimum alignment for `IoManager`'s page buffer pool (runtime alignment uses `max` of this floor and probed filesystem logical block size) |
+| 15 | `io_reserved_commit_ratio` | `0.15` (15%) | Runtime-tunable | Fraction of I/O concurrency permits reserved for transaction commit syncs, Flush, MetaStore syncs, and urgent reclamation (min 2 slots) |
+
+### 7.2 Default Aggregated Metrics and On-Demand Tracing Switches
+
+`brew-runtime` and `brew-pipeline` collect low-overhead aggregated metrics via per-thread accumulators by default, exposing one unified source of truth to `system` virtual tables, the read-only Ops HTTP endpoint, and `EXPLAIN ANALYZE`:
+
+| Metric Group | Core Metrics | Dimension Labels | Collection Mode |
+| --- | --- | --- | --- |
+| Logical & Physical I/O | `io_logical_requests_total`, `io_logical_bytes_total`, `io_backend_bytes_total`, derived **read amplification** (`backend_read_bytes / logical_read_bytes`) | `db_id`, `purpose` (`block_read`/`private_write`/`spill`/`metastore`/`external`) | Default on (aggregated) |
+| Cache Efficiency | `buffer_hits_total`, `buffer_misses_total`, cache hit ratio, `buffer_s3fifo_promotions_total`, `buffer_s3fifo_evictions_total`, `buffer_pinned_bytes` | `db_id`, `shard` (optional drill-down) | Default on (aggregated) |
+| I/O Latency & Control | `io_queue_latency_us`, `io_exec_latency_us`, `metastore_sync_latency_us`, `io_readahead_shrink_total`, `io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | Default on (histograms/counters) |
+| Memory & Spill Reclamation | `memory_used_bytes`, `memory_reserved_bytes`, `memory_headroom_used_bytes`, `memory_spill_triggers_total`, `memory_spilled_bytes_total`, `memory_reclaimed_bytes_total` | `domain`, `query_id` (live snapshot) | Default on (aggregated) |
+| Scheduling, Cancels & Errors | `worker_active_leases`, `worker_bg_yield_total`, `task_wait_duration_us` (by `WaitCause`), `task_cancellations_total` (by `CancelReason`), `runtime_errors_total` (by `ErrorKind`) | `priority`, `cause`/`kind` | Default on (aggregated) |
+| Per-I/O Tracing & Profiling | Single-request I/O timeline (submit/queue/complete timestamps, logical vs. aligned bounds, backend), per-operator detailed Profile, Task ↔ OS thread intervals (for offline `perf` attribution) | `query_id`, `pipeline_id`, `task_id`, `os_tid` | **On-demand** (`io_trace_enabled` / `EXPLAIN ANALYZE` / session diagnostic switch) |
+
+## 8. Module-Level Acceptance and Fault-Injection Checklist
+
+The 8 acceptance and fault-injection tests below map directly to deterministic unit and stress suites inside `brew-runtime` and `brew-pipeline` (runnable with zero SQL or storage-engine dependencies):
+
+| # | Acceptance Item | Test Setup & Fault Injection | Pass Criteria |
+| --- | --- | --- | --- |
+| 1 | **Single-worker slow read non-blocking + same-nanosecond suspend/wake race stress test** | Configure `WorkerPool` with `worker_threads = 1`; inject a mock delayed `IoBackend` producing a slow miss read (plus slow external input and output backpressure) while submitting a hot cached read; additionally run 100,000 barrier-synchronized iterations forcing `commit_suspend` and callback `wake()` to race simultaneously | Slow task suspends and yields the lone compute core so the hot read finishes immediately; after unblocking, the slow task resumes cleanly; across 100k race iterations: **0 lost wakeups, 0 double wakeups, 0 duplicate batch consumptions** |
+| 2 | **Cancellation and late I/O safe cleanup** | Inject a 200 ms delay on an in-flight Spill write and a block read; trigger `CancelToken` mid-flight, and separately inject a temporary file write error | While in flight (`inflight_io > 0`), file handles remain valid, `RawBufferPin`s stay pinned, and aligned buffers are neither freed nor reused; late completion callback **never re-enqueues** and only decrements `inflight_io`; after exit, memory reservations, pin counts, and temp files are strictly zero |
+| 3 | **Thread-Local Slab accounting and `transfer_to` atomicity** | Run high-concurrency multi-threaded small reserve/release loops across multiple `QueryBudget`s with frequent task switches; test exclusive buffer transfer `A -> B` first with insufficient `B` quota, then with sufficient `B` quota | Zero accounting drift across every `QueryBudget` and `EngineBudget` after completion; failed transfer leaves ownership and charge on `A`; successful transfer moves ownership and charge atomically to `B`; `EngineBudget.used` exhibits **zero delta** across both attempts |
+| 4 | **Four-tier watermarks, cross-query Spill, and `ReservedHeadroom` non-overdraw** | Configure a small `EngineBudget` and drive pressure through 75% (checking ordered read-ahead shrink → S3-FIFO eviction → Cellar Flush hook), 85% (Query A triggers `ReclaimRequest` on excess Query B, recording return vs. grant timestamps), and 92% (sustained pressure beyond `memory_reclaim_timeout_ms` alongside concurrent `CriticalCommit` reservations) | 75% executes all three reclamation steps in order; at 85%, A is granted only after B actually frees enough bytes; at 92%, normal queries fail within the bounded timeout with `ErrorKind::ResourceExhausted` without crossing 92%, while concurrent `CriticalCommit` requests succeed within the 8% `ReservedHeadroom` |
+| 5 | **S3-FIFO scan-pollution resistance comparison** | Warm a hot working set occupying 60% of cache capacity (simulating primary-key SSTs and hot dictionaries) into `Main Queue`, then stream a 5×-cache-size sequential cold scan; measure hot-set hit ratio during and after the scan against an equal-capacity baseline LRU | S3-FIFO isolates the one-pass cold scan within the 10% `Small Queue`, preserving a dramatically higher hot-set retention and hit rate than LRU with zero global list-lock contention |
+| 6 | **Per-query deduplicated Pin cap verification** | Set per-query pin cap to 12 MiB; have Query A pin the same 8 MiB block twice and Query B pin it once; have A attempt to pin a second distinct 8 MiB block; then drop A's pins one by one, drop B's pin, and trigger eviction | Engine cache charges 8 MiB once, and both A and B record 8 MiB in `pinned_bytes`; A's second distinct 8 MiB block is rejected (`ErrorKind::ResourceExhausted`); dropping A's first pin leaves 8 MiB, dropping the second drops A to 0 while B still reads; after B unpins and eviction frees the buffer, 8 MiB returns to `MemoryManager` |
+| 7 | **`O_DIRECT` 4 KiB unaligned read, exact tail truncation, and `tmpfs` degradation** | On an `O_DIRECT`-capable Linux filesystem, verify random unaligned reads (e.g., `offset = 13, len = 5000`; `offset = 4095, len = 2`); run sequential writes ending with a sub-4 KiB tail (e.g., `8192 + 37` B) followed by close/reopen verification; repeat on `tmpfs` (or with `io_direct_enabled = false`) | Unaligned reads match source bytes exactly and report accurate `backend_read_bytes >= logical_read_bytes`; tail-block writes produce exact on-disk size `8229` B passing checksum after reopen; `tmpfs` logs a clear degradation warning and passes via Buffered I/O + `posix_fadvise` |
+| 8 | **Background Compaction fast yield at Morsel boundaries on interactive arrival** | Saturate 100% of compute cores with `Background` Compaction Pipelines via elastic borrowing; inject a burst of `Interactive` point-lookup tasks and measure interactive queue wait P99 latency and active background core count | Borrowed background workers detect the foreground signal at the next Morsel/Chunk (2048-row) boundary and immediately drop their `WorkerLease`, converging background concurrency to `<= 25%` quota while bounding `Interactive` P99 scheduling latency to at most one Chunk execution slice |
