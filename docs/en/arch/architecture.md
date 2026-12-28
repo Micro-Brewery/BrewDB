@@ -2,6 +2,8 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
+> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
 This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. See [Cargo Workspace, Crate Topology, and Foundational Contracts](../design/workspace.md) for the crate layout, dependency layers, and shared foundational contracts, and `docs/en/design/` for subsystem detailed designs covering interfaces, physical formats, thresholds, and algorithms.

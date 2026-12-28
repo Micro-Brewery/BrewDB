@@ -2,6 +2,8 @@
 
 中文 · [English](../../en/design/cellar.md)
 
+> **范围更新（2026-12-28）**　暂停引入 `brew-vat`。首版原生表通过 Cellar 读写，事务由 MetaStore 原子发布。下文涉及 Vat 的依赖、协议和验收场景仅保留供评估，首版实现与验收以本说明为准。
+
 本文是 BrewDB 单机重写项目的第五份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md)、[vector-engine.md](vector-engine.md)、[metastore-txn.md](metastore-txn.md) 中的资源、列式数据面与事务契约，落实为 `brew-vortex`、`brew-cellar` 与 `brew-vat` 三个核心存储 Crate 的工程级详细设计，覆盖三层存储协作与磁盘布局、对齐 `brewdb main` 的自研 Vortex 编码集与级联选择器、Cellar Table Metadata（JSON）与 AMT Data Manifest（紧凑二进制）、RoaringBitmap Delete Vector 与共享对象重打包、4 KiB 对齐主键 LSM-SST 与可选辅助索引边界、Schema/Partition/Sort 演进与显式时间列 TTL、三类独立 Compaction 与安全 GC、`brew-vat` 实时热写层与 Flush 状态机、可配置参数表及模块级验收与故障注入清单。
 
 ## 1. 存储三层协作总览与物理目录布局

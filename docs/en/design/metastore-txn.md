@@ -2,6 +2,8 @@
 
 [中文](../../zh/design/metastore-txn.md) · English
 
+> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+
 This is the fourth subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md), sections 1, 3, 5, and 6 of the [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource and data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready engineering design for `brew-metastore`, `brew-metastore-local`, `brew-txn`, `brew-cellar` (native transaction core), `brew-vat` (hot-tier commit coordination), and `brew-catalog`. It covers the control-plane / pure Open Format / real-time hot-tier three-tier decoupling, the narrow `MetaStore` contract and Keyspace specification, the in-house local Commit WAL / BTree / Checkpoint / Group Commit engine, the cross-database transaction protocol and dual-layer state machine, Cellar's native multi-table OCC ordering, split-brain-free Vat crash recovery, Catalog namespaces and atomic DDL publication, configurable parameters, and the module-level fault-injection acceptance checklist.
 
 ## 1. Module Boundaries and Three-Tier Decoupling Overview

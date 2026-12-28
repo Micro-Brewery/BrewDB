@@ -2,6 +2,8 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
+> **范围更新（2026-12-28）**　暂停引入 `brew-vat`。首版原生表通过 Cellar 读写，事务由 MetaStore 原子发布。下文涉及 Vat 的依赖、协议和验收场景仅保留供评估，首版实现与验收以本说明为准。
+
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
 本文将[产品定位与设计目标（L0）](goal.md)落实为组件职责、执行路径和验收条件。下文描述目标设计，尚未实现或验证。Cargo Workspace 划分、Crate 依赖分层与基础契约见[Cargo Workspace、Crate 拓扑与基础契约](../design/workspace.md)，各子系统接口、物理格式、阈值与算法见 `docs/zh/design/` 下的子系统详细设计。

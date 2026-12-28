@@ -2,6 +2,8 @@
 
 中文 · [English](../../en/design/metastore-txn.md)
 
+> **范围更新（2026-12-28）**　暂停引入 `brew-vat`。首版原生表通过 Cellar 读写，事务由 MetaStore 原子发布。下文涉及 Vat 的依赖、协议和验收场景仅保留供评估，首版实现与验收以本说明为准。
+
 本文是 BrewDB 单机重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-metastore`、`brew-metastore-local`、`brew-txn`、`brew-cellar`（原生事务核心）、`brew-vat`（热写层提交协同）与 `brew-catalog` 的工程级详细设计，覆盖控制面/纯 Open Format/实时热写层三层解耦、`MetaStore` 窄契约与 Keyspace 规范、自研本地 Commit WAL/BTree/Checkpoint/Group Commit 实现、跨库事务协议与双层状态机、Cellar 原生多表 OCC 定序、Vat 崩溃恢复无脑裂协同、Catalog 命名空间与 DDL 原子发布、可配置参数表及模块级故障注入验收清单。
 
 ## 1. 模块边界与三层解耦总览

@@ -2,6 +2,8 @@
 
 [中文](../../zh/design/workspace.md) · English
 
+> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+
 This is the first subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md) and [System Architecture (L1)](../arch/architecture.md) into a concrete Cargo workspace layout, crate catalog, layered dependency rules, cross-layer foundational contracts, and CI static guardrails ready to guide workspace bootstrap and implementation.
 
 ## 1. Document Scope and Detailed Design Index

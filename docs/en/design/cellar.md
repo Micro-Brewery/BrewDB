@@ -2,6 +2,8 @@
 
 [中文](../../zh/design/cellar.md) · English
 
+> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+
 This is the fifth subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md), sections 5 and 6 of the [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource, columnar data-plane, and transaction contracts in [runtime.md](runtime.md), [vector-engine.md](vector-engine.md), and [metastore-txn.md](metastore-txn.md) into an implementation-ready engineering design for the three core storage crates `brew-vortex`, `brew-cellar`, and `brew-vat`. It covers three-tier storage collaboration and disk layout, the `brewdb main`-parity in-house Vortex codec suite and cascading chooser, Cellar Table Metadata (JSON) and AMT Data Manifest (compact binary), RoaringBitmap Delete Vectors and shared object repacking, the 4 KiB-aligned primary-key LSM-SST and optional secondary index boundary, Schema/Partition/Sort evolution and explicit time-column TTL, three independent Compactions and safe GC, the `brew-vat` real-time hot tier and Flush state machine, configurable parameters, and the module-level acceptance and fault-injection checklist.
 
 ## 1. Storage Three-Tier Collaboration Overview and Physical Directory Layout
