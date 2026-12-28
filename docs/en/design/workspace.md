@@ -19,7 +19,7 @@ Phase 1 plans to maintain the following 7 subsystem detailed design documents (a
 | 2 | [runtime.md](runtime.md) | Finalized | Runtime, memory management, block cache, FileSystem, and I/O engine |
 | 3 | [vector-engine.md](vector-engine.md) | Finalized | `brew-vector` in-memory model, compressed execution kernels, and function dispatch |
 | 4 | [metastore-txn.md](metastore-txn.md) | Finalized | MetaStore framework and local persistence backend, transaction protocol, OCC, Vat hot-tier coordination, and Catalog |
-| 5 | `cellar.md` | Planned | Cellar Format V1, in-house Vortex reader/writer, Compaction/TTL/GC, and `brew-vat` hot-tier Flush coordination |
+| 5 | [cellar.md](cellar.md) | Finalized | Cellar Format V1, in-house Vortex reader/writer, Compaction/TTL/GC, and `brew-vat` hot-tier Flush coordination |
 | 6 | `query-engine.md` | Planned | Optimizer, statistics and cardinality estimation, heavy-operator parallelism and Spill, and external format integration |
 | 7 | `server.md` | Planned | Server layer, BrewTap V1 / PG Wire, authentication, and `system` observability |
 

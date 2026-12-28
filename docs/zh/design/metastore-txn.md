@@ -16,10 +16,10 @@ BrewDB 原生库严格遵循**控制面（`MetaStore`）/ 纯开放表格式（`
 | `brew-metastore-local` | Layer 1 | `brew-common`, `brew-runtime`, `brew-metastore` | 首版单机内嵌原生 `MetaStore` 实现：自研纯 Rust 顺序 Commit WAL + 内存并发有序 BTree + CRC32C 原子切换 Checkpoint + 原生 Group Commit + 数据目录进程级独占锁 + 保留冷表基线的水位清理 | **仅允许由 Layer 4 `brew-engine`（及集成测试）装配注入**；不承载用户行数据、不理解 SQL 或行级 OCC 语义 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库强约束）与会话 `TransactionContext` 状态机 | 不依赖具体存储格式（`brew-cellar`/`brew-vat`）、不依赖具体 `MetaStore` 后端、不含 SQL 解析或 Catalog 逻辑 |
 | `brew-cellar`（原生多表事务核心） | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 100% 纯粹 Cellar Open Format + 原生单库多表 ACID `TransactionManager`（SI/OCC 快照、逻辑行级与唯一键 Fail-Fast 与提交前最终校验、以 `MetaStore` 为唯一权威提交记录的多表原子提交、安全水位推进、Fail-Closed 恢复、暴露 `CommitParticipant` 挂钩） | **零 MemTable、零私有数据 WAL、零 SQL/Catalog 依赖、零 `brew-vat` 依赖、零 `brew-metastore-local` 依赖** |
-| `brew-vat`（热写层协同） | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-cellar` | 按库隔离的实时热写层（发酵槽）：管理顺序 Hot Log + 内存可见 MemTable 原地吸收高频小事务与热键 Upsert，通过 `CommitParticipant` 将 `hot_log_lsn` 指针并入同一库级 `MetaStore` 原子提交，对外提供 `MemTable ∪ Cellar TableSnapshot` 联合视图，后台批量 Flush 为大 `.vortex` 下沉至 `brew-cellar` 后截断旧 Hot Log | 不独立裁决提交（严格服从 `MetaStore` 权威水位）；严禁依赖 `brew-metastore-local` 或 SQL/Catalog 层 |
+| `brew-vat`（热写层协同） | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-cellar` | 按库隔离的实时热写层（发酵槽）：管理顺序 Hot Log + 内存可见 MemTable 原地吸收高频小事务与热键 Upsert，通过 `CommitParticipant` 将每笔事务精确的 `(txn_id, vat_lsn_refs)` 引用并入同一库级 `MetaStore` 原子提交，对外提供 `MemTable ∪ Cellar TableSnapshot` 联合视图，后台批量 Flush 为大 `.vortex` 下沉至 `brew-cellar` 后按安全水位截断旧 Hot Log | 不独立裁决提交（严格服从 `MetaStore` 权威提交集合与水位）；严禁依赖 `brew-metastore-local` 或 SQL/Catalog 层 |
 | `brew-catalog`（SQL 目录协同） | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | SQL 命名空间（`CatalogSet`）、三级命名空间与会话搜索路径解析、稳定 `UUIDv7` 标识与对象依赖、预备语句绑定与路径遮蔽失效校验；通过 `CommitParticipant` 将 SQL DDL 目录变更并入 `brew-cellar` 的同一 `MetaStore` 原子提交 | 严禁绕过 `brew-cellar` 独立提交或依赖 `brew-metastore-local`；不持有物理数据文件所有权 |
 
-上述拆分构成对称的提交协同模型：**`brew-cellar` 脱离 SQL 即可独立完成单库多表 OCC 事务**，而上层的 **`brew-vat`**（提交热日志水位指针 `hot_log_lsn`）与 **`brew-catalog`**（提交 SQL DDL 与目录元数据变更）完全对称地实现 `brew-txn::CommitParticipant`，在同一个 `MetaStore::atomic_commit_batch` 中同生共死。
+上述拆分构成对称的提交协同模型：**`brew-cellar` 脱离 SQL 即可独立完成单库多表 OCC 事务**，而上层的 **`brew-vat`**（提交每笔事务精确的 Hot Log 帧引用 `(txn_id, vat_lsn_refs)`）与 **`brew-catalog`**（提交 SQL DDL 与目录元数据变更）完全对称地实现 `brew-txn::CommitParticipant`，在同一个 `MetaStore::atomic_commit_batch` 中同生共死。
 
 ### 1.2 三层解耦与交互架构图
 
@@ -40,7 +40,7 @@ BrewDB 原生库严格遵循**控制面（`MetaStore`）/ 纯开放表格式（`
 | - CatalogSet / 搜索路径 / 依赖表  |   | - 小事务 (<4 MiB) & 热键 Upsert      |
 | - Prepared 路径遮蔽与版本失效校验 |   | - 按库顺序 Hot Log + 可见 MemTable   |
 | - impl CommitParticipant (DDL)    |   | - 联合视图: MemTable ∪ CellarSnapshot|
-+-----------------+-----------------+   | - impl CommitParticipant(hot_log_lsn)|
++-----------------+-----------------+   | - CommitParticipant (vat_lsn_refs)   |
                   | 注册参与者           | - 后台 Flush (64 MiB / 2s) ===> Cellar
                   v                     +------------------+-------------------+
 +----------------------------------------------------------+-------------------+
@@ -182,8 +182,8 @@ pub trait MetaStoreBackend: Send + Sync {
 | 权威域 | `0x01` | `0x01 / "reg/db/" / <db_id:16B>` | `DbRegistryRecord`（库名、存储根位置、状态 `Active`/`Corrupted`/`Detached`、创建时间） | **Fail-Closed**：Engine 注册表损坏直接拒绝启动 |
 | 权威域 | `0x01` | `0x01 / "reg/user/" / <user_id:16B>` | `UserAuthRecord`（用户名、角色 `User`/`Admin`、SCRAM-SHA-256 盐与校验值、状态） | **Fail-Closed**：认证凭据损坏直接拒绝启动 |
 | 权威域 | `0x01` | `0x01 / "reg/token/" / <token_hash:32B>` | `ApiTokenRecord`（所属 `UserId`、SHA-256 哈希、过期与吊销状态） | **Fail-Closed**：Token 权威表损坏直接拒绝启动 |
-| 权威域 | `0x01` | `0x01 / "db/" / <db_id:16B> / "/head"` | `DbHeadRecord`（当前权威 `head_commit_ver: u64 BE`、`vat_committed_lsn: u64 BE`、`vat_flushed_lsn: u64 BE`、`safe_watermark: u64 BE`） | **Fail-Closed**：单库头损坏仅阻止打开该库，不影响其他健康库 |
-| 权威域 | `0x01` | `0x01 / "db/" / <db_id:16B> / "/commit/" / <commit_ver:u64 BE>` | `DbCommitRecord`（`txn_id`、本笔变更的 Catalog 对象元信息、受影响表的 Cellar 表元数据入口指针 `TableMetaRef`、以及可选的 `vat_hot_log_lsn: Option<u64>`；总计几十～几百字节，**零用户行载荷**） | **Fail-Closed**：单库提交链损坏或引用校验失败拒绝重开该库，隔离健康库 |
+| 权威域 | `0x01` | `0x01 / "db/" / <db_id:16B> / "/head"` | `DbHeadRecord`（当前权威 `head_commit_ver: u64 BE`、`vat_flushed_commit_ver: u64 BE`、`vat_flushed_lsn: u64 BE`、`safe_watermark: u64 BE`） | **Fail-Closed**：单库头损坏仅阻止打开该库，不影响其他健康库 |
+| 权威域 | `0x01` | `0x01 / "db/" / <db_id:16B> / "/commit/" / <commit_ver:u64 BE>` | `DbCommitRecord`（`txn_id`、本笔变更的 Catalog 对象元信息、受影响表的 Cellar 表元数据入口指针 `TableMetaRef`、以及可选的精确热日志帧引用 `vat_lsn_refs: Option<VatCommitRefs>`（记录本笔事务已提交的帧 LSN 列表/区间，绝非单一标量最大 LSN）；总计几十～几百字节，**零用户行载荷**） | **Fail-Closed**：单库提交链损坏或引用校验失败拒绝重开该库，隔离健康库 |
 | 权威域 | `0x01` | `0x01 / "db/" / <db_id:16B> / "/baseline/" / <object_id:16B>` | `ObjectBaselineRecord`（`object_kind: Table/Schema/Index/Dep`、生效版本 `effective_ver: u64`、最新生效 Cellar 表元数据入口或 Catalog 定义入口、墓碑标记） | **Fail-Closed**：保留水位之前长期未变更冷表与目录对象的权威基线 |
 | 派生缓存域 | `0x02` | `0x02 / "cache/db/" / <db_id:16B> / "/table_def/" / <table_id:16B> / "/" / <schema_ver:u64 BE>` | 序列化带版本 `TableDefinition` 加速缓存 | **可清空无损重建**：损坏或缺失时直接丢弃，按已提交 Cellar 表元数据重建 |
 | 派生缓存域 | `0x02` | `0x02 / "cache/db/" / <db_id:16B> / "/table_stats/" / <table_id:16B>` | 表/分区级粗粒度统计加速缓存（行数、文件数、可合并 NDV Sketch 摘要） | **可清空无损重建**：仅用于代价估算，绝不替代裁剪证据 |
@@ -195,7 +195,7 @@ pub trait MetaStoreBackend: Send + Sync {
 
 长期运行中，若仅按时间删除旧 `commit/<ver>` 记录，数周未更新的冷表（或长期不变的 Schema/索引定义）会失去历史入口。BrewDB 通过**基线归并 + 条件原子替换**彻底杜绝冷表误清：
 
-1. **计算安全回收水位**：由 `brew-cellar` 的 `CellarDbTxnManager` 结合 `active_snapshots`、在途后台维护任务及崩溃恢复点计算 `new_safe_watermark = min(min_active_read_ver, head_commit_ver)`（且严格单调不减，`new_safe_watermark > old_safe_watermark`）。
+1. **计算安全回收水位（含 Vat 未刷盘提交记录钉扎约束）**：由 `brew-cellar` 的 `CellarDbTxnManager` 结合 `active_snapshots`、在途后台维护任务、崩溃恢复点以及 `brew-vat` 的持久化下沉水位计算 `new_safe_watermark = min(min_active_read_ver, head_commit_ver, vat_flushed_commit_ver)`（且严格单调不减，`new_safe_watermark > old_safe_watermark`）。**关键钉扎不变量**：凡 `commit/<ver>` 所引用的 `vat_lsn_refs` 尚未完整下沉落盘至 `brew-cellar` 并推进 `vat_flushed_commit_ver` 与 `vat_flushed_lsn` 的提交记录，其 `ver` 严格高于 `new_safe_watermark`，**绝不允许被 MetaStore 水位裁剪提前删除**，确保崩溃恢复始终可完整取回权威的 `(txn_id, vat_lsn_refs)` 集合。
 2. **增量归并基线（纯内存计算）**：
    - 扫描 `0x01 / db/<db_id>/commit/<old_safe_watermark + 1> ..= <new_safe_watermark>` 区间；
    - 按对象稳定 `object_id: u128` 归并该窗口内每个对象的最后一次生效状态：
@@ -543,7 +543,7 @@ Data Compaction、Index Compaction、Metadata Compaction 与 TTL 维护**永远�
 
 ## 6. `brew-vat` 热写层与 `MetaStore` / `Cellar` 的协同协议
 
-本节界定 `brew-vat`（实时热写层）与控制面 `MetaStore` 及冷层 `Cellar` 之间的提交、可见性、Flush 与恢复闭环（`.vortex`/DV/SST 物理文件格式详见后续 `cellar.md`）。
+本节界定 `brew-vat`（实时热写层）与控制面 `MetaStore` 及冷层 `Cellar` 之间的提交、可见性、Flush 与恢复闭环（`.vortex`/DV/SST 与 `VatMemTable` 物理细节详见 [cellar.md](cellar.md)）。
 
 ### 6.1 大小事务自动路由边界
 
@@ -554,41 +554,54 @@ Data Compaction、Index Compaction、Metadata Compaction 与 TTL 维护**永远�
 
 ### 6.2 通过 `CommitParticipant` 接入同一库级原子提交
 
-`brew-vat` 为每笔命中热路径的事务注册 `VatCommitParticipant`，确保 `Hot Log` 绝不另起炉灶成为第二权威：
+`brew-vat` 为每笔命中热路径的事务注册 `VatCommitParticipant`，确保 `Hot Log` 绝不另起炉灶成为第二权威，同时防止并发交错写入下的回滚事务复活：
 
-1. **阶段 1（热日志顺序持久化）**：提交准备阶段，`brew-vat` 将本事务在该库全部热表增量（行数据、主键值或删除墓碑）打包为带 `crc32c` 的顺序 `HotLogRecord`，经 `brew-runtime::IoManager`（支持热日志独立组提交 `fdatasync`）持久化至按库隔离的 `<db_dir>/vat/hot.<seg>.log`，获得严格递增的 `txn_hot_lsn`。
-2. **阶段 2（并入 `MetaStore` 权威提交）**：在 `brew-cellar` 的提交定序临界区内，`VatCommitParticipant::build_meta_ops(target_ver)` 将 `vat_hot_log_lsn = Some(txn_hot_lsn)` 写入 `0x01 / db/<db_id>/commit/<target_ver>` 记录，并随同一次 `MetaStore::atomic_commit_batch` 原子推进 `0x01 / db/<db_id>/head` 中的 `vat_committed_lsn = max(prev, txn_hot_lsn)`。
-3. **阶段 3（联合读视图立即可见）**：`MetaStore` 落盘确认后，`VatCommitParticipant::on_committed(target_ver)` 将本事务暂存增量标记为 `commit_ver = target_ver` 发布进内存 `MemTable`。后续新读视图通过 **`MemTable(<= read_ver) ∪ Cellar TableSnapshot(read_ver)`** 联合扫描与点查立刻读到最新变更（按 `(CommitVersion, ConflictKey)` 新版覆盖旧版）。若事务在阶段 2 之前失败或冲突回滚，`on_aborted()` 直接丢弃内存暂存，已写入 `Hot Log` 的孤立记录不被任何 `MetaStore` 提交引用，恢复时自然丢弃。
+1. **阶段 1（热日志顺序持久化与活跃最小 LSN 登记）**：事务进入热写准备前先在 `brew-vat` 登记为活跃可提交热事务；`brew-vat` 将本事务在该库全部热表增量（行数据、主键值或删除墓碑）打包为带 `txn_id`、`lsn` 与 `crc32c` 的顺序 `HotLogRecord`，经 `brew-runtime::IoManager`（支持热日志独立组提交 `fdatasync`）持久化至按库隔离的 `<db_dir>/vat/hot.<seg>.log`，记录本事务占用的精确帧 LSN 列表/区间 `vat_lsn_refs`（并在活跃表登记本事务的最小 LSN `min_txn_lsn` 以保护后续 Flush 不得提前截断）。
+2. **阶段 2（并入 `MetaStore` 权威提交）**：在 `brew-cellar` 的提交定序临界区内，`VatCommitParticipant::build_meta_ops(target_ver)` 将本事务精确的 `(txn_id, vat_lsn_refs)` 写入 `0x01 / db/<db_id>/commit/<target_ver>` 记录（**绝不只写一个全局标量最大 LSN**），随同一次 `MetaStore::atomic_commit_batch` 原子持久化。
+3. **阶段 3（联合读视图立即可见）**：`MetaStore` 落盘确认后，`VatCommitParticipant::on_committed(target_ver)` 将本事务暂存增量标记为 `commit_ver = target_ver` 发布进内存 `MemTable` 并解除其“未提交活跃热事务”登记。后续新读视图通过 **`MemTable(<= read_ver) ∪ Cellar TableSnapshot(read_ver)`** 联合扫描与点查立刻读到最新变更（按 `(CommitVersion, ConflictKey)` 新版覆盖旧版）。若事务在阶段 2 之前失败或冲突回滚，`on_aborted()` 立即丢弃内存暂存并注销活跃登记；即便其已写入 `Hot Log` 的帧（如 LSN 10）夹在后续已提交事务（如 LSN 11）之前，因该 `(txn_id, LSN 10)` 未出现在任何已提交的 `MetaStore` 记录中，崩溃恢复时会被**精确过滤跳过**，绝不复活。
 
-### 6.3 唯一权威裁决与无脑裂崩溃恢复
+### 6.3 唯一权威裁决、精确帧过滤与按 `CommitVersion` 恢复
+
+在多事务并发写 `Hot Log` 的场景下，事务 A 可能先写 `LSN 10` 后回滚（或延迟提交），而事务 B 写入 `LSN 11` 并先于 A 在 `MetaStore` 提交。因此**严禁按单一标量区间 `(flushed_lsn .. max_lsn]` 盲目重放 Hot Log**，必须严格以 `MetaStore` 中持久化的逐笔 `(txn_id, vat_lsn_refs)` 为权威过滤集，并按 **`CommitVersion` 顺序**重放：
 
 ```text
-崩溃恢复严格单向顺序（MetaStore 为唯一权威裁决者，杜绝双日志脑裂）：
+崩溃恢复严格单向顺序（MetaStore 逐笔引用过滤 + CommitVersion 定序，彻底杜绝回滚事务复活）：
 
-  Step 1: MetaStore 恢复权威头 ──> 取得 (head_commit_ver, vat_committed_lsn, vat_flushed_lsn)
-  Step 2: Cellar 恢复冷层快照  ──> 按 head_commit_ver 校验所有已提交 .vortex / DV / SST 引用
-  Step 3: Vat 定界重放 Hot Log ──> 仅重放区间 (vat_flushed_lsn .. vat_committed_lsn] 重建 MemTable
-  Step 4: 截断未提交脏尾       ──> 丢弃并截断 Hot Log 中所有 lsn > vat_committed_lsn 的未提交帧
+  Step 1: MetaStore 恢复权威提交集 ──> 读取 head (head_commit_ver, vat_flushed_commit_ver, vat_flushed_lsn)
+                                       扫描所有 commit/<ver> (ver > vat_flushed_commit_ver) 构造权威表:
+                                       CommittedRefs = {(txn_id, lsn) -> CommitVersion}（按 CommitVersion 升序）
+  Step 2: Cellar 恢复冷层快照      ──> 按 head_commit_ver 校验所有已提交 .vortex / DV / SST 引用
+  Step 3: Vat 精确过滤并按序重放   ──> 从 vat_flushed_lsn 之后扫描 Hot Log:
+                                       - 若帧 (txn_id, lsn) ∈ CommittedRefs: 校验 CRC32C 并收集载荷
+                                       - 若帧不在 CommittedRefs (如已回滚 A 的 LSN 10/未提交/半写尾帧): 一律跳过丢弃
+                                       - 若 CommittedRefs 中任一已提交引用缺失或 CRC32C 损坏: Fail-Closed 拒绝开库
+                                       - 最终将全部已提交帧严格按 【CommitVersion 升序】应用重建 MemTable
+  Step 4: 清理未提交脏尾           ──> 截断超过最大已引用 LSN 的未提交尾段（历史段待后续 Flush 推进 vat_flushed_lsn 后删除）
 ```
 
-四类崩溃窗口的确定性结果：
-- **崩溃于 Hot Log 已同步、MetaStore 未落盘**：`vat_committed_lsn` 未推进，Step 4 直接丢弃脏尾，事务原子未生效；
-- **崩溃于 MetaStore 已落盘、内存 `MemTable` 未发布**：`vat_committed_lsn` 已包含该事务，Step 3 精确重放重建 `MemTable`，事务原子生效一次；
-- **崩溃于后台 Flush 写出 `.vortex` 但 MetaStore 未推进 `vat_flushed_lsn`**：未引用的 `.vortex` 私有文件被 GC 忽略，Step 3 继续从原 `vat_flushed_lsn` 重放 Hot Log，数据零丢失且不重复；
-- **崩溃于 MetaStore 已原子推进 Cellar 快照与 `vat_flushed_lsn`、旧 Hot Log 尚未删除**：Step 3 自动跳过 `<= vat_flushed_lsn` 的已下沉区间，后台清理随后删除旧 Hot Log 段，数据恰好可见一次。
+五类崩溃窗口的确定性结果：
+- **交错回滚与提交（A 写 LSN 10 后回滚，B 写 LSN 11 提交后立刻崩溃）**：`CommittedRefs` 仅含 `(B, LSN 11)`，Step 3 扫描时直接跳过未引用的 `(A, LSN 10)`，仅恢复 B，**绝不复活已回滚的 A**；
+- **LSN 顺序与 `CommitVersion` 顺序不一致（A 先写 LSN 10 但晚于 B 的 LSN 11 提交）**：Step 3 严格按 `MetaStore` 赋予的 **`CommitVersion` 升序**（先 B 后 A）应用至 `MemTable`，与崩溃前提交定序 100% 一致；
+- **崩溃于 Hot Log 已同步、MetaStore 未落盘**：该事务不在 `CommittedRefs` 中，Step 3/4 直接跳过并截断脏尾，事务原子未生效；
+- **崩溃于 MetaStore 已落盘、内存 `MemTable` 未发布**：该事务的 `(txn_id, vat_lsn_refs)` 已在 `CommittedRefs` 中，Step 3 精确校验重放重建 `MemTable`，事务原子生效一次；
+- **崩溃于后台 Flush 写出 `.vortex` 前后**：`MetaStore` 未推进 `vat_flushed_commit_ver` 前，未引用 `.vortex` 被 GC 忽略且 Step 3 继续重放未下沉提交；`MetaStore` 已原子推进 `vat_flushed_commit_ver` 后，Step 1 自动排除 `<= vat_flushed_commit_ver` 的已下沉提交，旧 `Hot Log` 段待 `vat_flushed_lsn` 越过后由后台删除，数据零丢失且零重复。
 
-### 6.4 后台定量/定时批量 Flush 与旧 Hot Log 截断
+### 6.4 后台定量/定时批量 Flush、`vat_flushed_lsn` 屏障与旧 Hot Log 截断
 
 当某库的 `MemTable` 满足以下任一条件时，由 `brew-runtime` 调度后台 `VatFlushTask`：
 - 内存累计字节达到 **`vat_flush_bytes`**（默认 **`64 MiB`**，推荐范围 `32–64 MiB`）；
 - 最早未刷出已提交记录驻留时间超过 **`vat_flush_interval_ms`**（默认 **`2000 ms`**，推荐范围 `1000–5000 ms`）；
 - `MemoryManager` 触达 `75% SoftLimit` 主动触发写缓冲回收回调。
 
-Flush 执行流程：
-1. 原子冻结当前活跃 `MemTable` 为不可变 `FrozenMemTable`（记录截止水位 `target_flush_lsn`），前台新写入立刻切入新 `ActiveMemTable` 零停顿；
-2. 在内存中对 `FrozenMemTable` 按表归并同一热键的多次覆盖更新（消除短窗口写放大），调用 `brew-cellar` 写出高质量大 `.vortex` 数据文件、对应 DV 与主键 SST 增量；
-3. 通过单一 `MetaStore::atomic_commit_batch` 原子发布受影响表的新 Cellar 表元数据入口，并将 `head.vat_flushed_lsn` 推进至 `target_flush_lsn`（普通 Flush 不改变表 `schema_version`，绝不干扰用户 DDL/DML）；
-4. 等待所有 `read_ver < flush_commit_ver` 的旧读视图退出后释放 `FrozenMemTable` 内存，并物理删除/截断所有最大 LSN `<= vat_flushed_lsn` 的旧 `hot.<seg>.log` 段文件。
+Flush 执行流程与两项安全屏障：
+1. **原子冻结与双水位计算**：原子冻结当前活跃已提交 `MemTable` 为不可变 `FrozenMemTable`（记录本次下沉覆盖的最大连续已提交版本 `target_flush_commit_ver` 与覆盖的最大已刷盘 LSN `flushed_max_lsn`），前台新写入立刻切入新 `ActiveMemTable` 零停顿；
+2. **热键归并与冷层写出**：在内存中对 `FrozenMemTable` 按表归并同一热键的多次覆盖更新（消除短窗口写放大），调用 `brew-cellar` 写出高质量大 `.vortex` 数据文件、对应 DV 与主键 SST 增量；
+3. **计算安全截断屏障 `next_vat_flushed_lsn`（严禁跨越活跃可提交事务）**：
+   - 在提交 Flush 前，查询当前库中所有**仍在途且仍可能提交的活跃热事务**占用的最小 Hot Log LSN（`min_active_committable_lsn`）以及所有已提交但未包含在本轮冻结中的最小 LSN（`min_unflushed_committed_lsn`）；
+   - 计算 **`next_vat_flushed_lsn = min(flushed_max_lsn, min_active_committable_lsn - 1, min_unflushed_committed_lsn - 1)`**（仅单调前进，无在途或未刷盘阻塞时取 `flushed_max_lsn`）；
+   - **屏障语义**：例如事务 A 已写 `LSN 10` 且仍处于活跃可提交态，而事务 B 写入 `LSN 11` 并提交触发 Flush 时，B 的数据安全下沉至 Cellar 并推进 `vat_flushed_commit_ver`，但 **`head.vat_flushed_lsn` 严格保持 `< 10`**，绝不提前截断包含 LSN 10 的热日志段，直至 A 回滚或提交并完成下沉。
+4. **原子发布与 MetaStore 钉扎解除**：通过单一 `MetaStore::atomic_commit_batch` 原子发布受影响表的新 Cellar 表元数据入口，推进 `head.vat_flushed_commit_ver = target_flush_commit_ver` 与 `head.vat_flushed_lsn = max(old, next_vat_flushed_lsn)`（普通 Flush 不改变表 `schema_version`，绝不干扰用户 DDL/DML）。此后 `MetaStore` 安全水位裁剪方可解钉并按 `safe_watermark <= vat_flushed_commit_ver` 清理已下沉的旧 `commit/<ver>` 记录；
+5. **旧快照排空与物理截断**：等待所有 `read_ver < flush_commit_ver` 的旧读视图退出后释放 `FrozenMemTable` 内存，并仅物理删除/截断最大 LSN **`<= head.vat_flushed_lsn`** 的旧 `hot.<seg>.log` 段文件。
 
 ## 7. `brew-catalog` 命名空间、依赖与 DDL 原子发布
 
@@ -655,7 +668,7 @@ Session 维护有序的 `search_path: Vec<(DatabaseName, SchemaName)>`（初始�
 
 ### 8.2 模块级验收与故障注入清单
 
-以下 9 项可执行单元测试、并发压测与故障注入验收直接落地在 `brew-metastore`、`brew-metastore-local`、`brew-txn`、`brew-cellar`、`brew-vat` 与 `brew-catalog` 各自测试套件中：
+以下 11 项可执行单元测试、并发压测与故障注入验收直接落地在 `brew-metastore`、`brew-metastore-local`、`brew-txn`、`brew-cellar`、`brew-vat` 与 `brew-catalog` 各自测试套件中：
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
@@ -665,6 +678,8 @@ Session 维护有序的 `search_path: Vec<(DatabaseName, SchemaName)>`（初始�
 | 4 | **安全水位推进与冷表基线保留** | 保持长事务快照 `S1` 固定在版本 `V1`，持续对热表 A 提交 500 次更新，同时保持冷表 B 与其索引定义全程未变更；在 `S1` 释放前后分别触发水位裁剪与 Cellar GC | `S1` 未释放前不裁剪 `V1` 所需历史且不删物理文件；`S1` 释放并推进水位后，旧 `commit/<ver>` 被批量清理，冷表 B 的 `baseline/<table_b>` 完好保留，重开库并清空派生缓存后表 A/B 均精确可读，且 GC 严格遵循先逻辑后物理顺序 |
 | 5 | **OCC 核心冲突矩阵（同行不同列、并发 Upsert、无主键搬迁零冲突）** | ① 事务 T1 与 T2 基于同快照分别更新同一行的列 `c1` 与 `c2`；② T1 与 T2 并发对不存在的新主键 `k` 执行 `UPSERT`；③ 无主键表插入 2 条完全相同的行，在后台 Data Compaction 搬迁期间并发删除其中 1 条并提交 | ① T1 占位后 T2 立即 Fail-Fast 返回 `ErrorKind::WriteConflict`；② 并发 `UPSERT` 至多 1 笔成功，败者报 `WriteConflict` 绝不静默改写；③ 搬迁期间用户删除零冲突，最终表内精确剩余 1 条行，无复活或误删 |
 | 6 | **超大写集保守升粗（`> 100_000` 键）内存保护与冲突零漏报** | 将 `occ_coarse_escalation_threshold` 设为默认 `100_000`（单测可配缩比值 + 全量 120,000 键压测），让大事务更新 120,000 行，观测 `active_intents` 内存释放与 `coarse_writers` 登记；同时并发发起针对重叠分区/表与非重叠表的读写事务 | 超阈值后细粒度键集立即释放、总 OCC 内存有界不膨胀；与升粗范围重叠的并发写全部确定性触发 `WriteConflict`（零漏冲突），无关表并发写不受阻塞 |
-| 7 | **`Vat` Hot Log + `MetaStore` 权威 LSN 无脑裂崩溃恢复** | 对热路径小事务依次注入 4 类崩溃并重启恢复：① `Hot Log` 已 `fdatasync` 但 `MetaStore` 未提交；② `MetaStore` 已落盘 `vat_committed_lsn` 但内存 `MemTable` 未发布；③ 后台 `Vat` Flush 已写出 `.vortex` 但 `MetaStore` 未推进 `vat_flushed_lsn`；④ `MetaStore` 已推进 `vat_flushed_lsn` 但旧 `Hot Log` 尚未截断 | ① 脏尾日志被截断丢弃，未提交事务不可见；② 重放 `(flushed_lsn .. committed_lsn]` 完整恢复可见；③④ 既不丢行也不重复计行，联合视图 `MemTable ∪ Cellar` 与冷层单查结果完全一致 |
+| 7 | **`Vat` Hot Log + `MetaStore` 精确引用无脑裂崩溃恢复** | 对热路径小事务依次注入 4 类崩溃并重启恢复：① `Hot Log` 已 `fdatasync` 但 `MetaStore` 未提交；② `MetaStore` 已落盘 `(txn_id, vat_lsn_refs)` 但内存 `MemTable` 未发布；③ 后台 `Vat` Flush 已写出 `.vortex` 但 `MetaStore` 未推进 `vat_flushed_commit_ver`/`vat_flushed_lsn`；④ `MetaStore` 已推进但旧 `Hot Log` 尚未截断 | ① 未引用脏尾被跳过并截断，未提交事务不可见；② 按 `MetaStore` 权威 `(txn_id, vat_lsn_refs)` 过滤并按 `CommitVersion` 重放完整恢复可见；③④ 既不丢行也不重复计行，联合视图 `MemTable ∪ Cellar` 与冷层单查结果完全一致 |
 | 8 | **`CommitOutcomeUnknown` 冻结单库与健康库隔离** | 挂载两个独立原生库 `db_a` 与 `db_b`；在 `db_a` 提交的 `MetaStore` `fdatasync` 点注入模拟硬件 I/O 错误（分别覆盖底层实际已落盘与实际未落盘两种物理结果） | 返回 `ErrorKind::CommitOutcomeUnknown`、绝不自动重试、保留全部 WAL/Checkpoint 材料；`db_a` 立即冻结一切新事务与写入（`FrozenOutcomeUnknown`），而 `db_b` 的读写与提交全程不受影响；模拟修复后重开校验，`db_a` 中该笔事务精确呈现“完整生效一次”或“完全未生效” |
 | 9 | **`brew-catalog` 歧义检测、重建新 `UUIDv7` 与预备语句路径遮蔽失效** | ① 构造名称 `x` 同时命中已挂载库名与 Schema 名，仅在一侧建表 `orders` 后解析 `x.orders`；② 同一事务内 `DROP TABLE t` 后重建同名 `t` 并提交/回滚，检查 `TableId` 与旧索引/视图依赖；③ Session 预备 `SELECT * FROM t` 后依次执行：新建同名 `TEMP TABLE t`、变更 `search_path` 并在前序 Schema 新建同名 `t` | ① `x.orders` 确定性报 `ErrorKind::Binding` 歧义，三段名精确命中；② 回滚保留原 `TableId` 与依赖，提交后新表获全新 `UUIDv7` 且旧依赖绝不凭名转移；③ 三种遮蔽/路径变化均触发 `ResolutionFingerprint` 失效并重新绑定命中正确目标 |
+| 10 | **并发交错回滚/提交崩溃过滤与 `CommitVersion` 乱序重放** | ① 事务 A 写 Hot Log `LSN 10` 后主动回滚，事务 B 写 Hot Log `LSN 11` 并在 `MetaStore` 提交后立即注入崩溃重启；② 事务 C 先写 `LSN 20`、事务 D 后写 `LSN 21` 但 D 先于 C 提交（`CommitVersion(D) < CommitVersion(C)`）并修改同一热键，提交后立即注入崩溃重启 | ① 重启后**仅恢复 B，绝不复活已回滚的 A（LSN 10）**；② 重启后严格按 `CommitVersion` 升序（先 D 后 C）应用热日志，最终键值为 C 覆盖 D，绝不按 LSN 顺序错误倒置 |
+| 11 | **在途活跃事务阻塞 `vat_flushed_lsn` 推进与 `MetaStore` 提交记录钉扎** | 事务 A 写入 Hot Log `LSN 10` 并保持活跃可提交态；事务 B 写入 `LSN 11`、提交并触发后台 `Vat` Flush 与 `MetaStore` 水位裁剪；核验水位与提交记录状态后，让事务 A 完成提交并立即注入崩溃重启 | Flush 与水位裁剪后，`head.vat_flushed_lsn` 严格保持 `< 10`（未提前截断含 LSN 10 的热日志段），且所有恢复所需的未下沉 `MetaStore` `commit/<ver>` 记录均被钉扎保留未被提前裁剪；A 提交后崩溃重启，A 与 B 按精确 `CommitVersion` 顺序完整恢复、零丢失零重复 |

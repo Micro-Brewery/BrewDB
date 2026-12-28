@@ -19,7 +19,7 @@
 | 2 | [runtime.md](runtime.md) | 已定稿 | Runtime、内存管理、块缓存、FileSystem 与 I/O 引擎 |
 | 3 | [vector-engine.md](vector-engine.md) | 已定稿 | `brew-vector` 内存模型、压缩态执行内核与函数分派 |
 | 4 | [metastore-txn.md](metastore-txn.md) | 已定稿 | MetaStore 抽象框架与本地持久化实现、事务协议、OCC、Vat 热写协同与 Catalog |
-| 5 | `cellar.md` | 待设计 | Cellar Format V1、自研 Vortex 读写、Compaction/TTL/GC 与 `brew-vat` 热写层 Flush 协同 |
+| 5 | [cellar.md](cellar.md) | 已定稿 | Cellar Format V1、自研 Vortex 读写、Compaction/TTL/GC 与 `brew-vat` 热写层 Flush 协同 |
 | 6 | `query-engine.md` | 待设计 | 优化器、统计与基数估计、重算子并行与 Spill、外部格式接入 |
 | 7 | `server.md` | 待设计 | 服务层、BrewTap V1 / PG Wire、认证与 `system` 可观测性 |
 
