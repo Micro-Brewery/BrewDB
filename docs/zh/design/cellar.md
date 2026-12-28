@@ -88,6 +88,8 @@
                 │   └── meta.<file_id>.json     # 不可变版本化根 Table Metadata (JSON)
                 ├── manifest/
                 │   └── <file_id>.amt           # 不可变紧凑二进制 AMT Data Manifest / Index 清单 (+ CRC32C)
+                ├── dictionary/
+                │   └── <file_id>.dict          # 不可变表列字典值块与索引
                 ├── data/
                 │   └── <file_id>.vortex        # 不可变列式数据文件 (FileId = UUIDv7)
                 ├── dv/
@@ -109,7 +111,7 @@
 ### 2.1 物理分块布局与原生同步统计生成
 
 1. **两级跨列对齐物理粒度**：
-   - **Row Group（行组）**：默认 **`vortex_row_group_rows = 122,880` 行**（精确等于 `15 × 8192`，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`）。字典训练、FSST 符号表训练、跨列共享编码与级联决策均以 Row Group 为粒度执行，保证字典与符号表有充分统计样本同时单组编码内存可控；
+   - **Row Group（行组）**：默认 **`vortex_row_group_rows = 122,880` 行**（精确等于 `15 × 8192`，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`）。局部字典训练、FSST 符号表训练、跨列共享编码与级联决策均以 Row Group 为粒度执行，保证字典与符号表有充分统计样本同时单组编码内存可控；
    - **Part（分片）**：每个 Row Group 内各列严格按 **`vortex_part_rows = 8,192` 行/Part** 跨列对齐切分，文件末尾允许不足 `8,192` 行的尾段；超宽字符串/嵌套列允许在 Part 内进一步按字节上限（如 `1 MiB`）拆分子页以适配 `BufferManager` 缓存粒度；
    - **4 KiB 块边界友好**：每个列块、统计区与 Footer 尽量按 4 KiB 对齐落盘，最大限度消除 `O_DIRECT` 读放大。
 
@@ -276,6 +278,7 @@ pub struct CodecTallyEntry {
 | `Strided` | 等差单步 `steps` 连续递增 | `Form::Sequence`（非连续步数按需解为 `BitPacked` 或 `Flat`） | 零数组分配，O(1) 表达区间 |
 | `BitPacked`（FastLanes FOR+BitPack） | `bit_width < 64` 且下游支持打包穿透（比较/过滤/聚合/Tier-1 `Fused`） | `Form::BitPacked`（`bit_width == 64` 直出 `Form::Flat`） | Cellar 托管块直接借用 `Buffer::Pinned(RawBufferPin)` 零拷贝 |
 | `Dict` / `SHARED_DICT` | 字典基数未超阈值 | `Form::Dictionary`（共享/跨 Part 稳定字典置 `is_stable = true`） | 字典值页以 `Arc<Vector>` 跨 Part 共享；码数组零拷贝借用或单次解包 |
+| `brew.global_dict` | 由 Cellar 按快照解析第 3.4 节的字典引用 | `Form::Dictionary` 共享已解析的值向量 | 保留全局码，跨批次运算先验证字典身份和比较语义。完整值向量超出预算时，只解码选中行所需的值块 |
 | `Fsst` / `SHARED_TABLE` | 下游存在等值/`LIKE` 谓词或需保持压缩态延迟解压 | `Form::Fsst`（透传符号表 + 压缩码流，直接支持等值与 `Sequence` 自动机 `LIKE`） | 符号表 `Arc<FsstSymbolTable>` 跨 Part 共享，压缩码流零拷贝 `Pinned` |
 | `Plain` / `VarBinView` | 恒成立 | `Form::StringView`（16B `StringView` + 单 arena） | Cellar 托管块 arena 直接零拷贝借用 `Buffer::Pinned(RawBufferPin)`；外部裸文件走 `Owned` |
 | `Struct` / `List` | 恒成立 | `Form::Struct` / `Form::List` | 子列独立按本表规则递归映射，未访问子字段零读取 |
@@ -317,6 +320,7 @@ pub struct CellarTableMetadata {
     pub next_file_seq: FileSeq,                  // 严格单调递增表内 FileSeq 分配器
     pub data_manifest_root: Option<FileId>,      // 指向 AMT Data Manifest 根节点的 FileId
     pub index_section_root: Option<FileId>,      // 指向 Index Section 根清单的 FileId
+    pub dictionary_section_root: Option<FileId>, // Dictionary Section 清单，旧表缺省为 None
     pub table_stats_summary: TableStatsSummary,  // 行数、文件数、字节数与可合并 HLL 摘要指针
 }
 
@@ -361,6 +365,7 @@ pub struct TtlSpec {
   "next_file_seq": 9412,
   "data_manifest_root": "0194b7c0-7f99-7e12-8a11-0099aabbccdd",
   "index_section_root": "0194b7c0-7f9a-7e13-8a12-112233445566",
+  "dictionary_section_root": null,
   "table_stats_summary": { "live_rows": 148209112, "data_files": 1240, "total_bytes": 19482716420 }
 }
 ```
@@ -373,6 +378,7 @@ Cellar Format V1 通过细粒度 Feature Flags 将格式演进与普通 DML 彻�
 | --- | --- | --- | --- |
 | `vortex_core_v1` | 必读 + 必写 | 官方 Vortex 标准编码与布局读/写能力 | 缺失则无法读取基础数据文件，直接拒绝读写 |
 | `vortex_brew_ext_v1` | 必读 + 必写（按表启用） | `brew-vortex` 扩展编码（`Strided`/`Front`/`Lz`/`SHARED_DICT`/`SHARED_TABLE`）；纯标准互操作表不声明此项 | 不支持的 Reader 无法解码扩展列，直接拒绝读写 |
+| `global_dictionary_v1` | 必读 + 必写（按表显式启用） | 允许 `brew.global_dict` 页用表列级字典解码，另需 `vortex_brew_ext_v1` | 缺少能力时拒绝读写。纯标准写出模式禁用此编码 |
 | `delete_vector_roaring_v1` | 必读 + 必写 | RoaringBitmap 内联与共享包 Delete Vector 行可见性解释 | 缺失无法保证删除行屏蔽正确性，直接拒绝读写 |
 | `primary_key_lsm_v1` | 必写（仅写/维护必需，纯冷扫可仅读数据与 DV） | 4 KiB 对齐主键 LSM-SST 维护、唯一性约束校验与原子定位更新 | 缺失时允许只读扫描（仍须满足必读项），严禁修改与后台维护 |
 | `explicit_ttl_v1` | 必写 | 显式时间列 TTL 判定与分批原子过期清理协议 | 缺失时允许只读扫描，禁止修改与后台维护 |
@@ -433,6 +439,21 @@ pub struct DataFileEntry {
     pub dv_ref: DvRef,                      // 无 / 内联 Roaring (<= 4 KiB) / 外部共享 DV 块引用
 }
 ```
+
+### 3.4 表列级全局字典（Global Dictionary）
+
+沿用 BrewDB `main` 的 Cask 语义（`63db6a1a`，`crates/brew-storage-cask/src/{prepare,writer,reader}.rs`）。同一张表的同一 `VARCHAR` 或 `BLOB` 列可跨文件复用稳定整数码。`SHARED_DICT` 解决同一行组内多列的值复用。两者作用域独立，每个列页只选择一种编码。
+
+**构建与降级。** 前台写入和 Vat Flush 可直接生成局部编码文件，无需等待全表分配码值。Data Compaction（含手动 Rewrite）按 Row Group 并行构建局部字典，再按列把不同值合入全局字典。哈希命中后逐字节核等，已有值沿用原码，新值追加分配 `u32` 码，NULL 由有效位表达。每组只构建一次局部码到全局码的映射，再批量改写输出码流。
+
+- 参考 `main` 的起始参数，单组至少 4,096 行时，首组不同值数超过行数的 90% 就放弃该列的全局编码。后续组以新增值数计算同一比例，超限后停止扩展。表内字典构建合计以 512 MiB 为起始上限，同时受 Runtime 预算约束，内存紧张时优先降级最近增长最快的列。这些参数供基准校准，不写入格式。
+- 降级或码空间不足时，后续页使用局部字典或普通编码。已发布页继续引用原字典。覆盖范围以各页的编码和引用为准，禁止从字典大小推断全表可见行的 `COUNT(DISTINCT)`，也不能因字典未命中而跳过未覆盖的行。
+
+**快照与物理引用。** `dictionary_section_root` 指向不可变的 `.amt` 清单。清单按 `ColumnId` 和字典首个对象的 `FileId` 标识一代字典，记录各版本的累计值数、码范围及对应的 `.dict` 对象。每个对象保存分块的值字节、偏移索引和块校验和。页头记录字典代、所需版本和列标识，页内仅存码流及有效位。Cellar 按当前表快照解析引用，把解码所需的值交给 `brew-vortex`。独立读取这类页需要表版本入口与相应字典文件。裸文件导出时将全局码还原为文件内可解码的列。引用缺失、码越界或校验失败均报错。
+
+同一代只追加，旧码含义固定。重新编号须创建新一代。维护事务校验基准字典版本和输入文件，原子发布字典清单、数据文件和关联的 DV、索引变更。若并发扩展已改变基准，放弃失效的码映射并重新构建。只要仍有受保护快照或可达文件引用旧字典，就按第 7.4 节保留相关对象。
+
+**联合读取。** 依照 Vat 与 Cellar 的读视图排除失效副本。按码分组或连接前，执行层按 [Vector Engine 第 4.2 节](vector-engine.md) 检查码值映射。混有 Vat 原值、局部码或其他代时，先统一映射或对相关值解码。
 
 ## 4. Delete Vector（RoaringBitmap）物理格式与共享对象重打包
 
@@ -668,7 +689,7 @@ Cellar 将物理维护解耦为职责清晰、互不阻塞的**三类独立 Comp
 
 物理文件回收作为普通 `brew-runtime` 后台定时/事件驱动任务执行（不构建 `brew-pipeline`），遵循严苛的**四重安全门禁**：
 
-1. **先逻辑退出**：目标物理文件（旧 `.vortex`、旧 `.sst`、旧共享 `.dv`、旧 `.amt`、旧 `meta.<file_id>.json`）必须已从当前表元数据、所有 `MetaStore` 权威提交窗口与冷表 `baseline/<table_id>` 中彻底退出（即 `safe_watermark` 已严格越过其退役版本）；
+1. **先逻辑退出**：目标物理文件（旧 `.vortex`、旧 `.sst`、旧共享 `.dv`、旧 `.dict`、旧 `.amt`、旧 `meta.<file_id>.json`）必须已从当前表元数据、所有 `MetaStore` 权威提交窗口与冷表 `baseline/<table_id>` 中彻底退出（即 `safe_watermark` 已严格越过其退役版本）；
 2. **无活跃快照与在用引用**：确认不存在任何持有该版本 `ReadView` 的活跃事务、未结束扫描或 `BufferManager` 中 `pin_count > 0` 的固定块；
 3. **无在途 I/O 与恢复依赖**：确认 `inflight_io == 0` 且该文件不再被任何崩溃恢复点（含 `MetaStore` Checkpoint/WAL 或 `Vat` 未刷盘重放区）引用；
 4. **严禁目录枚举或时间推断**：绝不凭目录列表或文件修改时间猜测文件是否“孤立未提交”；回滚事务与异常崩溃遗留的未提交私有文件，一律由事务中止记录或启动恢复对比已提交权威集合后显式登记进安全 GC 待删队列再 unlink。
@@ -857,3 +878,4 @@ pub struct VatTableReadView {
 | 10 | **`brew-vat` 热键 50 次连续 Upsert 合并成 1 行 Flush 与中途崩溃零丢失零重复恢复** | ① 对同一主键连续提交 50 笔 `< 4 MiB` 小事务 `UPSERT`，触发 Flush 后检查冷层 `.vortex` 产出物理行数与 DV；② 分别在 Flush 写完 `.vortex` 但 `MetaStore` 未推进 `vat_flushed_commit_ver`/`vat_flushed_lsn`、以及 `MetaStore` 已推进但旧 `hot.<seg>.log` 尚未截断、以及脏尾未提交帧 3 个点注入崩溃并重启恢复 | 50 次热键更新在冷层精确合并为 **1 行** `.vortex` 产出（零碎片风暴）；全部 3 类崩溃恢复后数据 100% 零丢失、零重复，未提交脏尾跳过并截断，联合读视图与冷层单查结果完全一致 |
 | 11 | **`brew-vat` 并发交错回滚/提交崩溃过滤与 `CommitVersion` 乱序重放** | ① 事务 A 写入 Hot Log `LSN 10` 后回滚，事务 B 写入 Hot Log `LSN 11` 并在 `MetaStore` 提交后立即注入崩溃重启。② 事务 C 写键 `kc`（`LSN 20`），事务 D 随后写另一键 `kd`（`LSN 21`）。让 D 先提交、C 后提交，在两者均未 Flush 到 Cellar 时注入崩溃并重启 | ① 重启恢复**严格仅恢复 B，绝不复活已回滚的 A（LSN 10）**。② 检查恢复时的应用顺序，确认先 D 后 C，各应用一次。核对 `kd` 和 `kc` 的值与原写入一致，各自的 `CommitVersion` 与崩溃前的提交记录一致 |
 | 12 | **在途活跃事务阻塞 `vat_flushed_lsn` 推进与 `MetaStore` 提交记录钉扎验收** | 事务 A 写入 Hot Log `LSN 10` 并保持活跃可提交态；事务 B 写入 `LSN 11`、提交并触发后台 `Vat` Flush 与 `MetaStore` 水位裁剪；核验水位与提交记录留存后，提交事务 A 并立即注入崩溃重启 | Flush 与水位裁剪后，`vat_flushed_lsn` 严格保持 `< 10`（不提前截断含 LSN 10 的热日志段），且所有恢复所需的未下沉 `MetaStore` `commit/<ver>` 记录均被钉扎保留未被提前裁剪；A 提交后崩溃重启，A 与 B 按精确 `CommitVersion` 顺序完整恢复、零丢失零重复 |
+| 13 | **全局字典与混合覆盖** | 跨文件重复值、不同字典同码异值、同值异码、NULL、字典降级、Vat 更正与 DV 删除混读。交错执行两轮字典扩展，保留旧快照，再注入字典块缺失 | 与全量解码的过滤、分组、DISTINCT 和等值连接一致。并发扩展不复用冲突码，旧快照可读，缺少必需块时报错。比较构建内存、文件总大小和查询耗时 |

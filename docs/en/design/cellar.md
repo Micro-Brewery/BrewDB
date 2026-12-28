@@ -88,6 +88,8 @@ The standalone engine's physical directory layout under `<data_dir>/` (100% path
                 │   └── meta.<file_id>.json     # Immutable versioned root Table Metadata (JSON)
                 ├── manifest/
                 │   └── <file_id>.amt           # Immutable compact binary AMT Data Manifest / Index list (+ CRC32C)
+                ├── dictionary/
+                │   └── <file_id>.dict          # Immutable column dictionary blocks and index
                 ├── data/
                 │   └── <file_id>.vortex        # Immutable columnar data file (FileId = UUIDv7)
                 ├── dv/
@@ -109,7 +111,7 @@ The standalone engine's physical directory layout under `<data_dir>/` (100% path
 ### 2.1 Physical Chunking Layout and Native Inline Statistics Generation
 
 1. **Two-level cross-column aligned physical granularity:**
-   - **Row Group:** Defaults to **`vortex_row_group_rows = 122,880` rows** (exact `15 × 8192`, aligned to `brew-vector`'s `VECTOR_SIZE = 8192`). Dictionary construction, FSST symbol table training, multi-column shared strategies, and cascading decisions operate per Row Group so statistics are rich while writer memory stays bounded;
+   - **Row Group:** Defaults to **`vortex_row_group_rows = 122,880` rows** (exact `15 × 8192`, aligned to `brew-vector`'s `VECTOR_SIZE = 8192`). Local dictionary construction, FSST symbol table training, multi-column shared strategies, and cascading decisions operate per Row Group so statistics are rich while writer memory stays bounded;
    - **Part:** Within each Row Group, every column is partitioned into cross-column aligned **`vortex_part_rows = 8,192`-row Parts**, allowing a shorter trailing Part at file end; very wide string or nested columns may sub-page within a Part (e.g., at `1 MiB` byte caps) to fit `BufferManager` block granularity;
    - **4 KiB block friendliness:** Column blocks, stats sections, and footers align to 4 KiB boundaries wherever practical to minimize `O_DIRECT` read amplification.
 
@@ -276,6 +278,7 @@ Respecting the encoding ownership boundary in Section 4.2 of [vector-engine.md](
 | `Strided` | Contiguous single-step arithmetic progression | `Form::Sequence` (non-unit steps unpack to `BitPacked` or `Flat`) | Zero array allocation, O(1) interval representation |
 | `BitPacked` (FastLanes FOR+BitPack) | `bit_width < 64` and downstream benefits from packed execution (filter/agg/Tier-1 `Fused`) | `Form::BitPacked` (`bit_width == 64` emits `Form::Flat` directly) | Cellar-managed blocks borrow `Buffer::Pinned(RawBufferPin)` zero-copy |
 | `Dict` / `SHARED_DICT` | Cardinality within dictionary threshold | `Form::Dictionary` (`is_stable = true` for shared/stable dictionaries) | Dictionary values shared across Parts via `Arc<Vector>`; codes zero-copy or unpacked |
+| `brew.global_dict` | Cellar resolves the dictionary reference in the snapshot (§3.4) | `Form::Dictionary` shares the resolved values vector | Keep global codes and check dictionary identity and comparison semantics across batches. If the full values vector exceeds the budget, decode only blocks needed by selected rows |
 | `Fsst` / `SHARED_TABLE` | Downstream equality/`LIKE` predicate or deferred decompression | `Form::Fsst` (exposes symbol table + compressed stream for equality and `Sequence` automaton `LIKE`) | Symbol table shared via `Arc<FsstSymbolTable>`, code bytes zero-copy `Pinned` |
 | `Plain` / `VarBinView` | Always | `Form::StringView` (16B `StringView` + single arena) | Cellar-managed arena borrows `Buffer::Pinned(RawBufferPin)` zero-copy; external raw files use `Owned` |
 | `Struct` / `List` | Always | `Form::Struct` / `Form::List` | Child columns map recursively per this table; unprojected fields perform zero I/O |
@@ -317,6 +320,7 @@ pub struct CellarTableMetadata {
     pub next_file_seq: FileSeq,                  // Strictly monotonic per-table FileSeq allocator
     pub data_manifest_root: Option<FileId>,      // Root FileId of the AMT Data Manifest tree
     pub index_section_root: Option<FileId>,      // Root FileId of the Index Section manifest
+    pub dictionary_section_root: Option<FileId>, // Dictionary Section manifest, absent on older tables
     pub table_stats_summary: TableStatsSummary,  // Live rows, file count, byte size, HLL summary ref
 }
 
@@ -362,6 +366,7 @@ Illustrative versioned JSON root metadata document:
   "next_file_seq": 9412,
   "data_manifest_root": "0194b7c0-7f99-7e12-8a11-0099aabbccdd",
   "index_section_root": "0194b7c0-7f9a-7e13-8a12-112233445566",
+  "dictionary_section_root": null,
   "table_stats_summary": { "live_rows": 148209112, "data_files": 1240, "total_bytes": 19482716420 }
 }
 ```
@@ -374,6 +379,7 @@ Cellar Format V1 decouples format capability evolution from routine commits via 
 | --- | --- | --- | --- |
 | `vortex_core_v1` | Required Read + Write | Official Vortex standard codec and layout read/write support | Missing capability cannot decode base data files; reject read & write |
 | `vortex_brew_ext_v1` | Required Read + Write (per-table opt-in) | `brew-vortex` extension codecs (`Strided`/`Front`/`Lz`/`SHARED_DICT`/`SHARED_TABLE`); omitted by strict-standard tables | Unsupported readers cannot decode extension columns; reject read & write |
+| `global_dictionary_v1` | Required read + write on explicit table opt-in | Allows `brew.global_dict` pages to reference a table-column dictionary. Also requires `vortex_brew_ext_v1` | Reject reads and writes without support. Strict standard output excludes this encoding |
 | `delete_vector_roaring_v1` | Required Read + Write | RoaringBitmap inline and shared-pack Delete Vector visibility semantics | Missing capability cannot guarantee row visibility; reject read & write |
 | `primary_key_lsm_v1` | Required Write (read-only scan needs only data + DV) | 4 KiB-aligned PK LSM-SST maintenance, uniqueness enforcement, and atomic locator updates | Missing capability allows read-only scans (if all read features hold); blocks writes and maintenance |
 | `explicit_ttl_v1` | Required Write | Explicit time-column TTL evaluation and batched atomic expiration | Missing capability allows read-only scans; blocks writes and maintenance |
@@ -434,6 +440,21 @@ pub struct DataFileEntry {
     pub dv_ref: DvRef,                      // None / Inline Roaring (<= 4 KiB) / SharedPack offset ref
 }
 ```
+
+### 3.4 Table-column Global Dictionary
+
+Follow the Cask semantics in BrewDB `main` (`63db6a1a`, `crates/brew-storage-cask/src/{prepare,writer,reader}.rs`). One `VARCHAR` or `BLOB` column of one table can reuse stable integer codes across files. `SHARED_DICT` shares values across columns within a Row Group. The scopes are independent. Each column page selects one encoding.
+
+**Construction and demotion.** Foreground writes and Vat Flush may emit locally encoded files without waiting for table-wide code assignment. Data Compaction, including manual Rewrite, builds local dictionaries in parallel by Row Group and merges distinct values per column into the global dictionary. Check exact bytes after a hash hit, reuse existing codes, append new `u32` codes and represent NULL through validity. Build one local-to-global mapping per group and use it to rewrite the output code stream in batches.
+
+- Start with the `main` heuristics. For groups of at least 4,096 rows, skip global encoding on the first group if distinct values exceed 90% of rows. For later groups apply the same test to newly added values and stop extending the dictionary if it fails. Start with a combined table dictionary build cap of 512 MiB, subject to the Runtime budget. Under pressure demote the column with the fastest recent growth first. Calibrate these parameters in benchmarks and keep them out of the format.
+- After demotion or code exhaustion, later pages use local dictionaries or plain encoding. Published pages keep their dictionary references. Determine coverage from each page's encoding and reference. Dictionary size cannot establish `COUNT(DISTINCT)` over visible rows, and a dictionary miss cannot exclude uncovered rows.
+
+**Snapshots and physical references.** `dictionary_section_root` points to an immutable `.amt` manifest. It identifies a generation by `ColumnId` and the `FileId` of the first dictionary object, recording cumulative value counts, code ranges and the corresponding `.dict` objects for each version. Each object stores blocked value bytes, an offset index and block checksums. Page headers carry the generation, required version and column identifier. The payload contains only codes and validity. Cellar resolves references in the table snapshot and supplies the values needed by `brew-vortex`. Standalone reads of these pages require the table version entry and its dictionary files. Export to a standalone file re-encodes these columns with all required values in the file. Report missing references, out-of-range codes and checksum failures as errors.
+
+A generation is append-only and preserves existing code meanings. Renumbering requires a new generation. A maintenance transaction validates the base dictionary version and input files, then atomically publishes the dictionary manifest, data files and dependent DV and index changes. If a concurrent extension changes the base, discard the stale mapping and rebuild it. Retain old objects under §7.4 while protected snapshots or reachable files still need them.
+
+**Unified reads.** Exclude superseded rows according to the Vat and Cellar read view. Before grouping or joining on codes, check mappings as described in [Vector Engine §4.2](vector-engine.md). Reconcile mixed Vat values, local codes and other generations into one mapping or decode the affected values.
 
 ## 4. Delete Vector (RoaringBitmap) Physical Format and Shared Object Repacking
 
@@ -669,7 +690,7 @@ Cellar separates physical maintenance into **three independent Compactions** plu
 
 Physical file reclamation executes as a lightweight `brew-runtime` background task (without constructing a `brew-pipeline`), enforcing a **four-gate safety invariant**:
 
-1. **Logical retirement first:** Candidate physical files (`.vortex`, `.sst`, shared `.dv`, `.amt`, old `meta.<file_id>.json`) must have fully exited the active table metadata, active `MetaStore` commit window, and cold-table `baseline/<table_id>` entries (i.e., `safe_watermark` strictly exceeds their retirement version);
+1. **Logical retirement first:** Candidate physical files (`.vortex`, `.sst`, shared `.dv`, `.dict`, `.amt`, old `meta.<file_id>.json`) must have fully exited the active table metadata, active `MetaStore` commit window, and cold-table `baseline/<table_id>` entries (i.e., `safe_watermark` strictly exceeds their retirement version);
 2. **Zero active snapshots or cache pins:** No active `ReadView`, running scan, or `BufferManager` block with `pin_count > 0` references the file;
 3. **Zero in-flight I/O or recovery dependency:** `inflight_io == 0`, and no crash-recovery anchor (`MetaStore` Checkpoint/WAL or `Vat` unflushed replay range) references the file;
 4. **No directory-mtime heuristics:** GC must never infer uncommitted/orphaned files from directory enumeration or file modification timestamps; aborted or crashed uncommitted private files are explicitly queued for deletion only by transaction abort tracking or post-recovery reconciliation against authoritative committed sets.
@@ -858,3 +879,4 @@ The 12 executable unit tests, bidirectional interoperability tests, microbenchma
 | 10 | **`brew-vat` 50-Upsert hot-key coalescing into 1 Flush row & mid-Flush/truncation crash recovery** | (1) Commit 50 consecutive `< 4 MiB` `UPSERT`s to one hot PK and trigger Flush, inspecting emitted `.vortex` physical row count and cold DV; (2) inject crashes at 3 points—after `.vortex` write before `MetaStore` advances `vat_flushed_commit_ver`/`vat_flushed_lsn`, after `MetaStore` advances before old `hot.<seg>.log` unlink, and with uncommitted dirty tail frames—then restart | 50 hot-key Upserts coalesce into **1 physical `.vortex` row** on Flush (zero small-file storm); all 3 crash points recover with 100% zero data loss and zero duplication, dirty tails are skipped and truncated, and unified `Vat ∪ Cellar` reads match cold-tier reads identically |
 | 11 | **`brew-vat` interleaved abort + commit crash filtering & `CommitVersion`-ordered replay** | (1) Txn A appends Hot Log `LSN 10` then aborts. Txn B appends Hot Log `LSN 11`, commits in `MetaStore`, and immediately crashes before restart. (2) Transaction C writes key `kc` at `LSN 20`, then transaction D writes a different key `kd` at `LSN 21`. Commit D before C. Crash and restart before either transaction is flushed to Cellar | (1) Restart recovers **ONLY B and NEVER resurrects aborted A (LSN 10)**. (2) Trace replay and verify that D is applied before C, each exactly once. Check the recovered values of `kd` and `kc` against the original writes and their respective `CommitVersion` values against the pre-crash commit records |
 | 12 | **In-flight active transaction `vat_flushed_lsn` barrier & `MetaStore` commit-record pinning** | Txn A writes Hot Log `LSN 10` and remains active/committable; Txn B writes `LSN 11`, commits, and triggers background `Vat` Flush plus `MetaStore` watermark cleanup; verify watermarks and pinned commit records, then commit Txn A and immediately inject a crash before restart | After Flush and watermark cleanup, `vat_flushed_lsn` stays strictly `< 10` (segment holding LSN 10 is never truncated early) and all recovery-required unflushed `MetaStore` `commit/<ver>` records remain pinned without premature pruning; after A commits and crashes, restart recovers both A and B cleanly in exact `CommitVersion` order with zero loss and zero duplication |
+| 13 | **Global dictionary and mixed coverage** | Mix repeated values across files, equal codes for different values, different codes for equal values, NULL, demotion, Vat corrections and DV deletions. Interleave two extensions, retain an old snapshot and inject a missing dictionary block | Filters, groups, DISTINCT and equality joins match full decoding. Concurrent extensions cannot reuse conflicting codes. Old snapshots remain readable and missing required blocks raise an error. Compare build memory, total file size and query time |

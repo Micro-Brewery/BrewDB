@@ -398,7 +398,7 @@ impl StringView {
 | 1 | `Flat(Data)` | 连续定宽 `Buffer<T>` 或 `Data` 物理数组 | 通用基准形态、算子物化输出、高熵非压缩数值列 | 全部 SIMD 算术、比较、哈希、聚合、排序与写路径 | 已是规范基准形态；带 `Selection` 时按需 `compact` 为紧缩 `Flat` |
 | 2 | `Constant(ScalarValue)` | 单值标量（不分配 `N` 行数组） | 字面量、常量折叠结果、分区常量列、补全默认列 | O(1) 常量折叠、标量-向量广播比较/算术/聚合、`Fused` 常量输入 | 仅在目标内核强制需要连续数组时按 `len` 展开为 `Flat` |
 | 3 | `Sequence { base, step }` | 起点 `base` 与等差步长 `step`（`i64`/`u64`/`i128`） | 单调自增主键、行号序列、`generate_series`、有序时间戳 | O(1) 区间裁剪与范围谓词（直接解不等式求行区间）、`MIN`/`MAX`/等差 `SUM`、`Fused` 区间边界推导 | 遇非线性标量函数或复杂混算时按 `base + i * step` 展开为 `Flat` |
-| 4 | `Dictionary { codes, values, is_stable }` | 紧凑整数码数组 `codes: Buffer<u16/u32>` + 局部/稳定共享字典 `values: Arc<Vector>` | 低中基数字符串/枚举/状态码/标签列（ClickBench & 可观测性高频） | **仅对字典项 `values` 求值一次**（过滤、正则、`LIKE`、标量变换），再映射码值；稳定共享字典支持按码值直接分组/哈希 | 当字典基数过高或跨不兼容字典双列二元运算时，按 `codes` gather 规整为 `Flat` / `StringView` |
+| 4 | `Dictionary { codes, values, is_stable }` | 紧凑整数码数组 `codes: Buffer<u16/u32>` + 局部/稳定共享字典 `values: Arc<Vector>` | 低中基数字符串/枚举/状态码/标签列（ClickBench & 可观测性高频） | **仅对字典项 `values` 求值一次**（过滤、正则、`LIKE`、标量变换），再映射码值；码值映射兼容时可直接按码分组和哈希 | 当字典基数过高或跨不兼容字典双列二元运算时，按 `codes` gather 规整为 `Flat` / `StringView` |
 | 5 | `Gathered { indices, source, fold_over_source }` | 行号引用数组 `indices: Buffer<u32>` + 大源表列 `source: Arc<Vector>`（默认 `fold_over_source = false`） | 延迟物化 `take`、Join 探测输出、大源表子集投影 | 按需延迟切片、点取与二次过滤；**刻意与 `Dictionary` 拆分并通过 `fold_over_source = false` 阻止内核对大源表全量折叠求值** | 执行需要连续扫描的表达式或进入长期物化结构前，仅针对存活 `indices` 紧缩拷贝为 `Flat` |
 | 6 | `BitPacked { base, bit_width, packed }` | Frame-of-Reference `base` + FastLanes 1024 行 SIMD Lane 对齐打包整数 `Buffer<u64>` | 窄值域整数、`DATE`、`DECIMAL` 差值、Vortex 直通扫描列 | 打包态比较/`BETWEEN`/`IN`（阈值减 `base` 直接在窄位宽比较）、打包态 `SUM`/`MIN`/`MAX`、Tier-1 `Fused` 算术源 | 遇非支持位宽或浮点/复杂函数时按 SIMD unpack 规整为 `Flat` |
 | 7 | `Rle { values, run_ends, runs_laid_out }` | 游程值 `values: Box<Vector>` + 累计游程终点 `run_ends: Buffer<u32>` + 可选延迟构造的随机访问视图 `runs_laid_out` | 按排序键聚簇的分区列、重复率高的服务名/租户/日期列 | 按游程聚合（`SUM` 乘游程长度、`COUNT`/`MIN`/`MAX`）、游程级比较与逻辑运算、O(log R) 或平铺视图定位 | 当 `Selection` 极稀疏或与非同游程列做逐行二元运算时，展开为 `Flat` |
@@ -406,6 +406,8 @@ impl StringView {
 | 9 | `Fsst { symbols, codes, offsets }` | 单符号表 `Arc<FsstSymbolTable>` + 行级随机访问压缩码流 `codes: Buffer<u8>` + 行偏移 `offsets: Buffer<u32>` | 长 URL、Trace Payload、JSON 日志等高压缩比文本列 | **压缩码空间等值匹配**（常量经同符号表预编码后直接比对压缩字节，零解压过滤）、按存活行局部随机解压 | 遇跨列字符串拼接、子串/正则或常量无法被符号表完整编码时，仅对存活行解压为 `StringView` |
 | 10 | `List { offsets, child, fixed_size }` | 行偏移 `offsets: Buffer<u32/u64>`（定长 `ARRAY` 可省略）+ 独立压缩的子列 `child: Box<Vector>` | SQL `LIST`、`MAP`（物理承载为 `List<Struct<K, V>>`）、定长 `ARRAY` | 按列表偏移投影、`cardinality`/元素索引访问、子列独立保持压缩形态（如 `List<Dictionary>` / `List<BitPacked>`） | 需逐行扁平序列化或跨嵌套重排时，按 `Selection` 规整偏移并紧缩子列 |
 | 11 | `Struct { fields }` | 有序子列 `fields: Vec<Vector>`（每个子列独立选择最优 `Form`） | SQL `STRUCT`、多字段复合值、`UNION`（通过紧凑 `tag` 子列 + 成员子列承载） | O(1) 零拷贝字段抽取（`s.field` 直接返回子列克隆句柄）、按字段裁剪、子列独立压缩穿透 | 按需对被访问的子列分别执行规范化，绝不强制解包未访问字段 |
+
+**字典码的比较范围。** `is_stable` 只保证本字典中的码值含义稳定。跨批次直接按码分组、哈希或等值连接，要求共享同一个不可变值向量，或由扫描层证明属于[同一表列的同一代全局字典](cellar.md)且版本间只追加。两种情形均须保证 SQL 相等性与码相等性一致，NULL 按算子语义处理。否则在构建哈希表前选定统一的值映射或按值计算，探测侧使用相同规则。码的分配顺序不代表排序顺序。
 
 ### 4.3 物理类型 `Data` 与 `LogicalType` 解耦及 `for_each_layout!` 宏
 
