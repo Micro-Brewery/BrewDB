@@ -21,18 +21,18 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> MetaStore (registry and commits)
+    +--> DatabaseManager <---------> MetaStore (control plane: registry & commit pointers)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
     +--> Transaction Coordinator ----> | Cellar (native multi-table Transaction Manager,
-    |      (protocol & cross-db)       |         storage, metadata & atomic commits)
-    |                                  |   ^
+    |      (protocol & cross-db)       |         pure Open Format & atomic commits)
+    |                                  |   ^   ^
     +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
-         |         |                   |   |
-         |         | <===== read ===== | Cellar
-         |         | ===== write ====> |   |
+         |         |                   |   |   |
+         |         | <===== read ===== | Vat (real-time hot tier: Hot Log + MemTable,
+         |         | ===== write ====> |      CommitParticipant) ∪ Cellar (bulk direct)
          v                                 v
   Runtime (shared by all sessions, attached databases, and background maintenance)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
@@ -40,22 +40,23 @@ Engine (one per service process)
 
 DatabaseManager 从本地 MetaStore 查询库名、稳定库标识和位置，按需打开或复用挂载库。启动时无需打开所有库，也无需部署独立的元数据服务。整个 Engine 共用一个 MetaStore 原子写入范围，各库按稳定库标识划分键前缀。共享后端不放宽单库持久写入限制。
 
-**三级命名空间为 `database.schema.table`。** 以 `sales.public.orders` 为例，DatabaseManager 根据注册信息将 `sales` 解析到目标库，按需打开该库或复用已有句柄。Transaction Coordinator 为本次事务通过该库的 Cellar 事务协议固定读视图，Query Engine 通过该库的 Catalog 在 `public` 下绑定 `orders`。执行时，算子直接从 Cellar 读取批次或向它写入批次。目录和协调器都不逐批转发数据。
+**三级命名空间为 `database.schema.table`。** 以 `sales.public.orders` 为例，DatabaseManager 根据注册信息将 `sales` 解析到目标库，按需打开该库或复用已有句柄。Transaction Coordinator 为本次事务通过该库的 Cellar 事务协议固定读视图，Query Engine 通过该库的 Catalog 在 `public` 下绑定 `orders`。执行时，算子通过 `Vat ∪ Cellar` 联合视图直接读取批次，小事务与热键更正由 `Vat` 热写层承接、大批量导入直接写入 Cellar。目录和协调器都不逐批转发数据。
 
 | 组件 | 职责 |
 | --- | --- |
-| MetaStore | 持久化 Engine 的库注册信息、账号凭据和各原生库的权威提交记录（由 Cellar 原子写入，包含受影响表入口与参与提交的目录变更）及可选派生缓存；其缓存、后台整理、检查点与同步耗时统一纳入 Runtime 预算与观测。 |
+| MetaStore | 纯控制面存储抽象框架（首版通过独立内嵌原生后端实现），**永不承载用户行数据**；仅持久化 Engine 的库注册信息、账号凭据、极小的库级权威提交指针（参与提交的目录变更、受影响表的 Cellar 元数据入口及 `Vat` 热日志水位指针）及可选派生缓存；其缓存、后台整理、检查点与同步耗时统一纳入 Runtime 预算与观测。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
-| Runtime | 调度各会话、挂载库和后台维护任务（含 MetaStore 维护与 Cellar 整理/GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
+| Runtime | 调度各会话、挂载库和后台维护任务（含 MetaStore 维护、`Vat` 后台 Flush 与 Cellar 整理/GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | FileSystem（文件系统） | 通过统一的路径或 URI 入口选择后端，按用途校验能力，通过已绑定的文件句柄执行 I/O。 |
-| Cellar（原生事务型存储） | 定义原生表格式并原生实现单库多表 ACID `Transaction Manager`（SI/OCC 快照、冲突校验、经 MetaStore 原子发布多表提交、安全回收水位与 Fail-Closed 恢复），持久化表元数据、数据和索引，提供扫描、按键访问、写入和物理维护；不依赖 SQL 引擎或 SQL Catalog，可独立运行。 |
+| Cellar（原生事务型存储） | 定义 100% 纯粹的不可变 Open Format（`.vortex` / DV / 主键 SST / Manifest），**不内置 MemTable 或私有数据 WAL**；原生实现单库多表 ACID `Transaction Manager`（SI/OCC 快照、冲突校验、经 MetaStore 原子发布多表提交、安全回收水位与 Fail-Closed 恢复），承接大批量直写、外部湖仓互操作与物理维护；不依赖 SQL 引擎、热写层或 SQL Catalog，可独立运行。 |
+| Vat（实时热写层） | 位于 Cellar 之上的按库隔离实时热写层（发酵槽），以顺序 Hot Log + 内存可见 MemTable 承接高频小事务写入与热键按主键更正，经 `CommitParticipant` 将热日志水位指针并入 MetaStore 同一库级原子提交（由 MetaStore 作为唯一权威提交裁决者，杜绝双日志脑裂），对外提供 `Vat ∪ Cellar` 联合读写视图，后台定量/定时批量 Flush 为高质量大 `.vortex` 文件推进 Cellar 快照后截断旧 Hot Log；大批量导入直接绕过热层写入 Cellar。 |
 | Catalog（SQL 目录） | 管理 SQL 命名空间（`CatalogSet`）、对象标识、约束与依赖，从指定版本的 Cellar 元数据构造带版本表定义，并通过 `CommitParticipant` 将 SQL DDL 与目录变更并入 Cellar 的同一原生原子提交决定。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
 
-原生库以 **Cellar** 作为独立的单库多表事务型存储引擎。Cellar 原生承载库内多表 ACID 事务、表元数据、数据与索引，并以 MetaStore 为唯一权威提交依据，完全不依赖 SQL Catalog、优化器或执行引擎。SQL Catalog 在其上提供命名空间、绑定与依赖管理，并通过提交参与接口（`CommitParticipant`）将 DDL 与目录元数据变更并入 Cellar 的同一原子提交判定；Cellar 表元数据仍是表结构的权威来源，Catalog 对外提供同一版本的 SQL 定义。第 3 节与第 6 节说明提交与版本共享机制。
+原生库采用**控制面（MetaStore）/ 纯开放格式（Cellar）/ 实时热写层（Vat）三层解耦架构**。**MetaStore** 是纯控制面抽象框架（首版通过独立内嵌后端实现），永不存储用户数据；**Cellar** 作为独立的单库多表事务型开放表引擎，保持纯粹的不可变文件格式（零内置 MemTable、零私有数据 WAL），原生承载库内多表 ACID 事务、表元数据、数据与索引，完全不依赖 SQL Catalog、优化器、热写层或执行引擎；高频小事务与热键按主键更正由位于 Cellar 之上的 **Vat** 热写层承接，并与 SQL **Catalog** 对称地通过 `CommitParticipant` 将热日志水位指针和 DDL 目录变更并入 Cellar 在 MetaStore 中的同一原子提交判定；Cellar 表元数据仍是表结构的权威来源，Catalog 对外提供同一版本的 SQL 定义。第 3 节与第 6 节说明提交、热层协同与版本共享机制。
 
 未来可将可写的 Iceberg 库作为独立的 AttachedDatabase 挂载到同一 Engine。未来的外部写入方须经原生 **REST Catalog** 并遵循同一提交协议发布变更，禁止绕过提交协议直接向存储写文件。只需扫描普通文件时，提供数据源即可，无须实现完整的挂载库。
 
@@ -77,13 +78,13 @@ Binder 在事务读视图内按下表解析已有表和视图。查询和 DML �
 
 ### MetaStore 持久化与恢复边界
 
-MetaStore 首版内嵌在单机服务进程中，不依赖外部元数据服务。L1 将其约束为窄存储契约：前缀有序读、原子批量条件写、持久同步与安全检查点；具体内嵌存储引擎选型与持久化格式见后续子系统详细设计。同一数据目录上的 MetaStore 同一时刻只允许一个 Engine 进程以可写方式独占打开，防止双进程并发破坏元数据。MetaStore 的内存缓存、后台整理、检查点（Checkpoint）与持久同步耗时均纳入 Runtime 的内存/I/O 预算、预留与观测指标体系。
+MetaStore 是纯控制面抽象框架，**永不承载用户行数据**；首版通过独立内嵌原生后端运行在单机服务进程中，不依赖外部元数据服务。L1 将其约束为窄存储契约：前缀有序读、原子批量条件写、持久同步与安全检查点；具体抽象接口、本地持久化格式与组提交机制见[MetaStore 与事务详细设计](../design/metastore-txn.md)。同一数据目录上的 MetaStore 同一时刻只允许一个 Engine 进程以可写方式独占打开，防止双进程并发破坏元数据。MetaStore 的内存缓存、后台整理、检查点（Checkpoint）与持久同步耗时均纳入 Runtime 的内存/I/O 预算、预留与观测指标体系。
 
 MetaStore 严格区分两类数据域：
 
 | 数据域 | 内容 | 损坏与恢复语义 |
 | --- | --- | --- |
-| 权威域 | Engine 级库注册表、User/Token 认证记录，以及各原生库按前缀划分的原子提交记录（由 Cellar 写入，包含受影响表的 Cellar 元数据入口及参与提交的目录变更） | Fail-closed。Engine 注册表损坏时拒绝启动；单库权威记录或其引用的 Cellar 入口无法校验时，禁止重开该库，但不影响同一 Engine 中其他健康库。 |
+| 权威域 | Engine 级库注册表、User/Token 认证记录，以及各原生库按前缀划分的极小库级原子提交指针（由 Cellar 原子写入，包含参与提交的目录变更、受影响表的 Cellar 元数据入口及 `Vat` 热日志水位指针，绝不含用户行载荷） | Fail-closed。Engine 注册表损坏时拒绝启动；单库权威记录或其引用的 Cellar 入口无法校验时，禁止重开该库，但不影响同一 Engine 中其他健康库。 |
 | 派生缓存域 | Catalog 缓存的带版本表定义与粗粒度统计信息 | 仅用于加速，可安全清空并在访问或重开时按已提交的 Cellar 表元数据无损重建。 |
 
 各原生库由 Cellar 独立维护单调递增的提交版本和冲突校验，并按活跃快照保留覆盖该范围的提交历史。后端若支持组提交，仅在持久同步层合并已就绪事务，不跨库耦合逻辑校验。当 Cellar 的 Transaction Manager 推进某库的安全回收水位后，MetaStore 才可清理水位之前的旧条目，但必须为每张表及目录对象保留水位时刻仍生效的最新基线入口，不得误清长期未变更的冷对象。回收严格遵循单向顺序：逻辑入口先退出新快照与过水位历史，确认无受保护快照或恢复点引用后，再由 Cellar GC 删除物理文件。
@@ -181,7 +182,7 @@ Vortex、Parquet、CSV 在统一 `FileFormat` / `FileSource` 契约下同等作�
 | --- | --- |
 | Transaction Context | 随 Session 存在（`brew-txn`），记录自动提交或显式事务模式及当前会话事务状态（`Idle`/`InTransaction`/`Failed`）。 |
 | Transaction Coordinator | 每笔事务一个（`brew-txn`），通过通用库级事务协议按需登记参与库，强制单持久写库边界，协调提交、回滚和资源释放。 |
-| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 原生提供多表事务实现（含读视图、私有表变更与注册的 `CommitParticipant`，如 SQL Catalog）。 |
+| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 原生提供多表事务实现（含读视图、私有表变更与注册的 `CommitParticipant`，如 `Vat` 热写层与 SQL Catalog）。 |
 
 自动提交时每条语句独立取得快照，执行成功后进入提交阶段，执行失败则整笔回滚。客户端结构化批量 API 的**单次请求固定为一笔独立事务**，该请求内全部批次原子提交或回滚，不跨请求复用显式事务；普通 SQL 会话则可通过 `BEGIN` 开启跨多条请求的显式事务。
 
@@ -218,8 +219,8 @@ Vortex、Parquet、CSV 在统一 `FileFormat` / `FileSource` 契约下同等作�
 
 Cellar 的 Transaction Manager 在原生库内确定提交顺序，并对所有受影响表以及经 `CommitParticipant` 参与的 SQL 目录变更作出唯一原子提交或回滚决定。持久模式下，写入按以下顺序完成。
 
-1. **准备与校验。** Cellar 完成必要的 Flush，确保持久存储中已有恢复所需的不可变数据、删除信息、同步索引及表元数据。Cellar 的 Transaction Manager 联合参与提交的 Catalog 等 `CommitParticipant` 完成最终校验，并保护校验结果至提交决定生效。确认失败则整笔回滚。
-2. **记录与发布。** 按库提交顺序，**Cellar** 在 MetaStore 中一次性原子写入本次库级提交记录，覆盖全部受影响表的版本入口以及参与提交的目录变更。这份 MetaStore 记录是唯一权威提交依据，不另设独立事务预写日志（WAL）。记录持久化后，Cellar 推进库内可见版本，使新读视图同时看到全部表与目录变更；若记录已持久化而读视图尚未更新时崩溃，恢复须完成发布。
+1. **准备与校验。** 对于大批量直写 Cellar 的路径，Cellar 完成必要的 Flush，确保持久存储中已有恢复所需的不可变数据、删除信息、同步索引及表元数据；对于经 `Vat` 热写层承接的高频小事务与热键更正，由 `Vat` 将增量记录顺序追加并持久同步至按库隔离的 Hot Log 并暂存内存投影。Cellar 的 Transaction Manager 联合所有参与提交的 `CommitParticipant`（`Vat`、SQL Catalog 等）完成最终校验，并保护校验结果至提交决定生效。确认失败则整笔回滚。
+2. **记录与发布。** 按库提交顺序，**Cellar** 在 MetaStore 中一次性原子写入本次库级提交记录，覆盖全部受影响表的 Cellar 元数据入口、参与提交的目录变更以及（若经 `Vat`）热日志水位指针 `hot_log_lsn`。**MetaStore 是唯一权威提交裁决者**：Cellar 自身不设私有数据 WAL 或 MemTable，而 `Vat` 的 Hot Log 严格从属于 MetaStore 已提交水位，从结构上杜绝双日志脑裂。记录持久化后，Cellar（联动 `Vat` 内存投影）推进库内可见版本，使新读视图同时通过 `Vat ∪ Cellar` 看到全部表与目录变更；若记录已持久化而读视图尚未更新时崩溃，恢复须完成发布。
 3. **确认成功。** 发布后才向客户端确认提交。此后同一 Engine（或独立 Cellar 实例）的新快照能看到该提交或后续变更。高频采集也遵循此规则。显式事务内单条语句完成不代表事务已提交。
 
 只读事务无需持久化写入。MetaStore 后端保证自身持久性，若支持组提交（Group Commit），空闲时立即同步，繁忙时可让已就绪事务共享同步，各事务独立校验、独立决定。组提交不合并不同事务的私有数据文件。
@@ -257,7 +258,7 @@ Cellar 的 Transaction Manager 在原生库内确定提交顺序，并对所有�
 - **提交决定前失败或取消生效。** 例如第三笔订单违反主键约束，协调器中止本次写入事务，清理未发布的变更。新查询仍应得到 2 笔、130 元。
 - **存储协议报错，无法判定是否已提交。** 返回“结果未知”，保留恢复材料，禁止盲目重放写入。受影响的库暂停所有写入和新事务。只有故障已隔离且已验证继续读取安全时，已有的只读查询才可完成，否则该库也须停读。恢复并通过校验后方可重开该库。独立且未受影响的库可继续服务。
 - **已提交，应答丢失。** 即使客户端超时或发出取消，已提交的追加仍然有效。客户端须先核实事务结果或按订单主键核对业务状态，不能盲目重跑。
-- **持久模式下进程崩溃。** DatabaseManager 按注册信息重开库，Cellar 从 MetaStore 恢复并校验已提交的库版本、表元数据及文件引用（SQL Catalog 从同一提交记录恢复目录状态，或按已提交的 Cellar 表元数据重建派生缓存）。不得通过目录枚举或文件时间推断提交。若权威记录或依赖对象无法验证，受影响的库不得重开。最后一次确认后立即终止进程，重开后应查到 3 笔订单，金额依次为 80、50、20 元，共 150 元。
+- **持久模式下进程崩溃。** DatabaseManager 按注册信息重开库，首先由 MetaStore 恢复并校验各库已提交的权威版本、表元数据入口、目录变更及 `Vat` 的 `(committed_lsn, flushed_lsn)` 水位；Cellar 校验表元数据及文件引用，`Vat` 仅重放 Hot Log 中 `(flushed_lsn .. committed_lsn]` 区间重建内存可见投影并丢弃所有未提交脏尾日志（杜绝双日志脑裂），SQL Catalog 从同一提交记录恢复目录状态或按已提交的 Cellar 表元数据重建派生缓存。不得通过目录枚举或文件时间推断提交。若权威记录或依赖对象无法验证，受影响的库不得重开。最后一次确认后立即终止进程，重开后应查到 3 笔订单，金额依次为 80、50、20 元，共 150 元。
 
 ## 4. 类型与批次
 
@@ -299,13 +300,13 @@ Runtime 统一调度会话请求和后台工作。各会话和挂载库共享 En
 
 取消生效后，任务停止领取新工作并清理资源。Pipeline 无论正常结束还是取消都须归还 Lease。
 
-Runtime 记录执行耗时、等待分类、内存占用与取消原因。即使后台任务使用独立线程（包括 MetaStore 维护与检查点、Cellar 整理与 GC），其资源消耗也须计入 Engine 的统一预算。
+Runtime 记录执行耗时、等待分类、内存占用与取消原因。即使后台任务使用独立线程（包括 MetaStore 维护与检查点、`Vat` 后台 Flush、Cellar 整理与 GC），其资源消耗也须计入 Engine 的统一预算。
 
 复杂查询准入排队、时间片抢占与动态公平调度留待后续阶段扩展。先用混合负载识别饥饿或资源争用，再据此演进高级调度策略。
 
 ### 内存预算与块缓存
 
-**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、MetaStore 缓存与检查点/整理缓冲、写入缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Flush、MetaStore 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
+**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、MetaStore 缓存与检查点/整理缓冲、`Vat` MemTable 与热日志写入缓冲、Cellar 写入缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Flush、MetaStore 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
 
 Memory Manager 统一预留和记账。组件在获批额度内自行分配，扩容前须先获批所缺的额度。预留会减少可用额度，分配时将相应的预留转为实际占用。未用的预留及时归还。多个引用共享同一缓冲区时，底层分配只计一次，实际释放后才归还相应额度。
 
@@ -319,7 +320,7 @@ Memory Manager 统一预留和记账。组件在获批额度内自行分配，�
 
 没有竞争时，查询可以借用空闲额度。出现竞争时，若查询的占用超过当前份额，Memory Manager 会限制它继续扩容，并跨查询协调回收。各查询的分配比例和等待时限不作固定承诺。
 
-Buffer Manager 可淘汰未固定且可安全重读的块，Cellar 可执行 Flush 并释放可回收的写入缓冲。Runtime 也可请求其他查询中支持 Spill 的算子在安全点自行释放内存。算子自行管理 Spill 临时文件，将中间状态写入其中。文件只供本次执行使用，不参与提交或崩溃恢复。首版不要求所有算子支持 Spill。
+Buffer Manager 可淘汰未固定且可安全重读的块，`Vat` 与 Cellar 可执行 Flush 并释放可回收的写入缓冲。Runtime 也可请求其他查询中支持 Spill 的算子在安全点自行释放内存。算子自行管理 Spill 临时文件，将中间状态写入其中。文件只供本次执行使用，不参与提交或崩溃恢复。首版不要求所有算子支持 Spill。
 
 Memory Manager 只能重新分配实际归还的额度。申请不得无限等待，回收不足时须限流或拒绝无法满足的申请。
 
@@ -386,7 +387,7 @@ Cellar 与 MetaStore 制定各自的维护策略。Runtime 统一调度维护任
 
 | 操作 | 职责 |
 | --- | --- |
-| Flush | Cellar 可在事务中多次写出私有文件以释放缓冲。提交前须完成必要的写出与持久化。 |
+| Flush | 涵盖两条互补路径：① `Vat` 热写层达定量/定时阈值或受内存压力触发时，将已吸收的小事务与热键更新在后台批量写为高质量大 `.vortex` 文件下沉至 Cellar，在 MetaStore 中原子推进表快照与 `flushed_lsn` 后截断旧 Hot Log；② 大批量直写 Cellar 时，Cellar 可在事务中多次写出私有文件以释放缓冲，提交前须完成必要的写出与持久化。 |
 | Data Compaction（数据整理） | 重写已有 `.vortex` 数据文件以改善物理布局、消除失效行并满足 Sort Order；**同时承接手动 Rewrite**（按演进后的 Schema/分区/排序重写旧文件）。经 `brew-pipeline` 执行，无须经过 SQL 规划。 |
 | Index Compaction（索引整理） | 独立分层合并主键 LSM SST（及未来二级索引段）并清理安全失效的删除标记，**不重写 `.vortex` 数据文件**。 |
 | Metadata Compaction（元数据整理） | 独立重打包共享 Delete Vector（DV）对象并整理/平衡 Data Manifest（AMT）树结构，**不重写 `.vortex` 数据文件**。 |
@@ -402,7 +403,7 @@ Cellar 的 Transaction Manager 根据仍需保留的历史快照给出库级回�
 
 ### 提交记录与表快照
 
-**Cellar 通过 MetaStore 原生管理单库多表版本与原子提交；SQL Catalog 将 SQL 命名空间与表定义投影到这些已提交版本上。** 事务首次访问原生库时，由 Cellar 的 Transaction Manager 固定库标识与提交版本。Cellar 按该版本直接从 MetaStore 权威提交记录解析每张表最近一次已提交的入口并按需构造 TableSnapshot——无论调用方是独立使用 Cellar 多表事务接口，还是经 SQL Catalog 解析三段名与 `TableDefinition`。一次提交只需登记受影响的表入口及参与提交的目录变更，未变更的表沿用已有入口，无需每笔事务复制全库快照根。进程内原生写入直接经 Cellar 提交协议完成，SQL DDL 经 `CommitParticipant` 并入同一原子提交；未来外部写入须经原生 **REST Catalog** 并遵循同一提交协议，禁止绕过提交协议直接向存储写文件。
+**Cellar 保持 100% 纯粹的不可变 Open Format（`.vortex` / DV / 主键 SST / Manifest），不内置 MemTable 或私有数据 WAL，并通过 MetaStore 原生管理单库多表版本与原子提交；实时热写层 `Vat` 位于 Cellar 之上承接高频小事务与热键更正，SQL Catalog 将 SQL 命名空间与表定义投影到这些已提交版本上。** 事务首次访问原生库时，由 Cellar 的 Transaction Manager 固定库标识与提交版本。Cellar 按该版本直接从 MetaStore 权威提交记录解析每张表最近一次已提交的入口并按需构造 TableSnapshot（由 `Vat` 叠加 `<= committed_lsn` 的内存增量投影形成 `Vat ∪ Cellar` 联合读视图）——无论调用方是独立使用 Cellar 多表事务接口，还是经 SQL Catalog 解析三段名与 `TableDefinition`。一次提交只需登记受影响的表入口、参与提交的目录变更及（若经 `Vat`）热日志水位指针，未变更的表沿用已有入口，无需每笔事务复制全库快照根。进程内原生写入直接经 Cellar 提交协议完成，`Vat` 与 SQL DDL 对称地经 `CommitParticipant` 并入同一原子提交；未来外部写入须经原生 **REST Catalog** 并遵循同一提交协议，禁止绕过提交协议直接向存储写文件。
 
 ```text
 Database read view (database ID, commit version)
@@ -438,7 +439,7 @@ Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。Br
 
 ### 写入与索引
 
-同一事务对同一张表的多条语句共享 Cellar 私有写入状态。Table Writer 复用写入 Pipeline 的并行任务生成文件，Runtime 调度 I/O 并施加背压。小批次可合并，批量导入可提前写出多个文件。每个前台文件只属于一个事务。后续语句可读取本事务已完成的变更，其他事务须等第 3 节的发布完成。确认回滚后可安全清理私有文件，结果未知时保留。后台可以整理来自多个已提交事务的文件。
+原生写入按负载规模自动走两条互补路径：**高频小事务写入与热键按主键更正由位于 Cellar 之上的 `Vat` 热写层承接**——按库顺序追加 Hot Log 并维护内存可见 MemTable 原地吸收短窗口热键更新，通过 MetaStore 权威水位指针原子提交，后台定量/定时批量 Flush 为标准大 `.vortex` 文件下沉至 Cellar 并截断旧 Hot Log，避免小文件风暴与写放大；**大批量导入直接绕过 `Vat` 写入 Cellar**。同一事务对同一张表的多条语句共享私有写入状态。直写 Cellar 时，Table Writer 复用写入 Pipeline 的并行任务生成文件，Runtime 调度 I/O 并施加背压，批量导入可提前写出多个文件，每个前台文件只属于一个事务。后续语句可读取本事务已完成的变更，其他事务须等第 3 节的发布完成。确认回滚后可安全清理私有文件或丢弃未提交热层暂存，结果未知时保留。后台可以整理来自多个已提交事务的文件。
 
 Index Section 按索引 ID 引用与数据同一快照的索引状态。小型描述可内联，较大目录可引用不可变叶清单。主键索引在发布时必须完整。未来的向量、倒排等二级索引可以单独记录覆盖的文件，读取时须检查可见性并补扫未覆盖的数据。
 
@@ -586,7 +587,7 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 | 批量主键写入 | 从相同初始状态分别用普通 SQL 和客户端批量 API（SQL 写入语句加外部批次流）执行相同的追加和按主键更正。更正批次混合已有和缺失的主键，不传物理位置。核对命中行的更正值，确认未命中时只有 Upsert 插入。比较类型转换结果、约束错误、冲突处理及提交或回滚后的表内容。让最后一批违反约束，确认先前批次也未发布。 |
 | 快照与回收 | 保留报表 A 的初始快照，将金额列改名并更正第一笔订单，提交后运行 GC。报表 A 仍按原列名读到 100、50 元，新查询按新列名读到 80、50 元。检查旧资源只在全部回收条件满足后释放。 |
 | 并发整理 | 在 Compaction 选定输入后、发布前，依次提交看板示例中的更正和追加。发布前后分别核对报表 A 和新查询。前者始终读到 100、50 元，后者均读到 80、50、20 元，每个主键只出现一次。 |
-| 崩溃恢复 | 同一事务建表并写入。在私有文件已持久化但尚无提交记录时终止进程，重开库应无此表。确认后立即终止则须恢复完整定义和数据。在整理发布和后端检查点（若有）期间注入崩溃，确认每笔已确认的更正和追加均恰好出现一次。 |
+| 崩溃恢复 | 同一事务建表并写入。在私有文件或 `Vat` Hot Log 已持久化但 MetaStore 尚无提交记录时终止进程，重开库应无此表且未提交热日志脏尾被丢弃（无双日志脑裂）。确认后立即终止则须按 MetaStore 权威水位恢复完整定义与数据（含重放 `(flushed_lsn .. committed_lsn]`）。在 `Vat` 后台 Flush、整理发布和后端检查点期间注入崩溃，确认每笔已确认的更正和追加均恰好出现一次。 |
 | 提交结果未知 | 在提交时注入存储故障（如 MetaStore 提交应答中断），分别模拟已提交和未提交、当场均无法判定的情况。核对返回“结果未知”、保留恢复材料且未自动重试，受影响的库暂停写入和新事务。分别验证隔离且安全的旧只读查询可完成、无法确认安全时停读，独立库继续服务。校验失败时不得重开，恢复校验通过后分别核对整笔事务生效一次或完全未生效。 |
 
 ### Cellar 表格式与演进验收场景
