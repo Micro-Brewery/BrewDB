@@ -717,7 +717,7 @@ pub trait IoBackend: Send + Sync {
 | 6 | `memory_thread_slab_bytes` | `524288`（`512 KiB`） | 启动冻结 | 每工作线程 `ThreadLocalSlab` 本地批借桶大小；过大增加空转预占，过小增加全局 CAS 频次 |
 | 7 | `memory_soft_limit_ratio` | `0.75`（75%） | 运行可调 | 软限水位：停止空闲借用，依次收缩 I/O 预读、淘汰 S3-FIFO 未固定块、触发 Cellar 可回收写缓冲 Flush |
 | 8 | `memory_spill_limit_ratio` | `0.85`（85%） | 运行可调 | 溢出水位：按超额比例向可 Spill 算子发送异步 `ReclaimRequest`，必须在 `soft_limit` 与 `hard_limit` 之间 |
-| 9 | `memory_hard_limit_ratio` | `0.92`（92%） | 运行可调 | 硬限水位：普通查询上限，余下 **8% `ReservedHeadroom`** 专供事务提交、Flush、MetaStore 同步与恢复，严禁设为 `>= 0.96` |
+| 9 | `memory_hard_limit_ratio` | `0.92`（92%） | 运行可调 | 硬限水位：普通查询上限，余下 **8% `ReservedHeadroom`** 专供事务提交、Flush、MetaStore 同步与恢复，严禁超过 `0.95` |
 | 10 | `memory_reclaim_timeout_ms` | `5000` ms | 运行可调 | 硬限等待回收的有限超时窗口；超时仍未回收到足够额度则拒绝扩容（`ErrorKind::ResourceExhausted`），防止死等 |
 | 11 | `buffer_s3fifo_small_ratio` | `0.10`（10%） | 启动冻结 | S3-FIFO `Small Queue` 占共享块缓存容量的比例（剩余 90% 为 `Main Queue`）；过滤一次性大表扫描污染 |
 | 12 | `buffer_shards` | `64`–`256`（自动 `next_pow2(cores * 4).clamp(64, 256)`） | 启动冻结 | `BufferManager` 并发索引与淘汰队列分片数（必须为 2 的幂），用于隔离高核数锁竞争 |

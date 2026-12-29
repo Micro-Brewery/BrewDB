@@ -10,7 +10,7 @@
 
 ### 1.1 Layer 4 Crate 职责划分与依赖护栏
 
-严格沿用 [workspace.md](workspace.md) 已定稿的 Layer 4 Crate 划分（共 4 个库 Crate 与 2 个二进制入口，不另设 `brew-protocol` 或 `brew-cli`）：
+严格沿用 [workspace.md](workspace.md) 已定稿的 Layer 4 Crate 划分（共 4 个库 Crate 与 2 个二进制入口，不再额外拆分协议通用库或独立 CLI 包装 Crate）：
 
 | Crate | 类型 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |

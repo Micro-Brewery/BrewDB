@@ -779,7 +779,7 @@ pub trait TableFunction: Send + Sync {
 }
 ```
 
-说明：纯内存生成类表函数（如 `range`、`generate_series`）直接在 `brew-functions` 中提供 `TableBatchProducer`，由 `brew-exec` 的 `PhysicalTableScan` 包装为 `brew-pipeline::Source`；外部文件表函数（`read_parquet`、`read_csv`、`read_vortex`）由同时依赖 `brew-pipeline` 与 `brew-functions` 的 `brew-formats` 注册绑定并直接构造支持异步 I/O 挂起与 Morsel 切分的 `brew-pipeline::Source`。
+说明：纯内存生成类表函数（如 `range`、`generate_series`）直接在 `brew-functions` 中提供 `TableBatchProducer`，由 `brew-exec` 的 `PhysicalTableScan` 包装为 `brew-pipeline::Source`；外部文件表函数（`read_parquet`、`read_csv`、`read_json`、`read_ndjson`、`read_arrow`、`read_vortex`）由同时依赖 `brew-pipeline` 与 `brew-functions` 的 `brew-formats` 注册绑定并直接构造支持异步 I/O 挂起与 Morsel 切分的 `brew-pipeline::Source`。
 
 ## 7. 核心可配置参数与默认阈值
 

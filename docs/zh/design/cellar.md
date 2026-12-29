@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/cellar.md)
 
-> **架构基线**　Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底取代旧 JSON Table Metadata、AMT Manifest、双轨 Catalog 及独立 `brew-vat` 热写层。小写入与热写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录统一承载；跨表事务保证写侧原子提交（2PC），不承诺跨表原子快照隔离。
+> **架构基线**　Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底取代旧 JSON 表元数据、自适应清单树、双轨 Catalog 及独立热写层。小写入与热写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录统一承载；跨表事务保证写侧原子提交（2PC），不承诺跨表原子快照隔离。
 
 本文承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)。Crate 边界见 [Workspace](workspace.md)，Head Log、Store Contract（C1–C9）、租约 Fencing、不确定写、跨表 2PC 与协议不变量（I1–I16）见 [MetaStore 与事务](metastore-txn.md)，I/O 与向量契约见 [Runtime](runtime.md) 和[向量引擎](vector-engine.md)。
 
@@ -197,7 +197,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 
 ## 4. 热写/小写入、Mem-tier（Seal & Checkpoint）与 Deletion Vector
 
-**架构变更声明**：本设计**彻底移除旧版独立的 `brew-vat`（及其 Hot Log 与 `vat_lsn_refs`/`vat_flushed_lsn` 双日志对齐协议）**。高频小事务、流式变更与热键 Upsert 统一由 Cellar 原生 **Mem-tier + 确认点 Group Commit + Head Log 内联小记录 + Checkpoint 下沉** 承载，从协议根部消除双日志脑裂。
+**架构变更声明**：本设计**彻底移除旧版独立的外部热写层（及其独立热日志与双日志 LSN 对齐协议）**。高频小事务、流式变更与热键 Upsert 统一由 Cellar 原生 **Mem-tier + 确认点 Group Commit + Head Log 内联小记录 + Checkpoint 下沉** 承载，从协议根部消除双日志脑裂。
 
 ### 4.1 Mem-tier、小写入内联与 Seal / Checkpoint 单记录原子协同（不变量 I16）
 

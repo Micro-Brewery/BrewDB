@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/workspace.md)
 
-> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除旧 `brew-metastore-local` 与 `brew-vat`。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同）与 Head Log 内联小记录承载；跨表事务通过 2PC 保证写侧原子提交（全有或全无），不承诺跨表原子快照隔离。
+> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除旧本地 WAL 元数据引擎与独立热写层。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同）与 Head Log 内联小记录承载；跨表事务通过 2PC 保证写侧原子提交（全有或全无），不承诺跨表原子快照隔离。
 
 本文是 BrewDB 重写项目的首份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)落实为可直接指导建库与编码的 Cargo Workspace 结构、Crate 划分、依赖分层规则、跨层基础契约与 CI 静态护栏。
 
@@ -62,7 +62,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 | 12 | `brew-parser` | `lib` | 独立 SQL 词法/语法解析与 AST（隔离解析器编译开销，保持优化器快速迭代） | `brew-common` |
 | 13 | `brew-planner` | `lib` | Binder、逻辑/物理计划 IR、阶段化逻辑优化器（规范化、通用关联子查询去相关/`DelimJoin`、等价类、列与谓词裁剪、基数估计、Join Ordering、受控 CTE 物化）、Physical Planner（访问路径、Runtime Filter 与动态 TopN 规划、输入布局重映射） | `brew-common`, `brew-parser`, `brew-expr`, `brew-catalog`, `brew-cellar`, `brew-txn` |
 | 14 | `brew-exec` | `lib` | 基于 `brew-pipeline` 的全量 SQL 向量化物理算子：`PhysicalTableScan`（通过 Cellar 读写事务视图、Mem-tier 与已提交文件）、Filter、Projection、Runtime Filter 构造与消费、分区并行与同构 Spill 重算子（Hash Join、Hash Aggregation/`DISTINCT`、Sort、TopN、Window、Materialized CTE）、SQL DML 与外部批次流统一写算子 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-cellar`, `brew-txn`, `brew-catalog`, `brew-expr`, `brew-functions`, `brew-planner` |
-| 15 | `brew-formats` | `lib` | 基于统一 `FileFormat` 契约聚合 Parquet / CSV 实现、外部裸 Vortex 文件扫描封装（复用 `brew-vortex`）、外部文件表函数（`read_parquet`、`read_csv`、`read_vortex`）、`COPY TO` 文件写 Sink，以及独立标明为内存列式交换边界（非 File Source）的 `arrow` 双向转换模块 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-vortex`, `brew-catalog`, `brew-functions` |
+| 15 | `brew-formats` | `lib` | 基于统一 `FileFormat` 契约聚合 Parquet / CSV / JSON / NDJSON / Arrow IPC 实现、外部裸 Vortex 文件扫描封装（复用 `brew-vortex`）、外部文件表函数（`read_parquet`、`read_csv`、`read_json`、`read_ndjson`、`read_arrow`、`read_vortex`）、`COPY TO` 文件写 Sink，以及独立标明为内存列式交换边界（非 File Source）的 `arrow` 双向转换模块 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-vortex`, `brew-catalog`, `brew-functions` |
 
 ### Layer 4 · 单机引擎装配、协议、客户端与二进制入口
 
@@ -137,12 +137,12 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 2. **`brew-pipeline` 独立于 SQL 与存储。**
    L1 架构要求查询、写入和后台 Data Compaction 共用 Morsel 驱动的 Pipeline 执行骨架，但 Data Compaction 属于 `brew-cellar` 的物理维护，不应经过 SQL 规划或反向依赖 `brew-exec`。将 `Source`/`Operator`/`Sink`、`PipelineSchedule`、`Event` 与 `PipelineExecutor` 下沉到 Layer 0 的 `brew-pipeline` 后，`brew-cellar` 与 `brew-exec` 分别面向 `brew-pipeline` 编程，彻底消除 `brew-cellar ↔ brew-exec` 循环依赖，同时使任务挂起、无丢唤醒、取消归还 Lease 与末用方状态回收可在无 SQL/存储依赖的单元测试中做确定性竞态验证。
 3. **单一对象存储原生协议（移除双轨 Catalog 与本地 WAL 元数据引擎）。**
-   旧架构中的 `brew-metastore-local`（自研本地 Commit WAL + 内存 BTree）与双轨 Catalog 已被统一取代。`brew-metastore` 提供与具体业务动作解耦的通用 Head Log（`Writer`/`Reader`/`Collector`）、Lease JSON 与 Store Contract（C1–C9）实现，同一协议透明覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`）。`brew-cellar` 直接基于 `brew-metastore` 构建状态机与 2PC，且仍完全独立于 `brew-catalog`、SQL 解析/优化/执行层及外部格式层。
-4. **彻底移除 `brew-vat`，由 Cellar 原生 Mem-tier 与 Head Log 内联小写入统一承载热写。**
+   旧架构中的独立本地 Commit WAL + 内存 BTree 元数据引擎与双轨 Catalog 已被统一取代。`brew-metastore` 提供与具体业务动作解耦的通用 Head Log（`Writer`/`Reader`/`Collector`）、Lease JSON 与 Store Contract（C1–C9）实现，同一协议透明覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`）。`brew-cellar` 直接基于 `brew-metastore` 构建状态机与 2PC，且仍完全独立于 `brew-catalog`、SQL 解析/优化/执行层及外部格式层。
+4. **彻底移除独立热写层，由 Cellar 原生 Mem-tier 与 Head Log 内联小写入统一承载热写。**
    高频小事务与热键 Upsert 不再引入独立的外部热日志与跨日志水位对齐机制。小写入先在 Cellar 原生 **Mem-tier** 内存写缓冲聚合，按确认点（Group Commit）批量提交：极小提交可直接内联载荷进 Head Log 记录，由后续 Checkpoint 统一刷成 L0 `.vortex` 文件；Mem-tier 的 Seal（inline shadow）与 Checkpoint 下沉在**同一条原子 Head 记录**中注册快照并清除 shadow（不变量 I16），从协议根部杜绝双日志脑裂。
 5. **统一 `FileFormat` 抽象 + 物理拆分 `brew-vortex` 与 `brew-formats`。**
-   - **语义统一**：在 `brew-common` 的 `FileFormat` / `FileSource` 抽象下，Vortex、Parquet、CSV 同等作为 File Source 接入读写路径。文件读取是否经过共享 `BufferManager` 块缓存取决于**托管归属**（Cellar 托管文件经共享块缓存，外部裸文件一律绕过），而非按文件格式划分。
-   - **Arrow 边界明确**：Apache Arrow 通用互操作与 Parquet/CSV 生态集中在 `brew-formats`，绝不反向约束 `brew-vector` 的压缩内存形态，亦不污染 Layer 0 与 `brew-vortex`；`brew-cellar` 写出 `data/<table_id>/deletions/delete_<uuidv7>.arrow` 删除向量文件时采用极简自包含 IPC 编解码（不引入重型 `parquet`/`csv` 生态）。
+   - **语义统一**：在 `brew-common` 的 `FileFormat` / `FileSource` 抽象下，Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 同等作为 File Source 接入读写路径。文件读取是否经过共享 `BufferManager` 块缓存取决于**托管归属**（Cellar 托管文件经共享块缓存，外部裸文件一律绕过），而非按文件格式划分。
+   - **Arrow 边界明确**：Apache Arrow 通用互操作与 Parquet/CSV/JSON 生态集中在 `brew-formats`，绝不反向约束 `brew-vector` 的压缩内存形态，亦不污染 Layer 0 与 `brew-vortex`；`brew-cellar` 写出 `data/<table_id>/deletions/delete_<uuidv7>.arrow` 删除向量文件时采用极简自包含 IPC 编解码（不引入重型 `parquet`/`csv` 生态）。
 6. **`brew-tap` / `brew-pgwire` / `brewtap` 协议与客户端隔离。**
    `brew-tap` 与 `brew-pgwire` 均仅依赖 `brew-common` 和 `brew-vector`，相互独立，且服务端通过 `brew-server` 桥接 `brew-engine`。客户端二进制 `brewtap` 与外部 Rust 采集器只需依赖 `brew-tap`（开启 `client` feature），完全零依赖 `brew-engine`、`brew-server` 和 `brew-pgwire`；`brew-server` 仅启用 `brew-tap` 的默认编解码能力。
 
@@ -175,7 +175,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | `CommitNumber` | `u64` | 单条 Head Log 内稠密单调递增的提交号（`commit`），命名日志状态、批对象、Checkpoint、Floor、不确定写解析与缓存释放 pin |
 | `SequenceNumber` | `i64` | 按表独立分配的稀疏单调序列号（`seq`），表内新记录 `seq` 必须严格高于历史已提交 `seq`，用于行可见性、删除向量与维护 Cutoff；维护任务不抽取新 `seq` |
 | `LeaseGeneration` | `u64` | 写单元/维护单元租约单调代际号，写入 Head（及状态内每单元表）作为唯一安全性 Fencing 依据 |
-| `BlockId` | `(DatabaseId, TableId, u64, u32)` 或等价复合结构 | 联合库、表、对象路径哈希/物理版本代号与文件内块序号构成共享块缓存全局唯一身份 |
+| `BlockId` | `(DatabaseId, FileId, u64, u32)` 或等价复合结构 | 联合库标识、文件标识、物理版本代号与文件内块序号构成共享块缓存全局唯一身份（与 [runtime.md](runtime.md) 第 5.1 节一致） |
 
 ### 4.2 统一错误分类（`BrewError` / `ErrorKind`）
 
@@ -217,7 +217,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | 5 | `brew-vortex` 与 Layer 0 全部 Crate 零重生态与零网络依赖 | 仅使用标准库及轻量无侵入基础设施 crate | `brew-common`、`brew-vector`、`brew-runtime`、`brew-pipeline`、`brew-vortex` 依赖 `arrow`、`parquet`、`csv` 或任何网络/协议库 | 污染最底层编译与运行面并引发 feature 扩散；CI 依赖图与 `cargo-deny` 直接失败 |
 | 6 | `brew-tap` 与 `brewtap` 隔离服务端与内核 | 仅依赖 `brew-common`、`brew-vector`（及 `brewtap` 依赖 `brew-tap`） | `brew-tap` 或 `brewtap` 依赖 `brew-engine`、`brew-server`、`brew-pgwire`、`brew-runtime` | 客户端二进制膨胀并泄露服务端内部依赖；CI 依赖图校验直接失败 |
 | 7 | `brew-server` 使用 `brew-tap` 默认不开启 `client` feature | `brew-server` 仅启用 `brew-tap` 的协议编解码默认 feature | `brew-server` 的依赖树中启用 `brew-tap/client` | 将客户端连接 SDK 依赖引入数据库服务端；CI `cargo metadata` / `cargo tree` feature 断言失败 |
-| 8 | 第三方重格式互操作生态仅限 `brew-formats` | `parquet`、`csv` 及通用 `arrow` 生态作为正式依赖仅允许出现在 `brew-formats`（测试辅助仅允许出现在 `dev-dependencies`） | 其他任意库或二进制的正常依赖树引入 `parquet`、`csv` 或外部元数据 DB 依赖 | 导致外部互操作依赖侵入内核或存储格式；CI 依赖图与 `cargo-deny` 直接失败 |
+| 8 | 第三方重格式互操作生态仅限 `brew-formats` | `parquet`、`csv`、外部 JSON 解析及通用 `arrow` 生态作为正式依赖仅允许出现在 `brew-formats`（测试辅助仅允许出现在 `dev-dependencies`） | 其他任意库或二进制的正常依赖树引入 `parquet`、`csv` 或外部元数据 DB 依赖 | 导致外部互操作依赖侵入内核或存储格式；CI 依赖图与 `cargo-deny` 直接失败 |
 
 ## 6. 落地目录布局与验收清单
 

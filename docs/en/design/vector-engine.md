@@ -51,14 +51,13 @@ The diagram below traces columnar batches from storage scans into `brew-vector`,
 | brew-expr + brew-functions (Layer 3 · evaluation, fused kernels & functions) |
 |                                                                              |
 |   +------------------------------------+   +------------------------------+  |
-|   | Compressed & Fused Fast Path       |   | #[non_exhaustive] Fallback   |  |
-|   | (zero Fallback overhead)           |   | - canonicalize_to_flat()     |  |
-|   | - 64-row word mask (MASK_FLOOR=64) |   | - generic Flat + Selection   |  |
-|   | - Tier-1 Fused math (BLOCK=256 +   |   | - 2-layer Fallback telemetry:|  |
-|   |   Chunk interval overflow proof)   |   |   (1) process atomic matrix  |  |
-|   | - BitPacked/Dict/Rle/Fsst/Const    |   |   (2) thread delta -> Profile|  |
-|   | - In-place compact batch aggregate |   +--------------+---------------+  |
-|   +-----------------+------------------+                  |                  |
+|   | Compressed & Fused Path (0 Fallback) |   | #[non_exhaustive] Fallback   |  |
+|   | - 64-row word mask (MASK_FLOOR=64) |   | - canonicalize_to_flat()     |  |
+|   | - Tier-1 Fused math (BLOCK=256 +   |   | - generic Flat + Selection   |  |
+|   |   Chunk interval overflow proof)   |   | - 2-layer Fallback telemetry:|  |
+|   | - BitPacked/Dict/Rle/Fsst/Const    |   |   (1) process atomic matrix  |  |
+|   | - In-place compact batch aggregate |   |   (2) thread delta -> Profile|  |
+|   +-----------------+------------------+   +--------------+---------------+  |
 |                     +------------------+------------------+                  |
 +----------------------------------------+-------------------------------------+
                                          | compressed/canonical Chunks & agg states
@@ -349,8 +348,7 @@ impl StringView {
     #[inline]
     pub fn is_inline(&self) -> bool { (self.length as usize) <= Self::MAX_INLINE_LEN }
 
-    /// Returns a big-endian u128 key 100% equivalent to lexicographical byte order when length <= 12
-    /// (exact even with embedded '\0' bytes and arbitrary non-UTF-8 BLOBs).
+    /// Returns a big-endian u128 key 100% equivalent to byte order when length <= 12 (incl. embedded '\0' and BLOBs).
     #[inline]
     pub fn inline_key(&self) -> Option<u128> {
         if !self.is_inline() {
@@ -423,8 +421,7 @@ pub struct Vector {
     form: Form,
 }
 
-/// Physical storage enum shared by Flat and compressed payloads (organized by physical width/layout,
-/// never duplicated per logical SQL type).
+/// Physical storage enum shared by Flat and compressed payloads (organized by width/layout, not per SQL type).
 #[derive(Clone)]
 pub enum Data {
     Bool(Bitmap),
@@ -668,8 +665,7 @@ pub struct ScalarArgs<'a> {
 pub trait ScalarFunction: Send + Sync {
     fn descriptor(&self) -> &FunctionDescriptor;
 
-    /// Optional: pre-compiles immutable state from literal arguments at ExpressionExecutor build time
-    /// (e.g., regex DFA, LIKE matcher).
+    /// Optional: pre-compiles immutable state from literal arguments at ExpressionExecutor build time (regex/LIKE).
     fn prepare(&self, _literal_args: &[Option<ScalarValue>]) -> Result<Option<Arc<dyn PreparedState>>, BrewError> {
         Ok(None)
     }
@@ -692,9 +688,8 @@ pub trait ScalarFunction: Send + Sync {
 To eliminate millions of per-group `Box<dyn Accumulator>` heap allocations, pointer chases, and per-row virtual calls in high-cardinality Hash Aggregation, `AggregateFunction` adopts an **In-Place compact byte-state layout contract** (aligned with DuckDB and Velox):
 
 ```rust
-/// Aggregates never box per-group heap objects; instead they declare a compact byte layout so
-/// Hash Aggregation lays multiple aggregate states contiguously inside managed memory rows and
-/// dispatches batch vectorized updates over aligned state pointers.
+/// Aggregates never box per-group heap objects; instead they declare a compact byte layout so Hash Aggregation
+/// lays multiple aggregate states contiguously inside managed rows and dispatches batch updates over state ptrs.
 pub trait AggregateFunction: Send + Sync {
     fn descriptor(&self) -> &FunctionDescriptor;
 
@@ -702,8 +697,7 @@ pub trait AggregateFunction: Send + Sync {
     fn state_size(&self) -> usize;
     fn state_align(&self) -> usize;
 
-    /// True only if the state owns external managed allocations needing explicit cleanup
-    /// (false for POD states like SUM/COUNT/AVG/MIN/MAX, enabling zero-loop teardown).
+    /// True only if the state owns external managed allocations needing explicit cleanup (false for POD states).
     fn needs_destroy(&self) -> bool { false }
 
     /// Initializes a batch of newly allocated group state slots.
@@ -785,7 +779,7 @@ pub trait TableFunction: Send + Sync {
 }
 ```
 
-Note: In-memory generator table functions (`range`, `generate_series`) supply `TableBatchProducer` directly from `brew-functions`, which `brew-exec`'s `PhysicalTableScan` wraps as a `brew-pipeline::Source`. External file table functions (`read_parquet`, `read_csv`, `read_vortex`) are registered by `brew-formats` (which depends on both `brew-pipeline` and `brew-functions`) and directly construct `brew-pipeline::Source` instances supporting async I/O suspension and Morsel splitting.
+Note: In-memory generator table functions (`range`, `generate_series`) supply `TableBatchProducer` directly from `brew-functions`, which `brew-exec`'s `PhysicalTableScan` wraps as a `brew-pipeline::Source`. External file table functions (`read_parquet`, `read_csv`, `read_json`, `read_ndjson`, `read_arrow`, `read_vortex`) are registered by `brew-formats` (which depends on both `brew-pipeline` and `brew-functions`) and directly construct `brew-pipeline::Source` instances supporting async I/O suspension and Morsel splitting.
 
 ## 7. Core Configurable Parameters and Default Thresholds
 

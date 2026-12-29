@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/metastore-txn.md)
 
-> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库或协调服务，彻底取代旧 JSON Table Metadata、AMT Manifest、双轨 Catalog、本地 Commit WAL 引擎与独立热写层。单表内事务对应单条原子 Head Record；跨表事务通过基于 `transactions/<id>/{intent,decision}` 的 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
+> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库或协调服务，彻底取代旧 JSON 表元数据、自适应清单树、双轨 Catalog、本地 Commit WAL 引擎与独立热写层。单表内事务对应单条原子 Head Record；跨表事务通过基于 `transactions/<id>/{intent,decision}` 的 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
 
 本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-metastore`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
 

@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
-> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除双轨 Catalog 与 `brew-vat`。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录承载；主键索引维持自研 4 KiB 对齐的全表主键 LSM-SST（`primary_key_lsm_v1`），其元数据托管于 Head Log 与增量 Checkpoint。单表事务对应单条原子 Head Record；跨表事务通过 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
+> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除双轨 Catalog 与独立热写层。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录承载；主键索引维持自研 4 KiB 对齐的全表主键 LSM-SST（`primary_key_lsm_v1`），其元数据托管于 Head Log 与增量 Checkpoint。单表事务对应单条原子 Head Record；跨表事务通过 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
 
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
@@ -159,13 +159,13 @@ Session 管理预备语句并支持**分层计划复用**：依次缓存解析�
 
 客户端可直接提交 SQL，也可通过结构化批量 API 追加或按主键更新。批量请求在 Engine 内表示为**一条 SQL 写入语句及其外部批次流**。写算子既可接收查询结果（如 `INSERT ... SELECT`），也可接收外部批次。公共批次契约只规定列、类型、行数和数据生命周期，不暴露内部 Chunk 布局，也不承诺零拷贝。
 
-**客户端结构化批量 API 与普通 SQL 会话显式事务边界清晰分离。** 结构化批量 API 的**单次请求对应一笔独立事务**：该请求携带的全部输入批次按单条语句原子提交或回滚，**不跨请求加入或复用显式 SQL 事务**。普通 SQL 会话则允许通过 `BEGIN` 开启跨多条请求的显式事务。两种写入入口沿用相同的目标表绑定、类型转换、约束检查和冲突处理规则；持久模式下，原生库将提交的写入持久化到本地。首版不另设 Write Engine。
+**客户端结构化批量 API 与普通 SQL 会话显式事务边界清晰分离。** 结构化批量 API 的**单次请求对应一笔独立事务**：该请求携带的全部输入批次按单条语句原子提交或回滚，**不跨请求加入或复用显式 SQL 事务**。普通 SQL 会话则允许通过 `BEGIN` 开启跨多条请求的显式事务。两种写入入口沿用相同的目标表绑定、类型转换、约束检查和冲突处理规则；持久模式下，原生库将提交的写入持久化到目标 `location`（对象存储或本地目录）。首版不另设 Write Engine。
 
 **查询引擎负责关系运算和表达式求值，Cellar 负责物理变更。** 通用条件更新可扫描数据，由查询引擎筛选目标行并计算新值。按主键更正时，写算子可直接传入一批主键和更正值，由 Cellar 批量定位并暂存变更，上层无须先取得物理位置。主键未命中时，普通更新不插入新行，Upsert 则按约束插入。
 
 ### 外部数据源与文件互操作
 
-Vortex、Parquet、CSV 在统一 `FileFormat` / `FileSource` 契约下同等作为文件数据源接入。外部裸文件（包括外部裸 `.vortex`、Parquet 与 CSV）统一通过表函数与 `PhysicalTableScan` 接入 Pipeline，无须构造完整的挂载库或 Catalog。Schema 在绑定阶段由用户显式声明或从文件元数据/样本推断。Parquet 支持列裁剪、基于 Row Group 统计的谓词与 Runtime Filter 裁剪、按 Morsel 并行扫描并直接解码为 `brew-vector`；CSV 支持列裁剪及语义安全条件下的按块并行扫描。文件读取是否经过原生共享块缓存取决于**托管归属**而非格式种类：Cellar 托管文件经共享块缓存，外部裸文件一律经由第 5 节的 `FileSystem`、I/O Manager 和 Memory Manager 受统一预算与取消控制，但**绕过原生库的共享块缓存**。Apache Arrow 明确作为内存列式交换边界（非 File Source），必要时在边界转换，不反向约束内部压缩布局。
+Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `FileSource` 契约下同等作为文件数据源接入。外部裸文件（包括外部裸 `.vortex`、Parquet、CSV、JSON/NDJSON 与 Arrow IPC）统一通过表函数与 `PhysicalTableScan` 接入 Pipeline，无须构造完整的挂载库或 Catalog。Schema 在绑定阶段由用户显式声明或从文件元数据/样本推断。Parquet 支持列裁剪、基于 Row Group 统计的谓词与 Runtime Filter 裁剪、按 Morsel 并行扫描并直接解码为 `brew-vector`；CSV 与 NDJSON 支持列裁剪及语义安全条件下的按块并行扫描。文件读取是否经过原生共享块缓存取决于**托管归属**而非格式种类：Cellar 托管文件经共享块缓存，外部裸文件一律经由第 5 节的 `FileSystem`、I/O Manager 和 Memory Manager 受统一预算与取消控制，但**绕过原生库的共享块缓存**。Apache Arrow 明确作为内存列式交换边界（非 File Source），必要时在边界转换，不反向约束内部压缩布局。
 
 外部文件导入复用标准 `INSERT ... SELECT` 写入 Pipeline、类型转换、约束检查、Sort Order 与单库原子提交。外部导出（`COPY (...) TO`）通过文件写 Sink 写出外部文件，其外部文件本身不纳入 MetaStore 事务提交或崩溃恢复，失败或取消时尽力清理未完成的外部文件，不承诺与库内变更跨系统原子提交；但若在显式事务中执行已受理的 `COPY TO` 并发生失败或取消，仍按第 3 节规则使该显式事务进入 `Failed` 并整笔回滚，不承诺“不影响所在库内事务”。外部文件不受 BrewDB MVCC 保护；若读取期间被外部原地修改、截断或删除，不保证可重复读，检测到格式损坏或不一致时必须明确报错。
 
@@ -332,7 +332,7 @@ Memory Manager 只能重新分配实际归还的额度。申请不得无限等�
 | Sort（全局 `ORDER BY`） | 必须支持 | 局部有序 Run 落盘与多路外排归并。 |
 | Materialized CTE / Delim 缓冲 | 必须支持 | 顺序写读临时块，避免共享物化撑爆大查询预算。 |
 | TopN（`ORDER BY ... LIMIT N`） | 无需独立 Spill | 有界小 `N` 走局部堆加全局归并；`N` 超阈值时规划器退化为 `Sort + Limit` 复用外排。 |
-| Window | 复用 Sort 分区，单分区内暂不 Spill | 通过外排完成分区与排序；单个超大窗口分区内的帧缓冲受内存预算约束，超限报错，后续扩展。 |
+| Window | 必须支持（外排分区 + 大分区页式 Spill） | 通过外排完成分区与排序；超大单窗口分区缓冲默认按页经 `SpillManager` 落盘（`window_spill_enabled = true`），不可落盘单帧聚合态或禁用落盘超限时明确报 `ResourceExhausted`。 |
 
 ### 文件系统、对象存储与 I/O 路径
 
@@ -421,7 +421,7 @@ Cellar 与 `brew-metastore` 制定各自的维护策略。Runtime 统一调度�
 
 Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。BrewDB 自研 `brew-vortex`（实现统一 `FileFormat` 契约，支持对齐 `main` 的 13 种整数/字符串编码与官方 Vortex 标准/扩展编码边界），在压缩数据与 `brew-vector` 间直接转换；Cellar 托管块经共享 `BufferManager` 缓存，外部裸 `.vortex` 绕过缓存。
 
-**热写与小写入原生内置于 Cellar（无独立 `brew-vat`）。** 写入在写者 Mem-tier 聚合后按确认点 Group Commit；极小提交直接内联进 Head Log 记录并由后续 Checkpoint 刷成 `.vortex`；Mem-tier 的 Seal（inline shadow）与 Checkpoint 下沉在**同一条原子 Head 记录**中注册快照并清除 Shadow（不变量 I16）。
+**热写与小写入原生内置于 Cellar（无独立热写层）。** 写入在写者 Mem-tier 聚合后按确认点 Group Commit；极小提交直接内联进 Head Log 记录并由后续 Checkpoint 刷成 `.vortex`；Mem-tier 的 Seal（inline shadow）与 Checkpoint 下沉在**同一条原子 Head 记录**中注册快照并清除 Shadow（不变量 I16）。
 
 **Deletion Vector** 按 Checkpoint/Seal 合并写出带 `delete_sequence` 列的 `delete_<uuidv7>.arrow`；`<= 4 KiB` 小删除集通过 `AddInlineDeleteFiles` 内联进 Record（有序 varint 键 / varint-delta 位置）；冷开并发读取（对象存储 64 / 本地 8）；键 DV 达 64 个触发全量 Rewrite；所有删除清理严格遵守含 `inline_rows_floor`、已裁剪 floor 与未决 `Prepare` Cutoff Cap 的 Coverage 规则。
 
@@ -524,8 +524,8 @@ Cellar 存储与元数据层从首版即采用对象存储原生协议（统一�
 | 去相关与受控 CTE 物化 | 执行含关联子查询的查询，核对改写为集合化 Join 并与参考结果一致。构造单次引用与多次引用 CTE（含易变函数），验证单次引用允许下推、多次引用按物化策略只求值一次，且物化缓冲超预算时可 Spill、最后消费方结束后可提前回收。 |
 | Runtime Filter 与动态 TopN | 对事实表与高选择率维度表执行内连接和外连接，对比开关 Runtime Filter 时的结果一致、文件/Part 跳过数增加，且外连接未误过滤保留侧。执行按时间倒序 `LIMIT N`，核对动态阈值提前跳过后续文件且结果与全扫一致。 |
 | 压缩态穿透与回退观测 | 覆盖 `BitPacked`、`Rle`、`Dictionary`、`StringView`、`Fsst`、`Constant`、`Gathered` 与 `Selection` 叠加及 NULL 边界，将压缩态路径与强制 `Flat` 路径逐行比对等价。核对慢路径回退计数器仅在未特化路径递增、快路径无回退，物化算子不长期持有共享缓存块 pin，并对照基准确认净收益。 |
-| 重算子 Spill 与统一 Pipeline | 约束内存预算，分别验证 Hash Join、高基数 Hash Aggregation/`DISTINCT`、Sort、Materialized CTE 触发分区 Spill 且结果正确，大 `N` 的 TopN 退化为外排，超大单窗口分区超预算时明确报错。核对主键点查与外部批量写入均经统一 Pipeline 执行并完整记录取消、内存与指标。 |
-| 外部文件与 Arrow 互操作 | 扫描外部裸 Vortex、Parquet 与 CSV 文件，验证 Parquet 列裁剪、Row Group 与 Runtime Filter 裁剪及并行扫描结果正确，且所有外部裸文件均绕过原生共享块缓存。通过 `INSERT ... SELECT` 导入原生表并原子提交；在显式事务中取消已受理的 `COPY TO` 导出，确认尽力清理未完成外部文件，且所在显式事务进入 `Failed` 并整笔回滚（不留部分库内修改）。模拟读取期间外部文件被截断或改坏，确认明确报错。对支持类型执行 Arrow 内存边界往返测试，核对定义、值与 NULL。 |
+| 重算子 Spill 与统一 Pipeline | 约束内存预算，分别验证 Hash Join、高基数 Hash Aggregation/`DISTINCT`、Sort、Window 大分区页式缓冲与 Materialized CTE 触发可控 Spill 且结果正确，大 `N` 的 TopN 退化为外排，禁用窗口落盘或不可落盘单帧超预算时明确报错。核对主键点查与外部批量写入均经统一 Pipeline 执行并完整记录取消、内存与指标。 |
+| 外部文件与 Arrow 互操作 | 扫描外部裸 Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 文件，验证 Parquet 列裁剪、Row Group 与 Runtime Filter 裁剪及并行扫描结果正确，且所有外部裸文件均绕过原生共享块缓存。通过 `INSERT ... SELECT` 导入原生表并原子提交；在显式事务中取消已受理的 `COPY TO` 导出，确认尽力清理未完成外部文件，且所在显式事务进入 `Failed` 并整笔回滚（不留部分库内修改）。模拟读取期间外部文件被截断或改坏，确认明确报错。对支持类型执行 Arrow 内存边界往返测试，核对定义、值与 NULL。 |
 
 ### Object-Native MetaStore 与服务层验收场景
 

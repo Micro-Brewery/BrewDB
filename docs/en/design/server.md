@@ -10,7 +10,7 @@ This is the seventh—and final Phase 1—subsystem detailed design document for
 
 ### 1.1 Layer 4 Crate Responsibilities and Dependency Guardrails
 
-This design strictly adheres to the finalized Layer 4 crate topology in [workspace.md](workspace.md) (4 library crates and 2 binary entry points, with no `brew-protocol` or `brew-cli` crates):
+This design strictly adheres to the finalized Layer 4 crate topology in [workspace.md](workspace.md) (4 library crates and 2 binary entry points, with no extra generic protocol or standalone CLI wrapper crates):
 
 | Crate | Kind | Direct Internal Dependencies | Core Responsibility Boundary | Strictly Forbidden |
 | --- | --- | --- | --- | --- |
