@@ -6,7 +6,7 @@
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
-This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. See [Cargo Workspace, Crate Topology, and Foundational Contracts](../design/workspace.md) for the crate layout, dependency layers, and shared foundational contracts, and `docs/en/design/` for subsystem detailed designs covering interfaces, physical formats, thresholds, and algorithms.
+This document translates the [Product Positioning and Design Goals (L0)](goal.md) into component responsibilities, execution paths, and acceptance criteria. It describes the intended design, which has yet to be implemented or validated. See [Cargo Workspace, Crate Topology, and Foundational Contracts](../design/workspace.md) for the crate layout, dependency layers, and shared foundational contracts, `docs/en/design/` for subsystem detailed designs covering interfaces, physical formats, thresholds, and algorithms, and [Engineering Implementation Roadmap](../roadmap.md) for the Phase 1 M0–M5 milestone plan.
 
 ## 1. Deployment, sessions, and attached databases
 

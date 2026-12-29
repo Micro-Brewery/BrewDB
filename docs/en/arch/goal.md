@@ -64,4 +64,4 @@ All performance targets must be verified under fixed hardware, software versions
 - **Maintenance beside the writer and concurrent writers:** Build on Cellar's per-table Head Log, file-level `ReplaceFiles`, per-unit lease fencing, Key Footprints, and read-dependent write validation to support remote maintenance nodes and concurrent writers; if cross-table consistent reads are needed later, evaluate co-locating tables on a shared Head Log or introducing a global `(table, commit)` frontier vector.
 - **Lakehouse ecosystem interoperability:** Support mounting external lake tables (such as Iceberg) as independent attached databases within the same Engine.
 
-See [System Architecture (L1)](architecture.md) for detailed component responsibilities, execution paths, storage format, and acceptance scenarios.
+See [System Architecture (L1)](architecture.md) for detailed component responsibilities, execution paths, storage format, and acceptance scenarios, and [Engineering Implementation Roadmap](../roadmap.md) for the Phase 1 milestone execution plan.

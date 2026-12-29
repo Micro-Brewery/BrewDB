@@ -64,4 +64,4 @@ BrewDB 不以“通用向量化引擎 + 封闭黑盒存储”为终点，而是�
 - **旁路维护与多写者扩展**：基于 Cellar 的每表 Head Log、文件级 `ReplaceFiles`、单元租约 Fencing、Key Footprint 与读依赖写验证，演进至独立维护节点与并发写者；若后续需要跨表一致读，可另行引入“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量方案。
 - **湖仓生态互操作**：支持将外部湖表（如 Iceberg）作为独立挂载库接入同一 Engine。
 
-具体组件职责、执行路径、存储格式与验收场景详见[总体架构（L1）](architecture.md)。
+具体组件职责、执行路径、存储格式与验收场景详见[总体架构（L1）](architecture.md)，第一阶段分里程碑工程实施计划详见[工程实施路线图](../roadmap.md)。
