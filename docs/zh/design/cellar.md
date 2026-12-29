@@ -1,76 +1,55 @@
-# BrewDB Cellar 表格式、自研 Vortex 编解码与 Vat 实时热写层详细设计
+# Cellar 开放表格式、Catalog 与 Vortex 存储设计
 
 中文 · [English](../../en/design/cellar.md)
 
-> **范围更新（2026-12-28）**　暂停引入 `brew-vat`。首版原生表通过 Cellar 读写，事务由 MetaStore 原子发布。下文涉及 Vat 的依赖、协议和验收场景仅保留供评估，首版实现与验收以本说明为准。
+> **首版范围**　BrewDB 默认使用 MetaStore Catalog，优先交付单库跨表快照隔离和原子提交。FS Catalog 独立于 MetaStore，完整跨表隔离是后续目标。暂停引入 `brew-vat`，相关协议、依赖与测试只供评估。
 
-本文是 BrewDB 单机重写项目的第五份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md)、[vector-engine.md](vector-engine.md)、[metastore-txn.md](metastore-txn.md) 中的资源、列式数据面与事务契约，落实为 `brew-vortex`、`brew-cellar` 与 `brew-vat` 三个核心存储 Crate 的工程级详细设计，覆盖三层存储协作与磁盘布局、对齐 `brewdb main` 的自研 Vortex 编码集与级联选择器、Cellar Table Metadata（JSON）与 AMT Data Manifest（紧凑二进制）、RoaringBitmap Delete Vector 与共享对象重打包、4 KiB 对齐主键 LSM-SST 与可选辅助索引边界、Schema/Partition/Sort 演进与显式时间列 TTL、三类独立 Compaction 与安全 GC、`brew-vat` 实时热写层与 Flush 状态机、可配置参数表及模块级验收与故障注入清单。
+Cellar 定义可独立读取的表格式、事务规则及 Catalog 接口。本文承接[设计目标](../arch/goal.md)和[总体架构](../arch/architecture.md)。模块边界见 [Workspace](workspace.md)，托管事务见 [MetaStore 与事务](metastore-txn.md)，I/O 与向量契约见 [Runtime](runtime.md) 和[向量引擎](vector-engine.md)。
 
-## 1. 存储三层协作总览与物理目录布局
+## 1. 表格式与 Catalog 边界
 
 ### 1.1 模块职责边界与依赖护栏
 
-按照 [workspace.md](workspace.md) 定义的 5 层单向依赖拓扑，BrewDB 原生存储严格坚持**控制面（`brew-metastore`）/ 开放列式数据底座（`brew-vortex` + `brew-cellar`）/ 实时热写层（`brew-vat`）三层严格解耦**。下表界定与本设计直接对应的三个存储 Crate 的职责与禁止越界边界：
+同一套不可变表文件可由不同的 Catalog 后端管理。每张表在任一时刻只有一个后端有权发布新版本。
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | 自研 Vortex 列式数据文件编解码器与 Reader/Writer：Row Group / Part 物理布局、13 种整数/字符串主线对等编码与受限深度级联、采样 `Chooser` 与 `tally` 耗时观测、文件/Part 级基础统计与可合并 HLL/KMV Sketch 同步生成、谓词/Runtime Filter 裁剪与延迟取列、扫描边界到 `brew-vector` 压缩态直映；实现统一 `FileFormat` 契约 | **零重第三方格式依赖（严禁引入 `arrow`/`parquet`/`csv`）**、零 SQL/Catalog/事务/网络依赖；不感知表快照、Manifest 或热写层 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 100% 纯粹 Cellar Format V1 Open Format + 原生单库多表 ACID 事务引擎：根 Table Metadata（JSON）与 Format Version/Reader-Writer Feature Flags、紧凑二进制 AMT Data Manifest、RoaringBitmap DV（内联/共享包）、4 KiB 对齐主键 LSM-SST 与可选辅助索引 `Index Section`、Metadata-only Schema/Partition/Sort 演进、显式时间列 TTL、三类独立 Compaction（Data 复用 `brew-pipeline`，Index/Metadata 独立）与安全物理 GC；原生单库多表 OCC 与 `MetaStore` 原子提交详见 [metastore-txn.md](metastore-txn.md) | **零 MemTable、零私有数据 WAL、零具体 `MetaStore` 后端依赖（严禁依赖 `brew-metastore-local`）、零 `brew-vat` 依赖、零 SQL/Catalog/Planner/Exec 依赖**；可脱离 SQL 引擎独立运行 |
-| `brew-vat` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-cellar` | 按库隔离的实时热写层（发酵槽）：顺序 Hot Log（`db/<db_id>/vat/hot.<seg>.log`）+ 内存可见投影 `VatMemTable`（原地吸收高频小事务与热键 Upsert）、通过 `CommitParticipant` 将每笔事务精确的 `(txn_id, vat_lsn_refs)` 帧引用并入 `brew-cellar` 的同一 `MetaStore` 原子提交、向上提供 `VatMemTable ∪ Cellar TableSnapshot` 联合读写视图、后台定量/定时批量 Flush 为标准大 `.vortex` 下沉至 `brew-cellar` 后按安全水位截断旧 Hot Log；大批量直接绕过透传 `brew-cellar` | 不得独立裁决提交（严格服从 `MetaStore` 权威提交集合与水位，杜绝双日志脑裂与回滚复活）；严禁依赖 `brew-metastore-local` 或 SQL/Catalog 层；`brew-cellar` 严禁反向依赖 `brew-vat` |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-txn`, `brew-vortex` | 表格式、扫描、维护、原生事务与 OCC，定义 `CellarCatalog`，提供独立 FS 路径 | 禁止依赖 `brew-metastore`、其具体实现、SQL Catalog、Vat 和查询执行层 |
 
-存储层全局遵循以下四条基础契约不变式（与 [workspace.md](workspace.md) 第 4.1 节、[runtime.md](runtime.md) 及 [vector-engine.md](vector-engine.md) 保持 100% 一致）：
+两种后端遵守以下约定。
 
-1. **混合分层稳定 ID 规范**：物理文件持久化命名一律使用 128-bit **`FileId(UUIDv7)`** 实现零协调全球唯一命名；文件随事务原子提交进入表 Data Manifest 时，由表权威元数据零额外协调单调分配表内紧凑序号 **`FileSeq(u64)`** 供主键 LSM 值 `(FileSeq, RowIdx)`、Delete Vector 与 Manifest 热路径使用；表内列使用 **`ColumnId(u32)`** 递增分配；逻辑提交版本 **`CommitVersion(u64)`** 与事务身份 **`TxnId(UUIDv7)`** 彻底解耦。
+1. `FileId(UUIDv7)` 唯一命名不可变文件，`FileSeq(u64)` 与 `ColumnId(u32)` 分别在表内标识文件与列。每张表独立递增 `TableVersion(u64)`。`TxnId(UUIDv7)` 标识一次事务，禁止用它推断提交顺序。
 2. **默认执行批大小与 SIMD 对齐**：`VECTOR_SIZE = 8192` 行（FastLanes 1024 行 SIMD Lane 的 8 倍），对齐 `.vortex` 的默认 `Part = 8,192` 行与 `Row Group = 122,880` 行（`15 × 8192`）。
 3. **统一 I/O 与缓存契约**：Linux 生产环境默认经 `brew-runtime::IoManager` 的 **`io_uring + O_DIRECT`（4 KiB 块对齐）** 执行物理读写；Cellar 托管的可重读块（`.vortex` 数据/统计块、主键 SST 块、共享 DV 包、AMT Manifest 节点）统一经 **`BufferManager` 分片 S3-FIFO** 缓存并向 `brew-vector` 暴露只读零拷贝 `RawBufferPin`，而私有文件写出、Hot Log 追加、Spill 与外部裸 `.vortex` 文件扫描一律绕过共享块缓存。
-4. **控制面与数据面绝对边界**：`MetaStore` 仅存库注册表、认证凭据、极小的库级提交指针（`TableMetaRef`、每笔事务的 `(txn_id, vat_lsn_refs)` 与刷盘水位）与可重建派生缓存，**零用户行数据**；全部列数据、DV、索引与 Manifest 本体均以不可变对象存储在库物理目录中。
+4. Catalog 管理表入口、提交记录和保留边界。表结构、布局和索引的权威内容在 Cellar 表文件中。MetaStore 只保存控制面信息和可重建缓存，不保存用户行。
 
-### 1.2 存储全链路协作与物理磁盘目录布局图
+### 1.2 两种后端与共享文件布局
 
-下图展示查询/写入/后台维护穿越 `brew-vat`、`brew-cellar`、`brew-vortex` 与 `brew-runtime` 的全链路控制流（细线）与数据/I/O 流（粗线）：
+SQL Catalog 负责名称解析和依赖校验。`CellarCatalog` 负责将表标识解析到受保护的已提交版本，接收事务变更并返回提交结果。无 SQL 引擎时，应用也可直接使用 Cellar。
 
 ```text
-+------------------------------------------------------------------------------+
-| brew-exec (PhysicalTableScan / Write Operators) 或 独立 Cellar / Vat 调用方  |
-+-------------------+-----------------------------------+----------------------+
-                    | 小事务 (<4 MiB) / 热键 Upsert     | 大批量 (>=4 MiB) 直写 /
-                    | & 统一联合读视图 (Vat ∪ Cellar)   | 独立 Cellar API / Compaction
-                    v                                   |
-+---------------------------------------------------+   |
-| brew-vat (Layer 2 · 实时热写层，按库隔离)         |   |
-|  - 顺序 Hot Log (db/<db_id>/vat/hot.<seg>.log)    |   |
-|  - ActiveMemTable + ImmutableMemTable[] (热键合并) |   |
-|  - CommitParticipant -> 写 (txn_id, vat_lsn_refs) |   |
-|  - 后台 Flush (64 MiB / 2s / 75% SoftLimit) ======+===+====+
-+-------------------------+-------------------------+   |    |
-                          | 联合读回落冷层快照          v    v
-+------------------------------------------------------------------------------+
-| brew-cellar (Layer 2 · 100% 纯 Open Format V1 + 原生多表 ACID 事务)          |
-|  +---------------------------+  +-----------------------------------------+  |
-|  | 元数据与可见性层          |  | 索引与物理维护层                        |  |
-|  | - Root Table Metadata JSON|  | - PK LSM-SST (L0/L1+, 4 KiB 对齐)       |  |
-|  | - Format Version & Flags  |  | - Optional Index Section (3-gram 等)    |  |
-|  | - AMT Data Manifest (BIN) |  | - Data Compaction (走 brew-pipeline)    |  |
-|  | - Roaring DV (内联/共享包)|  | - Index / Metadata Compaction / TTL / GC|  |
-|  +-------------+-------------+  +--------------------+--------------------+  |
-+----------------+-------------------------------------+-----------------------+
-                 | 读写不可变 .vortex 列式文件         | 原子提交指针 (无用户行)
-                 v                                     v
-+------------------------------------+  +--------------------------------------+
-| brew-vortex (Layer 1 · 自研编解码) |  | brew-metastore (Layer 1 · 纯抽象接口)|
-| - RG=122,880 / Part=8,192 行       |  | - 0x01 权威提交指针 (TableMetaRef +  |
-| - 13 种整数/串编码 + ALP + 级联    |  |   (txn_id, vat_lsn_refs) + 水位)     |
-| - 采样 Chooser + tally + HLL/KMV   |  | - 0x02 可清空重建派生缓存            |
-| - 压缩态直映 brew-vector + 延迟取列|  +--------------------------------------+
-+----------------+-------------------+
-                 | Cellar 托管块走 S3-FIFO 缓存 + RawBufferPin；私有写/外部文件直达
-                 v
-+------------------------------------------------------------------------------+
-| brew-runtime (Layer 0 · BufferManager S3-FIFO + IoManager io_uring/O_DIRECT) |
-+------------------------------------------------------------------------------+
+      Native client              SQL Catalog + Engine
+             |                            |
+             +---- Cellar transaction ----+
+                            |
+                CellarCatalog interface  <--- REST client via catalog server
+                            |
+                   one authority per table
+                  /                       \
+        FileSystemCatalog             MetaStoreCatalog
+        per-table Head CAS            MVCC + Atomic Batch
+        intent / decision             table heads + history
+                  \                       /
+                   TableMetaRef per table
+                            |
+             immutable Table Metadata JSON
+               /            |            \
+         Data AMT      Index Section     Dictionary Section
+       Vortex + DV       PK SST / idx          dict
 ```
 
-单机引擎数据目录 `<data_dir>/` 下的物理磁盘目录布局如下（严格与 [metastore-txn.md](metastore-txn.md) 第 3.1 节和第 6 节保持路径一致）：
+下图展示托管模式的本地布局。独立 FS 模式只需相同的 `tables/` 内容和第 1.4 节中的控制对象。
 
 ```text
 <data_dir>/
@@ -81,9 +60,6 @@
 │   └── wal.<seq>.log                           # 顺序 Commit WAL 段
 └── db/
     └── <db_id>/                                # 按 DatabaseId(UUIDv7) 隔离的单库物理目录
-        ├── vat/                                # brew-vat 按库隔离顺序 Hot Log（与 metastore-txn.md 对齐）
-        │   ├── hot.00000001.log                # 已下沉并待截断回收的旧段 (max_lsn <= vat_flushed_lsn)
-        │   └── hot.00000002.log                # 当前活跃顺序追加段 (4 KiB 对齐 + Group Commit fdatasync)
         └── tables/
             └── <table_id>/                     # 按 TableId(UUIDv7) 隔离的单表 Cellar Open Format 目录
                 ├── metadata/
@@ -104,7 +80,45 @@
                             └── <file_id>.idx   # 可选辅助/跳过加速段（如 64-bit 3-gram 签名段、向量/倒排段）
 ```
 
-> 路径与身份隔离不变量：目录路径仅用于对象定位；所有物理数据/元数据/索引文件均为**一次写入、永久不可变（Write-Once Immutable）**对象且以全局唯一 `FileId(UUIDv7)` 命名，提交前写入的孤立文件不被任何 `MetaStore` 提交指针引用，天然无覆盖写竞态，并可无缝平滑迁往对象存储。
+### 1.3 快照与提交契约
+
+**没有 Database Manifest。** Catalog 单独保存每张表的 Head 与提交历史。命名空间注册表只处理名称和身份变更。普通 DML 不更新全库表清单，也不校验共享的库级 Head。表文件的存在不能证明提交成功。跨表写入要求所有参与表处于同一后端的同一事务域，混合 FS 与托管表的原子写入在准备前拒绝。
+
+| 操作 | 契约 |
+| --- | --- |
+| `begin_snapshot` | 首次访问库、解析目录之前，按所需隔离级别取得并固定 `CatalogSnapshot`。后端返回带保留保护的不透明句柄，无法满足要求则在执行前拒绝。 |
+| `load_table_at(snapshot, table_id)` | 在同一视图中解析表定义、`TableVersion` 和 `TableMetaRef`，按需构造 `TableSnapshot`。晚访问的表也使用原视图。 |
+| `commit(txn_id, snapshot, changes)` | 提交受影响表的预期版本、不可变新入口、写集与目录依赖。整笔返回已提交、明确中止或结果未知。重复请求按事务身份核实，未知结果禁止盲重放。 |
+| 释放快照 | 在事务、扫描和维护任务退出后释放保护。仍被恢复、未决事务或活跃视图引用的版本禁止回收。 |
+
+读写事务先叠加自己的私有变更。写入方先持久化数据、DV、同步索引和表元数据，再校验逻辑行、唯一键、Schema 和目录依赖，保护校验结果直至发布。表 Head 变化后必须重新校验。只有能证明变更独立时，才可在新基线上重新生成受影响的元数据，处理 `FileSeq` 分配和索引引用。禁止直接覆盖新 Head。逻辑冲突交给调用方决定是否重试整笔事务。
+
+### 1.4 FileSystemCatalog 独立路径
+
+本地文件系统或对象存储承担发布和恢复。独立部署无需启动 MetaStore 或 SQL 服务。以下为逻辑路径，具体编码留给格式规范。
+
+```text
+catalog/registry
+tables/<table_id>/_meta/head
+tables/<table_id>/_meta/{commits,checkpoints}/...
+transactions/<txn_id>/{intent,decision}
+```
+
+- **单表。** 读者固定已提交表版本并保护其引用，后续写入不改变该视图。每表一个可变 Head，引用本表提交日志和检查点。先持久化不可变对象，再以原子条件写替换预期 Head，成功是单表发布点。不同表互不争用，同表各分区共享一次发布。后端缺乏可靠 CAS 或等效互斥与持久化保证时拒绝并发写。
+- **跨表。** 目标协议为两阶段提交。协调者先写 `intent` 列出参与表与预期版本，逐表 CAS 登记 `Prepare` 并保护写集。全部成功后才能以条件创建写入唯一的 `decision=commit`，中止也竞争同一决策对象。恢复者核实事务身份及决策，按表幂等 `Resolve`。决策不明时保留准备记录和文件，禁止自行推断中止。
+- **隔离边界。** 分别完成 Resolve 可能短暂暴露一新一旧的 Head。跨表 SI 是长期目标，需有一致的版本集合获取协议，并保证读取遇到未完成发布时能按同一决策解析或等待。逐表读取最新 Head 无法提供该保证。完成并验证前，FS 仅在已具备的能力范围内开放操作，拒绝要求完整跨表 SI 的请求，不静默降级。
+
+### 1.5 MetaStoreCatalog 托管路径
+
+BrewDB 首版由 `brew-engine` 装配适配器。MetaStore 在一个原子范围内存储分库前缀下的表 Head、版本历史、事务结果和参与提交的 SQL 目录记录。一次 `atomic_commit_batch` 校验受影响表及依赖，原子更新所有引用并记录决策。Group Commit 可共享同步，事务结果各自独立。托管提交不重复写 FS Head 或 FS 决策对象。不可变表文件仍须在发布前持久化。
+
+托管快照固定 MetaStore 的已发布 MVCC 读版本。后端负责定序，提交时不要求 Writer 比较全库上次提交号。即使表版本不同，读者也通过同一快照查找每张表的历史入口。若一次事务将 A 的 10 更新到 11、B 的 20 更新到 21，在提交前读取 A 的旧事务即使提交后才首次访问 B，也必须得到 20。新事务读取 11 和 21。快照保护同时覆盖表定义和所有可达文件。
+
+### 1.6 REST、独立读取与后端切换
+
+REST Catalog 提供对同一契约的远程访问。服务端选择 FS 或 MetaStore，传递快照范围、事务身份和错误语义。托管表的外部写入只能通过其权威服务提交。给定受保护的已提交 `TableMetaRef` 以及文件读取权限，Reader 可独立扫描完整表版本。发现最新版本、申请保护和提交仍须访问权威 Catalog。首版不提供外部快照租约或用户 Time Travel。
+
+迁移前必须阻止旧后端的新提交，处理在途和结果未知事务，保留活跃读者所需引用。核验表身份、版本历史及所有可达对象后才可切换唯一写入授权。迁移中断时不得同时开放两端写入，也不得在托管后端不可用时自动回退到 FS 写路径。
 
 ## 2. 自研 `brew-vortex`：编码集、级联选择与 `brew-vector` 映射
 
@@ -293,14 +307,14 @@ pub struct CodecTallyEntry {
 
 ## 3. Cellar Table Metadata（版本化 JSON）与 AMT Data Manifest（紧凑二进制）
 
-Cellar 将表元数据拆分为**极低频、人类与开放生态可读的根 Table Metadata（版本化 JSON）**与**高频、支持十万级文件微秒裁剪的 AMT Data Manifest（紧凑二进制）**两层结构，兼顾开放湖表可读性与极速扫描性能。
+根 Table Metadata 使用版本化 JSON，指向紧凑二进制 AMT 和索引、字典清单。未改变的分支可以跨版本共享。
 
 ### 3.1 根 Table Metadata（版本化 JSON）结构
 
-每次影响表的原子提交（或维护发布）生成一个不可变的根表元数据文件 `tables/<table_id>/metadata/meta.<file_id>.json`，由 `MetaStore` 权威提交记录中的 `TableMetaRef` 指向。核心结构如下：
+表变更和维护发布将新根写入 `tables/<table_id>/metadata/meta.<file_id>.json`。Catalog 原子登记 `TableMetaRef`，将表身份、表版本与根文件关联。文件中的数据版本均为表内版本，不写入后端 MVCC 时间戳。物理整理可发布新的表根，但必须保留未变更行的逻辑版本。
 
 ```rust
-use brew_common::{ColumnId, CommitVersion, FileId, FileSeq, TableId};
+use brew_common::{ColumnId, TableVersion, FileId, FileSeq, TableId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellarTableMetadata {
@@ -309,7 +323,7 @@ pub struct CellarTableMetadata {
     pub reader_features: Vec<String>,            // 正确读取必需能力清单（如 vortex_core_v1 等）
     pub writer_features: Vec<String>,            // 安全写入与维护必需能力清单
     pub optional_features: Vec<String>,          // 带回退路径的可选加速能力（如 optional_ngram_index_v1）
-    pub commit_version: CommitVersion,           // 产出本元数据文件的库级提交版本
+    pub table_version: TableVersion,           // 产出本元数据文件的表内版本
     pub current_schema_id: u32,
     pub schemas: Vec<SchemaSpec>,                // 历史多代 Schema，每列含稳定 ColumnId(u32)
     pub current_partition_spec_id: u32,
@@ -354,7 +368,7 @@ pub struct TtlSpec {
   "reader_features": ["vortex_core_v1", "vortex_brew_ext_v1", "delete_vector_roaring_v1"],
   "writer_features": ["vortex_core_v1", "vortex_brew_ext_v1", "delete_vector_roaring_v1", "primary_key_lsm_v1", "explicit_ttl_v1"],
   "optional_features": ["optional_ngram_index_v1"],
-  "commit_version": 4821,
+  "table_version": 4821,
   "current_schema_id": 3,
   "schemas": [ "...按 ColumnId 映射的历史 Schema 列表..." ],
   "current_partition_spec_id": 2,
@@ -393,7 +407,7 @@ Cellar Format V1 通过细粒度 Feature Flags 将格式演进与普通 DML 彻�
 | **状态 1：拒绝读写** | `format_version` 高于支持上限，或本地缺失 `reader_features` 中任意一项 | 立即返回 `ErrorKind::Unsupported`，拒绝一切读、写与维护 | 绝不产生静默错误可见性或解码乱码 |
 | **状态 2：仅允许只读** | 支持 `format_version` 与全部 `reader_features`，但缺失 `writer_features` 中任意一项 | 允许普通 `SELECT` 扫描与点查；拒绝一切 DML、DDL、Compaction 与 TTL 写入 | 防止旧版本写入破坏新表约束、索引或清理不变量 |
 | **状态 3：忽略加速并回退** | 全部必读/必写能力满足，仅缺失 `optional_features` 中声明了回退路径的加速项 | 读取时跳过该未知加速段，走基础 `.vortex` + DV 通用扫描路径；写入时按规范标记覆盖缺口或跳过增量构建 | 保证跨版本只读/查询平滑兼容与结果 100% 等价 |
-| **状态 4：按表显式原子升级** | 管理员显式执行表特性/格式升级（软件升级绝不自动改表） | 在单表原子提交前复核全部数据/索引兼容性，通过 `MetaStore` CAS 守卫原子发布新要求；阻止并发旧写入覆盖新要求；受保护的旧 `ReadView` 仍读原版本 | **严禁隐式降级**；升级失败原表零副作用 |
+| **状态 4：按表显式原子升级** | 管理员显式执行表特性/格式升级（软件升级绝不自动改表） | 在单表原子提交前复核全部数据/索引兼容性，通过 `CellarCatalog` 表版本守卫原子发布新要求；阻止并发旧写入覆盖新要求；受保护的旧 `ReadView` 仍读原版本 | **严禁隐式降级**；升级失败原表零副作用 |
 
 ### 3.3 AMT Data Manifest（紧凑二进制帧 + CRC32C）
 
@@ -423,7 +437,7 @@ Cellar Format V1 通过细粒度 Feature Flags 将格式演进与普通 DML 彻�
 每个 AMT 叶子数据文件条目 `DataFileEntry` 精确包含以下字段：
 
 ```rust
-use brew_common::{CommitVersion, FileId, FileSeq};
+use brew_common::{TableVersion, FileId, FileSeq};
 
 #[derive(Debug, Clone)]
 pub struct DataFileEntry {
@@ -436,7 +450,7 @@ pub struct DataFileEntry {
     pub row_count: u64,                     // 文件物理总行数（未扣 DV）
     pub live_row_count: u64,                // 扣除当前累计 DV 后的逻辑存活行数
     pub byte_size: u64,                     // .vortex 文件精确字节数
-    pub origin_commit_version: CommitVersion, // 首次发布该文件的库级提交版本
+    pub origin_table_version: TableVersion, // 首次发布该文件的表内版本
     pub file_stats: FileStatsSummary,       // 列级精确 Min/Max、Null 计数与文件内 HLL 偏移引用
     pub dv_ref: DvRef,                      // 无 / 内联 Roaring (<= 4 KiB) / 外部共享 DV 块引用
 }
@@ -516,7 +530,7 @@ pub enum DvRef {
 
 ### 4.2 累积语义与共享对象重打包回收解耦
 
-1. **单跳累积语义（零增量链合并）**：每个已提交表版本的 `DataFileEntry::dv_ref` 始终直接指向该文件在当前提交版本下的**完整累积 RoaringBitmap**。即便 `BufferManager` 缓存全空，读者加载对应单块即可精确获知该文件的全部失效行，无需沿多笔历史事务回溯拼装增量 DV 链。
+1. **单跳累积语义（零增量链合并）**：每个已提交表版本的 `DataFileEntry::dv_ref` 始终直接指向该文件在当前表版本下的**完整累积 RoaringBitmap**。即便 `BufferManager` 缓存全空，读者加载对应单块即可精确获知该文件的全部失效行，无需沿多笔历史事务回溯拼装增量 DV 链。
 2. **引用隔离与延迟释放**：由于一个共享 DV 对象 `dv/<file_id>.dv` 包含多个 `FileSeq` 的 DV 块，后续事务对其中某个文件生成新版 DV 块后，旧共享包内其他未变文件的块或历史快照仍可能引用该旧包。**只要旧共享对象中仍有哪怕 1 个块被当前活跃布局或任意受保护历史快照引用，GC 就绝不允许删除该旧共享对象**。
 3. **Metadata Compaction 重打包解耦**：当旧共享 DV 包的活跃块存活率跌破阈值（例如 `< 50%`）或碎片包数过多时，后台 **Metadata Compaction** 仅提取当前活跃 Manifest 仍在引用的有效 DV 块，顺序拷贝生成新的紧凑共享包 `dv/<new_file_id>.dv`，通过维护事务原子替换 AMT Manifest 中的 `DvRef::SharedPack` 指针（**全程零重写 `.vortex` 数据文件**）。新布局发布并待最后一个引用旧共享包的历史快照退出后，普通 GC 任务即可安全整文件删除旧 `dv/<old_file_id>.dv`。
 
@@ -527,7 +541,7 @@ pub enum DvRef {
 BrewDB 对有主键表实行严格清晰的**全表唯一主键不变量**：
 
 - **分区列独立于主键**：表可以按事件日期/小时声明 `Partition Spec`，同时以独立业务键（如 `trace_id` / `order_id`）声明主键；**主键唯一性约束始终覆盖整张表，绝不因按时间分区而退化为“分区内唯一”**；
-- **跨分区主键更新原子流**：当用户仅凭主键将一行记录的时间分区列从 `2026-12-27` 更新至 `2026-12-28` 时，单笔事务在内部原子完成三步动作：① 凭主键 LSM 定位旧位置 `(old_file_seq, old_row_idx)` 并在旧文件累积 DV 中标记该行失效；② 按新分区路由写出新行至新分区 `.vortex` 文件获得 `(new_file_seq, new_row_idx)`；③ 向主键 LSM 写入带新 `CommitVersion` 的 `Put -> (new_file_seq, new_row_idx)`。在 `MetaStore` 原子发布后，旧快照仅见旧分区旧行、新快照仅见新分区新行，任意时刻同一主键全局恰好可见一行。
+- **跨分区主键更新原子流**：当用户仅凭主键将一行记录的时间分区列从 `2026-12-27` 更新至 `2026-12-28` 时，单笔事务在内部原子完成三步动作：① 凭主键 LSM 定位旧位置 `(old_file_seq, old_row_idx)` 并在旧文件累积 DV 中标记该行失效；② 按新分区路由写出新行至新分区 `.vortex` 文件获得 `(new_file_seq, new_row_idx)`；③ 向主键 LSM 写入带新 `TableVersion` 的 `Put -> (new_file_seq, new_row_idx)`。在 `CellarCatalog` 原子发布后，旧快照仅见旧分区旧行、新快照仅见新分区新行，任意时刻同一主键全局恰好可见一行。
 
 ### 5.2 4 KiB 对齐自研 SSTable 物理格式（`index/pk/<file_id>.sst`）
 
@@ -564,7 +578,7 @@ BrewDB 对有主键表实行严格清晰的**全表唯一主键不变量**：
 3. **紧凑定位值 `PkLocatorValue`**：
 
 ```rust
-use brew_common::{CommitVersion, FileSeq};
+use brew_common::{TableVersion, FileSeq};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -579,7 +593,7 @@ pub struct PkLocatorValue {
     pub op: PkEntryOp,
     pub file_seq: FileSeq,             // 表内紧凑 64-bit 文件序号（经 Manifest 映至 FileId）
     pub row_idx: u32,                  // 文件内 32-bit 物理行号
-    pub commit_version: CommitVersion, // 该主键记录生效的逻辑提交版本号
+    pub table_version: TableVersion, // 该主键记录生效的逻辑提交版本号
 }
 
 #[derive(Debug, Clone)]
@@ -603,11 +617,11 @@ pub struct PkSstFooter {
 ### 5.3 LSM 分层、批量定位（`batch_lookup`）与可选辅助索引边界
 
 1. **LSM 分层结构（归口 `Index Section` 管理）**：
-   - **L0 层**：允许多个键范围重叠的 `Sorted Run`（每次 `brew-vat` Flush 或大批量直写提交追加一个新的 L0 Sorted Run），按提交顺序从最新到最旧依次探测；当 L0 Run 数达到 `pk_l0_compaction_trigger`（默认 `4`）时触发后台 **Index Compaction**；
+   - **L0 层**：允许多个键范围重叠的 `Sorted Run`（每次含主键变更的提交追加一个新的 L0 Sorted Run），按提交顺序从最新到最旧依次探测；当 L0 Run 数达到 `pk_l0_compaction_trigger`（默认 `4`）时触发后台 **Index Compaction**；
    - **L1+ 层（Leveled Compaction）**：每层至多 1 个 `Sorted Run`，由若干**键范围严格互不重叠**的 SST 组成。根据 `min_key`/`max_key` 二分定位，每个键在每个 L1+ 层至多探测 **1 个候选 SST**。
 2. **批量主键定位（`batch_lookup`）与按物理坐标聚合取列（`batch_fetch`）**：
    - 接收一批原始主键（允许含重复键、乱序键与缺失键），先记录输入位置映射并去重排序；
-   - 按优先级依次穿透探查：**本事务私有写缓冲 → `brew-vat` 热区 MemTable → Cellar L0（由新到旧）→ L1+（逐层）**；首个命中且 `commit_version <= read_view.commit_ver` 的条目即终结查找——`Put` 返回 `(FileSeq, RowIdx, CommitVersion)`，`Delete` 立即终止并返回未命中（绝不穿透至更旧 SST 导致已删键复活）；
+   - 先查本事务私有写缓冲，再按该表快照的 Index Section 从新到旧搜索 L0 和 L1+。选择 `table_version <= table_snapshot.version` 的最新条目。`Put` 返回 `(FileSeq, RowIdx, TableVersion)`，`Delete` 终止查找，不得复活旧值。
    - 将全部命中的 `(FileSeq, RowIdx)` 按 **`(FileSeq 升序, RowIdx 升序)`** 聚合归组后批量交由 `VortexReader` 按 Part/块顺序取列，最后按原输入位置映射还原顺序与重复项。物理坐标 `(FileSeq, RowIdx)` 严格封装在 `brew-cellar` 内部，绝不泄露给上层 SQL 算子。
 3. **可选辅助/跳过加速索引边界（`Index Section`）**：
    - 面向长文本 `LIKE '%foo%bar%'` 加速的逐行 **64-bit `3-gram` 签名段**（与 `brew-vortex` 的 `Sequence` 自动机协同：先以 `row_gram & pattern_needs == pattern_needs` 过滤掉 95%+ 不匹配行再走自动机）、未来的向量索引段或倒排索引段，一律存放在 `tables/<table_id>/index/sec/<index_id>/<file_id>.idx` 并由 `Index Section` 独立记录其覆盖的 `FileSeq` 集合；
@@ -648,7 +662,7 @@ TTL 规则与分区完全解耦，严格遵守以下语义与并发安全协议�
    - **第三级（Row-Level DV Masking）**：仅对跨越截止边界的部分过期文件（`file_min_ts + retention_ms <= cutoff_ts < file_max_ts + retention_ms`），读取时间列与主键列，为到期行生成 RoaringBitmap DV 屏蔽。
 4. **分批原子维护与并发更正保护**：
    - 每次 TTL 轮次固定统一判定时刻 `cutoff_ts`，按 **`ttl_batch_max_files`（默认 `64` 个文件/批）** 分批推进，避免单次大事务阻塞长快照或撑爆内存；
-   - 每批维护事务在同一 `MetaStore` 原子提交中**同步发布 Manifest 文件摘除、部分过期 DV 更新以及对应主键 LSM `Delete` 墓碑**，确保新快照的点查与全表扫描 100% 一致；
+   - 每批维护事务在同一 `CellarCatalog` 原子提交中**同步发布 Manifest 文件摘除、部分过期 DV 更新以及对应主键 LSM `Delete` 墓碑**，确保新快照的点查与全表扫描 100% 一致；
    - 发布前在定序检查中扫描并发前台提交：若某到期行在 TTL 扫描后被用户并发更正时间列“拯救”回保留期内，或有新插入记录落入窗口，**必须保留这些有效行**，绝不误删；若无法安全合并则静默放弃本批并基于新快照重试。
 
 ## 7. 三类独立 Compaction（Data / Index / Metadata）与安全 GC
@@ -668,17 +682,17 @@ Cellar 将物理维护解耦为职责清晰、互不阻塞的**三类独立 Comp
 2. **无主键表稳定 `LogicalRowId` 保留**：对于无主键表，每个输出 `.vortex` 伴随维护压缩态的原始行身份继承（保留每行首次写入时赋予的 `LogicalRowId(origin_file_seq, origin_row_idx)`），既能在搬迁后继续精确区分值完全相同的多条重复行，又确保物理搬迁本身与用户并发 `UPDATE`/`DELETE` **完全免疫、零写冲突**。
 3. **发布前条件校验与并发写入零冲突合并**：
    - Compaction 基于基线快照 `base_ver` 执行全程零锁重排；
-   - 准备发布前进入极短无 I/O 定序检查，扫描 `committed_history` 中 `(base_ver .. current_seq_ver]`：
+   - 以本表的基线版本为起点，在发布前校验至当前 Head 的变更和在途写集。
      - 若发生破坏兼容性的 DDL（如删除参与列或不兼容类型迁移），安静丢弃本轮输出并按新快照重调度；
      - **主键位置条件更新**：仅对仍严格匹配原行身份、原逻辑版本与原物理位置 `(old_file_seq, old_row_idx)` 的未变更行，向主键 LSM 写入指向新输出文件 `(new_file_seq, new_row_idx)` 的定位更新；
      - **并发更正/删除补 DV 屏蔽**：若某输入行在 Compaction 期间已被前台事务更新或删除，**直接在新生成的输出 `.vortex` 对应行号上补齐 RoaringBitmap DV 屏蔽**，完整保留前台事务的新副本与主键指向；
-     - 同一 `MetaStore` 原子批同时切换新数据文件、新 DV 与主键 LSM 位置映射，旧快照继续无感知读取旧文件。
+     - 同一 `CellarCatalog` 原子批同时切换新数据文件、新 DV 与主键 LSM 位置映射，旧快照继续无感知读取旧文件。
 
 ### 7.2 Index Compaction（不重写 `.vortex`）
 
 - **主键 LSM Leveled Compaction**：当 L0 层重叠 Sorted Run 数量达到 `pk_l0_compaction_trigger`（默认 `4`）或某 L1+ 层字节数超层容预算时，后台任务将目标 L0 Run 与 L1 键范围重叠的 SST 执行多路保序归并，写出新的严格互不重叠的 4 KiB 对齐 SST（同步重建 Split-Block Bloom/Ribbon Filter 与两级稀疏索引），通过维护事务原子替换 `Index Section` 中的 Run 列表，**全程零重写 `.vortex`**。
 - **墓碑安全清理不变量**：同一主键的多个历史版本仅保留对 `active_snapshots` 仍可见的必要版本；`PkEntryOp::Delete` 墓碑**仅当同时满足两个条件时才允许物理消除**：
-  1. `tombstone.commit_version <= safe_watermark`（所有早于该删除的历史快照均已退出）；
+  1. `tombstone.table_version <= table_safe_version`（所有早于该删除的历史快照均已退出）；
   2. 目标合并输出位于 LSM 最底层（或严格验证更深层中没有任何 SST 的 `[min_key, max_key]` 与该键重叠），彻底杜绝旧层历史 `Put` 复活。
 - **可选二级索引段独立合并**：如 `3-gram` 签名段或未来向量/倒排段按各自策略独立合并碎片段并原子切换 `Index Section` 覆盖清单。
 
@@ -691,12 +705,12 @@ Cellar 将物理维护解耦为职责清晰、互不阻塞的**三类独立 Comp
 
 物理文件回收作为普通 `brew-runtime` 后台定时/事件驱动任务执行（不构建 `brew-pipeline`），遵循严苛的**四重安全门禁**：
 
-1. **先逻辑退出**：目标物理文件（旧 `.vortex`、旧 `.sst`、旧共享 `.dv`、旧 `.dict`、旧 `.amt`、旧 `meta.<file_id>.json`）必须已从当前表元数据、所有 `MetaStore` 权威提交窗口与冷表 `baseline/<table_id>` 中彻底退出（即 `safe_watermark` 已严格越过其退役版本）；
+1. **先逻辑退出**。Catalog 从全部受保护快照、冷表基线和维护任务推导每表安全版本 `table_safe_version`。仅当所有保留入口都不再引用对象时，才允许回收。不能把后端读版本直接与表版本比较。
 2. **无活跃快照与在用引用**：确认不存在任何持有该版本 `ReadView` 的活跃事务、未结束扫描或 `BufferManager` 中 `pin_count > 0` 的固定块；
-3. **无在途 I/O 与恢复依赖**：确认 `inflight_io == 0` 且该文件不再被任何崩溃恢复点（含 `MetaStore` Checkpoint/WAL 或 `Vat` 未刷盘重放区）引用；
+3. **排除在途及恢复引用**。确认 `inflight_io == 0`，并检查准备中的事务、未决提交、FS 日志、后端检查点和迁移保护。
 4. **严禁目录枚举或时间推断**：绝不凭目录列表或文件修改时间猜测文件是否“孤立未提交”；回滚事务与异常崩溃遗留的未提交私有文件，一律由事务中止记录或启动恢复对比已提交权威集合后显式登记进安全 GC 待删队列再 unlink。
 
-## 8. `brew-vat` 实时热写层详细设计与 Flush 状态机
+## 8. 暂缓的 `brew-vat` 热写层与 Flush 状态机
 
 `brew-vat`（发酵槽）位于 Layer 2，作为 `brew-cellar` 之上的按库隔离实时热写层，专门解决 OLAP 列式开放表格式在面对高频小事务（单行/微批 `INSERT`）与 AI Agent `traces`/`spans` 热键频繁 `UPSERT`/`UPDATE` 时的小文件风暴与 DV 碎片难题，同时保持 `brew-cellar` 本身 100% 纯粹。
 
@@ -864,7 +878,7 @@ pub struct VatTableReadView {
 
 ### 9.2 模块级验收、交叉读写与故障注入清单
 
-以下 12 项可执行单元测试、双向互操作检验、性能微基准与故障注入验收直接落地在 `brew-vortex`、`brew-cellar` 与 `brew-vat` 各自测试套件中：
+以下是待实现后执行的验收场景。第 10–12 项和其他场景的 Vat 分支暂缓，FS 跨表能力按第 1.4 节单独验收。
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
@@ -881,3 +895,8 @@ pub struct VatTableReadView {
 | 11 | **`brew-vat` 并发交错回滚/提交崩溃过滤与 `CommitVersion` 乱序重放** | ① 事务 A 写入 Hot Log `LSN 10` 后回滚，事务 B 写入 Hot Log `LSN 11` 并在 `MetaStore` 提交后立即注入崩溃重启。② 事务 C 写键 `kc`（`LSN 20`），事务 D 随后写另一键 `kd`（`LSN 21`）。让 D 先提交、C 后提交，在两者均未 Flush 到 Cellar 时注入崩溃并重启 | ① 重启恢复**严格仅恢复 B，绝不复活已回滚的 A（LSN 10）**。② 检查恢复时的应用顺序，确认先 D 后 C，各应用一次。核对 `kd` 和 `kc` 的值与原写入一致，各自的 `CommitVersion` 与崩溃前的提交记录一致 |
 | 12 | **在途活跃事务阻塞 `vat_flushed_lsn` 推进与 `MetaStore` 提交记录钉扎验收** | 事务 A 写入 Hot Log `LSN 10` 并保持活跃可提交态；事务 B 写入 `LSN 11`、提交并触发后台 `Vat` Flush 与 `MetaStore` 水位裁剪；核验水位与提交记录留存后，提交事务 A 并立即注入崩溃重启 | Flush 与水位裁剪后，`vat_flushed_lsn` 严格保持 `< 10`（不提前截断含 LSN 10 的热日志段），且所有恢复所需的未下沉 `MetaStore` `commit/<ver>` 记录均被钉扎保留未被提前裁剪；A 提交后崩溃重启，A 与 B 按精确 `CommitVersion` 顺序完整恢复、零丢失零重复 |
 | 13 | **全局字典与混合覆盖** | 跨文件重复值、不同字典同码异值、同值异码、NULL、字典降级、Vat 更正与 DV 删除混读。交错执行两轮字典扩展，保留旧快照，再注入字典块缺失 | 与全量解码的过滤、分组、DISTINCT 和等值连接一致。并发扩展不复用冲突码，旧快照可读，缺少必需块时报错。比较构建内存、文件总大小和查询耗时 |
+| 14 | 独立读与依赖 | 在无 MetaStore、SQL 服务和网络连接的环境中，用本地文件与受保护的表入口扫描 | 结果含正确的 Schema、DV 和主键可见性，依赖图无 MetaStore |
+| 15 | FS 并发发布 | 同时写不同表，再令两个 Writer 以同一表 Head 发布 | 不同表均成功。同一预期 Head 至多一次替换，落败者不得覆盖已提交变更 |
+| 16 | 托管跨表 SI | 读 A 后原子修改 A、B 及目录，再在旧事务首次读 B。分别在批次持久化前后崩溃 | 旧视图全旧，新视图全新。恢复无部分发布。无关表并发提交不触发库级守卫失败 |
+| 17 | FS 两阶段恢复与能力声明 | 在 Prepare、决定写入及部分 Resolve 后中断，再重复恢复 | 决策唯一，未决对象受保护，完成后各表结果一致。完整 SI 验证前明确拒绝该隔离请求 |
+| 18 | 单一发布权 | 切换后端途中断开连接，旧 Writer 重试或 REST 重发同一事务 | 不双写、不重复发布，未知结果可核实，受保护的旧版本仍可读 |

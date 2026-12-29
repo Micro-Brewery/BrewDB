@@ -1,76 +1,55 @@
-# BrewDB Cellar Table Format, In-House Vortex Codecs, and Vat Real-Time Hot Tier Detailed Design
+# Cellar open table format, catalogs and Vortex storage
 
 [中文](../../zh/design/cellar.md) · English
 
-> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+> **First release**  BrewDB defaults to the MetaStore Catalog and prioritizes snapshot isolation and atomic commits across tables in one database. The FS Catalog runs independently of MetaStore. Full cross-table isolation on FS is a later goal. Work on `brew-vat` is on hold. Its protocols, dependencies and tests are for evaluation only.
 
-This is the fifth subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md), sections 5 and 6 of the [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource, columnar data-plane, and transaction contracts in [runtime.md](runtime.md), [vector-engine.md](vector-engine.md), and [metastore-txn.md](metastore-txn.md) into an implementation-ready engineering design for the three core storage crates `brew-vortex`, `brew-cellar`, and `brew-vat`. It covers three-tier storage collaboration and disk layout, the `brewdb main`-parity in-house Vortex codec suite and cascading chooser, Cellar Table Metadata (JSON) and AMT Data Manifest (compact binary), RoaringBitmap Delete Vectors and shared object repacking, the 4 KiB-aligned primary-key LSM-SST and optional secondary index boundary, Schema/Partition/Sort evolution and explicit time-column TTL, three independent Compactions and safe GC, the `brew-vat` real-time hot tier and Flush state machine, configurable parameters, and the module-level acceptance and fault-injection checklist.
+Cellar defines a portable table format, transaction rules and a catalog interface. This design follows the [goals](../arch/goal.md) and [architecture](../arch/architecture.md). See the [workspace](workspace.md) for module boundaries, [MetaStore and transactions](metastore-txn.md) for managed commits, and the [runtime](runtime.md) and [vector engine](vector-engine.md) for I/O and vector contracts.
 
-## 1. Storage Three-Tier Collaboration Overview and Physical Directory Layout
+## 1. Table format and catalog boundaries
 
 ### 1.1 Module Responsibility Boundaries and Dependency Guardrails
 
-Following the 5-layer unidirectional dependency topology defined in [workspace.md](workspace.md), BrewDB native storage strictly enforces a **three-tier decoupled architecture: Control Plane (`brew-metastore`) / Open Columnar Storage Foundation (`brew-vortex` + `brew-cellar`) / Real-Time Hot Write Tier (`brew-vat`)**. The table below delineates the responsibilities and forbidden cross-boundary behaviors of the three storage crates covered in this document:
+Different catalog backends can manage the same immutable table format. Exactly one backend may publish versions of a given table at a time.
 
 | Crate | Layer | Direct Internal Dependencies | Core Responsibility Boundary | Strictly Forbidden Behaviors |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | In-house Vortex columnar file codecs and Reader/Writer: Row Group / Part physical layout, 13 `main`-parity integer/string codecs with bounded cascading, sampled `Chooser` and `tally` telemetry, inline file/Part statistics plus mergeable HLL/KMV sketches, predicate/Runtime Filter pruning and late column fetch, and scan-boundary mapping to `brew-vector` compressed forms; implements the unified `FileFormat` contract | **Zero heavy third-party format dependencies (must never pull in `arrow`, `parquet`, or `csv`)**, zero SQL/Catalog/transaction/network dependencies; unaware of table snapshots, Manifests, or the hot write tier |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 100% pure Cellar Format V1 Open Format + native per-database multi-table ACID transaction engine: root Table Metadata (JSON) with Format Version and Reader/Writer Feature Flags, compact binary AMT Data Manifest, RoaringBitmap DVs (inline and shared packs), 4 KiB-aligned primary-key LSM-SST and optional `Index Section` accelerants, metadata-only Schema/Partition/Sort evolution, explicit time-column TTL, three independent Compactions (Data via `brew-pipeline`, Index/Metadata standalone), and safe physical GC; native multi-table OCC and atomic `MetaStore` commits are detailed in [metastore-txn.md](metastore-txn.md) | **Zero MemTable, zero private data WAL, zero concrete `MetaStore` backend dependency (must never depend on `brew-metastore-local`), zero `brew-vat` dependency, zero SQL/Catalog/Planner/Exec dependencies**; operates standalone without the SQL engine |
-| `brew-vat` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-cellar` | Per-database real-time hot write tier (fermentation vat): sequential Hot Log (`db/<db_id>/vat/hot.<seg>.log`) + in-memory visible `VatMemTable` (absorbing high-frequency small transactions and hot-key Upserts in place), embedding exact per-transaction `(txn_id, vat_lsn_refs)` frame references into `brew-cellar`'s single `MetaStore` atomic commit via `CommitParticipant`, exposing a unified `VatMemTable ∪ Cellar TableSnapshot` read/write view upward, and batch-flushing in the background into large standard `.vortex` files in `brew-cellar` before truncating old Hot Logs past the safe watermark; bulk writes pass directly through to `brew-cellar` | Must never decide commits independently (strictly subordinate to `MetaStore`'s authoritative committed set and watermarks, eliminating dual-log split-brain and abort resurrection); must never depend on `brew-metastore-local` or SQL/Catalog layers; `brew-cellar` must never depend on `brew-vat` |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-txn`, `brew-vortex` | Table format, scans, maintenance, native transactions and OCC. Defines `CellarCatalog` and provides the standalone FS path | No dependency on `brew-metastore`, its implementations, SQL Catalog, Vat or the query execution layer |
 
-The entire storage subsystem enforces four foundational cross-layer invariants (100% consistent with Section 4.1 of [workspace.md](workspace.md), [runtime.md](runtime.md), and [vector-engine.md](vector-engine.md)):
+Both backends follow these conventions.
 
-1. **Hybrid layered stable ID discipline:** Persistent physical files are named globally without coordination via 128-bit **`FileId(UUIDv7)`**; upon atomic commit into a table's Data Manifest, the table's authoritative metadata assigns a monotonic compact per-table **`FileSeq(u64)`** with zero extra coordination for primary-key LSM values `(FileSeq, RowIdx)`, Delete Vectors, and Manifest hot paths; table columns use monotonic **`ColumnId(u32)`**; logical **`CommitVersion(u64)`** is completely decoupled from transaction identity **`TxnId(UUIDv7)`**.
+1. `FileId(UUIDv7)` names immutable files. `FileSeq(u64)` and `ColumnId(u32)` identify files and columns within a table. Each table advances its own `TableVersion(u64)`. `TxnId(UUIDv7)` identifies a transaction and conveys no commit order.
 2. **Default execution batch size and SIMD alignment:** `VECTOR_SIZE = 8192` rows (`8 ×` FastLanes 1024-value SIMD lanes), matching `.vortex`'s default `Part = 8,192` rows and `Row Group = 122,880` rows (`15 × 8192`).
 3. **Unified I/O and cache contract:** Linux production deployments default to **`io_uring + O_DIRECT` (4 KiB block alignment)** through `brew-runtime::IoManager`; Cellar-managed rereadable blocks (`.vortex` data/stats blocks, PK SST blocks, shared DV packs, AMT Manifest nodes) flow through **`BufferManager`'s sharded S3-FIFO** cache and expose zero-copy read-only `RawBufferPin` handles to `brew-vector`, whereas private file writes, Hot Log appends, Spill files, and external raw `.vortex` scans bypass the shared block cache.
-4. **Strict control-plane vs. data-plane boundary:** `MetaStore` holds only database registries, credentials, tiny per-database commit pointers (`TableMetaRef`, per-transaction `(txn_id, vat_lsn_refs)`, and flush watermarks), and rebuildable derived caches with **zero user row payloads**; all columnar data, DVs, indexes, and Manifest trees live as immutable objects in the database's physical directory.
+4. The catalog manages table references, commit records and retention. Cellar files define the authoritative schema, layout and indexes. MetaStore holds control metadata and rebuildable caches only. User rows stay in data files.
 
-### 1.2 End-to-End Storage Pipeline and Physical Disk Directory Layout
+### 1.2 Two backends and a shared file layout
 
-The diagram below illustrates control flow (thin lines) and data/I/O flow (thick lines) across `brew-vat`, `brew-cellar`, `brew-vortex`, and `brew-runtime` for queries, writes, and background maintenance:
+The SQL Catalog resolves names and checks dependencies. `CellarCatalog` resolves table IDs to protected committed versions, accepts transaction changes and returns commit outcomes. Applications can also use Cellar directly without a SQL engine.
 
 ```text
-+------------------------------------------------------------------------------+
-| brew-exec (PhysicalTableScan / Write Operators) or Standalone Cellar / Vat   |
-+-------------------+-----------------------------------+----------------------+
-                    | small txns (<4 MiB) / hot Upsert  | bulk (>=4 MiB) direct /
-                    | & unified read view (Vat ∪ Cellar)| standalone Cellar / Compaction
-                    v                                   |
-+---------------------------------------------------+   |
-| brew-vat (Layer 2 · real-time hot tier, per-db)   |   |
-|  - Hot Log (db/<db_id>/vat/hot.<seg>.log)         |   |
-|  - ActiveMemTable + ImmutableMemTable[] (coalesce)|   |
-|  - CommitParticipant -> (txn_id, vat_lsn_refs)    |   |
-|  - Bg Flush (64 MiB / 2s / 75% SoftLimit) ========+===+====+
-+-------------------------+-------------------------+   |    |
-                          | unified read fallback       v    v
-+------------------------------------------------------------------------------+
-| brew-cellar (Layer 2 · 100% pure Open Format V1 + native multi-table ACID)   |
-|  +---------------------------+  +-----------------------------------------+  |
-|  | Metadata & Visibility     |  | Indexes & Physical Maintenance          |  |
-|  | - Root Table Metadata JSON|  | - PK LSM-SST (L0/L1+, 4 KiB aligned)    |  |
-|  | - Format Version & Flags  |  | - Optional Index Section (3-gram, etc.) |  |
-|  | - AMT Data Manifest (BIN) |  | - Data Compaction (via brew-pipeline)   |  |
-|  | - Roaring DV (inline/pack)|  | - Index / Metadata Compaction / TTL / GC|  |
-|  +-------------+-------------+  +--------------------+--------------------+  |
-+----------------+-------------------------------------+-----------------------+
-                 | read/write immutable .vortex files  | atomic commit ptrs (no rows)
-                 v                                     v
-+------------------------------------+  +--------------------------------------+
-| brew-vortex (Layer 1 · codecs)     |  | brew-metastore (Layer 1 · pure trait)|
-| - RG=122,880 / Part=8,192 rows     |  | - 0x01 auth commit ptrs (TableMetaRef|
-| - 13 int/str codecs + ALP + cascade|  |   (txn_id, vat_lsn_refs) + wmarks)   |
-| - Sampled Chooser + tally + HLL/KMV|  | - 0x02 droppable derived cache       |
-| - Direct brew-vector map + late rd |  +--------------------------------------+
-+----------------+-------------------+
-                 | Cellar blocks via S3-FIFO + RawBufferPin; private/external direct
-                 v
-+------------------------------------------------------------------------------+
-| brew-runtime (Layer 0 · BufferManager S3-FIFO + IoManager io_uring/O_DIRECT) |
-+------------------------------------------------------------------------------+
+      Native client              SQL Catalog + Engine
+             |                            |
+             +---- Cellar transaction ----+
+                            |
+                CellarCatalog interface  <--- REST client via catalog server
+                            |
+                   one authority per table
+                  /                       \
+        FileSystemCatalog             MetaStoreCatalog
+        per-table Head CAS            MVCC + Atomic Batch
+        intent / decision             table heads + history
+                  \                       /
+                   TableMetaRef per table
+                            |
+             immutable Table Metadata JSON
+               /            |            \
+         Data AMT      Index Section     Dictionary Section
+       Vortex + DV       PK SST / idx          dict
 ```
 
-The standalone engine's physical directory layout under `<data_dir>/` (100% path-aligned with Sections 3.1 and 6 of [metastore-txn.md](metastore-txn.md)) is structured as follows:
+The following tree shows local managed storage. Standalone FS uses the same `tables/` contents and the control objects in Section 1.4.
 
 ```text
 <data_dir>/
@@ -81,9 +60,6 @@ The standalone engine's physical directory layout under `<data_dir>/` (100% path
 │   └── wal.<seq>.log                           # Sequential Commit WAL segments
 └── db/
     └── <db_id>/                                # Per-database physical directory keyed by DatabaseId(UUIDv7)
-        ├── vat/                                # brew-vat per-database sequential Hot Log (matches metastore-txn.md)
-        │   ├── hot.00000001.log                # Flushed older segment awaiting truncation (max_lsn <= vat_flushed_lsn)
-        │   └── hot.00000002.log                # Active append-only segment (4 KiB aligned + Group Commit fdatasync)
         └── tables/
             └── <table_id>/                     # Per-table Cellar Open Format root keyed by TableId(UUIDv7)
                 ├── metadata/
@@ -104,7 +80,45 @@ The standalone engine's physical directory layout under `<data_dir>/` (100% path
                             └── <file_id>.idx   # Optional secondary/skip accelerant segment (e.g., 64-bit 3-gram)
 ```
 
-> Path and identity isolation invariant: Directory paths only locate objects. Every physical data, metadata, and index file is **write-once immutable** and named by a globally unique `FileId(UUIDv7)`. Uncommitted files written before commit are never referenced by any `MetaStore` pointer, eliminating overwrite races and ensuring seamless future migration to object storage.
+### 1.3 Snapshot and commit contract
+
+**There is no Database Manifest.** The catalog keeps a head and history for each table. The namespace registry handles name and identity changes only. Ordinary DML neither updates a database-wide table list nor checks a shared database head. File existence cannot establish commitment. A multi-table write requires one transaction domain on one backend. Reject mixed FS and managed writes before prepare.
+
+| Operation | Contract |
+| --- | --- |
+| `begin_snapshot` | Acquire and pin a `CatalogSnapshot` at first database access before resolving catalog objects. The backend returns an opaque protected handle or rejects the requested isolation level before execution. |
+| `load_table_at(snapshot, table_id)` | Resolve the definition, `TableVersion` and `TableMetaRef` in the same view. Construct each `TableSnapshot` on demand, even for a table first touched later. |
+| `commit(txn_id, snapshot, changes)` | Supply expected versions, immutable new references, write sets and catalog dependencies for affected tables. Return committed, definitively aborted or outcome unknown for the transaction. Check repeated requests by transaction identity. Never blindly replay an unknown outcome. |
+| Release snapshot | Release protection after transactions, scans and maintenance finish. Retain versions needed by recovery, pending transactions or active views. |
+
+Readers overlay their own private changes. Writers persist data, DVs, synchronous indexes and table metadata, then validate logical rows, unique keys, schemas and catalog dependencies. Protect validation until publication. A changed head requires revalidation. Only proven independent changes may be rebased by rebuilding affected metadata, reconciling `FileSeq` allocation and index references. Never overwrite a newer head unconditionally. The caller decides whether to retry a logical conflict as a whole transaction.
+
+### 1.4 Standalone FileSystemCatalog
+
+Local filesystems or object stores handle publication and recovery without a MetaStore or SQL service. The paths below are logical. The format specification will define their encoding.
+
+```text
+catalog/registry
+tables/<table_id>/_meta/head
+tables/<table_id>/_meta/{commits,checkpoints}/...
+transactions/<txn_id>/{intent,decision}
+```
+
+- **Single table.** Readers pin a committed table version and its references for a stable view across later writes. One mutable head references the table log and checkpoints. Persist immutable objects first. A successful conditional replacement of the expected head publishes the change. Different tables advance independently. Partitions within one table publish together. Reject concurrent writes without reliable CAS or equivalent exclusion and durability.
+- **Multiple tables.** The target protocol uses two-phase commit. The coordinator writes an `intent` listing participants and expected versions, then records `Prepare` by CAS on each head and protects the write set. Only after all prepare successfully can it create the unique `decision=commit` object conditionally. Abort competes for the same object. Recovery verifies transaction identity and decision and applies `Resolve` idempotently per table. An uncertain decision keeps prepared records and files protected. Never infer abort from uncertainty.
+- **Isolation.** Separate resolves may briefly expose a mix of old and new heads. Full cross-table SI is a longer-term goal. It requires consistent capture of table versions and a read protocol that resolves pending publication against one decision or waits. Independent latest-head reads cannot provide this guarantee. Until verified, FS exposes only supported operations and rejects requests for full cross-table SI without silently relaxing isolation.
+
+### 1.5 Managed MetaStoreCatalog
+
+In the first release, `brew-engine` assembles the adapter. MetaStore keeps per-table heads, history, transaction outcomes and participating SQL catalog records under database prefixes in one atomic scope. One `atomic_commit_batch` validates affected tables and dependencies, changes all references and records the decision atomically. Group commit may share a sync while preserving individual outcomes. Managed commits never mirror writes into FS heads or FS decision objects. Immutable table files still require durability before publication.
+
+A managed snapshot pins a published MetaStore MVCC read version. The backend orders commits without requiring writers to compare the previous database commit number. One snapshot resolves each table's historical reference despite different table versions. Suppose a commit moves A from 10 to 11 and B from 20 to 21. A transaction that read A at 10 must still read B at 20 even if it first accesses B after publication. A new transaction sees 11 and 21. Protection covers definitions and all reachable files.
+
+### 1.6 REST, standalone reads and backend migration
+
+The REST Catalog exposes the same contract remotely. The server selects FS or MetaStore and preserves snapshot scope, transaction identity and error semantics. External writers to managed tables must commit through the authoritative service. With a protected committed `TableMetaRef` and file access, a reader can independently scan that table version. Latest-version discovery, protection and publication require the authority. External snapshot leases and user time travel remain outside the first release.
+
+Fence new commits on the old backend before migration, resolve in-flight and uncertain transactions, and retain references for active readers. Verify table identities, history and reachable objects before transferring exclusive write authority. A failed migration must never enable two writers on different backends. An unavailable managed backend never authorizes fallback FS writes.
 
 ## 2. In-House `brew-vortex`: Codec Suite, Cascading Selection, and `brew-vector` Mapping
 
@@ -293,14 +307,14 @@ Respecting the encoding ownership boundary in Section 4.2 of [vector-engine.md](
 
 ## 3. Cellar Table Metadata (Versioned JSON) and AMT Data Manifest (Compact Binary)
 
-Cellar splits table metadata into two tiers: **low-frequency, open-ecosystem-readable root Table Metadata (versioned JSON)** and a **high-frequency, microsecond-prunable AMT Data Manifest (compact binary)**, combining open lakehouse inspectability with high-throughput scan performance.
+Versioned Table Metadata JSON references the compact binary AMT, index and dictionary manifests. Unchanged branches can be shared across versions.
 
 ### 3.1 Root Table Metadata (Versioned JSON) Schema
 
-Every table-mutating atomic commit or maintenance publication writes an immutable root table metadata file `tables/<table_id>/metadata/meta.<file_id>.json`, referenced by `TableMetaRef` inside `MetaStore`'s authoritative commit record:
+Table changes and maintenance write a new root to `tables/<table_id>/metadata/meta.<file_id>.json`. The catalog atomically registers a `TableMetaRef` binding table identity and version to that root. Data versions in files are table-local and independent of backend MVCC timestamps. Physical maintenance may publish a new root but must preserve the logical version of unchanged rows.
 
 ```rust
-use brew_common::{ColumnId, CommitVersion, FileId, FileSeq, TableId};
+use brew_common::{ColumnId, TableVersion, FileId, FileSeq, TableId};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CellarTableMetadata {
@@ -309,7 +323,7 @@ pub struct CellarTableMetadata {
     pub reader_features: Vec<String>,            // Required capabilities for correct reading
     pub writer_features: Vec<String>,            // Required capabilities for safe writing & maintenance
     pub optional_features: Vec<String>,          // Optional accelerants with safe fallback paths
-    pub commit_version: CommitVersion,           // Database commit version that produced this file
+    pub table_version: TableVersion,           // Table version that produced this file
     pub current_schema_id: u32,
     pub schemas: Vec<SchemaSpec>,                // Historical schemas with stable ColumnId(u32)
     pub current_partition_spec_id: u32,
@@ -355,7 +369,7 @@ Illustrative versioned JSON root metadata document:
   "reader_features": ["vortex_core_v1", "vortex_brew_ext_v1", "delete_vector_roaring_v1"],
   "writer_features": ["vortex_core_v1", "vortex_brew_ext_v1", "delete_vector_roaring_v1", "primary_key_lsm_v1", "explicit_ttl_v1"],
   "optional_features": ["optional_ngram_index_v1"],
-  "commit_version": 4821,
+  "table_version": 4821,
   "current_schema_id": 3,
   "schemas": [ "...historical SchemaSpecs keyed by ColumnId..." ],
   "current_partition_spec_id": 2,
@@ -394,7 +408,7 @@ Strict enforcement of the **L1 Four-State Compatibility Matrix** from Section 6 
 | **State 1: Reject Read & Write** | `format_version` exceeds supported version, or any required `reader_features` flag is missing | Immediately return `ErrorKind::Unsupported` for all reads, writes, and maintenance | Never exposes silent visibility corruption or misdecoded data |
 | **State 2: Read-Only Mode** | `format_version` and all `reader_features` are supported, but one or more `writer_features` are missing | Allow ordinary `SELECT` scans and lookups; reject all DML, DDL, Compaction, and TTL writes | Prevents older writers from violating newer constraints, indexes, or cleanup invariants |
 | **State 3: Ignore Accelerant & Fallback** | All required read/write features hold; only an `optional_features` accelerant with a defined fallback is unknown | Ignore the unknown accelerant section on read and execute the general `.vortex` + DV scan path; record coverage gap or skip incremental update on write | Smooth cross-version query compatibility with 100% equivalent results |
-| **State 4: Explicit Per-Table Atomic Upgrade** | Administrator explicitly upgrades table format/features (software upgrade never auto-mutates tables) | Re-verify data/index compatibility before commit and publish atomically with a `MetaStore` CAS guard so concurrent older writers cannot overwrite new requirements; protected old `ReadView`s keep reading the prior version | **Implicit downgrade is strictly forbidden**; failed upgrade leaves zero side effects |
+| **State 4: Explicit Per-Table Atomic Upgrade** | Administrator explicitly upgrades table format/features (software upgrade never auto-mutates tables) | Re-verify data/index compatibility before commit and publish atomically with a `CellarCatalog` table version guard so concurrent older writers cannot overwrite new requirements; protected old `ReadView`s keep reading the prior version | **Implicit downgrade is strictly forbidden**; failed upgrade leaves zero side effects |
 
 ### 3.3 AMT Data Manifest (Compact Binary Frames + CRC32C)
 
@@ -424,7 +438,7 @@ To prune 100,000+ `.vortex` files in microseconds without JSON parsing overhead 
 Each AMT Leaf `DataFileEntry` stores the following exact fields:
 
 ```rust
-use brew_common::{CommitVersion, FileId, FileSeq};
+use brew_common::{TableVersion, FileId, FileSeq};
 
 #[derive(Debug, Clone)]
 pub struct DataFileEntry {
@@ -437,7 +451,7 @@ pub struct DataFileEntry {
     pub row_count: u64,                     // Total physical rows in file (before DV masking)
     pub live_row_count: u64,                // Logical live rows after subtracting cumulative DV
     pub byte_size: u64,                     // Exact byte length of the .vortex file
-    pub origin_commit_version: CommitVersion, // First commit version that published this file
+    pub origin_table_version: TableVersion, // First table version that published this file
     pub file_stats: FileStatsSummary,       // Per-column exact Min/Max, null counts, in-file HLL ref
     pub dv_ref: DvRef,                      // None / Inline Roaring (<= 4 KiB) / SharedPack offset ref
 }
@@ -517,7 +531,7 @@ pub enum DvRef {
 
 ### 4.2 Cumulative Semantics and Shared Object Repacking Reclamation
 
-1. **Single-hop cumulative semantics (zero delta-chain merging):** Every committed `DataFileEntry::dv_ref` points directly to the **complete cumulative RoaringBitmap** for that `FileSeq` at that commit version. Even with a completely cold `BufferManager`, readers fetch one block to determine exact row visibility without chasing historical delta DV chains.
+1. **Single-hop cumulative semantics (zero delta-chain merging):** Every committed `DataFileEntry::dv_ref` points directly to the **complete cumulative RoaringBitmap** for that `FileSeq` at that table version. Even with a completely cold `BufferManager`, readers fetch one block to determine exact row visibility without chasing historical delta DV chains.
 2. **Reference isolation and deferred deletion:** Because one `dv/<file_id>.dv` shared pack holds DV blocks for multiple `FileSeq`s, subsequent updates to one file may leave other blocks still referenced by the active layout or older snapshots. **As long as even 1 block in an older shared pack is referenced by the active layout or any protected historical snapshot, GC must never delete that pack file.**
 3. **Decoupled reclamation via Metadata Compaction:** Once an older shared pack's live-block ratio drops below threshold (e.g., `< 50%`) or pack fragmentation grows, background **Metadata Compaction** copies only the DV blocks still referenced by the current active Manifest into a fresh compact `dv/<new_file_id>.dv` and atomically switches Manifest `DvRef::SharedPack` references (**without rewriting any `.vortex` data files**). Once the last historical snapshot referencing the old pack exits, GC safely unlinks the entire old `dv/<old_file_id>.dv`.
 
@@ -528,7 +542,7 @@ pub enum DvRef {
 BrewDB enforces a strict **table-wide primary key uniqueness invariant**:
 
 - **Partition columns are independent of the primary key:** A table may partition by event day or hour while declaring an independent business key (`trace_id`, `order_id`) as its primary key; **uniqueness holds across the entire table, never merely within a single partition**;
-- **Atomic cross-partition update flow:** When an update changes a row's partition timestamp column from `2026-12-27` to `2026-12-28` by primary key alone, a single atomic transaction performs three actions: (1) locate `(old_file_seq, old_row_idx)` via PK LSM and mask it in the old file's cumulative DV; (2) write the updated row into a new `.vortex` under the new partition yielding `(new_file_seq, new_row_idx)`; (3) append a PK LSM `Put -> (new_file_seq, new_row_idx)` stamped with the new `CommitVersion`. After atomic `MetaStore` publication, old snapshots see only the old partition row and new snapshots see only the new partition row—never duplicates or missing keys.
+- **Atomic cross-partition update flow:** When an update changes a row's partition timestamp column from `2026-12-27` to `2026-12-28` by primary key alone, a single atomic transaction performs three actions: (1) locate `(old_file_seq, old_row_idx)` via PK LSM and mask it in the old file's cumulative DV; (2) write the updated row into a new `.vortex` under the new partition yielding `(new_file_seq, new_row_idx)`; (3) append a PK LSM `Put -> (new_file_seq, new_row_idx)` stamped with the new `TableVersion`. After atomic `CellarCatalog` publication, old snapshots see only the old partition row and new snapshots see only the new partition row—never duplicates or missing keys.
 
 ### 5.2 4 KiB-Aligned In-House SSTable Physical Format (`index/pk/<file_id>.sst`)
 
@@ -565,7 +579,7 @@ Core physical encoding rules:
 3. **Compact locator value `PkLocatorValue`:**
 
 ```rust
-use brew_common::{CommitVersion, FileSeq};
+use brew_common::{TableVersion, FileSeq};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -580,7 +594,7 @@ pub struct PkLocatorValue {
     pub op: PkEntryOp,
     pub file_seq: FileSeq,             // Compact per-table 64-bit file seq (mapped to FileId via Manifest)
     pub row_idx: u32,                  // 32-bit in-file physical row ordinal
-    pub commit_version: CommitVersion, // Logical commit version of this PK entry
+    pub table_version: TableVersion, // Logical table version of this PK entry
 }
 
 #[derive(Debug, Clone)]
@@ -604,11 +618,11 @@ pub struct PkSstFooter {
 ### 5.3 LSM Levels, Batch Lookup (`batch_lookup`), and Optional Secondary Index Boundary
 
 1. **LSM hierarchy (managed under `Index Section`):**
-   - **L0:** Multiple `Sorted Run`s with overlapping key ranges (each `brew-vat` Flush or bulk direct commit appends a new L0 Sorted Run), probed in reverse commit order (newest to oldest); reaching `pk_l0_compaction_trigger` (default `4`) schedules background **Index Compaction**;
+   - **L0:** Multiple `Sorted Run`s with overlapping key ranges (each PK-changing commit appends a new L0 Sorted Run), probed in reverse commit order (newest to oldest); reaching `pk_l0_compaction_trigger` (default `4`) schedules background **Index Compaction**;
    - **L1+ (Leveled Compaction):** At most one `Sorted Run` per level composed of strictly key-disjoint SSTs; binary search over `min_key`/`max_key` narrows each key to **at most 1 candidate SST per level**.
 2. **Batch primary-key lookup (`batch_lookup`) and coalesced column fetch (`batch_fetch`):**
    - Accepts a batch of raw keys (preserving input ordinals, duplicate keys, and misses), deduplicates and sorts them internally;
-   - Probes strictly in priority order: **transaction-private write buffer → `brew-vat` MemTables → Cellar L0 (newest→oldest) → L1+ (level by level)**; the first entry with `commit_version <= read_view.commit_ver` terminates search (`Put` yields `(FileSeq, RowIdx, CommitVersion)`; `Delete` terminates immediately as a miss so older SSTs never resurrect deleted keys);
+   - Check private writes first, then L0 and L1+ from newest to oldest in the table snapshot’s Index Section. Select the newest entry with `table_version <= table_snapshot.version`. A `Put` returns `(FileSeq, RowIdx, TableVersion)`. A `Delete` ends the lookup without reviving older values.
    - Sorts and groups all resolved `(FileSeq, RowIdx)` coordinates by **`(FileSeq asc, RowIdx asc)`** for coalesced sequential `VortexReader` column fetches, then reconstructs input ordering and duplicates via an index map. Physical `(FileSeq, RowIdx)` coordinates remain strictly encapsulated inside `brew-cellar`.
 3. **Optional secondary / skip index boundary (`Index Section`):**
    - Accelerants such as per-row **64-bit `3-gram` signature** segments for long-text `LIKE '%foo%bar%'` (pre-filtering 95%+ non-matching rows via `row_gram & pattern_needs == pattern_needs` before running `brew-vortex`'s `Sequence` automaton), future vector indexes, or inverted segments reside strictly under `tables/<table_id>/index/sec/<index_id>/<file_id>.idx` with explicit covered `FileSeq` sets recorded in `Index Section`;
@@ -649,7 +663,7 @@ TTL operates independently of partitioning under crisp, deterministic concurrenc
    - **Tier 3 (Row-Level DV Masking):** Only straddling files (`file_min_ts + retention_ms <= cutoff_ts < file_max_ts + retention_ms`) read the timestamp and PK columns to emit RoaringBitmap DV masks for expired rows.
 4. **Batched atomic maintenance and concurrent-rescue protection:**
    - Each TTL round freezes a single `cutoff_ts` and processes at most **`ttl_batch_max_files` (default `64` files/batch)** per maintenance transaction to bound memory and commit latency;
-   - Each batch atomically publishes Manifest file removals, partial-file DVs, and corresponding PK LSM `Delete` tombstones in one `MetaStore` commit so point lookups and scans stay 100% consistent;
+   - Each batch atomically publishes Manifest file removals, partial-file DVs, and corresponding PK LSM `Delete` tombstones in one `CellarCatalog` commit so point lookups and scans stay 100% consistent;
    - Pre-commit reconciliation inspects concurrent foreground commits: any row concurrently updated back inside the retention window or newly inserted is **strictly preserved**; if safe reconciliation cannot be proven, the batch aborts quietly and retries on a fresh snapshot.
 
 ## 7. Three Independent Compactions (Data / Index / Metadata) and Safe GC
@@ -669,17 +683,17 @@ Cellar separates physical maintenance into **three independent Compactions** plu
 2. **Stable `LogicalRowId` preservation for keyless tables:** On keyless tables, compacted `.vortex` outputs preserve each row's original `LogicalRowId(origin_file_seq, origin_row_idx)` assigned on first insert, keeping identical duplicate rows distinguishable and ensuring physical relocation produces **zero conflicts** with concurrent user `UPDATE`/`DELETE`.
 3. **Conditional pre-publish reconciliation (zero user write conflicts):**
    - Compaction runs lock-free against base snapshot `base_ver`;
-   - Before publication, a brief I/O-free reconciliation scans `committed_history` across `(base_ver .. current_seq_ver]`:
+   - Before publication, validate changes from the base table version through the current head and check in-flight writes.
      - On incompatible DDL (e.g., dropped column or incompatible type migration), quietly discard outputs and reschedule on a fresh snapshot;
      - **Conditional PK locator update:** Update PK LSM locators to `(new_file_seq, new_row_idx)` **only** for rows still matching their original identity, logical version, and physical location `(old_file_seq, old_row_idx)`;
      - **DV masking for concurrent foreground mutations:** For any input row concurrently updated or deleted by foreground users during compaction, **attach a RoaringBitmap DV mask to the newly written output `.vortex` row** so foreground commits win unconditionally;
-     - One atomic `MetaStore` commit swaps in the new data files, DVs, and PK locator updates while older snapshots continue reading old files undisturbed.
+     - One atomic `CellarCatalog` commit swaps in the new data files, DVs, and PK locator updates while older snapshots continue reading old files undisturbed.
 
 ### 7.2 Index Compaction (No `.vortex` Rewrite)
 
 - **PK LSM Leveled Compaction:** Triggered when L0 overlapping Sorted Runs reach `pk_l0_compaction_trigger` (default `4`) or a deep level exceeds its byte budget. Background workers merge target L0 Runs with key-overlapping L1 SSTs into new strictly key-disjoint 4 KiB-aligned SSTs (rebuilding Split-Block Bloom/Ribbon Filters and two-level sparse indexes) and atomically swap `Index Section` references with **zero `.vortex` rewrites**.
 - **Safe tombstone purging invariant:** Older versions of a key are retained while required by `active_snapshots`. A `PkEntryOp::Delete` tombstone may be physically dropped **only when both conditions hold simultaneously**:
-  1. `tombstone.commit_version <= safe_watermark` (no active snapshot can still observe pre-delete state);
+  1. `tombstone.table_version <= table_safe_version` (no active snapshot can still observe pre-delete state);
   2. The merge target is the bottommost LSM level (or no deeper SST's `[min_key, max_key]` overlaps that key), guaranteeing older `Put` entries can never resurrect.
 - **Optional secondary index merging:** Secondary accelerants (`3-gram` segments, future vector/inverted segments) merge independently and swap `Index Section` coverage lists atomically.
 
@@ -692,12 +706,12 @@ Cellar separates physical maintenance into **three independent Compactions** plu
 
 Physical file reclamation executes as a lightweight `brew-runtime` background task (without constructing a `brew-pipeline`), enforcing a **four-gate safety invariant**:
 
-1. **Logical retirement first:** Candidate physical files (`.vortex`, `.sst`, shared `.dv`, `.dict`, `.amt`, old `meta.<file_id>.json`) must have fully exited the active table metadata, active `MetaStore` commit window, and cold-table `baseline/<table_id>` entries (i.e., `safe_watermark` strictly exceeds their retirement version);
+1. **Logical retirement.** Derive each `table_safe_version` from protected snapshots, cold-table baselines and maintenance. Reclaim an object only when no retained reference reaches it. Never compare a backend read version directly to a table version.
 2. **Zero active snapshots or cache pins:** No active `ReadView`, running scan, or `BufferManager` block with `pin_count > 0` references the file;
-3. **Zero in-flight I/O or recovery dependency:** `inflight_io == 0`, and no crash-recovery anchor (`MetaStore` Checkpoint/WAL or `Vat` unflushed replay range) references the file;
+3. **Exclude in-flight and recovery references.** Require `inflight_io == 0` and check prepared transactions, uncertain commits, FS logs, backend checkpoints and migration pins.
 4. **No directory-mtime heuristics:** GC must never infer uncommitted/orphaned files from directory enumeration or file modification timestamps; aborted or crashed uncommitted private files are explicitly queued for deletion only by transaction abort tracking or post-recovery reconciliation against authoritative committed sets.
 
-## 8. `brew-vat` Real-Time Hot Write Tier Detailed Design and Flush State Machine
+## 8. Deferred `brew-vat` hot tier and flush state machine
 
 `brew-vat` (fermentation vat) sits in Layer 2 as a per-database real-time hot write tier above `brew-cellar`, eliminating small-file storms and DV fragmentation under high-frequency small transactions and hot-key AI Agent `traces`/`spans` `UPSERT` workloads while keeping `brew-cellar` 100% pure.
 
@@ -865,7 +879,7 @@ The table below lists the 16 core configurable parameters across `brew-vortex`, 
 
 ### 9.2 Module-Level Acceptance, Interop, and Fault-Injection Checklist
 
-The 12 executable unit tests, bidirectional interoperability tests, microbenchmarks, and fault-injection suites below live directly in `brew-vortex`, `brew-cellar`, and `brew-vat`:
+These scenarios are acceptance criteria for future implementations. Cases 10–12 and other Vat branches are deferred. Verify cross-table FS capabilities separately under Section 1.4.
 
 | # | Acceptance Item | Test Setup and Fault-Injection Method | Pass Criteria |
 | --- | --- | --- | --- |
@@ -882,3 +896,8 @@ The 12 executable unit tests, bidirectional interoperability tests, microbenchma
 | 11 | **`brew-vat` interleaved abort + commit crash filtering & `CommitVersion`-ordered replay** | (1) Txn A appends Hot Log `LSN 10` then aborts. Txn B appends Hot Log `LSN 11`, commits in `MetaStore`, and immediately crashes before restart. (2) Transaction C writes key `kc` at `LSN 20`, then transaction D writes a different key `kd` at `LSN 21`. Commit D before C. Crash and restart before either transaction is flushed to Cellar | (1) Restart recovers **ONLY B and NEVER resurrects aborted A (LSN 10)**. (2) Trace replay and verify that D is applied before C, each exactly once. Check the recovered values of `kd` and `kc` against the original writes and their respective `CommitVersion` values against the pre-crash commit records |
 | 12 | **In-flight active transaction `vat_flushed_lsn` barrier & `MetaStore` commit-record pinning** | Txn A writes Hot Log `LSN 10` and remains active/committable; Txn B writes `LSN 11`, commits, and triggers background `Vat` Flush plus `MetaStore` watermark cleanup; verify watermarks and pinned commit records, then commit Txn A and immediately inject a crash before restart | After Flush and watermark cleanup, `vat_flushed_lsn` stays strictly `< 10` (segment holding LSN 10 is never truncated early) and all recovery-required unflushed `MetaStore` `commit/<ver>` records remain pinned without premature pruning; after A commits and crashes, restart recovers both A and B cleanly in exact `CommitVersion` order with zero loss and zero duplication |
 | 13 | **Global dictionary and mixed coverage** | Mix repeated values across files, equal codes for different values, different codes for equal values, NULL, demotion, Vat corrections and DV deletions. Interleave two extensions, retain an old snapshot and inject a missing dictionary block | Filters, groups, DISTINCT and equality joins match full decoding. Concurrent extensions cannot reuse conflicting codes. Old snapshots remain readable and missing required blocks raise an error. Compare build memory, total file size and query time |
+| 14 | Standalone read and dependencies | Scan local files with a protected reference offline without MetaStore or SQL | Correct schema, DV and PK visibility. No MetaStore dependency in the graph |
+| 15 | Concurrent FS publication | Write separate tables, then race two writers against the same head | Both separate tables succeed. At most one replacement per expected head. The loser cannot overwrite committed changes |
+| 16 | Managed cross-table SI | Read A, commit A, B and catalog changes together, then first read B in the old transaction. Crash before and after durability | Entirely old or entirely new views. No partial recovery. Unrelated tables never fail a database-wide guard |
+| 17 | FS two-phase recovery and capabilities | Interrupt after prepare, decision and partial resolution. Repeat recovery | One decision, pending objects protected, same outcome after recovery. Refuse full SI until verified |
+| 18 | Exclusive publication | Disconnect during migration, retry an old writer or repeat a REST transaction | No dual or duplicate publication. Uncertain outcomes can be checked and protected versions remain readable |

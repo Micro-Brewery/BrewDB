@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/metastore-txn.md) · English
 
-> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+> **First release**  BrewDB defaults to the MetaStore Catalog and prioritizes snapshot isolation and atomic commits across tables in one database. The FS Catalog runs independently of MetaStore. Full cross-table isolation on FS is a later goal. Work on `brew-vat` is on hold. Its protocols, dependencies and tests are for evaluation only.
 
 This is the fourth subsystem detailed design document for the BrewDB standalone rewrite. It translates the [Product Positioning and Design Goals (L0)](../arch/goal.md), sections 1, 3, 5, and 6 of the [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource and data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready engineering design for `brew-metastore`, `brew-metastore-local`, `brew-txn`, `brew-cellar` (native transaction core), `brew-vat` (hot-tier commit coordination), and `brew-catalog`. It covers the control-plane / pure Open Format / real-time hot-tier three-tier decoupling, the narrow `MetaStore` contract and Keyspace specification, the in-house local Commit WAL / BTree / Checkpoint / Group Commit engine, the cross-database transaction protocol and dual-layer state machine, Cellar's native multi-table OCC ordering, split-brain-free Vat crash recovery, Catalog namespaces and atomic DDL publication, configurable parameters, and the module-level fault-injection acceptance checklist.
 
@@ -10,60 +10,33 @@ This is the fourth subsystem detailed design document for the BrewDB standalone 
 
 ### 1.1 Responsibilities and Strict Non-Crossing Boundaries of the Four Core Layers
 
-Native databases in BrewDB strictly follow a **three-tier decoupled architecture: Control Plane (`MetaStore`) / Pure Open Table Format (`Cellar`) / Real-Time Hot Write Tier (`Vat`)**, cleanly bounded against the generic transaction protocol (`brew-txn`) and SQL catalog (`brew-catalog`):
+This document describes the managed implementation for [Cellar](cellar.md). Standalone FS uses the same table format with its own log and commit protocol.
 
 | Crate | Layer | Direct Internal Dependencies | Core Responsibility Boundary | Strictly Forbidden Behaviors |
 | --- | --- | --- | --- | --- |
 | `brew-metastore` | Layer 1 | `brew-common` | Pure control-plane abstract framework: defines the narrow `MetaStore` storage contract trait, `MetaStoreBackend` factory, authoritative vs. derived-cache Keyspace codec, Fail-Closed validation abstractions, and the generic backend conformance test suite | **Zero user row data, zero row-level conflict logic, zero concrete storage engine dependencies, zero `brew-runtime` dependency** |
 | `brew-metastore-local` | Layer 1 | `brew-common`, `brew-runtime`, `brew-metastore` | First-release embedded native `MetaStore` implementation: in-house pure-Rust sequential Commit WAL + in-memory concurrent ordered BTree + CRC32C atomic-switch Checkpoint + native Group Commit + process-level exclusive data-directory lock + watermark pruning that preserves cold-table baselines | **May only be assembled and injected by Layer 4 `brew-engine` (and integration tests)**; never stores user row payloads and never understands SQL or row-level OCC semantics |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing the multi-database read / single-durable-write database invariant), and session `TransactionContext` state machine | Must not depend on concrete storage formats (`brew-cellar`/`brew-vat`), concrete `MetaStore` backends, SQL parsing, or Catalog logic |
-| `brew-cellar` (native multi-table txn core) | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 100% pure Cellar Open Format + native per-database multi-table ACID `TransactionManager` (SI/OCC snapshots, Fail-Fast and final pre-commit logical row-level and unique-key conflict validation, atomic multi-table commits with `MetaStore` as sole authoritative commit record, safe watermark advancement, Fail-Closed recovery, and `CommitParticipant` hooks) | **Zero MemTable, zero private data WAL, zero SQL/Catalog dependencies, zero `brew-vat` dependency, zero `brew-metastore-local` dependency** |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-txn`, `brew-vortex` | Defines `CellarCatalog`, validates native multi-table transactions and builds immutable references | Does not link SQL Catalog, Vat, MetaStore or its backends |
 | `brew-vat` (hot-tier coordination) | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-cellar` | Per-database real-time hot write tier (fermentation vat): manages sequential Hot Logs + in-memory visible MemTables absorbing high-frequency small transactions and hot-key Upserts in place, embeds exact per-transaction `(txn_id, vat_lsn_refs)` frame references into the same per-database `MetaStore` atomic commit via `CommitParticipant`, exposes a unified `MemTable ∪ Cellar TableSnapshot` view upward, and batch-flushes in the background into large `.vortex` files in `brew-cellar` before truncating old Hot Logs past the safe watermark | Never decides commits independently (strictly subordinate to `MetaStore`'s authoritative committed set and watermarks); must never depend on `brew-metastore-local` or SQL/Catalog layers |
 | `brew-catalog` (SQL catalog coordination) | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | SQL namespaces (`CatalogSet`), three-level namespace and session search-path resolution, stable `UUIDv7` identities and object dependencies, prepared-statement binding and path-shadowing invalidation checks; joins SQL DDL catalog mutations into `brew-cellar`'s single `MetaStore` atomic commit via `CommitParticipant` | Must never commit independently bypassing `brew-cellar` or depend on `brew-metastore-local`; owns no physical data files |
 
-This factoring establishes a symmetric commit-coordination model: **`brew-cellar` executes per-database multi-table OCC transactions standalone without SQL**, while **`brew-vat`** (committing exact per-transaction Hot Log frame references `(txn_id, vat_lsn_refs)`) and **`brew-catalog`** (committing SQL DDL and catalog metadata changes) symmetrically implement `brew-txn::CommitParticipant` so all three live or die inside one `MetaStore::atomic_commit_batch`.
+### 1.2 Managed commit boundary
 
-### 1.2 Three-Tier Decoupling and Interaction Architecture Diagram
-
-The diagram below depicts control flow (thin lines) and data/durability flow (thick lines) across session transaction coordination, the SQL Catalog, the `brew-vat` hot tier, pure Open Format storage `brew-cellar`, and the `brew-metastore` / `brew-metastore-local` control plane:
+`brew-engine` assembles the `MetaStoreCatalog` adapter implementing `CellarCatalog`. Cellar and the SQL Catalog supply changes and dependencies. The adapter encodes one conditional batch. The SQL Catalog never publishes a separate table definition.
 
 ```text
-+------------------------------------------------------------------------------+
-| brew-engine (Layer 4 · solely assembles brew-metastore-local -> Arc<dyn MetaStore>)
-|   Session ──> TransactionContext (Idle / InTransaction / Failed)             |
-|                 |                                                            |
-|                 v                                                            |
-|               TransactionCoordinator (brew-txn · on-demand enlist · 1 write db)
-+--------+-----------------------------------+---------------------------------+
-         | pin ReadView & coordinate commit  | query/DDL binding & unified R/W
-         v                                   v
-+-----------------------------------+   +--------------------------------------+
-| brew-catalog (Layer 2)            |   | brew-vat (Layer 2 · real-time hot)   |
-| - CatalogSet / search_path / deps |   | - small txns (<4 MiB) & hot Upserts  |
-| - Prepared path-shadow validation |   | - per-db Hot Log + visible MemTable  |
-| - impl CommitParticipant (DDL)    |   | - unified: MemTable ∪ CellarSnapshot |
-+-----------------+-----------------+   | - CommitParticipant (vat_lsn_refs)   |
-                  | register            | - bg Flush (64 MiB / 2s) ===> Cellar
-                  v                     +------------------+-------------------+
-+----------------------------------------------------------+-------------------+
-| brew-cellar (Layer 2 · pure Open Format + native OCC, zero MemTable/data WAL)|
-| - CellarDbTxnManager: active_snapshots / active_intents / committed_history  |
-| - ConflictKey: PK/UK or compaction-immune RowId=(OriginFileSeq, OriginRowIdx)|
-| - ultra-short I/O-free ordering critical section -> unlock -> MetaStore batch|
-| - bulk (>=4 MiB) direct writes to .vortex / DV / PK SST / AMT Manifest       |
-+--------------------------------------+---------------------------------------+
-                                       | depends strictly on Arc<dyn MetaStore>
-                                       v
-+------------------------------------------------------------------------------+
-| brew-metastore (Layer 1 · pure framework, brew-common only, zero user rows)  |
-|   MetaStore Trait | Keyspace codec (0x01 Auth / 0x02 Cache) | Conformance    |
-+--------------------------------------+---------------------------------------+
-                                       ^ runtime impl (future peer Raft/FDB/PG)
-+--------------------------------------+---------------------------------------+
-| brew-metastore-local (Layer 1 · embedded local impl via brew-runtime IoMgr)  |
-|   LOCK(flock) | in-mem ordered BTree | sequential Commit WAL(CRC32C) | GCmt  |
-|   CURRENT + checkpoint.<seq>.meta atomic switch | watermark baseline pruning |
-+------------------------------------------------------------------------------+
+  SQL Catalog (optional CommitParticipant)
+                  |
+  Cellar transaction + OCC
+                  |
+            CellarCatalog
+                  |
+  MetaStoreCatalog adapter (brew-engine)
+                  |
+  MetaStore snapshot / atomic_commit_batch
+                  |
+  brew-metastore-local (WAL, Group Commit, Checkpoint)
 ```
 
 ## 2. `brew-metastore` Abstract Framework and Keyspace Specification
@@ -76,16 +49,16 @@ The diagram below depicts control flow (thin lines) and data/durability flow (th
 use std::ops::RangeBounds;
 use std::path::Path;
 use std::sync::Arc;
-use brew_common::{BrewError, DatabaseId};
+use brew_common::{BrewError, CommitVersion, DatabaseId, TxnId};
 
 /// Conditional write guard evaluated atomically before a batch; any mismatch rejects atomically with zero writes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VersionGuard {
-    /// Key must not currently exist (new database, new object, duplicate commit version guard).
+    /// Key must not currently exist (new database, new object, transaction deduplication).
     MustNotExist { key: Vec<u8> },
     /// Key must currently exist with monotonic entry_version exactly equal to expected_version.
     ExactVersion { key: Vec<u8>, expected_version: u64 },
-    /// Key value bytes must match expected_value exactly (CAS advancement of head pointers).
+    /// Check the expected value of an affected object.
     ExactValue { key: Vec<u8>, expected_value: Vec<u8> },
 }
 
@@ -107,6 +80,7 @@ pub struct MetaEntry {
 pub struct CommitBatchRequest {
     /// Optional owning database (for per-db metrics and fault isolation; None for Engine registry).
     pub database_id: Option<DatabaseId>,
+    pub txn_id: Option<TxnId>, // Required for managed transactions, optional for internal maintenance
     pub guards: Vec<VersionGuard>,
     pub ops: Vec<MetaOp>,
     /// Whether durable sync is required (always true for authoritative domain; optional for cache).
@@ -118,7 +92,7 @@ pub struct CommitBatchOutcome {
     /// Backend-assigned globally monotonic log sequence number (for checkpoints and telemetry).
     pub metastore_lsn: u64,
     /// New entry version stamped onto keys mutated by this batch.
-    pub applied_version: u64,
+    pub applied_version: CommitVersion,
 }
 
 /// Process-level exclusive data-directory lock handle; releasing on Drop unlocks the OS lock.
@@ -126,8 +100,14 @@ pub trait ExclusiveDirLock: Send + Sync {
     fn lock_path(&self) -> &Path;
 }
 
-/// Narrow pure control-plane MetaStore contract (implemented by local and future Raft/FDB/PG/REST).
+pub trait MetaSnapshot: Send + Sync {
+    fn read_version(&self) -> CommitVersion;
+    fn get(&self, key: &[u8]) -> Result<Option<MetaEntry>, BrewError>;
+    fn scan_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<MetaEntry>, BrewError>;
+}
+
 pub trait MetaStore: Send + Sync {
+    fn snapshot(&self, db: DatabaseId) -> Result<Arc<dyn MetaSnapshot>, BrewError>;
     /// Exact point lookup.
     fn get(&self, key: &[u8]) -> Result<Option<MetaEntry>, BrewError>;
 
@@ -167,53 +147,40 @@ pub trait MetaStoreBackend: Send + Sync {
 }
 ```
 
-**Generic Backend Conformance Test Suite (`brew_metastore::conformance`):** `brew-metastore` ships an implementation-agnostic conformance runner `run_metastore_conformance_suite<B: MetaStoreBackend>(factory: B)`. Every `MetaStore` backend (first-release `brew-metastore-local` and all future distributed backends) must pass all 5 mandatory contract invariants:
+**Managed snapshots.** Acquiring a `MetaSnapshot` atomically pins a published read version. Lookups and range scans on it share that version until the last handle drops. Direct latest-value calls on MetaStore are for operations outside snapshot reads.
+
+**Backend conformance tests** (`brew_metastore::conformance`).
 
 1. **Batch atomicity:** A multi-key batch mixing `Put` and `Delete` is either completely visible or completely absent on error/rejection, and preserves exact atomic boundaries across restart recovery;
 2. **Failed conditional CAS writes zero state:** When concurrent threads race on the same `ExactVersion`, `MustNotExist`, or `ExactValue` guard, at most one succeeds while losers receive `ErrorKind::WriteConflict` with zero side effects persisted;
 3. **Strict lexicographic prefix and range ordering:** Prefix and range scans over big-endian `CommitVersion` and `DatabaseId` keys return keys strictly ordered by raw bytes without ever leaking across database prefixes;
 4. **Corrupted-frame Fail-Closed:** Tampering with authoritative records or checksums and reopening must deterministically return `ErrorKind::Corruption`, never silently skipping or exposing truncated state;
 5. **Exclusive-lock mutual exclusion:** A second writable open against the same data directory is rejected immediately, and succeeds only after the first holder releases its lock.
+6. **Cross-table snapshot.** Pin a view and read A. Commit A, B and catalog changes before the first scan of B. The old view returns the old B and definition. A fresh view sees all three changes.
 
 ### 2.2 Control-Plane Keyspace Encoding Specification (Zero User Data)
 
-Every control-plane key uses a **fixed-width binary prefix plus Big-Endian `u64` integers**, ensuring raw byte-lexicographic scans naturally isolate by `DatabaseId` and sort monotonically by `CommitVersion`. Each commit record holds only tens to hundreds of bytes of control-plane pointers and **must never store user row payloads, data blocks, or large blobs**:
+One engine shares one atomic write scope. Database prefixes isolate keys. Below, `db/<id>` abbreviates `0x01 / "db/" / <db_id:16B>`. Versions are big-endian `u64`. Only control metadata and file references are stored.
 
 | Domain | Prefix | Full Binary Key Layout | Value Payload | Corruption & Recovery Semantics |
 | --- | --- | --- | --- | --- |
 | Authoritative | `0x01` | `0x01 / "reg/db/" / <db_id:16B>` | `DbRegistryRecord` (database name, storage root location, status `Active`/`Corrupted`/`Detached`, created timestamp) | **Fail-Closed:** Engine registry corruption prevents startup |
 | Authoritative | `0x01` | `0x01 / "reg/user/" / <user_id:16B>` | `UserAuthRecord` (username, role `User`/`Admin`, SCRAM-SHA-256 salt & verifier, status) | **Fail-Closed:** Credential corruption prevents startup |
 | Authoritative | `0x01` | `0x01 / "reg/token/" / <token_hash:32B>` | `ApiTokenRecord` (owning `UserId`, SHA-256 hash, expiry & revocation state) | **Fail-Closed:** Authoritative token corruption prevents startup |
-| Authoritative | `0x01` | `0x01 / "db/" / <db_id:16B> / "/head"` | `DbHeadRecord` (authoritative `head_commit_ver: u64 BE`, `vat_flushed_commit_ver: u64 BE`, `vat_flushed_lsn: u64 BE`, `safe_watermark: u64 BE`) | **Fail-Closed:** Corrupt database head blocks opening only that database, isolating healthy ones |
-| Authoritative | `0x01` | `0x01 / "db/" / <db_id:16B> / "/commit/" / <commit_ver:u64 BE>` | `DbCommitRecord` (`txn_id`, mutated Catalog object metadata, affected Cellar table metadata pointers `TableMetaRef`, and optional exact Hot Log frame references `vat_lsn_refs: Option<VatCommitRefs>` recording the committed frame LSN list/ranges for this transaction—never merely a single scalar max LSN; tens to hundreds of bytes total, **zero user row payloads**) | **Fail-Closed:** Corrupt commit chain or invalid reference blocks reopening that database without affecting healthy databases |
+| Authoritative | `0x01` | `db/<id>/table/<table_id>/head` | Current `TableVersion`, `TableMetaRef` and definition version with MVCC history | Isolate the database if verification fails |
+| Authoritative | `0x01` | `db/<id>/commit/<ver>` | Backend records `TxnId`, changed table versions and references, and participating catalog changes. Index outcomes by transaction identity | Refuse to open the database on invalid decisions or references |
 | Authoritative | `0x01` | `0x01 / "db/" / <db_id:16B> / "/baseline/" / <object_id:16B>` | `ObjectBaselineRecord` (`object_kind: Table/Schema/Index/Dep`, `effective_ver: u64`, latest active Cellar table metadata or Catalog definition reference, tombstone flag) | **Fail-Closed:** Authoritative baseline preserving unchanged cold tables and catalog objects behind the watermark |
 | Derived Cache | `0x02` | `0x02 / "cache/db/" / <db_id:16B> / "/table_def/" / <table_id:16B> / "/" / <schema_ver:u64 BE>` | Serialized versioned `TableDefinition` acceleration cache | **Droppable & losslessly rebuildable:** Dropped safely on corruption/miss and rebuilt from committed Cellar metadata |
 | Derived Cache | `0x02` | `0x02 / "cache/db/" / <db_id:16B> / "/table_stats/" / <table_id:16B>` | Coarse table/partition statistics cache (row count, file count, mergeable NDV sketch summary) | **Droppable & losslessly rebuildable:** Cost estimation only; never replaces read-view pruning evidence |
 
-**Deterministic entry resolution for `(db_id, read_ver)`:**
-To resolve `object_id` at snapshot `read_ver`, the lookup inspects at most two in-memory ordered regions: (1) scan `commit/<safe_watermark + 1> ..= commit/<read_ver>` in reverse to find the latest commit touching `object_id`; (2) if untouched in that window, fall back directly to `baseline/<object_id>`. Resolution completes in pure-memory microseconds regardless of total table count or lifetime commit count.
+Managed `CommitVersion` represents the MVCC order of committed batches. The backend assigns it during ordering and gaps are allowed. For every object, use a version index to find the last record effective at or before `read_ver`, including deletion markers. Compare `TableVersion` only within the resolved table. Ordinary transactions neither read nor compare a database head.
 
-### 2.3 Safe Watermark Pruning and Cold-Table Baseline Preservation Algorithm
+### 2.3 Safe reclamation and cold-table baselines
 
-Pruning old `commit/<ver>` entries purely by age would lose pointers to cold tables or schemas unchanged for weeks. BrewDB prevents cold-object loss via **baseline folding + atomic conditional replacement**:
-
-1. **Compute the safe reclamation watermark (with Vat unflushed commit-record pinning):** `brew-cellar`'s `CellarDbTxnManager` derives `new_safe_watermark = min(min_active_read_ver, head_commit_ver, vat_flushed_commit_ver)` across `active_snapshots`, in-flight maintenance tasks, recovery points, and `brew-vat`'s durable flush boundary (strictly monotonic, `new_safe_watermark > old_safe_watermark`). **Critical pinning invariant:** Any `commit/<ver>` record whose referenced `vat_lsn_refs` have not yet been durably flushed to `brew-cellar` (with `vat_flushed_commit_ver` and `vat_flushed_lsn` advanced past them) strictly exceeds `new_safe_watermark` and **must never be pruned prematurely by MetaStore watermark cleanup**, guaranteeing crash recovery always retains the complete authoritative `(txn_id, vat_lsn_refs)` set.
-2. **Fold baselines in memory:**
-   - Scan `0x01 / db/<db_id>/commit/<old_safe_watermark + 1> ..= <new_safe_watermark>`;
-   - Fold the final effective state per stable `object_id: u128` across the window:
-     - If the latest state is live (created or updated), emit `Put(baseline/<object_id>, latest_ref)`;
-     - If the latest state is dropped (`DROP TABLE`/`DROP SCHEMA` at `<= new_safe_watermark`), emit `Delete(baseline/<object_id>)` and enqueue its obsolete table metadata/files for Cellar GC;
-     - **Cold tables absent from the window keep their existing `baseline/<object_id>` untouched**, ensuring they can never be pruned accidentally.
-3. **Single atomic advance and history prune:**
-   - Build one `CommitBatchRequest`:
-     - Guard `VersionGuard::ExactValue { key: head_key, expected_value: old_head_bytes }` (preventing concurrent prune races);
-     - Apply all folded `baseline/<object_id>` mutations;
-     - Advance `head.safe_watermark = new_safe_watermark`;
-     - Delete `commit/<ver>` for `old_safe_watermark < ver <= new_safe_watermark`.
-   - Persist atomically via `MetaStore::atomic_commit_batch`.
-4. **Strict one-way reclamation order (logical before physical):**
-   - **Only after the MetaStore pruning batch is durable** have logical entries retired from new snapshots and pre-watermark history;
-   - Cellar GC may then physically delete obsolete `.vortex`, DV, SST, and Manifest files no longer referenced by any protected snapshot, valid layout, baseline entry, or recovery point—ruling out dangling references.
+1. Coordinate with snapshot registration to derive a safe published boundary from the oldest active views, maintenance and recovery points. New readers cannot pin a snapshot below the retained boundary.
+2. Keep the last effective `baseline/<object_id>` or tombstone per table and catalog object at the boundary. Carry unchanged baselines forward. Keep all newer changes, pending transactions and outcomes still needed for reconciliation.
+3. Atomically install baselines and pruning progress. Trim older history only after verifying checkpoint recovery. Only maintenance checks prior pruning progress. Ordinary writes skip this guard.
+4. Delete physical objects only after all [Cellar GC](cellar.md) checks pass. Rebuild version indexes and the published watermark on recovery.
 
 ## 3. `brew-metastore-local` First-Release Embedded Local Implementation
 
@@ -238,11 +205,11 @@ An Engine's MetaStore control-plane directory (default `<data_dir>/metastore/`) 
 
 ### 3.2 In-Memory Concurrent Ordered Index + Sequential Commit WAL
 
-Because the control plane holds zero user row payloads, the entire authoritative domain stays within a few to tens of MiB even with thousands of tables and tens of thousands of active-window commits:
+Account for authoritative metadata and historical versions. Capacity depends on table count, mutation rate and the oldest protected snapshot.
 
 - **Read path (full authoritative domain resident in managed memory):**
   - Maintained in an ordered concurrent index (`RwLock<BTreeMap<Vec<u8>, VersionedValue>>`, optionally sharded or versioned) accounted accurately under `MemoryManager` (`PoolBudget::MetaStore`); the derived cache domain is tracked separately and may be dropped immediately under `75% SoftLimit` memory pressure;
-  - Prefix lookups, `scan_prefix`/`scan_range`, and `(db_id, read_ver)` table resolution run in pure-memory microseconds, completely eliminating directory-enumeration FS catalog `stat`/`readdir` bottlenecks.
+  - Pin point and range reads to the snapshot version. Never resolve successive tables at their respective latest versions.
 - **Write path (sequential Commit WAL frame binary layout):**
   - Each commit batch that passes in-memory `VersionGuard` validation is serialized into a self-delimited WAL frame and appended sequentially to `wal.<seq>.log` via `brew-runtime::IoManager`'s reserved commit I/O slots (`io_reserved_commit_ratio = 15%`):
 
@@ -253,7 +220,7 @@ Because the control plane holds zero user row payloads, the entire authoritative
 | magic(4B) | fmt_ver(2B)| flags(2B)| frame_len | lsn(8B) | payload    |crc32c |
 | "BMWL"    | 0x0001     | bitmask | (4B)      | mono seq| (N bytes)  | (4B)  |
 +-----------+------------+---------+-----------+---------+------------+-------+
-  payload = [db_id_opt(1B + 0/16B) | op_count(4B) | (op_tag(1B), klen(4B), k, vlen(4B), v)*]
+  payload = [db_id_opt(1B + 0/16B) | txn_id_opt(1B + 0/16B) | applied_version(8B) | op_count(4B) | (op_tag(1B), klen(4B), k, vlen(4B), v)*]
 ```
 
   - When a WAL segment reaches `metastore_wal_segment_bytes` (default `64 MiB`), it rolls cleanly at a group-commit boundary to `wal.<seq + 1>.log`, keeping segment sizes bounded for prompt reclamation after Checkpoint.
@@ -282,7 +249,7 @@ Because the control plane holds zero user row payloads, the entire authoritative
 
 Three core engineering invariants:
 1. **Zero idle batching delay:** When `flushing == false`, a single arriving commit becomes Leader immediately and executes `write + fdatasync` without sleeping to wait for peers;
-2. **Zero cross-database validation coupling:** Coalescing shares only disk `write` and `fdatasync`; each database's `VersionGuard` checks and the single-durable-write-database invariant stay strictly independent, and conflicting conditional writes targeting the same key within a group are serialized against staged state in step 1 so two conflicting writes can never enter the same synced group;
+2. **Group ordering.** Evaluate guards in queue order against committed changes and earlier accepted batches in the group. Assign `applied_version` and log each version and transaction boundary. After durability, publish all keys in order before exposing the corresponding snapshot. Never advance past an unresolved predecessor.
 3. **Strict `CommitOutcomeUnknown` protection:** If `write` or `fdatasync` returns a hardware or filesystem I/O error whose durability cannot be determined, the backend never silently rolls back or retries; it immediately marks the owning database `OutcomeUnknown` to freeze further writes and new transactions, returns `ErrorKind::CommitOutcomeUnknown`, and preserves all WAL and Checkpoint files for recovery inspection.
 
 ### 3.4 Safe Checkpoint and Fail-Closed Crash Recovery
@@ -313,25 +280,16 @@ Three core engineering invariants:
 
 ```rust
 use std::sync::Arc;
-use brew_common::{BrewError, CommitVersion, DatabaseId, ReadView, TxnId};
+use brew_common::{BrewError, DatabaseId, ReadView, TxnId};
 
-/// Hook for components joining the same per-database atomic commit (brew-vat and brew-catalog).
+/// Participate in one atomic commit.
 pub trait CommitParticipant: Send + Sync {
     /// Stable participant identifier (e.g., "brew-vat", "brew-catalog").
     fn participant_id(&self) -> &'static str;
 
-    /// Pre-commit validation invoked inside the ordering critical section (pure memory, zero disk I/O):
-    /// validates object dependencies, table definition versions, or hot-log watermark consistency.
-    fn prepare(&self, target_ver: CommitVersion) -> Result<(), BrewError>;
-
-    /// Emits control-plane mutations bundled into the same MetaStore atomic batch as Cellar refs.
-    fn build_meta_ops(
-        &self,
-        target_ver: CommitVersion,
-    ) -> Result<Vec<ParticipantMetaOp>, BrewError>;
-
-    /// Invoked after MetaStore persistence succeeds to publish in-memory visibility (Vat MemTable / Catalog).
-    fn on_committed(&self, committed_ver: CommitVersion);
+    fn prepare(&self) -> Result<(), BrewError>;
+    fn build_meta_ops(&self) -> Result<Vec<ParticipantMetaOp>, BrewError>;
+    fn on_committed(&self);
 
     /// Invoked on rollback or failed commit validation to discard staged private state.
     fn on_aborted(&self);
@@ -347,8 +305,8 @@ pub trait DatabaseTransaction: Send + Sync {
     /// Registers a co-located commit participant (e.g., CatalogParticipant for DDL, VatParticipant for hot writes).
     fn register_participant(&self, participant: Arc<dyn CommitParticipant>) -> Result<(), BrewError>;
 
-    /// Runs per-database prepare, final validation, atomic MetaStore commit, and visibility publication.
-    fn prepare_and_commit(&self) -> Result<CommitVersion, BrewError>;
+    /// Commit through the selected catalog.
+    fn prepare_and_commit(&self) -> Result<(), BrewError>;
 
     /// Initiates full rollback and releases snapshots, active write intents, and private state promptly.
     fn abort(&self) -> Result<(), BrewError>;
@@ -358,7 +316,6 @@ pub trait DatabaseTransaction: Send + Sync {
 pub trait DatabaseTransactionManager: Send + Sync {
     fn database_id(&self) -> DatabaseId;
     fn begin_txn(&self, txn_id: TxnId) -> Result<Arc<dyn DatabaseTransaction>, BrewError>;
-    fn safe_watermark(&self) -> CommitVersion;
     fn health_status(&self) -> DatabaseTxnHealth;
 }
 
@@ -441,7 +398,7 @@ All row-level, unique-key, and table-definition-version conflict checks run nati
 Cellar strictly separates logical conflict identity from physical storage coordinates `(FileSeq, RowIdx)` so background Data Compaction relocations produce **zero user write conflicts**:
 
 ```rust
-use brew_common::{FileSeq, IndexId, TableId};
+use brew_common::{DatabaseId, FileSeq, IndexId, TableId, TableVersion, TxnId};
 
 /// Logical conflict key strictly independent of post-compaction physical locations.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -470,11 +427,9 @@ Each native database's `CellarDbTxnManager` maintains three managed in-memory st
 ```rust
 pub struct CellarDbTxnManager {
     db_id: DatabaseId,
-    metastore: Arc<dyn MetaStore>,
+    catalog: Arc<dyn CellarCatalog>,
 
-    /// 1. Active snapshots: tracks open read_ver -> refcount to monotonically advance
-    ///    min_active_read_ver safe watermark.
-    active_snapshots: RwLock<BTreeMap<CommitVersion, usize>>,
+    active_snapshots: RwLock<BTreeMap<TxnId, Arc<dyn CatalogSnapshot>>>,
 
     /// 2. Per-table sharded active write intents and bounded committed write-set history.
     table_occ: DashMap<TableId, Arc<TableOccShard>>,
@@ -494,7 +449,7 @@ pub struct TableOccShard {
 }
 
 pub struct CommittedTableDelta {
-    pub commit_ver: CommitVersion,
+    pub table_version: TableVersion,
     pub txn_id: TxnId,
     pub status: DeltaCommitStatus, // Committing | Committed | Aborted
     pub ddl_bumped_schema_ver: Option<u64>,
@@ -502,7 +457,7 @@ pub struct CommittedTableDelta {
 }
 ```
 
-Whenever the minimum `read_ver` in `active_snapshots` advances, every `TableOccShard::committed_history` immediately pops and frees all leading entries with `commit_ver <= min_active_read_ver`, bounding OCC memory strictly to the active snapshot window.
+For each participating table, `read_ver` and `current_seq_ver` in this section denote the table version resolved from the snapshot and the latest table version. Retain conflict history for protected readers, including snapshots that have yet to touch that table. Also check in-flight writes.
 
 ### 5.3 Complete Four-Step Detection and Commit-Ordering Protocol
 
@@ -521,19 +476,12 @@ When a single transaction's claimed fine-grained `ConflictKey` count on one tabl
 2. Verify zero overlap against other active write intents on that table/partition and against `(read_ver .. current_seq_ver]` history (returning `ErrorKind::WriteConflict` immediately if overlapped);
 3. Atomically register a conservative partition-level or table-level exclusive write intent (`CoarseScope::Partition` or `CoarseScope::Table`) in `coarse_writers`; any overlapping concurrent write triggers `WriteConflict`, bounding memory strictly with **zero false negatives**.
 
-#### Step 3: Ultra-Short I/O-Free Commit-Ordering Critical Section + Unlocked Group Commit
+#### Step 3. Validation and managed publication
 
-1. **Persist data first (lock-free):** Bulk direct Cellar writes flush immutable `.vortex`/DV/SST files; hot-tier small transactions append and sync their sequential `Hot Log` records in `brew-vat`. None of this holds `commit_order_lock`.
-2. **Ultra-short I/O-free critical section (microseconds):** Acquire `commit_order_lock`:
-   - **DDL version validation:** Verify no committed or in-flight `Committing` DDL bumped `schema_version` in `(read_ver .. current_seq_ver]` for any referenced table (rejecting writes against stale definitions with `ErrorKind::WriteConflict`, even for an added nullable column);
-   - **Write-set intersection validation:** Scan `committed_history` for `(read_ver .. current_seq_ver]` across every affected table (**covering both committed entries and concurrent in-flight `Committing` peers in the same commit group**) to verify zero overlap with this transaction's fine keys or coarse scope;
-   - **Participant validation and batch assembly:** Invoke `CommitParticipant::prepare(target_ver)` and `build_meta_ops(target_ver)` for all registered participants (`brew-catalog` dependency checks, `brew-vat` LSN watermark packaging);
-   - **Assign version, insert placeholder, and unlock immediately:** Allocate monotonic `target_ver = current_seq_ver + 1`, append a `DeltaCommitStatus::Committing` placeholder to `committed_history`, build the guarded `CommitBatchRequest`, and **immediately release `commit_order_lock`**.
-3. **Unlocked durable commit and visibility publication:**
-   - Call `metastore.atomic_commit_batch(batch)` outside `commit_order_lock` (entering `brew-metastore-local` Group Commit naturally, never holding the ordering lock across `fdatasync`);
-   - **On success:** Transition the placeholder to `Committed`, invoke every `CommitParticipant::on_committed(target_ver)`, advance visible `head_commit_ver`, and release `active_intents` / `coarse_writers`;
-   - **On definitive failure:** Mark the placeholder `Aborted`, invoke `CommitParticipant::on_aborted()`, and release write intents;
-   - **On `CommitOutcomeUnknown`:** Retain recovery materials and immediately transition the database to `DatabaseTxnHealth::FrozenOutcomeUnknown`.
+1. Outside locks, persist immutable data, DVs, synchronous indexes and candidate roots. Prepare the next version per expected table head. Protect private objects until the outcome is known.
+2. In a short critical section validate definitions, logical rows, unique keys, catalog dependencies and in-flight changes including the same group. Invoke `prepare()` and `build_meta_ops()`. Register pending writes and release the lock before I/O.
+3. `MetaStoreCatalog` guards affected heads and dependencies. The backend orders, records and persists all changes in one `atomic_commit_batch`. Update only changed tables. Never CAS a shared database head. Revalidate stale heads before retrying safe metadata reconstruction.
+4. Expose snapshots in durable commit order. Before publication ensure participant projections match the view or can be reconstructed from it. On success call `on_committed()` and release intents. On definitive failure call `on_aborted()` and register private files for reclamation. On uncertainty enter `FrozenOutcomeUnknown`, preserve recovery material and reconcile the decision.
 
 #### Step 4: One-Way Yielding for Background Maintenance (Zero User Conflicts)
 
@@ -543,7 +491,7 @@ Data Compaction, Index Compaction, Metadata Compaction, and TTL maintenance **ne
   - On an incompatible DDL change, the maintenance batch quietly discards its output and retries on a fresh snapshot;
   - For rows concurrently updated or deleted by foreground commits, maintenance attaches Delete Vector (DV) tombstones to the stale compacted output copies and updates primary-key pointers only for unchanged rows, preserving all user commits; keyless tables distinguish duplicate rows via stable `LogicalRowId`, guaranteeing **zero user write conflicts** from physical relocation.
 
-## 6. `brew-vat` Real-Time Hot Tier Coordination with `MetaStore` and `Cellar`
+## 6. Deferred Vat integration using the earlier interface sketches
 
 This section specifies the commit, visibility, flush, and crash-recovery protocol tying `brew-vat` (real-time hot tier) to `MetaStore` and `Cellar` (detailed physical `.vortex`/DV/SST and `VatMemTable` layouts are specified in [cellar.md](cellar.md)).
 
@@ -643,9 +591,9 @@ Each Session maintains an ordered `search_path: Vec<(DatabaseName, SchemaName)>`
 
 For any SQL DDL (`CREATE`/`ALTER`/`DROP TABLE`, `CREATE`/`DROP INDEX`, `CREATE`/`DROP SCHEMA`, etc.), `brew-catalog` registers a `CatalogCommitParticipant` on the current database's `brew-cellar` `DatabaseTransaction`:
 
-1. In `prepare(target_ver)` (inside the I/O-free ordering critical section): re-verify object name uniqueness, confirm referenced `TableId` versions suffered no concurrent DDL bumps, and verify all reverse dependency invariants;
-2. In `build_meta_ops(target_ver)`: emit all catalog mutations (added/updated/dropped `CatalogEntry` payloads, updated `Dependency` edges, bumped `schema_version`) to be bundled with `brew-cellar`'s new/evolved table metadata references (and any `brew-vat` watermark pointer) into the **single `MetaStore::atomic_commit_batch`**;
-3. In `on_committed(target_ver)`: publish the new in-memory `CatalogSet` version snapshot and lazily refresh or invalidate `0x02 / cache/db/<db_id>/table_def/*` derived cache entries;
+1. `prepare()` validates names, definition versions and reverse dependencies.
+2. `build_meta_ops()` returns catalog changes and dependency guards for the adapter to batch with table references.
+3. `on_committed()` refreshes or invalidates catalog projections and derived caches against the committed view.
 4. In `on_aborted()`: roll back all staged catalog state cleanly, guaranteeing DDL logical definitions and physical storage changes live or die atomically.
 
 ## 8. Configurable Parameters and Module-Level Acceptance and Fault-Injection Checklist
@@ -670,11 +618,11 @@ The table below summarizes the 11 core configurable parameters across `brew-meta
 
 ### 8.2 Module-Level Acceptance and Fault-Injection Checklist
 
-The 11 executable unit, concurrency, and fault-injection tests below live directly in the test suites of `brew-metastore`, `brew-metastore-local`, `brew-txn`, `brew-cellar`, `brew-vat`, and `brew-catalog`:
+These 11 acceptance scenarios are planned for the test suites of `brew-metastore`, `brew-metastore-local`, `brew-txn`, `brew-cellar`, `brew-vat`, and `brew-catalog`:
 
 | # | Acceptance Item | Test Setup and Fault-Injection Procedure | Pass Criteria |
 | --- | --- | --- | --- |
-| 1 | **`MetaStore` conformance suite & `brew-metastore-local` exclusive lock / CRC32C Fail-Closed / single-DB corruption isolation** | Run all 5 tests of `brew_metastore::conformance` against `brew-metastore-local`; attempt a concurrent second writable open on the same directory; inject (a) single user-database WAL CRC32C corruption, (b) Engine registry frame corruption, and (c) `0x02` derived-cache corruption, then restart | Conformance suite passes 100%; second writable open is rejected immediately by exclusive lock; single-DB corruption blocks only that database (`DatabaseStatus::Corrupted`) while healthy sibling databases keep serving; registry corruption blocks startup; derived cache clears and rebuilds losslessly |
+| 1 | **`MetaStore` conformance suite & `brew-metastore-local` exclusive lock / CRC32C Fail-Closed / single-DB corruption isolation** | Run all 6 tests of `brew_metastore::conformance` against `brew-metastore-local`; attempt a concurrent second writable open on the same directory; inject (a) single user-database WAL CRC32C corruption, (b) Engine registry frame corruption, and (c) `0x02` derived-cache corruption, then restart | Conformance suite passes 100%; second writable open is rejected immediately by exclusive lock; single-DB corruption blocks only that database (`DatabaseStatus::Corrupted`) while healthy sibling databases keep serving; registry corruption blocks startup; derived cache clears and rebuilds losslessly |
 | 2 | **Native Group Commit: idle zero-wait + busy coalescing + intra-group conflict rejection** | (a) Measure single-threaded idle commit latency and batch size across 100 commits; (b) stall the first `fdatasync` via hook while submitting 16 non-conflicting transactions and 2 transactions racing on the same `VersionGuard`, then resume | Idle batch size is strictly `1` (zero artificial wait); under load, all 16 ready transactions coalesce into one sequential write + one `fdatasync`; at most 1 of the 2 conflicting writes succeeds while the loser returns `ErrorKind::WriteConflict` with zero persisted writes |
 | 3 | **Mid-flight Checkpoint atomic-switch crash injection** | Inject simulated crashes and restart recovery at 3 points during `checkpoint()`: (a) halfway through writing `checkpoint.<new>.tmp`; (b) after `rename` to `checkpoint.<new>.meta` before updating `CURRENT`; (c) after updating `CURRENT` and `fsync(dir)` before deleting old `wal.<old>.log` | Across all 3 injection points, 100% of acknowledged commits recover **exactly once with zero loss**, incomplete `.tmp` files are safely ignored/cleaned, and subsequent writes and checkpoints succeed |
 | 4 | **Safe watermark advancement and cold-table baseline preservation** | Pin long-lived snapshot `S1` at version `V1`, commit 500 updates to hot table A while leaving cold table B and its index definitions untouched; run watermark pruning and Cellar GC before and after releasing `S1` | Before `S1` releases, history required by `V1` and its physical files remain intact; after `S1` releases and watermark advances, old `commit/<ver>` entries prune, cold table B's `baseline/<table_b>` stays intact, reopening with cleared derived caches reads both A and B accurately, and GC strictly follows logical-before-physical order |

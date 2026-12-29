@@ -2,7 +2,7 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
-> **Scope update (2026-12-28)**  Work on `brew-vat` is on hold. In the first release, native tables use Cellar for reads and writes, and MetaStore publishes transactions atomically. The Vat dependencies, protocols, and test cases below remain for evaluation only. This scope update takes precedence for implementation and acceptance.
+> **First release**  BrewDB defaults to the MetaStore Catalog and prioritizes snapshot isolation and atomic commits across tables in one database. The FS Catalog runs independently of MetaStore. Full cross-table isolation on FS is a later goal. Work on `brew-vat` is on hold. Its protocols, dependencies and tests are for evaluation only.
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
@@ -33,8 +33,8 @@ Engine (one per service process)
     |                                  |   ^   ^
     +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
          |         |                   |   |   |
-         |         | <===== read ===== | Vat (real-time hot tier: Hot Log + MemTable,
-         |         | ===== write ====> |      CommitParticipant) ∪ Cellar (bulk direct)
+         |         | <== read/write => | Cellar TableStorage
+         |                             | CellarCatalog -> MetaStoreCatalog (commit)
          v                                 v
   Runtime (shared by all sessions, attached databases, and background maintenance)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
@@ -42,23 +42,23 @@ Engine (one per service process)
 
 DatabaseManager looks up names, stable database IDs, and locations in the local MetaStore. It opens or reuses attached databases on demand. Startup requires neither opening every database nor deploying a separate metadata service. The Engine shares one atomic write domain in MetaStore, with key prefixes based on stable database IDs. The single-database limit on persistent writes still applies.
 
-**The namespace has three levels, `database.schema.table`.** For `sales.public.orders`, DatabaseManager resolves `sales` using the registry and either opens the database on demand or reuses an existing handle. The Transaction Coordinator pins the transaction’s read view through that database’s Cellar transaction protocol. The Query Engine uses that database’s Catalog to bind `orders` in the `public` schema. During execution, operators read batches directly through the unified `Vat ∪ Cellar` view; high-frequency small writes and hot-key updates go through the `Vat` hot tier while bulk loads write directly to Cellar. Neither the Catalog nor the Transaction Coordinator forwards individual batches.
+**Three-part names use `database.schema.table`.** For `sales.public.orders`, DatabaseManager opens or reuses `sales`. The coordinator pins a snapshot through Cellar. The SQL Catalog resolves `public.orders` in that view. Operators exchange batches directly with table storage.
 
 | Component | Responsibilities |
 | --- | --- |
-| MetaStore | Pure control-plane storage abstraction (first release implemented by a standalone embedded native backend) that **never stores user row data**; persists only the Engine registry, account credentials, tiny per-database authoritative commit pointers (participating Catalog changes, affected Cellar table metadata entries, and `Vat` hot-log watermark pointers), and optional derived caches; its caches, background compaction, checkpoints, and sync latency are governed and observed by the Runtime. |
+| MetaStore | Managed control plane for registration, credentials, table references and history, transaction outcomes, catalog changes and derived caches. Supports snapshots and atomic conditional batches. Stores no user rows |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Defines the generic per-database transaction protocol (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (including MetaStore maintenance, `Vat` background Flush, and Cellar compaction/GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
 | FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs I/O through bound file handles. |
-| Cellar (native transactional storage) | Defines a 100% pure immutable Open Format (`.vortex` / DV / primary-key SST / Manifest) with **no built-in MemTable or private data WAL**; natively implements the per-database multi-table ACID `Transaction Manager` (SI/OCC snapshots, conflict validation, atomic multi-table commit publication via MetaStore, safe GC watermark, and Fail-Closed recovery), serving bulk direct writes, external lakehouse interop, and physical maintenance; operates independently without the SQL Engine, hot tier, or SQL Catalog. |
+| Cellar (native transactional storage) | Defines the open table format, native multi-table transactions and OCC. Uses `CellarCatalog` for snapshots and publication. No built-in MemTable or private data WAL |
 | Vat (real-time hot tier) | Per-database real-time hot write tier (fermentation vat) layered above Cellar, absorbing high-frequency small transactions and hot-key primary-key corrections via a sequential Hot Log and in-memory visible MemTable, recording hot-log watermark pointers in the same MetaStore atomic commit via `CommitParticipant` (keeping MetaStore the sole authoritative commit arbiter and preventing dual-log split-brain), exposing a unified `Vat ∪ Cellar` read/write view, and batch-flushing in the background by size/interval into large `.vortex` files to advance Cellar snapshots before truncating old Hot Log segments; bulk loads bypass Vat directly into Cellar. |
 | Catalog (SQL Catalog) | Manages SQL namespaces (`CatalogSet`), object IDs, constraints, and dependencies, builds versioned table definitions from Cellar metadata, and joins SQL DDL and catalog changes into Cellar’s native atomic commit decision via `CommitParticipant`. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
 
-Native databases follow a **three-tier decoupled architecture: Control Plane (MetaStore) / Pure Open Format (Cellar) / Real-Time Hot Tier (Vat)**. **MetaStore** is a pure control-plane abstraction (implemented by a standalone embedded backend in Phase 1) that never holds user data. **Cellar** serves as the standalone per-database multi-table transactional open-format engine—keeping a pure immutable file format with zero built-in MemTable and zero private data WAL—and natively owns per-database multi-table ACID transactions, table metadata, data, and indexes with zero dependency on the SQL Catalog, planner, hot tier, or execution engine. High-frequency small transactions and hot-key primary-key corrections are handled by **Vat** above Cellar, which—symmetrically with the SQL **Catalog**—joins Cellar’s single atomic commit decision in MetaStore via `CommitParticipant` to record hot-log watermark pointers alongside DDL metadata changes; Cellar table metadata remains authoritative for the schema, while the Catalog exposes the corresponding SQL definition for the same version, as described in sections 3 and 6.
+[Cellar](../design/cellar.md) defines a standalone table format and catalog contract. FS and MetaStore catalogs share table files and implement their own publication, snapshot and recovery protocols. Only one backend publishes each table. REST provides remote access to that backend. The cross-table SI and combined DDL/DML guarantees below cover the managed path used by BrewDB in the first release.
 
 In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase. Future external writers must go through the native **REST Catalog** following the exact same commit protocol; direct file writes bypassing commit publication are prohibited. A data source alone suffices for scanning ordinary files. There is no need to implement a full attached database for that purpose.
 
@@ -80,16 +80,16 @@ For example, with `sales.reporting,archive.raw` as the path and only `archive.ra
 
 ### MetaStore persistence and recovery
 
-MetaStore is a pure control-plane abstraction that **never stores user row data**; in the first release it runs embedded inside the standalone service process via a standalone native backend without an external metadata service. L1 constrains it to a narrow storage contract: ordered prefix reads, atomic batched conditional writes, durable sync, and safe checkpointing; the abstract interface, local persistence format, and group commit protocol are specified in [MetaStore and Transaction Detailed Design](../design/metastore-txn.md). At most one Engine process may open the MetaStore in a data directory for writing at a time under an exclusive lock to prevent concurrent metadata corruption. MetaStore’s memory caches, background compaction, checkpoints, and durable sync latency all count against the Runtime’s memory and I/O budgets, reservations, and observability metrics.
+MetaStore is a pure control-plane abstraction that **never stores user row data**; in the first release it runs embedded inside the standalone service process via a standalone native backend without an external metadata service. L1 constrains it to a narrow storage contract: MVCC snapshots, ordered prefix reads, atomic batched conditional writes, durable sync, and safe checkpointing; the abstract interface, local persistence format, and group commit protocol are specified in [MetaStore and Transaction Detailed Design](../design/metastore-txn.md). At most one Engine process may open the MetaStore in a data directory for writing at a time under an exclusive lock to prevent concurrent metadata corruption. MetaStore’s memory caches, background compaction, checkpoints, and durable sync latency all count against the Runtime’s memory and I/O budgets, reservations, and observability metrics.
 
 MetaStore strictly separates two domains:
 
 | Domain | Contents | Corruption and recovery semantics |
 | --- | --- | --- |
-| Authoritative domain | Engine database registry, User and Token authentication records, and tiny per-database prefixed atomic commit pointers (written atomically by Cellar, containing participating Catalog changes, affected Cellar table metadata references, and `Vat` hot-log watermark pointers—never user row payloads) | Fail-closed. Corruption of the Engine registry prevents startup. Failure to validate a database’s authoritative records or their Cellar references blocks reopening that database without affecting other healthy databases in the same Engine. |
+| Authoritative domain | Engine registry, authentication, per-table heads, history, decisions and catalog changes under database prefixes. No user rows | Registry corruption blocks startup. Invalid database records or references isolate that database |
 | Derived cache domain | Versioned table definitions and coarse statistics cached by the Catalog | Acceleration only. May be dropped safely and rebuilt losslessly from committed Cellar table metadata on reopen or access. |
 
-Cellar independently maintains monotonic commit versions and conflict validation per native database, retaining commit history covering its active snapshots. When the backend supports group commit, ready transactions share only durable sync without coupling validation across databases. Once Cellar’s Transaction Manager advances a database’s safe reclamation watermark, MetaStore may prune older entries before that watermark, while preserving the latest active baseline reference for every table and catalog object so unchanged cold objects are never lost. Reclamation follows a strict one-way order: logical references retire from new snapshots and history behind the watermark, and only after no protected snapshot or recovery point requires them may Cellar GC delete physical files.
+The managed backend orders atomic publication without a database head CAS. A snapshot pins one MVCC version for all table lookups. Preserve cold-table and catalog baselines before pruning history. Cellar reclaims physical objects only after snapshot and recovery references expire.
 
 ### Service access, authentication, and shutdown
 
@@ -196,7 +196,7 @@ The coordinator checks write targets before the changes can have side effects. I
 
 On first access to each database, an explicit transaction pins a snapshot before resolving catalog objects or checking cached plan dependencies in that database. It reuses that snapshot until the transaction ends. `BEGIN` need not open every database. First access can occur at different times, so a cross-database query has no guarantee of a single global snapshot.
 
-Within a native database, **Cellar’s Transaction Manager** governs transaction identities, multi-table snapshots, commit order, visibility rules, and the safe reclamation boundary, providing consistent multi-table reads and atomic writes even without the SQL Engine. The Catalog manages SQL objects and definition versions on top and joins Cellar’s commit order via `CommitParticipant`. Later statements see the committed snapshot plus the transaction’s own successful catalog and data changes. Other transactions cannot see these private changes.
+Cellar’s Transaction Manager tracks transaction identity, read views, row conflicts and version protection. The selected backend orders and publishes commits atomically. The SQL Catalog contributes definition and dependency changes via `CommitParticipant`.A transaction reads its own earlier statements’ private changes. Other transactions see only published state.
 
 **Table definitions, transaction snapshots, and physical layouts evolve independently.** The Catalog manages immutable, versioned TableDefinition objects. Stable table and column identifiers link each definition to physical data in Cellar. A long-lived TableStorage manages the physical data for a given table in Cellar. Routine DML reuses that object. DDL that changes the schema need not create a new TableStorage.
 
@@ -219,10 +219,10 @@ Fail fast when another active transaction holds a conflicting claim on the row o
 
 ### Commit decision, durability, and visibility
 
-Cellar’s Transaction Manager orders commits within a native database and applies one atomic commit or rollback decision across all affected tables and any participating SQL Catalog changes (`CommitParticipant`). Writes in durable mode complete in this order.
+Managed writes in BrewDB follow this sequence.
 
-1. **Prepare and validate.** For bulk writes routed directly to Cellar, Cellar finishes required flushes so immutable data, deletion information, synchronous indexes, and table metadata needed for recovery are durable; for high-frequency small transactions and hot-key corrections routed through `Vat`, `Vat` sequentially appends and durably syncs delta records to its per-database Hot Log and stages the in-memory projection. Cellar’s Transaction Manager, together with all participating `CommitParticipant`s (`Vat`, SQL Catalog, etc.), completes final validation and protects the result until the decision takes effect. A definitive failure rolls back the whole transaction.
-2. **Record and publish.** In database commit order, **Cellar** atomically writes one database-level commit record in MetaStore encompassing affected Cellar table metadata references, participating catalog metadata changes, and (when routed through `Vat`) the committed `hot_log_lsn` watermark pointer. **MetaStore is the sole authoritative commit arbiter:** Cellar itself keeps no built-in data WAL or MemTable, and `Vat`’s Hot Log is strictly subordinate to MetaStore’s committed watermark, structurally eliminating dual-log split-brain. Once durable, Cellar (coordinating with `Vat`’s in-memory projection) advances visibility so fresh read views immediately expose all `Vat ∪ Cellar` table and catalog changes together. Recovery completes publication if the process crashes after the record becomes durable but before read views advance.
+1. **Prepare and validate.** Persist immutable data, DVs, synchronous indexes and candidate roots. Validate write sets, definition versions and dependencies and protect the result.
+2. **Record and publish.** `MetaStoreCatalog` updates affected table references, catalog changes and the outcome in one conditional batch. Expose the new snapshot after durability. Recovery completes publication after a crash.
 3. **Acknowledge commit.** Acknowledge the commit only after publication. Fresh snapshots in the same Engine (or standalone Cellar instance) then see that commit or a later change. High-rate ingestion follows the same rule. Statement completion inside an explicit transaction does not confirm commit.
 
 Read-only transactions require no durable writes. The MetaStore backend provides durability. With group commit, it syncs immediately when idle and can share a sync among ready transactions under load. Each transaction retains independent validation, a separate decision, and its own private data files.
@@ -260,7 +260,7 @@ The corrected order must count exactly once. Since the initial and final totals 
 - **A failure occurs or cancellation takes effect before the commit decision.** For example, if the third order violates the primary key constraint, the Transaction Coordinator aborts the write transaction and cleans up unpublished changes. A new query must still return 2 orders totaling 130 yuan.
 - **A storage error leaves the commit outcome unknown.** Return “outcome unknown,” preserve the recovery materials, and prohibit blind retries of the write. Suspend all writes and new transactions in the affected database. Existing read-only queries may finish only if the fault is isolated and continued reads are verified safe. Otherwise, stop reads there as well. Reopen the database only after recovery and successful validation. Independent, unaffected databases can continue serving requests.
 - **The transaction has committed but the response is lost.** The committed append stands even if the client times out or requests cancellation. Before retrying, the client must verify the transaction outcome or check the business state using the order’s primary key. Blind retries are unsafe.
-- **Process crash in durable mode.** DatabaseManager reopens the registered database. MetaStore first recovers and validates each database’s authoritative committed version, table metadata references, catalog changes, and `Vat` `(committed_lsn, flushed_lsn)` watermarks; Cellar validates table metadata and file references, `Vat` replays only `(flushed_lsn .. committed_lsn]` from its Hot Log to rebuild the visible in-memory projection and discards any uncommitted dirty tail (preventing dual-log split-brain), and the SQL Catalog restores catalog state from the same committed record or rebuilds derived caches from committed Cellar metadata. Directory listings and file timestamps cannot establish commit. Keep the affected database closed if the authoritative records or dependencies cannot be validated. A crash immediately after the last acknowledgment must leave three orders for 80, 50, and 20 yuan, totaling 150 yuan.
+- **Process crash in durable mode.** Recover acknowledged managed commits and catalog changes, verify references and rebuild caches as needed. Never infer commitment from listings or timestamps. Isolate a database that fails validation. A crash immediately after the final acknowledgment above must recover three orders for 80, 50 and 20 yuan totaling 150 yuan.
 
 ## 4. Types and batches
 
@@ -389,7 +389,7 @@ Cellar and MetaStore define their own maintenance policies. The Runtime schedule
 
 | Operation | Responsibility |
 | --- | --- |
-| Flush | Covers two complementary paths: (1) when `Vat` reaches its size/time threshold or memory-pressure triggers, it batch-flushes absorbed small transactions and hot-key updates in the background into large high-quality `.vortex` files in Cellar, atomically advancing the table snapshot and `flushed_lsn` in MetaStore before truncating old Hot Log segments; (2) during bulk direct writes, Cellar can flush private files repeatedly to release buffers, ensuring required writes are durable before commit. |
+| Flush | Cellar may write private files repeatedly during a transaction to release buffers. Finish required writes and durability before publication. |
 | Data Compaction | Rewrites immutable `.vortex` data files to improve physical layout, eliminate tombstones, and enforce Sort Order; **also serves manual Rewrite** (adapting older files to evolved Schema/Partition Spec/Sort Order). Runs via `brew-pipeline` without SQL planning. |
 | Index Compaction | Independently compacts primary-key LSM SSTs (and future secondary index segments) and drops safe tombstones **without rewriting `.vortex` data files**. |
 | Metadata Compaction | Independently repacks shared Delete Vector (DV) objects and compacts/rebalances AMT Data Manifest trees **without rewriting `.vortex` data files**. |
@@ -405,11 +405,11 @@ Cellar’s Transaction Manager establishes the database’s safe reclamation bou
 
 ### Commit records and table snapshots
 
-**Cellar remains a 100% pure immutable Open Format (`.vortex` / DV / primary-key SST / Manifest) with no built-in MemTable or private data WAL, natively managing per-database multi-table versions and atomic commits via MetaStore; the `Vat` real-time hot tier layers above Cellar to absorb small transactions and hot-key corrections, while the SQL Catalog projects SQL namespaces and table definitions onto those committed versions.** On first access to a native database, Cellar’s Transaction Manager pins the database ID and commit version. Cellar resolves each table’s latest committed reference at or before that version directly from MetaStore’s authoritative commit record to build `TableSnapshot` (overlaid by `Vat` with its `<= committed_lsn` in-memory delta to form a unified `Vat ∪ Cellar` read view)—both for standalone Cellar multi-table callers and for SQL sessions resolving three-part names and `TableDefinition`s through the Catalog. A commit records only affected table references, any participating catalog changes, and (when routed through `Vat`) the hot-log watermark pointer, reusing unchanged references without copying a database snapshot root. In-process native writes go directly through Cellar’s commit protocol, with `Vat` and SQL DDL joining symmetrically via `CommitParticipant`. Future external writes go through the native **REST Catalog** under the same commit protocol; writers cannot publish by placing files directly in storage.
+Table versions advance independently. Through `CellarCatalog`, the database read view resolves each `TableMetaRef` on demand at the same snapshot. There is no Database Manifest. Per-table FS head CAS and two-phase commit alone cannot guarantee cross-table SI. Reject requests requiring it until consistent reads are supported.
 
 ```text
-Database read view (database ID, commit version)
-  +-- Cellar commit resolution in MetaStore (+ optional SQL Catalog namespace/DDL metadata)
+Database read view (database ID, pinned CatalogSnapshot)
+  +-- CellarCatalog (managed MVCC snapshot with optional SQL Catalog changes)
       +-- Table A -> committed Cellar table metadata
       |   +-- Schema history, partition specs, sort orders, TTL, index definitions
       |   +-- Data Manifest
@@ -441,7 +441,7 @@ A Delete Vector (DV) identifies invalid copies by physical row offset within one
 
 ### Writes and indexes
 
-Native writes follow two complementary paths by payload size: **high-frequency small transactions and hot-key primary-key corrections are absorbed by the `Vat` real-time hot tier above Cellar**—appending sequentially to a per-database Hot Log and maintaining an in-memory visible MemTable that absorbs repeated short-window updates in place, committing via MetaStore’s authoritative watermark pointer, and batch-flushing in the background by size/interval into large standard `.vortex` files in Cellar before truncating old Hot Log segments to avoid small-file storms and write amplification; **bulk loads bypass `Vat` and write directly to Cellar**. Statements in one transaction share private write state per table. On the direct Cellar path, the Table Writer uses parallel tasks in the write Pipeline to produce files under Runtime I/O scheduling and backpressure, flushing multiple files early for bulk loads with each foreground file belonging to one transaction. Later statements see their transaction’s completed changes. Other transactions wait for publication as defined in section 3. A confirmed rollback permits safe cleanup of private files or discarding staged hot-tier deltas. An unknown outcome requires retaining them. Background maintenance can combine files from multiple committed transactions.
+In the first release Cellar writes immutable transaction-private files for all native writes, including tables with a declared sort order. Independent transactions can share a MetaStore sync while retaining separate decisions. Statements writing the same table in a transaction share private state. Table Writer uses parallel Pipeline tasks with Runtime I/O and backpressure. Multiple files can be written early. Reclaim private files after confirmed rollback and retain them on uncertainty. Background compaction can combine files from multiple committed transactions.
 
 The Index Section maps index IDs to index state in the same snapshot as the data. Small descriptors can be inline and larger directories can reference immutable leaf manifests. The primary index must be complete at publication. Future vector or inverted indexes can record file coverage separately. Reads must enforce visibility and scan uncovered data as needed.
 
@@ -478,7 +478,7 @@ Before publication the maintenance transaction validates the target definition a
 
 ### Cellar format versions and compatibility
 
-**The first release targets Cellar Format V1.** Each table version declares a base format version and separate capabilities required to read correctly and write safely. Schema, partition spec, sort order, database commit version, and physical Vortex, SST, and DV encodings evolve independently. Ordinary commits do not bump the table format version.
+**The first release targets Cellar Format V1.** Each table version declares a base format version and separate capabilities required to read correctly and write safely. Schema, partition spec, sort order, table version, and physical Vortex, SST, and DV encodings evolve independently. Ordinary commits do not bump the table format version.
 
 1. Reject reads and writes for an unsupported base version or missing required read capability. For example, a reader unable to interpret DVs cannot establish visibility.
 2. If reads are supported but a required write capability is missing, allow reads only. Block mutations and background maintenance. Skip accelerators only when a correct fallback exists.
@@ -571,7 +571,7 @@ Run acceptance tests against one standalone service process. The first release d
 
 | Scenario | Procedure and expected result |
 | --- | --- |
-| Standalone Cellar multi-table ACID | Without starting the SQL Engine or SQL Catalog, run two-table snapshot reads, atomic two-table writes, concurrent write conflicts, and explicit rollbacks directly through Cellar in one native database; verify both tables succeed or fail atomically. Inject crashes before and after MetaStore commit durability and verify recovery leaves zero partial publication across the two tables. |
+| Managed Cellar multi-table ACID | Without starting the SQL Engine or SQL Catalog, run two-table snapshot reads, atomic two-table writes, concurrent write conflicts, and explicit rollbacks directly through Cellar in one native database; verify both tables succeed or fail atomically. Inject crashes before and after MetaStore commit durability and verify recovery leaves zero partial publication across the two tables. |
 | SQL combined DDL and DML | Combine Catalog DDL and Cellar DML in one SQL transaction via `CommitParticipant`. Test commit, rollback, and crashes before and after commit durability, verifying catalog changes and multi-table data changes share one authoritative MetaStore commit record consistently. |
 | Per-database snapshots and read-your-writes | Read A in an explicit transaction. Have another session commit appends to A and then B. Verify that the original transaction still sees the old contents of A but sees the new row on first reading B. Correct an existing row in A. Point lookups and scans must see only the corrected version, while other sessions still see the old value. Fresh snapshots see the correction after commit. |
 | Batch API vs. explicit SQL transactions | Verify each client structured batch API request commits or rolls back atomically across all batches as one standalone transaction and cannot join or span a multi-request explicit SQL `BEGIN` transaction, whereas ordinary SQL explicit transactions share a snapshot and commit across requests. |
