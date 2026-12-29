@@ -98,7 +98,7 @@ BrewDB separates the standalone service into three isolated execution domains so
 | --- | --- | --- | --- |
 | High | `TaskPriority::Interactive` | Primary-key point lookups, short interactive queries, explicit transaction commit finalization, critical MetaStore metadata reads | Highest dequeue priority; enqueue sets the foreground-pressure signal and wakes idle cores, suppressing background core borrowing |
 | Medium | `TaskPriority::Analytical` | Large columnar scans, multi-table Hash Joins, high-cardinality grouped aggregations, global Sort/Window, and long reports | Prioritized over `Background`; scales across cores when `Interactive` is empty, bounded by per-Pipeline active parallelism caps |
-| Low | `TaskPriority::Background` | Cellar Data/Index/Metadata Compaction, TTL expiry cleanup, physical GC, MetaStore Checkpoint, and System Log Writer | Concurrency capped by `background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
+| Low | `TaskPriority::Background` | Cellar Data/Index Compaction, TTL expiry cleanup, 3-part GC, Head Log batch sealing & incremental Checkpoint Packs, and System Log Writer | Concurrency capped by `background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
 
 The scheduling queues combine **per-core local Chase-Lev Work-Stealing Deques** with **priority-partitioned Global Injection Queues**:
 
@@ -416,7 +416,7 @@ Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or 
 ```text
 EngineBudget (total managed cap: default 75%–80% of available RAM, configurable; includes 8% ReservedHeadroom)
  ├── PoolBudget::BufferManager      (shared block cache rereadable blocks)
- ├── PoolBudget::MetaStore          (MetaStore caches, checkpoints, and compaction buffers)
+ ├── PoolBudget::MetaStore          (Cellar Head Log state, incremental Checkpoint Pack encoding, and Mem-tier buffers)
  ├── PoolBudget::IoBuffer           (IoManager 4 KiB aligned page pool and bounded channel buffers)
  ├── PoolBudget::Background         (Compaction / TTL / GC / System Log buffers)
  └── QueryBudget[QueryId]           (per-query budget node with per-query pin cap & Spill hook registry)
@@ -518,7 +518,7 @@ impl Drop for MemoryReservation {
 
 ### 5.1 Sharded Concurrent Index and `BlockId` Identity Isolation
 
-`BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, primary-key LSM SST blocks, and shared DV/Manifest blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
+`BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, 4 KiB-aligned primary-key LSM-SST blocks, Deletion Vector and metadata blob blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
 
 - **Globally unique `BlockId`:** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
   ```rust
@@ -567,7 +567,7 @@ Core algorithmic rules:
    - Evict from `Small` head first: skip blocks with `pin_count > 0` or failing safety checks; if `freq >= 1`, reset `freq` to `0` and promote to `Main` tail; if `freq == 0`, free the buffer, return bytes to `MemoryManager`, and insert the `BlockId` fingerprint into `Ghost`;
    - When `Main` exceeds capacity, scan from `Main` head: if `freq > 0`, decrement `freq` and reinsert at `Main` tail (second-chance clock); if `freq == 0`, `pin_count == 0`, and eviction safety holds, evict and free the underlying buffer;
    - If a missed `BlockId` hits `Ghost`, it represents a warm working-set block larger than `Small` and is admitted directly into `Main` tail upon load.
-3. **Mixed-workload benefit:** One-pass OLAP full-table scans stream strictly through the 10% `Small Queue` without displacing hot primary-key LSM SST blocks, hot partition AMT Manifest nodes, or frequently accessed dictionary pages residing in the 90% `Main Queue`.
+3. **Mixed-workload benefit:** One-pass OLAP full-table scans stream strictly through the 10% `Small Queue` without displacing hot primary-key LSM SST blocks, hot table Deletion Vectors, or frequently accessed dictionary pages residing in the 90% `Main Queue`.
 
 ### 5.3 Per-Query Deduplicated Pinning and `RawBufferPin` Implementation
 
@@ -620,7 +620,7 @@ impl Drop for CachedBlockPin {
 
 1. **Backend and physical identity binding:** `FileSystem::open` returns a `FileHandle` bound to the concrete backend instance and stable physical identity `(DatabaseId, FileId, FileVersion)` (plus the OS file descriptor). Even if a newer file replaces the same path atomically, existing handles and in-flight I/O continue accessing the original file version cleanly.
 2. **Pre-flight capability checks (zero-side-effect rejection):** Callers declare an `OpenPurpose` (`ReadOnlyBlock`, `PrivateDurableWrite`, `TempSpill`, `ExternalScan`). `FileSystem` checks required capabilities (`READ`, `WRITE`, `DURABLE_SYNC`, `DIRECT_IO`) **before** any `create`, `truncate`, or `write` side effects, rejecting unsupported operations immediately with `ErrorKind::Unsupported`.
-3. **Phase 1 backend boundary:** Phase 1 registers only the validated local filesystem backend (`LocalFsBackend`). Future object-storage read backends will carry capability masks that exclude native-database hosting and atomic commit durability.
+3. **Local file vs. object-storage division:** Cellar metadata and data durability flow through `brew-metastore`'s unified conditional-write store interface (Store Contract C1–C9) over S3/GCS/Azure, durable local directories (`file://`), and `mem://`; `brew-runtime::FileSystem` provides high-performance direct/buffered local file handles (`LocalFsBackend`) for local I/O, caching, and Spill, and local disk never spans commits with remote object storage.
 
 ### 6.2 Dual-Path Routing
 
@@ -628,9 +628,9 @@ impl Drop for CachedBlockPin {
 
 | I/O Workload | Routing Path | Uses Shared `BufferManager`? | Budget & Flow Control |
 | --- | --- | --- | --- |
-| Cellar rereadable block reads (`.vortex` blocks, primary-key LSM SST blocks, shared DV/Manifest blocks) | `BufferManager` → pin & return on hit; load via `IoManager` → `FileSystem` on miss | **Yes** | Shared cache budget + `IoManager` dual admission + per-`QueryId` Pin cap |
-| Cellar private file writes and `fsync`/`fdatasync` | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `IoBuffer` / write-buffer budget + reserved commit I/O slots |
-| MetaStore log writes, Checkpoints, and durable syncs | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `MetaStore` budget + reserved commit I/O slots |
+| Cellar rereadable block reads (`.vortex` blocks, primary-key LSM-SST blocks, Deletion Vector/blob blocks) | `BufferManager` → pin & return on hit; load via `IoManager` → `FileSystem` / object store on miss | **Yes** | Shared cache budget + `IoManager` dual admission + per-`QueryId` Pin cap |
+| Cellar final-key data file writes and `fsync`/`fdatasync` | Direct via `IoManager` → `FileSystem` / object store | **No (bypass)** | `IoBuffer` / write-buffer budget + reserved commit I/O slots |
+| Cellar Metastore (Head CAS, `wal/` batches, Checkpoint Packs) writes & syncs | Direct via `IoManager` → `brew-metastore` | **No (bypass)** | `MetaStore` budget + reserved commit I/O slots |
 | Heavy operator Spill temp file reads/writes | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `QueryBudget` / `IoBuffer` budget + cancellation cleanup |
 | External raw file scans (external raw `.vortex`, Parquet, CSV) and `COPY TO` exports | Direct via `IoManager` → `FileSystem` | **No (bypass)** | `QueryBudget` / `IoBuffer` budget + read-ahead shrink & backpressure |
 

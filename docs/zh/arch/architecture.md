@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
-> **首版范围**　BrewDB 默认使用 MetaStore Catalog，优先交付单库跨表快照隔离和原子提交。FS Catalog 独立于 MetaStore，完整跨表隔离是后续目标。暂停引入 `brew-vat`，相关协议、依赖与测试只供评估。
+> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除双轨 Catalog 与 `brew-vat`。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录承载；主键索引维持自研 4 KiB 对齐的全表主键 LSM-SST（`primary_key_lsm_v1`），其元数据托管于 Head Log 与增量 Checkpoint。单表事务对应单条原子 Head Record；跨表事务通过 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
 
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
@@ -23,44 +23,41 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> MetaStore (control plane: registry & commit pointers)
+    +--> DatabaseManager <---------> Cellar Name Registry (catalog/ Head Log)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Cellar (native multi-table Transaction Manager,
-    |      (protocol & cross-db)       |         pure Open Format & atomic commits)
+    +--> Transaction Coordinator ----> | Cellar (Object-Native Metastore: per-table Head Log,
+    |      (protocol & cross-db)       |         Checkpoint Packs, Mem-tier, 2PC, 3-Part GC)
     |                                  |   ^   ^
     +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
          |         |                   |   |   |
-         |         | <== read/write => | Cellar TableStorage
-         |                             | CellarCatalog -> MetaStoreCatalog (commit)
+         |         | <== read/write => | Cellar TableStorage (.vortex / DV / PK LSM-SST)
+         |                             | brew-metastore (CAS / put_immutable / Lease JSON)
          v                                 v
   Runtime (shared by all sessions, attached databases, and background maintenance)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager 从本地 MetaStore 查询库名、稳定库标识和位置，按需打开或复用挂载库。启动时无需打开所有库，也无需部署独立的元数据服务。整个 Engine 共用一个 MetaStore 原子写入范围，各库按稳定库标识划分键前缀。共享后端不放宽单库持久写入限制。
+DatabaseManager 从 `cellar/v1/catalog/` Name Registry（同构 Head Log）查询库名、稳定标识和相对路径，按需打开或复用挂载库。启动时无需打开所有库，也无需部署独立的元数据数据库或协调服务。每张表拥有独立的 Head Log 与数据目录，跨表事务通过 `transactions/<id>/{intent,decision}` 协调。首版仍维持跨挂载库只读与单持久写库约束。
 
-**三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器通过 Cellar 固定快照，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
+**三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器与 Cellar 固定对应表已确认的 `(table, commit)` 视图，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
 
 | 组件 | 职责 |
 | --- | --- |
-| MetaStore | 托管控制面。保存注册、凭据、表入口历史、事务结果、目录变更和派生缓存。支持快照与原子批量条件写，禁止保存用户行 |
+| Object-Native MetaStore（`brew-metastore`） | 载荷透明的对象存储原生协议底座：提供仅依赖 `put_immutable` 与 `If-Match` CAS 的 Store Contract（C1–C9）、打开期 `probe_conditional_writes`、通用 Head Log（`Writer`/`Reader`/`Collector`、Copy Rule、不确定写 `PreparedAttempt`、增量 Checkpoint Pack 容器）与 JSON Lease Fencing，单一协议统一覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；零外部元数据数据库。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
-| Runtime | 调度各会话、挂载库和后台维护任务（含 MetaStore 维护、`Vat` 后台 Flush 与 Cellar 整理/GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
-| FileSystem（文件系统） | 通过统一的路径或 URI 入口选择后端，按用途校验能力，通过已绑定的文件句柄执行 I/O。 |
-| Cellar（原生事务型存储） | 定义开放表格式、原生多表事务与 OCC，通过 `CellarCatalog` 获取快照并发布，无内置 MemTable 或私有数据 WAL |
-| Vat（实时热写层） | 位于 Cellar 之上的按库隔离实时热写层（发酵槽），以顺序 Hot Log + 内存可见 MemTable 承接高频小事务写入与热键按主键更正，经 `CommitParticipant` 将热日志水位指针并入 MetaStore 同一库级原子提交（由 MetaStore 作为唯一权威提交裁决者，杜绝双日志脑裂），对外提供 `Vat ∪ Cellar` 联合读写视图，后台定量/定时批量 Flush 为高质量大 `.vortex` 文件推进 Cellar 快照后截断旧 Hot Log；大批量导入直接绕过热层写入 Cellar。 |
-| Catalog（SQL 目录） | 管理 SQL 命名空间（`CatalogSet`）、对象标识、约束与依赖，从指定版本的 Cellar 元数据构造带版本表定义，并通过 `CommitParticipant` 将 SQL DDL 与目录变更并入 Cellar 的同一原生原子提交决定。 |
+| Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
+| FileSystem（文件系统） | 通过统一的路径或 URI 入口选择后端，按用途校验能力，通过已绑定的文件句柄执行本地缓冲/直通 I/O 与缓存加速。 |
+| Cellar（对象存储原生列式存储） | 基于 `brew-metastore` 托管 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
+| Catalog（SQL 目录） | 管理 SQL 命名空间（`CatalogSet`）、稳定 `UUIDv7` 对象标识、约束与依赖，构造带版本表定义，并通过 `CommitParticipant` 将 SQL DDL 与目录变更并入 Cellar 的 `catalog/` Name Registry 与表 Head Log 原子提交。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
 
-[Cellar](../design/cellar.md) 定义独立表格式和 Catalog 契约。FS Catalog 与 MetaStore Catalog 共享表文件，各自实现版本发布、快照和恢复。同一表只有一个发布后端。REST Catalog 远程访问该后端。BrewDB 首版采用托管路径，下文的跨表 SI 和联合 DDL/DML 保证适用于该路径。
-
-未来可将可写的 Iceberg 库作为独立的 AttachedDatabase 挂载到同一 Engine。未来的外部写入方须经原生 **REST Catalog** 并遵循同一提交协议发布变更，禁止绕过提交协议直接向存储写文件。只需扫描普通文件时，提供数据源即可，无须实现完整的挂载库。
+[Cellar](../design/cellar.md) 定义统一的对象存储原生表格式与状态机协议，单一协议透明覆盖对象存储、本地目录与内存，彻底消除双轨 Catalog 维护成本。未来可将可写的 Iceberg 库作为独立的 AttachedDatabase 挂载到同一 Engine；外部写入方须遵循同一条件写提交协议，禁止绕过 Head Log 直接发布文件。只需扫描普通文件时，提供数据源即可，无须实现完整的挂载库。
 
 ### Catalog 与名称解析
 
@@ -78,18 +75,16 @@ Binder 在事务读视图内按下表解析已有表和视图。查询和 DML �
 
 例如，当路径为 `sales.reporting,archive.raw` 且仅 `archive.raw.orders` 存在时，`SELECT * FROM orders` 读取后者。此时执行 `CREATE TABLE orders(id INTEGER)` 会在 `sales.reporting` 建表。后续重新绑定的 `orders` 命中新表，`archive.orders` 仍指向 `archive.raw.orders`。
 
-### MetaStore 持久化与恢复边界
+### 对象存储原生 Metastore、持久化与恢复边界
 
-MetaStore 是纯控制面抽象框架，**永不承载用户行数据**；首版通过独立内嵌原生后端运行在单机服务进程中，不依赖外部元数据服务。L1 将其约束为窄存储契约：MVCC 快照、前缀有序读、原子批量条件写、持久同步与安全检查点；具体抽象接口、本地持久化格式与组提交机制见[MetaStore 与事务详细设计](../design/metastore-txn.md)。同一数据目录上的 MetaStore 同一时刻只允许一个 Engine 进程以可写方式独占打开，防止双进程并发破坏元数据。MetaStore 的内存缓存、后台整理、检查点（Checkpoint）与持久同步耗时均纳入 Runtime 的内存/I/O 预算、预留与观测指标体系。
+Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[对象存储原生 MetaStore 与事务详细设计](../design/metastore-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
 
-MetaStore 严格区分两类数据域：
-
-| 数据域 | 内容 | 损坏与恢复语义 |
+| 存储与数据域 | 内容 | 持久化、损坏与恢复语义 |
 | --- | --- | --- |
-| 权威域 | Engine 注册与认证、分库前缀下的表 Head、版本历史、事务决策和目录变更，无用户行 | 注册表损坏拒绝启动。单库提交记录或引用校验失败则隔离该库 |
-| 派生缓存域 | Catalog 缓存的带版本表定义与粗粒度统计信息 | 仅用于加速，可安全清空并在访问或重开时按已提交的 Cellar 表元数据无损重建。 |
+| 权威存储面（`cellar/v1/`） | `catalog/` Name Registry Head Log（库/表注册、认证凭据、SQL 定义与依赖）、每表独立 Head Log（`head`/`wal/`/`records/`/`checkpoints/`）、`leases/*.json` 与 `transactions/<id>/{intent,decision}` | **Fail-Closed**：`catalog/` 损坏拒绝启动；单表引用对象缺失或校验失败（BLAKE3/CRC32C/未知 `format`/`features`/Action）精确拒绝该表，隔离其他健康表。对象存储下容忍节点及本地盘故障；本地目录（`file://`）经 staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor 承诺**进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全** |
+| 本地加速缓存 | 内存 `TableState`、共享 `BufferManager` 块缓存（`.vortex` / 主键 LSM-SST / DV 块）与表定义派生缓存 | 仅用于加速，可随时清空并在打开或轮询时从已提交 Head Log 与增量 Checkpoint Pack 无损重建 |
 
-托管后端在原子发布时定序，无需全库 Head CAS。每次快照读固定同一 MVCC 版本，按表查找历史入口。回收先保留冷表和目录对象基线，再裁剪历史，最后由 Cellar 回收无活跃快照或恢复引用的物理对象。
+每张表由写单元租约（`leases/writer.json` 或多表消费槽租约）协调写入权，安全性唯一依赖写入 `head.lease` 的单调 `generation`（绝不依赖主机时钟）。读者全程零写入，按三段式 GC 规则（日志 10 min、退役数据/DV/SST/Blob `T = 1 h + T/12`、孤儿 `RetireFiles`）回收空间。
 
 ### 服务接入、认证与停机边界
 
@@ -121,7 +116,7 @@ Server 独立推进异步网络 I/O、连接与握手限制、协议分帧和控
 
 ### 优化器、统计信息与运行时协同
 
-**统计信息分层与生命周期。** 内核严格区分裁剪证据（必须与当前事务读视图一致，绝不过期）与代价估算统计（允许滞后，缺失时按保守默认值回退）。Cellar 在写出 Vortex 文件时同步生成文件级基础统计（行数、Null 计数、Min/Max、列宽及可合并的轻量 NDV Sketch），经 Data Manifest 与 Compaction 增量汇总为表和分区级统计；直方图、Top-K 等高级统计通过后台异步采样或显式 `ANALYZE` 按需生成并加载。统计采集或高级统计缺失不阻塞提交与查询。
+**统计信息分层与生命周期。** 内核严格区分裁剪证据（必须与当前读视图一致，绝不过期）与代价估算统计（允许滞后，缺失时按保守默认值回退）。Cellar 在写出 `.vortex` 文件时由 Footer 同步生成文件级统计（行数、字节数、Null 计数、精确 Min/Max、NaN、Sum、未压缩大小及可合并 12-bit HLL/KMV Sketch）并直接写入 `FileEntry.stats`（读者永不回写）；表级聚合统计在 `<= 8 KiB` 时内联进 Head Log 记录，NDV HLL Sketch 存为 Blob 并按 10% 变化或 10 min 节流发布（配 `sketch_pending` 后台收敛与全量 Compaction 单记录替换）；高级统计（直方图/Top-K）按需异步生成。统计缺失不阻塞提交与查询。
 
 **阶段化逻辑优化与受控共享物化。** 逻辑优化器采用确定性规则流水线加专用代价连接重排：先执行规范化、常量折叠与通用关联子查询去相关（将关联子查询改写为 Semi/Anti/Mark/Delim Join），再执行列裁剪、谓词下推、等价类传递与 Limit/TopN 下推，随后基于统计估算基数并选定单一逻辑连接树，最后做冗余排序与投影消除。单次引用的 CTE 默认内联以便裁剪穿透；多次引用的 CTE 及去相关共享子树（如 `DelimJoin`）采用**受控的共享物化边界**，优化器按代价或显式 `MATERIALIZED` / `NOT MATERIALIZED` 提示决定内联或物化。物化点在物理层表现为本次执行内的可 Spill 共享 Sink，最后消费方结束后即按第 5 节释放，不做跨查询结果缓存。
 
@@ -176,7 +171,12 @@ Vortex、Parquet、CSV 在统一 `FileFormat` / `FileSource` 契约下同等作�
 
 ## 3. 事务管理、读视图与原子提交
 
-首版原生库由 **Cellar 原生承载单库内多表 ACID 事务**，采用**快照隔离（SI）、乐观并发控制（OCC）和逻辑行级及唯一键写冲突检测**。Cellar 的多表事务能力独立于 SQL 引擎与 SQL Catalog，可脱离查询层单独使用；在 SQL 引擎中，一笔事务仍可读多个挂载库，持久 DDL 与 DML 合计最多修改一个库。快照隔离允许写偏斜，不保证可串行化。
+Cellar 基于统一的对象存储原生 Head Log 协议承载事务语义：
+- **单表事务**：折叠为目标表 Head Log 的**单条原子记录**，经单次 Head CAS 严格定序并本地校验守卫，提供读己之写与读依赖写可串行化（不变量 I12）。
+- **跨表多表事务（2PC）**：跨表写入经 `transactions/<id>/{intent,decision}` 与各参与表 Head Log 的 `Prepare`/`Resolve` 两阶段提交保证**写侧原子提交（全有或全无，不变量 I6）**。
+- **明确的一致性边界（No Cross-Table Atomic Snapshot Isolation）**：跨表事务**不提供跨表原子快照隔离**——各参与表随各自 Head Log 的 `Resolve` 独立生效，并发读者在多个表完成 `Resolve` 的短暂窗口内可能看到一表已更新而另一表仍为旧版本。本架构绝不承诺单库跨表快照隔离或跨表一致读快照（未来若需跨表一致读，可将“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量作为显式取舍另行演进）。
+
+在 SQL 引擎层，一笔事务仍可读多个挂载库，持久 DDL 与 DML 合计最多修改一个挂载库。
 
 ### 事务归属与跨库边界
 
@@ -184,50 +184,43 @@ Vortex、Parquet、CSV 在统一 `FileFormat` / `FileSource` 契约下同等作�
 | --- | --- |
 | Transaction Context | 随 Session 存在（`brew-txn`），记录自动提交或显式事务模式及当前会话事务状态（`Idle`/`InTransaction`/`Failed`）。 |
 | Transaction Coordinator | 每笔事务一个（`brew-txn`），通过通用库级事务协议按需登记参与库，强制单持久写库边界，协调提交、回滚和资源释放。 |
-| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 原生提供多表事务实现（含读视图、私有表变更与注册的 `CommitParticipant`，如 `Vat` 热写层与 SQL Catalog）。 |
+| Database Transaction | 每笔事务首次访问某库时创建并复用。原生库由 Cellar 提供事务实现（管理每表 `(table, commit)` 读视图、Mem-tier/私有表变更、跨表 2PC 协调与注册的 `CommitParticipant`，如 SQL Catalog）。 |
 
-自动提交时每条语句独立取得快照，执行成功后进入提交阶段，执行失败则整笔回滚。客户端结构化批量 API 的**单次请求固定为一笔独立事务**，该请求内全部批次原子提交或回滚，不跨请求复用显式事务；普通 SQL 会话则可通过 `BEGIN` 开启跨多条请求的显式事务。
+自动提交时每条语句独立取得视图，执行成功后进入提交阶段，执行失败则整笔回滚。客户端结构化批量 API 的**单次请求固定为一笔独立事务**，该请求内全部批次原子提交或回滚，不跨请求复用显式事务；普通 SQL 会话则可通过 `BEGIN` 开启跨多条请求的显式事务。
 
-跨库 Join、从库 A 读取并向库 B 执行 `INSERT ... SELECT` 或 `CREATE TABLE ... AS SELECT` 均可执行。写入库 B 后还可在 B 内跨 Schema 修改多张表。会话临时对象的变更随事务提交或回滚，不计入持久写入目标。
+跨库 Join、从库 A 读取并向库 B 执行 `INSERT ... SELECT` 或 `CREATE TABLE ... AS SELECT` 均可执行。写入库 B 后还可在 B 内跨 Schema 修改多张表（走 2PC 原子提交）。会话临时对象的变更随事务提交或回滚，不计入持久写入目标。
 
-协调器在变更产生副作用前检查目标库。若一条语句需要修改两个持久库，直接拒绝。若后续语句才引入第二个持久写库，拒绝该语句并立即启动整笔回滚。首版即使两个库都使用 Cellar 也遵循此规则。未来只有参与库能共同原子提交并按同一决定恢复时，才可放宽限制。
+协调器在变更产生副作用前检查目标库。若一条语句需要修改两个持久库，直接拒绝。若后续语句才引入第二个持久写库，拒绝该语句并立即启动整笔回滚。首版即使两个库都使用 Cellar 也遵循此规则。
 
-### 快照与多版本并发控制（MVCC）
+### 读视图、双重编号（`commit` vs `seq`）与副本新鲜度
 
-显式事务首次访问某库时，在解析该库的目录对象或校验缓存计划依赖之前固定快照，复用至事务结束。`BEGIN` 无需打开所有库。各库的首次访问时点可以不同，跨库查询不保证全局同一时点的快照。
+每张表在 Head Log 上维护两个严格解耦的编号：**`commit`（Head 级稠密单调）** 唯一命名日志状态、批对象、Checkpoint、`floor`、不确定写裁决与缓存释放 pin；**`seq`（表级稀疏 `i64`）** 负责行可见性、Deletion Vector 与维护 Cutoff（表内新记录 `seq` 严格高于历史已提交 `seq`，维护任务绝不抽取新 `seq`）。
 
-Cellar 的 Transaction Manager 管理事务身份、读视图、行级冲突和版本保护。所选后端负责提交定序与原子发布。SQL Catalog 通过 `CommitParticipant` 将定义和依赖变更并入同一事务。事务可读取自己先前语句的私有变更，其他事务只能读取已发布的状态。
-
-**表定义、事务快照与物理布局独立演进。** Catalog 管理带有定义版本的不可变 TableDefinition，通过稳定的表标识和列标识关联 Cellar 中的物理数据。Cellar 用 TableStorage 长期管理同一张表的物理数据。日常 DML 复用该对象，DDL 改变 Schema 时也不强制新建 TableStorage。
-
-**目录依赖与 DDL。** Catalog 通过稳定标识跟踪对象依赖，例如索引对表的依赖。执行 DDL 前检查受影响的对象，经由 `CommitParticipant` 在同一 Cellar 原子事务内处理相关目录定义与物理变更，不能留下失效引用。删除后以原名重建的对象具有新标识，旧依赖不能仅凭名称转移到新对象。具体的依赖存储、级联规则与版本管理算法见后续子系统详细设计。
-
-同一读视图下，点查和批量扫描必须返回相同的可见版本。Cellar 批量判断可见性，整批可见时可直接扫描，避免逐行调用事务状态。即使物理布局发生变化，旧读者仍须能读到与其定义和快照相容的数据。Cellar 和 Catalog 按第 5 节的回收条件释放旧版本。
+- **表级读视图**：访问某张表时，写节点默认服务本地最新状态（可按提交发布以屏蔽未提交缓冲），副本通过条件 GET（`If-None-Match`）确认该表 Head（未变 304 零 body），保证看到查询开始前至少 `S`（默认 `1 s`，`S = 0` 为严格线性读）已确认的所有提交，且受 Head 确认超时 `G = 10 s` 与保留窗口 `T = 1 h`（扣除 `max(S, G)`）约束（全部从发出 GET 时刻起算）。跨多表读取时，各表独立固定自身已确认的 `(table, commit)` 快照，**不保证跨表全局同一原子快照**。
+- **表定义、状态与物理布局独立演进**：SQL Catalog 管理不可变带版本 `TableDefinition` 与稳定 `UUIDv7` 标识，依赖随 `catalog/` Name Registry Head Log 持久化，经 `CommitParticipant` 协同 DDL；删除后同名重建分配全新 `UUIDv7` 与新表目录，旧依赖绝不凭名转移。
+- **点查与扫描一致**：同一 `(table, commit)` 读视图下，主键 LSM-SST `batch_lookup`/`batch_fetch` 与批量扫描必须返回完全一致的可见版本，不受后台 Compaction 干扰。
 
 ### 并发写入与冲突处理
 
-独立 Cellar 多表写入、SQL DML 和结构化批量写入遵循相同的冲突规则。冲突按逻辑行和唯一键判断，不限定 Cellar 的物理更新粒度。
+独立 Cellar 写入、SQL DML 和结构化批量写入遵循相同的守卫与并发控制规则：
 
 | 并发操作 | 处理规则 |
 | --- | --- |
-| 追加或写入不同行 | 允许并发，仍须满足唯一约束等条件。 |
-| 更新或删除同一行 | 基于同一旧版本并发写入的事务最多一笔提交，即使修改不同列也会冲突。 |
-| 主键与 Upsert | 依据快照和自身变更选择插入或更新。普通插入遇到已可见的重复键时报约束错误。两笔 Upsert 同时判断同一新键不存在时，最多一笔提交，另一笔报写冲突，不能改写成对新版本的更新。 |
-| DDL 与 DML | 其他事务提交的 DDL 若改变了写入依赖的表定义版本，拒绝旧定义上的写入，即使只新增可空列。旧快照仍可读。普通 DML 和 Compaction 不改变表定义版本。 |
+| 追加或写不同键/不同行 | 在单写者组提交或并发写者 Key Footprint（PK Hash Bucket → Min/Max → 64-bit 有序摘要）不相交时天然交换并发。 |
+| 更新或删除同一行 / 相同主键 | 单表通过 Head CAS + Key Footprint 串行定序；两笔竞争同一键的读依赖写或并发 Upsert 至多一笔按原快照成功，败者按新 Head 重试或返回写冲突，不静默改写语义。 |
+| 读依赖写（`UPDATE`/`DELETE ... WHERE`、`INSERT ... ON CONFLICT`、`INSERT ... SELECT`） | 验证读 Footprint（查找键与扫描谓词的前/后像），确保每次提交等价于按提交序串行执行（不变量 I12）。 |
+| 跨表 2PC 并发 | 未决 `Prepare` 在参与表保留 Footprint 并封顶维护删除清理 Cutoff；相交写或相交 `Prepare` 在 CAS 前被拒绝并待 `Resolve` 后重试。 |
+| DDL 与 DML / 旁路维护 | 破坏兼容的 DDL 使基于旧定义版本的写入失效；旁路维护（`ReplaceFiles`）通过失竞四分类（`compatible`/`rebasable`/`retryable`/`incompatible`）避让前台写，普通布局搬迁不导致用户写冲突。 |
 
-检测到其他活跃事务已占用目标行或互斥的唯一键时，立即返回写冲突（Fail Fast），不等待对方结束。提交前由 Cellar（联合已注册的 `CommitParticipant`）执行最终校验，检查行版本、唯一约束、表定义和目录依赖，覆盖在途和同组提交的竞争。校验结果须持续有效直至提交决定生效。发生冲突后，由调用方决定是否以新快照重试整笔事务，引擎不自动重放。
+### 提交决定、持久性与不确定写
 
-### 提交决定、持久性与可见性
+1. **终态上传与守卫校验**：并发上传新 `.vortex`、Deletion Vector（`delete_<uuidv7>.arrow`）、主键 L0 SST（`index/pk/<file_id>.sst`）与 Blob 至目标 `location`；在本地针对 Head 版本 `V` 校验全部守卫与 `seq` 单调规则；若 `window` 超预算则先确保最老 final 批落盘（Copy Rule）。
+2. **Head CAS（单表）或 2PC（跨表）**：
+   - 单表执行 `PUT head (If-Match: V)`（支持 `Writer::prepare_group` 组提交）；**CAS 成功即为接受**。
+   - 跨表依次写 `intent` → 各表 `Prepare` → `create-if-absent` `decision`（60 s 协调者截止时限）→ 各表 `Resolve`（将决策写入表日志，读者永不读 `decision`）→ 先删 `intent` 后删 `decision`。
+3. **确认成功（I2）**：**仅在覆盖该变更的 Head CAS（或跨表 `intent` 尚存时确认的 `Commit` 决策）成功后**才向客户端确认 `COMMIT` 或确认流式源位点。后台异步封批并每 8 批写增量 Checkpoint Pack。
 
-BrewDB 的托管写入采用以下顺序。
-
-1. **准备与校验。** 持久化不可变数据、DV、同步索引和候选表根，校验写集、定义版本和依赖，并保护校验结果。
-2. **记录与发布。** `MetaStoreCatalog` 在一个条件批次内更新涉及的表入口、目录与事务结果。后端持久化后统一开放新快照。若发布前崩溃，恢复须完成发布。
-3. **确认成功。** 发布后才向客户端确认提交。此后同一 Engine（或独立 Cellar 实例）的新快照能看到该提交或后续变更。高频采集也遵循此规则。显式事务内单条语句完成不代表事务已提交。
-
-只读事务无需持久化写入。MetaStore 后端保证自身持久性，若支持组提交（Group Commit），空闲时立即同步，繁忙时可让已就绪事务共享同步，各事务独立校验、独立决定。组提交不合并不同事务的私有数据文件。
-
-首版须恢复所有已确认的提交，暂缓仅凭接收或入队即返回成功的模式。事务结果未知时按本节的故障流程处理。
+任何失败 CAS（含 `412`）均具歧义，必须经 `attempt_id` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [metastore-txn.md](../design/metastore-txn.md) 第 4.5 节）。
 
 ### 会话状态与事务收尾
 
@@ -258,9 +251,9 @@ BrewDB 的托管写入采用以下顺序。
 ### 失败、取消与恢复
 
 - **提交决定前失败或取消生效。** 例如第三笔订单违反主键约束，协调器中止本次写入事务，清理未发布的变更。新查询仍应得到 2 笔、130 元。
-- **存储协议报错，无法判定是否已提交。** 返回“结果未知”，保留恢复材料，禁止盲目重放写入。受影响的库暂停所有写入和新事务。只有故障已隔离且已验证继续读取安全时，已有的只读查询才可完成，否则该库也须停读。恢复并通过校验后方可重开该库。独立且未受影响的库可继续服务。
-- **已提交，应答丢失。** 即使客户端超时或发出取消，已提交的追加仍然有效。客户端须先核实事务结果或按订单主键核对业务状态，不能盲目重跑。
-- **持久模式进程崩溃。** 恢复已确认的托管提交及目录变更，验证表入口和文件引用，按需重建派生缓存。不得以目录列表或修改时间判定提交。无法验证时隔离受影响库。以上例最后一次确认后立即崩溃，恢复应得到 80、50、20 元三笔订单，共 150 元。
+- **存储协议报错，无法判定是否已提交。** 返回“结果未知”（`CommitOutcomeUnknown`），严禁盲目发起新 attempt；受影响表暂停新写入并在后台通过新租约代际接管收敛结果，写节点目录读最多阻塞 `READ_BACK_WAIT = 1 min`。未受影响的表与库继续服务。
+- **已提交，应答丢失。** 即使客户端超时或发出取消，已落地 Head CAS 的提交仍然有效。客户端须先核实业务状态，不能盲目重跑。
+- **进程崩溃恢复。** 严格从 `catalog/` 与各表 Head Log（Checkpoint Pack + Batches + Window）及未决 `transactions/<id>/{intent,decision}` 确定性重放恢复，按需重建本地缓存。绝不以目录列表或修改时间判定提交。无法验证（缺失/损坏/未知 `format` 或 `features`）时 Fail-Closed 隔离受影响表。以上例最后一次确认后立即崩溃，恢复应得到 80、50、20 元三笔订单，共 150 元。
 
 ## 4. 类型与批次
 
@@ -302,13 +295,13 @@ Runtime 统一调度会话请求和后台工作。各会话和挂载库共享 En
 
 取消生效后，任务停止领取新工作并清理资源。Pipeline 无论正常结束还是取消都须归还 Lease。
 
-Runtime 记录执行耗时、等待分类、内存占用与取消原因。即使后台任务使用独立线程（包括 MetaStore 维护与检查点、`Vat` 后台 Flush、Cellar 整理与 GC），其资源消耗也须计入 Engine 的统一预算。
+Runtime 记录执行耗时、等待分类、内存占用与取消原因。即使后台任务使用独立线程（包括 Head Log 封批与增量 Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），其资源消耗也须计入 Engine 的统一预算。
 
 复杂查询准入排队、时间片抢占与动态公平调度留待后续阶段扩展。先用混合负载识别饥饿或资源争用，再据此演进高级调度策略。
 
 ### 内存预算与块缓存
 
-**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、MetaStore 缓存与检查点/整理缓冲、`Vat` MemTable 与热日志写入缓冲、Cellar 写入缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Flush、MetaStore 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
+**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、Cellar Metastore 内存状态与 Checkpoint Pack 编码缓冲、Cellar Mem-tier 写缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Mem-tier Seal/Checkpoint、Head CAS 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
 
 Memory Manager 统一预留和记账。组件在获批额度内自行分配，扩容前须先获批所缺的额度。预留会减少可用额度，分配时将相应的预留转为实际占用。未用的预留及时归还。多个引用共享同一缓冲区时，底层分配只计一次，实际释放后才归还相应额度。
 
@@ -322,7 +315,7 @@ Memory Manager 统一预留和记账。组件在获批额度内自行分配，�
 
 没有竞争时，查询可以借用空闲额度。出现竞争时，若查询的占用超过当前份额，Memory Manager 会限制它继续扩容，并跨查询协调回收。各查询的分配比例和等待时限不作固定承诺。
 
-Buffer Manager 可淘汰未固定且可安全重读的块，`Vat` 与 Cellar 可执行 Flush 并释放可回收的写入缓冲。Runtime 也可请求其他查询中支持 Spill 的算子在安全点自行释放内存。算子自行管理 Spill 临时文件，将中间状态写入其中。文件只供本次执行使用，不参与提交或崩溃恢复。首版不要求所有算子支持 Spill。
+Buffer Manager 可淘汰未固定且可安全重读的块，Cellar 可触发 Mem-tier Checkpoint 并释放可回收的写入缓冲。Runtime 也可请求其他查询中支持 Spill 的算子在安全点自行释放内存。算子自行管理 Spill 临时文件，将中间状态写入其中。文件只供本次执行使用，不参与提交或崩溃恢复。首版不要求所有算子支持 Spill。
 
 Memory Manager 只能重新分配实际归还的额度。申请不得无限等待，回收不足时须限流或拒绝无法满足的申请。
 
@@ -341,9 +334,9 @@ Memory Manager 只能重新分配实际归还的额度。申请不得无限等�
 | TopN（`ORDER BY ... LIMIT N`） | 无需独立 Spill | 有界小 `N` 走局部堆加全局归并；`N` 超阈值时规划器退化为 `Sort + Limit` 复用外排。 |
 | Window | 复用 Sort 分区，单分区内暂不 Spill | 通过外排完成分区与排序；单个超大窗口分区内的帧缓冲受内存预算约束，超限报错，后续扩展。 |
 
-### 文件系统与 I/O 路径
+### 文件系统、对象存储与 I/O 路径
 
-FileSystem 接受路径或 URI，可在打开文件时将后端绑定到句柄。按用途分别检查所需的读、写和持久化能力，能力不足时须在创建、截断或写入等副作用发生前拒绝请求。首版只支持经验证的本地后端。未来即使能从对象存储读取文件，也不能据此认定该后端可承载原生库或支持湖表提交。
+Cellar 的持久化层通过 `brew-metastore` 的统一条件写对象存储接口（Store Contract C1–C9）覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`）。本地 `FileSystem` 接受路径或 URI 并绑定句柄，按用途校验读/写/持久化与 `O_DIRECT` 能力，能力不足时在产生任何副作用前拒绝请求。本地磁盘在对象存储模式下仅承担块缓存与算子 Spill，严禁跨本地盘与远端提交。
 
 **路径只用于定位文件。** 原生库的缓存块、文件句柄和在途请求都须绑定库标识、文件标识和物理版本。同一路径切换到新文件后，旧查询和在途 I/O 仍可访问旧版，新读视图使用新版。外部文件被任意原地修改时，不保证重复读取的结果一致。
 
@@ -383,106 +376,83 @@ I/O 缓冲区与其他受控内存动态共享 Engine 的总预算。I/O Manager
 - **`EXPLAIN`、`EXPLAIN ANALYZE` 与事后 Profile 同源。** `EXPLAIN` 静态输出逻辑或物理计划而不执行；`EXPLAIN ANALYZE` 触发单次真实执行并实时返回详细剖析结果，与写入 `system` 表的事后详细 Profile **共用同一套实际执行计划结构与指标定义**。
 - **离线 `perf` 归因支持。** 支持按需记录 Task 与 OS 线程的运行区间（含 Query/Pipeline/Task 标识、线程 ID 与起止时间戳），供外部 `perf` 采样数据离线归因到具体查询与算子，无须在进程内嵌采样器。
 
-### 原生存储与 MetaStore 的写出和后台维护
+### 原生存储与 Metastore 的写出和后台维护
 
-Cellar 与 MetaStore 制定各自的维护策略。Runtime 统一调度维护任务，将内存、I/O 与同步耗时计入与前台请求共享的预算与观测体系。三类 Compaction 与 TTL、GC、Checkpoint 各自职责独立：
+Cellar 与 `brew-metastore` 制定各自的维护策略。Runtime 统一调度维护任务，将内存、I/O 与同步耗时计入与前台请求共享的预算与观测体系。维护职责清晰解耦：
 
 | 操作 | 职责 |
 | --- | --- |
-| Flush | Cellar 可在事务中多次写出私有文件以释放缓冲。发布前必须完成必要的写出与持久化。 |
-| Data Compaction（数据整理） | 重写已有 `.vortex` 数据文件以改善物理布局、消除失效行并满足 Sort Order；**同时承接手动 Rewrite**（按演进后的 Schema/分区/排序重写旧文件）。经 `brew-pipeline` 执行，无须经过 SQL 规划。 |
-| Index Compaction（索引整理） | 独立分层合并主键 LSM SST（及未来二级索引段）并清理安全失效的删除标记，**不重写 `.vortex` 数据文件**。 |
-| Metadata Compaction（元数据整理） | 独立重打包共享 Delete Vector（DV）对象并整理/平衡 Data Manifest（AMT）树结构，**不重写 `.vortex` 数据文件**。 |
-| TTL（过期清理） | 依据表显式时间列与保留时长定期判定到期行，批量移除整分区/整文件或标记 DV 并原子更新索引；独立于 Compaction 调度。 |
-| Checkpoint（检查点） | MetaStore 后端创建可恢复持久化检查点并整理日志；须在新检查点可恢复后才能释放其覆盖的恢复材料，其缓冲与 I/O 计入 Runtime 预算。 |
-| GC（垃圾回收） | 物理删除不再被任何快照、有效布局或恢复点引用的旧文件与共享对象。作为 Runtime 普通后台任务运行，无须构造 Pipeline。 |
+| Mem-tier Seal / Checkpoint | Mem-tier 将热写行以未发布内联 Shadow 持久化（Seal），或写出 `.vortex` 并在**同一条原子记录**中注册快照并清除 Shadow（Checkpoint，不变量 I16）。 |
+| Head Log 封批与增量 Checkpoint Pack | 后台按 Copy Rule 将 final 批封入 `wal/<first_commit>`，每 8 批生成内容切分增量 Checkpoint Pack（`checkpoints/<commit>`，`MAX_PACKS = 16`、利用率 `< 50%` 重写）并在下次 CAS 推进 `floor`。 |
+| Data Compaction（水平/垂直与原地 `ReplaceFiles`） | 水平小文件合并走原地 `ReplaceFiles`；垂直/全量重写用于 64 个键 DV 回收、全局 Sort Order 聚类与死行消化；**同时承接手动 `REWRITE`**（按演进后的 Schema/分区/排序重写旧文件）。经 `brew-pipeline` 执行，无须经过 SQL 规划。 |
+| Index Compaction（索引整理） | 独立分层合并 4 KiB 对齐主键 LSM-SST（L0 → L1+）并在安全覆盖水位下清理 `Delete` 墓碑，经 `ReplacePkSstRuns` 原子替换 Head Log 引用，**不重写 `.vortex` 数据文件**。 |
+| TTL（过期清理） | 依据表显式时间列（`TtlSpec`）与保留时长定期判定到期行，经分区/文件/行级 DV 三级加速分批原子清理；独立于 Compaction 调度。 |
+| 三段式 GC（无读侧写入） | ① 日志低于 `floor` 满 10 min 按名清理（配 `floor_checkpoint` BLAKE3 防复生校验）；② 退役数据/DV/SST/Blob 满 `T + T/12` 按名批量删后 `ForgetRetired`（配按 `commit` Pin 的提前本地缓存释放）；③ 孤儿扫描列举满 `1 h` 对象经 `RetireFiles` 进入退役流水线并中止未完成分片。作为 Runtime 普通后台任务运行。 |
 
-**整理只改变物理布局。** 发布新布局时必须保留整理期间并发提交的变更。对同一快照，切换前后的逻辑结果必须一致，旧读者须能继续读取。
+**整理只改变物理布局。** 发布新布局时必须保留整理期间并发提交的变更；副本查询在保留窗口 `T = 1 h`（扣除 `max(S, G)`）内继续读取原引用文件，读者全程零写入。
 
-Cellar 的 Transaction Manager 根据仍需保留的历史快照给出库级回收安全边界。Cellar 回收旧数据/索引/元数据物理文件，Catalog 回收旧 SQL 定义。只有历史快照、在用引用、仍有效的布局及崩溃恢复都不再需要某项资源时，才能释放它。
+## 6. Cellar 对象存储原生表格式与存储管理
 
-## 6. Cellar 表格式与存储管理
+### Head Log 状态机与表快照
 
-### 提交记录与表快照
-
-表版本在表内独立递增。库的读视图通过 `CellarCatalog` 按需解析每张表在同一快照下的 `TableMetaRef`。无 Database Manifest。FS 的每表 Head CAS 和跨表两阶段提交不自动提供跨表 SI，完成一致读协议前拒绝需要该保证的请求。
+每张表拥有独立目录 `cellar/v1/tables/<slug>-<uuidv7>/` 与独立 Head Log，无全库单一 Head 或 Database Manifest。表内存状态由确定性函数 `apply(state, record)` 折叠增量 Checkpoint Pack、已列批对象 `wal/` 与 `head.window` 得到。单表变更经 1 次 Head CAS 原子发布；跨表事务经 `transactions/<id>/{intent,decision}` 2PC 保证写侧原子性（不提供跨表原子快照隔离）。
 
 ```text
-Database read view (database ID, pinned CatalogSnapshot)
-  +-- CellarCatalog (managed MVCC snapshot with optional SQL Catalog changes)
-      +-- Table A -> committed Cellar table metadata
-      |   +-- Schema history, partition specs, sort orders, TTL, index definitions
-      |   +-- Data Manifest
-      |   |   +-- File ID -> immutable Vortex file, schema, partition, order, stats
-      |   |   +-- File ID -> visible Delete Vector (inline or block references)
-      |   +-- Index Section
-      |       +-- Primary index -> Sorted Runs -> immutable SSTs
-      |       +-- Optional secondary indexes -> segments and coverage
-      +-- Table B -> previously committed reference if unchanged
+<location>/cellar/v1/
+  +-- catalog/ (Name Registry Head Log: DB/table folder map, SQL definitions & deps)
+  +-- leases/consumer-<slot>-<digest>.json (shared consumer-slot write unit lease)
+  +-- transactions/<id>/{intent,decision} (cross-table 2PC records)
+  +-- tables/<slug>-<uuidv7>/
+      +-- head (CAS only: format, features, commit, window, batches, floor, floor_checkpoint, newest_payload, lease)
+      +-- wal/<first_commit> (20-digit zero-padded immutable batches)
+      +-- records/<commit>-<attempt> (> 16 KiB spilled payloads, BLAKE3)
+      +-- checkpoints/<commit> (content-defined incremental Checkpoint Pack, MAX_PACKS = 16)
+      +-- leases/writer.json (+ -request.json)
+      +-- data/<table_id>/
+          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in FileEntry)
+          +-- deletions/delete_<uuidv7>.arrow (merged key/pos DVs; <= 4 KiB inline via AddInlineDeleteFiles)
+          +-- index/pk/<file_id>.sst (4 KiB-aligned full-table PK LSM-SST, hosted in Head Log & Checkpoint)
+          +-- blobs/<uuidv7> (schema, table stats > 8 KiB, NDV HLL sketches, global dict blocks)
 ```
 
-给定仍受保护的已提交表版本入口和文件访问权限，独立 Reader 可以只按 Cellar 格式扫描，包括列映射和行可见性；而给定本地 MetaStore 与文件目录，独立 Cellar 实例即可不依赖 SQL 引擎完成库内多表事务读写与恢复。首版暂不设计外部读者的保留租约或用户历史快照查询（Time Travel）。
+数据文件、Deletion Vector 与主键 SST 一律直接写入终态键，零 `_staging/` 拷贝；已提交 `TableState` 是存活集的唯一权威，读/写/Compaction 严禁执行目录 `LIST`。统计信息由写者在写 `.vortex` 时同步提取自 Footer 并录入 `FileEntry.stats`；表级统计 `<= 8 KiB` 内联，NDV HLL Sketch 存 Blob 按 10% 变化或 10 min 节流发布，读者零写入。
 
-Data Manifest 参考 Iceberg v4 的自适应元数据树（AMT）方案，目标是复用未变更的分支并按需读取候选范围。Cellar 维护统计信息。Catalog 可在 MetaStore 缓存带版本的表定义和粗粒度统计，按需加载列统计和高级统计。文件统计随 Manifest 缓存，细粒度块由 Buffer Manager 管理，均计入 Runtime 预算。过期统计仅供估算，裁剪必须使用与读视图相容的证据。缓存缺失时可回源，提交校验应避免遍历无关表的统计。
+### 文件、行身份、Mem-tier 与 Deletion Vector
 
-### 文件、行身份与批量访问
+Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。BrewDB 自研 `brew-vortex`（实现统一 `FileFormat` 契约，支持对齐 `main` 的 13 种整数/字符串编码与官方 Vortex 标准/扩展编码边界），在压缩数据与 `brew-vector` 间直接转换；Cellar 托管块经共享 `BufferManager` 缓存，外部裸 `.vortex` 绕过缓存。
 
-Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。BrewDB 自研 Vortex Reader 和 Writer（实现统一 `FileFormat` 契约），在压缩数据与 `brew-vector` 间直接转换，读写路径无需构造 Vortex Array。Cellar 托管的 `.vortex` 文件读取经由共享 Buffer Manager 块缓存，而外部裸 `.vortex` 文件扫描一律绕过共享块缓存。Vortex Layout 唯一定义文件内行组和跨列对齐的 Part 范围，上层仅使用文件身份与行范围。每组内 Part 行数固定，末尾可不足，宽列可再分块。
+**热写与小写入原生内置于 Cellar（无独立 `brew-vat`）。** 写入在写者 Mem-tier 聚合后按确认点 Group Commit；极小提交直接内联进 Head Log 记录并由后续 Checkpoint 刷成 `.vortex`；Mem-tier 的 Seal（inline shadow）与 Checkpoint 下沉在**同一条原子 Head 记录**中注册快照并清除 Shadow（不变量 I16）。
 
-**行身份独立于位置。** 有无主键的表均保留稳定的逻辑 Row ID，优先隐式表示。更新保留身份并改变逻辑行版本，物理位置由文件 ID 和文件内行号表示。更正写入新副本并屏蔽旧副本。纯整理只变更位置，保留身份和逻辑版本，不产生逻辑变更记录。默认无需全表 Row ID 反向索引。
-
-每个文件的 Delete Vector（DV）按物理行号记录失效副本。提交的表版本直接引用该版本的累计 DV，小型 DV 可内联。大型 DV 可复用未变块，将变化块按事务打包。即使本地缓存为空，读者也能按快照得到完整结果。读取时还要叠加事务私有变更。
+**Deletion Vector** 按 Checkpoint/Seal 合并写出带 `delete_sequence` 列的 `delete_<uuidv7>.arrow`；`<= 4 KiB` 小删除集通过 `AddInlineDeleteFiles` 内联进 Record（有序 varint 键 / varint-delta 位置）；冷开并发读取（对象存储 64 / 本地 8）；键 DV 达 64 个触发全量 Rewrite；所有删除清理严格遵守含 `inline_rows_floor`、已裁剪 floor 与未决 `Prepare` Cutoff Cap 的 Coverage 规则。
 
 | 访问路径 | 职责 |
 | --- | --- |
-| 扫描 | `TableStorage.prune` 返回绑定读视图的 ScanSplit，表示整文件或行范围。Cellar 跳过完全不可见的范围，将其余可见行交给 Reader。Reader 结合谓词下推筛选后再取投影列。扫描与执行过滤共用有序、不重复的批内 Selection。 |
-| 主键定位 | MultiGet 批量探测当前事务与快照中的索引，保留输入位置、重复键和未命中。写入复用定位能力，仍须执行第 3 节的冲突校验。 |
-| 按需取列 | Batch Fetch 在原读视图中按文件和范围组织读取，也可取事务私有行。在有界批次内只物化不同的命中行，用单独的行映射还原顺序和重复项。物理位置留在 Cellar 内。 |
+| 扫描 | `TableStorage.prune` 基于已确认的 `(table, commit)` 状态（结合文件/Part 统计、静态谓词与 Runtime Filter）返回 ScanSplit，叠加 Mem-tier 与 Deletion Vector 屏蔽失效行，再经两层延迟物化读投影列。 |
+| 主键定位 | `batch_lookup` 批量探测事务私有缓冲、Mem-tier 与 Head Log 托管的 4 KiB 对齐主键 LSM-SST（L0 → L1+，含 Split-Block Bloom/Ribbon Filter 零页读拦截），保留输入位置、重复键和未命中。 |
+| 按需取列 | `batch_fetch` 按 `(FileSeq 升序, RowIdx 升序)` 归组顺序读取 `.vortex` 块并还原输入顺序，物理坐标严格封装在 Cellar 内。 |
 
-### 写入与索引
+### 全表主键 LSM-SST（`primary_key_lsm_v1`）与写入路径
 
-首版原生写入均通过 Cellar 生成事务私有的不可变文件。声明 Sort Order 的表遵守相同写入规则。不同事务可共享 MetaStore 的持久同步，仍独立提交。同一事务对同一张表的多条语句共享私有写入状态。Table Writer 复用 Pipeline 并行生成文件，Runtime 调度 I/O 并施加背压。允许提前写出多个文件。确认回滚后可回收私有文件，结果未知时保留。后台可整理不同已提交事务的文件。
+Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**（不替换为轻量主键集合 Blob 或可选 `_lookup_index`），其 L0/L1+ `SortedRun` 元数据托管于 Head Log Protobuf Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与增量 Checkpoint Pack 的 `TableState` 中。每层 L1+ SST 键范围严格互不重叠，按完整复合主键的保序字节编码切分，单 SST 内含 16 键重启点前缀压缩、10 bits/key Bloom/Ribbon Filter、两级稀疏索引与 `"CPKS"` 尾块；定位值记录 `(op, FileSeq, RowIdx, seq)` 并按表内 `seq` 判定可见性。可选二级加速段（如 `3-gram` 签名）存放在 `index/sec/` 并声明带回退路径的可选特性。
 
-Index Section 按索引 ID 引用与数据同一快照的索引状态。小型描述可内联，较大目录可引用不可变叶清单。主键索引在发布时必须完整。未来的向量、倒排等二级索引可以单独记录覆盖的文件，读取时须检查可见性并补扫未覆盖的数据。
+### 分区、排序与显式时间列 TTL
 
-主键索引采用分层整理的 LSM 树，按完整主键的保序字节编码切分键范围，首版不预设哈希桶。每个 Sorted Run 包含一个或多个有序且范围互斥的 SST。L0 可有多个重叠的 Run，L1 及更深层每层至多一个 Run。专用 SST 采用有序键值块、块索引、可选过滤器和定长页脚，复用 Runtime 的文件 I/O 和块缓存。
+**单表分区（无分区子表）。** 声明 `PartitionSpec` 的表仍是单条 Head Log 中的单张表，写入按分区拆文件并标记 `FileEntry.partition`，**跨分区写入为单条原子 Head 记录**（零跨表 2PC 开销）。分区列独立于主键，全表维持主键唯一性；仅凭主键跨分区迁移在同一 Head 记录中屏蔽旧副本、写出新副本并追加主键 L0 SST。
 
-Manifest 为活跃快照固定 SST 集合和查找优先级。每个键在每个 Run 最多探测一个候选 SST，首个匹配的 Put 返回行身份、逻辑版本和位置，Delete 则终止查找并返回未命中。分层整理保留覆盖顺序，只有确认旧值不会重新出现才能移除删除标记。
+**Sort Order 约束单个文件。** `TableState` 记录每文件实际的 `sort_order_id`；只有严格证明全部候选存活文件顺序兼容且 `[min, max]` 互斥时才可省略全局排序。
 
-### 分区、排序与保留策略
+**显式时间列 TTL（`TtlSpec`）。** 零隐式时间列，表显式指定非空时间列与保留时长；支持分区/文件/行级 DV 三级加速与分批原子清理，发布前保护并发救回行与迟到有效行。
 
-**分区是表内可选的组织方式。** 用户声明 Partition Spec，组合格式定义的分区变换。Cellar 按值自动路由和管理分区，无需逐个创建命名对象。查询可以直接过滤原始列，只有能证明不匹配时才能跳过分区。分区列可以独立于主键，全表仍按声明的主键保证唯一。只凭主键即可更正时间，跨分区迁移须在同一事务中屏蔽旧副本、写入新副本并更新主键位置。
+### Schema 演进、Compaction 与手动 `REWRITE`
 
-**Sort Order 约束单个文件。** 设置排序规则后，每个新数据文件在发布前必须满足该规则，文件间键范围可重叠。未设置时允许无序。Manifest 记录各文件实际的分区规则及排序属性。单个文件有序不能证明查询结果全局有序。数据文件的顺序独立于主键 SST 的顺序。
+基于稳定 `ColumnId(u32)` 支持 Metadata-only Schema Evolution（冻结 `initial_default`、可变 `write_default`、改名调序保 ID、删后重建新 ID、无损保序扩宽）。日常水平小文件合并走原地 `ReplaceFiles`（不切换快照、追加可交换、竞态返 `ApplyError::Lost`）；垂直/全量 Compaction 处理 64 个键 DV 回收、聚类排序与全量统计替换；**手动 `REWRITE` 100% 复用 Data Compaction 流水线**；**Index Compaction** 独立归并主键 LSM-SST（零 `.vortex` 重写），淘汰的旧 SST 自动进入三段式 GC 满 `T` 回收。
 
-**TTL 独立于分区。** 表可指定一个非空时间列和保留时长。当时间列的值加上保留时长不晚于本轮判定时刻时，该行到期。若按入库时间保留，首次插入时填充显式时间列。修改该列会改变到期时间，更新其他列或整理不会续期。迟到数据即便已经到期也按普通事务规则写入，仍须满足主键和其他约束。
+### Cellar 格式演进与 Fail-Closed 兼容性
 
-Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。到期仅表示可以清理，清理结果发布前，记录仍可见并占用主键。确认全部到期的分区或文件可批量移除，部分到期用 DV 屏蔽。每批维护事务同时发布可见性和全表索引变更，新快照逐批看到结果。只清理仍符合条件的目标版本，保留并发迁出的行和新追加记录，后续轮次再判断。旧视图不变，物理回收遵循第 5 节。
-
-### Schema 演进与数据重写
-
-同一快照可引用多代 Schema、Partition Spec 和 Sort Order 写出的文件。它们分别演进，兼容变更只发布元数据。Catalog 通过稳定列 ID 检查依赖，Cellar 检查存储兼容性。无法保持主键、索引、约束、分区、排序或 TTL 语义时，须显式处理依赖后再提交。读取旧文件按其写入定义映射到读视图所需的 Schema，正确性不依赖重写进度。
-
-| 变更 | 首版行为 |
-| --- | --- |
-| 改名、调序、删除 | 改名和调序保留列 ID。删除后同名重建分配新 ID，不能读取旧列的值。旧快照仍能访问旧定义。 |
-| 新增列和修改默认值 | 旧行缺列只补新增时确定的 NULL（可空列）或固定常量。写入默认值的后续变更只影响新写入。实际存储的 NULL 不作缺列处理。 |
-| 类型提升 | 只接受格式明确支持、无需扫描即可证明所有旧类型均无损且保持比较语义的扩宽。依赖必须兼容。需要全量检查、重建索引或转换存量数据时须显式迁移。 |
-| 分区和排序变更 | 新写入遵循新规则。旧文件按原分区规则裁剪，只能利用实际满足的顺序。变更不触发自动全表重排。 |
-
-**常规整理和手动重写共用 Data Compaction；Index Compaction 与 Metadata Compaction 彼此独立。** Data Compaction 对选中的 `.vortex` 文件按当前定义适配列并路由至目标分区，需要排序时归并已有序输入、重排不兼容输入；长期未选中的文件可保留旧布局，重写用于保持逻辑结果的布局迁移，首版不自动执行不兼容的在线类型转换。
-
-维护事务在发布前校验目标定义和输入，只有仍匹配原行身份、版本和位置的记录才更新其主键位置。并发更正或删除使输出副本过期时，用 DV 屏蔽该副本并保留并发变更。数据布局、DV 和索引一起切换。无主键表也须区分值相同的行，单纯搬迁不能导致用户事务写冲突。无法安全合并时放弃本轮输出并重试维护任务。
-
-**Index Compaction** 独立整理主键 LSM SST，**Metadata Compaction** 独立重打包共享 DV 对象并整理/平衡 AMT Data Manifest 树；两者均通过维护事务替换引用，无须重写 `.vortex` 数据文件。重打包 DV 时只复制当前布局引用的块，旧共享对象要等所有受保护引用释放后才能整体回收。三类 Compaction 均与 TTL 逻辑过期清理、物理 GC 和 MetaStore Checkpoint 相互解耦。
-
-### Cellar 格式版本与兼容性
-
-**首版以 Cellar Format V1 为目标。** 每个表版本分别声明基础格式版本、正确读取和安全写入所需的能力。Schema、分区和排序规则的版本、表版本及 Vortex、SST、DV 的物理编码分别演进。普通提交不提升表格式版本。
-
-1. 若基础版本不受支持，或缺少任何一项必需的读取能力，拒绝读写。例如无法解释 DV 时，读取无法保证行可见性。
-2. 能正确读取但缺少必写能力时只允许读取，禁止修改和后台维护。加速信息只有在存在正确的回退路径时才能跳过。
-3. 升级软件不自动改变已有表的要求。显式升级按表原子发布新要求和依赖对象，提交前复核兼容性，防止旧写入覆盖新要求。受保护的旧读视图继续使用原版本。禁止隐式降级。
+`head.format` 与 `head.features`（包含 `newest-payload`、`vortex_core_v1`、`vortex_brew_ext_v1`、`primary_key_lsm_v1`、`global_dictionary_v1` 等）以及 Protobuf Action 严格执行 **Fail-Closed**：
+1. 遇到不识别的 `format`、`features` 或 Action 必须立即拒绝打开该表，严禁静默跳过（I11）；
+2. 新版本收紧的约束校验仅放 Writer 构建期，绝不放 `apply` 回放期，确保历史日志与 Checkpoint 平滑可读；
+3. 升级软件不隐式改写存量表特性，表级特性升级按表原子提交并禁止隐式降级。
 
 ## 7. 系统表与诊断日志
 
@@ -518,7 +488,7 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 - 物理计划与每次执行的运行状态分离。数据库和库内对象的稳定标识、表定义版本及读视图应能跨节点传递，不依赖进程内地址。
 - 批次可经 Exchange 在节点间传输，传输格式独立于进程内布局。参与节点须使用一致的读视图，跨节点写入须有统一的提交或回滚结果。重试须保留原读视图，写入重试前须确认提交结果，避免重复发布。
 
-存算分离仍是后续方向。集群拓扑、Leader 机制、共享存储方案以及能否仅凭 S3 恢复均未定案。
+Cellar 存储与元数据层从首版即采用对象存储原生协议（统一覆盖 `s3://`/`gs://`/`az://`、`file://` 与 `mem://`）；多节点 MPP 查询执行、多副本共享读与多写者扩展保留为后续演进阶段。若未来需要跨表一致读，可另行引入“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量方案。
 
 未来持久化的用户定义函数（UDF）归所属库的 Catalog 管理，复用第 2 节的查找、绑定、执行和计划失效机制。若允许动态增删重载，校验范围需覆盖可能改变绑定结果的候选集合。例如，原来 `INTEGER` 实参经隐式转换调用 `f(BIGINT)`，新增 `f(INTEGER)` 后，即使原定义未变，也须重新绑定。
 
@@ -557,12 +527,12 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 | 重算子 Spill 与统一 Pipeline | 约束内存预算，分别验证 Hash Join、高基数 Hash Aggregation/`DISTINCT`、Sort、Materialized CTE 触发分区 Spill 且结果正确，大 `N` 的 TopN 退化为外排，超大单窗口分区超预算时明确报错。核对主键点查与外部批量写入均经统一 Pipeline 执行并完整记录取消、内存与指标。 |
 | 外部文件与 Arrow 互操作 | 扫描外部裸 Vortex、Parquet 与 CSV 文件，验证 Parquet 列裁剪、Row Group 与 Runtime Filter 裁剪及并行扫描结果正确，且所有外部裸文件均绕过原生共享块缓存。通过 `INSERT ... SELECT` 导入原生表并原子提交；在显式事务中取消已受理的 `COPY TO` 导出，确认尽力清理未完成外部文件，且所在显式事务进入 `Failed` 并整笔回滚（不留部分库内修改）。模拟读取期间外部文件被截断或改坏，确认明确报错。对支持类型执行 Arrow 内存边界往返测试，核对定义、值与 NULL。 |
 
-### MetaStore 与服务层验收场景
+### Object-Native MetaStore 与服务层验收场景
 
 | 场景 | 操作与预期结果 |
 | --- | --- |
-| 权威域隔离与派生缓存重建 | 清空或破坏 MetaStore 派生缓存后重开库，确认表定义与粗粒度统计能从 Cellar 无损重建。仅破坏单个用户库的权威提交记录，确认该库拒绝打开而同 Engine 其他健康库和 `system` 实时视图继续可用；破坏 Engine 级注册表则拒绝启动。 |
-| 独占锁、预算治理与水位回收 | 对同一数据目录启动第二个可写 Engine 进程，确认被独占锁拒绝。验证 MetaStore 缓存、后台整理、Checkpoint 缓冲与同步耗时均计入 Runtime 内存/I/O 预算与指标。保持旧快照并持续更新表 A、保持冷表 B 不变，推进回收水位后清理历史，确认冷表 B 基线入口保留、旧快照释放前物理文件不删、释放后按先逻辑后物理顺序安全回收。 |
+| Store Contract（C1–C9）、Fail-Closed 与缓存重建 | 在 S3 兼容存储、耐久 `file://` 与 `mem://` 上运行 C1–C9 正/负例测试（`probe_conditional_writes` 拦截忽略条件后端，`file://` 随机 `SIGKILL` 保持已返回写）。清空本地缓存后重开表，确认内存 `TableState` 与定义从 Head Log + Checkpoint Pack 无损重建。破坏单表对象或注入未知 `format`/`features`/Action，仅隔离该表而不影响健康表与 `system` 实时视图；破坏 `catalog/` 注册表则拒绝启动。 |
+| 租约 Fencing、预算治理与三段式 GC | 验证 Head `lease` generation 绝对 Fencing 旧写者、慢加载持续续约与同身份重启防抖。验证 Head Log/Checkpoint/Mem-tier 内存与 I/O 计入 Runtime 预算。验证日志低于 `floor` 满 10 min 清理（配 `floor_checkpoint` BLAKE3 校验）、退役文件满 `T + T/12` 按名删（配 `commit` Pin 本地缓存提前释放）及孤儿经 `RetireFiles` 回收，且读者全程零写入。 |
 | 跨协议一致、并发模型与流控 | 分别经 BrewTap 和 PG Wire 对相同初始状态执行相同查询、预备语句和事务，核对结果、错误类别与状态机一致。验证 PG Wire 有序 Pipelining 正确保序返回，BrewTap 严格单在途并拒绝同连接并发请求；核对客户端指定与服务端生成的 `Query ID`、连接/会话同号但生命周期分离、`Query` 输入 Schema 与 `Execute` 契约复用、多语句与外部流式输入加 `RETURNING` 前置拒绝，以及单块上限和有界缓冲 TCP 背压（无协议 Credit 或逐块 ACK）。 |
 | 跨连接取消与失败事务提交 | 跨连接按权限精确取消指定 `Query ID`，确认取消受理与原请求终态分离。在 BrewTap 流式上传中途分别由客户端发 `Cancel` 和服务端发 `StopInput`，核对限时限量清理在途数据后保留连接与会话，边界不可判定时关闭连接。在显式事务 `Failed` 状态发送 `COMMIT`，核对 BrewTap 返回未提交错误与 `Idle`/`Aborted`，PG Wire 返回 `ROLLBACK` 标签。 |
 | 认证、TLS 默认策略与优雅停机 | 验证 SCRAM-SHA-256 与 API Token 认证、非回环接入及 API Token 默认强制 TLS 策略、普通账号与管理员固定边界（无逐项 `GRANT`/RBAC）及未认证连接不占 Engine 会话。核对 Ops HTTP 严格只读且指标与 `system` 同源。在途查询与已进入提交的写入并发执行时发送停机信号，确认拒绝新连接、Readiness 立即失效、已开始提交完成判定与持久化后再退出。 |
@@ -571,8 +541,8 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 
 | 场景 | 操作与预期结果 |
 | --- | --- |
-| Cellar 托管后端双表 ACID | 不启动 SQL 引擎与 SQL Catalog，直接通过 Cellar 接口在同一原生库内对两张表执行多表快照读、双表原子写、并发写冲突与主动回滚，核对两张表原子同成同败。分别在 MetaStore 提交记录持久化前与持久化后注入崩溃，恢复后确认无跨表部分发布。 |
-| SQL 联合 DDL 与 DML | 在同一 SQL 事务内组合执行 Catalog DDL 与 Cellar DML，经 `CommitParticipant` 原子提交、回滚或在提交前后注入崩溃，验证目录变更与多表数据变更共用同一 MetaStore 权威提交记录且严格一致。 |
+| Cellar 单表原子性与跨表 2PC（不承诺跨表 SI） | 不启动 SQL 引擎直接通过 Cellar 验证单表 Head CAS 原子提交与读依赖写可串行化（I12）；对两张表执行跨表 2PC（`intent` → `Prepare` → `decision` → `Resolve` → 先删 `intent` 后删 `decision`），在各阶段注入崩溃与接管，核对两表严格全有或全无生效（I6），并确认接口与文档明确不承诺跨表原子快照隔离。 |
+| SQL 联合 DDL 与 DML | 在同一 SQL 事务内组合执行 Catalog DDL 与 Cellar DML，经 `CommitParticipant` 协同提交、回滚或在提交前后注入崩溃，验证 `catalog/` 注册表与受影响表 Head Log 严格一致。 |
 | 按库快照与读己之写 | 显式事务先读库 A。另一会话先后向 A 和 B 提交追加。原事务再次读 A 看不到新行，首次读 B 能看到新行。在 A 内更正已有行，点查与扫描均只返回更正后的版本，其他会话仍见旧值。提交后新快照看到更正。 |
 | 批量 API 与显式事务隔离 | 验证客户端结构化批量 API 单次请求作为一笔独立事务跨多批原子提交或回滚，且不加入或跨请求复用普通 SQL 的 `BEGIN` 显式事务；普通 SQL 显式事务可跨多条请求共享同一快照与提交。 |
 | 单一持久写库 | 从 A 读入 B 并修改 B 的另一 Schema，确认能原子提交。另起事务修改临时表并写入 B，再尝试在 A 执行 DDL。确认 DDL 未生效，B 和临时表的本次变更均回滚。 |
@@ -580,7 +550,7 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 | 定义版本校验 | 分别在旧快照下读表或暂存写入，再由其他事务新增可空列并提交。旧读者可继续，旧定义写入须失败。换成仅执行 Compaction，确认布局变化本身不会导致写冲突。 |
 | 失败与提前回收 | 显式事务写入后触发绑定错误或取消执行。保持连接空闲，确认引擎已启动回滚，并在安全时释放写入占用及快照，普通 SQL 仍被拒绝。分别以 `ROLLBACK` 和 `COMMIT` 结束，均回到 `Idle`，后者明确报告未提交。 |
 | 提交与应答 | 在持久提交后、发布前暂停，新快照应看不到该笔变更。此时模拟崩溃，恢复后目录和数据完整生效一次。另在发布后丢弃应答并断连，确认没有撤销或重放提交。 |
-| MetaStore 组提交（若支持） | 空闲时单笔提交不等凑批。暂停一次同步并提交多笔请求，恢复后检查已就绪事务共享后续同步，同组内互斥写入不能同时成功。 |
+| 组提交（`Writer::prepare_group`） | 空闲时单笔提交立即发出 Head CAS 不等凑批；在途 CAS 期间到达的多笔独立写入折叠进下一次 Head CAS，互斥写入由守卫准确拦截。 |
 
 ### 原生库验收场景
 
@@ -589,8 +559,8 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 | 批量主键写入 | 从相同初始状态分别用普通 SQL 和客户端批量 API（SQL 写入语句加外部批次流）执行相同的追加和按主键更正。更正批次混合已有和缺失的主键，不传物理位置。核对命中行的更正值，确认未命中时只有 Upsert 插入。比较类型转换结果、约束错误、冲突处理及提交或回滚后的表内容。让最后一批违反约束，确认先前批次也未发布。 |
 | 快照与回收 | 保留报表 A 的初始快照，将金额列改名并更正第一笔订单，提交后运行 GC。报表 A 仍按原列名读到 100、50 元，新查询按新列名读到 80、50 元。检查旧资源只在全部回收条件满足后释放。 |
 | 并发整理 | 在 Compaction 选定输入后、发布前，依次提交看板示例中的更正和追加。发布前后分别核对报表 A 和新查询。前者始终读到 100、50 元，后者均读到 80、50、20 元，每个主键只出现一次。 |
-| 崩溃恢复 | 同一事务建表并写入。在私有文件或 `Vat` Hot Log 已持久化但 MetaStore 尚无提交记录时终止进程，重开库应无此表且未提交热日志脏尾被丢弃（无双日志脑裂）。确认后立即终止则须按 MetaStore 权威水位恢复完整定义与数据（含重放 `(flushed_lsn .. committed_lsn]`）。在 `Vat` 后台 Flush、整理发布和后端检查点期间注入崩溃，确认每笔已确认的更正和追加均恰好出现一次。 |
-| 提交结果未知 | 在提交时注入存储故障（如 MetaStore 提交应答中断），分别模拟已提交和未提交、当场均无法判定的情况。核对返回“结果未知”、保留恢复材料且未自动重试，受影响的库暂停写入和新事务。分别验证隔离且安全的旧只读查询可完成、无法确认安全时停读，独立库继续服务。校验失败时不得重开，恢复校验通过后分别核对整笔事务生效一次或完全未生效。 |
+| 崩溃恢复与 Mem-tier I16 | 同一事务建表并写入。在数据文件或 Mem-tier 缓冲写出但 Head CAS 尚未落地时终止进程，重开表无未提交数据、孤儿文件由后续扫描经 `RetireFiles` 回收。确认后立即终止则从 Head Log + Checkpoint Pack 精确恢复全部定义与数据。在 Mem-tier Seal/Checkpoint 下沉（单记录注册快照 + 清除 Shadow，不变量 I16）、原地 Compaction 与 Checkpoint Pack 生成期间注入崩溃，确认每笔已确认写入恰好出现一次。 |
+| 不确定写与提交结果未知 | 在 Head CAS 注入断连/5xx/`412` 故障（分别覆盖底层实际落地与未落地），核对经 `PreparedAttempt` 从 Head 裁决、未确认 `rejected` 前绝不发新 attempt；无法判定时返 `CommitOutcomeUnknown`，写节点阻塞目录读最多 `READ_BACK_WAIT = 1 min` 并在后台经新租约代际接管收敛，独立健康表继续服务。 |
 
 ### Cellar 表格式与演进验收场景
 
@@ -600,12 +570,12 @@ Cellar 可独立于 Compaction 发起 TTL 维护，每轮固定判定时刻。�
 | 事务私有写入 | 同一事务多次写入并提前 Flush，检查本事务可读、其他连接不可见。并行任务写入重复主键须触发约束检查。分别回滚、提交，核对整笔结果与文件归属。改变每次事务的批数和大小，记录吞吐、提交尾延迟、可查询时间和生成的文件数。 |
 | Vortex 与可见性 | 对声明支持的布局和编码，用参考实现与自研 Reader、Writer 交叉读写。覆盖末尾不足一个 Part、整段与部分删除，核对谓词下推和延迟取列与完整可见行扫描等价。 |
 | 批量定位和取列 | 混合重复键、缺失键、删除和私有更正，核对映射及列值。整理前后对新旧快照分别比较主键点查和扫描，删除的键不能因旧 SST 重新出现。 |
-| 并发搬迁与三类独立整理 | 无主键表写入两条相同的行，Data Compaction 期间只删除其中一条，确认剩余一条；验证手动 Rewrite 复用 Data Compaction。分别执行 Index Compaction（主键 SST）与 Metadata Compaction（含多文件引用的 DV 重打包及 AMT Manifest 整理），确认均未重写 `.vortex` 数据文件、旧快照仍可读、解除最后依赖后方可经 GC 回收。 |
+| 并发搬迁、原地 Compaction 与独立 Index Compaction | 无主键表写入两条相同的行，Data Compaction 期间只删除其中一条，确认剩余一条；验证水平原地 `ReplaceFiles`、垂直全量 Rewrite（64 个键 DV 触发）与手动 `REWRITE` 复用 Data Compaction。独立执行主键 LSM-SST Index Compaction（`ReplacePkSstRuns`），确认 `.vortex` 写字节为 `0`、旧视图在保留窗口 `T` 内仍可读、旧 SST 满 `T + T/12` 方经 GC 回收。 |
 | 分区路由与全表主键 | 按事件日分区，用独立事件 ID 作主键，跨日重复插入须失败。只按 ID 更正时间跨日，验证新旧快照分别只见一行。将分区从天改为小时，比较裁剪与全扫结果。 |
 | TTL 发布与回收 | 覆盖未分区表、整分区和部分行过期。分批清理期间并发追加已到期行并更正旧行至保留期内。验证清理前仍占用主键，每批发布后新快照的点查与扫描一致，未选中的追加和更正后的有效行不被误删。旧快照释放前保留所需对象。 |
 | 列身份和类型 | 加列时补 1，将写入默认值改为 2。手动重写前后检查旧行仍为 1，新写入省略该列时为 2，显式 NULL 不变。改名后验证值不变，删除并同名重建不能读回旧值。验证普通整数安全扩宽和依赖不兼容时拒绝发布。 |
 | 排序规则演进 | 更换排序键后保留原文件，验证所有新文件符合新顺序。选取部分旧文件整理，核对文件排序属性、全局排序查询和主键定位，确认未选文件无需改写。 |
-| 格式兼容性 | 模拟未知版本、缺必读能力、仅缺必写能力和缺可选加速能力，分别核对拒绝读写、拒绝读写、只读和正确回退。表升级与旧写入交错时，不允许旧提交覆盖新要求，其他表不受影响。 |
+| 格式兼容性与协议模型检验 | 模拟未知 `format`、未知 `features` 或未知 Protobuf Action，核对全部 Fail-Closed 拒绝；对 I1–I16 执行 Stateright 风格正例 + 负例对照模型检验与 Trace 回放，确认移除任一安全护栏均确定性触发对应违例。 |
 
 ### 内存、缓存与 I/O 验收场景
 

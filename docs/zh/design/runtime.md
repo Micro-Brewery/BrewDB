@@ -98,7 +98,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 | --- | --- | --- | --- |
 | 高 | `TaskPriority::Interactive` | 主键点查、短耗时交互式查询、显式事务提交收尾、MetaStore 关键元数据读 | 最高出队权；入队即置位前台压力信号并唤醒空闲核，压制后台任务借用 |
 | 中 | `TaskPriority::Analytical` | 大规模列式扫描、多表 Hash Join、高基数分组聚合、全局 Sort/Window 与长报表 | 优先于 `Background`，在 `Interactive` 队列空时全速利用计算核；受活跃并行度上限约束 |
-| 低 | `TaskPriority::Background` | Cellar Data/Index/Metadata Compaction、TTL 过期清理、物理 GC、MetaStore Checkpoint、System Log Writer | 默认并发受 `background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
+| 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与增量 Checkpoint Pack、System Log Writer | 默认并发受 `background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
 
 调度队列采用**每核本地 Chase-Lev Work-Stealing Deque + 按优先级分桶的全局注入队列（Global Injection Queues）**混合结构：
 
@@ -416,7 +416,7 @@ pub struct TaskControlBlock {
 ```text
 EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配置；含 8% ReservedHeadroom)
  ├── PoolBudget::BufferManager      (共享块缓存可重读块占用)
- ├── PoolBudget::MetaStore          (MetaStore 缓存、Checkpoint 与整理缓冲)
+ ├── PoolBudget::MetaStore          (Cellar Head Log 状态、增量 Checkpoint Pack 编码与 Mem-tier 缓冲)
  ├── PoolBudget::IoBuffer           (IoManager 4 KiB 对齐页缓冲池与通道有界缓冲)
  ├── PoolBudget::Background         (Compaction / TTL / GC / System Log 缓冲)
  └── QueryBudget[QueryId]           (每查询独立预算节点，含每查询固定上限与 Spill Hook 注册表)
@@ -518,7 +518,7 @@ impl Drop for MemoryReservation {
 
 ### 5.1 索引与并发分片
 
-`BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、主键 LSM SST 块、共享 DV 与 Manifest 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
+`BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、4 KiB 对齐主键 LSM-SST 块、Deletion Vector 与元数据 Blob 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
 
 - **全局唯一块键 `BlockId`**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
   ```rust
@@ -567,7 +567,7 @@ BrewDB 同时服务于“高频主键点查 / 热时间窗口指标”与“大�
    - 优先从 `Small` 队头扫描：跳过 `pin_count > 0` 或暂不满足安全淘汰条件的块（放回队尾或暂移固定集合）；若 `freq >= 1`，清零 `freq` 晋升至 `Main` 队尾；若 `freq == 0`，淘汰数据缓冲、归还内存额度，并将 `BlockId` 指纹记入 `Ghost`；
    - 当 `Main` 超容时从 `Main` 队头扫描：若 `freq > 0`，执行 `freq -= 1` 并重新插入 `Main` 队尾（提供二次机会）；若 `freq == 0` 且 `pin_count == 0` 且满足安全淘汰条件，直接淘汰并释放底层内存；
    - 当新加载块未命中主索引却命中 `Ghost` 时，表明该块属于“工作集略大于 `Small` 但存在复用的温热块”，直接晋升插入 `Main` 队尾。
-3. **混合负载收益**：一次性 OLAP 全表顺序扫描的冷块只流经 10% 的 `Small Queue` 即被回收，完全不污染 90% `Main Queue` 中的主键 LSM 高层/热叶 SST、热分区 AMT Manifest 节点与高频字典页。
+3. **混合负载收益**：一次性 OLAP 全表顺序扫描的冷块只流经 10% 的 `Small Queue` 即被回收，完全不污染 90% `Main Queue` 中的主键 LSM 高层/热叶 SST、热表 Deletion Vector 与高频字典页。
 
 ### 5.3 按查询去重固定（Pin）与 `RawBufferPin` 实现
 
@@ -620,7 +620,7 @@ impl Drop for CachedBlockPin {
 
 1. **句柄绑定后端与物理身份**：`FileSystem::open` 返回的 `FileHandle` 在创建时即绑定具体后端实例与稳定物理文件身份 `(DatabaseId, FileId, FileVersion)`（以及操作系统底层打开文件描述符）。即使上层在同一路径用新文件原子替换旧文件，已打开句柄与在途 I/O 仍严格访问旧版本文件，彻底隔离路径复用竞态。
 2. **能力前置校验（零副作用失败）**：调用方必须声明 `OpenPurpose`（如 `ReadOnlyBlock`、`PrivateDurableWrite`、`TempSpill`、`ExternalScan`），`FileSystem` 在执行任何 `create`、`truncate` 或 `write` 副作用**之前**逐项校验后端能力位（`READ`、`WRITE`、`DURABLE_SYNC`、`DIRECT_IO`）。能力不足时立即返回 `ErrorKind::Unsupported`，绝不创建空文件或破坏现有文件。
-3. **首版后端边界**：首版仅注册并验证本地文件系统后端（`LocalFsBackend`）。未来新增对象存储只读后端时，其 `CapabilityMask` 也不具备本地原生库托管或原子提交能力，禁止误用于承载原生库。
+3. **本地文件与对象存储分工**：Cellar 元数据与数据持久化通过 `brew-metastore` 的统一条件写对象存储接口（Store Contract C1–C9）覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；`brew-runtime::FileSystem` 负责本地文件与缓存/Spill 的高性能直通 I/O 句柄绑定（`LocalFsBackend`），对象存储模式下本地磁盘仅作缓存与 Spill，严禁跨本地盘与远端对象存储提交。
 
 ### 6.2 双路径路由
 
@@ -628,9 +628,9 @@ impl Drop for CachedBlockPin {
 
 | I/O 场景 | 路由路径 | 是否经共享 `BufferManager` | 预算与控制 |
 | --- | --- | --- | --- |
-| Cellar 可重读块读（`.vortex` 数据块、主键 LSM SST 块、共享 DV/Manifest 块） | `BufferManager` → 命中直接 Pin 返回；未命中 → `IoManager` → `FileSystem` | **是** | 共享缓存预算 + `IoManager` 双资源准入 + 按 QueryId Pin 上限 |
-| Cellar 私有文件写出与 `fsync`/`fdatasync` | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 `IoBuffer` / 写缓冲预算 + 提交保留 I/O 槽位 |
-| MetaStore 日志写、Checkpoint 与持久同步 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 `MetaStore` 预算 + 提交保留 I/O 槽位 |
+| Cellar 可重读块读（`.vortex` 数据块、主键 LSM-SST 块、Deletion Vector/Blob 块） | `BufferManager` → 命中直接 Pin 返回；未命中 → `IoManager` → `FileSystem` / 对象存储 | **是** | 共享缓存预算 + `IoManager` 双资源准入 + 按 QueryId Pin 上限 |
+| Cellar 终态数据文件写出与 `fsync`/`fdatasync` | 直达 `IoManager` → `FileSystem` / 对象存储 | **否（绕过）** | 计入 `IoBuffer` / 写缓冲预算 + 提交保留 I/O 槽位 |
+| Cellar Metastore（Head CAS、`wal/` 批、Checkpoint Pack）写与同步 | 直达 `IoManager` → `brew-metastore` | **否（绕过）** | 计入 `MetaStore` 预算 + 提交保留 I/O 槽位 |
 | 重算子 Spill 临时文件读写 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 `QueryBudget` / `IoBuffer` 预算 + 取消清理 |
 | 外部裸文件扫描（外部裸 `.vortex`、Parquet、CSV）与 `COPY TO` 导出 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 `QueryBudget` / `IoBuffer` 预算 + 预读收缩与背压 |
 
