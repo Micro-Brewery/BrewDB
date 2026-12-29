@@ -13,7 +13,7 @@ This is the first subsystem detailed design document for the BrewDB rewrite. It 
 - **`docs/en/arch/`** defines product positioning and design goals (L0) plus component responsibilities, execution paths, consistency semantics, and acceptance criteria (L1). It remains stable over time and stays decoupled from Rust crate details.
 - **`docs/en/design/`** specifies implementation-ready subsystem designs covering crate boundaries, core traits and data structures, physical formats, algorithms and thresholds, and module-level acceptance criteria.
 
-Phase 1 maintains the following 7 subsystem detailed design documents:
+Phase 1 maintains the following 7 subsystem detailed design documents (all finalized):
 
 | # | Target file | Status | Scope |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@ Phase 1 maintains the following 7 subsystem detailed design documents:
 | 4 | [metastore-txn.md](metastore-txn.md) | Finalized | Object-Native MetaStore (Head Log / Lease / Store Contract C1–C9), 2PC cross-table transactions, concurrent writers, invariants I1–I16, and Catalog |
 | 5 | [cellar.md](cellar.md) | Finalized | Cellar `cellar/v1/` layout, in-house `brew-vortex`, state machine & incremental Checkpoint Packs, Mem-tier, Deletion Vectors, stats, TTL, compaction, and 3-part GC |
 | 6 | [query-engine.md](query-engine.md) | Finalized | SQL frontend, logical optimizer & budgeted DPccp, deep Cellar scan & dictionary safety, spillable heavy operators, DML/2PC, and external formats (`brew-formats`) |
-| 7 | `server.md` | Planned | Server layer, BrewTap V1 / PG Wire, authentication, and `system` observability |
+| 7 | [server.md](server.md) | Finalized | Server layer, BrewTap V1 / PG Wire, authentication & authorization (two-tier & RBAC Plan B), and `system` observability |
 
 ## 2. Cargo Workspace directory and complete crate roster
 

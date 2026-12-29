@@ -13,7 +13,7 @@
 - **`docs/zh/arch/`** 记录产品定位与设计目标（L0）以及组件职责、执行路径、一致性和验收口径（L1），保持长期稳定，不绑定具体 Rust Crate 细节。
 - **`docs/zh/design/`** 按子系统记录可直接指导编码的模块详细设计，覆盖 Crate 边界、核心 Trait 与数据结构、物理格式、算法与阈值以及模块级验收标准。
 
-第一阶段计划维护以下 7 份子系统详细设计文档（除本文外，其余子系统文档按设计进度维护）：
+第一阶段维护以下 7 份子系统详细设计文档（已全部定稿落盘）：
 
 | 序号 | 目标文件 | 状态 | 覆盖范围 |
 | --- | --- | --- | --- |
@@ -23,7 +23,7 @@
 | 4 | [metastore-txn.md](metastore-txn.md) | 已定稿 | 对象存储原生 MetaStore（Head Log / Lease / Store Contract C1–C9）、2PC 跨表事务、并发写者、协议不变量 I1–I16 与 Catalog |
 | 5 | [cellar.md](cellar.md) | 已定稿 | Cellar `cellar/v1/` 布局、自研 `brew-vortex`、状态机与增量 Checkpoint Pack、Mem-tier、Deletion Vector、统计、TTL、Compaction 与三段式 GC |
 | 6 | [query-engine.md](query-engine.md) | 已定稿 | SQL 前端、逻辑优化与有预算 DPccp、Cellar 深度扫描与字典安全、重算子并行与 Spill、DML/2PC 与外部格式（`brew-formats`） |
-| 7 | `server.md` | 待设计 | 服务层、BrewTap V1 / PG Wire、认证与 `system` 可观测性 |
+| 7 | [server.md](server.md) | 已定稿 | 服务层、BrewTap V1 / PG Wire、认证授权（两级策略与 RBAC 方案 B）与 `system` 可观测性 |
 
 ## 2. Cargo Workspace 目录与完整 Crate 清单
 
