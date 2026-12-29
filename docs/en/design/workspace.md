@@ -22,7 +22,7 @@ Phase 1 maintains the following 7 subsystem detailed design documents:
 | 3 | [vector-engine.md](vector-engine.md) | Finalized | `brew-vector` memory model, compressed execution kernels, and function dispatch |
 | 4 | [metastore-txn.md](metastore-txn.md) | Finalized | Object-Native MetaStore (Head Log / Lease / Store Contract C1–C9), 2PC cross-table transactions, concurrent writers, invariants I1–I16, and Catalog |
 | 5 | [cellar.md](cellar.md) | Finalized | Cellar `cellar/v1/` layout, in-house `brew-vortex`, state machine & incremental Checkpoint Packs, Mem-tier, Deletion Vectors, stats, TTL, compaction, and 3-part GC |
-| 6 | `query-engine.md` | Planned | Optimizer, statistics & cardinality estimation, partitioned heavy-operator parallelism & Spill, external format integration |
+| 6 | [query-engine.md](query-engine.md) | Finalized | SQL frontend, logical optimizer & budgeted DPccp, deep Cellar scan & dictionary safety, spillable heavy operators, DML/2PC, and external formats (`brew-formats`) |
 | 7 | `server.md` | Planned | Server layer, BrewTap V1 / PG Wire, authentication, and `system` observability |
 
 ## 2. Cargo Workspace directory and complete crate roster

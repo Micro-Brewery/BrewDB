@@ -22,7 +22,7 @@
 | 3 | [vector-engine.md](vector-engine.md) | 已定稿 | `brew-vector` 内存模型、压缩态执行内核与函数分派 |
 | 4 | [metastore-txn.md](metastore-txn.md) | 已定稿 | 对象存储原生 MetaStore（Head Log / Lease / Store Contract C1–C9）、2PC 跨表事务、并发写者、协议不变量 I1–I16 与 Catalog |
 | 5 | [cellar.md](cellar.md) | 已定稿 | Cellar `cellar/v1/` 布局、自研 `brew-vortex`、状态机与增量 Checkpoint Pack、Mem-tier、Deletion Vector、统计、TTL、Compaction 与三段式 GC |
-| 6 | `query-engine.md` | 待设计 | 优化器、统计与基数估计、重算子并行与 Spill、外部格式接入 |
+| 6 | [query-engine.md](query-engine.md) | 已定稿 | SQL 前端、逻辑优化与有预算 DPccp、Cellar 深度扫描与字典安全、重算子并行与 Spill、DML/2PC 与外部格式（`brew-formats`） |
 | 7 | `server.md` | 待设计 | 服务层、BrewTap V1 / PG Wire、认证与 `system` 可观测性 |
 
 ## 2. Cargo Workspace 目录与完整 Crate 清单
