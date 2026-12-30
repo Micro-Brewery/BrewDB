@@ -2,6 +2,206 @@
 
 **Keep Keg as the standalone default for this workload mix.** Direct managed calls isolate the physical policy from the host. The timings show no consistent advantage from skipping the process entry point. The earlier tables below use `hybrid` as the historical driver label. They predate `KegAllocator` and retain their original meanings.
 
+## Cache cleanup under pressure
+
+Compared `cf53ca2d161ed1627ef14fe71e6068ffeb5124c7` with the pre-cleanup binaries from `8831fd8c`. All 528 process runs used the same six modes, rotation, workloads, CPU mask and warmups as the entry point comparison below. Here `prior-system` and `prior-server` refer to the **pre-cleanup** System and Keg binaries. Neither of these controls has the new cache counters. The normal-pressure runs measure the cost of shipping the feature. A separate loop exercises cleanup.
+
+On the server build, median 64-byte allocation moved from 189.06 to 187.20 ns. Large blocks went from 104.84 to 105.83 µs and managed resize from 46.17 to 46.60 µs. Remote handoff fell from 1.359 to 1.321 µs while transfer round trips rose from 183.48 to 188.15 ns. The raw and arena medians dropped by 11% and 20% respectively. Neither tiny operation directly consults the mapping cache. Build layout and timing variability limit attribution. On this run System still had faster managed growth (41.74 µs) and lower remote peak RSS (6.32 versus 8.88 MiB), with slower and more variable remote handoff (2.279 µs, IQR 1.004 µs).
+
+### Sustained pressure
+
+Each process holds a fixed reservation against a 100 MiB root with a one-byte slab. It repeatedly allocates and drops a 256 KiB managed zeroed block at 4 KiB alignment, writing its first byte. Both builds use the Keg server configuration. One CPU (10), 1,024 warmups, 8,192 measured iterations and eight alternating process pairs per pressure level. Peak RSS is the process high water mark. New counters are sampled outside the loop.
+
+| Held MiB | Build | ns/op | IQR ns | Mops/s | Peak MiB | Median hits | Median misses | Median trimmed MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | old | 9536.64 | 566.37 | 0.1049 | 2.67 | — | — | — |
+| 50 | new | 9609.05 | 172.74 | 0.1041 | 2.69 | 8192 | 0 | 0 |
+| 75 | old | 9669.03 | 411.39 | 0.1034 | 2.67 | — | — | — |
+| 75 | new | 9947.47 | 89.19 | 0.1005 | 2.69 | 8184 | 8 | 2 |
+| 85 | old | 9672.10 | 158.55 | 0.1034 | 2.68 | — | — | — |
+| 85 | new | 9825.10 | 595.98 | 0.1018 | 2.70 | 8184 | 8 | 2 |
+
+Across 48 successful runs, Reclaim and Spill increased medians by 2.9% and 1.6% respectively. Both had eight median misses per 8,192 operations. The measured 2 MiB is cumulative unmapped space across successive buffer lifetimes. Peak RSS changed little. An initial trial with `getrusage` gave a constant 12.5 MiB median across modes, possibly inherited from the launcher, so the table uses a complete rerun reading `VmHWM` from `/proc/self/status` as in the main experiment.
+
+One engine coalesces physical cleanup within 10 ms at the same or lower pressure, except for net cache growth during callbacks. The cache can refill on the next drop. Other engines can initiate independent cleanup. This loop has one reusable block, no registered spill handles and no logical bytes reclaimed. It cannot predict the cost of unmapping 256 fragmented ranges, multiple competing engines or production fault rates. A failed unmap counts as a failure and may leave an unreachable mapping. No mapping trim earns admission credit.
+
+### Attribution limits
+
+Keg exposes process totals without sampled allocation stacks. The host counting probe below was also run offline with `valgrind --tool=massif --pages-as-heap=yes --time-unit=B --detailed-freq=1 --massif-out-file=target/querybrew/massif/keg.out target/querybrew/keg-probe/target/release/hostcheck` after its Keg build. Create the output directory first. `ms_print` showed a stack through `Allocator::allocate_reserved` including a 1 GiB mimalloc virtual mapping for a 151,337-byte request. This can locate mapping sites. A live-object flame graph or resident-byte profile needs different evidence. No stack capture was installed in the allocator.
+
+<details>
+<summary>Normal pressure, eight observations per cell</summary>
+
+| Case | Build | ns/op | IQR ns | Mops/s | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| raw | prior-system | 29.75 | 0.82 | 33.6107 | 2.38 |
+| raw | system | 29.88 | 1.28 | 33.4696 | 2.39 |
+| raw | prior-server | 19.49 | 2.83 | 51.3176 | 2.56 |
+| raw | global | 17.31 | 2.51 | 57.7782 | 2.55 |
+| raw | direct | 28.70 | 1.22 | 34.8413 | 2.51 |
+| raw | server | 17.29 | 1.70 | 57.8320 | 2.54 |
+| reserve | prior-system | 99.54 | 0.87 | 10.0465 | 2.38 |
+| reserve | system | 99.13 | 1.05 | 10.0874 | 2.38 |
+| reserve | prior-server | 99.27 | 1.54 | 10.0734 | 2.56 |
+| reserve | global | 100.39 | 1.09 | 9.9614 | 2.55 |
+| reserve | direct | 100.41 | 1.20 | 9.9591 | 2.50 |
+| reserve | server | 99.59 | 0.57 | 10.0411 | 2.54 |
+| managed | prior-system | 195.83 | 1.45 | 5.1064 | 2.39 |
+| managed | system | 194.68 | 2.05 | 5.1366 | 2.39 |
+| managed | prior-server | 189.06 | 5.32 | 5.2893 | 2.58 |
+| managed | global | 187.14 | 1.78 | 5.3437 | 2.54 |
+| managed | direct | 188.61 | 5.20 | 5.3019 | 2.56 |
+| managed | server | 187.20 | 2.82 | 5.3419 | 2.55 |
+| operator | prior-system | 231.90 | 6.94 | 4.3122 | 2.38 |
+| operator | system | 232.20 | 2.62 | 4.3067 | 2.38 |
+| operator | prior-server | 225.14 | 5.69 | 4.4417 | 2.55 |
+| operator | global | 223.18 | 6.48 | 4.4807 | 2.55 |
+| operator | direct | 223.58 | 3.65 | 4.4727 | 2.57 |
+| operator | server | 223.90 | 2.61 | 4.4662 | 2.56 |
+| arena | prior-system | 10.42 | 3.26 | 95.9392 | 2.44 |
+| arena | system | 11.21 | 2.11 | 89.2290 | 2.44 |
+| arena | prior-server | 11.27 | 1.05 | 88.7005 | 2.62 |
+| arena | global | 8.21 | 3.55 | 121.8727 | 2.64 |
+| arena | direct | 8.25 | 2.50 | 121.1418 | 2.58 |
+| arena | server | 8.98 | 3.11 | 111.3417 | 2.64 |
+| large | prior-system | 676716.11 | 14315.82 | 0.0015 | 34.38 |
+| large | system | 674619.30 | 15301.18 | 0.0015 | 34.38 |
+| large | prior-server | 104839.23 | 1565.22 | 0.0095 | 34.57 |
+| large | global | 105588.62 | 2158.93 | 0.0095 | 34.56 |
+| large | direct | 104726.74 | 2368.36 | 0.0095 | 34.50 |
+| large | server | 105828.75 | 2824.75 | 0.0094 | 34.55 |
+| grow | prior-system | 38833.41 | 271.04 | 0.0258 | 3.40 |
+| grow | system | 39199.81 | 2180.46 | 0.0255 | 3.38 |
+| grow | prior-server | 46287.96 | 3354.24 | 0.0216 | 3.93 |
+| grow | global | 45730.25 | 2692.07 | 0.0219 | 3.94 |
+| grow | direct | 40553.58 | 2525.73 | 0.0247 | 3.50 |
+| grow | server | 44246.76 | 3384.61 | 0.0226 | 3.95 |
+| resize | prior-system | 40750.75 | 1632.05 | 0.0245 | 3.39 |
+| resize | system | 41739.45 | 2245.69 | 0.0240 | 3.38 |
+| resize | prior-server | 46168.28 | 3920.75 | 0.0217 | 3.94 |
+| resize | global | 45198.54 | 678.44 | 0.0221 | 3.91 |
+| resize | direct | 48010.33 | 2476.36 | 0.0208 | 3.89 |
+| resize | server | 46597.99 | 2185.23 | 0.0215 | 3.93 |
+| remote | prior-system | 2494.61 | 692.22 | 0.4009 | 5.28 |
+| remote | system | 2278.76 | 1003.74 | 0.4388 | 6.32 |
+| remote | prior-server | 1358.71 | 26.80 | 0.7360 | 8.85 |
+| remote | global | 1347.30 | 52.05 | 0.7422 | 8.88 |
+| remote | direct | 1365.83 | 29.82 | 0.7322 | 8.75 |
+| remote | server | 1321.24 | 54.08 | 0.7569 | 8.88 |
+| direct | prior-system | 842.77 | 13.84 | 1.1866 | 2.39 |
+| direct | system | 843.87 | 14.04 | 1.1850 | 2.38 |
+| direct | prior-server | 837.93 | 4.92 | 1.1934 | 2.55 |
+| direct | global | 833.76 | 3.15 | 1.1994 | 2.55 |
+| direct | direct | 837.48 | 5.82 | 1.1941 | 2.50 |
+| direct | server | 833.51 | 8.42 | 1.1997 | 2.54 |
+| transfer | prior-system | 186.08 | 3.98 | 5.3740 | 2.38 |
+| transfer | system | 184.50 | 3.71 | 5.4202 | 2.38 |
+| transfer | prior-server | 183.48 | 2.09 | 5.4502 | 2.56 |
+| transfer | global | 184.35 | 1.47 | 5.4246 | 2.58 |
+| transfer | direct | 185.40 | 3.98 | 5.3937 | 2.55 |
+| transfer | server | 188.15 | 6.68 | 5.3149 | 2.55 |
+
+</details>
+
+<details>
+<summary>Reproduce both pressure runs</summary>
+
+Retain the generated `allocator-final` and `keg` directories from the previous steps. At `cf53ca2d` rerun the first Bash block under “Reproduce the Keg runs” with `dir="$PWD/target/querybrew/keg-pressure"`. Replace its three lines from `cp ../allocator-final/{Cargo.lock,system,hybrid} .` through `mv hybrid prior-server` with these lines. Add `#[allow(dead_code)]` immediately before `mod keg;` in the driver. The CSV is `target/querybrew/keg-pressure/samples.csv`.
+
+```bash
+cp ../keg/Cargo.lock .
+cp ../keg/server prior-server
+cp ../keg/system prior-system
+```
+
+```text
+9333b203bcb452a7135b3e29c138ff10d9dfa15cb72b4b1949169402bf14d94e  src/keg.rs
+9bf94cdabd3673ba7dc66ed4748026d1908f0935e1bcb1bcccbc97578f444fe1  Cargo.lock
+2762a53649f87217cf8b568a29bb2cd1f05e7ebbb1ded7f5da9056566fbf4599  system
+c22397f31df428c605c2a088a67f5b5dc80b456cf6e76c48bdcc6aa22c6a8d57  global
+e8f97c400663bda0fb966250a22e9e61c60a207176296225aad9dedff5a1b72d  direct
+fcc5243c8fcb83aecb6684305b60feb55c93bcf068b1602fc5d2df0dbb813d5c  server
+07f662c4653ff4ab76a43cc75b068cda95f1122bd839753610922448b42953de  prior-system
+834dc0933b254c7dcbc92d272f94c0e982e2c6cb20a3e048b926a9c96e192667  prior-server
+```
+
+From the repository root, run this additional Bash block for the sustained pressure comparison. The CSV in `target/querybrew/cacheloop/runs.csv` records round, build, held MiB, total ns, hits, misses, trimmed bytes and peak KiB. The older build emits placeholders of zero for unavailable counters.
+
+```bash
+set -eu
+unset LD_PRELOAD MALLOC_CONF MIMALLOC_PURGE_DELAY MALLOC_TRIM_THRESHOLD_
+root="$PWD"
+dir="$root/target/querybrew/cacheloop"
+mkdir -p "$dir/src" "$dir-old"
+git archive 8831fd8c | tar -x -C "$dir-old"
+cd "$dir"
+cp ../keg/Cargo.lock .
+cat >src/main.rs <<'RS'
+use brew_runtime::{Allocator, KegAllocator, MemoryManager, MemoryManagerConfig};
+use brew_common::ByteSize;
+use std::{alloc::Layout, hint::black_box, time::Instant};
+#[global_allocator]
+static HEAP: KegAllocator = KegAllocator;
+fn main(){
+    const MIB:usize=1<<20;
+    let mb: usize=std::env::args().nth(1).unwrap().parse().unwrap();
+    let mm=MemoryManager::new(MemoryManagerConfig{limit_bytes:ByteSize::from_bytes(100*MIB as u64),thread_slab_bytes:ByteSize::from_bytes(1),..Default::default()},usize::MAX).unwrap();
+    let _credit=mm.root_tracker().reserve(mb*MIB).unwrap();
+    let alloc=Allocator::new(mm.root_tracker().clone());
+    let layout=Layout::from_size_align(MIB/4,4096).unwrap();
+    let run=|| {let mut b=alloc.allocate(layout).unwrap(); b.as_mut_slice()[0]=1; black_box(b);};
+    for _ in 0..1024 {run()}
+    #[cfg(feature="counts")]
+    let before=KegAllocator::snapshot();
+    let start=Instant::now();
+    for _ in 0..8192 {run()}
+    let elapsed=start.elapsed().as_nanos();
+    #[cfg(feature="counts")]
+    let counts={let s=KegAllocator::snapshot(); (s.hits_total-before.hits_total,s.misses_total-before.misses_total,s.trimmed_bytes_total-before.trimmed_bytes_total)};
+    #[cfg(not(feature="counts"))]
+    let counts=(0,0,0);
+    assert_eq!(mm.root_tracker().reserved_bytes(),mb*MIB);
+    let status=std::fs::read_to_string("/proc/self/status").unwrap();
+    let rss=status.lines().find(|l|l.starts_with("VmHWM:")).unwrap().split_whitespace().nth(1).unwrap();
+    println!("{mb},{elapsed},{},{},{},{rss}",counts.0,counts.1,counts.2);
+}
+RS
+for mode in old new; do
+  path="$root"
+  features=counts
+  if [ "$mode" = old ]; then path="$dir-old"; features=""; fi
+  sed '/^\[features\]/,$d' ../keg/Cargo.toml | sed "s|../../../crates/|$path/crates/|g" > Cargo.toml
+  printf '[features]\ndefault=["brew-runtime/keg"]\ncounts=[]\n' >>Cargo.toml
+  cargo build --release --features "$features"
+  cp target/release/allocbench "$mode-bin"
+done
+sha256sum old-bin new-bin src/main.rs
+python3 - <<'PY'
+import statistics as st,subprocess
+data={}
+with open("runs.csv","w") as csv:
+ for r in range(8):
+    for mb in [50,75,85]:
+        for mode in ['old','new'][::(-1)**r]:
+            row=subprocess.check_output(['taskset','-c','10','./'+mode+'-bin',str(mb)],text=True).strip()
+            print(r,mode,row,file=csv,sep=',',flush=True)
+            _,elapsed,hits,misses,trimmed,rss=map(int,row.split(','))
+            data.setdefault((mb,mode),[]).append([elapsed/8192,hits,misses,trimmed/262144,rss/1024])
+for k,v in data.items():
+ t,h,m,b,rss=zip(*v)
+ q1,median,q3=st.quantiles(t,method='inclusive')
+ print(k,round(median,2),round(q3-q1,2),round(1000/median,4),st.median(h),st.median(m),st.median(b),round(st.median(rss),2))
+PY
+```
+
+```text
+e7832ff38e18d9935c92c05da8d7ac3439c8e15ef55c5e8cac4facecfd7d341b  old-bin
+24bf12290845b6f7b7a46ecfb84781a18fc1737f15854142b0127d0b96ab7505  new-bin
+15b5fe2b11c905af6e7841e7c5f565a8a2c07d6b2c87d87bc64efdce4ec0bf71  src/main.rs
+```
+
+</details>
+
 ## Keg entry point comparison
 
 Code `8831fd8c8d13220ffbdf1206530b792626bdc3ac` versus `06fe960e436c6c7dc3e17a0bcd63cf3864e266cc`. Same host, release profile, compiler, cases, 10–11 CPU mask and eight rotating rounds as the historical method below. All 528 fresh processes completed. The controls use the same timed workload source and the same Keg implementation. The standalone service has no SQL execution at this milestone. `server` means its allocator configuration in the harness.
@@ -96,7 +296,7 @@ Code `8831fd8c8d13220ffbdf1206530b792626bdc3ac` versus `06fe960e436c6c7dc3e17a0b
 <details>
 <summary>Reproduce the Keg runs and verify dispatch</summary>
 
-Prepare `target/querybrew/allocator-final` using the historical reproduction at `06fe960e` below. Keep the original executables and generated source in that directory. From the current checkout run this block with Bash. The `global` control compiles the physical module only in the driver, while the direct builds enable only the runtime copy. The raw CSV is `target/querybrew/keg/samples.csv`. Each row contains round, mode, case, iterations, total nanoseconds and peak KiB.
+Prepare `target/querybrew/allocator-final` using the historical reproduction at `06fe960e` below. Keep the original executables and generated source in that directory. From the `8831fd8c` checkout run this block with Bash. The `global` control compiles the physical module only in the driver, while the direct builds enable only the runtime copy. The raw CSV is `target/querybrew/keg/samples.csv`. Each row contains round, mode, case, iterations, total nanoseconds and peak KiB.
 
 ```bash
 set -eu
