@@ -1,22 +1,249 @@
-# Managed allocation and the standalone process heap
+# Managed allocation, KegAllocator and the process heap
+
+**Keep Keg as the standalone default for this workload mix.** Direct managed calls isolate the physical policy from the host. The timings show no consistent advantage from skipping the process entry point. The earlier tables below use `hybrid` as the historical driver label. They predate `KegAllocator` and retain their original meanings.
+
+## Keg entry point comparison
+
+Code `8831fd8c8d13220ffbdf1206530b792626bdc3ac` versus `06fe960e436c6c7dc3e17a0bcd63cf3864e266cc`. Same host, release profile, compiler, cases, 10–11 CPU mask and eight rotating rounds as the historical method below. All 528 fresh processes completed. The controls use the same timed workload source and the same Keg implementation. The standalone service has no SQL execution at this milestone. `server` means its allocator configuration in the harness.
+
+| Build | Process allocator | Managed path |
+| --- | --- | --- |
+| `prior-system` | System | 06fe960e via host |
+| `prior-server` | Original standalone hybrid policy at 06fe960e | 06fe960e via host |
+| `system` | System | Runtime without `keg`, via host |
+| `global` | Keg compiled only into the driver | Runtime without `keg`, via host |
+| `direct` | System | Direct `brew-runtime/keg`, no global Keg registration |
+| `server` | Keg registered by the executable | Direct `brew-runtime/keg`, same type and mapping cache |
+
+- **Same physical policy, different dispatch.** With Keg as the process allocator, going from `global` to `server` changed 64-byte managed time from 188.05 to 188.94 ns, managed growth from 46.74 to 45.91 µs and remote handoff from 1.324 to 1.309 µs. These differences are small next to the observed IQRs. Generated code and allocator placement also vary across builds. The new server arena median was 11.04 ns per slice, up from 9.06 ns on the previous server build. Its `global` control took 10.96 ns.
+- **Same host, different physical policy.** Keeping System for ordinary collections, `system` versus `direct` changed large blocks from 674.85 to 104.42 µs, managed growth from 39.85 to 47.26 µs and remote handoff from 2.516 to 1.340 µs. Median peak RSS in that remote case rose from 6.32 to 8.73 MiB. Ordinary Vec growth stayed close (40.99 and 40.51 µs). System handoff remained variable with an IQR of 982 ns. The diagnostic below explains why a single run gives limited evidence on this case.
+- **Provenance.** An independent counting process allocator delegated to System. For a 4 KiB-aligned 151,337-byte allocation, tracker transfer, remote growth to 312,779 and final drop it observed one matching zeroed allocation, realloc and free in the host build and zero of each in the Keg build. Both retained the original prefix, cleared growth and finished with no reserved bytes. `nm -C` found exactly one `::KEPT` mapping cache in each Keg executable and none in the System build. No architecture beyond Linux x86-64 was executed.
+
+<details>
+<summary>All six modes, medians, inclusive IQRs, throughput and peak process RSS</summary>
+
+| Case | Build | ns/op | IQR ns | Mops/s | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| raw | prior-system | 30.06 | 1.66 | 33.2629 | 2.39 |
+| raw | system | 29.59 | 1.16 | 33.7990 | 2.39 |
+| raw | prior-server | 16.72 | 1.84 | 59.8242 | 2.57 |
+| raw | global | 16.77 | 1.20 | 59.6232 | 2.56 |
+| raw | direct | 29.61 | 0.75 | 33.7674 | 2.53 |
+| raw | server | 19.80 | 0.92 | 50.5123 | 2.55 |
+| reserve | prior-system | 99.64 | 0.37 | 10.0360 | 2.38 |
+| reserve | system | 99.44 | 0.36 | 10.0560 | 2.39 |
+| reserve | prior-server | 99.60 | 1.55 | 10.0399 | 2.57 |
+| reserve | global | 99.36 | 0.38 | 10.0646 | 2.55 |
+| reserve | direct | 101.28 | 1.47 | 9.8741 | 2.50 |
+| reserve | server | 99.59 | 0.62 | 10.0409 | 2.54 |
+| managed | prior-system | 196.05 | 2.75 | 5.1008 | 2.38 |
+| managed | system | 196.22 | 1.11 | 5.0963 | 2.39 |
+| managed | prior-server | 188.31 | 2.34 | 5.3103 | 2.57 |
+| managed | global | 188.05 | 1.65 | 5.3178 | 2.54 |
+| managed | direct | 186.42 | 3.49 | 5.3641 | 2.57 |
+| managed | server | 188.94 | 3.68 | 5.2927 | 2.55 |
+| operator | prior-system | 229.44 | 6.61 | 4.3584 | 2.39 |
+| operator | system | 233.66 | 5.83 | 4.2798 | 2.40 |
+| operator | prior-server | 223.79 | 5.44 | 4.4685 | 2.57 |
+| operator | global | 226.57 | 10.87 | 4.4137 | 2.55 |
+| operator | direct | 224.35 | 2.82 | 4.4573 | 2.55 |
+| operator | server | 225.24 | 6.88 | 4.4397 | 2.55 |
+| arena | prior-system | 10.56 | 3.02 | 94.7221 | 2.44 |
+| arena | system | 9.63 | 2.42 | 103.8202 | 2.45 |
+| arena | prior-server | 9.06 | 1.61 | 110.4159 | 2.65 |
+| arena | global | 10.96 | 3.29 | 91.2671 | 2.62 |
+| arena | direct | 10.27 | 3.18 | 97.3402 | 2.58 |
+| arena | server | 11.04 | 1.58 | 90.5632 | 2.61 |
+| large | prior-system | 676174.09 | 14094.04 | 0.0015 | 34.38 |
+| large | system | 674849.23 | 14025.29 | 0.0015 | 34.38 |
+| large | prior-server | 104018.14 | 3909.64 | 0.0096 | 34.58 |
+| large | global | 103071.19 | 1447.54 | 0.0097 | 34.55 |
+| large | direct | 104418.63 | 2010.45 | 0.0096 | 34.50 |
+| large | server | 103800.67 | 4321.20 | 0.0096 | 34.56 |
+| grow | prior-system | 41220.39 | 2363.68 | 0.0243 | 3.39 |
+| grow | system | 40993.36 | 2707.72 | 0.0244 | 3.39 |
+| grow | prior-server | 45093.09 | 2027.83 | 0.0222 | 3.95 |
+| grow | global | 45614.71 | 1802.97 | 0.0219 | 3.92 |
+| grow | direct | 40506.32 | 1660.23 | 0.0247 | 3.50 |
+| grow | server | 45255.70 | 1360.92 | 0.0221 | 3.93 |
+| resize | prior-system | 40713.71 | 1646.04 | 0.0246 | 3.39 |
+| resize | system | 39851.82 | 1043.57 | 0.0251 | 3.38 |
+| resize | prior-server | 44980.13 | 2390.22 | 0.0222 | 3.93 |
+| resize | global | 46742.78 | 2900.80 | 0.0214 | 3.94 |
+| resize | direct | 47259.33 | 2021.18 | 0.0212 | 3.88 |
+| resize | server | 45913.41 | 2859.56 | 0.0218 | 3.92 |
+| remote | prior-system | 2500.18 | 484.33 | 0.4000 | 5.63 |
+| remote | system | 2516.19 | 981.87 | 0.3974 | 6.32 |
+| remote | prior-server | 1318.13 | 27.24 | 0.7587 | 8.85 |
+| remote | global | 1323.88 | 55.65 | 0.7554 | 8.89 |
+| remote | direct | 1340.22 | 35.77 | 0.7461 | 8.73 |
+| remote | server | 1309.41 | 56.61 | 0.7637 | 8.94 |
+| direct | prior-system | 828.48 | 7.13 | 1.2070 | 2.38 |
+| direct | system | 831.48 | 12.60 | 1.2027 | 2.39 |
+| direct | prior-server | 842.45 | 22.10 | 1.1870 | 2.54 |
+| direct | global | 835.35 | 6.59 | 1.1971 | 2.54 |
+| direct | direct | 837.36 | 5.63 | 1.1942 | 2.52 |
+| direct | server | 836.35 | 21.84 | 1.1957 | 2.53 |
+| transfer | prior-system | 184.70 | 2.02 | 5.4141 | 2.35 |
+| transfer | system | 183.61 | 2.57 | 5.4463 | 2.39 |
+| transfer | prior-server | 189.14 | 3.35 | 5.2871 | 2.56 |
+| transfer | global | 188.19 | 3.37 | 5.3139 | 2.55 |
+| transfer | direct | 189.28 | 4.53 | 5.2833 | 2.51 |
+| transfer | server | 183.24 | 3.13 | 5.4574 | 2.55 |
+
+</details>
+
+<details>
+<summary>Reproduce the Keg runs and verify dispatch</summary>
+
+Prepare `target/querybrew/allocator-final` using the historical reproduction at `06fe960e` below. Keep the original executables and generated source in that directory. From the current checkout run this block with Bash. The `global` control compiles the physical module only in the driver, while the direct builds enable only the runtime copy. The raw CSV is `target/querybrew/keg/samples.csv`. Each row contains round, mode, case, iterations, total nanoseconds and peak KiB.
+
+```bash
+set -eu
+unset LD_PRELOAD MALLOC_CONF MIMALLOC_PURGE_DELAY MALLOC_TRIM_THRESHOLD_
+dir="$PWD/target/querybrew/keg"
+mkdir -p "$dir/src"
+cp crates/brew-runtime/src/allocator/keg.rs "$dir/src/keg.rs"
+cd "$dir"
+cp ../allocator-final/{Cargo.lock,system,hybrid} .
+mv system prior-system
+mv hybrid prior-server
+sed '/^\[features\]/,$d' ../allocator-final/Cargo.toml >Cargo.toml
+cat >>Cargo.toml <<'TOML'
+[features]
+global = ["dep:libmimalloc-sys"]
+direct = ["brew-runtime/keg"]
+server = ["brew-runtime/keg"]
+TOML
+cat >src/main.rs <<'RS'
+use brew_runtime::{Allocator, Arena, MemoryManager};
+use std::{alloc::Layout, hint::black_box, time::Instant};
+#[cfg(feature="global")]
+mod keg;
+#[cfg(feature="global")]
+#[global_allocator]
+static HEAP: keg::KegAllocator = keg::KegAllocator;
+#[cfg(feature="server")]
+#[global_allocator]
+static HEAP: brew_runtime::KegAllocator = brew_runtime::KegAllocator;
+RS
+sed -n '/^fn touch/,$p' ../allocator-final/src/main.rs >>src/main.rs
+for mode in '' global direct server; do
+  cargo build --release --features "$mode"
+  cp target/release/allocbench "./${mode:-system}"
+done
+sha256sum src/keg.rs Cargo.lock system global direct server prior-system prior-server
+python3 - <<'PY'
+import csv,statistics as st,subprocess
+names='prior-system system prior-server global direct server'.split()
+cases='raw reserve managed operator arena large grow resize remote direct transfer'.split()
+data={}
+with open('samples.csv','w') as out:
+    for r in range(8):
+        for case in cases:
+            k=r%len(names)
+            for name in names[k:]+names[:k]:
+                row=subprocess.check_output(['taskset','-c','10,11','./'+name,case],text=True).strip()
+                print(r,name,row,sep=',',file=out,flush=True)
+                _,n,t,rss=row.split(',')
+                data.setdefault((case,name),[]).append((int(t)/int(n),int(rss)/1024))
+for case in cases:
+    for name in names:
+        samples,rss=zip(*data[case,name])
+        lo,m,hi=st.quantiles(samples,method='inclusive')
+        print(f'| {case} | {name} | {m:.2f} | {hi-lo:.2f} | {1000/m:.4f} | {st.median(rss):.2f} |')
+PY
+for mode in system global direct server; do
+  nm -C "$mode" | grep -E '::KEPT$| mi_malloc$| mremap' || true
+done
+```
+
+SHA-256 identities for this run follow.
+
+```text
+f94e411dd5311a06685a546f33267636815f7d450832f4b5acd6a970ab6eec65  src/keg.rs
+9bf94cdabd3673ba7dc66ed4748026d1908f0935e1bcb1bcccbc97578f444fe1  Cargo.lock
+07f662c4653ff4ab76a43cc75b068cda95f1122bd839753610922448b42953de  system
+a1c5eb028d0599d35bfe1153b91553cb2093fcc45214226d3d534fcad67934c0  global
+be8a505d1d20dacca37bbc0d187ab391748f131827f158ca4bee16424b6c00a3  direct
+834dc0933b254c7dcbc92d272f94c0e982e2c6cb20a3e048b926a9c96e192667  server
+6fbff85af0c528edb2bee13654c766bd7a99112ca6562e9c2fa3fc30f475703c  prior-system
+dcd9a29278d70a188261c856f7ecb28bc85faf00aca46b676de8745acd39285e  prior-server
+```
+
+Run the separate host probe from the checkout root. It counts only its distinctive layouts, outside the timed loops.
+
+```bash
+mkdir -p target/querybrew/keg-probe/src
+cd target/querybrew/keg-probe
+cat >Cargo.toml <<'TOML'
+[workspace]
+[package]
+name="hostcheck"
+version="0.1.0"
+edition="2024"
+[dependencies]
+brew-runtime = { path = "../../../crates/brew-runtime" }
+[features]
+keg = ["brew-runtime/keg"]
+TOML
+cat >src/main.rs <<'RS'
+use std::{alloc::{System,GlobalAlloc,Layout},sync::atomic::{AtomicUsize,Ordering::Relaxed}};
+use brew_runtime::{MemoryManager,Allocator,MemoryPool};
+struct Probe;
+#[global_allocator] static HEAP:Probe=Probe;
+static ZERO:AtomicUsize=AtomicUsize::new(0);
+static GROW:AtomicUsize=AtomicUsize::new(0);
+static DROP:AtomicUsize=AtomicUsize::new(0);
+const A:usize=151337; const B:usize=312779;
+// SAFETY: only counts selected calls before delegating unchanged to System.
+unsafe impl GlobalAlloc for Probe {
+ unsafe fn alloc(&self,l:Layout)->*mut u8{unsafe{System.alloc(l)}}
+ unsafe fn alloc_zeroed(&self,l:Layout)->*mut u8{if l.size()==A{ZERO.fetch_add(1,Relaxed);}unsafe{System.alloc_zeroed(l)}}
+ unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8{if l.size()==A && n==B{GROW.fetch_add(1,Relaxed);}unsafe{System.realloc(p,l,n)}}
+ unsafe fn dealloc(&self,p:*mut u8,l:Layout){if l.size()==B{DROP.fetch_add(1,Relaxed);}unsafe{System.dealloc(p,l)}}
+}
+fn main(){
+ let m=MemoryManager::new(Default::default(),usize::MAX).unwrap();
+ let mut block=Allocator::new(m.root_tracker().clone()).allocate(Layout::from_size_align(A,4096).unwrap()).unwrap();
+ assert!(block.as_slice().iter().all(|&b|b==0));
+ block.as_mut_slice()[A-1]=11;
+ block.transfer_to(&m.pool_tracker(MemoryPool::IoBuffer)).unwrap();
+ std::thread::spawn(move||{
+   block.resize(B).unwrap();assert_eq!(block.as_slice()[A-1],11);assert_eq!(block.as_slice()[B-1],0);drop(block);
+ }).join().unwrap();
+ brew_runtime::flush_current_thread_slab();
+ assert_eq!(m.root_tracker().reserved_bytes(),0);
+ let observed=[ZERO.load(Relaxed),GROW.load(Relaxed),DROP.load(Relaxed)];
+ println!("keg={} observed={observed:?}",cfg!(feature="keg"));
+ assert_eq!(observed,[usize::from(!cfg!(feature="keg"));3]);
+}
+RS
+cargo run --release
+cargo run --release --features keg
+```
+
+</details>
+
+## Historical timing at 06fe960e and 59172c09
 
 **Use the hybrid policy in `brewdb` and preserve the embedding application's allocator choice.** The Linux hybrid completed 1 MiB batch allocations in 103.35 µs per block and remote frees in 1.33 µs per handoff. System took 671.61 and 2.60 µs, respectively. System remains useful for growth-heavy work and as a fallback without a mapping cache. The plain mimalloc adapter was slightly faster for remote frees (1.31 µs). The hybrid retained a 34.57 MiB median high-water mark in the large case versus 36.64 MiB for plain mimalloc, but reached 8.89 MiB for remote frees versus 3.69 MiB with System. Idle mappings may stay resident after managed counters fall. These microbenchmarks leave server workload selection open.
 
-## What changed
+### What changed at 06fe960e
 
 - The Engine now uses the same tracker as every descendant. Against the previous PR head with the original heap held fixed, a round trip between operator trackers took 188.13 ns (-19.4%). Slab-backed reservations took 98.89 ns (+1.7%), direct reservations 832.77 ns (-0.1%). On the new default, a 64-byte managed block took 189.17 ns versus 16.19 ns for a raw vector. Adding an operator cost 32.99 ns. A reused arena range took 6.92 ns, with no guarantee of clearing after reset.
 - Managed growth formerly admitted and zeroed a complete second block before copying. Same-alignment `realloc` now admits only growth, clears the tail and accounts for shrinkage after success. The 64 KiB to 1 MiB sequence fell from 1088.33 to 40.60 µs on System and from 99.18 to 45.22 µs with the original heap. The new hybrid took 45.96 µs. Managed capacity excludes allocator slack and temporary residency inside a moving `realloc`. Explicit replacement still requires admission for both blocks at once.
 - **Remote-free regression.** System changed from 1.90 to 2.60 µs (+37.0%). In a separate 20-pair alternating check of the same System binaries it rose from 1.648 µs (IQR 0.143) to 2.532 µs (IQR 0.587). During investigation, the intermediate revision `55d56b07` took 2.578 µs against 1.688 µs in another 20 pairs. Skipping a redundant manager upgrade for a nonmatching slab did not resolve the regression. Producer and consumer share a bounded channel, allocator and tree counters. The test includes scheduling and queue backpressure. Attribution to a particular instruction remains open.
 - For the new runtime, the original and ported heaps took 103.22 and 103.35 µs for large allocations, 1.35 and 1.33 µs for remote frees. Differences on this host include code generation and run variance. The port uses libc bindings, applies kernel page granularity on Linux AArch64 and omits the CLI exit hook. Both use the same 256 KiB mapping cutoff, alignment cutoff of 4 KiB, 256 MiB and 256-range cache bounds and power-of-two bins for 1,025 through 131,072 bytes. No AArch64 runs were available.
 
-## Method
+### Historical method
 
 - Previous PR head `59172c09aa1ed4f81e9c6629fff611a4d0ab9307` and candidate code `e14b8d4536bb08185e98433ee44c5281077eb557`, both based on `bc22368b`. The merge base lacks these APIs. Earlier results at `0020be0d` are historical and excluded. Cargo release defaults with rustc 1.98.1, Ubuntu 24.04.4, glibc 2.39, Linux 6.8.0-147-generic, KVM x86-64 Xeon Platinum 8168, CPUs 10 and 11. Runtime defaults include 4 GiB Engine and 512 MiB query caps, a 512 KiB slab and 75/85/92% thresholds. The candidate passes `usize::MAX` as available bytes to retain the same ceiling.
 - `system` uses the Linux Rust default. `mi` calls aligned mimalloc 2.3.2 APIs through libmimalloc-sys 0.1.49 with v2 and no_thp. `je` preloads Ubuntu jemalloc 5.3.0 process-wide into the System binary, affecting native libraries too. `original` compiles the unmodified `63db6a1a` CLI heap without calling its separate exit hook. `hybrid` copies the actual standalone server module and installs it as the experiment's global allocator. The harness is outside the workspace. The driver does not run a database server.
 - Eight sequential rounds rotate policy order. Each sample uses a fresh process with one warmup at one eighth count. All 352 previous and 440 final measurements completed. Tables give median wall time divided by operations, inclusive interquartile range, reciprocal median in millions of operations per second and median Linux `VmHWM` including startup and warmup. No tail latencies, long-term cache fragmentation, many-core scaling, SQL or querybrew workloads were measured. Hardware counters were unavailable (`perf stat -e cycles true`, exit 255, paranoid level 4).
 - `raw`, `reserve`, `managed`, `operator` and `arena` each run 1,048,576 operations of 64 bytes. The first uses a zeroed Vec, the second acquires only credit, the next two use query and operator trackers. The last resets a 64 KiB block every 1,024 slices. `direct` reserves and releases 512 KiB and `transfer` moves a 64-byte block to a different query's operator and back, each for 1,048,576 iterations. `large` holds batches of 32 managed 1 MiB blocks at 4 KiB alignment for 1,024 operations. `grow` and `resize` time 512 entire doubling sequences using Vec and managed allocation respectively. `remote` sends 65,536 managed 16 KiB blocks from one producer to a dropping consumer. Payloads are touched at 4 KiB intervals.
 
-## Candidate
+### Candidate at 06fe960e
 
 | Case | Host | ns/op | IQR ns | Mops/s | Peak MiB |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -76,7 +303,7 @@
 | transfer | hybrid | 187.25 | 2.25 | 5.3404 | 2.55 |
 | transfer | original | 188.13 | 3.69 | 5.3154 | 2.56 |
 
-## Previous PR head
+### Previous PR head at 59172c09
 
 The earlier driver labeled the original CLI policy `hybrid`. This label corresponds to `original` above.
 
@@ -127,9 +354,9 @@ The earlier driver labeled the original CLI policy `hybrid`. This label correspo
 | transfer | je | 233.64 | 2.09 | 4.2801 | 5.02 |
 | transfer | hybrid | 233.48 | 5.10 | 4.2831 | 2.55 |
 
-## Reproduction
+## Historical reproduction
 
-Run the following Bash block as `target/final.sh` from the candidate workspace root. The repository must contain the original `63db6a1a` object. Use the given Ubuntu package or an extracted copy with the listed checksum. Keep the same compiler, dependencies, kernel, CPU placement and data sizes. The run resolved libc 0.2.192, io-uring 0.7.17, bitflags 2.13.3, cfg-if 1.0.5, cc 1.10.0, find-msvc-tools 0.1.15 and shlex 2.0.1. The raw files are `target/querybrew/allocator-{before,final}/samples.csv` and `target/querybrew/paired2.csv`.
+Run the following Bash block as `target/final.sh` from the 06fe960e workspace root. The repository must contain the original `63db6a1a` object. Use the given Ubuntu package or an extracted copy with the listed checksum. Keep the same compiler, dependencies, kernel, CPU placement and data sizes. The run resolved libc 0.2.192, io-uring 0.7.17, bitflags 2.13.3, cfg-if 1.0.5, cc 1.10.0, find-msvc-tools 0.1.15 and shlex 2.0.1. The raw files are `target/querybrew/allocator-{before,final}/samples.csv` and `target/querybrew/paired2.csv`.
 
 ```bash
 set -eu
@@ -138,7 +365,7 @@ base=63db6a1a4abbc82761c027b7b2a83cf74bb54aef
 dir="$PWD/target/querybrew/allocator-final"
 mkdir -p "$dir/src"
 git show "$base:crates/brew-cli/src/heap.rs" >"$dir/src/original.rs"
-cp bins/brewdb/src/heap.rs "$dir/src/heap.rs"
+git show 06fe960e:bins/brewdb/src/heap.rs >"$dir/src/heap.rs"
 cd "$dir"
 if ! test -e je/usr/lib/x86_64-linux-gnu/libjemalloc.so.2; then
   apt download libjemalloc2=5.3.0-2build1
@@ -329,7 +556,7 @@ Path('target/before.sh').write_text(s)
 
 For the independent System comparison, place the two output directories under one `target/querybrew`, run `taskset -c 10,11 allocator-before/system remote` and `taskset -c 10,11 allocator-final/system remote` from that directory with the same environment, alternate which runs first for 20 pairs, and summarize as above. Each printed row is case, count, elapsed nanoseconds, peak KiB.
 
-Build and inspect both real server modes. On this machine only the default binary and the hybrid harness referenced `mi_malloc` and `mremap`.
+Build and inspect both historical server modes at `06fe960e`. On this machine only the default binary and the hybrid harness referenced `mi_malloc` and `mremap`.
 
 ```bash
 cargo build --release -p brewdb
