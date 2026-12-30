@@ -534,55 +534,82 @@ fn leaf_value_primitives_storage_location_byte_size_and_ratio() {
 }
 
 config_namespace! {
-    /// Test runtime namespace validating V1 memory watermarks and V6 power-of-two shards.
-    struct TestRuntimeConfig,
-    prefix = "runtime",
-    validate = TestRuntimeConfig::validate_inner
+    struct TestWorkerOptions,
+    prefix = "runtime.worker",
+    validate = TestWorkerOptions::validate_inner
     {
-        pub worker_threads: usize,
+        pub threads: usize,
             default = 4,
             mutability = ConfigMutability::StartupFrozen,
             description = "Synchronous compute worker OS threads";
-        pub memory_soft_limit_ratio: Ratio,
+    }
+}
+
+impl TestWorkerOptions {
+    fn validate_inner(&self) -> Result<(), BrewError> {
+        if self.threads == 0 {
+            return Err(BrewError::invalid_input(
+                "runtime.worker.threads must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+config_namespace! {
+    struct TestMemoryOptions,
+    prefix = "runtime.memory",
+    validate = TestMemoryOptions::validate_inner
+    {
+        pub soft_limit_ratio: Ratio,
             default = Ratio::new(0.75).unwrap(),
             mutability = ConfigMutability::DynamicSystem,
             description = "Soft memory watermark ratio";
-        pub memory_spill_limit_ratio: Ratio,
+        pub spill_limit_ratio: Ratio,
             default = Ratio::new(0.85).unwrap(),
             mutability = ConfigMutability::DynamicSystem,
             description = "Spill memory watermark ratio";
-        pub memory_hard_limit_ratio: Ratio,
+        pub hard_limit_ratio: Ratio,
             default = Ratio::new(0.92).unwrap(),
             mutability = ConfigMutability::DynamicSystem,
             description = "Hard memory watermark ratio";
-        pub buffer_shards: usize,
+    }
+}
+
+impl TestMemoryOptions {
+    fn validate_inner(&self) -> Result<(), BrewError> {
+        // V1: 0.50 <= soft < spill < hard <= 0.95
+        if self.soft_limit_ratio.get() < 0.50
+            || self.hard_limit_ratio.get() > 0.95
+            || !(self.soft_limit_ratio < self.spill_limit_ratio
+                && self.spill_limit_ratio < self.hard_limit_ratio)
+        {
+            return Err(BrewError::invalid_input(
+                "V1 violated: 0.50 <= soft < spill < hard <= 0.95",
+            ));
+        }
+        Ok(())
+    }
+}
+
+config_namespace! {
+    struct TestBufferOptions,
+    prefix = "runtime.buffer",
+    validate = TestBufferOptions::validate_inner
+    {
+        pub shards: usize,
             default = 64,
             mutability = ConfigMutability::StartupFrozen,
             description = "BufferManager shard count (power of two)";
     }
 }
 
-impl TestRuntimeConfig {
+impl TestBufferOptions {
     fn validate_inner(&self) -> Result<(), BrewError> {
-        if self.worker_threads == 0 {
-            return Err(BrewError::invalid_input(
-                "runtime.worker_threads must be >= 1",
-            ));
-        }
-        // V1: 0.50 <= soft < spill < hard <= 0.95
-        if self.memory_soft_limit_ratio.get() < 0.50
-            || self.memory_hard_limit_ratio.get() > 0.95
-            || !(self.memory_soft_limit_ratio < self.memory_spill_limit_ratio
-                && self.memory_spill_limit_ratio < self.memory_hard_limit_ratio)
-        {
-            return Err(BrewError::invalid_input(
-                "V1 violated: 0.50 <= soft < spill < hard <= 0.95",
-            ));
-        }
         // V6: power of two
-        if !self.buffer_shards.is_power_of_two() {
+        if !self.shards.is_power_of_two() {
             return Err(BrewError::invalid_input(
-                "V6 violated: runtime.buffer_shards must be a power of two",
+                "V6 violated: runtime.buffer.shards must be a power of two",
             ));
         }
         Ok(())
@@ -705,7 +732,11 @@ config_namespace! {
 
 fn build_full_config_options() -> ConfigOptions {
     let mut opts = ConfigOptions::new();
-    opts.register_extension(TestRuntimeConfig::default())
+    opts.register_extension(TestWorkerOptions::default())
+        .unwrap();
+    opts.register_extension(TestBufferOptions::default())
+        .unwrap();
+    opts.register_extension(TestMemoryOptions::default())
         .unwrap();
     opts.register_extension(TestServerConfig::default())
         .unwrap();
@@ -744,8 +775,8 @@ fn build_full_config_options() -> ConfigOptions {
 #[test]
 fn dotted_config_six_level_precedence_env_mapping_reset_and_redaction() {
     assert_eq!(
-        env_var_to_dotted_key("BREWDB_RUNTIME__MEMORY_SOFT_LIMIT_RATIO"),
-        Some("runtime.memory_soft_limit_ratio".to_owned())
+        env_var_to_dotted_key("BREWDB_RUNTIME__MEMORY__SOFT_LIMIT_RATIO"),
+        Some("runtime.memory.soft_limit_ratio".to_owned())
     );
     assert_eq!(
         dotted_key_to_env_var("server.max_sessions"),
@@ -881,16 +912,16 @@ fn atomic_config_store_cross_validation_and_zero_side_effects_on_rollback() {
     // Valid atomic multi-field dynamic update (V1 watermarks shifted together)
     let snap1 = store
         .apply_dynamic_system(&[
-            ("runtime.memory_soft_limit_ratio", "0.70"),
-            ("runtime.memory_spill_limit_ratio", "0.82"),
-            ("runtime.memory_hard_limit_ratio", "0.90"),
+            ("runtime.memory.soft_limit_ratio", "0.70"),
+            ("runtime.memory.spill_limit_ratio", "0.82"),
+            ("runtime.memory.hard_limit_ratio", "0.90"),
         ])
         .unwrap();
     assert_eq!(
         snap1
-            .extension::<TestRuntimeConfig>()
+            .extension::<TestMemoryOptions>()
             .unwrap()
-            .memory_hard_limit_ratio,
+            .hard_limit_ratio,
         Ratio::new(0.90).unwrap()
     );
 
@@ -898,7 +929,7 @@ fn atomic_config_store_cross_validation_and_zero_side_effects_on_rollback() {
     let err = store
         .apply_dynamic_system(&[
             ("server.max_sessions", "9999"),
-            ("runtime.memory_hard_limit_ratio", "0.97"),
+            ("runtime.memory.hard_limit_ratio", "0.97"),
         ])
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -912,16 +943,16 @@ fn atomic_config_store_cross_validation_and_zero_side_effects_on_rollback() {
     );
     assert_eq!(
         unchanged
-            .extension::<TestRuntimeConfig>()
+            .extension::<TestMemoryOptions>()
             .unwrap()
-            .memory_hard_limit_ratio,
+            .hard_limit_ratio,
         Ratio::new(0.90).unwrap()
     );
 
     // StartupFrozen and SessionOnly rejected by ALTER SYSTEM
     assert!(
         store
-            .apply_dynamic_system(&[("runtime.worker_threads", "16")])
+            .apply_dynamic_system(&[("runtime.worker.threads", "16")])
             .is_err()
     );
     assert!(
@@ -951,10 +982,10 @@ fn atomic_config_store_cross_validation_and_zero_side_effects_on_rollback() {
             .apply_from_source(ConfigSource::Cli, &[("server.listen_addr", "0.0.0.0:5433")])
             .is_err()
     );
-    // V6 violation at boot (non-power-of-two buffer_shards)
+    // V6 violation at boot (non-power-of-two shards)
     assert!(
         boot_opts
-            .apply_from_source(ConfigSource::Cli, &[("runtime.buffer_shards", "100")])
+            .apply_from_source(ConfigSource::Cli, &[("runtime.buffer.shards", "100")])
             .is_err()
     );
 }
@@ -968,7 +999,7 @@ fn four_layer_runtime_snapshots_session_ceilings_and_table_overrides() {
     let mut session = SessionConfigOverrides::new();
     assert!(
         session
-            .set(&system_snap, "runtime.worker_threads", "16")
+            .set(&system_snap, "runtime.worker.threads", "16")
             .is_err()
     );
     assert!(
@@ -1032,7 +1063,7 @@ fn four_layer_runtime_snapshots_session_ceilings_and_table_overrides() {
     );
     assert!(
         table_overrides
-            .set(&system_snap, "runtime.worker_threads", "8")
+            .set(&system_snap, "runtime.worker.threads", "8")
             .is_err()
     );
     // V3 invariant enforced on table override (not multiple of 1024)
@@ -1126,4 +1157,68 @@ fn pure_logical_schema_permits_duplicates_and_derived_expressions() {
         },
     )]);
     assert_eq!(bad_schema.validate().unwrap_err().kind(), ErrorKind::Type);
+}
+
+#[test]
+fn nested_namespace_dispatch_and_reset_preserve_source_precedence() {
+    config_namespace! {
+        struct InvalidPrefix, prefix = "runtime..worker" {
+            pub threads: usize, default = 1, mutability = ConfigMutability::StartupFrozen, description = "threads";
+        }
+    }
+    config_namespace! {
+        struct DuplicateWorker, prefix = "runtime.worker" {
+            pub threads: usize, default = 1, mutability = ConfigMutability::StartupFrozen, description = "threads";
+        }
+    }
+    let mut opts = build_full_config_options();
+    assert!(opts.register_extension(InvalidPrefix::default()).is_err());
+    assert!(opts.register_extension(DuplicateWorker::default()).is_err());
+    for key in [
+        "runtime..worker.threads",
+        "runtime.worker.",
+        ".worker.threads",
+        "runtime.worker__threads",
+        "runtime.worker.threads.extra",
+    ] {
+        assert!(opts.entry(key).is_err());
+    }
+    assert_eq!(
+        env_var_to_dotted_key("BREWDB_RUNTIME___WORKER__THREADS"),
+        None
+    );
+    let key = "runtime.memory.soft_limit_ratio";
+    let env = dotted_key_to_env_var(key);
+    assert_eq!(env, "BREWDB_RUNTIME__MEMORY__SOFT_LIMIT_RATIO");
+    opts.apply_env_vars([
+        (env.as_str(), "0.65"),
+        ("BREWDB_RUNTIME__WORKER__THREADS", "3"),
+    ])
+    .unwrap();
+    opts.apply_from_source(ConfigSource::Cli, &[(key, "0.70")])
+        .unwrap();
+    assert_eq!(
+        opts.extension::<TestMemoryOptions>()
+            .unwrap()
+            .soft_limit_ratio
+            .get(),
+        0.70
+    );
+    opts.reset_source_key(ConfigSource::Cli, key).unwrap();
+    assert_eq!(
+        opts.extension::<TestMemoryOptions>()
+            .unwrap()
+            .soft_limit_ratio
+            .get(),
+        0.65
+    );
+    opts.reset_source_key(ConfigSource::Env, key).unwrap();
+    assert_eq!(
+        opts.extension::<TestMemoryOptions>()
+            .unwrap()
+            .soft_limit_ratio
+            .get(),
+        0.75
+    );
+    assert_eq!(opts.extension::<TestWorkerOptions>().unwrap().threads, 3);
 }
