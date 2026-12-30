@@ -35,7 +35,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`） | 无 |
+| 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、[共享指标](#45-共享指标) | 无 |
 | 2 | `brew-vector` | `lib` | 进程内列式内存格式：多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、无 Schema 热路径 `Chunk`（仅持 `columns`/`row_count`/`selection`，按需 `validate_against(&brew_common::Schema)`）、`Selection`、缓冲区所有权与 `BufferPin`（`unsafe trait` / 所有权擦除只读借用）、`validate_vector_chunk_size`、规整与切片原语 | `brew-common` |
 | 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、`MemoryManagerConfig`、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、`FileId`/`BlockId`、按查询字节固定上限、安全淘汰、仅暴露 `as_bytes(&self) -> &[u8]` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy` 与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口，可选 `KegAllocator` 物理分配 | `brew-common` |
 | 4 | `brew-pipeline` | `lib` | 独立 Morsel 驱动执行骨架：`Source`/`Operator`/`Sink` trait、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、`PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒、取消归还 Lease、末用方提前释放 Global State） | `brew-common`, `brew-vector`, `brew-runtime` |
@@ -215,6 +215,20 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | `ViewLag`（规范化 `Duration::ZERO == Linearizable`）、`DEFAULT_VIEW_LAG` | `brew-txn` | 事务读鲜度边界 `S`，供 `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` 无环共享 |
 | `TableReadView`、`ReadView`、`Visibility`、`DeleteKind`、`WriteId`、`FileSeq`、表文件精确统计（DV 感知 `exact`） | `brew-cellar` | Cellar `S`/`G`/`T` 保留窗、RAII `CommitPinGuard`、64-bit 位图可见性核与多 DV 裁剪均属 Cellar 协议 |
 | `FileFormat`、`FileSource`、外部物理文件统计（`ExternalFileStats`） | `brew-formats` | 外部格式清单与外部源描述符归属格式层；Vortex 物理统计（`VortexFileStats`）归 `brew-vortex` |
+
+### 4.5 共享指标
+
+[`brew-common::metrics`](../../../crates/brew-common/src/metrics/mod.rs) 是跨层共享的纯 `std` 契约。每个 Engine 创建自己的 `MetricsRegistry`。组件初始化时通过 `&mut self` 注册已有句柄、按需读取函数，或一组描述符和一个快照函数。无需全局单例、后台采集线程或对 Runtime 的依赖。更新直接使用克隆句柄。枚举描述符与采集只需 `&self`。
+
+`MetricDescriptor` 包含点分名称、描述、类型、单位和最多八对静态标签。名称至少两段，每段及标签键以小写 ASCII 字母开头，后续只允许小写字母、数字和下划线。标签按键规范排序。同名指标的类型、直方图上限、单位、描述和标签键必须一致。重复序列、重复键、空值、`query_id` 等身份标签以及非法名称都会导致整批拒绝。组件应在初始化时选用有限的标签取值，注册表无法自行判断任意值的基数。
+
+`collect()` 记录一次开始时间，按注册顺序返回独立采样值。每个读取函数只调用一次。归属组件已销毁时整组省略，描述符仍保留。回调结果数量或类型错误会使本次采集失败，不发布部分结果。组件之间没有事务性快照。当前清单见 [Runtime 第 7.2 节](runtime.md#72-运行时指标)。
+
+`Counter` 与 `Gauge` 共享 Relaxed 原子存储，累加分别在无符号和有符号 64 位边界饱和。Gauge 还可直接设置。采集结果将 Gauge 扩宽到有符号 128 位，同时无损容纳负数和无符号字节账本。单位有次数、字节、微秒和纳秒。
+
+`Histogram::new(limit)` 按描述符单位指定包含端点的 `u64` 上限，采用[两位有效数字的 HDR 布局](../../../crates/brew-common/src/metrics/histogram.rs)。0 至 255 精确记录，之后数值范围每翻一倍增加 128 个槽。`record_n` 将超限值截到上限，按权重计入 `clamped`，零权重不产生影响。写入不分配内存。生产实现共享原子桶、极值和由两个原子字组成的无符号 128 位截断值总和。
+
+独立的 `HistogramSnapshot` 从已复制的桶计算样本数。并发写入时，各桶、极值、截断数和总和的两个字可能对应不同时刻，进位也可能尚未完成。精确统计应在写入静止后采集。空分布各结果为零。分位按浮点数计算秩并向上取整，报告所在槽的闭区间上界，最高不超过实测最大值。槽量化误差小于截断值的 1%。分位参数非正或为 NaN 时返回最小值，大于等于一时返回最大值。`buckets()` 依次列出非空闭区间及各自计数。合并用于互不重叠的样本集，上限不符时在修改前拒绝，不能叠加同一来源的连续累计快照。计数在 `u64::MAX` 饱和，溢出时 `overflowed()` 为真，总和报告 `u128::MAX`，此时不应使用均值或分位。
 
 ## 5. 架构依赖护栏与自动化校验（CI 强制规则）
 

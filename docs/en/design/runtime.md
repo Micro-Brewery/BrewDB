@@ -774,9 +774,20 @@ Three deterministic mechanisms handle alignment and edge cases cleanly:
 
 [Internal constants](../../../crates/brew-runtime/src/constants.rs) are absent from the registry and overrides. Each worker has 256 local slots, moves 32 items on overflow, steals at most 32 per batch, polls global work after 16 consecutive local pops and spins 32 times before parking. Individual admission and reclaim waits are capped at 5 ms and 10 ms respectively, subject to the remaining total timeout. I/O completion polls wait up to 5000 µs and errors back off for 1 ms.
 
-### 7.2 Default Aggregated Metrics and On-Demand Tracing Switches
+### 7.2 Runtime metrics
 
-`brew-runtime` and `brew-pipeline` collect low-overhead aggregated metrics via per-thread accumulators by default, exposing one unified source of truth to `system` virtual tables, the read-only Ops HTTP endpoint, and `EXPLAIN ANALYZE`:
+Each owner exposes `register_metrics(&mut MetricsRegistry)` using the [common contract](workspace.md#45-shared-metrics). The caller chooses the registry. Engine components capture weak references to the state they already sample. No extra writes, string construction or registry lookup are added to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
+
+| Owner | M0.3e inventory and dimensions |
+| --- | --- |
+| WorkerPool | `worker.*` includes occupancy, quota, queue depth by `priority`, submissions, completions, steals, yields, panics and shutdown. |
+| MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved and managed bytes, peaks and cumulative allocation, release and transfer totals. Engine totals already include children. |
+| BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |
+| FileSystem | `fs.*` counts opens, direct and buffered operation, fallbacks, capability rejections and cache hints. No paths or event strings. |
+| IoManager | `io.*` reports alignment, concurrency, slots and use by `lane`, ring activation, read-ahead, backpressure, sync, pool capacity and logical and backend totals by `operation`. Derive ratios from the corresponding totals. |
+| KegAllocator | With `keg`, explicitly call `KegAllocator::register_metrics` on a separate process registry. One snapshot supplies `keg.cached_bytes`, `cached_ranges`, `hits_total`, `misses_total`, `trimmed_bytes_total` and `unmap_failures_total` under the same prefix. Never sum these across Engines. |
+
+The inventory below describes later consumers and additional measurements. Database and purpose breakdowns, I/O timing, task tracing, query Profiles, persistent history, system tables and HTTP export remain with their owning milestones. The [histogram comparison](../../perf/2-histogram.md) measures instrument costs only.
 
 | Metric Group | Core Metrics | Dimension Labels | Collection Mode |
 | --- | --- | --- | --- |
@@ -789,7 +800,7 @@ Three deterministic mechanisms handle alignment and edge cases cleanly:
 
 ## 8. Module-Level Acceptance and Fault-Injection Checklist
 
-The 9 acceptance and fault-injection tests below map directly to deterministic unit and stress suites inside `brew-runtime` and `brew-pipeline` (runnable with zero SQL or storage-engine dependencies):
+The 10 acceptance and fault-injection tests below map directly to deterministic unit and stress suites inside `brew-common`, `brew-runtime` and `brew-pipeline` (runnable with zero SQL or storage-engine dependencies):
 
 | # | Acceptance Item | Test Setup & Fault Injection | Pass Criteria |
 | --- | --- | --- | --- |
@@ -802,3 +813,4 @@ The 9 acceptance and fault-injection tests below map directly to deterministic u
 | 7 | **`O_DIRECT` 4 KiB unaligned read, exact tail truncation, and `tmpfs` degradation** | On an `O_DIRECT`-capable Linux filesystem, verify random unaligned reads (e.g., `offset = 13, len = 5000`; `offset = 4095, len = 2`); run sequential writes ending with a sub-4 KiB tail (e.g., `8192 + 37` B) followed by close/reopen verification; repeat on `tmpfs` (or with `runtime.io.direct_enabled = false`) | Unaligned reads match source bytes exactly and report accurate `backend_read_bytes >= logical_read_bytes`; tail-block writes produce exact on-disk size `8229` B passing checksum after reopen; `tmpfs` logs a clear degradation warning and passes via Buffered I/O + `posix_fadvise` |
 | 8 | **Background Compaction fast yield at Morsel boundaries on interactive arrival** | Saturate 100% of compute cores with `Background` Compaction Pipelines via elastic borrowing; inject a burst of `Interactive` point-lookup tasks and measure interactive queue wait P99 latency and active background core count | Borrowed background workers detect the foreground signal at the next Morsel/Chunk (default `8192`-row) boundary and immediately drop their `WorkerLease`, converging background concurrency to `<= 25%` quota while bounding `Interactive` P99 scheduling latency to at most one Chunk execution slice |
 | 9 | Managed allocation | Inject null after admission, deny a parent transfer, resize near quota, recycle I/O buffers, reset arenas and drop shared pins on another thread | No duplicate charges or leaks after slab flush. Failure preserves old data. Only backing allocations count. Engine totals remain constant throughout transfers. |
+| 10 | Metrics | Register duplicate series and incompatible batches, collect during updates, transfer live memory and drop owners | Atomic registration, no duplicate charges, isolated Engines and exact totals after writers join. Compare six Keg process values separately. |
