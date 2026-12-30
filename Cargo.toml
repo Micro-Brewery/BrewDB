@@ -27,35 +27,35 @@ unimplemented = "warn"
 
 [workspace.dependencies]
 # Layer 0
-brew-common = { path = "crates/brew-common" }
-brew-vector = { path = "crates/brew-vector" }
-brew-runtime = { path = "crates/brew-runtime" }
-brew-pipeline = { path = "crates/brew-pipeline" }
+brew-common = { path = "crates/brew-common", version = "0.1.0" }
+brew-vector = { path = "crates/brew-vector", version = "0.1.0" }
+brew-runtime = { path = "crates/brew-runtime", version = "0.1.0" }
+brew-pipeline = { path = "crates/brew-pipeline", version = "0.1.0" }
 libc = "0.2"
 io-uring = "0.7"
 
 # Layer 1
-brew-metastore = { path = "crates/brew-metastore" }
-brew-txn = { path = "crates/brew-txn" }
-brew-vortex = { path = "crates/brew-vortex" }
+brew-metastore = { path = "crates/brew-metastore", version = "0.1.0" }
+brew-txn = { path = "crates/brew-txn", version = "0.1.0" }
+brew-vortex = { path = "crates/brew-vortex", version = "0.1.0" }
 
 # Layer 2
-brew-cellar = { path = "crates/brew-cellar" }
-brew-catalog = { path = "crates/brew-catalog" }
+brew-cellar = { path = "crates/brew-cellar", version = "0.1.0" }
+brew-catalog = { path = "crates/brew-catalog", version = "0.1.0" }
 
 # Layer 3
-brew-expr = { path = "crates/brew-expr" }
-brew-functions = { path = "crates/brew-functions" }
-brew-parser = { path = "crates/brew-parser" }
-brew-planner = { path = "crates/brew-planner" }
-brew-exec = { path = "crates/brew-exec" }
-brew-formats = { path = "crates/brew-formats" }
+brew-expr = { path = "crates/brew-expr", version = "0.1.0" }
+brew-functions = { path = "crates/brew-functions", version = "0.1.0" }
+brew-parser = { path = "crates/brew-parser", version = "0.1.0" }
+brew-planner = { path = "crates/brew-planner", version = "0.1.0" }
+brew-exec = { path = "crates/brew-exec", version = "0.1.0" }
+brew-formats = { path = "crates/brew-formats", version = "0.1.0" }
 
 # Layer 4
-brew-engine = { path = "crates/brew-engine" }
-brew-tap = { path = "crates/brew-tap", default-features = false }
-brew-pgwire = { path = "crates/brew-pgwire" }
-brew-server = { path = "crates/brew-server" }
+brew-engine = { path = "crates/brew-engine", version = "0.1.0" }
+brew-tap = { path = "crates/brew-tap", version = "0.1.0", default-features = false }
+brew-pgwire = { path = "crates/brew-pgwire", version = "0.1.0" }
+brew-server = { path = "crates/brew-server", version = "0.1.0" }
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["v2", "no_thp"] }
 
 # Build / CI tooling (xtask)
