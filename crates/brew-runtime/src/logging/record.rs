@@ -28,33 +28,42 @@ impl Record {
 }
 
 fn sensitive(key: &str) -> bool {
-    const SENSITIVE: &[&str] = &[
-        "password",
-        "passwd",
-        "token",
-        "secret",
-        "credential",
-        "cookie",
-        "key",
-        "sql",
-        "statement",
-        "query_text",
-        "dsn",
-        "auth",
-        "path",
-        "uri",
-        "url",
-        "sensitive",
-    ];
-    SENSITIVE.iter().any(|word| {
-        key.as_bytes()
-            .windows(word.len())
-            .any(|w| w.eq_ignore_ascii_case(word.as_bytes()))
-    })
+    // Test only patterns whose first byte matches. The shortest has three
+    // bytes. Scan every offset so mixed-case names and suffixes stay covered.
+    let bytes = key.as_bytes();
+    for (i, &first) in bytes.iter().enumerate().take(bytes.len().saturating_sub(2)) {
+        let hits = |word: &str| {
+            bytes[i..]
+                .get(..word.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(word.as_bytes()))
+        };
+        if match first.to_ascii_lowercase() {
+            b'a' => hits("auth"),
+            b'c' => hits("credential") || hits("cookie"),
+            b'd' => hits("dsn"),
+            b'k' => hits("key"),
+            b'p' => hits("password") || hits("passwd") || hits("path"),
+            b'q' => hits("query_text"),
+            b's' => hits("secret") || hits("sql") || hits("statement") || hits("sensitive"),
+            b't' => hits("token"),
+            b'u' => hits("uri") || hits("url"),
+            _ => false,
+        } {
+            return true;
+        }
+    }
+    false
 }
 
 fn quoted(out: &mut String, s: &str) {
     out.push('"');
+    if s.bytes()
+        .all(|b| (32..=126).contains(&b) && !matches!(b, b'"' | b'\\'))
+    {
+        out.push_str(s);
+        out.push('"');
+        return;
+    }
     for c in s.chars() {
         match c {
             '"' => out.push_str("\\\""),
