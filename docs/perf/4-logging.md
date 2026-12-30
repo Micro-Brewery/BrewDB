@@ -2,6 +2,8 @@
 
 Binding [CurrentThread](../en/design/current-thread.md) once per dispatch adds **4.53 ns (+4.18%)** to the median shortest slice compared with the task reader at `362f6249`. The increase recurs in all three process orders, even before Logger startup. A disabled DEBUG costs 4.97 ns after subtracting a paired empty loop, with zero event allocations. The enabled INFO timings overlap substantially. They give no reliable evidence of a speedup.
 
+[Report 5](5-worker-lease-inlining.md) measures the subsequent lease release optimization and includes hardware counters. The measurements below describe the original CurrentThread implementation.
+
 ## Controls
 
 The [earlier investigation](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) used an earlier callback build and did not subtract loop cost. These are fresh measurements on 2026-12-30. Each build used a separate clean Git archive, release defaults, locked dependencies, Rust 1.98.1 (LLVM 22.1.8) and Linux 6.8.0-147-generic x86-64 on a 40-vCPU Xeon Platinum 8168 KVM guest. All timed processes shared CPUs 8 and 9 without individual thread pinning. One worker used the default pool settings except for the thread count. A counting System allocator was present only in the driver.

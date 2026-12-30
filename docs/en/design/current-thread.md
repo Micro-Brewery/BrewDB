@@ -12,7 +12,7 @@ The [WorkerPool](runtime.md) binds a copyable identity for one synchronous slice
 | --- | --- | --- |
 | [Rewrite base 1e6d746f](https://github.com/Micro-Brewery/BrewDB/blob/1e6d746fc7cd3d3404f8d7f2f333c17013d0b117/crates/brew-runtime/src/worker_pool.rs) | `CURRENT_WORKER` holds only pool identity and the local deque. `RunnableTask` has `query_id()` and `after_slice(self: Arc<Self>)` consumes a reference. | The [roadmap](../roadmap.md) reaches M0.3e. `brew-common` has metrics. Process logging and CurrentThread are absent. |
 | M0.3f in [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) at `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) moves the scheduled `Arc` into an active task slot in `CURRENT_WORKER`. Both callbacks borrow the task. The worker installs a `TASK_READER` function pointer at startup and removes it at exit. | The [logging module](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) calls back for query and optional task IDs only after filtering, temporarily takes the callback to prevent recursion and catches panics. Dispatch neither copies IDs nor clones the task. |
-| M0.3f with CurrentThread | Each dispatch installs a separate `ThreadStatus`. Readers copy values only. | Silent slices also pay for identity extraction and TLS restoration. Enabled events avoid task callbacks and borrows. See the [controlled comparison](../../perf/4-logging.md). |
+| M0.3f with CurrentThread | Each dispatch installs a separate `ThreadStatus`. Readers copy values only. | Silent slices also pay for identity extraction and TLS restoration. Enabled events avoid task callbacks and borrows. See the [controlled comparison](../../perf/4-logging.md) and [lease release measurements](../../perf/5-worker-lease-inlining.md). |
 
 [PR #12’s performance report](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) compares `1e6d746f`, `04ba1153` and `b3dd7fe3`. The new run compares the original base, merge base `931db0ba`, callback build `362f6249` and the scoped implementation separately.
 
@@ -30,7 +30,9 @@ DuckDB’s `parallel/thread_context.hpp` groups a per-thread profiler and logger
 
 ## 3. Values and lexical scope
 
-Following the [workspace rules](workspace.md), `brew-common::current_thread` uses only `std` and the existing `QueryId`. This sketch summarizes the [implementation](../../../crates/brew-common/src/current_thread.rs). `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. Neither becomes a persistent or protocol ID.
+Following the [workspace rules](workspace.md), `brew-common::current_thread` uses only `std` and the existing `QueryId`. This sketch summarizes the [implementation](../../../crates/brew-common/src/current_thread.rs). `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. They stay in `current_thread.rs` and have no persistent or protocol identity. The [stable ID module](../../../crates/brew-common/src/id.rs) supplies the cross-layer `QueryId`.
+
+If task 7 resumes on worker 2 after running on worker 0, the two records keep `task_id=7` while `worker_id` changes from 0 to 2. The worker index is local to the pool and independent of the OS thread ID. The distinct types prevent accidentally swapping the two existing numbers.
 
 ```rust
 use crate::QueryId;

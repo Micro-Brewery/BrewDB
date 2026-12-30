@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | [重写基线 1e6d746f](https://github.com/Micro-Brewery/BrewDB/blob/1e6d746fc7cd3d3404f8d7f2f333c17013d0b117/crates/brew-runtime/src/worker_pool.rs) | `CURRENT_WORKER` 只保存池标识和本地双端队列。`RunnableTask` 有 `query_id()`，`after_slice(self: Arc<Self>)` 消费引用。 | [路线图](../roadmap.md) 已到 M0.3e。`brew-common` 有 metrics，尚无进程 Logger 或 CurrentThread。 |
 | [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) 的 M0.3f，固定在 `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) 把调度已有的 `Arc` 移入 `CURRENT_WORKER` 的活动任务槽，两个回调借用任务。线程启动时安装 `TASK_READER` 函数指针，退出时移除。 | [日志模块](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) 只在事件通过过滤后回调任务读取查询和可选任务号，临时取走回调以防递归，并捕获 panic。派发时不复制身份，也不额外克隆任务。 |
-| M0.3f 的 CurrentThread 实现 | 每次派发写入独立的 `ThreadStatus`。所有读者只复制值。 | 静默时间片也要取身份和恢复 TLS。每条启用的日志省去任务回调与借用，见[分项对照](../../perf/4-logging.md)。 |
+| M0.3f 的 CurrentThread 实现 | 每次派发写入独立的 `ThreadStatus`。所有读者只复制值。 | 静默时间片也要取身份和恢复 TLS。每条启用的日志省去任务回调与借用，见[分项对照](../../perf/4-logging.md)与[归还租约的内联测量](../../perf/5-worker-lease-inlining.md)。 |
 
 [PR #12 的性能报告](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) 比较 `1e6d746f`、`04ba1153` 和 `b3dd7fe3`。本次分别重测原始基线、合并基线 `931db0ba`、回调版 `362f6249` 和作用域实现。
 
@@ -30,7 +30,9 @@ DuckDB 的 `parallel/thread_context.hpp` 将线程级分析器与 Logger 放在�
 
 ## 3. 值与词法作用域
 
-按[工作区约束](workspace.md)，`brew-common::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例概括[现有实现](../../../crates/brew-common/src/current_thread.rs)。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。
+按[工作区约束](workspace.md)，`brew-common::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例概括[现有实现](../../../crates/brew-common/src/current_thread.rs)。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。两者定义在 `current_thread.rs`，跨层稳定的 `QueryId` 来自[稳定标识模块](../../../crates/brew-common/src/id.rs)。
+
+例如，任务 7 在工作线程 0 上运行，随后由工作线程 2 恢复。两条记录的 `task_id` 都是 7，`worker_id` 从 0 变为 2。工作线程索引独立于操作系统线程 ID。类型封装能防止混用两个编号，无需生成新标识。
 
 ```rust
 use crate::QueryId;
