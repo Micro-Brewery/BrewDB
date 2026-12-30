@@ -173,7 +173,7 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | Layer 0 · `lib` | M0 冻结 | `M0.1` | 10 种跨层稳定 ID（含 `CommitNumber`/`SequenceNumber`）、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`） |
 | 2 | `brew-vector` | Layer 0 · `lib` | M0 冻结 + 契约扩展 | `M0.2`（数据面）、`M3.1`（原语内核） | `M0.2` 冻结 `Vector`、11 种 `Form`、`Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`Buffer<T>`、`BufferPin`、`validate_vector_chunk_size`、`Validity`/`Live<'l>`、`Selection`、`StringView`、`DictIdentity`；`M3.1` 冻结 `for_each_layout!` 算子原语与字典校验内核 |
-| 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryWatermarks`/`BudgetDomain`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`、`FileSystem`/`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`、`FileSystem`/`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-metastore` | Layer 1 · `lib` | M0 冻结 + 契约 PR 先行 | `M0.4`（Store）、`M1.1`（Head Log） | `M0.4` 冻结条件写 Store 原语与 C1–C9 套件接口；`M1.1`–`M1.5` 按入口契约 PR 冻结 `head`/Record/`wal/` Protobuf Schema、`Writer`/`Reader`/`PreparedAttempt`、Lease JSON、Checkpoint Pack 与 `Collector` |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
@@ -207,7 +207,7 @@ flowchart LR
 - **前置依赖**：无（首期起点）。
 - **核心交付内容**（依据 [workspace.md](design/workspace.md) 第 2–6 节）：
   - 初始化 `crates/`（19 个库）与 `bins/`（`brewdb`、`brewtap`）物理目录结构与根 `Cargo.toml` 共享依赖；
-  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryWatermarks}`、`brew-txn::ViewLag`、`brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-metastore::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
+  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-metastore::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
   - 在 `xtask` 与 `deny.toml` 落地 8 条架构依赖护栏自动化校验脚本（基于 `cargo metadata --format-version 1` 与 `cargo-deny`）。
 - **强制自动化验收门禁**：
   - `cargo check --workspace --all-targets` 零警告通过；
@@ -230,13 +230,13 @@ flowchart LR
 - **涉及 Crate**：`brew-runtime`、`brew-pipeline`。
 - **前置依赖**：`M0.1`、`M0.2`（`brew-pipeline` 直接面向 `M0.2` 真实 `brew-vector::Chunk` 编译，零临时占位；`brew-runtime` 部分可在 `M0.1` 后同步启动）。
 - **核心交付内容**（依据 [runtime.md](design/runtime.md) 第 2–7 节）：
-  - `brew-runtime`：`WorkerPool`（同步 OS 线程池、3 级优先级 `Interactive`/`Analytical`/`Background`、Chase-Lev Work-Stealing、后台 `25%` 配额与弹性借用、`WorkerLease` Morsel/Chunk 边界让出）；`MemoryManager`（`EngineBudget`、`PoolBudget`、`QueryBudget`、`MemoryReservation`、`MemoryWatermarks`、`ThreadLocalSlab = 512 KiB`、`transfer_to` 原子移交、4 段水位 `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`）；分片 S3-FIFO `BufferManager`（64–256 分片、`Small 10%`/`Main 90%`/`Ghost`、按 `QueryId` 去重 Pin 上限、`CachedBlockPin::as_bytes()` 零依赖 `brew-vector`）；`FileSystem` 与 `IoManager`（`OpenPurpose`/`CachePolicy`、`IoUringBackend` 默认 `O_DIRECT` + 4 KiB 对齐缓冲池 + 非对齐切片/尾块截断、`tmpfs` 自动降级、`PosixPoolBackend` 回退、双资源原子准入与 15% 提交保留槽位）；
+  - `brew-runtime`：`WorkerPool`（同步 OS 线程池、3 级优先级 `Interactive`/`Analytical`/`Background`、Chase-Lev Work-Stealing、后台 `25%` 配额与弹性借用、`WorkerLease` Morsel/Chunk 边界让出）；`MemoryManager`（`MemoryTracker`、`MemoryScope`、`MemoryPool`、`MemoryReservation`、`MemoryManagerConfig`、`ThreadLocalSlab = 512 KiB`、`transfer_to` 原子移交、4 段水位 `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`）；分片 S3-FIFO `BufferManager`（64–256 分片、`Small 10%`/`Main 90%`/`Ghost`、按 `QueryId` 去重 Pin 上限、`CachedBlockPin::as_bytes()` 零依赖 `brew-vector`）；`FileSystem` 与 `IoManager`（`OpenPurpose`/`CachePolicy`、`IoUringBackend` 默认 `O_DIRECT` + 4 KiB 对齐缓冲池 + 非对齐切片/尾块截断、`tmpfs` 自动降级、`PosixPoolBackend` 回退、双资源原子准入与 15% 提交保留槽位）；
   - `brew-pipeline`：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、7 态 `TaskState` 无丢唤醒原子状态机、`CancelToken` 与 `inflight_io == 0` 清理屏障。
 - **强制自动化验收门禁**（[runtime.md](design/runtime.md) 第 8 节全部 9 项）：
   - 单核慢读不阻塞热读 + 10 万次同纳秒 `commit_suspend`/`wake` 竞态压测：**0 丢唤醒、0 双唤醒、0 重复消费**；
   - 取消与迟到 I/O 清理后预留/Pin/临时文件归零；Thread-Local Slab 与 `transfer_to` 零波动；4 段水位与 `8% ReservedHeadroom` 不可透支验证；S3-FIFO 抗 5× 冷扫污染对照 LRU；按 Query 去重 Pin 上限；`O_DIRECT` 非对齐读/尾块精确截断及 `tmpfs` 降级；后台任务在 Chunk 边界快速让出。
 
-**M0.3d 是 M0.3 的最后一项，排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4.5 节](design/runtime.md)冻结统一的 `MemoryTracker`、凭证消费、受管分配与字节 Arena。接入对齐 I/O 池，在 Pipeline 测试中验证向量 Pin 契约。宿主保留分配器选择权，通过[隔离实验](../perf/1-managed-allocation.md)对照候选策略。验收覆盖故障回滚、移交与跨线程释放的准确归属、每个底层块仅计费一次。
+**M0.3d 排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4 节](design/runtime.md)冻结以 Engine 为根的 `MemoryTracker` 树、预留消费、受管 `realloc`、字节 Arena 和 I/O 复用。直接注册和消费 `WorkerPoolConfig`、`MemoryManagerConfig`、`BufferManagerConfig`、`IoManagerConfig`。验证压力更新一致性、祖先拒绝回滚、共享祖先零波动、管理器销毁后最终释放及 Pipeline 与 Vector 的 Pin 契约。仅 `brewdb` 进程启用混合堆并支持 System 回退，库保留宿主选择权。通过[隔离实验](../perf/1-managed-allocation.md)对比两种构建。
 
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
@@ -602,6 +602,10 @@ cargo test -p brew-vector -- --nocapture                      # 覆盖 11 种 Fo
 
 # 4. Runtime & Pipeline 并发竞态、内存水位与 O_DIRECT 测试（M0.3 起强制）
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # 含 10 万次无丢唤醒压测、S3-FIFO、4 段水位、O_DIRECT 对齐与 tmpfs 降级
+cargo test -p brewdb
+cargo test -p brewdb --no-default-features
+cargo tree -p brewdb --edges normal,features
+cargo tree -p brewdb --no-default-features --edges normal,features
 
 # 5. Store Contract C1–C9 正/负例合规与 file:// SIGKILL 恢复测试（M0.4 起强制）
 cargo test -p brew-metastore --test store_contract_c1_c9      # 覆盖 mem://、file://、S3 兼容后端及全部负例包装存储

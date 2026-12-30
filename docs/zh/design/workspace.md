@@ -37,7 +37,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`） | 无 |
 | 2 | `brew-vector` | `lib` | 进程内列式内存格式：多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、无 Schema 热路径 `Chunk`（仅持 `columns`/`row_count`/`selection`，按需 `validate_against(&brew_common::Schema)`）、`Selection`、缓冲区所有权与 `BufferPin`（`unsafe trait` / 所有权擦除只读借用）、`validate_vector_chunk_size`、规整与切片原语 | `brew-common` |
-| 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、`MemoryWatermarks`、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、`FileId`/`BlockId`、按查询字节固定上限、安全淘汰、仅暴露 `as_bytes(&self) -> &[u8]` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy` 与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口 | `brew-common` |
+| 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、`MemoryManagerConfig`、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、`FileId`/`BlockId`、按查询字节固定上限、安全淘汰、仅暴露 `as_bytes(&self) -> &[u8]` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy` 与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口 | `brew-common` |
 | 4 | `brew-pipeline` | `lib` | 独立 Morsel 驱动执行骨架：`Source`/`Operator`/`Sink` trait、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、`PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒、取消归还 Lease、末用方提前释放 Global State） | `brew-common`, `brew-vector`, `brew-runtime` |
 
 ### Layer 1 · 对象存储原生 Metastore 协议、事务协议与列式文件底座（零 SQL / Catalog / Planner 依赖）
@@ -74,7 +74,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 | 17 | `brew-tap` | `lib` | BrewTap V1 帧与列式流编解码 + Rust 客户端连接 SDK；默认仅编译协议编解码，`client` Cargo feature 开启客户端连接能力（`brew-server` 仅启默认编解码，`brewtap` CLI 与外部 Rust 采集器开启 `client`） | `brew-common`, `brew-vector` |
 | 18 | `brew-pgwire` | `lib` | PG Wire 协议编解码与 Simple/Extended/CancelRequest 状态机（仅服务端使用） | `brew-common`, `brew-vector` |
 | 19 | `brew-server` | `lib` | 独立网络监听（BrewTap / PG Wire / 只读 Ops HTTP）、Direct TLS 与 PG `SSLRequest`、握手/连接/单帧防护与背压、请求总超时与优雅停机排空 | `brew-common`, `brew-engine`, `brew-tap`（默认编解码）, `brew-pgwire` |
-| 20 | `brewdb` | `bin` | 单机数据库服务主可执行文件（CLI 参数、配置加载、日志初始化、信号处理与启动 `brew-server`） | `brew-server` |
+| 20 | `brewdb` | `bin` | 单机数据库服务主可执行文件（CLI 参数、配置加载、日志初始化、信号处理与启动 `brew-server`）。M0.3d 仅在此处安装进程堆，关闭默认 `mimalloc` 特性可回退 System。 | `brew-server` |
 | 21 | `brewtap` | `bin` | BrewTap 原生命令行客户端（交互式 SQL REPL、单条/脚本执行、Ctrl-C 发 BrewTap `Cancel`、批量流式导入、Profile 展示） | `brew-common`, `brew-vector`, `brew-tap`（开启 `client` feature） |
 
 ## 3. 依赖拓扑图与关键解耦决策
@@ -210,7 +210,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | 迁出类型 / 能力 | 目标归属 Crate | 归属依据与桥接说明 |
 | --- | --- | --- |
 | `BufferPin`（`unsafe trait` / 所有权擦除 Pin）、`validate_vector_chunk_size` | `brew-vector` | 消费方自持 Pin 契约（合入 `brew-vector::buffer`）；批大小校验与 `brew-vector` 根常量保持单一事实来源 |
-| `CachedBlockPin`（仅暴露 `as_bytes(&self) -> &[u8]`）、`OpenPurpose` / `CachePolicy`、`FileId`、`BlockId`、`MemoryWatermarks` | `brew-runtime` | 运行时缓存、I/O 路由与内存水位统一归口，消除 `CellarManaged` 反向命名；由共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 桥接进 `Buffer::Pinned` |
+| `CachedBlockPin`（仅暴露 `as_bytes(&self) -> &[u8]`）、`OpenPurpose` / `CachePolicy`、`FileId`、`BlockId`、`MemoryManagerConfig` | `brew-runtime` | 运行时缓存、I/O 路由与内存水位统一归口，消除 `CellarManaged` 反向命名；由共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 桥接进 `Buffer::Pinned` |
 | `LeaseGeneration`、`CommitNumber::format_20_digits()` | `brew-metastore` | 仅 Head Log 对象路径与租约 Fencing 消费 |
 | `ViewLag`（规范化 `Duration::ZERO == Linearizable`）、`DEFAULT_VIEW_LAG` | `brew-txn` | 事务读鲜度边界 `S`，供 `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` 无环共享 |
 | `TableReadView`、`ReadView`、`Visibility`、`DeleteKind`、`WriteId`、`FileSeq`、表文件精确统计（DV 感知 `exact`） | `brew-cellar` | Cellar `S`/`G`/`T` 保留窗、RAII `CommitPinGuard`、64-bit 位图可见性核与多 DV 裁剪均属 Cellar 协议 |
