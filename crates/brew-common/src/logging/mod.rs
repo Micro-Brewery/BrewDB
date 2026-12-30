@@ -10,6 +10,11 @@
 //! logger.shutdown()?;
 //! # Ok::<(), brew_common::BrewError>(())
 //! ```
+//! Identity keys are reserved for automatic attribution.
+//! ```compile_fail
+//! use brew_common::info;
+//! info!({ worker_id: 9 }, "manual identity");
+//! ```
 //! Use only safe message arguments and static identifiers. Never log in an
 //! allocator, under a component lock, or from the output implementation.
 
@@ -17,7 +22,7 @@ mod config;
 mod macros;
 mod record;
 
-use std::cell::Cell;
+use crate::current_thread::CurrentThread;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -27,34 +32,12 @@ use std::time::SystemTime;
 
 use crate::{
     BrewError, BrewResult, ConfigExtension, ConfigOptions, MetricDescriptor, MetricKind,
-    MetricUnit, MetricValue, MetricsRegistry, QueryId,
+    MetricUnit, MetricValue, MetricsRegistry,
 };
 use config::Filter;
 pub use config::{Level, LogConfig, LogQueueConfig};
 use record::Record;
 pub use record::{Field, Value};
-
-type TaskReader = fn() -> Option<(QueryId, Option<usize>)>;
-
-thread_local! {
-    static TASK_READER: Cell<Option<TaskReader>> = const { Cell::new(None) };
-    static IN_WRITER: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Install the scheduler's current-task lookup once on this OS thread.
-/// Threads without a scheduler need no registration.
-pub fn set_task_reader(reader: Option<TaskReader>) {
-    TASK_READER.set(reader);
-}
-
-fn current_task() -> Option<(QueryId, Option<usize>)> {
-    // A task implementation may itself log or panic while reporting its IDs.
-    // Suppress recursive lookups and omit attribution on failure.
-    let reader = TASK_READER.take()?;
-    let task = std::panic::catch_unwind(reader).ok().flatten();
-    TASK_READER.set(Some(reader));
-    task.filter(|(query, _)| !query.is_nil())
-}
 
 #[derive(Default)]
 struct Stats {
@@ -108,6 +91,7 @@ impl Stats {
 }
 
 struct Process {
+    writer_id: thread::ThreadId,
     filter: Filter,
     accepting: AtomicBool,
     sender: RwLock<Option<SyncSender<Record>>>,
@@ -149,10 +133,7 @@ impl Logger {
         let counters = stats.clone();
         let writer = thread::Builder::new()
             .name("brew-log".into())
-            .spawn(move || {
-                IN_WRITER.set(true);
-                drain(receiver, output, json, &counters)
-            })?;
+            .spawn(move || drain(receiver, output, json, &counters))?;
         if let Err(error) = stats.register(registry) {
             drop(sender);
             let _ = writer.join();
@@ -162,6 +143,7 @@ impl Logger {
         assert!(
             PROCESS
                 .set(Process {
+                    writer_id: writer.thread().id(),
                     filter,
                     accepting: AtomicBool::new(true),
                     sender: RwLock::new(Some(sender)),
@@ -206,11 +188,15 @@ impl Drop for Logger {
 #[doc(hidden)]
 #[inline]
 pub fn enabled(level: Level, target: &str) -> bool {
-    let allowed = match PROCESS.get() {
-        Some(p) if p.accepting.load(Ordering::Acquire) => p.filter.allows(level, target),
-        _ => level <= Level::Warn,
+    let Some(process) = PROCESS.get() else {
+        return level <= Level::Warn;
     };
-    allowed && !IN_WRITER.get()
+    let allowed = if process.accepting.load(Ordering::Acquire) {
+        process.filter.allows(level, target)
+    } else {
+        level <= Level::Warn
+    };
+    allowed && thread::current().id() != process.writer_id
 }
 
 #[doc(hidden)]
@@ -228,7 +214,7 @@ pub fn emit(
         event_code,
         fields,
         message,
-        task: current_task(),
+        status: CurrentThread::status(),
     };
     if let Some(process) = PROCESS.get() {
         let sender = process.sender.read().unwrap_or_else(|e| e.into_inner());

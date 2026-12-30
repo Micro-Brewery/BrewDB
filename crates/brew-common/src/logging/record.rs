@@ -2,7 +2,7 @@ use std::fmt::Write;
 use std::time::SystemTime;
 
 use super::Level;
-use crate::QueryId;
+use crate::current_thread::ThreadStatus;
 
 #[derive(Debug)]
 pub enum Value {
@@ -81,7 +81,7 @@ pub(super) struct Record {
     pub target: &'static str,
     pub event_code: Option<&'static str>,
     pub message: String,
-    pub task: Option<(QueryId, Option<usize>)>,
+    pub status: ThreadStatus,
     pub fields: Vec<Field>,
 }
 
@@ -130,13 +130,21 @@ impl Record {
             });
             quoted(out, code);
         }
-        if let Some((query_id, task_id)) = self.task {
+        if let Some(query_id) = self.status.query_id {
             out.push_str(if json { ",\"query_id\":" } else { " query_id=" });
             write!(out, "\"{}\"", query_id).unwrap();
-            if let Some(id) = task_id {
-                out.push_str(if json { ",\"task_id\":" } else { " task_id=" });
-                write!(out, "{id}").unwrap();
-            }
+        }
+        if let Some(id) = self.status.task_id {
+            out.push_str(if json { ",\"task_id\":" } else { " task_id=" });
+            write!(out, "{}", id.0).unwrap();
+        }
+        if let Some(id) = self.status.worker_id {
+            out.push_str(if json {
+                ",\"worker_id\":"
+            } else {
+                " worker_id="
+            });
+            write!(out, "{}", id.0).unwrap();
         }
         out.push_str(if json { ",\"message\":" } else { " message=" });
         quoted(out, &self.message);

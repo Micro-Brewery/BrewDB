@@ -13,7 +13,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use brew_common::{BrewError, ConfigExtension, QueryId, Ratio, error, logging::set_task_reader};
+use brew_common::{
+    BrewError, ConfigExtension, QueryId, Ratio,
+    current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId},
+    error,
+};
 
 use crate::config::{
     DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolConfig, compute_background_quota,
@@ -61,7 +65,8 @@ impl TaskPriority {
 
 /// Unit of synchronous compute work scheduled on [`WorkerPool`].
 pub trait RunnableTask: Send + Sync + 'static {
-    /// Query identifier associated with this task (for observability and attribution).
+    /// Read once at dispatch. Both identity accessors must be constant-time,
+    /// read-only and nonblocking. Nil denotes work without a query.
     fn query_id(&self) -> QueryId;
 
     /// Execution-local number when this task belongs to a numbered schedule.
@@ -179,42 +184,26 @@ impl GlobalQueue {
 
 struct LocalWorkerContext {
     pool_id: u64,
-    deque: Worker<ScheduledTask>,
-    task: RefCell<Option<Arc<dyn RunnableTask>>>,
+    deque: Rc<Worker<ScheduledTask>>,
 }
 
 thread_local! {
-    static CURRENT_WORKER: RefCell<Option<Rc<LocalWorkerContext>>> = const { RefCell::new(None) };
+    static CURRENT_WORKER: RefCell<Option<LocalWorkerContext>> = const { RefCell::new(None) };
 }
 
-fn current_task_ids() -> Option<(QueryId, Option<usize>)> {
-    CURRENT_WORKER.with_borrow(|worker| {
-        let slot = worker.as_ref()?.task.try_borrow().ok()?;
-        let task = slot.as_ref()?;
-        Some((task.query_id(), task.task_id()))
-    })
-}
-
-struct LocalWorkerGuard {
-    worker: Rc<LocalWorkerContext>,
-}
+struct LocalWorkerGuard;
 
 impl LocalWorkerGuard {
-    fn install(pool_id: u64, deque: Worker<ScheduledTask>) -> Self {
-        let worker = Rc::new(LocalWorkerContext {
-            pool_id,
-            deque,
-            task: RefCell::new(None),
+    fn install(pool_id: u64, deque: Rc<Worker<ScheduledTask>>) -> Self {
+        CURRENT_WORKER.with(|slot| {
+            *slot.borrow_mut() = Some(LocalWorkerContext { pool_id, deque });
         });
-        CURRENT_WORKER.set(Some(worker.clone()));
-        set_task_reader(Some(current_task_ids));
-        Self { worker }
+        Self
     }
 }
 
 impl Drop for LocalWorkerGuard {
     fn drop(&mut self) {
-        set_task_reader(None);
         // Flush any remaining ThreadLocalSlab bytes before the OS worker thread exits.
         flush_current_thread_slab();
         CURRENT_WORKER.with(|slot| {
@@ -601,6 +590,11 @@ impl WorkerLease {
     /// Release all slice resources once, including during unwinding.
     fn release(&mut self) -> Option<Arc<WorkerPoolInner>> {
         let pool = self.pool.take()?;
+        #[cfg(test)]
+        assert_eq!(
+            CurrentThread::status().worker_id,
+            Some(WorkerId(self.worker_id))
+        );
         // Deterministically return ThreadLocalSlab balances on task slice completion (`runtime.md` §4.2).
         flush_current_thread_slab();
 
@@ -1059,8 +1053,8 @@ fn worker_loop(
     worker_id: usize,
     local_deque: Worker<ScheduledTask>,
 ) {
-    let guard = LocalWorkerGuard::install(pool.pool_id, local_deque);
-    let local = &guard.worker;
+    let local_rc = Rc::new(local_deque);
+    let _local_guard = LocalWorkerGuard::install(pool.pool_id, Rc::clone(&local_rc));
 
     let mut local_streak: u32 = 0;
     let mut rng_state: u64 = ((worker_id as u64).wrapping_add(1))
@@ -1074,7 +1068,7 @@ fn worker_loop(
         if let Some(polled) = poll_next_task(
             &pool,
             worker_id,
-            &local.deque,
+            &local_rc,
             &mut local_streak,
             &mut rng_state,
         ) {
@@ -1087,28 +1081,39 @@ fn worker_loop(
                 yield_recorded: AtomicBool::new(false),
             };
 
-            // Move the scheduled Arc into the worker. Both callbacks borrow
-            // that same task, including while the lease is being returned.
-            local.task.replace(Some(polled.scheduled.task));
-            let panicked = {
-                let slot = local.task.borrow();
-                let task = slot.as_ref().expect("worker owns the active task");
-                let run_result = catch_unwind(AssertUnwindSafe(|| task.run_slice(&lease)));
-                pool = lease.release().expect("active worker lease");
-                run_result.is_err()
-                    || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err()
+            let task = polled.scheduled.task;
+            // No queue locks or active identity during fallible task access.
+            let (query_id, task_id) = catch_unwind(AssertUnwindSafe(|| {
+                let query = task.query_id();
+                if query.is_nil() {
+                    (None, None)
+                } else {
+                    (Some(query), task.task_id().map(TaskId))
+                }
+            }))
+            .unwrap_or_default();
+            let status = ThreadStatus {
+                query_id,
+                task_id,
+                worker_id: Some(WorkerId(worker_id)),
             };
-            if panicked {
-                error!(event_code: "WORKER_TASK_PANIC",
-                    { worker_id: worker_id }, "worker caught task panic");
-            }
-            // Clear attribution before running user destructors. Count a
-            // failed task only once even when its destructor also unwinds.
-            let task = local.task.take();
+            let (released, panicked) = CurrentThread::scope(status, || {
+                let result = catch_unwind(AssertUnwindSafe(|| task.run_slice(&lease)));
+                let released = lease.release().expect("active worker lease");
+                let panicked = result.is_err()
+                    || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err();
+                if panicked {
+                    error!(event_code: "WORKER_TASK_PANIC", "worker caught task panic");
+                }
+                (released, panicked)
+            });
+            pool = released;
+            // Keep the scheduling reference outside the scope. Destructors
+            // may themselves log or panic after the worker is unbound.
             let drop_failed = catch_unwind(AssertUnwindSafe(|| drop(task))).is_err();
             if drop_failed && !panicked {
                 error!(event_code: "WORKER_TASK_PANIC",
-                    { worker_id: worker_id }, "worker caught task drop panic");
+                    { failed_worker_id: worker_id }, "worker caught task drop panic");
             }
             if panicked || drop_failed {
                 pool.panics_total.fetch_add(1, Ordering::Relaxed);

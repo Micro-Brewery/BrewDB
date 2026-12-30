@@ -9,10 +9,14 @@ macro_rules! __brew_log {
         let level: $crate::logging::Level = $crate::logging::Level::$level;
         if $crate::logging::enabled(level, target) {
             $crate::logging::emit(level, target, $crate::__brew_log!(@code $($code)?),
-                ::std::vec![$($($crate::logging::Field::new(stringify!($key), $value)),*)?],
+                ::std::vec![$($($crate::logging::Field::new($crate::__brew_log!(@key $key), $value)),*)?],
                 ::std::format!($fmt $($rest)*));
         }
     }};
+    (@key query_id) => { compile_error!("query_id is supplied by CurrentThread") };
+    (@key task_id) => { compile_error!("task_id is supplied by CurrentThread") };
+    (@key worker_id) => { compile_error!("worker_id is supplied by CurrentThread") };
+    (@key $key:ident) => { stringify!($key) };
     (@target) => { module_path!() };
     (@target $target:literal) => { $target };
     (@code) => { ::std::option::Option::None };

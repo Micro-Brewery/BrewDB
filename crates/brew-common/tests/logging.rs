@@ -4,7 +4,8 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use brew_common::logging::{LogConfig, LogQueueConfig, Logger, set_task_reader};
+use brew_common::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
+use brew_common::logging::{LogConfig, LogQueueConfig, Logger};
 use brew_common::{
     ConfigOptions, ConfigSource, MetricValue, MetricsRegistry, QueryId, debug, error, info, trace,
     warn,
@@ -72,44 +73,20 @@ fn config_and_validation() {
 }
 
 #[test]
-fn reader_reentry_panic_and_absent_identity() {
-    let stderr = isolated("reader_reentry_panic_and_absent_identity", || {
-        thread_local! {
-            static CALLS: Cell<u32> = const { Cell::new(0) };
-        }
-        set_task_reader(Some(|| {
-            let call = CALLS.get();
-            CALLS.set(call + 1);
-            match call {
-                0 => panic!("injected identity failure"),
-                1 => Some((QueryId::nil(), Some(42))),
-                _ => {
-                    warn!("nested");
-                    Some((QueryId::new_v7(), Some(7)))
-                }
-            }
-        }));
-        debug!("filtered");
-        assert_eq!(CALLS.get(), 0);
-        warn!("failed");
-        warn!("nil");
-        warn!("restored");
-        set_task_reader(None);
-        warn!("removed");
-        assert_eq!(CALLS.get(), 3);
+fn fallback_uses_producer_identity() {
+    let stderr = isolated("fallback_uses_producer_identity", || {
+        let status = ThreadStatus {
+            query_id: Some(QueryId::new_v7()),
+            task_id: Some(TaskId(7)),
+            worker_id: Some(WorkerId(1)),
+        };
+        CurrentThread::scope(status, || warn!("before"));
+        warn!("outside");
     });
     if std::env::var_os("BREW_LOG_TEST_CHILD").is_none() {
-        let lines: Vec<_> = stderr
-            .lines()
-            .filter(|line| line.contains(" WARN "))
-            .collect();
-        assert_eq!(lines.len(), 5, "{stderr}");
-        for (i, line) in lines.iter().enumerate() {
-            assert_eq!(line.contains("query_id="), i == 3);
-            assert_eq!(line.contains("task_id="), i == 3);
-        }
-        assert!(lines[2].contains("nested"));
-        assert!(lines[3].contains("restored") && lines[3].contains("task_id=7"));
+        let lines = stderr.lines().collect::<Vec<_>>();
+        assert!(lines[0].contains("query_id=") && lines[0].contains("task_id=7 worker_id=1"));
+        assert!(!lines[1].contains("_id="));
     }
 }
 
@@ -272,7 +249,13 @@ fn failed_output() {
         use MetricValue::{Counter, Gauge};
         let mut registry = MetricsRegistry::new();
         let logger = Logger::start(&options(), &mut registry, Broken(0)).unwrap();
-        warn!("write failed");
+        CurrentThread::scope(
+            ThreadStatus {
+                worker_id: Some(WorkerId(8)),
+                ..Default::default()
+            },
+            || warn!("write failed"),
+        );
         error!("writer unwound");
         info!("recovered");
         assert!(logger.shutdown().is_err());
@@ -282,6 +265,7 @@ fn failed_output() {
         );
     });
     if std::env::var_os("BREW_LOG_TEST_CHILD").is_none() {
+        assert!(stderr.contains("worker_id=8"));
         assert!(stderr.contains("write failed") && stderr.contains("writer unwound"));
         assert!(!stderr.contains("recursive") && !stderr.contains("private"));
     }

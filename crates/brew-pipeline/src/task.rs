@@ -756,11 +756,12 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let ids = format!(
-            r#""query_id":"{query}","task_id":{},"message":"first batch""#,
+            r#""query_id":"{query}","task_id":{},"worker_id":"#,
             first_task.unwrap()
         );
         // The same sink call is retried after suspension.
         assert_eq!(text.matches(&ids).count(), 2, "{text}");
+        assert_eq!(text.matches("first batch").count(), 2);
         let metrics = pool.metrics_snapshot();
         // Stage initialization, first slice, one resume per round, finalize.
         assert_eq!(metrics.submitted_total, u64::from(ROUNDS) + 3);
