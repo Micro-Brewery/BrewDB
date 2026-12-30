@@ -608,7 +608,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
 }
 
 #[test]
-fn per_query_budget_spill_reclaim_and_from_options() {
+fn per_query_spill_reclaim_with_registered_config() {
     let runtime_cfg = MemoryManagerConfig::default();
     let mm = MemoryManager::new(runtime_cfg.clone(), usize::MAX).unwrap();
     assert_eq!(
@@ -1055,11 +1055,15 @@ fn pressure_observes_whole_config_versions_and_exact_thresholds() {
         assert_eq!(mm.pressure(), expected);
     }
     assert!(held.try_grow(1).is_err());
-    drop(
-        mm.root_tracker()
-            .reserve_with_priority(1, AllocationPriority::CriticalCommit)
-            .unwrap(),
-    );
+    let critical = mm
+        .root_tracker()
+        .reserve_with_priority(1, AllocationPriority::CriticalCommit)
+        .unwrap();
+    assert_eq!(mm.root_tracker().reserved_bytes(), 9201);
+    assert_eq!(mm.pressure(), MemoryPressure::Critical);
+    assert_eq!(mm.metrics_snapshot().headroom_used_bytes, 1);
+    assert!(held.try_grow(1).is_err());
+    drop(critical);
     held.shrink(1200);
     let old = mm.config();
     let mut next = old.clone();

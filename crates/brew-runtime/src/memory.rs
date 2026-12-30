@@ -773,9 +773,9 @@ impl MemoryTracker {
     }
 }
 
-/// Per-thread lock-free reservation slab (`512 KiB` default, `docs/zh/design/runtime.md` §4.2).
+/// Per-thread reservation slab (`512 KiB` default, `docs/zh/design/runtime.md` §4.2).
 ///
-/// Eliminates global atomic CAS contention for frequent small `try_grow`/`shrink` operations,
+/// Amortizes root counter updates for frequent small `try_grow`/`shrink` operations,
 /// flushes deterministically on explicit [`flush_current_thread_slab`], on [`crate::WorkerLease`]
 /// exit, and automatically when the owning OS thread exits (`Drop`).
 struct ThreadLocalSlab {
@@ -892,15 +892,14 @@ pub fn flush_current_thread_slab() {
 /// Returns the number of pre-borrowed bytes currently cached in the current thread's `ThreadLocalSlab`.
 pub fn current_thread_slab_cached_bytes() -> usize {
     THREAD_LOCAL_SLAB
-        .try_with(|cell| cell.borrow().cached_bytes)
+        .try_with(|cell| cell.try_borrow().map_or(0, |slab| slab.cached_bytes))
         .unwrap_or(0)
 }
 
-/// RAII memory reservation handle bound to a pool, query or operator [`MemoryTracker`].
+/// RAII reservation bound to one [`MemoryTracker`].
 ///
-/// Guarantees 100% deterministic ledger return on [`Self::release`] or [`Drop`], lock-free
-/// small-delta growth/shrink via `ThreadLocalSlab`, and zero-spike atomic ownership transfer
-/// via [`Self::transfer_to`] / [`Self::transfer_bytes_to`].
+/// [`Self::release`] and Drop return credit through the slab or directly.
+/// [`Self::transfer_to`] and [`Self::transfer_bytes_to`] leave shared ancestors untouched.
 #[derive(Debug)]
 pub struct MemoryReservation {
     tracker: Arc<MemoryTracker>,
@@ -1028,12 +1027,12 @@ impl MemoryReservation {
                 }
             }
 
-            // 3. Re-attempt immediately in case hooks/spill handles released synchronously.
+            // Re-attempt immediately in case hooks/spill handles released synchronously.
             if self.try_grow(delta).is_ok() {
                 return Ok(());
             }
 
-            // 4. Bounded wait on reclaim condition variable until another thread frees memory.
+            // Bounded wait on reclaim condition variable until another thread frees memory.
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
                 manager
