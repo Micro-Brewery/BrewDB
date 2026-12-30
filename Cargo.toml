@@ -56,6 +56,7 @@ brew-engine = { path = "crates/brew-engine" }
 brew-tap = { path = "crates/brew-tap", default-features = false }
 brew-pgwire = { path = "crates/brew-pgwire" }
 brew-server = { path = "crates/brew-server" }
+libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["v2", "no_thp"] }
 
 # Build / CI tooling (xtask)
 serde = { version = "1.0", features = ["derive"] }

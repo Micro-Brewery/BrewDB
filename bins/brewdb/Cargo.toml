@@ -16,3 +16,11 @@ path = "src/main.rs"
 
 [dependencies]
 brew-server.workspace = true
+libmimalloc-sys = { workspace = true, optional = true }
+
+[target.'cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+libc = { workspace = true, optional = true }
+
+[features]
+default = ["mimalloc"]
+mimalloc = ["dep:libmimalloc-sys", "dep:libc"]
