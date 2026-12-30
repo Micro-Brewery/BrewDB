@@ -677,10 +677,10 @@ fn per_query_budget_spill_reclaim_and_from_options() {
 }
 
 #[test]
-fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
+fn managed_resize_charges_deltas_but_a_second_block_needs_full_capacity() {
     let mm = test_manager(1024 * 1024, 1);
     let query = mm
-        .create_query_tracker(QueryId::new_v7(), Some(128))
+        .create_query_tracker(QueryId::new_v7(), Some(80))
         .unwrap();
     let owner = Allocator::new(query.clone()).for_operator();
     let arena = Arena::new(owner.clone(), 128).unwrap();
@@ -706,18 +706,19 @@ fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
         assert_eq!(block.as_slice(), &[7; 48]);
         assert_eq!(query.reserved_bytes(), 48);
     }
+    assert!(owner.allocate(Layout::new::<[u8; 80]>()).is_err());
     block.resize(80).unwrap();
     assert_eq!(block.as_slice().as_ptr() as usize % 4096, 0);
     assert_eq!(&block.as_slice()[48..], &[0; 32]);
     block.resize(16).unwrap();
     assert_eq!(block.as_slice(), &[7; 16]);
     assert_eq!(mm.root_tracker().reserved_bytes(), 16);
-    assert_eq!(mm.root_tracker().allocation_stats().peak_bytes, 128);
+    assert_eq!(mm.root_tracker().allocation_stats().peak_bytes, 80);
     drop(block);
     let stats = mm.root_tracker().allocation_stats();
     assert_eq!(stats, owner.tracker().allocation_stats());
-    assert_eq!(stats.allocated_bytes, 144);
-    assert_eq!(stats.freed_bytes, 144);
+    assert_eq!(stats.allocated_bytes, 80);
+    assert_eq!(stats.freed_bytes, 80);
     assert_eq!(stats.live_bytes, 0);
 }
 
@@ -1100,4 +1101,26 @@ fn pressure_observes_whole_config_versions_and_exact_thresholds() {
             ));
         }
     });
+}
+
+#[test]
+fn aligned_resize_crosses_mapping_boundary_and_zeroes_reexposed_bytes() {
+    let mm = test_manager(16 << 20, 1);
+    let owner = Allocator::new(mm.pool_tracker(MemoryPool::Background));
+    for align in [8, 4096, 8192] {
+        let mut block = owner
+            .allocate(Layout::from_size_align(1025, align).unwrap())
+            .unwrap();
+        for next in [4097, 262145, 1048576, 262144, 131071, 262144, 1, 1025] {
+            block.as_mut_slice().fill(0x5a);
+            let prefix = block.capacity().min(next);
+            block.resize(next).unwrap();
+            assert_eq!(block.as_slice().as_ptr() as usize % align, 0);
+            assert!(block.as_slice()[..prefix].iter().all(|&b| b == 0x5a));
+            assert!(block.as_slice()[prefix..].iter().all(|&b| b == 0));
+            assert_eq!(mm.root_tracker().reserved_bytes(), next);
+            assert_eq!(mm.root_tracker().allocation_stats().live_bytes, next);
+        }
+    }
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }

@@ -1,7 +1,7 @@
 //! Explicit managed memory. Only reservations admit work. Trackers observe
 //! successful backing allocations and ownership changes on the same tree.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc, realloc};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -149,19 +149,46 @@ impl Allocation {
         unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.capacity()) }
     }
 
-    /// Grow or shrink, preserving the common prefix and zeroing any new tail.
-    /// Both allocations must fit concurrently, even for a shrink. On error
-    /// the old address, capacity, contents and attribution remain valid.
+    /// Resize at the original alignment. Charge growth before calling the
+    /// host, and release shrinkage only on success. The host can briefly use
+    /// more RSS while moving storage. A null result preserves the old block.
     pub fn resize(&mut self, bytes: usize) -> Result<(), BrewError> {
-        if bytes == self.capacity() {
+        let old = self.capacity();
+        if bytes == old {
             return Ok(());
         }
-        let owner = Allocator::with_priority(self.tracker().clone(), self.priority());
-        let mut next = owner.allocate(checked_layout(bytes, self.align())?)?;
-        let keep = bytes.min(self.capacity());
-        next.as_mut_slice()[..keep].copy_from_slice(&self.as_slice()[..keep]);
-        *self = next;
+        let layout = checked_layout(bytes, self.align())?;
+        let growth = bytes.saturating_sub(old);
+        self.reservation.try_grow(growth)?;
+        let raw = self.reallocate(layout);
+        let Some(ptr) = NonNull::new(raw) else {
+            self.reservation.shrink(growth);
+            return Err(self
+                .tracker()
+                .attach_error_context(BrewError::memory_limit_exceeded("managed resize failed")));
+        };
+        self.ptr = ptr;
+        self.layout = layout;
+        if growth != 0 {
+            // SAFETY: realloc preserves the old prefix. Exclusive access and
+            // the validated larger layout cover the entire uninitialized tail.
+            unsafe { ptr.as_ptr().add(old).write_bytes(0, growth) };
+            self.tracker().record_allocation(growth);
+        } else {
+            self.tracker().record_free(old - bytes);
+            self.reservation.shrink(old - bytes);
+        }
         Ok(())
+    }
+
+    fn reallocate(&mut self, layout: Layout) -> *mut u8 {
+        #[cfg(test)]
+        if FAIL_NEXT.replace(false) {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: the unique block still has its original layout. The new
+        // size is nonzero and validated with exactly the same alignment.
+        unsafe { realloc(self.ptr.as_ptr(), self.layout, layout.size()) }
     }
 
     /// Move the charge without reallocating or touching common ancestors.
@@ -288,6 +315,9 @@ mod tests {
             FAIL_NEXT.set(true);
             assert!(bytes.resize(size).is_err());
             assert_eq!(bytes.as_slice().as_ptr(), ptr);
+            assert_eq!(bytes.capacity(), layout.size());
+            assert_eq!(bytes.align(), layout.align());
+            assert!(Arc::ptr_eq(bytes.tracker(), allocator.tracker()));
             assert_eq!(bytes.as_slice(), &[42; 16]);
             assert_eq!(mm.root_tracker().reserved_bytes(), 16);
             assert_eq!(mm.root_tracker().allocation_stats(), before);
