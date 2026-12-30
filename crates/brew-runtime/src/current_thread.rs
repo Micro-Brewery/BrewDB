@@ -109,13 +109,17 @@ mod tests {
     fn only_enabled_events_read_once() {
         let mut options = ConfigOptions::new();
         LogConfig::register(&mut options).unwrap();
+        options.set("log.filter", "quiet=off").unwrap();
         let logger =
             RuntimeLogger::start(&options, &mut MetricsRegistry::new(), std::io::sink()).unwrap();
         let start = READS.get();
         CurrentThread::scope(ThreadStatus::default(), || {
-            debug!("disabled");
-            info!(target:"quiet::read","also disabled");
-            assert_eq!(READS.get(), start);
+            // Exercise both initial and cached rejections at each site.
+            for _ in 0..2 {
+                debug!("disabled");
+                info!(target: "quiet::read", "also disabled");
+                assert_eq!(READS.get(), start);
+            }
             info!("first");
             info!("second");
             assert_eq!(READS.get(), start + 2);
