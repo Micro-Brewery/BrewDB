@@ -182,10 +182,10 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 
 | 状态集合 | 关键字段与 Action | 语义与约束 |
 | --- | --- | --- |
-| **表条目（Table Entry）** | `table_id`、名称、Schema Blob Ref、PK 与 `on_conflict` 配置、相对数据路径 `tables/<slug>-<uuidv7>/data`、当前快照 ID、`seq` 高水位、`PartitionSpec`、`SortOrderSpec`、`TtlSpec`、全局字典清单（`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentSnapshot`/`DropTable`/`AdvanceSeq`） | 每项变更均带守卫；`AdvanceSeq` 只增不减 |
+| **表条目（Table Entry）** | `table_id`、名称、Schema Blob Ref、PK 与 `on_conflict` 配置、相对数据路径 `tables/<slug>-<uuidv7>/data`、当前快照 ID、`seq` 高水位、`PartitionSpec`、`SortOrderSpec`、`TtlSpec`、全局字典清单（`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentSnapshot`/`DropTable`/`AdvanceSeq`） | 每项变更均带守卫；`AdvanceSeq` 只增不减；表级 `SetConfig` 直接复用 `brew-common::config` 的 `ConfigField`/`ConfigExtension`（仅接受 `table_overridable == true` 字段并持久化稀疏 `TableConfigOverrides`） |
 | **存活数据文件（Live Files）** | 按 `(snapshot, path)` 索引的 `FileEntry`：表内紧凑序号 `FileSeq`、表内相对路径、行数、字节数、`min_seq`/`max_seq`、`partition` 标签、`sort_order_id`、`schema_id`、摘要、可选写入 **ETag**（读时默认携带 `If-Match` 校验完整性）、写者直接录自 Vortex Footer 的统计（`FileEntry.stats`）及 `sketch_pending` 标志（`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`） | 统计随条目共存亡，读者不回写；维护 `FileSeq ↔ 相对路径` 映射供主键 LSM 定位 |
 | **文件组（File Groups）** | 受保护快照及其各自的 delete fence（`SetGroup`/`RemoveGroups`） | 供键更新/Upsert 隔离，由 Bake 归并 |
-| **Deletion Vectors** | 路径（对象路径或 `inline:<uuid>`）、类型（Key 或 Position）、位置删除目标文件、`seq`、`reinsert_seq`、行数与字节数（`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`） | `AddInlineDeleteFiles` 专用于 `<= 4 KiB` 内联向量；按覆盖率安全清理 |
+| **Deletion Vectors** | 路径（对象路径或 `inline:<uuid>`）、类型（Key 或 Position）、位置删除目标文件、`seq`、`reinsert_seq`、行数与字节数（`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`） | `AddInlineDeleteFiles` 专用于 `<= 4 KiB` 内联向量；有效行要求 `row_seq > 0`，多 DV 先按 `seq_high_water` 裁剪取最大有效 `del_seq`，`DeleteKind::Key`/`Position` 统一隐藏 `row_seq <= del_seq`（对齐 `query-engine.md`）；按覆盖率安全清理 |
 | **表级统计（Table Stats）** | 聚合列 Min/Max/Null 计数（`<= 8 KiB` 内联 `ObjRef.inline`，超限存 Blob）、NDV HLL Sketch Blob Ref、存活行数与 `exact` 精确标志（`SetTableStats`/`ClearTableStats`）+ `unsketched` 文件集合（`MarkUnsketched`） | Schema 破坏兼容时在同一记录中清空 |
 | **全表主键 LSM-SST（`primary_key_lsm_v1`）** | 托管于 Head Log 与增量 Checkpoint 的 L0/L1+ `SortedRun` 清单及各不可变 SST 元信息（`file_id`、路径 `index/pk/<file_id>.sst`、`lsm_level`、`min_key`/`max_key`、`entry_count`、字节数、`max_seq`），经 `AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst` 原子演进 | **保留自研 4 KiB 对齐主键 LSM-SST**（不替换为轻量主键集合或 `_lookup_index`）；离开存活集的旧 SST 自动进入 `retired` 由三段式 GC 满 `T` 回收 |
 | **可选辅助索引段** | `index/sec/<index_id>/<file_id>.idx` 及其覆盖 `FileSeq` 集合（如 64-bit `3-gram` 签名段，声明为带回退路径的加速能力，经 `AddSecIndexSegment`/`RemoveSecIndexSegment` 托管） | 缺失或不支持时透明回退全文件扫描 |
@@ -222,6 +222,10 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
    - **覆盖历史已裁剪边界（Pruned Floor）**：后续 Bake/合并的 Cutoff 起点不得低于此前已从内存索引裁剪出的最新删除 `seq`，防止重开后旧删除向量反杀已重新 Upsert 的新键；
    - **覆盖冷层文件**：所有可能包含被隐藏旧行的冷层文件均已应用该 Cutoff 以下的删除；
    - **受未决 `Prepare` 封顶（Cutoff Cap）**：只要该表存在未决跨表 2PC `Prepare`，所有维护清理的 Cutoff 必须严格低于该 `Prepare` 中动作的最小 `seq`。
+5. **多 DV 快照裁剪与统一行可见性语义（`brew-cellar` 归属）**：
+   - 有效数据行序号严格要求 `row_seq > 0`（`SequenceNumber::is_valid_row_seq()`），空表快照 `seq_high_water == 0` 下零值或负数哨兵恒不可见；
+   - 多 Deletion Vector 叠加时，必须先按当前快照 `0 < del_seq <= seq_high_water` 裁剪出本快照内有效的最大 `del_seq`，严禁让快照外的更新墓碑（`del_seq > seq_high_water`）掩盖快照内更早的删除而导致已删行复活；
+   - `DeleteKind::Key` 与 `DeleteKind::Position` 在相等边界 `row_seq == del_seq` 处语义统一与 [query-engine.md](query-engine.md) 第 4.3 节一致：均隐藏所有 `row_seq <= effective_del_seq` 的失效行（后续 Upsert 重插获得严格更高的 `row_seq > effective_del_seq` 而保持可见）。
 
 ## 5. 自研全表主键 LSM-SST（`primary_key_lsm_v1`）、Schema/Partition/Sort 演进与显式时间列 TTL
 
@@ -337,7 +341,7 @@ Cellar 的 Compaction 统一基于 `brew-pipeline`（Layer 0）的 Morsel 并行
 
 ### 8.1 协议常量与可配置参数表
 
-协议底层常量（`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB` / `16 KiB` 溢出、`newest_payload <= 4 MiB`、批索引上限 `1,024`、Checkpoint 间隔 `8` 批 / 反压 `32` 批、Log 保留 `10 min`、`T = 1 h`、`S = 1 s`、`G = 10 s`、Evidence Horizon `1 h`、Lease `30 s`、`MAX_PACKS = 16`、`INLINE_DELETES_MAX_BYTES = 4 KiB`、`INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`、`DELETION_VECTOR_RECLAIM_TRIGGER = 64`）为固定协议不变量，详见 [metastore-txn.md](metastore-txn.md) 第 4.2 节。下表汇总 `brew-vortex` 与 Cellar 维护层核心可调参数：
+协议底层常量（`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB` / `16 KiB` 溢出、`newest_payload <= 4 MiB`、批索引上限 `1,024`、Checkpoint 间隔 `8` 批 / 反压 `32` 批、Log 保留 `10 min`、`T = 1 h`、`S = 1 s`、`G = 10 s`、Evidence Horizon `1 h`、Lease `30 s`、`MAX_PACKS = 16`、`INLINE_DELETES_MAX_BYTES = 4 KiB`、`INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`、`DELETION_VECTOR_RECLAIM_TRIGGER = 64`）为固定协议不变量，详见 [metastore-txn.md](metastore-txn.md) 第 4.2 节。下表汇总 `brew-vortex` 与 Cellar 维护层核心可调参数（其中标为表级的字段在 `brew-common::config` 中声明 `table_overridable = true`，供表级 `SetConfig` Action 以稀疏 `TableConfigOverrides` 直接复用并拒绝非表级字段）：
 
 | 序号 | 参数名 | 默认值 | 生效级别 | 作用与调优边界 |
 | --- | --- | --- | --- | --- |

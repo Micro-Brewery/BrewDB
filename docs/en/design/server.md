@@ -131,7 +131,7 @@ Six shutdown hard invariants:
 2. **In-flight drain vs. cancel boundary:** Within the grace period, active queries finish naturally while new statements on existing connections are rejected; once the grace period expires, all queries and explicit transactions not yet in `Committing` receive `CancelToken` and roll back.
 3. **Uninterruptible commits & no false rollback reporting:** Transactions already in `TxnState::Committing` (running Head CAS or 2PC `Decide`/`Resolve`) are immune to normal cancellation and must complete resolution and durability (bounded by `shutdown_commit_wait_ms`). If remote storage errors leave `CommitOutcomeUnknown`, log and report it explicitly—**never misreport it as rolled back**.
 4. **Polite lease handoff & multipart self-abort:** After accepted writes commit, withdraw any outgoing `-request.json`, honor pending handoff requests or release held write-unit leases cleanly, and wait up to **10 s** per [cellar.md](cellar.md) Section 6.2 so cancelled multipart uploads finish self-aborting cleanly.
-5. **Zero budget and temp-file residue:** Flush bounded audit and diagnostic tail batches, then assert all `QueryBudget`, `MemoryReservation`, and `RawBufferPin` counters equal zero and `SpillManager` private temporary directories contain zero leftover files.
+5. **Zero budget and temp-file residue:** Flush bounded audit and diagnostic tail batches, then assert all `QueryBudget`, `MemoryReservation`, and `BufferPin`/`CachedBlockPin` counters equal zero and `SpillManager` private temporary directories contain zero leftover files.
 
 ### 2.3 `Session` State Model, Concurrency Admission, and End-to-End Cancellation
 
@@ -160,7 +160,7 @@ Key execution and resource governance contracts:
 3. **End-to-end `< 100 ms` cancellation propagation:** Five triggers activate a query's `CancelToken`—(i) BrewTap same-connection or cross-connection `Cancel(query_id)`, (ii) PG Wire `CancelRequest(pid, secret_key)`, (iii) client TCP disconnect (EOF/RST), (iv) total request deadline `query_timeout_ms` (covering admission, execution, and data transfer), and (v) shutdown grace expiry. Setting `CancelToken` (`Relaxed` reads at every Chunk/Morsel/wakeup safe point) immediately:
    - Wakes all `PipelineTask`s parked in `WaitCause::{SlowIo, ExternalInput, OutputBackpressure}` so they converge directly to `Done`;
    - Calls `IoManager::cancel_io(token)` for abortable in-flight I/O;
-   - Once `inflight_io == 0`, deterministically releases via RAII every `WorkerLease`, `RawBufferPin`, `MemoryReservation`, `SpillManager` temp file, and Cellar `commit` Pin (target end-to-end release latency **`< 100 ms`**).
+   - Once `inflight_io == 0`, deterministically releases via RAII every `WorkerLease`, `BufferPin`/`CachedBlockPin`, `MemoryReservation`, `SpillManager` temp file, and Cellar `commit` Pin (target end-to-end release latency **`< 100 ms`**).
 4. **Cross-connection cancel authorization & terminal decoupling:** `CancelRegistry` maps each active `QueryId` to `(owner_user_id, CancelToken)`. Cross-connection cancels pass through `Authorizer` (ordinary users may cancel only their own `UserId`; `CANCEL_ANY` / administrators may cancel any query). **Cancel acceptance confirms signal delivery only and is strictly decoupled from the original request's terminal outcome**, which still resolves on its own stream as `Cancelled`, `Completed`, `Committed`, or `Error`.
 
 ### 2.4 External Transaction and Consistency Contracts
@@ -256,7 +256,7 @@ When a client sends `Cancel` mid-upload (`Ingesting`), or the server emits `Stop
    - When `brew-exec`'s output Sink attempts to push the next `Chunk` into a full channel, it returns `WaitToken(WaitCause::OutputBackpressure)`, causing `brew-pipeline` to park the `PipelineTask` via the lossless-wakeup state machine and immediately release its `WorkerLease` (**zero compute thread stalling, zero unbounded result-set buffering OOM**).
    - Once the client drains TCP and frees channel slots, `brew-server` invokes `TaskWaker` to resume the Pipeline; if the stall exceeds `query_timeout_ms`, `CancelToken` terminates the query and reclaims all memory and pins.
 2. **Ownership-decoupled columnar batch encoding (`brew_vec_v1` and `arrow_ipc_v1`):**
-   - Wire codecs reside in `brew-tap`, reading `brew-vector::Chunk` through read-only views (never leaking internal `RawBufferPin`s, memory addresses, or arena lifetimes onto the wire) and supporting two negotiated payload encodings:
+   - Wire codecs reside in `brew-tap`, transmitting logical result headers once via `brew-common::Schema` (no table `ColumnId`; natively permitting duplicate self-join/projection names and derived expressions) followed by read-only streaming views over schema-free hot-path `brew-vector::Chunk`s (validated at codec boundaries via `validate_against(&brew_common::Schema)`, never leaking internal `BufferPin`s, memory addresses, or arena lifetimes onto the wire) under two negotiated payload encodings:
      - **`brew_vec_v1` (default compact native wire format):** Serializes row count, compact `Validity` (`AllValid`/`AllInvalid` sentinels take 1 byte with zero bitmap expansion), and core columnar forms (`Flat`, `Constant`, `Rle`, `BitPacked`, `Dictionary`, compact `StringView` offsets+bytes, nested `List`/`Struct`; `Gathered`/`Fsst` transmitted or normalized per negotiated capabilities), optionally wrapped with frame-level LZ4/Zstd compression to minimize bandwidth and client decode cost.
      - **`arrow_ipc_v1` (ecosystem interop mode):** Negotiable by Python/Java/Go clients to receive/send standard Arrow IPC `RecordBatch` payloads (converted streaming one `Chunk` at a time via `brew-formats::arrow` with zero full-table accumulation).
    - The `brewtap` CLI and external Rust collectors depend solely on `brew-tap` (with `client` feature), supporting connection pooling, streaming `IngestWriter`, `Ctrl-C` cross-connection cancellation, and tree-formatted `EXPLAIN ANALYZE` output.
@@ -305,19 +305,25 @@ When a client sends `Cancel` mid-upload (`Ingesting`), or the server emits `Stop
 | `Syntax` | `42601` | `1001` (`SYNTAX_ERROR`) | `false` | Lexer/parser source `Span` |
 | `Binding` | `42P01` / `42703` / `42702` | `1002` (`BINDING_ERROR`) | `false` | Distinguishes missing object, missing column, and 2-part ambiguity |
 | `Type` | `42804` / `22P02` | `1003` (`TYPE_ERROR`) | `false` | Type mismatch or invalid cast/literal |
+| `Unsupported` | `0A000` (`feature_not_supported`) | `1004` (`UNSUPPORTED`) | `false` | Unknown `format`/`features`, PG `COPY` wire stream, streaming input + `RETURNING`, etc. |
+| `InvalidInput` | `22023` (`invalid_parameter_value`) | `1005` (`INVALID_INPUT`) | `false` | Invalid configuration key/value, out-of-range parameter, or API argument error |
+| `NotFound` | `42704` (`undefined_object`) | `1006` (`NOT_FOUND`) | `false` | Target resource, config key, or catalog entry absent (SQL table lookup may override `42P01`) |
+| `AlreadyExists` | `42P07` (`duplicate_table`) | `1007` (`ALREADY_EXISTS`) | `false` | Target object or catalog entry already exists |
 | `ConstraintViolation` | `23505` / `23502` / `23514` | `2001` (`CONSTRAINT_VIOLATION`) | `false` | PK uniqueness, NOT NULL, Check, or `SingleJoin` multi-row error |
 | `WriteConflict` | `40001` (`serialization_failure`) | `2002` (`WRITE_CONFLICT`) | `true` | I12 read-dependent-write conflict or table definition version mismatch |
-| `Fenced` | `40001` / `57P01` | `2003` (`WRITER_FENCED`) | `true` | Stale write-unit lease generation; node is no longer table writer |
+| `Fenced` | `40001` / `57P01` | `2003` (`FENCED`) | `true` | Stale write/maintenance-unit lease generation; node fenced (unified `ErrorKind::Fenced`) |
 | `CommitOutcomeUnknown` | `40000` (uncertain transaction outcome class) | `2004` (`COMMIT_OUTCOME_UNKNOWN`) | **`false`** | **Mandatory `DETAIL`: `txn_id=<uuidv7> attempt_id=<uuidv7> tables=<ids>`; never report rolled back** |
 | `QueryExpired` | `40001` / `57014` | `3001` (`QUERY_EXPIRED`) | `true` | Query outlived Cellar retention window `T = 1 h`; re-run on fresh snapshot |
-| `DataFileMissing` / `DataFileUnreadable` | `58P01` / `58030` | `3002` (`STORAGE_IO_ERROR`) | `false` | Missing/unreadable committed object (Invariant I4; never empty result) |
+| `DataFileMissing` | `58P01` (`undefined_file`) | `3002` (`DATA_FILE_MISSING`) | `false` | Missing committed object (Invariant I4; never empty result) |
+| `DataFileUnreadable` | `58030` (`io_error`) | `3003` (`DATA_FILE_UNREADABLE`) | `false` | Unreadable committed object or ETag validation failure |
+| `IoError` | `58030` (`io_error`) | `3004` (`STORAGE_IO_ERROR`) | `false` | Underlying local filesystem or object-store I/O error (preserves `io::ErrorKind` and source chain) |
 | `ResourceExhausted` | `53200` (`out_of_memory`) / `53100` | `4001` (`RESOURCE_EXHAUSTED`) | `false` | Exceeded 92% memory hard limit, `max_query_pin_bytes`, connection cap, or Spill space |
+| `Cancelled` | `57014` (`query_canceled`) | `4002` (`CANCELLED`) | `false` | Explicit cancel or client disconnect |
+| `Timeout` | `57014` (`query_canceled`) | `4003` (`TIMEOUT`) | `false` | Total request deadline or Head confirm timeout `G = 10 s` |
 | `Authentication` | `28P01` / `28000` | `5001` (`AUTH_FAILED`) | `false` | Invalid credentials or violation of non-loopback/Token TLS policy |
 | `PermissionDenied` | `42501` | `5002` (`PERMISSION_DENIED`) | `false` | Unauthorized access or attempt to mutate read-only `system` DB |
-| `Cancelled` / `Timeout` | `57014` (`query_canceled`) | `4002` / `4003` | `false` | Explicit cancel, disconnect, request timeout, or Head confirm timeout `G = 10 s` |
-| `Corruption` | `XX001` (`data_corrupted`) | `6001` (`DATA_CORRUPTION`) | `false` | Fail-Closed integrity failure (BLAKE3/CRC32C/Pack corruption) |
-| `Unsupported` | `0A000` (`feature_not_supported`) | `1004` (`UNSUPPORTED`) | `false` | Unknown `format`/`features`, PG `COPY` wire stream, streaming input + `RETURNING`, etc. |
 | `Internal` | `XX000` | `6000` (`INTERNAL_ERROR`) | `false` | Unexpected internal invariant failure |
+| `Corruption` | `XX001` (`data_corrupted`) | `6001` (`DATA_CORRUPTION`) | `false` | Fail-Closed integrity failure (BLAKE3/CRC32C/Pack corruption) |
 
 ### 4.4 Minimal Compatibility Catalog Views and Phase 1 Non-Goals
 
@@ -495,50 +501,60 @@ Process runtime logs support `json` (production default) and `text` (local devel
 | `GET /readyz` | Returns `200 OK` only after all 8 startup steps succeed, `catalog/` is healthy, shutdown drain has not started, and enabled protocol listeners are live; returns `503 Service Unavailable` with JSON reason otherwise (carries `diagnostic_history_degraded` warning flag without blocking readiness) | Atomic `Engine` `ReadinessState` |
 | `GET /metrics` | Prometheus Text Exposition Format (`text/plain; version=0.0.4`) | Shares the exact same `MetricsRegistry` as `system.metrics` (QPS/latencies, sessions, 3-tier memory watermarks & spill, S3-FIFO hit rate, I/O read amplification, Cellar Head CAS/Lease/GC/2PC, diagnostic drop counts) |
 
-## 7. Tiered Configuration System (Startup-Frozen / Dynamic System / Session)
+## 7. Modular Dotted Configuration System (`brew-common::config`)
 
-### 7.1 Three-Tier Configuration Model and Validation Rules
+### 7.1 Six-Level Source Precedence, Mutability Scopes, and `SHOW`/`RESET` Semantics
 
-Configuration resolves in four override precedence layers—`built-in safe defaults < TOML config file < BREWDB_* env vars < CLI flags`—and splits into three strict runtime scopes:
+All configuration runs on `brew-common::config`'s modular dotted framework (`<prefix>.<field>`, e.g., `server.location`, `runtime.memory_soft_limit_ratio`, `vector.chunk_size`, `cellar.compaction_interval_ms`, `session.view_lag_ms`), resolving across restarts and runtime strictly in **six source precedence levels (low → high)**:
 
-| Scope | Mutation Path | Effective Scope & Durability | Representative Settings |
+`Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (catalog/ ALTER SYSTEM) < Cli < Session`
+
+- **Dotted environment mapping:** `BREWDB_<PREFIX>__<FIELD>` (double underscore separates namespace prefix and field, mapping to lowercase `<prefix>.<field>`); CLI flags outrank persisted `DynamicSystem` overrides so operators can apply emergency boot-time overrides cleanly.
+- **Four-layer runtime snapshots:** (i) `Static` (startup-frozen); (ii) `Arc<ConfigOptions>` (dynamic system config atomically replaced via `clone -> batch apply -> Extension::validate() + CrossValidator -> atomic publish`); (iii) `SessionConfigOverrides` (sparse session overrides validating scope and `ceiling_key` on write); (iv) `QueryConfig` (immutable per-query `Arc<ConfigOptions>` providing O(1) lock-free `extension::<T>()` on hot paths).
+- **`SHOW` / `RESET` / `ALTER SYSTEM RESET` semantics:**
+  - `SHOW <prefix>.<field>` / `SHOW ALL` enumerates registered entries with redaction (`sensitive = true` secrets/credentials always masked, sharing a single source with `system.settings` and `pg_catalog.pg_settings`);
+  - `RESET <prefix>.<field>` / `RESET ALL` removes matching overrides from `SessionConfigOverrides`, falling back immediately to the active system baseline (`Cli` / `DynamicSystem` / `Env` / `ConfigFile` / `Default`);
+  - `ALTER SYSTEM RESET <prefix>.<field>` (requires `PrivilegeAction::ManageConfig`) removes the persisted `DynamicSystem` entry from `catalog/` Head Log, atomically reverting to the boot baseline (`Cli` / `Env` / `ConfigFile` / `Default`).
+
+| Mutability Scope (`ConfigMutability`) | Mutation Path | Effective Scope & Durability | Representative Dotted Keys |
 | --- | --- | --- | --- |
-| **Startup-Frozen (`startup_frozen`)** | Config file / env / CLI at boot only; runtime changes error immediately | Immutable for the entire Engine lifetime | Listen addresses & ports, `location`, `worker_threads`, `memory_limit_ratio`, `vector_chunk_size`, `io_direct_enabled`, `authz_mode` |
-| **Dynamic System (`dynamic_system`)** | Administrator via `ALTER SYSTEM SET <k> = <v>`, atomically committed to `catalog/` Head Log | Persists across restarts; takes effect immediately for new queries and background tasks (replicated via `catalog/` Head) | `memory_soft/spill/hard_limit_ratio`, `slow_query_threshold_ms`, `max_concurrent_queries`, `compaction_interval_ms`, `diag_history_retention_hours` |
-| **Session (`session`)** | Any session via `SET [SESSION] <k> = <v>` or protocol startup params | Scoped to current `Session` only; non-persistent; cannot exceed system hard caps | `search_path`, `view_lag_ms` (`S`), `query_timeout_ms`, `query_memory_limit_bytes` (capped by system max), `profile_mode` |
+| **Startup-Frozen (`StartupFrozen`)** | Boot-time Default/TOML/Env/CLI only; `ALTER SYSTEM` and `SET` both rejected | Immutable for the entire Engine lifetime | `server.location`, `server.brewtap_listen_addr`, `runtime.worker_threads`, `runtime.memory_limit_ratio`, `vector.chunk_size`, `runtime.io_direct_enabled`, `server.authz_mode` |
+| **Dynamic System (`DynamicSystem`)** | Administrator via `ALTER SYSTEM SET / RESET`, atomically committed to `catalog/` Head Log | Persists across restarts; applies immediately to new queries and background tasks (replicated via `catalog/` Head) | `runtime.memory_soft_limit_ratio`, `runtime.memory_spill_limit_ratio`, `runtime.memory_hard_limit_ratio`, `server.slow_query_threshold_ms`, `server.max_concurrent_queries`, `cellar.compaction_interval_ms` |
+| **Session-Only (`SessionOnly`)** | Any session via `SET` / `RESET` or protocol startup params | Scoped to current `Session` only; non-persistent | `session.search_path`, `session.profile_mode`, `runtime.io_trace_enabled` |
+| **Dynamic Default + Session Override (`DynamicSystemWithSessionOverride`)** | System default mutated via `ALTER SYSTEM`; session overrides via `SET` bounded by `ceiling_key` | System default persists; session override is non-persistent | `session.view_lag_ms` (`S < T`), `session.query_timeout_ms` (capped by `server.max_query_timeout_ms`), `session.query_memory_limit_bytes` (capped by `server.max_query_memory_limit_bytes`) |
 
-Mandatory validation rules (enforced at boot, `ALTER SYSTEM`, and `SET`):
-- Memory watermarks must satisfy `0.50 <= memory_soft_limit_ratio < memory_spill_limit_ratio < memory_hard_limit_ratio <= 0.95` (protecting at least 5%–8% `ReservedHeadroom`);
-- `vector_chunk_size` must be a multiple of `1024` within `1024..=65536`;
-- Any non-loopback listener with `require_tls_non_loopback == true` must supply a valid, parseable TLS certificate and private key or refuse startup;
-- Session `query_memory_limit_bytes` and `query_timeout_ms` cannot exceed system-wide `max_query_memory_limit_bytes` / `max_query_timeout_ms`.
+Mandatory validation rules (enforced atomically at boot, `ALTER SYSTEM`, and `SET`, covering cross-field invariants V1–V8):
+- Memory watermarks must satisfy `0.50 <= runtime.memory_soft_limit_ratio < runtime.memory_spill_limit_ratio < runtime.memory_hard_limit_ratio <= 0.95` (V1, protecting at least 5%–8% `ReservedHeadroom`);
+- `vector.chunk_size` must be a multiple of `1024` within `1024..=65536` and align with `cellar.vortex_part_rows` / `cellar.vortex_row_group_rows` (V3);
+- Any non-loopback listener with `server.require_tls_non_loopback == true` must supply a valid, parseable TLS certificate and private key with zero port conflicts (V4);
+- Session `session.query_memory_limit_bytes` and `session.query_timeout_ms` cannot exceed `server.max_query_memory_limit_bytes` / `server.max_query_timeout_ms` (V5), and `session.view_lag_ms < T` (V2).
 
-### 7.2 Core Server-Layer Configuration Reference
+### 7.2 Core Server-Layer Dotted Configuration Reference
 
-(Kernel parameters for `brew-runtime`, `brew-vector`, `brew-cellar`, and `brew-exec` reside in their respective subsystem design documents; the table below covers `brew-engine` and `brew-server` settings):
+(Kernel `runtime.*`, `vector.*`, `cellar.*`, and `exec.*` parameters reside in their respective subsystem design documents; the table below summarizes `server.*` and `session.*` keys):
 
-| # | Parameter | Default | Scope | Purpose & Safety Bound |
+| # | Dotted Key (`<prefix>.<field>`) | Default | Scope | Purpose & Safety Bound |
 | --- | --- | --- | --- | --- |
-| 1 | `location` | Required (e.g., `file://...` / `s3://...`) | Startup-frozen | Root URI for unified object-native Cellar data and metadata |
-| 2 | `node_id` | Auto-generated UUIDv7 (overrideable) | Startup-frozen | Stable node identity written to leases, diagnostics, system views, and audit logs |
-| 3 | `brewtap_listen_addr` | `127.0.0.1:5433` (or UDS path) | Startup-frozen | BrewTap V1 listener address (empty disables listener) |
-| 4 | `pgwire_listen_addr` | `127.0.0.1:5432` | Startup-frozen | PG Wire v3 listener address (empty disables listener) |
-| 5 | `ops_http_listen_addr` | `127.0.0.1:9100` | Startup-frozen | Read-only Ops HTTP (`/healthz`/`/readyz`/`/metrics`) listener address |
-| 6 | `server_io_threads` | `min(4, max(2, cores / 4))` | Startup-frozen | Worker thread count of `brew-server`'s isolated lightweight Tokio pool |
-| 7 | `require_tls_non_loopback` | `true` | Startup-frozen | Enforces TLS 1.3 for non-loopback access and API Token authentication |
-| 8 | `authz_mode` | `two_tier` (or `rbac_b`) | Startup-frozen | Authorization engine mode: Phase 1 fixed two-tier policy or target RBAC Plan B |
-| 9 | `max_sessions` | `1024` | Dynamic system | Maximum concurrent authenticated sessions (separate `128` cap for unauthenticated sockets) |
-| 10 | `max_concurrent_queries` | `max(16, worker_threads * 2)` | Dynamic system | Global concurrent query admission cap |
-| 11 | `brewtap_max_frame_bytes` | `16777216` (`16 MiB`) | Startup-frozen | Hard maximum payload size per BrewTap V1 frame |
-| 12 | `brewtap_outbound_max_bytes` | `33554432` (`32 MiB`) | Dynamic system | Bounded outbound channel byte cap per connection (counted in managed memory, driving TCP backpressure) |
-| 13 | `brewtap_drain_max_bytes` / `timeout_ms` | `8 MiB` / `2000 ms` | Dynamic system | Byte and time caps for draining mid-upload input to cleanly reuse a session |
-| 14 | `default_view_lag_ms` (`S`) | `1000` ms (`0` = linearizable) | Dynamic / Session | Replica read view lag bound `S` (writes enforce `S = 0` internally) |
-| 15 | `default_query_timeout_ms` | `300000` ms (`5 min`) | Dynamic / Session | End-to-end request deadline covering admission, execution, and transfer |
-| 16 | `shutdown_grace_period_ms` | `30000` ms (`30 s`) | Dynamic system | Grace period to drain in-flight requests during graceful shutdown |
-| 17 | `slow_query_threshold_ms` | `1000` ms | Dynamic system | Slow-query structured log threshold and diagnostic buffer priority line |
-| 18 | `diag_log_buffer_max_bytes` | `33554432` (`32 MiB`) | Startup-frozen | Bounded memory cap of `System Log Writer`'s async diagnostic ring buffer |
-| 19 | `diag_history_retention_hours` / `profile_hours` | `168` h / `72` h | Dynamic system | Retention windows for `system.query_history` and `system.query_profiles` |
-| 20 | `audit_log_path` | Configured independently | Startup-frozen | Dedicated JSONL security audit sink path (never shared with droppable diagnostic buffer) |
+| 1 | `server.location` | Required (e.g., `file://...` / `s3://...`) | `StartupFrozen` | Root URI for unified object-native Cellar data and metadata |
+| 2 | `server.node_id` | Auto-generated UUIDv7 (overrideable) | `StartupFrozen` | Stable node identity written to leases, diagnostics, system views, and audit logs |
+| 3 | `server.brewtap_listen_addr` | `127.0.0.1:5433` (or UDS path) | `StartupFrozen` | BrewTap V1 listener address (empty disables listener) |
+| 4 | `server.pgwire_listen_addr` | `127.0.0.1:5432` | `StartupFrozen` | PG Wire v3 listener address (empty disables listener) |
+| 5 | `server.ops_http_listen_addr` | `127.0.0.1:9100` | `StartupFrozen` | Read-only Ops HTTP (`/healthz`/`/readyz`/`/metrics`) listener address |
+| 6 | `server.io_threads` | `min(4, max(2, cores / 4))` | `StartupFrozen` | Worker thread count of `brew-server`'s isolated lightweight Tokio pool |
+| 7 | `server.require_tls_non_loopback` | `true` | `StartupFrozen` | Enforces TLS 1.3 for non-loopback access and API Token authentication |
+| 8 | `server.authz_mode` | `two_tier` (or `rbac_b`) | `StartupFrozen` | Authorization engine mode: Phase 1 fixed two-tier policy or target RBAC Plan B |
+| 9 | `server.max_sessions` | `1024` | `DynamicSystem` | Maximum concurrent authenticated sessions (separate `128` cap for unauthenticated sockets) |
+| 10 | `server.max_concurrent_queries` | `max(16, worker_threads * 2)` | `DynamicSystem` | Global concurrent query admission cap |
+| 11 | `server.brewtap_max_frame_bytes` | `16777216` (`16 MiB`) | `StartupFrozen` | Hard maximum payload size per BrewTap V1 frame |
+| 12 | `server.brewtap_outbound_max_bytes` | `33554432` (`32 MiB`) | `DynamicSystem` | Bounded outbound channel byte cap per connection (counted in managed memory, driving TCP backpressure) |
+| 13 | `server.brewtap_drain_max_bytes` / `server.brewtap_drain_timeout_ms` | `8 MiB` / `2000 ms` | `DynamicSystem` | Byte and time caps for draining mid-upload input to cleanly reuse a session |
+| 14 | `session.view_lag_ms` (`S`) | `1000` ms (`0` = linearizable) | `DynamicSystemWithSessionOverride` | Replica read view lag bound `S` (writes enforce `S = 0` internally; requires `S < T`) |
+| 15 | `session.query_timeout_ms` | `300000` ms (`5 min`) | `DynamicSystemWithSessionOverride` | End-to-end request deadline (capped by `server.max_query_timeout_ms`; `0` = system cap) |
+| 16 | `server.shutdown_grace_period_ms` | `30000` ms (`30 s`) | `DynamicSystem` | Grace period to drain in-flight requests during graceful shutdown |
+| 17 | `server.slow_query_threshold_ms` | `1000` ms | `DynamicSystem` | Slow-query structured log threshold and diagnostic buffer priority line |
+| 18 | `server.diag_log_buffer_max_bytes` | `33554432` (`32 MiB`) | `StartupFrozen` | Bounded memory cap of `System Log Writer`'s async diagnostic ring buffer |
+| 19 | `server.diag_history_retention_hours` / `server.diag_profile_retention_hours` | `168` h / `72` h | `DynamicSystem` | Retention windows for `system.query_history` and `system.query_profiles` |
+| 20 | `server.audit_log_path` | Configured independently | `StartupFrozen` | Dedicated JSONL security audit sink path (never shared with droppable diagnostic buffer) |
 
 ## 8. Acceptance Test Matrix and Fault Injection Checklist
 
@@ -546,7 +562,7 @@ All server-layer capabilities must pass the following 6 automated end-to-end acc
 
 | # | Acceptance Suite | Test Construction & Fault Injection | Pass Criteria |
 | --- | --- | --- | --- |
-| **1** | **BrewTap V1 round-trip, single in-flight, backpressure, & `< 100 ms` cancel release** | (i) Exercise `ClientHello`/TLS/UDS/SCRAM/Token, `Query`/`Prepare`/`Execute`, `brew_vec_v1` and `arrow_ipc_v1` round-trips, plus pre-execution rejection of multi-statement and streaming input + `RETURNING`; (ii) send a second `Query` on the same connection while one is in flight; (iii) pause reading on a throttled slow client over a 10 GiB result set while monitoring outbound channel and `QueryBudget`; (iv) issue cross-connection `Cancel(query_id)` and time `MemoryReservation`, `RawBufferPin`, and Cellar `commit` Pin release; (v) trigger client `Cancel` and server `StopInput` mid-upload (both within and exceeding drain limits) | (i) Both codecs round-trip 100% faithfully and illegal combinations reject before execution; (ii) concurrent in-flight business requests on one connection are deterministically rejected; (iii) slow client memory caps at `brewtap_outbound_max_bytes` with zero OOM while `PipelineTask` parks on `WaitCause::OutputBackpressure` releasing its worker; (iv) cancel acceptance decouples from terminal state and resource/pin release completes in **`< 100 ms`**; (v) bounded drain reuses session cleanly while over-limit drain closes connection |
+| **1** | **BrewTap V1 round-trip, single in-flight, backpressure, & `< 100 ms` cancel release** | (i) Exercise `ClientHello`/TLS/UDS/SCRAM/Token, `Query`/`Prepare`/`Execute`, `brew_vec_v1` and `arrow_ipc_v1` round-trips, plus pre-execution rejection of multi-statement and streaming input + `RETURNING`; (ii) send a second `Query` on the same connection while one is in flight; (iii) pause reading on a throttled slow client over a 10 GiB result set while monitoring outbound channel and `QueryBudget`; (iv) issue cross-connection `Cancel(query_id)` and time `MemoryReservation`, `BufferPin`/`CachedBlockPin`, and Cellar `commit` Pin release; (v) trigger client `Cancel` and server `StopInput` mid-upload (both within and exceeding drain limits) | (i) Both codecs round-trip 100% faithfully and illegal combinations reject before execution; (ii) concurrent in-flight business requests on one connection are deterministically rejected; (iii) slow client memory caps at `server.brewtap_outbound_max_bytes` with zero OOM while `PipelineTask` parks on `WaitCause::OutputBackpressure` releasing its worker; (iv) cancel acceptance decouples from terminal state and resource/pin release completes in **`< 100 ms`**; (v) bounded drain reuses session cleanly while over-limit drain closes connection |
 | **2** | **PG Wire v3 driver compatibility suite** | Connect with real `psql`, `tokio-postgres`, `psycopg`, and PostgreSQL JDBC drivers: (i) `SSLRequest` TLS 1.3 upgrade + SCRAM-SHA-256; (ii) Simple & Extended Query (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Flush`/`Close`) across text and binary codecs; (iii) multiple pipelined queries before one `Sync` verifying **ordered pipelining** and error skip-to-`Sync`; (iv) `CancelRequest(pid, secret_key)` on a second socket terminating a running query; (v) `COMMIT` inside a `Failed` explicit transaction; (vi) query `pg_catalog` & `information_schema` views; (vii) send PG `COPY IN/OUT` wire stream vs. SQL `COPY FROM/TO` | (i) All four drivers complete handshake, type codecs, introspection, and prepared statements cleanly; (ii) ordered pipelining preserves exact response ordering; (iii) `CancelRequest` terminates target query accurately; (iv) `COMMIT` in `Failed` returns `ROLLBACK` tag and `ReadyForQuery('I')`; (v) PG `COPY` wire stream returns `SQLSTATE 0A000` while SQL `COPY FROM/TO` via `brew-formats` succeeds |
 | **3** | **Auth security policy, Phase 1 two-tier authz, & RBAC Plan B full matrix** | (i) Test SCRAM-SHA-256, API Token, mTLS, and UDS Peer; verify default TLS enforcement on non-loopback and API Tokens; open 200 stalled unauthenticated sockets checking Engine sessions & budgets; (ii) under `authz_mode = two_tier`, verify ordinary-user vs. admin isolation including direct calls to underlying table functions; (iii) under `authz_mode = rbac_b`, test direct User grants, Role grants + 4-level Role inheritance union, self/indirect/concurrent cyclic `GRANT ROLE`, 6-level object hierarchy + `REWRITE`/`DIAGNOSE_READ`/`CANCEL_ANY`, `catalog/` CAS persistence across restarts, and Session B executing immediately after Session A `REVOKE`s; (iv) inspect security audit logs | (i) Unauthenticated sockets consume `0` Engine sessions and `0` `QueryBudget`; plaintext non-loopback/Token rejected by default; (ii) two-tier isolation and table-function non-bypass hold 100%; (iii) RBAC Plan B unions match exact specs, all sync and concurrent cycles fail DAG checks, and `REVOKE` takes effect on the very next statement with zero stale TTL window; (iv) all auth/denial/grant events record to audit log with zero plaintext passwords or tokens leaked |
 | **4** | **Fail-Closed startup, graceful shutdown, & 2PC/`CommitOutcomeUnknown` contracts** | (i) Inject a condition-ignoring store backend (`probe_conditional_writes`), corrupt `catalog/`, and single-table corruption; (ii) send `SIGTERM` while a long read, an uncommitted write txn, and active `Committing` single-table & cross-table 2PC txns run concurrently, measuring `/readyz` flip latency and drain behavior; (iii) inject storage timeout during `Committing` to induce `CommitOutcomeUnknown`, verifying `txn_id` in response and `READ_BACK_WAIT` convergence; (iv) crash mid-2PC and restart | (i) Broken store and corrupt `catalog/` fail startup closed; single-table corruption isolates only that table; (ii) `/readyz` flips `503` immediately, new connections fail, abortable work cancels after grace expiry, and all `Committing` txns finish resolution & persistence before polite lease release; (iii) `CommitOutcomeUnknown` includes `txn_id` with `retryable = false` and never reports rolled back; (iv) restart converges pending 2PC and shutdown leaves `0` `MemoryReservation`s and `0` `SpillManager` temp files |

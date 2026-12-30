@@ -131,7 +131,7 @@ sequenceDiagram
 2. **在途排空与取消分界**：宽限期内允许活跃查询自然完成并拒绝同连接发起新查询；宽限期满后，对尚未进入 `Committing` 的查询与空闲/活跃显式事务触发 `CancelToken` 并执行回滚。
 3. **提交不可中断与不伪报回滚**：已进入 `TxnState::Committing`（正在执行 Head CAS 或跨表 2PC `Decide`/`Resolve`）的事务不受普通取消打断，停机序列必须等待其完成判定与持久化（上限受 `shutdown_commit_wait_ms` 约束）；若因远端存储故障陷入 `CommitOutcomeUnknown`，明确写入日志与响应，**严禁将其按已回滚处理**。
 4. **租约礼让与分片自中止**：所有已受理写落盘后，撤回本进程发出的 `-request.json`，对当前持有的表/消费槽写单元租约优先回应挂起的交接请求或优雅释放；同时按 [cellar.md](cellar.md) 第 6.2 节最多等待 **10 s** 让本进程已取消的分片上传完成自中止，减少孤儿残留。
-5. **账本与临时文件零残留**：停机前冲刷有界审计与诊断缓冲，随后校验全部 `QueryBudget`、`MemoryReservation`、`RawBufferPin` 计数归零且 `SpillManager` 私有临时目录无残留文件。
+5. **账本与临时文件零残留**：停机前冲刷有界审计与诊断缓冲，随后校验全部 `QueryBudget`、`MemoryReservation`、`BufferPin`/`CachedBlockPin` 计数归零且 `SpillManager` 私有临时目录无残留文件。
 
 ### 2.3 `Session` 状态模型、并发准入与全链路取消传播
 
@@ -160,7 +160,7 @@ pub struct SessionState {
 3. **全链路 `< 100 ms` 取消传播**：取消来源包含 5 类——① BrewTap 同连接/跨连接 `Cancel(query_id)`；② PG Wire `CancelRequest(pid, secret_key)`；③ 客户端 TCP 断连（EOF/RST）；④ 请求总时限 `query_timeout_ms`（覆盖准入、执行与数据传输）；⑤ 服务优雅停机宽限到期。任一触发源原子置位对应 `QueryId` 的 `CancelToken`（`Relaxed` 读高频检查），并同步：
    - 唤醒挂起在 `WaitCause::{SlowIo, ExternalInput, OutputBackpressure}` 的全部 `PipelineTask` 使其直接收敛至 `Done`；
    - 对可中止的在途 I/O 调用 `IoManager::cancel_io(token)`；
-   - 各 `PipelineTask` 退出并确认 `inflight_io == 0` 后，按 RAII 确定性归还 `WorkerLease`、释放 `RawBufferPin`、归零 `MemoryReservation`、删除 `SpillManager` 临时文件并解除 Cellar `commit` Pin（目标端到端释放延迟 **`< 100 ms`**）。
+   - 各 `PipelineTask` 退出并确认 `inflight_io == 0` 后，按 RAII 确定性归还 `WorkerLease`、释放 `BufferPin`/`CachedBlockPin`、归零 `MemoryReservation`、删除 `SpillManager` 临时文件并解除 Cellar `commit` Pin（目标端到端释放延迟 **`< 100 ms`**）。
 4. **跨连接取消授权与终态解耦**：`CancelRegistry` 按 `QueryId` 索引活跃查询的 `(owner_user_id, CancelToken)`。发起跨连接取消前经 `Authorizer` 校验（普通用户仅可取消自身 `UserId` 的查询，具备 `CANCEL_ANY` / 管理员权限可取消任意查询）；**取消请求受理仅确认信号已投递，与原请求的终态严格解耦**（原请求仍在其原连接上按实际进展返回 `Cancelled`、`Completed`、`Committed` 或 `Error`）。
 
 ### 2.4 事务与一致性对外契约
@@ -256,7 +256,7 @@ pub struct SessionState {
    - 上游 `brew-exec` 输出 Sink 尝试推送下一 `Chunk` 时通道满，立刻返回 `WaitToken(WaitCause::OutputBackpressure)`，驱动 `brew-pipeline` 按第 3.2 节无丢唤醒状态机挂起 `PipelineTask` 并归还 `WorkerLease`（**零阻塞计算线程、零无限堆叠结果集 OOM**）；
    - 当客户端恢复读取、出站通道腾出空位时，`brew-server` 唤醒 `TaskWaker` 续跑 Pipeline；若客户端停滞超过请求总时限 `query_timeout_ms`，触发 `CancelToken` 终止查询并释放全部资源。
 2. **独立于内存所有权的列式批次编码（`brew_vec_v1` 与 `arrow_ipc_v1`）**：
-   - 线协议编解码位于 `brew-tap`，通过只读视图读取 `brew-vector::Chunk`（严禁把内部 `RawBufferPin`、内存地址或 arena 生命周期泄露到线格式），并按握手协商支持两种列式批次载荷：
+   - 线协议编解码位于 `brew-tap`，通过 `brew-common::Schema` 一次下发逻辑结果列头（无表级 `ColumnId`、原生支持自连接/重复投影同名列与表达式派生列），再以只读视图流式序列化无 Schema 热路径 `brew-vector::Chunk`（按需经 `validate_against(&brew_common::Schema)` 边界校验，严禁把内部 `BufferPin`、内存地址或 arena 生命周期泄露到线格式），并按握手协商支持两种列式批次载荷：
      - **`brew_vec_v1`（默认紧凑原生态）**：直接序列化 `Chunk` 的行计数、压缩后 `Validity`（哨兵 `AllValid`/`AllInvalid` 仅占 1 字节，无需展开位图）以及核心列式物理形态（`Flat`、`Constant`、`Rle`、`BitPacked`、`Dictionary`、`StringView` 紧凑偏移+字节、嵌套 `List`/`Struct`；`Gathered`/`Fsst` 按协商能力直传或规整），配合帧级可选 LZ4/Zstd 压缩，最小化网络带宽与客户端解码开销；
      - **`arrow_ipc_v1`（生态直通模式）**：供 Python/Java/Go 等外部生态客户端在握手时协商选择标准 Arrow IPC `RecordBatch` 载荷（服务端经 `brew-formats::arrow` 边界按单 `Chunk` 流式转换，零整表累积）。
    - `brewtap` CLI 与外部 Rust 采集器仅依赖 `brew-tap`（开启 `client` feature），支持自动连接池、流式批量 `IngestWriter`、`Ctrl-C` 跨连接取消和 `EXPLAIN ANALYZE` 树形剖析展示。
@@ -305,19 +305,25 @@ pub struct SessionState {
 | `Syntax` | `42601` | `1001` (`SYNTAX_ERROR`) | `false` | 词法/语法位置 `Span` |
 | `Binding` | `42P01` / `42703` / `42702` | `1002` (`BINDING_ERROR`) | `false` | 区分对象不存在、列不存在、二段名歧义 |
 | `Type` | `42804` / `22P02` | `1003` (`TYPE_ERROR`) | `false` | 类型不匹配或非法字面量转换 |
+| `Unsupported` | `0A000` (`feature_not_supported`) | `1004` (`UNSUPPORTED`) | `false` | 未知 `format`/`features`、PG `COPY` 线协议流、流式输入+`RETURNING` 等 |
+| `InvalidInput` | `22023` (`invalid_parameter_value`) | `1005` (`INVALID_INPUT`) | `false` | 非法配置键值、参数范围越界或 API 传参错误 |
+| `NotFound` | `42704` (`undefined_object`) | `1006` (`NOT_FOUND`) | `false` | 目标资源、配置键或目录条目不存在（SQL 表不存在可在 Binder 覆写 `42P01`） |
+| `AlreadyExists` | `42P07` (`duplicate_table`) | `1007` (`ALREADY_EXISTS`) | `false` | 目标对象或目录条目已存在 |
 | `ConstraintViolation` | `23505` / `23502` / `23514` | `2001` (`CONSTRAINT_VIOLATION`) | `false` | 主键唯一冲突、NOT NULL、Check 或 `SingleJoin` 多行 |
 | `WriteConflict` | `40001` (`serialization_failure`) | `2002` (`WRITE_CONFLICT`) | `true` | I12 读依赖写冲突或表定义版本冲突，可按新快照重试 |
-| `Fenced` | `40001` / `57P01` | `2003` (`WRITER_FENCED`) | `true` | 写单元租约代际已过时，当前节点不再为该表写主 |
+| `Fenced` | `40001` / `57P01` | `2003` (`FENCED`) | `true` | 写单元/维护单元租约代际已过时，当前节点已被接管（全仓统一命名 `ErrorKind::Fenced`） |
 | `CommitOutcomeUnknown` | `40000` (`transaction_rollback` 语义未知类) | `2004` (`COMMIT_OUTCOME_UNKNOWN`) | **`false`** | **必填 `DETAIL`: `txn_id=<uuidv7> attempt_id=<uuidv7> tables=<ids>`，严禁伪报回滚** |
 | `QueryExpired` | `40001` / `57014` | `3001` (`QUERY_EXPIRED`) | `true` | 查询超出 Cellar 保留窗口 `T = 1 h`，需以新快照重跑 |
-| `DataFileMissing` / `DataFileUnreadable` | `58P01` / `58030` | `3002` (`STORAGE_IO_ERROR`) | `false` | 已提交引用对象缺失或校验失败（不变量 I4，绝不返空集） |
+| `DataFileMissing` | `58P01` (`undefined_file`) | `3002` (`DATA_FILE_MISSING`) | `false` | 已提交引用对象缺失（不变量 I4，绝不返空集） |
+| `DataFileUnreadable` | `58030` (`io_error`) | `3003` (`DATA_FILE_UNREADABLE`) | `false` | 已提交引用对象不可读或 ETag 校验失败 |
+| `IoError` | `58030` (`io_error`) | `3004` (`STORAGE_IO_ERROR`) | `false` | 底层本地文件系统或对象存储 I/O 错误（保留 `io::ErrorKind` 与错误源链） |
 | `ResourceExhausted` | `53200` (`out_of_memory`) / `53100` | `4001` (`RESOURCE_EXHAUSTED`) | `false` | 超 92% 内存硬限、`max_query_pin_bytes`、连接数或 Spill 空间不足 |
+| `Cancelled` | `57014` (`query_canceled`) | `4002` (`CANCELLED`) | `false` | 主动取消或客户端断连 |
+| `Timeout` | `57014` (`query_canceled`) | `4003` (`TIMEOUT`) | `false` | 请求总时限或 Head 确认超时 `G = 10 s` |
 | `Authentication` | `28P01` / `28000` | `5001` (`AUTH_FAILED`) | `false` | 凭据错误或违反非回环/Token 强制 TLS 策略 |
 | `PermissionDenied` | `42501` | `5002` (`PERMISSION_DENIED`) | `false` | 越权访问或修改只读 `system` 库 |
-| `Cancelled` / `Timeout` | `57014` (`query_canceled`) | `4002` / `4003` | `false` | 主动取消、断连、请求超时或 Head 确认超时 `G = 10 s` |
-| `Corruption` | `XX001` (`data_corrupted`) | `6001` (`DATA_CORRUPTION`) | `false` | Fail-Closed 校验失败（BLAKE3/CRC32C/Pack 损坏） |
-| `Unsupported` | `0A000` (`feature_not_supported`) | `1004` (`UNSUPPORTED`) | `false` | 未知 `format`/`features`、PG `COPY` 线协议流、流式输入+`RETURNING` 等 |
 | `Internal` | `XX000` | `6000` (`INTERNAL_ERROR`) | `false` | 未预期内部不变量异常 |
+| `Corruption` | `XX001` (`data_corrupted`) | `6001` (`DATA_CORRUPTION`) | `false` | Fail-Closed 校验失败（BLAKE3/CRC32C/Pack 损坏） |
 
 ### 4.4 最小兼容目录视图与首版明确非目标
 
@@ -495,50 +501,60 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 | `GET /readyz` | 启动完成全部 8 步、`catalog/` 可用、未进入停机排空且关键监听存活返回 `200 OK`；启动中、停机排空中或 `catalog/` 不可用立即返回 `503 Service Unavailable`（附 JSON 原因，含 `diagnostic_history_degraded` 告警位但不阻断就绪） | 读取 Engine 原子 `ReadinessState` |
 | `GET /metrics` | 返回 Prometheus Text Exposition Format (`text/plain; version=0.0.4`) | 与 `system.metrics` 直接共享同一 `MetricsRegistry`，涵盖查询 QPS/延迟、连接与会话数、3 级内存水位与 Spill、S3-FIFO 命中率、I/O 读放大、Cellar Head CAS/Lease/GC/2PC 与诊断丢弃计数 |
 
-## 7. 分级配置体系（静态 / 动态 / 会话）
+## 7. 模块化点分配置体系（`brew-common::config`）
 
-### 7.1 三级配置模型与校验规则
+### 7.1 六级来源优先级、变更作用域与 `SHOW`/`RESET` 语义
 
-配置遵循**四层覆盖优先级**：`内置安全默认值 < TOML 配置文件 < BREWDB_* 环境变量 < CLI 启动参数`，并在运行期划分为三个严格作用域：
+全部配置统一基于 `brew-common::config` 的模块化点分框架（`<prefix>.<field>`，如 `server.location`、`runtime.memory_soft_limit_ratio`、`vector.chunk_size`、`cellar.compaction_interval_ms`、`session.view_lag_ms`），重启与运行期合并严格遵循**六级来源优先级（低 → 高）**：
 
-| 作用域 | 变更方式 | 生效范围与持久化 | 典型示例 |
+`Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (catalog/ ALTER SYSTEM) < Cli < Session`
+
+- **环境变量点分映射**：`BREWDB_<PREFIX>__<FIELD>`（双下划线分隔命名空间前缀与字段名，或规范小写映射至 `<prefix>.<field>`）；CLI 参数高于持久化的 `DynamicSystem`，便于运维在应急启动时临时覆写；
+- **运行期四层快照**：① `Static`（启动冻结）；② `Arc<ConfigOptions>`（动态系统配置经 `clone -> batch apply -> Extension::validate() + CrossValidator -> 原子发布` 无锁替换）；③ `SessionConfigOverrides`（稀疏会话覆盖，写时校验作用域与 `ceiling_key` 上限）；④ `QueryConfig`（每条查询冻结的不可变 `Arc<ConfigOptions>`，热路径 O(1) 无锁 `extension::<T>()`）；
+- **`SHOW` / `RESET` / `ALTER SYSTEM RESET` 语义**：
+  - `SHOW <prefix>.<field>` / `SHOW ALL` 遍历注册表生成脱敏视图（`sensitive = true` 的密钥/路径凭证统一掩码输出，与 `system.settings` 和 `pg_catalog.pg_settings` 同源）；
+  - `RESET <prefix>.<field>` / `RESET ALL` 清除当前会话 `SessionConfigOverrides` 中对应覆盖，立即回落至当前生效的系统配置（`Cli` / `DynamicSystem` / `Env` / `ConfigFile` / `Default`）；
+  - `ALTER SYSTEM RESET <prefix>.<field>`（需 `PrivilegeAction::ManageConfig`）从 `catalog/` Head Log 移除对应 `DynamicSystem` 持久化覆盖，原子回退至启动基线（`Cli` / `Env` / `ConfigFile` / `Default`）。
+
+| 变更作用域（`ConfigMutability`） | 变更方式 | 生效范围与持久化 | 典型点分键示例 |
 | --- | --- | --- | --- |
-| **启动冻结（`startup_frozen`）** | 仅启动前通过配置文件/环境变量/CLI 指定，运行期修改直接报错 | 整个 Engine 生命周期不可变 | 监听地址与端口、`location`、`worker_threads`、`memory_limit_ratio`、`vector_chunk_size`、`io_direct_enabled`、`authz_mode` |
-| **动态系统配置（`dynamic_system`）** | 管理员经 `ALTER SYSTEM SET <k> = <v>` 原子提交至 `catalog/` Head Log | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 `catalog/` Head 同步） | `memory_soft/spill/hard_limit_ratio`、`slow_query_threshold_ms`、`max_concurrent_queries`、`compaction_interval_ms`、`diag_history_retention_hours` |
-| **会话级配置（`session`）** | 任意会话经 `SET [SESSION] <k> = <v>` 或协议启动参数覆盖 | 仅作用于当前 `Session` 生命周期，不持久化，不得突破系统硬上限 | `search_path`、`view_lag_ms`（`S`）、`query_timeout_ms`、`query_memory_limit_bytes`（上限封顶于系统限制）、`profile_mode` |
+| **启动冻结（`StartupFrozen`）** | 仅启动前通过 Default/TOML/Env/CLI 指定，运行期 `ALTER SYSTEM` 与 `SET` 均拒绝 | 整个 Engine 生命周期不可变 | `server.location`、`server.brewtap_listen_addr`、`runtime.worker_threads`、`runtime.memory_limit_ratio`、`vector.chunk_size`、`runtime.io_direct_enabled`、`server.authz_mode` |
+| **动态系统（`DynamicSystem`）** | 管理员经 `ALTER SYSTEM SET / RESET` 原子提交至 `catalog/` Head Log | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 `catalog/` Head 同步） | `runtime.memory_soft_limit_ratio`、`runtime.memory_spill_limit_ratio`、`runtime.memory_hard_limit_ratio`、`server.slow_query_threshold_ms`、`server.max_concurrent_queries`、`cellar.compaction_interval_ms` |
+| **仅会话（`SessionOnly`）** | 任意会话经 `SET` / `RESET` 或协议启动参数覆盖 | 仅作用于当前 `Session`，不持久化 | `session.search_path`、`session.profile_mode`、`runtime.io_trace_enabled` |
+| **动态默认 + 会话覆盖（`DynamicSystemWithSessionOverride`）** | 系统默认经 `ALTER SYSTEM` 调整；单会话经 `SET` 覆盖且受 `ceiling_key` 系统上限封顶 | 系统默认持久化，会话覆盖不持久化 | `session.view_lag_ms`（`S < T`）、`session.query_timeout_ms`（封顶 `server.max_query_timeout_ms`）、`session.query_memory_limit_bytes`（封顶 `server.max_query_memory_limit_bytes`） |
 
-强校验规则（启动期与 `ALTER SYSTEM` / `SET` 均强制执行）：
-- 内存水位必须满足 `0.50 <= memory_soft_limit_ratio < memory_spill_limit_ratio < memory_hard_limit_ratio <= 0.95`（保护末端至少 5%–8% `ReservedHeadroom`）；
-- `vector_chunk_size` 必须为 `1024` 整数倍且在 `1024..=65536` 之间；
-- 监听非回环地址且 `require_tls_non_loopback == true` 时必须提供合法可解析的 TLS 证书与私钥，否则拒绝启动；
-- 会话 `query_memory_limit_bytes` 与 `query_timeout_ms` 不得超过系统配置的 `max_query_memory_limit_bytes` / `max_query_timeout_ms`。
+强校验规则（原子事务流水线在启动期、`ALTER SYSTEM` 与 `SET` 均强制执行，覆盖跨字段不变量 V1–V8）：
+- 内存水位必须满足 `0.50 <= runtime.memory_soft_limit_ratio < runtime.memory_spill_limit_ratio < runtime.memory_hard_limit_ratio <= 0.95`（V1，保护末端至少 5%–8% `ReservedHeadroom`）；
+- `vector.chunk_size` 必须为 `1024` 整数倍且在 `1024..=65536` 之间，且与 `cellar.vortex_part_rows` / `cellar.vortex_row_group_rows` 保持对齐（V3）；
+- 监听非回环地址且 `server.require_tls_non_loopback == true` 时必须提供合法可解析的 TLS 证书与私钥，且启用端口不得冲突（V4）；
+- 会话 `session.query_memory_limit_bytes` 与 `session.query_timeout_ms` 不得超过 `server.max_query_memory_limit_bytes` / `server.max_query_timeout_ms`（V5），且 `session.view_lag_ms < T`（V2）。
 
-### 7.2 服务层核心可配置参数表
+### 7.2 服务层核心点分配置参数表
 
-（内核 `brew-runtime`、`brew-vector`、`brew-cellar`、`brew-exec` 参数分别见对应子系统设计文档；下表汇总 `brew-engine` 与 `brew-server` 专属配置项）：
+（内核 `runtime.*`、`vector.*`、`cellar.*`、`exec.*` 参数分别见对应子系统设计文档；下表汇总 `server.*` 与 `session.*` 核心配置键）：
 
-| 序号 | 参数名 | 默认值 | 生效级别 | 作用与安全边界 |
+| 序号 | 点分配置键（`<prefix>.<field>`） | 默认值 | 生效级别 | 作用与安全边界 |
 | --- | --- | --- | --- | --- |
-| 1 | `location` | 必填（如 `file://...` / `s3://...`） | 启动冻结 | Cellar 统一对象存储原生数据与元数据根位置 |
-| 2 | `node_id` | 自动生成 UUIDv7（可显式配置） | 启动冻结 | 节点稳定标识，写入租约、诊断历史、系统表与审计日志 |
-| 3 | `brewtap_listen_addr` | `127.0.0.1:5433`（可配 UDS） | 启动冻结 | BrewTap V1 监听地址（空值则禁用） |
-| 4 | `pgwire_listen_addr` | `127.0.0.1:5432` | 启动冻结 | PG Wire v3 监听地址（空值则禁用） |
-| 5 | `ops_http_listen_addr` | `127.0.0.1:9100` | 启动冻结 | 只读 Ops HTTP（`/healthz`/`/readyz`/`/metrics`）监听地址 |
-| 6 | `server_io_threads` | `min(4, max(2, cores / 4))` | 启动冻结 | `brew-server` 独立轻量 Tokio 网络池工作线程数 |
-| 7 | `require_tls_non_loopback` | `true` | 启动冻结 | 非回环接入或使用 API Token 时强制 TLS 1.3 |
-| 8 | `authz_mode` | `two_tier`（可选 `rbac_b`） | 启动冻结 | 授权引擎模式：Phase 1 默认固定两级策略，可切换 RBAC 方案 B |
-| 9 | `max_sessions` | `1024` | 动态系统 | 全局最大已认证并发会话数（未认证连接另有独立上限 `128`） |
-| 10 | `max_concurrent_queries` | `max(16, worker_threads * 2)` | 动态系统 | 全局并发执行查询准入上限 |
-| 11 | `brewtap_max_frame_bytes` | `16777216`（`16 MiB`） | 启动冻结 | BrewTap V1 单帧载荷硬上限 |
-| 12 | `brewtap_outbound_max_bytes` | `33554432`（`32 MiB`） | 动态系统 | 单连接有界出站通道字节上限（计入受控内存并驱动 TCP 背压） |
-| 13 | `brewtap_drain_max_bytes` / `timeout_ms` | `8 MiB` / `2000 ms` | 动态系统 | 流式上传中断后限时限量排空在途输入以安全复用连接的上限 |
-| 14 | `default_view_lag_ms`（`S`） | `1000` ms（`0` 为严格线性读） | 动态/会话 | 副本读视图滞后边界 `S`（写语句内部强制 `S = 0`） |
-| 15 | `default_query_timeout_ms` | `300000` ms（`5 min`） | 动态/会话 | 请求总时限（覆盖准入、执行与数据传输；`0` 表示受系统最大值封顶） |
-| 16 | `shutdown_grace_period_ms` | `30000` ms（`30 s`） | 动态系统 | 优雅停机排空在途请求的宽限时长 |
-| 17 | `slow_query_threshold_ms` | `1000` ms | 动态系统 | 慢查询结构化日志触发阈值与诊断缓冲区高优保留判定线 |
-| 18 | `diag_log_buffer_max_bytes` | `33554432`（`32 MiB`） | 启动冻结 | `System Log Writer` 异步有界诊断缓冲区容量上限 |
-| 19 | `diag_history_retention_hours` / `profile_hours` | `168` h / `72` h | 动态系统 | `system.query_history` 与 `system.query_profiles` 保留时长 |
-| 20 | `audit_log_path` | 按配置启用（独立路径） | 启动冻结 | 安全审计独立 JSONL 输出目标（严禁与可丢弃诊断缓冲混用） |
+| 1 | `server.location` | 必填（如 `file://...` / `s3://...`） | `StartupFrozen` | Cellar 统一对象存储原生数据与元数据根位置 |
+| 2 | `server.node_id` | 自动生成 UUIDv7（可显式配置） | `StartupFrozen` | 节点稳定标识，写入租约、诊断历史、系统表与审计日志 |
+| 3 | `server.brewtap_listen_addr` | `127.0.0.1:5433`（可配 UDS） | `StartupFrozen` | BrewTap V1 监听地址（空值则禁用） |
+| 4 | `server.pgwire_listen_addr` | `127.0.0.1:5432` | `StartupFrozen` | PG Wire v3 监听地址（空值则禁用） |
+| 5 | `server.ops_http_listen_addr` | `127.0.0.1:9100` | `StartupFrozen` | 只读 Ops HTTP（`/healthz`/`/readyz`/`/metrics`）监听地址 |
+| 6 | `server.io_threads` | `min(4, max(2, cores / 4))` | `StartupFrozen` | `brew-server` 独立轻量 Tokio 网络池工作线程数 |
+| 7 | `server.require_tls_non_loopback` | `true` | `StartupFrozen` | 非回环接入或使用 API Token 时强制 TLS 1.3 |
+| 8 | `server.authz_mode` | `two_tier`（可选 `rbac_b`） | `StartupFrozen` | 授权引擎模式：Phase 1 默认固定两级策略，可切换 RBAC 方案 B |
+| 9 | `server.max_sessions` | `1024` | `DynamicSystem` | 全局最大已认证并发会话数（未认证连接另有独立上限 `128`） |
+| 10 | `server.max_concurrent_queries` | `max(16, worker_threads * 2)` | `DynamicSystem` | 全局并发执行查询准入上限 |
+| 11 | `server.brewtap_max_frame_bytes` | `16777216`（`16 MiB`） | `StartupFrozen` | BrewTap V1 单帧载荷硬上限 |
+| 12 | `server.brewtap_outbound_max_bytes` | `33554432`（`32 MiB`） | `DynamicSystem` | 单连接有界出站通道字节上限（计入受控内存并驱动 TCP 背压） |
+| 13 | `server.brewtap_drain_max_bytes` / `server.brewtap_drain_timeout_ms` | `8 MiB` / `2000 ms` | `DynamicSystem` | 流式上传中断后限时限量排空在途输入以安全复用连接的上限 |
+| 14 | `session.view_lag_ms`（`S`） | `1000` ms（`0` 为严格线性读） | `DynamicSystemWithSessionOverride` | 副本读视图滞后边界 `S`（写语句内部强制 `S = 0`，须满足 `S < T`） |
+| 15 | `session.query_timeout_ms` | `300000` ms（`5 min`） | `DynamicSystemWithSessionOverride` | 请求总时限（封顶于 `server.max_query_timeout_ms`；`0` 表示受系统上限封顶） |
+| 16 | `server.shutdown_grace_period_ms` | `30000` ms（`30 s`） | `DynamicSystem` | 优雅停机排空在途请求的宽限时长 |
+| 17 | `server.slow_query_threshold_ms` | `1000` ms | `DynamicSystem` | 慢查询结构化日志触发阈值与诊断缓冲区高优保留判定线 |
+| 18 | `server.diag_log_buffer_max_bytes` | `33554432`（`32 MiB`） | `StartupFrozen` | `System Log Writer` 异步有界诊断缓冲区容量上限 |
+| 19 | `server.diag_history_retention_hours` / `server.diag_profile_retention_hours` | `168` h / `72` h | `DynamicSystem` | `system.query_history` 与 `system.query_profiles` 保留时长 |
+| 20 | `server.audit_log_path` | 按配置启用（独立路径） | `StartupFrozen` | 安全审计独立 JSONL 输出目标（严禁与可丢弃诊断缓冲混用） |
 
 ## 8. 验收测试矩阵与故障注入清单
 
@@ -546,7 +562,7 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 
 | 编号 | 验收类别 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
-| **1** | **BrewTap V1 协议往返、单在途、背压与 `< 100 ms` 取消释放** | ① 覆盖 `ClientHello`/TLS/UDS/SCRAM/Token、`Query`/`Prepare`/`Execute`、`brew_vec_v1` 与 `arrow_ipc_v1` 往返、多语句与流式输入+`RETURNING` 前置拒绝；② 在请求在途期间于同连接再发 `Query` 验证单在途拒绝；③ 用限速慢客户端暂停读取 10 GiB 大结果集，观测出站通道与 `QueryBudget` 内存；④ 跨连接按 `QueryId` 发 `Cancel` 并测算 `MemoryReservation`、`RawBufferPin` 与 Cellar `commit` Pin 归零耗时；⑤ 在流式上传中途分别触发客户端 `Cancel` 与服务端 `StopInput`（含超排空上限用例） | ① 帧格式与两套编码往返 100% 一致，非法组合在执行前拒绝；② 同连接并发业务请求确定性拒收；③ 慢客户端受 `brewtap_outbound_max_bytes` 封顶零 OOM，`PipelineTask` 挂起于 `WaitCause::OutputBackpressure` 让出计算核；④ 取消受理与原请求终态严格分离，取消传播至内存/Pin 释放延迟 **`< 100 ms`**；⑤ 限额内排空安全复用会话，超限确定断连 |
+| **1** | **BrewTap V1 协议往返、单在途、背压与 `< 100 ms` 取消释放** | ① 覆盖 `ClientHello`/TLS/UDS/SCRAM/Token、`Query`/`Prepare`/`Execute`、`brew_vec_v1` 与 `arrow_ipc_v1` 往返、多语句与流式输入+`RETURNING` 前置拒绝；② 在请求在途期间于同连接再发 `Query` 验证单在途拒绝；③ 用限速慢客户端暂停读取 10 GiB 大结果集，观测出站通道与 `QueryBudget` 内存；④ 跨连接按 `QueryId` 发 `Cancel` 并测算 `MemoryReservation`、`BufferPin`/`CachedBlockPin` 与 Cellar `commit` Pin 归零耗时；⑤ 在流式上传中途分别触发客户端 `Cancel` 与服务端 `StopInput`（含超排空上限用例） | ① 帧格式与两套编码往返 100% 一致，非法组合在执行前拒绝；② 同连接并发业务请求确定性拒收；③ 慢客户端受 `server.brewtap_outbound_max_bytes` 封顶零 OOM，`PipelineTask` 挂起于 `WaitCause::OutputBackpressure` 让出计算核；④ 取消受理与原请求终态严格分离，取消传播至内存/Pin 释放延迟 **`< 100 ms`**；⑤ 限额内排空安全复用会话，超限确定断连 |
 | **2** | **PG Wire v3 生态驱动兼容矩阵** | 使用真实 `psql`、`tokio-postgres`、`psycopg` 与 PostgreSQL JDBC 驱动连接测试：① `SSLRequest` 升级 TLS 1.3 + SCRAM-SHA-256；② Simple Query 与 Extended Query（`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Flush`/`Close`）文本与二进制类型全覆盖；③ 单 `Sync` 内发多条查询验证**有序 Pipelining** 及中途出错跳至 `Sync`；④ 新连接发 `CancelRequest(pid, secret_key)` 终止长查询；⑤ 在显式事务 `Failed` 态发 `COMMIT`；⑥ 查 `pg_catalog` 与 `information_schema` 兼容视图；⑦ 发 PG `COPY IN/OUT` 线协议流 vs 执行 SQL `COPY FROM/TO` | ① 四大驱动握手、类型编解码、元数据自省与预备语句全通过；② 有序 Pipelining 100% 保序返回；③ `CancelRequest` 精准终止目标查询；④ `Failed` 态 `COMMIT` 返回 `ROLLBACK` 标签与 `ReadyForQuery('I')`；⑤ PG `COPY` 线协议流返回明确 `SQLSTATE 0A000`，SQL `COPY FROM/TO` 经 `brew-formats` 正常完成 |
 | **3** | **认证安全策略、Phase 1 两级授权与 RBAC 方案 B 全矩阵** | ① 测试 SCRAM-SHA-256、API Token、mTLS 与 UDS Peer 认证，验证非回环与 Token 默认强制 TLS，制造 200 条未认证挂起连接检验 Engine 会话与预算；② `authz_mode = two_tier` 验证普通用户 vs 管理员隔离（含直调底层表函数防绕过）；③ `authz_mode = rbac_b` 测试：User 直授、Role 授权与 4 层 Role 继承合并、构造自环/间接环与并发交叉 `GRANT ROLE`、6 级客体与 `REWRITE`/`DIAGNOSE_READ`/`CANCEL_ANY`、`catalog/` Head CAS 持久化跨重启验证、会话 A `REVOKE` 后会话 B 下一语句立即执行；④ 核查安全审计日志 | ① 未认证连接占用 Engine Session 与 `QueryBudget` 恒为 `0`，非回环明文/Token 被默认拒收；② 两级策略与底层表函数防绕过 100% 生效；③ RBAC 方案 B 所有直授与多级继承精确合集，所有同步/并发成环 100% 被 DAG 校验拒绝，撤销对下一条语句即时生效零缓存陈旧窗；④ 全部认证/越权/授权变更均落盘审计日志且零明文密码或明文 Token 泄露 |
 | **4** | **冷启动 Fail-Closed、优雅停机与 2PC/`CommitOutcomeUnknown` 契约** | ① 注入忽略条件写的伪后端验证 `probe_conditional_writes` 拦停，注入损坏 `catalog/` 拒绝启动，注入单表损坏验证精准表隔离；② 并发运行长读查询、未提交写事务与正处于 `Committing` 的单表/跨表 2PC 写入时发送 `SIGTERM`，测算 `/readyz` 切换时间与收尾行为；③ 注入 `Committing` 阶段存储超时构造 `CommitOutcomeUnknown`，验证结构化错误含 `txn_id` 且写节点按 `READ_BACK_WAIT` 后台收敛；④ 停机前模拟未决 2PC 崩溃后重启 | ① 非法后端与损坏 `catalog/` 100% 拒绝启动，单表损坏零波及健康表；② `/readyz` 立即翻 `503`，新连接被拒，可中止查询在宽限后取消，已进入 `Committing` 事务全部完成判定与持久化后才礼让释放租约退出；③ `CommitOutcomeUnknown` 必含 `txn_id` 且 `retryable = false`，绝不伪报已回滚；④ 重启后未决 2PC 自动收敛，停机后 `MemoryReservation` 与 `SpillManager` 临时文件严格归零 |

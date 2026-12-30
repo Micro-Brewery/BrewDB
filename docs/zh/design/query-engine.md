@@ -260,7 +260,7 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 所有物理算子通过 `brew-pipeline::PipelineBuilder` 拆分为 `Source -> [Operator...] -> Sink` 线性 Pipeline 及 `MetaPipeline` 阶段依赖图（`PipelineSchedule`），完全复用 [runtime.md](runtime.md) 第 2–3 节的调度基础设施：
 
-- **Morsel 并行与批次契约**：扫描 `Source` 按默认 `scan_morsel_rows = 65536` 行派发独立 Morsel，每个 `PipelineTask` 内部流式输出标准 `brew-vector::Chunk`（默认 `VECTOR_SIZE = 8192` 行，FastLanes 1024 整数倍）；
+- **Morsel 并行与批次契约**：扫描 `Source` 按默认 `scan_morsel_rows = 65536` 行派发独立 Morsel，每个 `PipelineTask` 内部流式输出标准无 Schema 热路径 `brew-vector::Chunk`（仅持 `columns`/`row_count`/`selection`，默认 `VECTOR_SIZE = 8192` 行，FastLanes 1024 整数倍；算子输出逻辑结构由 `brew-common::Schema` 描述，允许自连接/重复投影同名列及派生表达式列，并在边界按需调用 `validate_against(&brew_common::Schema)`）；
 - **零不必要物化拷贝**：`Filter`、`Projection` 与表达式求值在热路径原样传递 `Chunk` 及其 11 种受控压缩 `Form` 和延迟 `Selection`（64 行字位图优先，`indices: OnceLock<Vec<u32>>` 延迟物化），不主动触发全列紧缩或拷贝；
 - **优先级映射**：主键点查、元数据直答与预估极低代价的交互式查询以 `TaskPriority::Interactive` 调度；常规多表分析与聚合以 `TaskPriority::Analytical` 调度；`REWRITE` 与后台维护以 `TaskPriority::Background`（25% 核配额 + Chunk 边界让出）调度；
 - **依赖推进与早期状态释放**：`PipelineSchedule` 经 `Event` 保证 Build 侧 `FinalizeEvent`（发布 Runtime Filter）先于 Probe 侧启动；最后一个消费方（含在途 I/O）释放 `GlobalState` 的 `Arc` 时立刻回收哈希表与内存预留，不拖延至整条查询结束。
@@ -276,12 +276,12 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 2. **统一三源快照合并扫描**：
    同一 `(TableId, CommitNumber)` 视图下的 `PhysicalTableScan` 无缝融合三类物理来源并保持严格一致的 `seq` 可见性：
    - **已提交不可变 `.vortex` 文件**：由 `TableStorage::prune` 综合 `PartitionSpec`、文件级/Part 级 `FileEntry.stats`、静态谓词与就绪的 Runtime Bloom/Min-Max Filter 生成待扫 `ScanSplit` 列表；
-   - **对象与内联 Deletion Vector**：针对每个存活文件按 `seq` 可见性叠加匹配的 Position DV 与 Key DV（含 `delete_<uuidv7>.arrow` 中带逐键 `delete_sequence` 的合并文件与 `<= 4 KiB` 的 `AddInlineDeleteFiles` 内联向量），构造初始存活 `Selection` 位图，隐藏所有 `row_seq <= delete_seq`（且无更高 `reinsert_seq`）的失效行；
+   - **对象与内联 Deletion Vector**：针对每个存活文件先按 `0 < del_seq <= seq_high_water` 裁剪叠加的 Position DV 与 Key DV（含 `delete_<uuidv7>.arrow` 中带逐键 `delete_sequence` 的合并文件与 `<= 4 KiB` 的 `AddInlineDeleteFiles` 内联向量），取本快照内有效最大 `effective_del_seq`（防止快照外更新墓碑掩盖快照内删除），强制有效行 `row_seq > 0` 并构造 64-bit 初始存活 `Selection` 位图，统一隐藏所有 `row_seq <= effective_del_seq`（含 `row_seq == del_seq`，且无更高 `reinsert_seq`）的失效行；
    - **写节点 Mem-tier 与 Head Log 内联小写入**：若当前快照包含未下沉为 `.vortex` 的 Mem-tier 内存段或 Head Log 内联小记录（含当前显式事务的私有写缓冲，满足读己之写），按 `seq` 可见性（及覆盖它们的更高 `seq` 键墓碑）作为额外扫描 Split 产出标准 `Chunk`，对上层算子完全透明。
 3. **Vortex Row Group / Part 裁剪与两层延迟物化**：
    - 先借 `VortexReader` 按静态谓词与 Runtime Filter 裁剪整个 Row Group 及 `8,192` 行 Part；
    - 仅加载谓词列与 Runtime Filter 列，直接在 `brew-vector` 压缩形态（`BitPacked`/`Rle`/`Dictionary`/`Fsst`/`StringView`）上求值并与 DV 掩码做 64-bit 字级 `&=` 合成 `Selection`；零存活行的 Part **零读取**其余投影列；
-   - Cellar 托管块经 `BufferManager` 零拷贝借用 `RawBufferPin`（受每查询去重 `max_query_pin_bytes` 约束），并在进入物化算子前强制 `detach_pin()`。
+   - Cellar 托管块经 `BufferManager` 获取 `CachedBlockPin` 并由 `brew-vortex` / `brew-cellar` 零拷贝桥接进 `brew-vector::Buffer::Pinned`（`BufferPin`，受每查询去重 `max_query_pin_bytes` 约束），并在进入物化算子前强制 `detach_pin()`。
 4. **4 KiB 全表主键 LSM-SST 点查与可选 `3-gram` 文本跳过**：
    - `PhysicalPkLookupScan` 将绑定后的主键批量送入 Cellar `TableStorage::batch_lookup`（依次探查事务私有缓冲 → Mem-tier → L0/L1+ 4 KiB 对齐 `primary_key_lsm_v1` SST，99%+ 缺失键被 10 bits/key Split-Block Bloom/Ribbon Filter 拦截，零 Data Block I/O）与 `batch_fetch`（按 `(FileSeq 升序, RowIdx 升序)` 归组顺序取列并还原输入顺序与重复键），物理坐标严格封装在 Cellar 内；
    - 对含 `LIKE '%substr%'` 或子串/正则的文本列过滤，若目标表在 `TableState` 挂载了可选 64-bit `3-gram` 辅助跳过段（`index/sec/<index_id>/<file_id>.idx`），扫描层先查询 `3-gram` 位图跳过不可能命中的文件/Row Group；若某新写文件尚未建段或表未启用该可选特性，透明回退至普通扫描。
@@ -343,7 +343,7 @@ impl DictIdentity {
 为避免各重算子重复实现易出错的临时文件管理、对齐 I/O 与取消清理，同时严守 [workspace.md](workspace.md) 的依赖分层（`brew-runtime` 仅依赖 `brew-common`，不感知 `brew-vector::Chunk`），我们在 `brew-exec` 内构建统一的内部基础设施 **`SpillManager`**，直接建立在 `brew-runtime` 的四项底座之上：
 
 - **内存记账与主动回收**：每个重算子通过 `QueryBudget` 持有 `MemoryReservation`，并向 `QueryBudget` 注册 `SpillHandle`；当单算子自身扩容触及 `QueryBudget` 上限，或 `MemoryManager` 在 `>= 85%` 溢出水位发来跨查询 `ReclaimRequest` 时，算子在安全点（Chunk 边界）将冷分区交给 `SpillManager` 落盘，随后调用 `reservation.shrink(freed_bytes)` 立即归还内存额度；
-- **脱钩 `RawBufferPin` 铁律**：任何数据进入重算子物化结构或 Spill 写出前，必须调用 `Buffer::detach_pin()` 脱离共享 `BufferManager` 缓存块固定，确保 Spill 与物化永不钉死共享缓存；
+- **脱钩 `BufferPin`/`CachedBlockPin` 铁律**：任何数据进入重算子物化结构或 Spill 写出前，必须调用 `Buffer::detach_pin()` 脱离共享 `BufferManager` 缓存块固定，确保 Spill 与物化永不钉死共享缓存；
 - **绕过缓存 + 4 KiB 对齐直通**：`SpillManager` 通过 `FileSystem::open(OpenPurpose::TempSpill)` 创建查询私有临时文件，经 `IoManager` 绕过 `BufferManager` 写出（Linux 默认 `O_DIRECT` + 4 KiB 对齐块），支持按块 LZ4 轻压缩与 CRC32C 校验，读回缓冲受 `QueryBudget` 严格约束；
 - **确定性取消与清理**：若查询被取消或失败，`SpillManager` 等待 `inflight_io == 0` 后由 RAII `Drop` 确定性 `unlink` 全部临时文件并归零所有 `MemoryReservation`，**严禁静默 OOM**（若临时磁盘空间耗尽或不可落盘缓冲超过硬限，返回 `ErrorKind::ResourceExhausted`）。
 
@@ -418,7 +418,7 @@ impl DictIdentity {
 
 多次引用的 CTE 与 `DelimJoin` 外层共享输入在物理层表现为受控可 Spill 的 **`PhysicalMaterialize` Sink + 多读游标 `Source`**：
 
-- 生产者 Pipeline 将输出 `Chunk` 脱离 `RawBufferPin` 后写入共享块链；触及内存预算或 `ReclaimRequest` 时由 `SpillManager` 将冷块落盘，保留块目录与字节偏移；
+- 生产者 Pipeline 将输出 `Chunk` 脱离 `BufferPin`/`CachedBlockPin` 后写入共享块链；触及内存预算或 `ReclaimRequest` 时由 `SpillManager` 将冷块落盘，保留块目录与字节偏移；
 - 所有下游消费 Pipeline 并发独立持游标顺序读取（支持各自独立过滤与投影）；
 - 最后一个消费 Pipeline 结束（或取消）释放 `GlobalState` 的 `Arc` 时，立即释放内存块并删除对应 Spill 临时文件，无跨查询结果缓存残留。
 

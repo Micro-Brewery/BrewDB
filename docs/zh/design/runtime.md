@@ -12,13 +12,13 @@
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
-| `brew-common` | Layer 0 | 无 | 提供强类型稳定 ID（`DatabaseId`、`FileId`、`BlockId`、`QueryId` 等）、`BrewError`/`ErrorKind`、`RawBufferPin` 极简借用契约与配置基元 | 不包含线程池、内存分配器、缓存淘汰策略或 I/O 实现 |
-| `brew-runtime` | Layer 0 | `brew-common` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`、`BufferManager`（S3-FIFO 并提供 `RawBufferPin` 实现）、`FileSystem`、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 严禁直接或传递依赖 `brew-vector`、任何 SQL/存储层 Crate 或网络协议库 |
+| `brew-common` | Layer 0 | 无 | 纯 `std` 零外部依赖基座：提供跨层稳定 ID（`DatabaseId`、`QueryId` 等）、`BrewError`/`ErrorKind` 与模块化点分配置框架 | 不包含线程池、内存分配器、缓存淘汰策略、业务水位参数或 I/O 实现 |
+| `brew-runtime` | Layer 0 | `brew-common` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryWatermarks`）、`BufferManager`（S3-FIFO、`FileId`/`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 严禁直接或传递依赖 `brew-vector`、任何 SQL/存储层 Crate 或网络协议库 |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | 纯 Morsel 驱动数据流执行骨架：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进与 `PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒/取消/早期状态回收） | 严禁依赖 SQL 解析、Catalog、Planner、`brew-exec` 或 `brew-cellar` |
 
 该拆分守住两条核心架构边界：
 
-1. **`brew-runtime` 与 `brew-vector` 互不依赖。** `brew-runtime` 的 `BufferManager` 实现 `brew-common::RawBufferPin`（`Send + Sync + 'static`，仅暴露只读 `as_bytes(&self) -> &[u8]` 与 `Drop` 解固定）；`brew-vector` 仅依赖 `brew-common` 持有 `RawBufferPin` 以支持扫描零拷贝借用，彻底避免客户端与协议 Crate 被迫拉入单机 Runtime。
+1. **`brew-runtime` 与 `brew-vector` 保持双向零依赖。** `brew-runtime` 的 `BufferManager` 返回值类型 `CachedBlockPin`（`Send + Sync + 'static`，仅暴露只读 `as_bytes(&self) -> &[u8]`、`AsRef<[u8]>` 与 `Drop` 解固定，零依赖 `brew-vector`）；`brew-vector` 自身持有 `BufferPin` 契约，由同时依赖二者的共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 零拷贝桥接进 `Buffer::Pinned`，彻底避免客户端与协议 Crate 被迫拉入单机 Runtime。
 2. **`brew-pipeline` 位于 Layer 0，供 `brew-cellar` 与 `brew-exec` 共同复用。** `brew-cellar` 的后台 Data Compaction（含手动 Rewrite）与 `brew-exec` 的全部 SQL 查询、主键点查、DML 及批量写入均面向同一套 `brew-pipeline` 执行骨架编程，共享同一套 Morsel 调度、无丢唤醒、取消、内存记账与剖析机制，且彻底消除 `brew-cellar ↔ brew-exec` 循环依赖。
 
 ### 1.2 总体协作架构图
@@ -41,7 +41,7 @@
 |   Source / Operator / Sink  |  MetaPipeline / Event  |  PipelineTask/Exec   |
 |   (LocalState 保留挂起进度 · GlobalState 末用方即回收 · 7 态无丢唤醒状态机) |
 +---------+-----------------------+-----------------------+-------------------+
-          | 提交就绪 Task &       | 预留/移交/Spill 回调  | 零拷贝借用 RawBufferPin
+          | 提交就绪 Task &       | 预留/移交/Spill 回调  | 零拷贝借用 CachedBlockPin
           | 归还 WorkerLease      |                       | & 块读/私有写/Spill 请求
           v                       v                       v
 +-----------------------------------------------------------------------------+
@@ -404,7 +404,7 @@ pub struct TaskControlBlock {
   - 任务检测到取消后，立即停止领取新 Morsel，对已登记的尚可中止 I/O 调用 `IoManager::cancel_io(token)`（保留提交判定与恢复所必需的操作），将任务状态收敛至 `Done` 并立刻归还 `WorkerLease`；
   - 已提交内核的 I/O 若未能被内核拦截并在取消后迟到完成，完成回调发现 `cancel.is_cancelled()` 或 `state == Done` 时，**严禁重新入队执行**，仅执行资源递减与清理。
 - **确定性资源释放屏障（`inflight_io == 0`）**：
-  - 每笔在途 I/O 的 `IoCompletionGuard` 持有对应 `FileHandle`、`RawBufferPin`（若涉及）、对齐 I/O 缓冲区与 `GlobalState` 的 `Arc` 计数，并在 `Drop` 时对 `inflight_io` 执行 `fetch_sub(1, AcqRel)`；
+  - 每笔在途 I/O 的 `IoCompletionGuard` 持有对应 `FileHandle`、`CachedBlockPin`（若涉及）、对齐 I/O 缓冲区与 `GlobalState` 的 `Arc` 计数，并在 `Drop` 时对 `inflight_io` 执行 `fetch_sub(1, AcqRel)`；
   - 仅当底层内核确认停止访问缓冲区且 `inflight_io` 归零后，句柄引用才被释放、缓存块才解固定、缓冲区才归还池或 `MemoryManager` 扣减占用、算子私有 Spill 临时文件才执行 unlink 删除。
 
 ## 4. `MemoryManager` 分层记账、移交与跨查询回收
@@ -453,7 +453,7 @@ EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配�
 
 ### 4.4 四段水位与跨查询回收
 
-`MemoryManager` 围绕 `EngineBudget` 总上限 `L` 定义四段严格水位线，并保留末端 **8% `ReservedHeadroom`** 作为系统生存底线：
+`MemoryManager` 围绕 `EngineBudget` 总上限 `L` 定义四段严格水位线（通过 `brew-runtime::MemoryWatermarks` 校验 `0.50 <= soft < spill < hard <= 0.95`），并保留末端 **8% `ReservedHeadroom`** 作为系统生存底线：
 
 | 水位区间 | 阈值参数与默认值 | 触发行为与回收动作 | 保护不变量 |
 | --- | --- | --- | --- |
@@ -514,13 +514,13 @@ impl Drop for MemoryReservation {
 }
 ```
 
-## 5. `BufferManager` 抗扫描块缓存与 `RawBufferPin` 契约
+## 5. `BufferManager` 抗扫描块缓存与 `CachedBlockPin` 契约
 
 ### 5.1 索引与并发分片
 
 `BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、4 KiB 对齐主键 LSM-SST 块、Deletion Vector 与元数据 Blob 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
 
-- **全局唯一块键 `BlockId`**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
+- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-runtime`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
@@ -569,24 +569,25 @@ BrewDB 同时服务于“高频主键点查 / 热时间窗口指标”与“大�
    - 当新加载块未命中主索引却命中 `Ghost` 时，表明该块属于“工作集略大于 `Small` 但存在复用的温热块”，直接晋升插入 `Main` 队尾。
 3. **混合负载收益**：一次性 OLAP 全表顺序扫描的冷块只流经 10% 的 `Small Queue` 即被回收，完全不污染 90% `Main Queue` 中的主键 LSM 高层/热叶 SST、热表 Deletion Vector 与高频字典页。
 
-### 5.3 按查询去重固定（Pin）与 `RawBufferPin` 实现
+### 5.3 按查询去重固定（Pin）与 `CachedBlockPin` 契约
 
-为了兼顾 `brew-vector` 零拷贝扫描借用与防单查询钉死全部缓存（Pin Exhaustion），`BufferManager` 实现严格的**按查询去重固定**与 `brew-common::RawBufferPin` 契约：
+为了兼顾 `brew-vector` 零拷贝扫描借用与防单查询钉死全部缓存（Pin Exhaustion），`BufferManager` 实现严格的**按查询去重固定**与极简只读 `CachedBlockPin` 契约（零依赖 `brew-vector`，由 `brew-vortex` / `brew-cellar` 桥接进 `Buffer::Pinned`）：
 
 - **块级与查询级双层引用计数**：
   - 每个缓存块维护原子 `pin_count: AtomicU32`；
   - `BufferManager` 为每个活跃 `QueryId` 维护 `QueryPinTracker`（存储 `HashMap<BlockId, u32>` 本地引用计数与当前 `pinned_bytes: usize` 及 `max_query_pin_bytes` 上限）；
   - **去重计费语义**：同一查询对同一 `BlockId` 多次固定（例如同一块内多个列向量借用同一缓存页）时，仅首次固定将 `block.size` 计入 `QueryPinTracker.pinned_bytes`，后续重复固定只递增本地引用计数与 `block.pin_count`；直到该查询解除对该块的最后一次固定（本地引用计数归零）时，才从 `pinned_bytes` 扣除 `block.size`。
   - **超限拒绝**：若某查询首次固定一个新块将使 `pinned_bytes + block.size > max_query_pin_bytes`，拒绝固定并返回 `ErrorKind::ResourceExhausted`，阻止单查询钉死共享缓存。
-- **`RawBufferPin` 实现与安全淘汰**：
-  - `CachedBlockPin` 实现 `brew_common::RawBufferPin`（`Send + Sync + 'static`），仅向外暴露只读 `&[u8]` 切片，不泄露分片锁、S3-FIFO 状态或 `MemoryManager` 内部引用；
+- **`CachedBlockPin` 实现与安全淘汰**：
+  - `CachedBlockPin`（`Send + Sync + 'static`）仅向外暴露只读 `as_bytes(&self) -> &[u8]`（及 `AsRef<[u8]>`），不泄露分片锁、S3-FIFO 状态或 `MemoryManager` 内部引用，也不依赖 `brew-vector`；
   - `Drop` 时原子递减 `QueryPinTracker` 与 `block.pin_count`，但**不立即释放内存**，该块仍保留在缓存中供后续复用；
-  - 仅当 `pin_count == 0` **且** Cellar 注册的安全淘汰条件成立（例如非未刷盘写入缓冲）时，S3-FIFO 才允许淘汰该块；**只有淘汰并实际释放底层字节缓冲后**，才通过 `MemoryReservation` 向 `MemoryManager` 归还对应额度。
+  - 仅当 `pin_count == 0` **且**安全淘汰条件成立（例如非未刷盘写入缓冲）时，S3-FIFO 才允许淘汰该块；**只有淘汰并实际释放底层字节缓冲后**，才通过 `MemoryReservation` 向 `MemoryManager` 归还对应额度。
 
 ```rust
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32};
-use brew_common::{BlockId, BrewError, QueryId, RawBufferPin};
+use brew_common::{BrewError, QueryId};
+use crate::id::BlockId;
 
 pub struct CachedBlockPin {
     manager: Arc<BufferManagerInner>,
@@ -598,9 +599,9 @@ pub struct CachedBlockPin {
     len: usize,
 }
 
-impl RawBufferPin for CachedBlockPin {
+impl CachedBlockPin {
     #[inline]
-    fn as_bytes(&self) -> &[u8] {
+    pub fn as_bytes(&self) -> &[u8] {
         &self.entry.payload.as_slice()[self.offset..self.offset + self.len]
     }
 }
@@ -614,12 +615,12 @@ impl Drop for CachedBlockPin {
 
 ## 6. `FileSystem` 与 `IoManager`（Linux `io_uring` + 默认 `O_DIRECT`）
 
-### 6.1 `FileSystem` 能力校验与句柄绑定
+### 6.1 `FileSystem` 能力校验、`OpenPurpose`/`CachePolicy` 与句柄绑定
 
 `FileSystem` 为全引擎提供统一的路径/URI 入口（如本地路径或 `file://` URI），并在打开阶段强制执行以下不变量：
 
 1. **句柄绑定后端与物理身份**：`FileSystem::open` 返回的 `FileHandle` 在创建时即绑定具体后端实例与稳定物理文件身份 `(DatabaseId, FileId, FileVersion)`（以及操作系统底层打开文件描述符）。即使上层在同一路径用新文件原子替换旧文件，已打开句柄与在途 I/O 仍严格访问旧版本文件，彻底隔离路径复用竞态。
-2. **能力前置校验（零副作用失败）**：调用方必须声明 `OpenPurpose`（如 `ReadOnlyBlock`、`PrivateDurableWrite`、`TempSpill`、`ExternalScan`），`FileSystem` 在执行任何 `create`、`truncate` 或 `write` 副作用**之前**逐项校验后端能力位（`READ`、`WRITE`、`DURABLE_SYNC`、`DIRECT_IO`）。能力不足时立即返回 `ErrorKind::Unsupported`，绝不创建空文件或破坏现有文件。
+2. **能力前置校验与缓存策略（零副作用失败）**：调用方必须声明 `OpenPurpose`（`ReadOnlyBlock`、`PrivateDurableWrite`、`TempSpill`、`ExternalScan`），由 `OpenPurpose::cache_policy()` 确定性映射到 `CachePolicy::{SharedCache, BypassCache}`（彻底消除 L0 中的 `CellarManaged` 反向命名）。`FileSystem` 在执行任何 `create`、`truncate` 或 `write` 副作用**之前**逐项校验后端能力位（`READ`、`WRITE`、`DURABLE_SYNC`、`DIRECT_IO`）。能力不足时立即返回 `ErrorKind::Unsupported`，绝不创建空文件或破坏现有文件。
 3. **本地文件与对象存储分工**：Cellar 元数据与数据持久化通过 `brew-metastore` 的统一条件写对象存储接口（Store Contract C1–C9）覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；`brew-runtime::FileSystem` 负责本地文件与缓存/Spill 的高性能直通 I/O 句柄绑定（`LocalFsBackend`），对象存储模式下本地磁盘仅作缓存与 Spill，严禁跨本地盘与远端对象存储提交。
 
 ### 6.2 双路径路由
@@ -745,7 +746,7 @@ pub trait IoBackend: Send + Sync {
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
 | 1 | **单核慢读不阻塞热读 + 挂起/完成同瞬间无丢唤醒压测** | 将 `WorkerPool` 配置为 `worker_threads = 1`；注入可控延迟的模拟 `IoBackend` 构造慢未命中读（及慢外部输入/输出背压），同时提交热缓存命中读任务；另使用线程屏障在 100,000 次迭代中强制让 `commit_suspend` 与回调 `wake()` 同纳秒并发竞争 | 慢任务挂起立即让出唯一计算核，热读任务无阻塞率先完成；放行后慢任务准确续算；10 万次竞态压测结果：**0 次丢唤醒、0 次双唤醒、0 次同批数据重复消费** |
-| 2 | **取消与迟到 I/O 安全清理** | 通过故障注入让一笔 Spill 写入与一笔缓存块加载延迟 200 ms 后才完成；在 I/O 在途期间触发 `CancelToken` 取消任务，并额外测试一次 I/O 返回写入错误 | 底层完成前 `inflight_io > 0`，文件句柄有效、`RawBufferPin` 未提前解固定、对齐缓冲未提前释放复用；迟到完成回调**绝不重新入队**，仅递减 `inflight_io`；退出后内存预留、固定量与临时文件数全部严格归零 |
+| 2 | **取消与迟到 I/O 安全清理** | 通过故障注入让一笔 Spill 写入与一笔缓存块加载延迟 200 ms 后才完成；在 I/O 在途期间触发 `CancelToken` 取消任务，并额外测试一次 I/O 返回写入错误 | 底层完成前 `inflight_io > 0`，文件句柄有效、`CachedBlockPin` 未提前解固定、对齐缓冲未提前释放复用；迟到完成回调**绝不重新入队**，仅递减 `inflight_io`；退出后内存预留、固定量与临时文件数全部严格归零 |
 | 3 | **Thread-Local Slab 记账与 `transfer_to` 原子性** | 多线程并发在多个 `QueryBudget` 间高频执行小额预留/释放并频繁切换 Task；构造独占缓冲 `A -> B` 移交，先使 `B` 预算不足再使 `B` 预算充足 | 所有任务结束后每 `QueryBudget` 与 `EngineBudget` 余额零漂移；`B` 额度不足时移交失败，`A` 仍保有所有权与计费；`B` 额度充足时所有权与计费同步切换；两次尝试期间 `EngineBudget.used` 均**零波动** |
 | 4 | **四段水位触发跨查询 Spill 与 `ReservedHeadroom` 不可透支验证** | 设定受控小预算 `EngineBudget`：依次压测至 75%（验证预读收缩 → S3-FIFO 淘汰 → Cellar Flush 回调顺序）、85%（查询 A 触发对超额查询 B 的 `ReclaimRequest`，记录 B 实际归还与 A 获批时序）、92%（持续施压超过 `memory_reclaim_timeout_ms`，同时并发发起 `CriticalCommit` 预留） | 75% 按序执行三步回收；85% 下仅在 B 实际归还足够字节后 A 才获批；92% 处普通查询在有限超时内返回 `ErrorKind::ResourceExhausted` 且绝不突破 92%；并发 `CriticalCommit` 在 8% `ReservedHeadroom` 内稳定获批 |
 | 5 | **S3-FIFO 抗大表扫描污染对比测试** | 预热占缓存容量 60% 的热点工作集（模拟主键 SST 与高频字典页）进入 `Main Queue`，随后执行总量为缓存容量 5 倍的一次性顺序全表冷扫描，统计扫描期间及扫描后热点集的缓存命中率，并与同容量传统 LRU 对照 | S3-FIFO 将一次性冷扫块隔离在 10% `Small Queue` 内消化，热点工作集保留率与命中率显著高于传统 LRU（热点命中率无断崖式下跌），且无全局链表锁争抢 |

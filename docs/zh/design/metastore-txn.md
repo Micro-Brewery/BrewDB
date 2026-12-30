@@ -281,7 +281,7 @@ sequenceDiagram
 
 - **冷开 2 次依赖 RTT**：① `GET head`；② 按 `head.floor` 与 `head.batches` 并发 `GET checkpoints/<floor>`（及其引用的旧 Pack）与所有列出的 `wal/<first_commit>`；③ 依次 `apply` Checkpoint Root、Batches 与 `window` 构建内存状态。查询期间不再访问 Metastore 存储，仅读数据文件与按需读 Blob。
 - **热轮询（条件 GET）**：副本通过 `If-None-Match` 轮询 `head`；未变更返回 `304` 零 body，变更返回 `200` 及新 `window`（若落后超过 `window` 则并发拉取缺失批）。被查询表在后台每 **`S/2`** 自动刷新，使每张热表每 `S` 仅耗约 2 次 Head 读，与查询 QPS 无关。写者自身不轮询自己持有的表。
-- **严格以发出时刻计时**：副本视图滞后 `S`（默认 `1 s`；`S = 0` 为严格线性读，且所有写语句的读路径强制采用 `S = 0`）、Head 确认超时 `G = 10 s` 以及查询数据保留上限 `T = 1 h`，**全部自确认 `GET head` 发出时刻起算（绝不以收到应答时刻起算）**，防止阻塞应答把陈旧 Head 伪装成新鲜状态。
+- **严格以发出时刻计时**：副本视图滞后 `S`（`brew-txn::ViewLag`，默认 `1 s`，`Duration::ZERO` 规范化等价于 `Linearizable`；写语句读路径强制 `S = 0`）、Head 确认超时 `G = 10 s` 以及查询数据保留上限 `T = 1 h`（`brew-cellar::TableReadView` 强制校验 `T > max(S, G)` 且 `now >= deadline` 即过期），**全部自确认 `GET head` 发出时刻起算（绝不以收到应答时刻起算）**，防止阻塞应答把陈旧 Head 伪装成新鲜状态。
 - **主键 LSM-SST 切换与 Schema 演进**：
   - 副本跟进新版本时直接从 `TableState` 获取已提交的 L0/L1+ 主键 LSM-SST 列表（经 Head Log 的 `AddPkSst`/`ReplacePkSstRuns` 与 Checkpoint 原子切换），连同文件列表、Schema 与统计一起生效；SST 块按需经共享 `BufferManager` S3-FIFO 缓存与 Filter Block 探测，无需全量阻塞加载独立索引文件。
   - 副本自动接受 Schema 拓宽（新增列、安全类型扩宽、放宽可空性），对破坏兼容变更拒绝查询直至重载；已规划查询按列名与受检转换回答。
@@ -380,7 +380,7 @@ sequenceDiagram
 | **I6** | 跨表 2PC 事务在全部参与表同时生效或同时不生效，且每个 `(table, commit)` 的状态仅取决于截止该 `commit` 的本表日志记录 |
 | **I7** | 从滞后边界 `S` 内确认的 Head 启动的查询，在至少 `T - max(S, G)` 内稳定读到该状态；超过保留期后要么返回正确行要么返回明确错误，绝不返回错误行 |
 | **I8** | 回放严格确定性：应用相同记录序列产出完全相同状态，每个 `commit` 唯一命名一个状态，且 `commit = n` 的 Checkpoint 与从零回放至 `n`（含 PK 索引等派生集合）完全等价 |
-| **I9** | 单表内按主键可见性严格遵循提交序：较晚被接受的写覆盖较早写，删除精确隐藏早于其 `seq` 的版本 |
+| **I9** | 单表内按主键可见性严格遵循提交序：有效行满足 `row_seq > 0`，较晚被接受的写覆盖较早写，经快照裁剪后的删除精确隐藏 `row_seq <= effective_del_seq` 的版本 |
 | **I10** | 流式源位点仅与其覆盖的数据状态在同一原子记录中共同持久化 |
 | **I11** | 遇到不识别的 `format`、`features` 或 Action 的读者必须 Fail-Closed 拒绝该表，绝不静默跳过 |
 | **I12** | 每次提交后的表状态等价于按提交序逐个串行执行全部已接受写（含读依赖写），且每个主键至多存在 1 条存活行 |
