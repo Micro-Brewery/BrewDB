@@ -39,6 +39,7 @@ use crate::memory::{
     SoftReclaimStage,
 };
 
+// S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
 const MAX_S3FIFO_FREQ: u8 = 3;
 const QUEUE_SMALL: u8 = 0;
 const QUEUE_MAIN: u8 = 1;

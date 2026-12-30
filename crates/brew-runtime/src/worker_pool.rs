@@ -19,19 +19,9 @@ use crate::config::{RuntimeConfig, WorkerPoolConfig, compute_background_quota};
 use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
 
-// Eight full steal batches per worker. Excess analytical work stays runnable
-// in the global FIFO without charging the submission counters a second time.
-const LOCAL_CAPACITY: usize = 256;
-// Bound the work inside the injection lock, leaving most tasks local.
-const OVERFLOW_BATCH: usize = 32;
-const MAX_STEAL_BATCH: usize = 32;
-
-/// Maximum consecutive local Chase-Lev deque pops before forcibly polling `Interactive`
-/// global work (`docs/zh/design/runtime.md` §2.2).
-const LOCAL_POLL_STREAK_LIMIT: u32 = 16;
-
-/// Short spin-backoff iterations before parking an idle worker thread.
-const PARK_SPIN_ITERS: u32 = 32;
+use crate::constants::worker_pool::{
+    LOCAL_CAPACITY, LOCAL_POLL_STREAK_LIMIT, MAX_STEAL_BATCH, OVERFLOW_BATCH, PARK_SPIN_ITERS,
+};
 
 /// High bit of `submit_gate` indicating the pool is shutting down and rejecting new work.
 const SUBMIT_SHUTDOWN_BIT: usize = 1 << (usize::BITS - 1);

@@ -1131,7 +1131,7 @@ impl MemoryReservation {
 
             let wait_slice = deadline
                 .saturating_duration_since(now)
-                .min(Duration::from_millis(10));
+                .min(crate::constants::memory::RECLAIM_WAIT_STEP);
             let guard = engine
                 .reclaim_mutex
                 .lock()

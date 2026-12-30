@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use brew_common::{BrewError, ErrorKind};
 
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
+use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;
 use crate::memory::{
     AllocationPriority, BudgetDomain, BudgetNode, MemoryManager, MemoryPressure, MemoryReservation,
@@ -1061,6 +1062,7 @@ mod linux_uring {
     use super::{IoBackend, IoCompletion, IoOp, IoOutcome, IoSubmission, IoToken};
     use crate::fs::FileHandle;
 
+    // Reserved completion tags keep control CQEs distinct from request tokens.
     const WAKE_USER_DATA: u64 = u64::MAX - 1;
     const CANCEL_USER_DATA: u64 = u64::MAX;
 
@@ -2261,7 +2263,7 @@ impl IoManager {
 
                     let wait_slice = deadline
                         .saturating_duration_since(now)
-                        .min(Duration::from_millis(5));
+                        .min(ADMISSION_WAIT_STEP);
                     let guard = self
                         .handle
                         .inner
@@ -2310,7 +2312,7 @@ impl IoManager {
             }
             let wait_slice = deadline
                 .saturating_duration_since(now)
-                .min(Duration::from_millis(5));
+                .min(ADMISSION_WAIT_STEP);
             let guard = self
                 .handle
                 .inner
@@ -2968,10 +2970,14 @@ impl IoManager {
 }
 
 fn io_dispatch_loop(inner: Arc<IoManagerInner>) {
-    let mut batch = Vec::with_capacity(64);
+    // Reserve one default queue depth as a growth hint, never a completion limit.
+    let mut batch = Vec::with_capacity(crate::config::DEFAULT_IO_MAX_CONCURRENCY);
     while !inner.shutdown.load(Ordering::Acquire) {
         batch.clear();
-        match inner.backend.poll_completions(&mut batch, 5_000) {
+        match inner
+            .backend
+            .poll_completions(&mut batch, COMPLETION_POLL_TIMEOUT_US)
+        {
             Ok(0) => continue,
             Ok(_) => {
                 for comp in batch.drain(..) {
@@ -2991,7 +2997,7 @@ fn io_dispatch_loop(inner: Arc<IoManagerInner>) {
                 if inner.shutdown.load(Ordering::Acquire) || err.kind() == ErrorKind::Cancelled {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1));
+                thread::sleep(POLL_ERROR_BACKOFF);
             }
         }
     }
