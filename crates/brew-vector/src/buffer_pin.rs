@@ -16,6 +16,21 @@ use std::sync::Arc;
 /// 1. Every call to [`Self::as_bytes`] returns the **exact same pointer address and byte length**
 ///    (i.e. stable dereference address, never reallocating or moving the backing slice).
 /// 2. The underlying bytes remain strictly immutable and valid for reads until `self` is dropped.
+///
+/// Safe Rust code cannot implement this trait without acknowledging the `unsafe` soundness contract:
+///
+/// ```compile_fail
+/// use brew_vector::BufferPin;
+///
+/// #[derive(Debug)]
+/// struct BadPin(Vec<u8>);
+///
+/// impl BufferPin for BadPin {
+///     fn as_bytes(&self) -> &[u8] {
+///         &self.0
+///     }
+/// }
+/// ```
 pub unsafe trait BufferPin: Send + Sync + fmt::Debug + 'static {
     /// Returns the pinned immutable byte slice at a stable memory address.
     fn as_bytes(&self) -> &[u8];
