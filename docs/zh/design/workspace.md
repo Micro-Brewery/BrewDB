@@ -241,7 +241,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | `log.filter` | 空 | 逗号分隔的 `module=level` 规则，模块唯一，例如 `brew_runtime=warn,brew_runtime::io=debug`。按完整 `::` 段匹配，最长前缀优先。 |
 | `log.queue.capacity` | 4096 | 1–65536 条。假设每秒 4 万条，可容纳约 102 ms 的输出停顿。按每条 512 字节估计，载荷约为 2 MiB。这些是选型假设，字符串实际长度可变，没有字节硬上限。 |
 
-`error!`、`warn!`、`info!`、`debug!`、`trace!` 默认使用 `module_path!()`。模块顶部按需导入宏，例如 `use brew_common::{warn, error};`。不可变的预排序规则在参数求值、分配、读取任务及加锁前完成过滤。Worker 启动时通过 `set_task_reader` 注册线程本地函数指针，可返回查询 ID 和可选的任务编号。common 保持零 Runtime 依赖。日志按需读取 ID 并持有格式化后的消息和类型化字段，例如 `info!(target: "io", event_code: "READ", { bytes: n, cached: true }, "read {} blocks", count)`。预留容量和调用 `sync_channel` 的 `try_send` 时，短暂持有读锁保护发送端生命周期。队满时所有级别均丢弃新记录。独立 OS 写线程逐行编码和输出。关闭时先停止接收，等在途发送结束，断开发送端，排空、刷新并等待线程结束。输出永久阻塞也会拖住关闭。
+`error!`、`warn!`、`info!`、`debug!`、`trace!` 默认使用 `module_path!()`。模块顶部按需导入宏，例如 `use brew_common::{warn, error};`。不可变的预排序规则在参数求值、分配、读取任务及加锁前完成过滤。每条通过过滤的事件在生产者侧读取一次 [CurrentThread](current-thread.md)。宏保留 `query_id`、`task_id` 和 `worker_id` 用于自动归属。common 保持零 Runtime 依赖。记录按值持有身份快照、格式化后的消息和类型化字段，例如 `info!(target: "io", event_code: "READ", { bytes: n, cached: true }, "read {} blocks", count)`。预留容量和调用 `sync_channel` 的 `try_send` 时，短暂持有读锁保护发送端生命周期。队满时所有级别均丢弃新记录。独立 OS 写线程逐行编码和输出。关闭时先停止接收，等在途发送结束，断开发送端，排空、刷新并等待线程结束。输出永久阻塞也会拖住关闭。
 
 服务注册表只注册一批无标签指标。`log.written_total` 统计主输出写成功次数，`log.dropped_total` 统计队满和断连拒绝次数，`log.write_errors_total` 统计写入和刷新失败次数。`log.queue.depth` 包含预留槽位，排除正在写的记录。`log.queue.capacity` 固定。关闭后仍可读最终计数，尽力写入的应急标准错误不计入主输出。参见[事件与隐私规则](server.md#64-结构化运行日志与关键诊断事件)和[实测](../../perf/4-logging.md)。
 

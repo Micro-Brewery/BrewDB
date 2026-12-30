@@ -82,7 +82,7 @@
 
 ## 2. 线程模型与 `WorkerPool` 调度（`brew-runtime`）
 
-进程日志如何关联执行时间片，参见 [CurrentThread 提案](current-thread.md)。
+进程日志如何关联执行时间片，参见 [CurrentThread 设计](current-thread.md)。
 
 ### 2.1 计算与网络/磁盘彻底解耦
 
@@ -127,11 +127,11 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
-M0.3f 复用工作线程已有的线程本地状态 `CURRENT_WORKER`。此前它只标识线程池和本地队列。窃取或恢复后，只有调度循环知道实际领取的任务，因此在这里将调度器交付的 `Arc` 移入当前任务槽位。`run_slice` 与归还 Lease 后的 `after_slice` 都借用这份任务，避免每片新增引用计数操作。Pipeline 重新入队时升级已有的自身弱引用。正常完成或捕获 panic 后，Worker 先清空槽位，再析构任务或领取下一项工作。
+M0.3f 只在 `worker_loop` 成功领取任务、建立租约后绑定 [CurrentThread](current-thread.md)。每个时间片至多读取一次查询和可选任务编号，使用实际执行线程的索引，覆盖窃取与恢复。调度器将任务 `Arc` 留在栈上，`CURRENT_WORKER` 只路由本地队列。PipelineTask 复用原有编号，重新入队时升级已有的自身弱引用。
 
-线程启动时向[进程日志](workspace.md#46-进程日志)注册一个读取函数指针，退出时移除。只有通过过滤的事件才读取当前任务的 `query_id()` 和可选的 `task_id()`。PipelineTask 暴露已有的执行内编号，闭包任务只有查询 ID。调度时无需复制 ID，写线程只接收值，不持有任务。
+作用域覆盖 `run_slice`、归还租约、正常返回后的 `after_slice` 和捕获回调 panic 后的报告。在释放调度引用和下次轮询前恢复原身份。[进程日志](workspace.md#46-进程日志)只在过滤通过后复制身份值。内存仍按预留令牌归属结算。
 
-每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
+每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过显式归还及 `Drop` 兜底保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
 
 ```rust
 use std::sync::Arc;
@@ -164,41 +164,24 @@ pub trait RunnableTask: Send + Sync + 'static {
 }
 
 pub struct WorkerLease {
-    pool: Arc<WorkerPoolInner>,
+    pool: Option<Arc<WorkerPoolInner>>,
     worker_id: usize,
     priority: TaskPriority,
     borrowed_for_bg: bool,
     pipeline_concurrency_slot: Option<Arc<AtomicU32>>,
+    yield_recorded: AtomicBool,
 }
 
 impl WorkerLease {
-    #[inline]
     pub fn worker_id(&self) -> usize { self.worker_id }
-
-    /// 供后台任务在 Morsel/Chunk 边界轮询是否需要快速让出计算核。
-    #[inline]
-    pub fn should_yield(&self) -> bool {
-        if self.priority != TaskPriority::Background {
-            return false;
-        }
-        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
-        if fg_waiting == 0 {
-            return false;
-        }
-        self.borrowed_for_bg
-            || self.pool.active_bg_workers.load(Ordering::Relaxed) > self.pool.bg_quota
-    }
+    /// 后台任务在 Morsel 或 Chunk 边界轮询，向前台工作让出借用的核。
+    pub fn should_yield(&self) -> bool;
+    fn release(&mut self) -> Option<Arc<WorkerPoolInner>>;
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(slot) = &self.pipeline_concurrency_slot {
-            slot.fetch_sub(1, Ordering::AcqRel);
-        }
-        if self.priority == TaskPriority::Background {
-            self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.release();
     }
 }
 

@@ -2,19 +2,19 @@
 
 [中文](../../zh/design/current-thread.md) · English
 
-**L2 proposal for review. Unimplemented and unmeasured.** Under the [single-node service goals](../arch/goal.md) and [architecture](../arch/architecture.md), one Engine per process shares one Runtime across sessions and databases. A worker can serve successive queries, and a task can resume on another worker. A log record needs to answer one question. Who was executing on this thread when the message was emitted?
+**L2 implementation and measurements for M0.3f.** Under the [single-node service goals](../arch/goal.md) and [architecture](../arch/architecture.md), one Engine per process shares one Runtime across sessions and databases. A worker can serve successive queries, and a task can resume on another worker. A log record needs to answer one question. Who was executing on this thread when the message was emitted?
 
-The [WorkerPool](runtime.md) would bind a copyable identity for one synchronous slice after claiming a task. Business code just calls `warn!("retrying read")`. After filtering, the Logger copies the identity on the producer thread. Delayed output still identifies the original slice.
+The [WorkerPool](runtime.md) binds a copyable identity for one synchronous slice after claiming a task. Business code just calls `warn!("retrying read")`. After filtering, the Logger copies the identity on the producer thread. Delayed output still identifies the original slice.
 
-## 1. Current behavior and proposed change
+## 1. Revision history and measured change
 
 | Revision | Source of identity | Cost and boundary |
 | --- | --- | --- |
 | [Rewrite base 1e6d746f](https://github.com/Micro-Brewery/BrewDB/blob/1e6d746fc7cd3d3404f8d7f2f333c17013d0b117/crates/brew-runtime/src/worker_pool.rs) | `CURRENT_WORKER` holds only pool identity and the local deque. `RunnableTask` has `query_id()` and `after_slice(self: Arc<Self>)` consumes a reference. | The [roadmap](../roadmap.md) reaches M0.3e. `brew-common` has metrics. Process logging and CurrentThread are absent. |
 | M0.3f in [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) at `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) moves the scheduled `Arc` into an active task slot in `CURRENT_WORKER`. Both callbacks borrow the task. The worker installs a `TASK_READER` function pointer at startup and removes it at exit. | The [logging module](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) calls back for query and optional task IDs only after filtering, temporarily takes the callback to prevent recursion and catches panics. Dispatch neither copies IDs nor clones the task. |
-| This proposal | Each dispatch installs a separate `ThreadStatus`. Readers copy values only. | Silent slices also pay for identity extraction and TLS restoration. Enabled events avoid task callbacks and borrows. The net effect needs measurement. |
+| M0.3f with CurrentThread | Each dispatch installs a separate `ThreadStatus`. Readers copy values only. | Silent slices also pay for identity extraction and TLS restoration. Enabled events avoid task callbacks and borrows. See the [controlled comparison](../../perf/4-logging.md). |
 
-[PR #12’s performance report](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) compares `1e6d746f`, `04ba1153` and `b3dd7fe3`. The earlier cost of copying identity per slice warrants retesting. The report supplies no fresh measurement of `362f6249` or of this proposal.
+[PR #12’s performance report](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) compares `1e6d746f`, `04ba1153` and `b3dd7fe3`. The new run compares the original base, merge base `931db0ba`, callback build `362f6249` and the scoped implementation separately.
 
 ## 2. What to borrow from ClickHouse
 
@@ -30,7 +30,7 @@ DuckDB’s `parallel/thread_context.hpp` groups a per-thread profiler and logger
 
 ## 3. Values and lexical scope
 
-Following the [workspace rules](workspace.md), `brew-common::current_thread` uses only `std` and the existing `QueryId`. This sketch illustrates the proposed interface and restoration logic. `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. Neither becomes a persistent or protocol ID.
+Following the [workspace rules](workspace.md), `brew-common::current_thread` uses only `std` and the existing `QueryId`. This sketch summarizes the [implementation](../../../crates/brew-common/src/current_thread.rs). `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. Neither becomes a persistent or protocol ID.
 
 ```rust
 use crate::QueryId;
@@ -64,7 +64,8 @@ impl CurrentThread {
         impl Drop for Restore {
             fn drop(&mut self) { STATUS.set(self.0) }
         }
-        let _restore = Restore(STATUS.replace(next), PhantomData);
+        let _restore = Restore(STATUS.get(), PhantomData);
+        STATUS.set(next);
         f()
     }
 }
@@ -126,14 +127,13 @@ Keep process logger initialization at the [service boundary](server.md). Start t
 
 ## 6. Migration and future scope
 
-1. Review this proposal independently on the M0.3e base. At implementation time add and test `brew-common::current_thread` first, then switch the scheduler and process logging together. No change to PR #12 is required.
-2. Starting from the base, update `RunnableTask`, all callers, tests and bilingual L2 designs together. Add optional `task_id()` and borrowing `after_slice(&self)` so the last scheduled reference cannot be consumed inside the scope. Reuse [PipelineTask numbering and weak-reference resubmission](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-pipeline/src/task.rs).
-3. If PR #12 is present by then, retain those borrowing semantics. Remove `TASK_READER`, `set_task_reader`, `current_task_ids`, the logging-specific task slot and its `Arc` ownership. Keep the scheduler’s own `Arc` and the separate `CURRENT_WORKER` for local queue routing by pool ID. Never run both attribution paths together.
-4. Update the enabled-event count assertions in [PR #12’s runtime test](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/tests/logging.rs). Revisit per-poll binding, a shared `ThreadGroup` or resource aggregation only with concrete consumers, lifecycle rules and measurements. This proposal adds none of those interfaces or memory policies.
+M0.3f retains the optional `RunnableTask::task_id()` and borrowing `after_slice(&self)` contract. [PipelineTask](../../../crates/brew-pipeline/src/task.rs) keeps its execution-local number and upgrades its existing weak reference on resubmission. [WorkerPool](../../../crates/brew-runtime/src/worker_pool.rs) owns the scheduled reference until after restoration. Its independent `CURRENT_WORKER` only routes local queues by pool ID. The logger has no task slot, reader callback or TLS of its own.
 
-## 7. Acceptance matrix for implementation
+Per-poll scopes, shared `ThreadGroup` state and resource aggregation would need concrete consumers, lifecycle rules and measurements. This implementation leaves memory policies unchanged.
 
-These checks belong to the implementation PR. Add unit or integration cases to the owning crates, use barriers and channels to control interleavings and isolate each global Logger configuration in its own process. Run `cargo test -p brew-common -p brew-runtime -p brew-pipeline` and `cargo test -p brew-runtime --features keg` and verify that each case executed.
+## 7. Acceptance matrix
+
+Run `cargo test -p brew-common -p brew-runtime -p brew-pipeline` and `cargo test -p brew-runtime --features keg`. The [scope probes](../../../crates/brew-common/src/current_thread.rs) count status reads separately from [dispatch and migration tests](../../../crates/brew-runtime/tests/logging.rs). Channels control steals, overlapping continuations and the delayed writer. Each [output scenario](../../../crates/brew-common/tests/logging.rs) uses an isolated logger process. [Pipeline races](../../../crates/brew-pipeline/src/task.rs), [cancellation and yields](../../../crates/brew-pipeline/tests/execution.rs) and [memory accounting](../../../crates/brew-runtime/tests/memory_manager.rs) exercise real owners.
 
 | Case | Exercise | Required observation |
 | --- | --- | --- |

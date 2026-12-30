@@ -82,7 +82,7 @@ The diagram below depicts control flow (thin arrows) and data/I/O flow (thick ar
 
 ## 2. Threading Model and `WorkerPool` Scheduling (`brew-runtime`)
 
-See the [CurrentThread proposal](current-thread.md) for slice attribution in process logs.
+See the [CurrentThread design](current-thread.md) for slice attribution in process logs.
 
 ### 2.1 Complete Decoupling of Compute from Network and Disk
 
@@ -127,11 +127,11 @@ Background maintenance shares the same `WorkerPool` as foreground queries and en
 
 ### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
 
-M0.3f uses the worker's existing thread-local `CURRENT_WORKER` for task identity. Previously it identified only the pool and local deque. Only the dispatch loop knows which task was actually claimed after stealing or resumption. It moves the scheduled `Arc` into the worker's active task slot. Both `run_slice` and `after_slice` borrow that task across lease release, avoiding a per-slice reference count increment. The pipeline upgrades its existing weak self-reference when enqueueing. After completion or a caught panic the worker empties the slot before dropping the task or polling again.
+In M0.3f only `worker_loop` binds [CurrentThread](current-thread.md), after a successful claim and lease creation. Each slice reads its query and optional task number at most once and uses the executing worker index. This covers steals and resumption. The scheduler keeps its task `Arc` on the stack. `CURRENT_WORKER` only routes local queues. PipelineTask reuses its number and upgrades its existing weak reference for resubmission.
 
-At thread startup the worker installs one function pointer with [process logging](workspace.md#46-process-logging) and removes it on exit. Only enabled events read `query_id()` and optional `task_id()` from the active task. PipelineTask exposes its existing execution-local number. Closure tasks have only a query ID. No IDs are copied at dispatch. The writer receives values without retaining the task.
+The scope covers `run_slice`, lease return, `after_slice` on normal return and any caught callback panic report. It restores the previous identity before task drop and the next poll. [Process logging](workspace.md#46-process-logging) copies values only after filtering. Memory ownership continues to follow reservation tokens.
 
-Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). `WorkerLease`'s `Drop` guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
+Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). Explicit lease release with a `Drop` fallback guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
 
 ```rust
 use std::sync::Arc;
@@ -164,41 +164,24 @@ pub trait RunnableTask: Send + Sync + 'static {
 }
 
 pub struct WorkerLease {
-    pool: Arc<WorkerPoolInner>,
+    pool: Option<Arc<WorkerPoolInner>>,
     worker_id: usize,
     priority: TaskPriority,
     borrowed_for_bg: bool,
     pipeline_concurrency_slot: Option<Arc<AtomicU32>>,
+    yield_recorded: AtomicBool,
 }
 
 impl WorkerLease {
-    #[inline]
     pub fn worker_id(&self) -> usize { self.worker_id }
-
-    /// Polled by background tasks at Morsel/Chunk boundaries to yield cores promptly.
-    #[inline]
-    pub fn should_yield(&self) -> bool {
-        if self.priority != TaskPriority::Background {
-            return false;
-        }
-        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
-        if fg_waiting == 0 {
-            return false;
-        }
-        self.borrowed_for_bg
-            || self.pool.active_bg_workers.load(Ordering::Relaxed) > self.pool.bg_quota
-    }
+    /// Poll at Morsel or Chunk boundaries to yield borrowed cores to foreground work.
+    pub fn should_yield(&self) -> bool;
+    fn release(&mut self) -> Option<Arc<WorkerPoolInner>>;
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(slot) = &self.pipeline_concurrency_slot {
-            slot.fetch_sub(1, Ordering::AcqRel);
-        }
-        if self.priority == TaskPriority::Background {
-            self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.release();
     }
 }
 

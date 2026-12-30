@@ -2,19 +2,19 @@
 
 中文 · [English](../../en/design/current-thread.md)
 
-**L2 提案，待评审，尚未实现或测量。** 在[单节点服务目标](../arch/goal.md)和[总体架构](../arch/architecture.md)下，每个进程只有一个 Engine，所有会话和数据库共用一个 Runtime。一个工作线程先后运行多个查询，同一个任务也能换线程继续执行。日志要回答的是“发出这条消息时，谁正在这个线程上执行？”
+**M0.3f 的 L2 实现与测量。** 在[单节点服务目标](../arch/goal.md)和[总体架构](../arch/architecture.md)下，每个进程只有一个 Engine，所有会话和数据库共用一个 Runtime。一个工作线程先后运行多个查询，同一个任务也能换线程继续执行。日志要回答的是“发出这条消息时，谁正在这个线程上执行？”
 
-建议由 [WorkerPool](runtime.md) 在领取任务后，为一次同步时间片绑定一份可复制的身份。业务只写 `warn!("retrying read")`。Logger 过滤后在生产者线程读取副本，即使写线程延迟输出，消息仍归属于原时间片。
+由 [WorkerPool](runtime.md) 在领取任务后，为一次同步时间片绑定一份可复制的身份。业务只写 `warn!("retrying read")`。Logger 过滤后在生产者线程读取副本，即使写线程延迟输出，消息仍归属于原时间片。
 
-## 1. 现状与变更范围
+## 1. 版本演进与测量范围
 
 | 版本 | 身份从哪里来 | 成本与边界 |
 | --- | --- | --- |
 | [重写基线 1e6d746f](https://github.com/Micro-Brewery/BrewDB/blob/1e6d746fc7cd3d3404f8d7f2f333c17013d0b117/crates/brew-runtime/src/worker_pool.rs) | `CURRENT_WORKER` 只保存池标识和本地双端队列。`RunnableTask` 有 `query_id()`，`after_slice(self: Arc<Self>)` 消费引用。 | [路线图](../roadmap.md) 已到 M0.3e。`brew-common` 有 metrics，尚无进程 Logger 或 CurrentThread。 |
 | [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) 的 M0.3f，固定在 `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) 把调度已有的 `Arc` 移入 `CURRENT_WORKER` 的活动任务槽，两个回调借用任务。线程启动时安装 `TASK_READER` 函数指针，退出时移除。 | [日志模块](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) 只在事件通过过滤后回调任务读取查询和可选任务号，临时取走回调以防递归，并捕获 panic。派发时不复制身份，也不额外克隆任务。 |
-| 本提案 | 每次派发写入独立的 `ThreadStatus`。所有读者只复制值。 | 静默时间片也要取身份和恢复 TLS。每条启用的日志省去任务回调与借用，净收益待测。 |
+| M0.3f 的 CurrentThread 实现 | 每次派发写入独立的 `ThreadStatus`。所有读者只复制值。 | 静默时间片也要取身份和恢复 TLS。每条启用的日志省去任务回调与借用，见[分项对照](../../perf/4-logging.md)。 |
 
-[PR #12 的性能报告](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) 比较 `1e6d746f`、`04ba1153` 和 `b3dd7fe3`。早期版本逐片复制身份的成本值得复查。报告中的数字既不能代表 `362f6249` 的重测，也不能证明本方案的性能。
+[PR #12 的性能报告](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) 比较 `1e6d746f`、`04ba1153` 和 `b3dd7fe3`。本次分别重测原始基线、合并基线 `931db0ba`、回调版 `362f6249` 和作用域实现。
 
 ## 2. 借鉴 ClickHouse 的范围
 
@@ -30,7 +30,7 @@ DuckDB 的 `parallel/thread_context.hpp` 将线程级分析器与 Logger 放在�
 
 ## 3. 值与词法作用域
 
-按[工作区约束](workspace.md)，`brew-common::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例为拟议接口与恢复逻辑。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。
+按[工作区约束](workspace.md)，`brew-common::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例概括[现有实现](../../../crates/brew-common/src/current_thread.rs)。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。
 
 ```rust
 use crate::QueryId;
@@ -64,7 +64,8 @@ impl CurrentThread {
         impl Drop for Restore {
             fn drop(&mut self) { STATUS.set(self.0) }
         }
-        let _restore = Restore(STATUS.replace(next), PhantomData);
+        let _restore = Restore(STATUS.get(), PhantomData);
+        STATUS.set(next);
         f()
     }
 }
@@ -126,14 +127,13 @@ sequenceDiagram
 
 ## 6. 迁移与后续范围
 
-1. 在 M0.3e 基线上独立评审此提案。实现时先加入并测试 `brew-common::current_thread`，再让调度器和进程日志在同一次切换中使用它。无需修改 PR #12。
-2. 若从基线实施，同步更新 `RunnableTask`、所有调用方、测试及双语 L2，增加可选 `task_id()` 和借用式 `after_slice(&self)`，避免最后一个任务引用在作用域内被消费。复用 [PipelineTask 的编号与弱引用续调方式](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-pipeline/src/task.rs)。
-3. 若届时已含 PR #12，保留上述借用语义。删除 `TASK_READER`、`set_task_reader`、`current_task_ids`、日志专用任务槽及其 `Arc` 持有关系。保留调度本身的 `Arc` 和独立的 `CURRENT_WORKER`，后者继续按池标识路由本地队列。不要用两条路径同时归属。
-4. 更新 [PR #12 的运行时测试](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/tests/logging.rs)中按启用事件计数的断言。未来仅在有真实消费者、生命周期规则和性能证据后，另议每次 poll 的绑定、共享 `ThreadGroup` 或资源汇总。本提案不增加这些接口或新的内存治理。
+M0.3f 保留可选的 `RunnableTask::task_id()` 和借用式 `after_slice(&self)`。[PipelineTask](../../../crates/brew-pipeline/src/task.rs) 复用执行内编号，重新提交时升级现有弱引用。[WorkerPool](../../../crates/brew-runtime/src/worker_pool.rs) 持有调度引用，直至身份恢复后才释放。独立的 `CURRENT_WORKER` 只按池标识路由本地队列。Logger 无任务槽、身份回调或专用 TLS。
+
+每次 poll 的绑定、共享 `ThreadGroup` 和资源汇总需另有真实消费者、生命周期规则与测量依据。本次保持内存治理策略不变。
 
 ## 7. 实现验收矩阵
 
-以下是实现 PR 的验收计划。将用例放入所属 crate 的单元或集成测试，以屏障和通道控制交错。每种全局 Logger 配置单独起进程。运行 `cargo test -p brew-common -p brew-runtime -p brew-pipeline` 和 `cargo test -p brew-runtime --features keg`，核对每个用例确实执行。
+运行 `cargo test -p brew-common -p brew-runtime -p brew-pipeline` 和 `cargo test -p brew-runtime --features keg`。[作用域探针](../../../crates/brew-common/src/current_thread.rs)单独统计状态读取次数，[派发与迁移测试](../../../crates/brew-runtime/tests/logging.rs)用通道控制窃取、续调重叠与写线程暂停。各[输出场景](../../../crates/brew-common/tests/logging.rs)隔离进程级 Logger。[Pipeline 唤醒竞争](../../../crates/brew-pipeline/src/task.rs)、[取消与让出](../../../crates/brew-pipeline/tests/execution.rs)、[内存结算](../../../crates/brew-runtime/tests/memory_manager.rs)均覆盖真实实现。
 
 | 用例 | 操作 | 必须观察到 |
 | --- | --- | --- |

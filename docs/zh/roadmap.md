@@ -240,7 +240,7 @@ flowchart LR
 
 **M0.3e 排在 M0.3d 之后、M0.4 之前。** 冻结纯 `std` 的[指标框架](design/workspace.md#45-共享指标)和 [Runtime 注册](design/runtime.md#72-运行时指标)。验证共享计数器与仪表句柄、两位有效数字的原子 HDR 直方图、注册校验与整批回滚、弱引用生命周期，以及服务进程同一注册表与五个组件快照及启用时的进程级 Keg 快照一致。通过[并发写入与采集对照](../perf/2-histogram.md)比较互斥锁和每 Worker 本地合并。导出与性能剖析留在后续阶段。 验证[分片记账](../perf/3-memory-tracker.md)、跨线程释放、扩缩及归属移交，保持准入和预留峰值语义。
 
-**M0.3f 排在 M0.3e 之后、M0.4 之前。** 冻结[进程日志](design/workspace.md#46-进程日志)、按需读取任务身份的机制与[当前事件](design/server.md#64-结构化运行日志与关键诊断事件)。在共享注册表核对队列过载、输出失败和关闭结果，验证迁移、异常展开、过滤与脱敏，[实测生产者和调度开销](../perf/4-logging.md)。
+**M0.3f 排在 M0.3e 之后、M0.4 之前。** 冻结[进程日志](design/workspace.md#46-进程日志)、[CurrentThread 时间片身份归属](design/current-thread.md)与[当前事件](design/server.md#64-结构化运行日志与关键诊断事件)。在共享注册表核对队列过载、输出失败和关闭结果，验证迁移、异常展开、过滤与脱敏，[实测生产者和调度开销](../perf/4-logging.md)。
 
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
@@ -611,6 +611,7 @@ cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # 含 10 万次无
 cargo test -p brew-common --lib metrics
 cargo test -p brew-common --test metrics
 cargo test -p brew-common --test logging
+cargo test -p brew-common -p brew-runtime -p brew-pipeline
 cargo test -p brew-runtime --test logging
 cargo test -p brew-runtime --features keg --test logging
 cargo tree -p brew-common --edges normal

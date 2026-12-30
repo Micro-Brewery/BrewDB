@@ -1,47 +1,67 @@
-# 4. Process logging and task attribution
+# 4. Process logging and CurrentThread
 
-Reading IDs only for enabled events reduced the median cost of a self-rescheduling slice from 124.78 to 108.82 ns (−12.8%). The result was 2.44 ns (+2.3%) above the merge base. A disabled DEBUG call took 4.68 ns with zero observed allocations. Enabled producers took 18.5% longer in this comparison.
+Binding [CurrentThread](../en/design/current-thread.md) once per dispatch adds **4.53 ns (+4.18%)** to the median shortest slice compared with the task reader at `362f6249`. The increase recurs in all three process orders, even before Logger startup. A disabled DEBUG costs 4.97 ns after subtracting a paired empty loop, with zero event allocations. The enabled INFO timings overlap substantially. They give no reliable evidence of a speedup.
 
-## Method and results
+## Controls
 
-Run release builds with default features on a 40-vCPU Xeon Platinum 8168 KVM guest, x86-64 Linux, Rust 1.98.1. All processes share CPUs 8–9 without individual thread pinning. Build from separate clean archives and run sequentially in the order base, previous, candidate. Repeat in reverse order, then in the original order. Each process runs ten batches per workload. Discard the first warmup per workload per process and pool the remaining 27 batch means. Entries show median ns/call and inclusive quartiles. The counting system allocator below is identical across versions.
+The [earlier investigation](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) used an earlier callback build and did not subtract loop cost. These are fresh measurements on 2026-12-30. Each build used a separate clean Git archive, release defaults, locked dependencies, Rust 1.98.1 (LLVM 22.1.8) and Linux 6.8.0-147-generic x86-64 on a 40-vCPU Xeon Platinum 8168 KVM guest. All timed processes shared CPUs 8 and 9 without individual thread pinning. One worker used the default pool settings except for the thread count. A counting System allocator was present only in the driver.
 
-| Workload | Calls per batch | Base `1e6d746f` | Previous PR `04ba1153` | Candidate `b3dd7fe3` |
+| Build | Commit | Timed executable SHA-256 |
+| --- | --- | --- |
+| Original base | `1e6d746fc7cd3d3404f8d7f2f333c17013d0b117` | `31838c9793fc4c59b38eb4e8188f788015894040f3f9a1ad44000ce180ea05a5` |
+| Merge base | `931db0bacbd7955ad43649b845b8c9bba170ca76` | `31838c9793fc4c59b38eb4e8188f788015894040f3f9a1ad44000ce180ea05a5` |
+| Callback | `362f624972cb24fab87ee71a5c2a3e013a538c1e` | `8d028492afcfe731551f8f6c97d8e9ff310b535131b84db1123907726ecc9e3d` |
+| CurrentThread | `94abeeb180cd00882fafa78dee0c13e9a576e291` | `60f419c196c837bc8608c9b8f0271cf8f0e75a6d2f0a847454ee3a32ee6e3573` |
+
+Run in table order, reverse order and table order again, one process at a time. Discard the first of ten batches per workload per process. Each cell reports median ns per operation with inclusive Q1–Q3 over 27 retained batches. The last column compares the two logging builds. Both bases lack logging.
+
+| Work per batch | Original base | Merge base | Callback | CurrentThread | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 500,000 local slices | 106.35 (105.33–107.91) | 107.93 (106.23–111.18) | 108.26 (107.23–109.67) | 112.78 (112.42–113.46) | +4.18% |
+| 5,000,000 empty iterations | n/a | n/a | 0.274 (0.273–0.277) | 0.274 (0.274–0.275) | +0.07% |
+| 5,000,000 disabled DEBUG | n/a | n/a | 5.218 (5.202–5.284) | 5.255 (5.218–5.320) | +0.70% |
+| DEBUG minus paired empty loop | n/a | n/a | 4.945 (4.928–5.005) | 4.970 (4.941–5.039) | +0.51% |
+| 4,000 enabled INFO | n/a | n/a | 1,108.25 (1,008.53–1,162.25) | 1,098.88 (1,036.27–1,173.93) | −0.85% |
+
+### Silent dispatch regression
+
+A local analytical continuation upgrades a weak reference, enqueues itself on the worker and signals completion on the last iteration. Timing includes the initial submit and final notification. Each process checked 5,000,000 completions and zero task panics. The allocator observed two or three allocations per retained batch across all versions, including communication with the driver. The three callback medians were 108.46, 109.09 and 107.22 ns. The scoped medians were 112.48, 113.45 and 113.02 ns. The pooled difference is +4.49% against the merge base and +6.05% against the original base. The identical base binaries illustrate host variability.
+
+Separate Callgrind 3.22 runs used 20,000 slices and no logging workloads. Counts include process startup and shutdown. Hardware counters were unavailable. `perf stat -e cycles,instructions true` exited 255 with `perf_event_paranoid=4`.
+
+| Instruction references | Original base | Merge base | Callback | CurrentThread |
 | --- | ---: | ---: | ---: | ---: |
-| One worker, local continuation | 500,000 | 106.38 (105.55–107.65) | 124.78 (119.84–126.31) | 108.82 (107.99–110.57) |
-| DEBUG disabled by module rule | 5,000,000 | unavailable | 7.72 (7.70–7.80) | 4.68 (4.66–4.75) |
-| INFO with two fields and JSON to `io::sink()` | 4,000 | unavailable | 909.30 (762.21–942.37) | 1,077.36 (817.13–1,115.13) |
+| Process | 7,833,040 | 7,832,987 | 8,287,161 | 8,854,029 |
+| Worker loop, exclusive | 1,973,614 | 1,973,614 | 2,473,629 | 2,933,622 |
+| Query and task accessors | 0 | 0 | 0 | 100,000 |
 
-The first workload runs before logger startup. A task submits itself locally and the last slice signals the driver. Previously the worker fetched identity and installed a copy even for silent tasks. Now the worker owns the current task and both callbacks borrow it. Only an enabled event copies the IDs through a function pointer installed once per worker. [Runtime tests](../../crates/brew-runtime/tests/logging.rs) count four identity reads for four enabled events over two executions, including a worker change. Neither submission nor disabled calls add a read.
+The scoped build executes 6.84% more instructions than the callback build. About 23 additional instructions per slice are in the dispatch loop and five in the two dynamic accessors. Disassembly shows the accessor calls, nil check, TLS save, installation and restoration around borrowed callbacks. The loop also isolates final drop after restoration. The comparison includes all those changes. The controlled silent workload rules out event formatting and writer contention.
 
-A separate Callgrind 3.22 pass runs one chain of 20,000 slices without the message workloads. Instruction references were 7,889,237 on the base, 9,531,202 previously and 8,285,497 in the candidate. The previous identity accessor and restoration alone accounted for 100,000 and 200,000 references. The candidate worker loop still handles task ownership and destructor panic isolation. The VM denied hardware counters (`perf stat` exited 255 with `perf_event_paranoid=4`).
+An exploratory run with `LocalKey::replace` at `c0d1ef0b` used 9,014,001 instructions, including 3,093,622 in the loop. Wrapping the whole callback in `LocalKey::with` increased the total to 9,733,998. Reading and then setting the cell before calling user code saved about eight instructions per dispatch relative to `replace` in this build. It preserves nested restoration and avoids a task reference in TLS. The residual cost buys a general execution identity for every slice. Its effect on actual query throughput remains unmeasured.
 
-Both message workloads run inside a worker task with a real query ID. A 50 ms pause separates startup allocations from the measured loops. The process allocator observed zero allocations across all disabled batches. Before inlining the module filter, an exploratory comparison at `903c0064` measured 6.96 ns for disabled calls against 5.93 ns for a separate build of the previous PR. The final driver uses the first matching rule of two preordered rules. Binary layout and scheduling vary between builds, so these results cover only this target and host.
+### Event costs
 
-The enabled path now performs identity lookup and panic isolation for each event. Its timing also includes field capture, message formatting, admission and contention with the writer. The quartiles overlap and the earlier exploratory comparison measured 1,000.74 ns against 1,017.23 ns. The final regression warrants caution for verbose workloads. This test cannot isolate the lookup cost or predict disk latency. The 4096-slot queue admitted all 40,000 records per process including warmup with zero drops, write errors and residual depth. The [blocked writer test](../../crates/brew-common/tests/logging.rs) separately held one record in flight, admitted two of 4,000 arrivals and counted 3,998 drops. Capacity bounds record count. Payload sizes vary. SQL and the querybrew runner are unavailable at this milestone.
+The logger uses the default INFO threshold, JSON, 4,096 records and `other=trace,io::quiet=off`. Both loops run inside one worker slice with a valid query and no task number, after a 50 ms startup pause. DEBUG targets `io::quiet::read`. Its paired control runs the same `black_box` loop. Raw and paired interquartile ranges overlap across builds and the direction varies by process. Disabled batches allocated zero times including warmups. Separate unit probes count zero status reads for disabled calls and silent scopes and one per enabled INFO. Runtime probes verify argument suppression and at most one lookup of each task ID per dispatch.
+
+INFO measures producer time through admission of a formatted message, integer and boolean field. The writer emits JSON to `io::sink()`. Every retained batch made 8,000 process allocations, including the writer during a 25 ms post-batch drain window outside producer timing. Each process verified every cumulative write count, 40,000 successful writes, zero drops, zero output errors and final depth zero. The scoped producer avoids per-event task calls, checks the writer thread ID and captures an extra worker number. Callback medians ranged from 1,052 to 1,180 ns and scoped medians from 1,055 to 1,209 ns. Scheduling and queue contention limit interpretation. The sink omits device latency. Fault and saturation tests are separate. No SQL, ClickBench or TPC-H workload is available at this milestone.
 
 ## Reproduction
 
-From the checkout root, save the Rust block below as `target/logging/attribution/bench.rs` in a fresh directory and run the Bash block. Raw timings, logs and profiles are under that directory. The exploratory run used `target/logging/revision/`. The three driver SHA-256 values were as follows.
-
-| Revision | SHA-256 |
-| --- | --- |
-| Base | `5fcc945ab5a2b21c48f55d2bfc20907e01fc5f8a6f0b7a85b8ed8b61faf51d90` |
-| Previous | `6da23cd70aed5043eaebe79f5c8f3cc0c18fe1c6ca73d73053b27db7709deb67` |
-| Candidate | `fa46ef77cf220853f22df666f94ce7685ff2ba5f84075452987ee725cb17f415` |
+From the checkout root, save the Rust block as `target/logging/status/bench.rs` in a fresh directory and run the Bash block. Keep stdout and stderr in `run.log`. The local run also retained `host.log`, `results`, raw batch files, binaries, `*.cg`, annotated profiles, PID and exit status in that directory. Exploratory traces are under `target/logging/pilot-status/`. All four builds and twelve timed processes completed successfully. Only the hardware counter probe failed.
 
 ```bash
 set -eu
-d=target/logging/attribution
+d=target/logging/status
 echo $$ > "$d/pid"
 trap 'echo $? > "$d/status"' EXIT
 sed -e 's/500000/20000/g' -e 's/0\.\.10/0..1/g' "$d/bench.rs" > "$d/profile.rs"
-for label in base previous candidate
+for label in base merge previous candidate
 do
   case "$label" in
     base) rev=1e6d746f; flags="" ;;
-    previous) rev=04ba1153; flags=--cfg=candidate ;;
-    candidate) rev=b3dd7fe3; flags=--cfg=candidate ;;
+    merge) rev=931db0ba; flags="" ;;
+    previous) rev=362f6249; flags=--cfg=candidate ;;
+    candidate) rev=94abeeb1; flags=--cfg=candidate ;;
   esac
   git rev-parse "$rev"
   mkdir -p "$d/$label"
@@ -56,7 +76,7 @@ do
   valgrind --tool=callgrind --callgrind-out-file="$d/$label.cg" "$d/$label-profile"
   callgrind_annotate --auto=no "$d/$label.cg" > "$d/$label-profile.txt"
 done
-for label in candidate previous base base previous candidate
+for label in candidate previous merge base base merge previous candidate
 do
   k=2
   if [ -e "$d/$label-2.txt" ]; then k=3; fi
@@ -103,6 +123,7 @@ fn main() {
         ..Default::default()
     })
     .unwrap();
+    let mut expected = 0;
     for _ in 0..10 {
         let (done, rx) = mpsc::channel();
         let task = Arc::new_cyclic(|this| Chain {
@@ -111,12 +132,22 @@ fn main() {
             left: AtomicUsize::new(500000),
             done,
         });
+        let before = ALLOCS.load(Relaxed);
         let t = Instant::now();
         pool.submit(task).unwrap();
         rx.recv().unwrap();
-        println!("slice {}", t.elapsed().as_nanos() as f64 / 500000.);
+        let elapsed = t.elapsed();
+        expected += 500000;
+        println!(
+            "slice {} allocs {}",
+            elapsed.as_nanos() as f64 / 500000.,
+            ALLOCS.load(Relaxed) - before
+        );
     }
     pool.shutdown_graceful();
+    assert_eq!(pool.metrics_snapshot().completed_total, expected);
+    assert_eq!(pool.metrics_snapshot().panics_total, 0);
+    println!("completed {expected}");
     #[cfg(candidate)]
     logs();
 }
@@ -137,34 +168,68 @@ fn logs() {
         ..Default::default()
     })
     .unwrap();
-    pool.submit_fn(QueryId::new_v7(), TaskPriority::Analytical, |_| {
+    let reg = Arc::new(reg);
+    let check = reg.clone();
+    pool.submit_fn(QueryId::new_v7(), TaskPriority::Analytical, move |_| {
         std::thread::sleep(std::time::Duration::from_millis(50));
         for _ in 0..10 {
+            let t = Instant::now();
+            for n in 0..5000000 {
+                std::hint::black_box(n);
+            }
+            let empty = t.elapsed().as_nanos();
             let before = ALLOCS.load(Relaxed);
             let t = Instant::now();
             for n in 0..5000000 {
+                std::hint::black_box(n);
                 debug!(target:"io::quiet::read", { n:n }, "value {n}");
             }
             let ns = t.elapsed().as_nanos();
-            println!(
-                "disabled {} allocs {}",
-                ns as f64 / 5000000.,
-                ALLOCS.load(Relaxed) - before
-            );
+            let allocations = ALLOCS.load(Relaxed) - before;
+            assert_eq!(allocations, 0);
+            println!("empty {}", empty as f64 / 5000000.);
+            println!("disabled {} allocs {}", ns as f64 / 5000000., allocations);
+            println!("net {}", (ns as f64 - empty as f64) / 5000000.);
         }
-        for _ in 0..10 {
+        for batch in 1..=10 {
+            let before = ALLOCS.load(Relaxed);
             let t = Instant::now();
             for n in 0..4000 {
                 info!(event_code:"READ", { n:n, cached:true }, "value {n}");
             }
             let sent = t.elapsed();
             std::thread::sleep(std::time::Duration::from_millis(25));
-            println!("enabled {}", sent.as_nanos() as f64 / 4000.);
+            let allocs = ALLOCS.load(Relaxed) - before;
+            let written = check.collect().unwrap().samples[0].value.clone();
+            assert_eq!(written, brew_common::MetricValue::Counter(batch * 4000));
+            println!(
+                "enabled {} allocs {} written {:?}",
+                sent.as_nanos() as f64 / 4000.,
+                allocs,
+                written
+            );
         }
     })
     .unwrap();
     pool.shutdown_graceful();
+    assert_eq!(pool.metrics_snapshot().panics_total, 0);
     logger.shutdown().unwrap();
+    use brew_common::MetricValue::{Counter, Gauge};
+    assert_eq!(
+        reg.collect()
+            .unwrap()
+            .samples
+            .into_iter()
+            .map(|s| s.value)
+            .collect::<Vec<_>>(),
+        [
+            Counter(40000),
+            Counter(0),
+            Counter(0),
+            Gauge(0),
+            Gauge(4096)
+        ]
+    );
     for s in reg.collect().unwrap().samples {
         println!("{} {:?}", s.descriptor.name, s.value);
     }

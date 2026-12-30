@@ -240,7 +240,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 **M0.3e follows M0.3d and precedes M0.4.** Freeze the pure-`std` [metrics framework](design/workspace.md#45-shared-metrics) and [runtime registrations](design/runtime.md#72-runtime-metrics). Test shared counter and gauge handles, two-digit atomic HDR histograms, validation and batch rollback, weak lifetimes and one service registry matching all five component snapshots plus the process Keg snapshot when enabled. [Compare concurrent writes and collection](../perf/2-histogram.md) against a mutex and worker-local merge. Keep exporters and profiling out of this slice. Verify [sharded allocation accounting](../perf/3-memory-tracker.md), cross-thread frees, resize and transfer without changing admission or reservation peaks.
 
-**M0.3f follows M0.3e and precedes M0.4.** Freeze [process diagnostics](design/workspace.md#46-process-logging), on-demand task identity lookup and [current events](design/server.md#64-structured-runtime-logs-and-key-diagnostic-events). Reconcile queue overload, failed output and shutdown in the shared registry. Test migration, unwinding, filtering and redaction. [Measure producer and scheduler costs](../perf/4-logging.md).
+**M0.3f follows M0.3e and precedes M0.4.** Freeze [process diagnostics](design/workspace.md#46-process-logging), [CurrentThread slice attribution](design/current-thread.md) and [current events](design/server.md#64-structured-runtime-logs-and-key-diagnostic-events). Reconcile queue overload, failed output and shutdown in the shared registry. Test migration, unwinding, filtering and redaction. [Measure producer and scheduler costs](../perf/4-logging.md).
 
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
@@ -611,6 +611,7 @@ cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lo
 cargo test -p brew-common --lib metrics
 cargo test -p brew-common --test metrics
 cargo test -p brew-common --test logging
+cargo test -p brew-common -p brew-runtime -p brew-pipeline
 cargo test -p brew-runtime --test logging
 cargo test -p brew-runtime --features keg --test logging
 cargo tree -p brew-common --edges normal
