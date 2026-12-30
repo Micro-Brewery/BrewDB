@@ -1901,6 +1901,10 @@ impl IoManager {
             }
         };
 
+        if cfg.uring_enabled && !io_uring_active {
+            brew_common::warn!(event_code: "IO_URING_FALLBACK",
+                { threads: cfg.posix_pool_threads }, "io_uring unavailable, using POSIX pool");
+        }
         Self::from_parts(
             cfg,
             memory_manager,

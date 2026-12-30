@@ -392,7 +392,8 @@ impl fmt::Debug for FsInner {
 
 impl FsInner {
     fn record_direct_io_fallback(&self, path: &Path, file_id: FileId, reason: impl Into<String>) {
-        self.direct_io_fallbacks_total
+        let previous = self
+            .direct_io_fallbacks_total
             .fetch_add(1, Ordering::Relaxed);
         let mut events = self
             .fallback_events
@@ -406,6 +407,12 @@ impl FsInner {
             file_id,
             reason: reason.into(),
         });
+        drop(events);
+        // A mount can reject every open. Report only its first occurrence per filesystem.
+        if previous == 0 {
+            brew_common::warn!(event_code: "DIRECT_IO_FALLBACK",
+                { file_id: file_id.to_string() }, "direct I/O unavailable, using buffered I/O");
+        }
     }
 }
 
@@ -903,6 +910,7 @@ impl FileHandle {
 
         self.direct_io_active.store(false, Ordering::Release);
         self.direct_io_fallback.store(true, Ordering::Release);
+        drop(_guard);
         self.fs
             .record_direct_io_fallback(&self.path, self.identity.file_id, reason);
         Ok(true)

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use brew_common::{BrewError, ConfigExtension, QueryId, Ratio};
+use brew_common::{BrewError, ConfigExtension, QueryId, Ratio, logging::LogContext};
 
 use crate::config::{
     DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolConfig, compute_background_quota,
@@ -63,6 +63,14 @@ impl TaskPriority {
 pub trait RunnableTask: Send + Sync + 'static {
     /// Query identifier associated with this task (for observability and attribution).
     fn query_id(&self) -> QueryId;
+
+    /// Stable attribution reused whenever this task resumes on a worker.
+    fn log_context(&self) -> LogContext {
+        LogContext {
+            query_id: self.query_id(),
+            task_id: None,
+        }
+    }
 
     /// Scheduling priority tier.
     fn priority(&self) -> TaskPriority;
@@ -1066,16 +1074,29 @@ fn worker_loop(
                 yield_recorded: AtomicBool::new(false),
             };
 
-            let run_result = catch_unwind(AssertUnwindSafe(|| {
-                polled.scheduled.task.run_slice(&lease);
-            }));
-            pool = lease.release().expect("active worker lease");
-            drop(lease);
-            if run_result.is_err()
-                || catch_unwind(AssertUnwindSafe(|| polled.scheduled.task.after_slice())).is_err()
-            {
-                pool.panics_total.fetch_add(1, Ordering::Relaxed);
-            }
+            let task = polled.scheduled.task;
+            let context = catch_unwind(AssertUnwindSafe(|| task.log_context()));
+            let run = || {
+                let run_result = catch_unwind(AssertUnwindSafe(|| task.run_slice(&lease)));
+                let pool = lease.release().expect("active worker lease");
+                if run_result.is_err()
+                    || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err()
+                {
+                    pool.panics_total.fetch_add(1, Ordering::Relaxed);
+                    brew_common::error!(event_code: "WORKER_TASK_PANIC",
+                        { worker_id: worker_id }, "worker caught task panic");
+                }
+                pool
+            };
+            pool = match context {
+                Ok(context) => context.scope(run),
+                Err(_) => {
+                    // Attribution failure must not strand an otherwise runnable task.
+                    brew_common::error!(event_code: "WORKER_CONTEXT_PANIC",
+                        { worker_id: worker_id }, "task context lookup panicked");
+                    run()
+                }
+            };
             pool.completed_total.fetch_add(1, Ordering::Relaxed);
             continue;
         }

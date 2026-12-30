@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
-use brew_common::{BrewError, BrewResult, QueryId};
+use brew_common::{BrewError, BrewResult, QueryId, logging::LogContext};
 use brew_runtime::{
     IoManager, IoToken, RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerSubmitter,
 };
@@ -344,6 +344,10 @@ impl Run {
             let id = progress.next_id();
             let task = Arc::new_cyclic(|this| PipelineTask {
                 id,
+                context: LogContext {
+                    query_id: self.query,
+                    task_id: Some(id),
+                },
                 this: this.clone(),
                 run: self.clone(),
                 state: AtomicU8::new(TaskState::Idle as u8),
@@ -443,6 +447,7 @@ struct Slot {
 
 struct PipelineTask {
     id: usize,
+    context: LogContext,
     this: Weak<Self>,
     run: Arc<Run>,
     state: AtomicU8,
@@ -535,6 +540,10 @@ impl RunnableTask for PipelineTask {
         self.run.query
     }
 
+    fn log_context(&self) -> LogContext {
+        self.context
+    }
+
     fn priority(&self) -> TaskPriority {
         self.run.priority
     }
@@ -570,7 +579,10 @@ impl RunnableTask for PipelineTask {
             }
             Ok(step)
         }))
-        .unwrap_or_else(|_| Err(BrewError::internal("pipeline callback panicked")));
+        .unwrap_or_else(|_| {
+            brew_common::error!(event_code: "PIPELINE_CALLBACK_PANIC", "pipeline callback panicked");
+            Err(BrewError::internal("pipeline callback panicked"))
+        });
         let mut slot = self.slot.lock().unwrap();
         slot.work = Some(work);
         slot.result = Some(result);
@@ -664,6 +676,9 @@ mod tests {
             local: &mut dyn Any,
             input: &Chunk,
         ) -> BrewResult<SinkResult> {
+            let context = brew_common::logging::LogContext::current().unwrap();
+            assert_eq!(context.query_id, ctx.query_id());
+            assert_eq!(context.task_id, Some(ctx.execution.task.id));
             let pending = local.downcast_mut::<bool>().unwrap();
             *pending = !*pending;
             if *pending {
