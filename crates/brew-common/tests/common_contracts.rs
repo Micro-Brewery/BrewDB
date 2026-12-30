@@ -1222,3 +1222,43 @@ fn nested_namespace_dispatch_and_reset_preserve_source_precedence() {
     );
     assert_eq!(opts.extension::<TestWorkerOptions>().unwrap().threads, 3);
 }
+
+#[test]
+fn nested_keys_enforce_session_ceilings_and_redact_entries() {
+    config_namespace! {
+        struct ClientOptions, prefix = "client.session" {
+            pub parallelism: usize, default = 1,
+                mutability = ConfigMutability::DynamicSystemWithSessionOverride,
+                ceiling_key = "runtime.worker.threads",
+                description = "Session concurrency";
+            pub secret: String, default = String::new(),
+                mutability = ConfigMutability::SessionOnly,
+                sensitive = true,
+                description = "Secret value";
+        }
+    }
+    let mut opts = build_full_config_options();
+    opts.register_extension(ClientOptions::default()).unwrap();
+    let key = "client.session.parallelism";
+    let err = opts.set(key, "invalid").unwrap_err();
+    assert!(err.to_string().contains(key));
+    opts.apply_from_source(
+        ConfigSource::Session,
+        &[(key, "3"), ("client.session.secret", "sensitive")],
+    )
+    .unwrap();
+    assert!(opts.set("runtime.worker.threads", "2").is_err());
+    assert_eq!(opts.extension::<TestWorkerOptions>().unwrap().threads, 4);
+    assert!(
+        opts.apply_from_source(ConfigSource::Session, &[(key, "5")])
+            .is_err()
+    );
+    assert_eq!(opts.extension::<ClientOptions>().unwrap().parallelism, 3);
+    assert!(
+        !opts
+            .entry("client.session.secret")
+            .unwrap()
+            .display_value()
+            .contains("sensitive")
+    );
+}

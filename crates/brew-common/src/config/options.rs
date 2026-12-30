@@ -361,6 +361,7 @@ fn set_field_on_extensions(
         ))
     })?;
     ext.set_dyn(field, value)
+        .map_err(|error| error.with_context(format!("setting {key}")))
 }
 
 /// Layer 2 runtime holder publishing immutable `Arc<ConfigOptions>` snapshots atomically

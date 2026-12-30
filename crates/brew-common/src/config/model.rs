@@ -463,7 +463,7 @@ impl ConfigField for Vec<String> {
 ///
 /// Typically derived via [`crate::config_namespace!`].
 pub trait ConfigExtension: Any + Send + Sync + fmt::Debug {
-    /// Lowercase namespace prefix (e.g. `"runtime"`, `"vector"`, `"cellar"`, `"server"`).
+    /// One or more dot-separated namespace segments (e.g. `"runtime.memory"`, `"vector"`, `"cellar"`, `"server"`).
     const PREFIX: &'static str;
 
     /// Sets a field within this namespace (`field` has `<prefix>.` stripped).
@@ -573,6 +573,15 @@ impl Extensions {
             return Err(BrewError::invalid_input(format!(
                 "invalid config namespace prefix `{prefix}`: expected dot-separated snake_case segments"
             )));
+        }
+        for entry in ext.entries() {
+            if !matches!(entry.key.rsplit_once('.'), Some((owner, field)) if owner == prefix && valid_segment(field))
+            {
+                return Err(BrewError::invalid_input(format!(
+                    "invalid configuration field in namespace {prefix}: {}",
+                    entry.key
+                )));
+            }
         }
         let type_id = TypeId::of::<T>();
         if let Some(&existing_type) = self.by_prefix.get(prefix)
