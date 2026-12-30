@@ -238,7 +238,7 @@ flowchart LR
 
 **M0.3d 排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4 节](design/runtime.md)冻结以 Engine 为根的 `MemoryTracker` 树、预留消费、受管 `realloc`、字节 Arena 和 I/O 复用。直接注册和消费 `WorkerPoolConfig`、`MemoryManagerConfig`、`BufferManagerConfig`、`IoManagerConfig`。验证压力更新一致性、祖先拒绝回滚、共享祖先零波动、管理器销毁后最终释放及 Pipeline 与 Vector 的 Pin 契约。Runtime 默认沿用宿主分配器，启用 `brew-runtime/keg` 可直调 `KegAllocator`。`brewdb` 不注册全局分配器，也不转发分配器特性。后续通过启动配置统一选型。通过[隔离实验](../perf/1-managed-allocation.md)对比两种构建。验证按页收缩、压力或准入失败时清理、共享缓存统计、各 Engine 预算独立及并发清理时存活映射安全。
 
-**M0.3e 排在 M0.3d 之后、M0.4 之前。** 冻结纯 `std` 的[指标框架](design/workspace.md#45-共享指标)和 [Runtime 注册](design/runtime.md#72-运行时指标)。验证共享计数器与仪表句柄、两位有效数字的原子 HDR 直方图、注册校验与整批回滚、实例隔离、弱引用生命周期、五个组件与可选进程级 Keg 快照一致性。通过[并发写入与采集对照](../perf/2-histogram.md)比较互斥锁和每 Worker 本地合并。导出与性能剖析留在后续阶段。
+**M0.3e 排在 M0.3d 之后、M0.4 之前。** 冻结纯 `std` 的[指标框架](design/workspace.md#45-共享指标)和 [Runtime 注册](design/runtime.md#72-运行时指标)。验证共享计数器与仪表句柄、两位有效数字的原子 HDR 直方图、注册校验与整批回滚、实例隔离、弱引用生命周期、五个组件与可选进程级 Keg 快照一致性。通过[并发写入与采集对照](../perf/2-histogram.md)比较互斥锁和每 Worker 本地合并。导出与性能剖析留在后续阶段。 验证[分片记账](../perf/3-memory-tracker.md)、跨线程释放、扩缩及归属移交，保持准入和预留峰值语义。
 
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 

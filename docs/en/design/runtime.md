@@ -519,9 +519,11 @@ impl Drop for MemoryReservation {
 | Measurement | Meaning |
 | --- | --- |
 | `reserved_bytes`, `peak_reserved_bytes` | Budget occupied by reservations, including unused slab credit at query, pool and engine levels. A provisional charge can raise the peak even if admission later fails. |
-| `allocation_stats()` or snapshot `managed` | Live and peak successful layout sizes. Includes idle pooled buffers and arena blocks. Excludes metadata, allocator slack and unmanaged storage. |
+| `allocation_stats()` or snapshot `managed` | Live capacity of successful allocations. Includes idle pooled buffers and arena blocks. Excludes metadata, allocator slack and unmanaged storage. |
 | Cumulative bytes | At rest, live = allocated + transferred in − freed − transferred out. Sampled atomics can differ during concurrent updates. Transfers never simulate physical allocation or free. |
 | Process RSS | Independently observed OS residency, including unrelated memory. Releasing a block does not promise an RSS drop. |
+
+M0.3e stripes cumulative bytes across 64 cache-line-aligned slots per Engine or pool, 16 per query and one per operator. Threads select a stable slot modulo the count. A successful allocation or free adds to one atomic per level. Transfers skip shared ancestors. Readers aggregate all slots before subtracting since another thread may free the block. Totals wrap modulo 2^64. A transient negative balance reads as zero. Only quiescent snapshots are exact. Admission still uses reservations. The sole peak is `peak_reserved_bytes`. Summing local peaks would mix different instants.
 
 `allocate(layout)` reserves automatically. After explicit admission, `allocate_reserved(layout, reservation)` consumes the token by value even at a full budget. Identity and priority must match exactly. A mismatch or empty layout is invalid input. A short token or host null result is resource exhaustion. Surplus goes back through `shrink`. Every error returns the whole charge under the slab policy. Callers can split tokens before consumption to retain spare credit.
 
@@ -781,7 +783,7 @@ Each owner exposes `register_metrics(&mut MetricsRegistry)` using the [common co
 | Owner | M0.3e inventory and dimensions |
 | --- | --- |
 | WorkerPool | `worker.*` includes occupancy, quota, queue depth by `priority`, submissions, completions, steals, yields, panics and shutdown. |
-| MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved and managed bytes, peaks and cumulative allocation, release and transfer totals. Engine totals already include children. |
+| MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved bytes, peak reserved bytes, live managed bytes and cumulative allocation, release and transfer totals. Engine totals already include children. |
 | BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |
 | FileSystem | `fs.*` counts opens, direct and buffered operation, fallbacks, capability rejections and cache hints. No paths or event strings. |
 | IoManager | `io.*` reports alignment, concurrency, slots and use by `lane`, ring activation, read-ahead, backpressure, sync, pool capacity and logical and backend totals by `operation`. Derive ratios from the corresponding totals. |
