@@ -783,19 +783,25 @@ fn shared_allocations_outlive_workers_without_slab_or_operator_drift() {
     brew_runtime::flush_current_thread_slab();
     let (tx, rx) = std::sync::mpsc::sync_channel(128);
     thread::scope(|scope| {
+        let mut producers = Vec::new();
         for _ in 0..4 {
             let tx = tx.clone();
             let owner = owner.clone();
-            scope.spawn(move || {
+            producers.push(scope.spawn(move || {
                 for _ in 0..5000 {
                     tx.send(owner.allocate(Layout::new::<[u64; 8]>()).unwrap())
                         .unwrap();
                 }
-            });
+            }));
         }
         drop(tx);
         for allocation in rx {
             drop(allocation);
+        }
+        // Scope exit alone can precede TLS destructors. Join after draining
+        // the bounded channel so each producer has returned its slab credit.
+        for producer in producers {
+            producer.join().unwrap();
         }
     });
     assert_eq!(q.reserved_bytes(), 0);
