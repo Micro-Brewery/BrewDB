@@ -8,6 +8,7 @@
 //! The owner never waits for it. Arc keeps the fixed ring alive for every handle.
 
 use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,6 +107,38 @@ impl<T> Worker<T> {
         slot.occupied.store(true, Ordering::Relaxed);
         self.ring.bottom.0.store(bottom + 1, Ordering::Release);
         Ok(())
+    }
+
+    /// Only the owner can claim a range because its bottom is stable.
+    /// Any thief winning a concurrent CAS invalidates the whole claim.
+    /// A delayed thief may pin a slot without the deque actually being full.
+    pub(super) fn drain_oldest_if_full(&self, dest: &mut VecDeque<T>, limit: usize) -> bool {
+        let ring = &self.ring;
+        let capacity = ring.slots.len();
+        let count = limit.min(capacity);
+        // Reserve before reading indices. No allocation, user code or
+        // early return between the successful CAS and the last move.
+        dest.reserve(count);
+        let bottom = ring.bottom.0.load(Ordering::Relaxed);
+        let top = ring.top.0.load(Ordering::SeqCst);
+        if bottom == u64::MAX || bottom - top != capacity as u64 || limit == 0 {
+            return false;
+        }
+        let end = top + count as u64;
+        if ring
+            .top
+            .0
+            .compare_exchange(top, end, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        for index in top..end {
+            // SAFETY: top never repeats and the CAS exclusively claimed
+            // every item in [top, end). The sole owner cannot race itself.
+            dest.push_back(unsafe { ring.take(index) });
+        }
+        true
     }
 
     pub(super) fn pop(&self) -> Option<T> {
@@ -219,6 +252,7 @@ mod tests {
         assert_eq!(worker.stealer().steal(), Some(1));
         assert_eq!(worker.pop(), None);
         assert_eq!(worker.push(2), Err(2));
+        assert!(!worker.drain_oldest_if_full(&mut VecDeque::new(), 1));
     }
 
     #[test]
@@ -335,5 +369,90 @@ mod tests {
         assert_eq!(drops.load(Ordering::Relaxed), N as u64);
         drop(thief);
         assert_eq!(drops.load(Ordering::Relaxed), N as u64 + 1);
+    }
+
+    #[test]
+    fn batch_ignores_delayed_thief_pinning_reused_slot() {
+        let owner = Worker::new(4);
+        let thief = owner.stealer();
+        for n in 0..4 {
+            owner.push(n).unwrap();
+        }
+        assert_eq!(thief.0.top.0.fetch_add(1, Ordering::SeqCst), 0);
+        let mut dest = VecDeque::new();
+        assert_eq!(owner.push(4), Err(4));
+        assert!(!owner.drain_oldest_if_full(&mut dest, 2));
+        assert!(dest.is_empty());
+        // SAFETY: claimed top zero above.
+        assert_eq!(unsafe { thief.0.take(0) }, 0);
+        owner.push(4).unwrap();
+        assert!(owner.drain_oldest_if_full(&mut dest, 2));
+        assert_eq!(dest, [1, 2]);
+        assert_eq!(thief.steal(), Some(3));
+        assert_eq!(owner.pop(), Some(4));
+        assert_eq!(owner.pop(), None);
+    }
+
+    #[test]
+    fn concurrent_claims_batches_and_drops() {
+        const N: usize = 100_000;
+        let done = AtomicBool::new(false);
+        let dropped = AtomicU64::new(0);
+        struct Job<'a>(usize, &'a AtomicU64);
+        impl Drop for Job<'_> {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let owner = Worker::<Job>::new(32);
+        let mut dest = VecDeque::new();
+        let mut ids = vec![];
+        for i in 0..32 {
+            assert!(owner.push(Job(i, &dropped)).is_ok());
+        }
+        assert!(owner.drain_oldest_if_full(&mut dest, 16));
+        thread::scope(|scope| {
+            let mut peers = Vec::new();
+            for _ in 0..4 {
+                let done = &done;
+                let thief = owner.stealer();
+                peers.push(scope.spawn(move || {
+                    let mut ids = Vec::new();
+                    while !done.load(Ordering::Acquire) {
+                        if let Some(job) = thief.steal() {
+                            ids.push(job.0);
+                        } else {
+                            thread::yield_now();
+                        }
+                    }
+                    ids
+                }));
+            }
+            for i in 32..N {
+                if let Err(job) = owner.push(Job(i, &dropped)) {
+                    if owner.drain_oldest_if_full(&mut dest, 16) {
+                        assert!(owner.push(job).is_ok());
+                    } else {
+                        dest.push_back(job);
+                    }
+                }
+                if i % 19 == 0
+                    && let Some(job) = owner.pop()
+                {
+                    ids.push(job.0);
+                }
+            }
+            done.store(true, Ordering::Release);
+            for p in peers {
+                ids.extend(p.join().unwrap());
+            }
+        });
+        while let Some(job) = owner.pop() {
+            ids.push(job.0);
+        }
+        ids.extend(dest.into_iter().map(|job| job.0));
+        ids.sort_unstable();
+        assert!(ids.into_iter().eq(0..N));
+        assert_eq!(dropped.load(Ordering::Relaxed), N as u64);
     }
 }

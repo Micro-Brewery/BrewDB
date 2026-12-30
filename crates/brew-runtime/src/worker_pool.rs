@@ -24,6 +24,8 @@ use crate::memory::flush_current_thread_slab;
 // Eight full steal batches per worker. Excess analytical work stays runnable
 // in the global FIFO without charging the submission counters a second time.
 const LOCAL_CAPACITY: usize = 256;
+// Bound the work inside the injection lock, leaving most tasks local.
+const OVERFLOW_BATCH: usize = 32;
 const MAX_STEAL_BATCH: usize = 32;
 
 /// Maximum consecutive local Chase-Lev deque pops before forcibly polling `Interactive`
@@ -123,6 +125,26 @@ impl GlobalQueue {
         tasks.push_back(task);
         if tasks.len() == 1 {
             self.may_have_work.store(true, Ordering::Release);
+        }
+    }
+
+    // Reserve the global FIFO before claiming local work. A consumer
+    // refilling its ready buffer must acquire this same lock, so it sees
+    // the entire batch on unlock. Only the new task was charged on submit.
+    fn push_overflow(&self, local: &Worker<ScheduledTask>, task: ScheduledTask) {
+        let mut tasks = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        if tasks.is_empty() {
+            self.may_have_work.store(true, Ordering::Release);
+        }
+        if local.drain_oldest_if_full(&mut tasks, OVERFLOW_BATCH) {
+            // The oldest slot is also the owner's next slot on a full ring.
+            if let Err(task) = local.push(task) {
+                tasks.push_back(task);
+            }
+        } else {
+            // A peer just stole, the next slot is still pinned, or logical
+            // indices are exhausted. Let this task go global as usual.
+            tasks.push_back(task);
         }
     }
 
@@ -410,7 +432,10 @@ impl WorkerPoolInner {
                         if let Some(ctx) = slot.borrow().as_ref()
                             && ctx.pool_id == self.pool_id
                         {
-                            return ctx.deque.push(scheduled);
+                            if let Err(task) = ctx.deque.push(scheduled) {
+                                self.global_analytical.push_overflow(&ctx.deque, task);
+                            }
+                            return Ok(());
                         }
                         Err(scheduled)
                     })
@@ -546,7 +571,8 @@ impl WorkerLease {
 
     /// Spawns follow-up work onto the current worker's local Chase-Lev deque (LIFO fast path
     /// for `Analytical` tasks) or the appropriate priority global queue.
-    /// When the local ring has no reusable slot, analytical work goes global.
+    /// A full ring sends its oldest batch to the global FIFO to make room.
+    /// If a peer races the transfer, the new task goes global instead.
     pub fn spawn_local(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError> {
         self.pool().enqueue_scheduled(
             ScheduledTask {
@@ -1132,12 +1158,12 @@ mod tests {
         pool.shutdown();
         let mut order = order.lock().unwrap();
         assert_eq!(order[0], count);
-        assert_eq!(order[1], LOCAL_CAPACITY - 1);
+        assert_eq!(order[1], count - 1);
         let forced = 1 + LOCAL_POLL_STREAK_LIMIT as usize;
-        assert_eq!(order[forced], LOCAL_CAPACITY);
-        // The forced poll takes just the global head. The next pop still
-        // belongs to the original local burst.
-        assert_eq!(order[forced + 1], LOCAL_CAPACITY - forced);
+        assert_eq!(order[forced], 0);
+        // The forced poll takes the oldest migrated item. Next, resume
+        // LIFO execution of the newest local burst.
+        assert_eq!(order[forced + 1], count - forced);
         order.sort_unstable();
         assert!(order.iter().copied().eq(0..=count));
         let snapshot = pool.metrics_snapshot();
@@ -1233,5 +1259,71 @@ mod tests {
             assert_eq!(snapshot.queued_analytical, 0);
             assert_eq!(snapshot.active_workers, 0);
         }
+    }
+
+    #[test]
+    fn overflow_visible_before_parent_returns() {
+        let pool = WorkerPool::new(WorkerPoolConfig {
+            worker_threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = QueryId::new_v7();
+        let (entered, parked) = mpsc::channel();
+        let (unpark, blocker) = mpsc::channel();
+        let blocker = Mutex::new(blocker);
+        pool.submit_fn(id, TaskPriority::Interactive, move |_| {
+            entered.send(()).unwrap();
+            blocker
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })
+        .unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (submitted, ready) = mpsc::channel();
+        let (finish, stop) = mpsc::channel();
+        let stop = Mutex::new(stop);
+        let (tx, rx) = mpsc::channel();
+        pool.submit_fn(id, TaskPriority::Analytical, move |lease| {
+            for index in 0..=LOCAL_CAPACITY {
+                let tx = tx.clone();
+                lease
+                    .spawn_local(Arc::new(FnTask {
+                        query_id: id,
+                        priority: TaskPriority::Analytical,
+                        func: move |_: &WorkerLease| tx.send(index).unwrap(),
+                    }))
+                    .unwrap();
+            }
+            let queued = lease
+                .pool()
+                .global_analytical
+                .incoming
+                .lock()
+                .unwrap()
+                .len();
+            submitted.send(queued).unwrap();
+            stop.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+            OVERFLOW_BATCH
+        );
+        unpark.send(()).unwrap();
+        // The peer must find the oldest global task while the owner is
+        // blocked. The owner's next poll must not be needed for visibility.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        finish.send(()).unwrap();
+        pool.shutdown();
+        let mut rest: Vec<_> = rx.try_iter().collect();
+        rest.sort_unstable();
+        assert!(rest.into_iter().eq(1..=LOCAL_CAPACITY));
+        assert_eq!(pool.metrics_snapshot().panics_total, 0);
     }
 }
