@@ -82,6 +82,8 @@ The diagram below depicts control flow (thin arrows) and data/I/O flow (thick ar
 
 ## 2. Threading Model and `WorkerPool` Scheduling (`brew-runtime`)
 
+See the [CurrentThread proposal](current-thread.md) for slice attribution in process logs.
+
 ### 2.1 Complete Decoupling of Compute from Network and Disk
 
 BrewDB separates the standalone service into three isolated execution domains so jitter in one domain never cascades into another:

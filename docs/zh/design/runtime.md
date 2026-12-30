@@ -82,6 +82,8 @@
 
 ## 2. 线程模型与 `WorkerPool` 调度（`brew-runtime`）
 
+进程日志如何关联执行时间片，参见 [CurrentThread 提案](current-thread.md)。
+
 ### 2.1 计算与网络/磁盘彻底解耦
 
 BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖动跨界放大：
