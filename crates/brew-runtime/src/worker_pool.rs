@@ -4,6 +4,7 @@
 //! Aligned with `docs/zh/design/runtime.md` §2 and §8 (#8).
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::hint;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,10 +14,17 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use brew_common::{BrewError, QueryId, Ratio};
-use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 
 use crate::config::{RuntimeConfig, WorkerPoolConfig, compute_background_quota};
+use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
+
+// Eight full steal batches per worker. Excess analytical work stays runnable
+// in the global FIFO without charging the submission counters a second time.
+const LOCAL_CAPACITY: usize = 256;
+// Bound the work inside the injection lock, leaving most tasks local.
+const OVERFLOW_BATCH: usize = 32;
+const MAX_STEAL_BATCH: usize = 32;
 
 /// Maximum consecutive local Chase-Lev deque pops before forcibly polling `Interactive`
 /// global work (`docs/zh/design/runtime.md` §2.2).
@@ -99,6 +107,75 @@ struct ScheduledTask {
     concurrency_slot: Option<Arc<AtomicU32>>,
 }
 
+/// One FIFO per priority. Keep the lock off the empty polling path, especially
+/// when all pending analytical work lives in worker-local deques.
+#[derive(Default)]
+struct GlobalQueue {
+    incoming: Mutex<VecDeque<ScheduledTask>>,
+    ready: Mutex<VecDeque<ScheduledTask>>,
+    may_have_work: AtomicBool,
+}
+
+impl GlobalQueue {
+    #[inline]
+    fn push(&self, task: ScheduledTask) {
+        let mut tasks = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        tasks.push_back(task);
+        if tasks.len() == 1 {
+            self.may_have_work.store(true, Ordering::Release);
+        }
+    }
+
+    // Reserve the global FIFO before claiming local work. A consumer
+    // refilling its ready buffer must acquire this same lock, so it sees
+    // the entire batch on unlock. Only the new task was charged on submit.
+    fn push_overflow(&self, local: &Worker<ScheduledTask>, task: ScheduledTask) {
+        let mut tasks = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        if tasks.is_empty() {
+            self.may_have_work.store(true, Ordering::Release);
+        }
+        if local.drain_oldest_if_full(&mut tasks, OVERFLOW_BATCH) {
+            // The oldest slot is also the owner's next slot on a full ring.
+            if let Err(task) = local.push(task) {
+                tasks.push_back(task);
+            }
+        } else {
+            // A peer just stole, the next slot is still pinned, or logical
+            // indices are exhausted. Let this task go global as usual.
+            tasks.push_back(task);
+        }
+    }
+
+    fn pop(&self, local: Option<&Worker<ScheduledTask>>) -> Option<ScheduledTask> {
+        if !self.may_have_work.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut tasks = self.ready.lock().unwrap_or_else(|e| e.into_inner());
+        if tasks.is_empty() {
+            // Drain the older buffer first. Only this refill takes both
+            // locks (ready then incoming), so producers can append during
+            // batch transfers. Clear the hint only with both queues empty.
+            let mut incoming = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+            if incoming.is_empty() {
+                self.may_have_work.store(false, Ordering::Release);
+                return None;
+            }
+            std::mem::swap(&mut *tasks, &mut *incoming);
+        }
+        let first = tasks.pop_front()?;
+        if let Some(local) = local {
+            // Take half (rounded up including first), retaining FIFO order
+            // on the destination LIFO. Leave excess in this priority queue.
+            let n = local.spare_capacity((tasks.len() / 2).min(MAX_STEAL_BATCH));
+            for task in tasks.drain(..n).rev() {
+                // No other thread can consume the owner's spare capacity.
+                assert!(local.push(task).is_ok());
+            }
+        }
+        Some(first)
+    }
+}
+
 struct LocalWorkerContext {
     pool_id: u64,
     deque: Rc<Worker<ScheduledTask>>,
@@ -170,9 +247,9 @@ struct WorkerPoolInner {
     bg_quota: AtomicUsize,
     allow_background_elastic_borrow: AtomicBool,
 
-    global_interactive: Injector<ScheduledTask>,
-    global_analytical: Injector<ScheduledTask>,
-    global_background: Injector<ScheduledTask>,
+    global_interactive: GlobalQueue,
+    global_analytical: GlobalQueue,
+    global_background: GlobalQueue,
     stealers: Vec<Stealer<ScheduledTask>>,
 
     /// Bit `SUBMIT_SHUTDOWN_BIT` marks shutdown; lower bits count active concurrent `submit` calls.
@@ -180,8 +257,9 @@ struct WorkerPoolInner {
     shutdown: AtomicBool,
 
     queued_interactive: AtomicUsize,
-    queued_analytical: AtomicUsize,
     queued_background: AtomicUsize,
+    // All queued foreground work, including local and overflow tasks. The
+    // analytical count is the difference, needed only by metrics readers.
     fg_waiting_tasks: AtomicUsize,
 
     active_workers: AtomicUsize,
@@ -230,9 +308,7 @@ impl WorkerPoolInner {
     /// Returns `true` if any work is currently eligible to run on a worker thread.
     #[inline]
     fn has_runnable_work(&self) -> bool {
-        if self.queued_interactive.load(Ordering::SeqCst) > 0
-            || self.queued_analytical.load(Ordering::SeqCst) > 0
-        {
+        if self.fg_waiting_tasks.load(Ordering::SeqCst) > 0 {
             return true;
         }
         if self.queued_background.load(Ordering::SeqCst) > 0 {
@@ -347,7 +423,6 @@ impl WorkerPoolInner {
                 self.wake_one_idle();
             }
             TaskPriority::Analytical => {
-                self.queued_analytical.fetch_add(1, Ordering::SeqCst);
                 self.fg_waiting_tasks.fetch_add(1, Ordering::SeqCst);
 
                 let pushed_local = if prefer_local {
@@ -355,7 +430,9 @@ impl WorkerPoolInner {
                         if let Some(ctx) = slot.borrow().as_ref()
                             && ctx.pool_id == self.pool_id
                         {
-                            ctx.deque.push(scheduled);
+                            if let Err(task) = ctx.deque.push(scheduled) {
+                                self.global_analytical.push_overflow(&ctx.deque, task);
+                            }
                             return Ok(());
                         }
                         Err(scheduled)
@@ -379,6 +456,12 @@ impl WorkerPoolInner {
     }
 
     fn metrics_snapshot(&self) -> WorkerPoolMetricsSnapshot {
+        let queued_interactive = self.queued_interactive.load(Ordering::Relaxed);
+        // A concurrent pickup can reduce the total between snapshot loads.
+        let queued_analytical = self
+            .fg_waiting_tasks
+            .load(Ordering::Relaxed)
+            .saturating_sub(queued_interactive);
         WorkerPoolMetricsSnapshot {
             worker_threads: self.worker_threads,
             active_workers: self.active_workers.load(Ordering::Relaxed),
@@ -386,8 +469,8 @@ impl WorkerPoolInner {
             active_fg_workers: self.active_fg_workers.load(Ordering::Relaxed),
             active_bg_workers: self.active_bg_workers.load(Ordering::Relaxed),
             bg_quota: self.bg_quota(),
-            queued_interactive: self.queued_interactive.load(Ordering::Relaxed),
-            queued_analytical: self.queued_analytical.load(Ordering::Relaxed),
+            queued_interactive,
+            queued_analytical,
             queued_background: self.queued_background.load(Ordering::Relaxed),
             submitted_total: self.submitted_total.load(Ordering::Relaxed),
             completed_total: self.completed_total.load(Ordering::Relaxed),
@@ -418,7 +501,9 @@ impl Drop for SubmitGateGuard<'_> {
 ///    parked workers when background capacity opens up.
 #[derive(Debug)]
 pub struct WorkerLease {
-    pool: Arc<WorkerPoolInner>,
+    // The worker lends its own Arc for one slice. Only release can take
+    // it back, once the task's shared borrow has ended.
+    pool: Option<Arc<WorkerPoolInner>>,
     worker_id: usize,
     priority: TaskPriority,
     borrowed_for_bg: bool,
@@ -427,6 +512,10 @@ pub struct WorkerLease {
 }
 
 impl WorkerLease {
+    fn pool(&self) -> &WorkerPoolInner {
+        self.pool.as_deref().expect("active worker lease")
+    }
+
     /// Zero-based index of the OS worker thread executing this slice.
     #[inline]
     pub fn worker_id(&self) -> usize {
@@ -452,16 +541,17 @@ impl WorkerLease {
         if self.priority != TaskPriority::Background {
             return false;
         }
-        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
-        let fg_active = self.pool.active_fg_workers.load(Ordering::Acquire);
-        let bg_active = self.pool.active_bg_workers.load(Ordering::Acquire);
-        let bg_quota = self.pool.bg_quota();
+        let pool = self.pool();
+        let fg_waiting = pool.fg_waiting_tasks.load(Ordering::Acquire);
+        let fg_active = pool.active_fg_workers.load(Ordering::Acquire);
+        let bg_active = pool.active_bg_workers.load(Ordering::Acquire);
+        let bg_quota = pool.bg_quota();
 
         let should = if fg_waiting > 0 {
             self.borrowed_for_bg
                 || bg_active > bg_quota
-                || (self.pool.queued_interactive.load(Ordering::Acquire) > 0
-                    && self.pool.active_workers.load(Ordering::Relaxed) >= self.pool.worker_threads)
+                || (pool.queued_interactive.load(Ordering::Acquire) > 0
+                    && pool.active_workers.load(Ordering::Relaxed) >= pool.worker_threads)
         } else {
             fg_active > 0 && bg_active > bg_quota
         };
@@ -472,15 +562,17 @@ impl WorkerLease {
                 .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            self.pool.bg_yields_total.fetch_add(1, Ordering::Relaxed);
+            pool.bg_yields_total.fetch_add(1, Ordering::Relaxed);
         }
         should
     }
 
     /// Spawns follow-up work onto the current worker's local Chase-Lev deque (LIFO fast path
     /// for `Analytical` tasks) or the appropriate priority global queue.
+    /// A full ring sends its oldest batch to the global FIFO to make room.
+    /// If a peer races the transfer, the new task goes global instead.
     pub fn spawn_local(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError> {
-        self.pool.enqueue_scheduled(
+        self.pool().enqueue_scheduled(
             ScheduledTask {
                 task,
                 concurrency_slot: None,
@@ -488,10 +580,10 @@ impl WorkerLease {
             true,
         )
     }
-}
 
-impl Drop for WorkerLease {
-    fn drop(&mut self) {
+    /// Release all slice resources once, including during unwinding.
+    fn release(&mut self) -> Option<Arc<WorkerPoolInner>> {
+        let pool = self.pool.take()?;
         // Deterministically return ThreadLocalSlab balances on task slice completion (`runtime.md` §4.2).
         flush_current_thread_slab();
 
@@ -501,32 +593,35 @@ impl Drop for WorkerLease {
 
         match self.priority {
             TaskPriority::Interactive | TaskPriority::Analytical => {
-                let prev_fg = self.pool.active_fg_workers.fetch_sub(1, Ordering::AcqRel);
-                self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+                let prev_fg = pool.active_fg_workers.fetch_sub(1, Ordering::AcqRel);
+                pool.active_workers.fetch_sub(1, Ordering::AcqRel);
                 // When the last active foreground worker finishes and background work is queued,
                 // wake parked workers so they can elastically borrow idle cores.
                 if prev_fg == 1
-                    && self.pool.fg_waiting_tasks.load(Ordering::SeqCst) == 0
-                    && self.pool.queued_background.load(Ordering::SeqCst) > 0
-                    && self
-                        .pool
-                        .allow_background_elastic_borrow
-                        .load(Ordering::Relaxed)
+                    && pool.fg_waiting_tasks.load(Ordering::SeqCst) == 0
+                    && pool.queued_background.load(Ordering::SeqCst) > 0
+                    && pool.allow_background_elastic_borrow.load(Ordering::Relaxed)
                 {
-                    self.pool.wake_all_idle();
+                    pool.wake_all_idle();
                 }
             }
             TaskPriority::Background => {
-                let prev_bg = self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
-                self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+                let prev_bg = pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
+                pool.active_workers.fetch_sub(1, Ordering::AcqRel);
                 // If a background quota slot just freed up while background work is queued, wake one worker.
-                if prev_bg <= self.pool.bg_quota()
-                    && self.pool.queued_background.load(Ordering::SeqCst) > 0
-                {
-                    self.pool.wake_one_idle();
+                if prev_bg <= pool.bg_quota() && pool.queued_background.load(Ordering::SeqCst) > 0 {
+                    pool.wake_one_idle();
                 }
             }
         }
+
+        Some(pool)
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -551,7 +646,7 @@ impl WorkerPool {
         let mut local_workers = Vec::with_capacity(worker_threads);
         let mut stealers = Vec::with_capacity(worker_threads);
         for _ in 0..worker_threads {
-            let worker = Worker::new_lifo();
+            let worker = Worker::new(LOCAL_CAPACITY);
             stealers.push(worker.stealer());
             local_workers.push(worker);
         }
@@ -561,14 +656,13 @@ impl WorkerPool {
             worker_threads,
             bg_quota: AtomicUsize::new(bg_quota),
             allow_background_elastic_borrow: AtomicBool::new(cfg.allow_background_elastic_borrow),
-            global_interactive: Injector::new(),
-            global_analytical: Injector::new(),
-            global_background: Injector::new(),
+            global_interactive: GlobalQueue::default(),
+            global_analytical: GlobalQueue::default(),
+            global_background: GlobalQueue::default(),
             stealers,
             submit_gate: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             queued_interactive: AtomicUsize::new(0),
-            queued_analytical: AtomicUsize::new(0),
             queued_background: AtomicUsize::new(0),
             fg_waiting_tasks: AtomicUsize::new(0),
             active_workers: AtomicUsize::new(0),
@@ -777,7 +871,11 @@ struct PolledTask {
     borrowed_for_bg: bool,
 }
 
-fn worker_loop(pool: Arc<WorkerPoolInner>, worker_id: usize, local_deque: Worker<ScheduledTask>) {
+fn worker_loop(
+    mut pool: Arc<WorkerPoolInner>,
+    worker_id: usize,
+    local_deque: Worker<ScheduledTask>,
+) {
     let local_rc = Rc::new(local_deque);
     let _local_guard = LocalWorkerGuard::install(pool.pool_id, Rc::clone(&local_rc));
 
@@ -797,8 +895,8 @@ fn worker_loop(pool: Arc<WorkerPoolInner>, worker_id: usize, local_deque: Worker
             &mut local_streak,
             &mut rng_state,
         ) {
-            let lease = WorkerLease {
-                pool: Arc::clone(&pool),
+            let mut lease = WorkerLease {
+                pool: Some(pool),
                 worker_id,
                 priority: polled.priority,
                 borrowed_for_bg: polled.borrowed_for_bg,
@@ -810,8 +908,9 @@ fn worker_loop(pool: Arc<WorkerPoolInner>, worker_id: usize, local_deque: Worker
                 polled.scheduled.task.run_slice(&lease);
             }));
             if run_result.is_err() {
-                pool.panics_total.fetch_add(1, Ordering::Relaxed);
+                lease.pool().panics_total.fetch_add(1, Ordering::Relaxed);
             }
+            pool = lease.release().expect("active worker lease");
             drop(lease);
             pool.completed_total.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -876,7 +975,7 @@ fn poll_next_task(
 ) -> Option<PolledTask> {
     // 1. Always prioritize waiting `Interactive` work so local analytical loops never starve interactive queries.
     if pool.queued_interactive.load(Ordering::Acquire) > 0
-        && let Some(scheduled) = steal_one(&pool.global_interactive)
+        && let Some(scheduled) = pool.global_interactive.pop(None)
     {
         *local_streak = 0;
         return Some(finish_fg_pickup(pool, scheduled, TaskPriority::Interactive));
@@ -891,15 +990,19 @@ fn poll_next_task(
     }
 
     // 3. Global queues: `Interactive` then `Analytical` (batch-steal into local Chase-Lev deque).
-    if let Some(scheduled) = steal_one(&pool.global_interactive) {
+    if let Some(scheduled) = pool.global_interactive.pop(None) {
         *local_streak = 0;
         return Some(finish_fg_pickup(pool, scheduled, TaskPriority::Interactive));
     }
 
-    if let Some(scheduled) = steal_batch_and_pop(&pool.global_analytical, local_deque) {
+    // A forced poll after 16 local pops must still take global work, but
+    // refilling up to 32 slots there crowds out the next spawn burst.
+    // Prefetch only when the owner has exhausted its local work.
+    let refill = (*local_streak < LOCAL_POLL_STREAK_LIMIT).then_some(local_deque);
+    if let Some(scheduled) = pool.global_analytical.pop(refill) {
         *local_streak = 0;
         // If we pulled multiple tasks into local_deque, wake an idle peer to steal.
-        if !local_deque.is_empty() {
+        if refill.is_some() && pool.stealers[worker_id].len() > 0 {
             pool.wake_one_idle();
         }
         return Some(finish_fg_pickup(pool, scheduled, TaskPriority::Analytical));
@@ -913,7 +1016,7 @@ fn poll_next_task(
 
     // 4. Steal FIFO from peer workers' Chase-Lev deques in pseudo-random victim order.
     let n = pool.stealers.len();
-    if n > 1 && pool.queued_analytical.load(Ordering::Acquire) > 0 {
+    if n > 1 && pool.fg_waiting_tasks.load(Ordering::Acquire) > 0 {
         let start = next_xorshift64(rng_state) as usize % n;
         for offset in 0..n {
             let victim = (start + offset) % n;
@@ -932,7 +1035,7 @@ fn poll_next_task(
     if pool.queued_background.load(Ordering::Acquire) > 0
         && let Some(borrowed) = pool.try_acquire_bg_slot()
     {
-        if let Some(scheduled) = steal_one(&pool.global_background) {
+        if let Some(scheduled) = pool.global_background.pop(None) {
             *local_streak = 0;
             pool.active_workers.fetch_add(1, Ordering::AcqRel);
             pool.queued_background.fetch_sub(1, Ordering::SeqCst);
@@ -964,9 +1067,7 @@ fn finish_fg_pickup(
         TaskPriority::Interactive => {
             pool.queued_interactive.fetch_sub(1, Ordering::SeqCst);
         }
-        TaskPriority::Analytical => {
-            pool.queued_analytical.fetch_sub(1, Ordering::SeqCst);
-        }
+        TaskPriority::Analytical => {}
         TaskPriority::Background => unreachable!("foreground pickup cannot be Background"),
     }
     pool.fg_waiting_tasks.fetch_sub(1, Ordering::SeqCst);
@@ -978,40 +1079,20 @@ fn finish_fg_pickup(
     }
 }
 
-fn steal_one(injector: &Injector<ScheduledTask>) -> Option<ScheduledTask> {
-    loop {
-        match injector.steal() {
-            Steal::Success(task) => return Some(task),
-            Steal::Empty => return None,
-            Steal::Retry => hint::spin_loop(),
-        }
-    }
-}
-
-fn steal_batch_and_pop(
-    injector: &Injector<ScheduledTask>,
-    local: &Worker<ScheduledTask>,
-) -> Option<ScheduledTask> {
-    loop {
-        match injector.steal_batch_and_pop(local) {
-            Steal::Success(task) => return Some(task),
-            Steal::Empty => return None,
-            Steal::Retry => hint::spin_loop(),
-        }
-    }
-}
-
 fn steal_peer_batch_and_pop(
     stealer: &Stealer<ScheduledTask>,
     local: &Worker<ScheduledTask>,
 ) -> Option<ScheduledTask> {
-    loop {
-        match stealer.steal_batch_and_pop(local) {
-            Steal::Success(task) => return Some(task),
-            Steal::Empty => return None,
-            Steal::Retry => hint::spin_loop(),
-        }
+    // Match the previous LIFO batch policy: claim oldest first, run the
+    // last item claimed and leave the others on the thief's local deque.
+    let extra = stealer.len().saturating_sub(1) / 2;
+    let mut task = stealer.steal()?;
+    for _ in 0..local.spare_capacity(extra.min(MAX_STEAL_BATCH - 1)) {
+        let Some(next) = stealer.steal() else { break };
+        assert!(local.push(task).is_ok());
+        task = next;
     }
+    Some(task)
 }
 
 #[inline]
@@ -1022,4 +1103,225 @@ fn next_xorshift64(state: &mut u64) -> u64 {
     x ^= x << 17;
     *state = x;
     x
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Barrier;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn local_overflow_preserves_priority_streak_and_accounting() {
+        let pool = WorkerPool::new(WorkerPoolConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = QueryId::new_v7();
+        let count = LOCAL_CAPACITY * 3;
+        let (tx, rx) = mpsc::channel();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&order);
+        pool.submit_fn(id, TaskPriority::Interactive, move |lease| {
+            for index in 0..count {
+                let log = Arc::clone(&log);
+                lease
+                    .spawn_local(Arc::new(FnTask {
+                        query_id: id,
+                        priority: TaskPriority::Analytical,
+                        func: move |_: &WorkerLease| log.lock().unwrap().push(index),
+                    }))
+                    .unwrap();
+            }
+            let log = Arc::clone(&log);
+            lease
+                .spawn_local(Arc::new(FnTask {
+                    query_id: id,
+                    priority: TaskPriority::Interactive,
+                    func: move |_: &WorkerLease| log.lock().unwrap().push(count),
+                }))
+                .unwrap();
+            let pool = lease.pool();
+            let overflow = pool.global_analytical.incoming.lock().unwrap().len();
+            tx.send((overflow, pool.metrics_snapshot())).unwrap();
+        })
+        .unwrap();
+        let (overflow, queued) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(overflow, count - LOCAL_CAPACITY);
+        assert_eq!(queued.queued_interactive, 1);
+        assert_eq!(queued.queued_analytical, count);
+        pool.shutdown();
+        let mut order = order.lock().unwrap();
+        assert_eq!(order[0], count);
+        assert_eq!(order[1], count - 1);
+        let forced = 1 + LOCAL_POLL_STREAK_LIMIT as usize;
+        assert_eq!(order[forced], 0);
+        // The forced poll takes the oldest migrated item. Next, resume
+        // LIFO execution of the newest local burst.
+        assert_eq!(order[forced + 1], count - forced);
+        order.sort_unstable();
+        assert!(order.iter().copied().eq(0..=count));
+        let snapshot = pool.metrics_snapshot();
+        assert_eq!(snapshot.queued_analytical, 0);
+        assert_eq!(snapshot.submitted_total, count as u64 + 2);
+        assert_eq!(snapshot.completed_total, snapshot.submitted_total);
+    }
+
+    #[test]
+    fn worker_reuses_pool_and_releases_slots_once_across_panics() {
+        let pool = WorkerPool::new(WorkerPoolConfig {
+            worker_threads: 1,
+            ..Default::default()
+        })
+        .unwrap();
+        let slots = Arc::new(AtomicU32::new(3));
+        for index in 0..3 {
+            let remaining = Arc::clone(&slots);
+            let task = FnTask {
+                query_id: QueryId::new_v7(),
+                priority: TaskPriority::Interactive,
+                func: move |lease: &WorkerLease| {
+                    assert_eq!(remaining.load(Ordering::Acquire), 3 - index);
+                    assert_eq!(lease.pool().metrics_snapshot().active_workers, 1);
+                    if index == 1 {
+                        panic!("exercise lease release on panic");
+                    }
+                },
+            };
+            pool.submit_with_slot(Arc::new(task), Arc::clone(&slots))
+                .unwrap();
+        }
+        pool.shutdown();
+        let snapshot = pool.metrics_snapshot();
+        assert_eq!(snapshot.panics_total, 1);
+        assert_eq!(snapshot.completed_total, 3);
+        assert_eq!(snapshot.active_workers, 0);
+        assert_eq!(snapshot.queued_interactive, 0);
+        assert_eq!(slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shutdown_racing_local_spawns_drains_exactly_the_accepted_tasks() {
+        const WORKERS: usize = 4;
+        const PREFIX: usize = LOCAL_CAPACITY * 2;
+        for _ in 0..12 {
+            let pool = WorkerPool::new(WorkerPoolConfig {
+                worker_threads: WORKERS,
+                ..Default::default()
+            })
+            .unwrap();
+            let gate = Arc::new(Barrier::new(WORKERS + 1));
+            let (accepted_tx, accepted_rx) = mpsc::channel();
+            let (ran_tx, ran_rx) = mpsc::channel();
+            let id = QueryId::new_v7();
+            for parent in 0..WORKERS {
+                let gate = Arc::clone(&gate);
+                let accepted = accepted_tx.clone();
+                let ran = ran_tx.clone();
+                pool.submit_fn(id, TaskPriority::Interactive, move |lease| {
+                    for child in 0..2 * PREFIX {
+                        if child == PREFIX {
+                            // All workers have overflowed before shutdown can start.
+                            gate.wait();
+                        }
+                        let ran = ran.clone();
+                        let task = FnTask {
+                            query_id: id,
+                            priority: TaskPriority::Analytical,
+                            func: move |_: &WorkerLease| ran.send((parent, child)).unwrap(),
+                        };
+                        if let Err(err) = lease.spawn_local(Arc::new(task)) {
+                            assert_eq!(err.kind(), brew_common::ErrorKind::Cancelled);
+                            break;
+                        }
+                        accepted.send((parent, child)).unwrap();
+                    }
+                })
+                .unwrap();
+            }
+            gate.wait();
+            pool.shutdown();
+            let mut accepted: Vec<_> = accepted_rx.try_iter().collect();
+            let mut ran: Vec<_> = ran_rx.try_iter().collect();
+            accepted.sort_unstable();
+            ran.sort_unstable();
+            assert!(accepted.len() >= WORKERS * PREFIX);
+            assert_eq!(ran, accepted);
+            let snapshot = pool.metrics_snapshot();
+            assert_eq!(snapshot.panics_total, 0);
+            assert_eq!(snapshot.submitted_total, (WORKERS + ran.len()) as u64);
+            assert_eq!(snapshot.completed_total, snapshot.submitted_total);
+            assert_eq!(snapshot.queued_analytical, 0);
+            assert_eq!(snapshot.active_workers, 0);
+        }
+    }
+
+    #[test]
+    fn overflow_visible_before_parent_returns() {
+        let pool = WorkerPool::new(WorkerPoolConfig {
+            worker_threads: 2,
+            ..Default::default()
+        })
+        .unwrap();
+        let id = QueryId::new_v7();
+        let (entered, parked) = mpsc::channel();
+        let (unpark, blocker) = mpsc::channel();
+        let blocker = Mutex::new(blocker);
+        pool.submit_fn(id, TaskPriority::Interactive, move |_| {
+            entered.send(()).unwrap();
+            blocker
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })
+        .unwrap();
+        parked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (submitted, ready) = mpsc::channel();
+        let (finish, stop) = mpsc::channel();
+        let stop = Mutex::new(stop);
+        let (tx, rx) = mpsc::channel();
+        pool.submit_fn(id, TaskPriority::Analytical, move |lease| {
+            for index in 0..=LOCAL_CAPACITY {
+                let tx = tx.clone();
+                lease
+                    .spawn_local(Arc::new(FnTask {
+                        query_id: id,
+                        priority: TaskPriority::Analytical,
+                        func: move |_: &WorkerLease| tx.send(index).unwrap(),
+                    }))
+                    .unwrap();
+            }
+            let queued = lease
+                .pool()
+                .global_analytical
+                .incoming
+                .lock()
+                .unwrap()
+                .len();
+            submitted.send(queued).unwrap();
+            stop.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            ready.recv_timeout(Duration::from_secs(5)).unwrap(),
+            OVERFLOW_BATCH
+        );
+        unpark.send(()).unwrap();
+        // The peer must find the oldest global task while the owner is
+        // blocked. The owner's next poll must not be needed for visibility.
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), 0);
+        finish.send(()).unwrap();
+        pool.shutdown();
+        let mut rest: Vec<_> = rx.try_iter().collect();
+        rest.sort_unstable();
+        assert!(rest.into_iter().eq(1..=LOCAL_CAPACITY));
+        assert_eq!(pool.metrics_snapshot().panics_total, 0);
+    }
 }

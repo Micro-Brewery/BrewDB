@@ -1,7 +1,7 @@
 //! Single-node shared runtime foundation (Layer 0).
 //!
-//! `brew-runtime` depends exclusively on `brew-common` plus minimal low-level OS/concurrency
-//! primitives (`crossbeam-deque`, Unix `libc`, and Linux `io-uring`), and remains strictly
+//! `brew-runtime` depends exclusively on `brew-common` plus minimal low-level OS
+//! primitives (Unix `libc` and Linux `io-uring`), and remains strictly
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` / `PR-0.3a` + `PR-0.3b`)
@@ -29,6 +29,7 @@
 
 pub mod buffer;
 pub mod config;
+mod deque;
 pub mod fs;
 pub mod io;
 pub mod memory;

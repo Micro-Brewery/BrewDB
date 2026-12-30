@@ -103,6 +103,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 调度队列采用**每核本地 Chase-Lev Work-Stealing Deque + 按优先级分桶的全局注入队列（Global Injection Queues）**混合结构：
 
 - **本地无锁快路径**：每个工作线程 `i` 持有专属 `LocalDeque[i]`（单生产者多消费者 Chase-Lev 队列）。同 Pipeline 连续产生的后续工作优先推入本地队列，工作线程以 LIFO 方式弹出以最大化 L1/L2 Cache 局部性。
+  - 私有模块 [`crate::deque`](../../../crates/brew-runtime/src/deque.rs) 包含泛型队列及其并发测试。[`WorkerPool`](../../../crates/brew-runtime/src/worker_pool.rs) 为每个工作线程配置 256 个槽位，负责调度、全局队列和溢出策略。队列满时，工作池尝试在一次持锁期间将最旧的 32 项移入全局 Analytical 队列，把新任务留在本地。若无法领取整批任务，则将新任务提交到全局队列。
 - **按优先级全局注入队列**：跨线程提交（来自网络层新请求、I/O 完成回调唤醒、`Event` 解锁下游 Pipeline）投入 `GlobalQueues[Interactive | Analytical | Background]`。
 - **确定性取任务顺序（`poll_next_task`）**：
   1. 若 `Interactive` 全局队列非空（或每连续执行 `K = 16` 个本地时间片执行一次强制轮询），优先从 `Interactive` 队列取任务，杜绝分析任务在本地队列自循环饿死交互请求；

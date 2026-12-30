@@ -4,7 +4,7 @@
 
 - Start an independent feature branch from the latest `github/codex/brewdb-rewrite` in `Micro-Brewery/BrewDB`. Preserve unrelated changes. Push only the feature branch and target `codex/brewdb-rewrite` in the GitHub PR. Never push directly to the base, force-push or enable auto-merge. Merge only with explicit user authorization.
 - Use the [roadmap](docs/en/roadmap.md) to identify the slice, prerequisites, contract and acceptance tests. Keep PRs independently reviewable. Read the [goals](docs/en/arch/goal.md), [architecture](docs/en/arch/architecture.md) and relevant subsystem design before changing a contract. Verify implementation status in source and tests.
-- Keep local drafts in Git-ignored `docs/dev/`. Maintain matching documents under `docs/zh/` and `docs/en/` with reciprocal relative links in the same change. Use `arch/` for L0/L1, `design/` for L2 and `roadmap.md` for milestones.
+- Keep local drafts in Git-ignored `docs/dev/`. Except for performance reports in `docs/perf/`, maintain matching documents under `docs/zh/` and `docs/en/` with reciprocal relative links in the same change. Use `arch/` for L0/L1, `design/` for L2 and `roadmap.md` for milestones.
 
 ## Code and tests
 
@@ -38,6 +38,7 @@ cargo test --workspace
 - At M4.4, compare all 43 ClickBench and 22 TPC-H queries with pinned DuckDB for correctness. Once parity and the querybrew runner are available, run ClickBench and TPC-H SF10 before opening or updating each PR unless the user explicitly waives them. M5.4 adds full acceptance against DuckDB and original `main`, including agent workloads.
 - Compare merge-base and candidate release builds sequentially on the same machine with identical data, settings, warmups and repetitions. Record revisions, binary identities, resolved configuration, per-query medians and IQRs, failures and regressions. Keep raw results under `target/querybrew/`.
 - For performance investigations, reproduce the symptom and profile affected workloads. When querybrew is integrated, use its `perf.py` doctor, record and report commands. Document hotspots, counters, profiling conditions, the fix, trade-offs and an independent before/after benchmark.
+- Write one English report per investigation in `docs/perf/<number>-<slug>.md`. Keep the full report there without translation copies or redirect pages. Start with [report 0](docs/perf/0-worker-pool.md) and increment by one (1, 2, …) independently of task IDs.
 
 ## PR delivery
 
