@@ -535,7 +535,9 @@ impl Drop for MemoryReservation {
 
 `brew-runtime/src/allocator.rs` 负责预算准入和 `Allocation` 生命周期。`arena.rs` 基于同一分配器提供字节 Arena。物理路径在编译期确定，凭证和内存块均不存后端标记，移交只改归属。未开启 `keg` 时，受管清零分配、扩缩和释放使用宿主的进程分配器。启用 `brew-runtime/keg` 后，三项操作均通过 `GlobalAlloc` 方法直接调用 `allocator/keg.rs` 中的 `KegAllocator`。库内不注册全局分配器，宿主可以让受管块使用 Keg、普通集合使用 System。
 
-`brewdb` 默认开启 `keg` 并传递给 Runtime，进程全局入口只注册同一个类型。两条路径共享唯一的映射缓存。Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语，避免递归调用进程入口。`cargo build -p brewdb --no-default-features` 回退 System。工作区构建会合并 Cargo 特性，验证两种模式时须分开调用 Cargo。`brewtap` 不依赖 Runtime。
+`brewdb` 保留进程默认分配器，直接依赖仅有 `brew-server`，不提供堆选择特性，也不开启 `brew-runtime/keg`。后续在启动流程中通过配置统一选择受管分配器。M0.3d 不增加分配器配置键或运行时切换逻辑。`brewtap` 不依赖 Runtime。
+
+Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语。若嵌入式宿主也为进程注册 Keg，进程分配与受管分配共享唯一的映射缓存。工作区构建会合并 Cargo 特性，验证宿主和 Keg 两条路径时须分开调用 Cargo。
 
 策略沿用 `63db6a1a` 的 `brew-cli`，去掉退出时的清理策略修改。1,025 至 131,072 字节向上归入二次幂尺寸，超对齐使用对齐接口。Linux x86_64 和 AArch64 上至少 256 KiB 且对齐不超过 4 KiB 的请求使用匿名映射。缓存上限为 256 段、256 MiB，按内核页边界切分，清零请求会擦除复用部分。扩容可原地使用相邻空闲段、移至其他缓存段、`mremap` 或复制。跨阈值时复制共同前缀，成功才释放旧块。见[实测报告](../../perf/1-managed-allocation.md)。
 

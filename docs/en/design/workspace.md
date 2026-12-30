@@ -74,7 +74,7 @@ The BrewDB rewrite workspace consists of **19 library crates (`lib`) and 2 binar
 | 17 | `brew-tap` | `lib` | BrewTap V1 frame and columnar stream codec + Rust client connection SDK; defaults to codec-only, with the `client` Cargo feature enabling client connectivity (`brew-server` uses default codec-only; `brewtap` CLI and external Rust collectors enable `client`) | `brew-common`, `brew-vector` |
 | 18 | `brew-pgwire` | `lib` | PG Wire protocol codec and Simple/Extended/CancelRequest state machine (server-side only) | `brew-common`, `brew-vector` |
 | 19 | `brew-server` | `lib` | Independent network listeners (BrewTap / PG Wire / read-only Ops HTTP), Direct TLS and PG `SSLRequest`, handshake/connection/frame guards and backpressure, total request timeout, and graceful shutdown draining | `brew-common`, `brew-engine`, `brew-tap` (default codec), `brew-pgwire` |
-| 20 | `brewdb` | `bin` | Standalone database service executable (CLI arguments, config loading, logging init, signal handling, starting `brew-server`). M0.3d registers `KegAllocator` for ordinary collections and enables direct managed calls via `brew-runtime/keg`. Disable default features for System. | `brew-server`, optional `brew-runtime` |
+| 20 | `brewdb` | `bin` | Standalone database service executable (CLI arguments, config loading, logging init, signal handling, starting `brew-server`) | `brew-server` |
 | 21 | `brewtap` | `bin` | BrewTap native CLI client (interactive SQL REPL, single/script execution, Ctrl-C sending BrewTap `Cancel`, streaming batch ingest, Profile display) | `brew-common`, `brew-vector`, `brew-tap` (`client` feature enabled) |
 
 ## 3. Dependency topology diagram and key decoupling decisions

@@ -16,8 +16,3 @@ path = "src/main.rs"
 
 [dependencies]
 brew-server.workspace = true
-brew-runtime = { path = "../../crates/brew-runtime", version = "0.1.0", optional = true }
-
-[features]
-default = ["keg"]
-keg = ["dep:brew-runtime", "brew-runtime/keg"]

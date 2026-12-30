@@ -203,7 +203,6 @@ dependencies = [
 name = "brewdb"
 version = "0.1.0"
 dependencies = [
- "brew-runtime",
  "brew-server",
 ]
 

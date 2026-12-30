@@ -74,7 +74,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 | 17 | `brew-tap` | `lib` | BrewTap V1 帧与列式流编解码 + Rust 客户端连接 SDK；默认仅编译协议编解码，`client` Cargo feature 开启客户端连接能力（`brew-server` 仅启默认编解码，`brewtap` CLI 与外部 Rust 采集器开启 `client`） | `brew-common`, `brew-vector` |
 | 18 | `brew-pgwire` | `lib` | PG Wire 协议编解码与 Simple/Extended/CancelRequest 状态机（仅服务端使用） | `brew-common`, `brew-vector` |
 | 19 | `brew-server` | `lib` | 独立网络监听（BrewTap / PG Wire / 只读 Ops HTTP）、Direct TLS 与 PG `SSLRequest`、握手/连接/单帧防护与背压、请求总超时与优雅停机排空 | `brew-common`, `brew-engine`, `brew-tap`（默认编解码）, `brew-pgwire` |
-| 20 | `brewdb` | `bin` | 单机数据库服务主可执行文件（CLI 参数、配置加载、日志初始化、信号处理与启动 `brew-server`）。M0.3d 为普通集合注册 `KegAllocator`，同时通过 `brew-runtime/keg` 启用受管块直调。关闭默认特性可回退 System。 | `brew-server`、可选 `brew-runtime` |
+| 20 | `brewdb` | `bin` | 单机数据库服务主可执行文件（CLI 参数、配置加载、日志初始化、信号处理与启动 `brew-server`） | `brew-server` |
 | 21 | `brewtap` | `bin` | BrewTap 原生命令行客户端（交互式 SQL REPL、单条/脚本执行、Ctrl-C 发 BrewTap `Cancel`、批量流式导入、Profile 展示） | `brew-common`, `brew-vector`, `brew-tap`（开启 `client` feature） |
 
 ## 3. 依赖拓扑图与关键解耦决策

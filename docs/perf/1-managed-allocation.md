@@ -1,6 +1,8 @@
 # Managed allocation, KegAllocator and the process heap
 
-**Keep Keg as the standalone default for this workload mix.** Direct managed calls isolate the physical policy from the host. The timings show no consistent advantage from skipping the process entry point. The earlier tables below use `hybrid` as the historical driver label. They predate `KegAllocator` and retain their original meanings.
+**Keg remains a candidate for workloads with large blocks and remote frees.** The current `brewdb` entry point leaves the process heap untouched and does not enable `brew-runtime/keg`. Allocator selection through startup configuration is deferred. Throughout this report, `server` denotes the experimental pairing of global and directly managed Keg used by the historical builds. No timing here measures a running database server.
+
+Direct managed calls isolate the physical policy from the host. The timings show no consistent advantage from skipping the process entry point. The earlier tables below use `hybrid` as the historical driver label. They predate `KegAllocator` and retain their original meanings.
 
 ## Cache cleanup under pressure
 
@@ -204,7 +206,7 @@ e7832ff38e18d9935c92c05da8d7ac3439c8e15ef55c5e8cac4facecfd7d341b  old-bin
 
 ## Keg entry point comparison
 
-Code `8831fd8c8d13220ffbdf1206530b792626bdc3ac` versus `06fe960e436c6c7dc3e17a0bcd63cf3864e266cc`. Same host, release profile, compiler, cases, 10–11 CPU mask and eight rotating rounds as the historical method below. All 528 fresh processes completed. The controls use the same timed workload source and the same Keg implementation. The standalone service has no SQL execution at this milestone. `server` means its allocator configuration in the harness.
+Code `8831fd8c8d13220ffbdf1206530b792626bdc3ac` versus `06fe960e436c6c7dc3e17a0bcd63cf3864e266cc`. Same host, release profile, compiler, cases, 10–11 CPU mask and eight rotating rounds as the historical method below. All 528 fresh processes completed. The controls use the same timed workload source and the same Keg implementation. The standalone service has no SQL execution at this milestone. `server` reproduces the allocator configuration of that revision in the harness.
 
 | Build | Process allocator | Managed path |
 | --- | --- | --- |
@@ -427,7 +429,7 @@ cargo run --release --features keg
 
 ## Historical timing at 06fe960e and 59172c09
 
-**Use the hybrid policy in `brewdb` and preserve the embedding application's allocator choice.** The Linux hybrid completed 1 MiB batch allocations in 103.35 µs per block and remote frees in 1.33 µs per handoff. System took 671.61 and 2.60 µs, respectively. System remains useful for growth-heavy work and as a fallback without a mapping cache. The plain mimalloc adapter was slightly faster for remote frees (1.31 µs). The hybrid retained a 34.57 MiB median high-water mark in the large case versus 36.64 MiB for plain mimalloc, but reached 8.89 MiB for remote frees versus 3.69 MiB with System. Idle mappings may stay resident after managed counters fall. These microbenchmarks leave server workload selection open.
+**The historical recommendation at `06fe960e` favored the hybrid policy.** The Linux hybrid completed 1 MiB batch allocations in 103.35 µs per block and remote frees in 1.33 µs per handoff. System took 671.61 and 2.60 µs, respectively. System remains useful for growth-heavy work and as a fallback without a mapping cache. The plain mimalloc adapter was slightly faster for remote frees (1.31 µs). The hybrid retained a 34.57 MiB median high-water mark in the large case versus 36.64 MiB for plain mimalloc, but reached 8.89 MiB for remote frees versus 3.69 MiB with System. Idle mappings may stay resident after managed counters fall. These microbenchmarks leave server workload selection open.
 
 ### What changed at 06fe960e
 
