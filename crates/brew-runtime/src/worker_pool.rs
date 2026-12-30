@@ -1100,7 +1100,7 @@ fn worker_loop(
                 let panicked = result.is_err()
                     || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err();
                 if panicked {
-                    error!(event_code: "WORKER_TASK_PANIC", "worker caught task panic");
+                    report_task_panic(None);
                 }
                 (released, panicked)
             });
@@ -1109,8 +1109,7 @@ fn worker_loop(
             // may themselves log or panic after the worker is unbound.
             let drop_failed = catch_unwind(AssertUnwindSafe(|| drop(task))).is_err();
             if drop_failed && !panicked {
-                error!(event_code: "WORKER_TASK_PANIC",
-                    { failed_worker_id: worker_id }, "worker caught task drop panic");
+                report_task_panic(Some(worker_id));
             }
             if panicked || drop_failed {
                 pool.panics_total.fetch_add(1, Ordering::Relaxed);
@@ -1160,6 +1159,18 @@ fn worker_loop(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pool.idle_workers.fetch_sub(1, Ordering::SeqCst);
         drop(guard);
+    }
+}
+
+// Keep record construction and fallback off the dispatch hot path.
+#[cold]
+#[inline(never)]
+fn report_task_panic(drop_worker: Option<usize>) {
+    if let Some(worker_id) = drop_worker {
+        error!(event_code: "WORKER_TASK_PANIC",
+            { failed_worker_id: worker_id }, "worker caught task drop panic");
+    } else {
+        error!(event_code: "WORKER_TASK_PANIC", "worker caught task panic");
     }
 }
 
