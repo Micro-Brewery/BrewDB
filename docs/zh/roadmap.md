@@ -20,6 +20,14 @@
 3. **门禁先行（正/负例自动化验收）**：每个 Slice 必须自带可执行自动化测试与确定性门禁（含存储契约 C1–C9 正/负例、协议不变量 I1–I16 模型检验、压缩态 vs 强制 `Flat` 差分对照、紧缩 `QueryBudget` 强制 Spill 零 OOM 等价验证），未达门禁不得合入。
 4. **契约优先（Trait / Schema / Guardrail 先行）**：在 M0 一次性冻结 `brew-common` 基础契约、`brew-vector` 核心数据面（`Schema`/`Vector` 11 种 `Form`/`Chunk`/`Selection`/`RawBufferPin` 借用/`DictIdentity`）、共享 Runtime/Pipeline 底座、Store Contract C1–C9 抽象与 CI 依赖图护栏，并在 M1–M5 各入口 Slice 落实「契约 PR 先行」，彻底杜绝临时占位与跨层返工。
 
+### 1.3 第一阶段边界与 Phase 2 延后项
+
+本路线图严格对齐 [产品定位与设计目标（L0）](arch/goal.md) 第 6 节的第一阶段边界（Non-Goals）与后续演进方向，以下能力不在 M0–M5 内交付或新增设计文档：
+
+- **跨表物理 Graph Link 延至 Phase 2**：Phase 1 不落地 `graph-link.md`，也不在对象存储原生不可变文件与后台 Compaction 体系上引入跨表物理行指针（Predefined Joins / CSR 邻接连接索引）维护；首版连接加速聚焦常规向量化执行、压缩态穿透执行与强 Runtime Filter（Range / Bloom / Exact Key Bitmap）/ Predicate Transfer（`brew-vector` 已于 `M0.2` 预留 `Form::Gathered`，Cellar 于 Head Log 预留表级 `features` 扩展位）。
+- **可选单表辅助索引按实测热点驱动**：待 M4（`M4.4` 达成正确性基线并启动 `querybrew` 追踪）与 M5（`M5.4` 完整基准验收）跑通 TPC-H / ClickBench / Agent 基准并与原 `main` 完成逐题剖析后，再按实测热点按需评估单表不可变辅助索引（如 Value Postings、Text-gram Sketches、Certified Exact Summaries）以及 Phase 2 跨表 Graph Link（Join Index / 因子化执行）。
+- **其余 Phase 2+ 延后能力**：多节点分布式执行（MPP）与多副本共享读、旁路维护节点与多写者扩展、外部湖表挂载（如 Iceberg），以及不阻塞 Phase 1 交付的可选演进项 RBAC 方案 B（`M5.5`）。
+
 ## 2. 宏观阶段总览（M0–M5）
 
 | 阶段 | 阶段名称与核心目标 | 核心 Slice 集合 | 阶段端到端能力 | 阶段出口门禁（Exit Gate） |

@@ -57,11 +57,13 @@ BrewDB 不以“通用向量化引擎 + 封闭黑盒存储”为终点，而是�
 - **首版不内置多节点分布式查询执行（MPP）或外部协调服务**；虽然 Cellar 元数据与数据面从首版即采用对象存储原生协议（支持 `file://` 与 `s3://`/`gs://`/`az://`），但单机查询规划与执行保持单进程模型。
 - **首版不在服务端内嵌专用采集协议（如 OTLP/HTTP）或 PG `COPY` 协议流**，观测数据经 BrewTap 客户端或外部采集器适配写入，保持协议面精简正交。
 - **不承诺本地目录（`file://`）下的 OS 崩溃或掉电安全**，亦不承诺对旧版原生存储文件的隐式原地打开或自动迁移。
+- **首版暂缓跨表物理 Graph Link（Predefined Joins / CSR 邻接连接索引）**，避免在对象存储原生不可变文件与后台 Compaction 体系上过早引入跨表物理行指针维护复杂度；首版连接加速聚焦强 Runtime Filter（Range / Bloom / Exact Key Bitmap）/ Predicate Transfer 与压缩态向量执行（`brew-vector` 已预留 `Form::Gathered`，Cellar 预留表级 `features` 扩展位）。
 
 ### 后续演进方向（Phase 2+）
 
 - **分布式并行执行（MPP）与多副本共享读**：基于物理计划与运行状态解耦、跨节点稳定标识、独立于内存布局的 Exchange 传输边界，以及 Cellar 原生只读副本轮询与租约故障接管，演进为多节点存算分离部署。
 - **旁路维护与多写者扩展**：基于 Cellar 的每表 Head Log、文件级 `ReplaceFiles`、单元租约 Fencing、Key Footprint 与读依赖写验证，演进至独立维护节点与并发写者；若后续需要跨表一致读，可另行引入“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量方案。
 - **湖仓生态互操作**：支持将外部湖表（如 Iceberg）作为独立挂载库接入同一 Engine。
+- **跨表 Graph Link 与可选单表加速结构演进**：在 Phase 1 跑通 TPC-H / ClickBench / Agent 基准并与原 `main` 逐题对比后，按实测热点定向演进单表不可变可选加速结构（如 Value Postings、Text-gram Sketches、Certified Exact Summaries）以及 Phase 2 跨表 Graph Link（Join Index / 因子化执行）。
 
 具体组件职责、执行路径、存储格式与验收场景详见[总体架构（L1）](architecture.md)，第一阶段分里程碑工程实施计划详见[工程实施路线图](../roadmap.md)。

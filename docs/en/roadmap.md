@@ -20,6 +20,14 @@ This roadmap sits at the engineering execution layer of the repository documenta
 3. **Gates First (Positive & Negative Automated Verification):** Every Slice ships with mandatory automated verification (including Store Contract C1–C9 positive/negative suites, protocol invariant I1–I16 model checks, compressed vs. forced-`Flat` differential checks, and tight-`QueryBudget` forced-Spill zero-OOM equivalence).
 4. **Contracts First (Traits / Schemas / Guardrails Before Logic):** Freeze `brew-common` foundational contracts, `brew-vector` core data plane (`Schema` / 11-`Form` `Vector` / `Chunk` / `Selection` / `RawBufferPin` borrowing / `DictIdentity`), shared Runtime/Pipeline foundations, Store Contract C1–C9 abstractions, and CI dependency guardrails in M0, and enforce "Contract-First PRs" at M1–M5 entry Slices to eliminate temporary placeholders and cross-layer rework.
 
+### 1.3 Phase 1 Scope Boundaries and Phase 2 Deferrals
+
+This roadmap aligns strictly with Section 6 (Phase 1 Non-Goals and Future Evolution) of [Product Positioning and Design Goals (L0)](arch/goal.md); the following capabilities are excluded from M0–M5 and receive no new Phase 1 design documents:
+
+- **Cross-table physical Graph Link deferred to Phase 2:** Phase 1 does not add `graph-link.md` and does not introduce cross-table physical row-pointer maintenance (Predefined Joins / CSR adjacency join indexes) atop object-native immutable files and background compaction; Phase 1 join acceleration focuses on standard vectorized execution, compressed execution, and strong Runtime Filters (Range / Bloom / Exact Key Bitmap) / Predicate Transfer (`brew-vector` reserves `Form::Gathered` in `M0.2`, and Cellar reserves per-table `features` extension flags in the Head Log).
+- **Optional single-table auxiliary indexes driven by measured hotspots:** Only after M4 (`M4.4` correctness parity and continuous `querybrew` profiling) and M5 (`M5.4` full benchmark verification) run TPC-H, ClickBench, and agent suites with per-query comparisons against original `main` will optional immutable single-table auxiliary indexes (such as Value Postings, Text-gram Sketches, and Certified Exact Summaries) and Phase 2 cross-table Graph Link (Join Index / factorized execution) be evaluated on demand against measured bottlenecks.
+- **Other Phase 2+ deferred capabilities:** Multi-node distributed execution (MPP) and shared read replicas, remote maintenance nodes and concurrent writers, external lake table mounting (such as Iceberg), as well as the optional evolution Slice RBAC Plan B (`M5.5`), which does not block Phase 1 delivery.
+
 ## 2. Macro Phase Overview (M0–M5)
 
 | Phase | Phase Name & Core Objective | Core Slices | End-to-End Phase Capability | Phase Exit Gate |
