@@ -153,6 +153,7 @@ pub trait RunnableTask: Send + Sync + 'static {
     fn priority(&self) -> TaskPriority;
     /// Executes one slice while holding WorkerLease; caller drops Lease upon return.
     fn run_slice(&self, lease: &WorkerLease);
+    fn after_slice(self: Arc<Self>) {}
 }
 
 pub struct WorkerLease {
@@ -200,7 +201,8 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError>;
-    pub fn submit(&self, task: Arc<dyn RunnableTask>);
+    pub fn submit(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError>;
+    pub fn submitter(&self) -> WorkerSubmitter;
     pub fn worker_count(&self) -> usize;
     pub fn shutdown_graceful(&self);
 }
@@ -319,6 +321,14 @@ Core execution-graph abstractions and lifetime rules:
   - `LocalState` is exclusively owned by a single `PipelineTask`, completely lock-free, and preserves exact operator index, current input `Chunk`, and intra-batch cursor across `Blocked` suspensions; it drops immediately when the Task finishes or cancels.
   - `GlobalState` is managed via `Arc<dyn Any + Send + Sync>`. Upstream `MetaPipeline`s, `FinalizeEvent`, downstream consumer Pipelines, and any **in-flight I/O callback** accessing the state each hold an `Arc`. As soon as the last user (including in-flight I/O) drops its `Arc`, `GlobalState` and its hash tables, materialization buffers, and memory reservations are reclaimed immediately without waiting for the entire query to finish.
 
+#### M0.3c execution contract
+
+`PipelineBuilder::add_stage` binds each branch to the stage sink and accepts only distinct earlier stage IDs. `PipelineSchedule::execute` creates fresh counters and state, with at most `min(max_active_tasks, worker_count)` tasks per branch. Sources distribute morsels. The executor retains the input of each operator with pending output and drains the deepest input first. `NeedMoreInput` and `Finished` can carry a final nonempty output. A blocked call must leave its input unconsumed. The sink combines once per successful task. Only the last branch schedules finalize, and only a finished finalize releases dependent stages.
+
+`WorkerSubmitter` holds a weak reference to the pool. The engine owns the pool and I/O manager through completion. `RunnableTask::after_slice` publishes a suspension or continuation after lease release. `prepare_suspend` creates a one-shot waker per wait, including waits during finalize. Return the same token in `Blocked` even for inline notification. An old waker cannot affect the next wait.
+
+`submit_io` registers the guard before submission. Move it into the completion callback, publish the result, then drop the guard or call `fail`. For cancellable reads, supply the manager and use `IoManager::try_submit_read_async` to fail immediately on admission pressure. For independent operations that must finish, use `track_io` and retain each shared resource in every callback that uses it. `Execution::wait` runs outside the worker pool and returns only when both the task registry and the I/O registry are empty. Dropping the execution requests cancellation.
+
 ### 3.2 Lost-Wakeup-Free Atomic State Machine (Core Concurrency Invariant)
 
 A `PipelineTask`'s lifecycle spans **4 core logical phases**—`Idle/Ready`, `Running`, `Suspension & Race Transition (Suspending / Suspended / WokenWhileSuspending)`, and `Done`—encoded precisely as **7 atomic `TaskState` discriminants (`AtomicU8`)**, paired with an independent `CancelToken` (`Arc<AtomicBool>` + cancel reason) and an in-flight I/O counter `inflight_io: AtomicU32` to form a lock-free, provably lost-wakeup-free control block:
@@ -377,18 +387,18 @@ pub struct TaskControlBlock {
 | `Running` | Complete / error / cancel | Worker | `store(Done, Release)` | `Done` | Triggers cleanup (reclaims immediately if `inflight_io == 0`; otherwise deferred to last I/O completion) |
 | `Running` | Before issuing blocking op (`enter_suspending`) | Worker | CAS `Running -> Suspending` (`AcqRel`) | `Suspending` | **Must execute before exposing `TaskWaker` to `IoManager`/channel**, fencing the race window |
 | `Suspending` | Async callback races `wake()` | I/O or channel thread | CAS `Suspending -> WokenWhileSuspending` (`AcqRel`) | `WokenWhileSuspending` | **Callback does NOT enqueue**; worker still owns execution and takes over resumption, preventing double wakeup |
-| `Suspending` | After `Blocked`, commit suspension (`commit_suspend`) | Worker | CAS `Suspending -> Suspended` (`AcqRel`) | `Suspended` | On success, immediately drops `WorkerLease` and exits slice, yielding the compute core |
-| `WokenWhileSuspending` | Worker's `commit_suspend` fails | Worker | CAS `WokenWhileSuspending -> Ready` (`AcqRel`) | `Ready` | Transitions to `Done` if `CancelToken` is set; otherwise releases `WorkerLease` and enqueues exactly once (or transitions directly back to `Running`) |
+| `Suspending` | After `Blocked`, commit suspension (`commit_suspend`) | Worker | CAS `Suspending -> Suspended` (`AcqRel`) | `Suspended` | The lease has already been returned before this CAS |
+| `WokenWhileSuspending` | Worker's `commit_suspend` fails | Worker | CAS `WokenWhileSuspending -> Ready` (`AcqRel`) | `Ready` | Transitions to `Done` if `CancelToken` is set; otherwise enqueues exactly once after lease release |
 | `Suspended` | Normal async callback `wake()` | I/O or channel thread | CAS `Suspended -> Ready` (`AcqRel`) | `Ready` | If `CancelToken` is set, transitions `Suspended -> Done` and triggers cleanup (**never re-enqueues**); otherwise enqueues into `WorkerPool` exactly once |
 | `Ready`/`Running`/`WokenWhileSuspending`/`Done` | Duplicate or late `wake()` | Any callback thread | Failed CAS observes state (`Acquire`) | Unchanged | Safe no-op (if `Done` and triggered by I/O completion, executes only `inflight_io.fetch_sub(1, AcqRel)`) |
 
 #### Proof of Correctness Under Same-Nanosecond Concurrency (No Lost Wakeup, No Double Wakeup, No Duplicate Consumption)
 
-Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or `Operator::execute` and returns `Blocked(IoToken)` while I/O completion thread `C` invokes `wake()` in the exact same nanosecond:
+Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or `Operator::execute` and returns `Blocked(WaitToken)` while I/O completion thread `C` invokes `wake()` in the exact same nanosecond:
 
-1. **Ordering precondition:** Before registering `TaskWaker` with `IoManager` (or an external input/output channel), `W` must complete CAS `Running -> Suspending` (`AcqRel`) and execute `inflight_io.fetch_add(1, AcqRel)`.
+1. **Ordering precondition:** Before registering `TaskWaker` with `IoManager` (or an external input/output channel), `W` must complete CAS `Running -> Suspending` (`AcqRel`) and, for I/O, execute `inflight_io.fetch_add(1, AcqRel)`.
 2. **Single-variable total-order linearization point:** Both `W`'s `commit_suspend` (CAS `Suspending -> Suspended`) and `C`'s `wake` (CAS `Suspending -> WokenWhileSuspending` or `Suspended -> Ready`) operate as atomic RMWs on the exact same `TaskControlBlock::state`, establishing a strict hardware-enforced total order:
-   - **Case 1 (`W` linearizes before `C`):** `W` sets `state` to `Suspended` and drops `WorkerLease`; `C`'s subsequent CAS observes `Suspended`, transitions it uniquely to `Ready`, and submits the Task to `WorkerPool` **exactly once**.
+   - **Case 1 (`W` linearizes before `C`):** `W` returns `WorkerLease` and sets `state` to `Suspended`; `C`'s subsequent CAS observes `Suspended`, transitions it uniquely to `Ready`, and submits the Task to `WorkerPool` **exactly once**.
    - **Case 2 (`C` linearizes before `W`):** `C` sets `state` to `WokenWhileSuspending` and returns without enqueuing; `W`'s subsequent `commit_suspend` CAS must fail and observe `WokenWhileSuspending`, whereupon `W` transitions the state to `Ready` (or `Running`) and submits **exactly once**.
 3. **Resulting invariants:**
    - **Zero lost wakeups:** `C`'s completion either causes `C` itself to enqueue via `Suspended -> Ready` or is recorded in `WokenWhileSuspending` for `W` to observe and act upon; both threads can never exit without scheduling resumption.
@@ -397,12 +407,12 @@ Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or 
 
 ### 3.3 Cooperative Cancellation and Safe Resource Cleanup
 
-- **Frequent, low-overhead cancellation checks:** `CancelToken` is a query-shared `AtomicBool` (paired with `CancelReason`). `PipelineExecutor` polls it with `Relaxed` loads at three lock-free safe points:
+- **Frequent, low-overhead cancellation checks:** `CancelToken` is an execution-wide `AtomicBool` with the first `BrewError` as its reason. `PipelineExecutor` polls it with `Relaxed` loads at three lock-free safe points:
   1. After processing every `Chunk` (default `8192` rows, aligned with `brew-vector`'s `VECTOR_SIZE = 8192`, balancing SIMD throughput and L2 cache residency);
   2. Before claiming each new Morsel from `Source`;
   3. At every task wakeup entry (`Ready -> Running`).
 - **In-flight I/O and late completion handling on cancellation:**
-  - Upon observing cancellation, the task stops claiming new Morsels, requests best-effort cancellation of abortable in-flight I/O via `IoManager::cancel_io(token)` (preserving operations required for commit resolution or recovery), converges to `Done`, and immediately returns its `WorkerLease`;
+  - Upon observing cancellation, the task stops claiming new Morsels, requests best-effort cancellation of abortable in-flight I/O via `IoManager::cancel(token)` (preserving operations required for commit resolution or recovery), converges to `Done`, and immediately returns its `WorkerLease`;
   - If an already-submitted kernel I/O completes late after cancellation, the completion handler observes `cancel.is_cancelled()` or `state == Done` and **must never re-enqueue the task**—it solely decrements counts and drives cleanup.
 - **Deterministic cleanup barrier (`inflight_io == 0`):**
   - Each in-flight I/O's `IoCompletionGuard` holds `Arc` references to the `FileHandle`, any `CachedBlockPin`, the aligned I/O buffer, and `GlobalState`, decrementing `inflight_io` (`fetch_sub(1, AcqRel)`) only on `Drop`;

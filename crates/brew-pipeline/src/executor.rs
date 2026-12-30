@@ -1,0 +1,124 @@
+use std::sync::Arc;
+
+use brew_common::BrewResult;
+use brew_vector::Chunk;
+
+use crate::schedule::{Branch, Step};
+use crate::{LocalState, OperatorResult, SinkResult, SourceResult, TaskContext};
+
+// Eight default-size batches per scan morsel. Bound empty and expanding
+// operators too, so neither selective filters nor fan-out can starve peers.
+const CHUNKS_PER_SLICE: usize = 8;
+
+struct Locals {
+    source: LocalState,
+    operators: Vec<LocalState>,
+    sink: LocalState,
+}
+
+pub(crate) struct PipelineExecutor {
+    branch: Arc<Branch>,
+    locals: Option<Locals>,
+    // Slot i is the input to operator i. The final slot feeds the sink.
+    // Retained inputs form a stack of operators with more output to drain.
+    inputs: Vec<Option<Chunk>>,
+    finished: bool,
+}
+
+impl PipelineExecutor {
+    pub(crate) fn new(branch: Arc<Branch>) -> Self {
+        let inputs = vec![None; branch.operators.len() + 1];
+        Self {
+            branch,
+            locals: None,
+            inputs,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn run(&mut self, ctx: &TaskContext) -> BrewResult<Step> {
+        let b = &self.branch;
+        let p = &b.pipeline;
+        if self.locals.is_none() {
+            self.locals = Some(Locals {
+                source: p.source.init_local(ctx, b.source.as_ref())?,
+                operators: p
+                    .operators
+                    .iter()
+                    .zip(&b.operators)
+                    .map(|(op, state)| op.init_local(ctx, state.as_ref()))
+                    .collect::<BrewResult<_>>()?,
+                sink: b.sink().init_local(ctx, b.sink.as_ref())?,
+            });
+        }
+        let local = self.locals.as_mut().unwrap();
+        let mut pulled = 0;
+        let mut drained = 0;
+        loop {
+            ctx.check_cancelled()?;
+            if pulled >= CHUNKS_PER_SLICE || drained >= CHUNKS_PER_SLICE || ctx.should_yield() {
+                return Ok(Step::Yield);
+            }
+            let Some(i) = self.inputs.iter().rposition(Option::is_some) else {
+                if self.finished {
+                    break;
+                }
+                match p
+                    .source
+                    .next_chunk(ctx, b.source.as_ref(), local.source.as_mut())?
+                {
+                    SourceResult::Blocked(wait) => return Ok(Step::Blocked(wait)),
+                    SourceResult::Finished => break,
+                    SourceResult::HaveMore(chunk) => {
+                        pulled += 1;
+                        if !chunk.is_empty() {
+                            self.inputs[0] = Some(chunk);
+                        }
+                    }
+                }
+                continue;
+            };
+            let input = self.inputs[i].as_ref().unwrap();
+            if i == p.operators.len() {
+                match b
+                    .sink()
+                    .sink(ctx, b.sink.as_ref(), local.sink.as_mut(), input)?
+                {
+                    SinkResult::Blocked(wait) => return Ok(Step::Blocked(wait)),
+                    SinkResult::Finished => break,
+                    SinkResult::NeedMoreInput => {
+                        self.inputs[i] = None;
+                        drained += 1;
+                    }
+                }
+                continue;
+            }
+
+            let mut output = Chunk::new_zero_cols(0, None)?;
+            match p.operators[i].execute(
+                ctx,
+                b.operators[i].as_ref(),
+                local.operators[i].as_mut(),
+                input,
+                &mut output,
+            )? {
+                OperatorResult::Blocked(wait) => return Ok(Step::Blocked(wait)),
+                OperatorResult::HaveMoreOutput => {}
+                OperatorResult::NeedMoreInput => self.inputs[i] = None,
+                OperatorResult::Finished => {
+                    self.finished = true;
+                    self.inputs[..=i].fill(None);
+                }
+            }
+            if output.is_empty() {
+                drained += 1;
+            } else {
+                self.inputs[i + 1] = Some(output);
+            }
+        }
+        ctx.check_cancelled()?;
+        let local = self.locals.take().unwrap();
+        b.sink().combine(ctx, b.sink.as_ref(), local.sink)?;
+        Ok(b.combined())
+    }
+}

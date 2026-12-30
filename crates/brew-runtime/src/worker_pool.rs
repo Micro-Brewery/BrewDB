@@ -77,6 +77,10 @@ pub trait RunnableTask: Send + Sync + 'static {
 
     /// Executes a single work slice while holding `lease`; lease is returned on exit.
     fn run_slice(&self, lease: &WorkerLease);
+
+    /// Publish a suspension or continuation only after returning the worker lease.
+    /// Called after a successful slice, before this worker polls again.
+    fn after_slice(self: Arc<Self>) {}
 }
 
 struct FnTask<F> {
@@ -625,6 +629,27 @@ impl Drop for WorkerLease {
     }
 }
 
+/// Submission capability without ownership of the joining worker handles.
+/// A task can safely drop this on a worker or completion thread.
+#[derive(Clone, Debug)]
+pub struct WorkerSubmitter(std::sync::Weak<WorkerPoolInner>);
+
+impl WorkerSubmitter {
+    /// Queue work, or reject it if the owning pool has shut down.
+    pub fn submit(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| BrewError::cancelled("worker pool dropped"))?
+            .enqueue_scheduled(
+                ScheduledTask {
+                    task,
+                    concurrency_slot: None,
+                },
+                false,
+            )
+    }
+}
+
 /// Fixed-size synchronous OS compute thread pool (`docs/zh/design/runtime.md` §2).
 ///
 /// Dropping a `WorkerPool` invokes [`WorkerPool::shutdown`] automatically so no OS worker
@@ -721,6 +746,11 @@ impl WorkerPool {
     /// Creates a [`WorkerPool`] directly from a [`RuntimeConfig`].
     pub fn from_runtime_config(cfg: &RuntimeConfig) -> Result<Self, BrewError> {
         Self::new(cfg.worker_pool_config())
+    }
+
+    /// Share submission rights with resumable tasks without extending the pool lifetime.
+    pub fn submitter(&self) -> WorkerSubmitter {
+        WorkerSubmitter(Arc::downgrade(&self.inner))
     }
 
     /// Submits a [`RunnableTask`] to the pool according to its [`TaskPriority`].
@@ -907,11 +937,13 @@ fn worker_loop(
             let run_result = catch_unwind(AssertUnwindSafe(|| {
                 polled.scheduled.task.run_slice(&lease);
             }));
-            if run_result.is_err() {
-                lease.pool().panics_total.fetch_add(1, Ordering::Relaxed);
-            }
             pool = lease.release().expect("active worker lease");
             drop(lease);
+            if run_result.is_err()
+                || catch_unwind(AssertUnwindSafe(|| polled.scheduled.task.after_slice())).is_err()
+            {
+                pool.panics_total.fetch_add(1, Ordering::Relaxed);
+            }
             pool.completed_total.fetch_add(1, Ordering::Relaxed);
             continue;
         }

@@ -70,5 +70,5 @@ pub use memory::{
     current_thread_slab_cached_bytes, flush_current_thread_slab,
 };
 pub use worker_pool::{
-    RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolMetricsSnapshot,
+    RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolMetricsSnapshot, WorkerSubmitter,
 };

@@ -153,6 +153,7 @@ pub trait RunnableTask: Send + Sync + 'static {
     fn priority(&self) -> TaskPriority;
     /// 在持有 WorkerLease 期间执行一个时间片；返回后由调用方归还 Lease。
     fn run_slice(&self, lease: &WorkerLease);
+    fn after_slice(self: Arc<Self>) {}
 }
 
 pub struct WorkerLease {
@@ -200,7 +201,8 @@ pub struct WorkerPool {
 
 impl WorkerPool {
     pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError>;
-    pub fn submit(&self, task: Arc<dyn RunnableTask>);
+    pub fn submit(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError>;
+    pub fn submitter(&self) -> WorkerSubmitter;
     pub fn worker_count(&self) -> usize;
     pub fn shutdown_graceful(&self);
 }
@@ -319,6 +321,14 @@ pub trait Sink: Send + Sync {
   - `LocalState` 随 `PipelineTask` 独占存在，完全无锁，在 `Blocked` 挂起期间原样保留当前算子索引、输入 `Chunk` 与批内游标，恢复后从原进度无缝续算；Task 结束或取消后随 `PipelineTask` 立即释放。
   - `GlobalState` 由 `Arc<dyn Any + Send + Sync>` 管理。上游 `MetaPipeline`、`FinalizeEvent`、下游消费 Pipeline 及任意访问该状态的**在途 I/O 回调**各自持有 `Arc` 引用。当最后一个使用方（含在途 I/O）完成访问并释放 `Arc` 时，`GlobalState` 及其持有的哈希表、物化缓冲与内存预留立即释放回收，无需等待整条查询结束。
 
+#### M0.3c 执行契约
+
+`PipelineBuilder::add_stage` 将各分支绑定到阶段共享的 Sink，只接受已声明且互异的上游阶段 ID。`PipelineSchedule::execute` 每次创建独立的计数器与状态，每个分支最多派生 `min(max_active_tasks, worker_count)` 个任务。Source 分配 Morsel，执行器保留尚有输出的算子输入，优先排空最下游的输入。`NeedMoreInput` 与 `Finished` 可携带最后一批非空输出。返回阻塞时须保留尚未消费的输入。每个成功任务执行一次 Combine，最后一个分支触发 Finalize，Finalize 完成后才释放下游依赖。
+
+`WorkerSubmitter` 仅弱引用线程池。Engine 持有线程池与 I/O 管理器直至执行结束。`RunnableTask::after_slice` 在归还租约后提交挂起或续算。每次等待通过 `prepare_suspend` 创建独立的一次性唤醒器，Finalize 也可使用。即使同步收到通知，也须通过 `Blocked` 返回本次令牌。旧唤醒器无法影响下一次等待。
+
+`submit_io` 在提交前登记守卫。将守卫移入完成回调，发布结果后释放守卫，出错时调用 `fail`。可取消读传入管理器并使用 `IoManager::try_submit_read_async`，准入不足时立即返回错误。必须完成的独立操作使用 `track_io`，每个回调都需持有其访问的共享资源。`Execution::wait` 在计算线程池外调用，任务和 I/O 登记表均清空后才返回。丢弃执行句柄会请求取消。
+
 ### 3.2 无丢唤醒原子状态机（核心并发不变量）
 
 `PipelineTask` 的生命周期在逻辑上分为 **4 个核心阶段**——`待命（Idle/Ready）`、`运行中（Running）`、`挂起与竞态过渡（Suspending / Suspended / WokenWhileSuspending）`、`终态（Done）`——并在底层精确编码为 **7 个原子 `TaskState` 状态值（`AtomicU8`）**，辅以独立 `CancelToken`（`Arc<AtomicBool>` + 取消原因）与在途 I/O 引用计数 `inflight_io: AtomicU32`，构成无锁且严格可证明的无丢唤醒控制块：
@@ -377,18 +387,18 @@ pub struct TaskControlBlock {
 | `Running` | 正常完成 / 错误 / 取消 | 工作线程 | `store(Done, Release)` | `Done` | 触发清理逻辑（若 `inflight_io == 0` 则立即回收，否则交由最后归还的 I/O 回调回收） |
 | `Running` | 发起阻塞操作前（`enter_suspending`） | 工作线程 | CAS `Running -> Suspending` (`AcqRel`) | `Suspending` | **必须在向 `IoManager`/通道暴露 `TaskWaker` 之前完成**，锁定竞态窗口 |
 | `Suspending` | 异步回调抢先 `wake()` | I/O 或通道线程 | CAS `Suspending -> WokenWhileSuspending` (`AcqRel`) | `WokenWhileSuspending` | **回调不入队**，由仍持有执行权的工作线程接管恢复，杜绝双唤醒 |
-| `Suspending` | 算子返回 `Blocked` 后提交挂起（`commit_suspend`） | 工作线程 | CAS `Suspending -> Suspended` (`AcqRel`) | `Suspended` | 成功则立即释放 `WorkerLease` 并退出时间片，交出计算核 |
-| `WokenWhileSuspending` | 工作线程尝试 `commit_suspend` 失败 | 工作线程 | CAS `WokenWhileSuspending -> Ready` (`AcqRel`) | `Ready` | 检测到 `CancelToken` 则转 `Done`；否则释放 `WorkerLease` 并由工作线程唯一一次重新入队（或直接转为 `Running` 继续执行） |
+| `Suspending` | 算子返回 `Blocked` 后提交挂起（`commit_suspend`） | 工作线程 | CAS `Suspending -> Suspended` (`AcqRel`) | `Suspended` | 提交挂起之前已归还 `WorkerLease` |
+| `WokenWhileSuspending` | 工作线程尝试 `commit_suspend` 失败 | 工作线程 | CAS `WokenWhileSuspending -> Ready` (`AcqRel`) | `Ready` | 检测到 `CancelToken` 则转 `Done`；否则由已归还租约的工作线程唯一一次重新入队 |
 | `Suspended` | 异步回调正常 `wake()` | I/O 或通道线程 | CAS `Suspended -> Ready` (`AcqRel`) | `Ready` | 若 `CancelToken` 已置位则改为 `Suspended -> Done` 并触发清理，**绝不重新入队**；未取消则唯一一次入队 `WorkerPool` |
 | `Ready`/`Running`/`WokenWhileSuspending`/`Done` | 重复或迟到的 `wake()` | 任意回调线程 | CAS 失败读取现态 (`Acquire`) | 原状态不变 | 无副作用空操作（若已 `Done` 且为 I/O 回调，仅执行 `inflight_io.fetch_sub(1, AcqRel)`） |
 
 #### 同纳秒并发竞态正确性证明（无丢唤醒、无双唤醒、无重复消费）
 
-假设工作线程 `W` 在执行 `Source::next_chunk` 或 `Operator::execute` 时发起异步 I/O 并返回 `Blocked(IoToken)`，而 I/O 完成线程 `C` 在同一纳秒调用 `wake()`：
+假设工作线程 `W` 在执行 `Source::next_chunk` 或 `Operator::execute` 时发起异步 I/O 并返回 `Blocked(WaitToken)`，而 I/O 完成线程 `C` 在同一纳秒调用 `wake()`：
 
-1. **前置顺序约束**：`W` 在把 `TaskWaker` 注册到 `IoManager`（或外部输入/输出通道）**之前**，必须先完成 `Running -> Suspending`（`AcqRel`），同时对 `inflight_io` 执行 `fetch_add(1, AcqRel)`。
+1. **前置顺序约束**：`W` 在把 `TaskWaker` 注册到 `IoManager`（或外部输入/输出通道）**之前**，必须先完成 `Running -> Suspending`（`AcqRel`），涉及 I/O 时还须对 `inflight_io` 执行 `fetch_add(1, AcqRel)`。
 2. **互斥全序线性化点**：`W` 的 `commit_suspend`（CAS `Suspending -> Suspended`）与 `C` 的 `wake`（循环尝试 CAS `Suspending -> WokenWhileSuspending` 或 `Suspended -> Ready`）均作用于同一原子变量 `TaskControlBlock::state` 的单次 RMW 操作，在硬件缓存一致性协议下必然形成严格的全局全序：
-   - **情形 1（`W` 先于 `C` 完成线性化）**：`W` 将 `state` 置为 `Suspended` 并释放 `WorkerLease`；`C` 随后的 CAS 看到 `Suspended` 并唯一地将其置为 `Ready`，随后向 `WorkerPool` 提交 Task **恰好一次**。
+   - **情形 1（`W` 先于 `C` 完成线性化）**：`W` 归还 `WorkerLease` 后将 `state` 置为 `Suspended`；`C` 随后的 CAS 看到 `Suspended` 并唯一地将其置为 `Ready`，随后向 `WorkerPool` 提交 Task **恰好一次**。
    - **情形 2（`C` 先于 `W` 完成线性化）**：`C` 将 `state` 置为 `WokenWhileSuspending` 并直接返回（不提交）；`W` 随后的 `commit_suspend` CAS 必然失败并观察到 `WokenWhileSuspending`，由 `W` 将状态迁移至 `Ready`（或转回 `Running`）并提交 **恰好一次**。
 3. **不变量结论**：
    - **绝不丢唤醒**：`C` 的通知要么由 `C` 自己在 `Suspended -> Ready` 入队，要么被记录在 `WokenWhileSuspending` 由 `W` 必然观测并接管；不存在双方同时退出的路径。
@@ -397,12 +407,12 @@ pub struct TaskControlBlock {
 
 ### 3.3 协作式取消与资源安全清理
 
-- **高频低开销取消检查**：`CancelToken` 为跨查询共享的 `AtomicBool`（辅以 `CancelReason`）。`PipelineExecutor` 在以下三个安全点以 `Relaxed` 读检查取消标记（热点循环零锁）：
+- **高频低开销取消检查**：`CancelToken` 为一次执行内共享的 `AtomicBool`，保留首个 `BrewError` 作为原因。`PipelineExecutor` 在以下三个安全点以 `Relaxed` 读检查取消标记（热点循环零锁）：
   1. 每处理完一个 `Chunk`（默认 `8192` 行，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`，兼顾 SIMD 吞吐与 L2 Cache 驻留）；
   2. 每次向 `Source` 领取新 Morsel 之前；
   3. 每次任务被唤醒（`Ready -> Running`）的入口处。
 - **取消后的在途 I/O 与迟到回调处理**：
-  - 任务检测到取消后，立即停止领取新 Morsel，对已登记的尚可中止 I/O 调用 `IoManager::cancel_io(token)`（保留提交判定与恢复所必需的操作），将任务状态收敛至 `Done` 并立刻归还 `WorkerLease`；
+  - 任务检测到取消后，立即停止领取新 Morsel，对已登记的尚可中止 I/O 调用 `IoManager::cancel(token)`（保留提交判定与恢复所必需的操作），将任务状态收敛至 `Done` 并立刻归还 `WorkerLease`；
   - 已提交内核的 I/O 若未能被内核拦截并在取消后迟到完成，完成回调发现 `cancel.is_cancelled()` 或 `state == Done` 时，**严禁重新入队执行**，仅执行资源递减与清理。
 - **确定性资源释放屏障（`inflight_io == 0`）**：
   - 每笔在途 I/O 的 `IoCompletionGuard` 持有对应 `FileHandle`、`CachedBlockPin`（若涉及）、对齐 I/O 缓冲区与 `GlobalState` 的 `Arc` 计数，并在 `Drop` 时对 `inflight_io` 执行 `fetch_sub(1, AcqRel)`；
