@@ -6,8 +6,8 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use brew_common::current_thread::{CurrentThread, ThreadStatus};
 use brew_common::{ErrorKind, QueryId};
+use brew_runtime::current_thread::{CurrentThread, ThreadStatus};
 use brew_runtime::{
     AllocationPriority, Allocator, Arena, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
     MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, ReclaimRequest,

@@ -8,9 +8,9 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
-use brew_common::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
-use brew_common::logging::{LogConfig, Logger};
 use brew_common::{ConfigOptions, DatabaseId, MetricValue, MetricsRegistry, QueryId, debug, info};
+use brew_runtime::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
+use brew_runtime::logging::{LogConfig, RuntimeLogger};
 use brew_runtime::{
     FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager, IoManagerConfig,
     IoPriority, MemoryManager, RunnableTask, TaskPriority, WorkerLease, WorkerPool,
@@ -194,7 +194,7 @@ fn delayed_dispatch_and_failures() {
     let (release, resume) = mpsc::channel();
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let mut registry = MetricsRegistry::new();
-    let logger = Logger::start(
+    let logger = RuntimeLogger::start(
         &options,
         &mut registry,
         Delay {

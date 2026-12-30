@@ -621,10 +621,8 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
-    use brew_common::{
-        BrewResult, ConfigOptions, MetricsRegistry, QueryId, info,
-        logging::{LogConfig, Logger},
-    };
+    use brew_common::{BrewResult, ConfigOptions, MetricsRegistry, QueryId, info};
+    use brew_runtime::logging::{LogConfig, RuntimeLogger};
     use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
     use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
@@ -706,7 +704,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("brew-pipeline-{query}.log"));
         let mut options = ConfigOptions::new();
         LogConfig::register(&mut options).unwrap();
-        let logger = Logger::start(
+        let logger = RuntimeLogger::start(
             &options,
             &mut MetricsRegistry::new(),
             std::fs::File::create(&path).unwrap(),

@@ -1,289 +1,168 @@
-//! Process diagnostics. Start once before Runtime, shut down after the last worker.
-//!
+//! Process-wide logging interface. Import macros at module scope, e.g.
+//! `use brew_common::info;`. Only pass safe messages and static identifiers.
 //! ```
-//! use brew_common::{ConfigOptions, MetricsRegistry, info, logging::{LogConfig, Logger}};
-//! let mut options = ConfigOptions::new();
-//! LogConfig::register(&mut options)?;
-//! let mut registry = MetricsRegistry::new();
-//! let logger = Logger::start(&options, &mut registry, std::io::stderr())?;
-//! info!(target: "example", event_code: "STARTED", { workers: 2 }, "ready in {} ms", 10);
-//! logger.shutdown()?;
-//! # Ok::<(), brew_common::BrewError>(())
-//! ```
-//! Identity keys are reserved for automatic attribution.
-//! ```compile_fail
 //! use brew_common::info;
-//! info!({ worker_id: 9 }, "manual identity");
+//! info!(target: "example", event_code: "STARTED", { workers: 2 }, "ready in {} ms", 10);
 //! ```
-//! Use only safe message arguments and static identifiers. Never log in an
-//! allocator, under a component lock, or from the output implementation.
-
-mod config;
 mod macros;
-mod record;
-
-use crate::current_thread::CurrentThread;
+use crate::{BrewError, BrewResult};
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::thread::{self, JoinHandle};
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use crate::{
-    BrewError, BrewResult, ConfigExtension, ConfigOptions, MetricDescriptor, MetricKind,
-    MetricUnit, MetricValue, MetricsRegistry,
-};
-use config::Filter;
-pub use config::{Level, LogConfig, LogQueueConfig};
-use record::Record;
-pub use record::{Field, Value};
-
-#[derive(Default)]
-struct Stats {
-    written: AtomicU64,
-    dropped: AtomicU64,
-    errors: AtomicU64,
-    depth: AtomicUsize,
-    capacity: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
 }
 
-impl Stats {
-    fn register(self: &Arc<Self>, registry: &mut MetricsRegistry) -> BrewResult<()> {
-        use MetricKind::{Counter, Gauge};
-        let metric = |name, help, kind| MetricDescriptor::new(name, help, kind, MetricUnit::Count);
-        let stats = self.clone();
-        registry.register_batch(
-            vec![
-                metric(
-                    "log.written_total",
-                    "Records written to configured output",
-                    Counter,
-                ),
-                metric(
-                    "log.dropped_total",
-                    "Records rejected by queue admission",
-                    Counter,
-                ),
-                metric(
-                    "log.write_errors_total",
-                    "Output write and flush failures",
-                    Counter,
-                ),
-                metric(
-                    "log.queue.depth",
-                    "Queued records including producer reservations",
-                    Gauge,
-                ),
-                metric("log.queue.capacity", "Maximum queued records", Gauge),
-            ],
-            move || {
-                Some(vec![
-                    MetricValue::Counter(stats.written.load(Ordering::Relaxed)),
-                    MetricValue::Counter(stats.dropped.load(Ordering::Relaxed)),
-                    MetricValue::Counter(stats.errors.load(Ordering::Relaxed)),
-                    MetricValue::Gauge(stats.depth.load(Ordering::Relaxed) as i128),
-                    MetricValue::Gauge(stats.capacity as i128),
-                ])
-            },
-        )
+impl Level {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Error => "ERROR",
+            Self::Warn => "WARN",
+            Self::Info => "INFO",
+            Self::Debug => "DEBUG",
+            Self::Trace => "TRACE",
+        }
     }
 }
 
-struct Process {
-    writer_id: thread::ThreadId,
-    filter: Filter,
-    accepting: AtomicBool,
-    sender: RwLock<Option<SyncSender<Record>>>,
-    stats: Arc<Stats>,
-}
-
-static PROCESS: OnceLock<Process> = OnceLock::new();
-static START: Mutex<()> = Mutex::new(());
-
-/// Exclusive owner of the process writer. Explicit shutdown reports output errors.
 #[derive(Debug)]
-pub struct Logger {
-    writer: Option<JoinHandle<io::Result<()>>>,
+pub enum LogValue {
+    Text(String),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    Bool(bool),
 }
 
-impl Logger {
-    pub fn start(
-        options: &ConfigOptions,
-        registry: &mut MetricsRegistry,
-        output: impl Write + Send + 'static,
-    ) -> BrewResult<Self> {
-        let _start = START.lock().unwrap_or_else(|e| e.into_inner());
-        if PROCESS.get().is_some() {
-            return Err(BrewError::already_exists(
-                "process logger already initialized",
-            ));
+macro_rules! values {
+    ($variant:ident, $($ty:ty),+) => {$(
+        impl From<$ty> for LogValue {
+            fn from(value: $ty) -> Self {
+                Self::$variant(value.into())
+            }
         }
-        let missing = || BrewError::invalid_input("register LogConfig before starting logger");
-        let cfg = options.extension::<LogConfig>().ok_or_else(missing)?;
-        let queue = options.extension::<LogQueueConfig>().ok_or_else(missing)?;
-        queue.validate()?;
-        let filter = Filter::parse(cfg)?;
-        let json = cfg.format == "json";
-        let stats = Arc::new(Stats {
-            capacity: queue.capacity,
-            ..Stats::default()
-        });
-        let (sender, receiver) = sync_channel(queue.capacity);
-        let counters = stats.clone();
-        let writer = thread::Builder::new()
-            .name("brew-log".into())
-            .spawn(move || drain(receiver, output, json, &counters))?;
-        if let Err(error) = stats.register(registry) {
-            drop(sender);
-            let _ = writer.join();
-            return Err(error);
-        }
-        // START serializes all publication, including the registration above.
-        assert!(
-            PROCESS
-                .set(Process {
-                    writer_id: writer.thread().id(),
-                    filter,
-                    accepting: AtomicBool::new(true),
-                    sender: RwLock::new(Some(sender)),
-                    stats,
-                })
-                .is_ok()
-        );
-        Ok(Self {
-            writer: Some(writer),
-        })
-    }
+    )+};
+}
+values!(Text, String, &str, &String);
+values!(Signed, i8, i16, i32, i64);
+values!(Unsigned, u8, u16, u32, u64);
+values!(Float, f32, f64);
+values!(Bool, bool);
 
-    pub fn shutdown(mut self) -> BrewResult<()> {
-        self.close()
-    }
-
-    fn close(&mut self) -> BrewResult<()> {
-        if let Some(writer) = self.writer.take() {
-            let process = PROCESS.get().expect("published before returning Logger");
-            process.accepting.store(false, Ordering::Release);
-            // No sender clones escape the read side. Disconnect only after
-            // all in-flight try_send calls finish, then join outside the lock.
-            process
-                .sender
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            writer
-                .join()
-                .map_err(|_| BrewError::internal("log writer panicked"))??;
-        }
-        Ok(())
+impl From<usize> for LogValue {
+    fn from(value: usize) -> Self {
+        Self::Unsigned(value as u64)
     }
 }
 
-impl Drop for Logger {
-    fn drop(&mut self) {
-        let _ = self.close();
+#[derive(Debug)]
+pub struct LogField(pub &'static str, pub LogValue);
+
+#[derive(Debug)]
+pub struct LogRecord {
+    pub level: Level,
+    pub target: &'static str,
+    pub event_code: Option<&'static str>,
+    pub message: String,
+    pub fields: Vec<LogField>,
+}
+
+/// Macros call `enabled` once before constructing a record. The selected
+/// logger takes ownership of accepted records without a second filter.
+pub trait Logger: Send + Sync {
+    fn enabled(&self, level: Level, target: &str) -> bool;
+    fn log(&self, record: LogRecord);
+    fn flush(&self) -> io::Result<()>;
+}
+
+struct Global {
+    max_level: Level,
+    logger: Arc<dyn Logger>,
+}
+static GLOBAL: OnceLock<Global> = OnceLock::new();
+
+/// Reserve the single registration while fallible initialization runs.
+/// Dropping an unpublished reservation permits a retry.
+#[derive(Debug)]
+pub struct LoggerRegistration(MutexGuard<'static, ()>);
+
+impl LoggerRegistration {
+    pub fn acquire() -> BrewResult<Self> {
+        static START: Mutex<()> = Mutex::new(());
+        let guard = START
+            .try_lock()
+            .map_err(|_| BrewError::already_exists("logger registration in progress"))?;
+        if GLOBAL.get().is_some() {
+            return Err(BrewError::already_exists("logger already installed"));
+        }
+        Ok(Self(guard))
+    }
+    /// The ceiling must include every target override supported by this logger.
+    pub fn install(self, logger: Arc<dyn Logger>, max_level: Level) {
+        assert!(GLOBAL.set(Global { max_level, logger }).is_ok());
+        drop(self.0);
     }
 }
+
+/// Flush the installed logger, or stderr before registration.
+pub fn flush() -> io::Result<()> {
+    match GLOBAL.get() {
+        Some(g) => g.logger.flush(),
+        None => io::stderr().flush(),
+    }
+}
+
+#[doc(hidden)]
+pub struct Enabled(Option<&'static dyn Logger>);
 
 #[doc(hidden)]
 #[inline]
-pub fn enabled(level: Level, target: &str) -> bool {
-    let Some(process) = PROCESS.get() else {
-        return level <= Level::Warn;
+pub fn enabled(level: Level, target: &str) -> Option<Enabled> {
+    let Some(g) = GLOBAL.get() else {
+        return (level <= Level::Warn).then_some(Enabled(None));
     };
-    let allowed = if process.accepting.load(Ordering::Acquire) {
-        process.filter.allows(level, target)
-    } else {
-        level <= Level::Warn
-    };
-    allowed && thread::current().id() != process.writer_id
-}
-
-#[doc(hidden)]
-pub fn emit(
-    level: Level,
-    target: &'static str,
-    event_code: Option<&'static str>,
-    fields: Vec<Field>,
-    message: String,
-) {
-    let record = Record {
-        time: SystemTime::now(),
-        level,
-        target,
-        event_code,
-        fields,
-        message,
-        status: CurrentThread::status(),
-    };
-    if let Some(process) = PROCESS.get() {
-        let sender = process.sender.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(tx) = sender
-            .as_ref()
-            .filter(|_| process.accepting.load(Ordering::Acquire))
-        {
-            let stats = &process.stats;
-            // Reserve before publication so receive cannot underflow depth.
-            if stats
-                .depth
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
-                    (d < stats.capacity).then_some(d + 1)
-                })
-                .is_err()
-            {
-                stats.dropped.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            let Err(error) = tx.try_send(record) else {
-                return;
-            };
-            stats.depth.fetch_sub(1, Ordering::Relaxed);
-            stats.dropped.fetch_add(1, Ordering::Relaxed);
-            drop(sender);
-            if let TrySendError::Disconnected(record) = error {
-                fallback(&record);
-            }
-            return;
-        }
+    if level > g.max_level {
+        return None;
     }
-    fallback(&record);
+    let logger = g.logger.as_ref();
+    logger
+        .enabled(level, target)
+        .then_some(Enabled(Some(logger)))
 }
 
-fn fallback(record: &Record) {
-    if record.level <= Level::Warn {
-        let mut line = String::new();
-        record.render(false, &mut line);
-        let _ = io::stderr().write_all(line.as_bytes());
+impl std::fmt::Debug for Enabled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enabled").finish_non_exhaustive()
     }
 }
 
-fn write_checked(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(write))
-        .unwrap_or_else(|_| Err(io::Error::other("log output panicked")))
-}
-
-fn drain(
-    receiver: Receiver<Record>,
-    mut output: impl Write,
-    json: bool,
-    stats: &Stats,
-) -> io::Result<()> {
-    let mut line = String::new();
-    let mut result = Ok(());
-    for record in receiver {
-        stats.depth.fetch_sub(1, Ordering::Relaxed);
-        record.render(json, &mut line);
-        if let Err(error) = write_checked(|| output.write_all(line.as_bytes())) {
-            stats.errors.fetch_add(1, Ordering::Relaxed);
-            fallback(&record);
-            result = Err(error);
+impl Enabled {
+    #[inline]
+    pub fn log(self, record: LogRecord) {
+        if let Some(logger) = self.0 {
+            logger.log(record);
         } else {
-            stats.written.fetch_add(1, Ordering::Relaxed);
+            emergency(record);
         }
     }
-    if let Err(error) = write_checked(|| output.flush()) {
-        stats.errors.fetch_add(1, Ordering::Relaxed);
-        return Err(error);
-    }
-    result
+}
+
+// No structured values before installation. Debug escaping keeps one line.
+#[cold]
+fn emergency(record: LogRecord) {
+    let _ = writeln!(
+        io::stderr(),
+        "{} target={:?} event_code={:?} message={:?}",
+        record.level.name(),
+        record.target,
+        record.event_code.unwrap_or_default(),
+        record.message
+    );
 }

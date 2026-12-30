@@ -1,5 +1,6 @@
-use crate::{
+use brew_common::{
     BrewError, BrewResult, ConfigMutability::StartupFrozen, ConfigOptions, config_namespace,
+    logging::Level,
 };
 
 config_namespace! {
@@ -52,41 +53,19 @@ fn validate_log(cfg: &LogConfig) -> BrewResult<()> {
     Filter::parse(cfg).map(|_| ())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Level {
-    Off,
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
+fn parse_level(s: &str) -> BrewResult<Level> {
+    Ok(match s.trim() {
+        "off" => Level::Off,
+        "error" => Level::Error,
+        "warn" => Level::Warn,
+        "info" => Level::Info,
+        "debug" => Level::Debug,
+        "trace" => Level::Trace,
+        _ => return Err(BrewError::invalid_input("invalid log level")),
+    })
 }
 
-impl Level {
-    fn parse(s: &str) -> BrewResult<Self> {
-        Ok(match s.trim() {
-            "off" => Self::Off,
-            "error" => Self::Error,
-            "warn" => Self::Warn,
-            "info" => Self::Info,
-            "debug" => Self::Debug,
-            "trace" => Self::Trace,
-            _ => return Err(BrewError::invalid_input("invalid log level")),
-        })
-    }
-
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Off => "OFF",
-            Self::Error => "ERROR",
-            Self::Warn => "WARN",
-            Self::Info => "INFO",
-            Self::Debug => "DEBUG",
-            Self::Trace => "TRACE",
-        }
-    }
-}
-
+#[derive(Debug)]
 pub(super) struct Filter {
     level: Level,
     modules: Vec<(String, Level)>,
@@ -110,14 +89,20 @@ impl Filter {
                 {
                     return Err(invalid());
                 }
-                modules.push((module.to_owned(), Level::parse(level)?));
+                modules.push((module.to_owned(), parse_level(level)?));
             }
         }
         modules.sort_unstable_by_key(|(prefix, _)| std::cmp::Reverse(prefix.len()));
         Ok(Self {
-            level: Level::parse(&cfg.level)?,
+            level: parse_level(&cfg.level)?,
             modules,
         })
+    }
+
+    pub(super) fn max_level(&self) -> Level {
+        self.modules
+            .iter()
+            .fold(self.level, |max, (_, level)| max.max(*level))
     }
 
     #[inline]

@@ -7,16 +7,14 @@ macro_rules! __brew_log {
         $({ $($key:ident: $value:expr),* $(,)? },)? $fmt:literal $($rest:tt)*) => {{
         let target: &str = $crate::__brew_log!(@target $($target)?);
         let level: $crate::logging::Level = $crate::logging::Level::$level;
-        if $crate::logging::enabled(level, target) {
-            $crate::logging::emit(level, target, $crate::__brew_log!(@code $($code)?),
-                ::std::vec![$($($crate::logging::Field::new($crate::__brew_log!(@key $key), $value)),*)?],
-                ::std::format!($fmt $($rest)*));
+        if let ::std::option::Option::Some(logger) = $crate::logging::enabled(level, target) {
+            logger.log($crate::logging::LogRecord {
+                level, target, event_code: $crate::__brew_log!(@code $($code)?),
+                fields: ::std::vec![$($($crate::logging::LogField(::std::stringify!($key), ::std::convert::Into::into($value))),*)?],
+                message: ::std::format!($fmt $($rest)*),
+            });
         }
     }};
-    (@key query_id) => { compile_error!("query_id is supplied by CurrentThread") };
-    (@key task_id) => { compile_error!("task_id is supplied by CurrentThread") };
-    (@key worker_id) => { compile_error!("worker_id is supplied by CurrentThread") };
-    (@key $key:ident) => { stringify!($key) };
     (@target) => { module_path!() };
     (@target $target:literal) => { $target };
     (@code) => { ::std::option::Option::None };

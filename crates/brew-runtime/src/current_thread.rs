@@ -3,7 +3,7 @@
 
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
-use crate::QueryId;
+use brew_common::QueryId;
 
 /// Task number within one execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +62,8 @@ impl CurrentThread {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        ConfigOptions, MetricsRegistry, debug, info,
-        logging::{LogConfig, Logger},
-    };
+    use crate::logging::{LogConfig, RuntimeLogger};
+    use brew_common::{ConfigOptions, MetricsRegistry, debug, info};
     use std::task::{Context, Poll, Waker};
 
     #[test]
@@ -111,7 +109,8 @@ mod tests {
     fn only_enabled_events_read_once() {
         let mut options = ConfigOptions::new();
         LogConfig::register(&mut options).unwrap();
-        let logger = Logger::start(&options, &mut MetricsRegistry::new(), std::io::sink()).unwrap();
+        let logger =
+            RuntimeLogger::start(&options, &mut MetricsRegistry::new(), std::io::sink()).unwrap();
         let start = READS.get();
         CurrentThread::scope(ThreadStatus::default(), || {
             debug!("disabled");

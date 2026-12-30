@@ -3,12 +3,12 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use brew_common::current_thread::{CurrentThread, WorkerId};
 use brew_common::{
     BrewError, BrewResult, ConfigOptions, ConfigSource, ConfigStore, ErrorKind, QueryConfig,
     QueryId,
 };
 use brew_pipeline::*;
+use brew_runtime::current_thread::{CurrentThread, WorkerId};
 use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
 use brew_vector::{Chunk, Form, ScalarValue, Vector};
 

@@ -13,15 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use brew_common::{
-    BrewError, ConfigExtension, QueryId, Ratio,
-    current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId},
-    error,
-};
+use brew_common::{BrewError, ConfigExtension, QueryId, Ratio, error};
 
 use crate::config::{
     DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolConfig, compute_background_quota,
 };
+use crate::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
 use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
 

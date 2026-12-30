@@ -13,8 +13,7 @@
 //!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
 //! - [`error`](mod@error): Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
 //!   PostgreSQL `SQLSTATE` / BrewTap V1 error-code mappings and preserved `source()` chains.
-//! - [`current_thread`]: Value-only synchronous execution identity.
-//! - [`logging`]: Process diagnostics, automatic task attribution and bounded asynchronous output.
+//! - [`logging`]: Shared logging interface, typed records and macros.
 //! - [`metrics`]: Shared metric handles, descriptors and snapshot collection.
 //! - [`config`]: Modular dotted configuration framework (`config_namespace!`,
 //!   [`ConfigField`], [`ConfigExtension`], [`Extensions`], [`ConfigOptions`],
@@ -22,7 +21,6 @@
 //!   [`TableConfigOverrides`], and canonical [`StorageLocation`], [`ByteSize`], [`Ratio`]).
 
 pub mod config;
-pub mod current_thread;
 pub mod error;
 pub mod id;
 pub mod logging;
