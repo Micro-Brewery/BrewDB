@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use brew_common::BrewError;
 
-use crate::memory::{AllocationPriority, BudgetDomain, MemoryReservation, MemoryTracker};
+use crate::memory::{AllocationPriority, MemoryReservation, MemoryTracker};
 
 /// Cloneable explicit owner. No thread-local context is needed to attribute a free.
 #[derive(Debug, Clone)]
@@ -135,9 +135,6 @@ impl Allocation {
     pub const fn align(&self) -> usize {
         self.layout.align()
     }
-    pub fn domain(&self) -> BudgetDomain {
-        self.reservation.domain()
-    }
     pub fn priority(&self) -> AllocationPriority {
         self.reservation.priority()
     }
@@ -169,10 +166,7 @@ impl Allocation {
 
     /// Move the charge without reallocating or touching common ancestors.
     pub fn transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError> {
-        let source = self.tracker().clone();
-        self.reservation.transfer_to(target)?;
-        source.transfer_allocation(target, self.capacity());
-        Ok(())
+        self.reservation.transfer(target, true)
     }
 }
 
@@ -267,7 +261,7 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AlignedBufferPool, MemoryManager, MemoryManagerConfig};
+    use crate::{AlignedBufferPool, MemoryManager, MemoryManagerConfig, MemoryPool};
 
     #[test]
     fn null_from_host_rolls_back_after_admission() {
@@ -276,24 +270,24 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let allocator = Allocator::new(mm.pool_budget(BudgetDomain::Background).unwrap());
+        let allocator = Allocator::new(mm.pool_tracker(MemoryPool::Background));
         let layout = Layout::new::<[u64; 2]>();
         let token = allocator.tracker().reserve(32).unwrap();
         FAIL_NEXT.set(true);
         assert!(allocator.allocate_reserved(layout, token).is_err());
-        assert_eq!(mm.used_bytes(), 0);
-        assert_eq!(mm.allocation_stats(), Default::default());
+        assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+        assert_eq!(mm.root_tracker().allocation_stats(), Default::default());
         let mut bytes = allocator.allocate(layout).unwrap();
         bytes.as_mut_slice().fill(42);
         let ptr = bytes.as_slice().as_ptr();
-        let before = mm.allocation_stats();
+        let before = mm.root_tracker().allocation_stats();
         for size in [32, 8] {
             FAIL_NEXT.set(true);
             assert!(bytes.resize(size).is_err());
             assert_eq!(bytes.as_slice().as_ptr(), ptr);
             assert_eq!(bytes.as_slice(), &[42; 16]);
-            assert_eq!(mm.used_bytes(), 16);
-            assert_eq!(mm.allocation_stats(), before);
+            assert_eq!(mm.root_tracker().reserved_bytes(), 16);
+            assert_eq!(mm.root_tracker().allocation_stats(), before);
         }
         let arena = Arena::new(allocator, 64).unwrap();
         let first = arena.allocate(60, 4).unwrap();
@@ -302,17 +296,17 @@ mod tests {
         assert!(arena.allocate(16, 8).is_err());
         arena.allocate(4, 4).unwrap()[0] = 2;
         assert_eq!(first[0], 1);
-        assert_eq!(mm.used_bytes(), 80);
+        assert_eq!(mm.root_tracker().reserved_bytes(), 80);
         let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
         FAIL_NEXT.set(true);
         assert!(
             pool.try_acquire(1, 4096, AllocationPriority::Normal)
                 .is_err()
         );
-        assert_eq!(mm.used_bytes(), 80);
+        assert_eq!(mm.root_tracker().reserved_bytes(), 80);
         drop((arena, bytes));
-        assert_eq!(mm.used_bytes(), 0);
-        assert_eq!(mm.allocation_stats().allocated_bytes, 80);
-        assert_eq!(mm.allocation_stats().freed_bytes, 80);
+        assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+        assert_eq!(mm.root_tracker().allocation_stats().allocated_bytes, 80);
+        assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 80);
     }
 }

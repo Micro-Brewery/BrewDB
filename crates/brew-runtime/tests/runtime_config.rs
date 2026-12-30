@@ -492,13 +492,13 @@ fn runtime_options_are_consumed_without_registering_internal_policies() {
     assert_eq!(
         MemoryManager::from_options(memory, 128 << 20)
             .unwrap()
-            .limit_bytes(),
+            .engine_limit_bytes(),
         64 << 20
     );
     assert_eq!(
         MemoryManager::from_options(memory, 512 << 20)
             .unwrap()
-            .limit_bytes(),
+            .engine_limit_bytes(),
         128 << 20
     );
     assert!(MemoryManager::from_options(memory, 1).is_err());

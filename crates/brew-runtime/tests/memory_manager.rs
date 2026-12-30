@@ -8,13 +8,13 @@ use std::time::{Duration, Instant};
 
 use brew_common::{ErrorKind, QueryId};
 use brew_runtime::{
-    AllocationPriority, Allocator, Arena, BudgetDomain, DEFAULT_THREAD_LOCAL_SLAB_BYTES,
-    MemoryManager, MemoryManagerConfig, MemoryPressure, MemoryReservation, MemoryWatermarks,
+    AllocationPriority, Allocator, Arena, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
+    MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, MemoryWatermarks,
     ReclaimRequest, SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolOptions,
     current_thread_slab_cached_bytes,
 };
 
-fn test_manager(limit_bytes: usize, slab_bytes: usize) -> MemoryManager {
+fn test_manager(limit_bytes: usize, slab_bytes: usize) -> Arc<MemoryManager> {
     MemoryManager::new(MemoryManagerConfig {
         engine_limit_bytes: limit_bytes,
         thread_slab_bytes: slab_bytes,
@@ -28,16 +28,15 @@ fn test_manager(limit_bytes: usize, slab_bytes: usize) -> MemoryManager {
 #[test]
 fn three_level_budget_tree_rollup_and_raii_drop() {
     let mm = test_manager(10 * 1024 * 1024, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
-    let query_pool = mm.pool_budget(BudgetDomain::QueryPool).unwrap();
-    let buffer_pool = mm.pool_budget(BudgetDomain::BufferManager).unwrap();
-    mm.set_pool_limit(BudgetDomain::QueryPool, 4 * 1024 * 1024)
-        .unwrap();
+    let query_pool = mm.pool_tracker(MemoryPool::Queries);
+    let buffer_pool = mm.pool_tracker(MemoryPool::BufferManager);
+    query_pool.set_limit_bytes(4 * 1024 * 1024).unwrap();
 
     let q1 = mm
-        .create_query_budget(QueryId::new_v7(), Some(2 * 1024 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(2 * 1024 * 1024))
         .unwrap();
     let q2 = mm
-        .create_query_budget(QueryId::new_v7(), Some(3 * 1024 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(3 * 1024 * 1024))
         .unwrap();
 
     {
@@ -46,19 +45,22 @@ fn three_level_budget_tree_rollup_and_raii_drop() {
         let mut r2 = q2.reserve(2 * 1024 * 1024).unwrap();
         let r_buf = buffer_pool.reserve(512 * 1024).unwrap();
 
-        assert_eq!(q1.used_bytes(), 1024 * 1024);
-        assert_eq!(q2.used_bytes(), 2 * 1024 * 1024);
-        assert_eq!(query_pool.used_bytes(), 3 * 1024 * 1024);
-        assert_eq!(buffer_pool.used_bytes(), 512 * 1024);
-        assert_eq!(mm.used_bytes(), 3 * 1024 * 1024 + 512 * 1024);
+        assert_eq!(q1.reserved_bytes(), 1024 * 1024);
+        assert_eq!(q2.reserved_bytes(), 2 * 1024 * 1024);
+        assert_eq!(query_pool.reserved_bytes(), 3 * 1024 * 1024);
+        assert_eq!(buffer_pool.reserved_bytes(), 512 * 1024);
+        assert_eq!(
+            mm.root_tracker().reserved_bytes(),
+            3 * 1024 * 1024 + 512 * 1024
+        );
 
         // Exceeding QueryPool cap (4 MiB) must fail without modifying any ledger.
         let err = r2.try_grow(1536 * 1024).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         assert_eq!(err.sqlstate(), "53200");
-        assert_eq!(q2.used_bytes(), 2 * 1024 * 1024);
+        assert_eq!(q2.reserved_bytes(), 2 * 1024 * 1024);
 
-        // Exceeding QueryBudget cap (2 MiB) must fail and attach QueryId metadata.
+        // Exceeding query tracker cap (2 MiB) must fail and attach QueryId metadata.
         let err = r1.try_grow(1536 * 1024).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         assert_eq!(err.sqlstate(), "53200");
@@ -66,35 +68,35 @@ fn three_level_budget_tree_rollup_and_raii_drop() {
 
         r1.shrink(512 * 1024);
         assert_eq!(r1.reserved_bytes(), 512 * 1024);
-        assert_eq!(q1.used_bytes(), 512 * 1024);
+        assert_eq!(q1.reserved_bytes(), 512 * 1024);
 
         r2.release();
         assert_eq!(r2.reserved_bytes(), 0);
-        assert_eq!(q2.used_bytes(), 0);
+        assert_eq!(q2.reserved_bytes(), 0);
 
         drop(r_buf);
-        assert_eq!(buffer_pool.used_bytes(), 0);
+        assert_eq!(buffer_pool.reserved_bytes(), 0);
     }
 
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(q1.used_bytes(), 0);
-    assert_eq!(q2.used_bytes(), 0);
-    assert_eq!(query_pool.used_bytes(), 0);
-    assert_eq!(buffer_pool.used_bytes(), 0);
-    assert_eq!(mm.used_bytes(), 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(q1.reserved_bytes(), 0);
+    assert_eq!(q2.reserved_bytes(), 0);
+    assert_eq!(query_pool.reserved_bytes(), 0);
+    assert_eq!(buffer_pool.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }
 
 #[test]
 fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
     let mm = test_manager(128 * 1024 * 1024, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
     let q = mm
-        .create_query_budget(QueryId::new_v7(), Some(64 * 1024 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(64 * 1024 * 1024))
         .unwrap();
 
     // 1. Single-thread proof: 10,000 small grow/shrink cycles hit the 512 KiB ThreadLocalSlab
     //    with drastically fewer global CAS ops than 20,000.
-    MemoryManager::flush_current_thread_slab();
-    let cas_before = mm.metrics_snapshot().global_cas_ops_total;
+    brew_runtime::flush_current_thread_slab();
+    let cas_before = mm.metrics_snapshot().root_updates_total;
     {
         let mut res = q.empty_reservation(AllocationPriority::Normal);
         for _ in 0..10_000 {
@@ -102,7 +104,7 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
             res.shrink(4096);
         }
     }
-    let cas_after = mm.metrics_snapshot().global_cas_ops_total;
+    let cas_after = mm.metrics_snapshot().root_updates_total;
     let cas_delta = cas_after - cas_before;
     assert!(
         cas_delta <= 16,
@@ -113,16 +115,16 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
         "slab should hold pre-borrowed bytes before explicit flush"
     );
 
-    MemoryManager::flush_current_thread_slab();
+    brew_runtime::flush_current_thread_slab();
     assert_eq!(current_thread_slab_cached_bytes(), 0);
-    assert_eq!(q.used_bytes(), 0);
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(q.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 
-    // 2. Multi-threaded high-frequency stress across multiple QueryBudgets:
+    // 2. Multi-threaded high-frequency stress across multiple query trackers:
     //    thread-exit Drop of ThreadLocalSlab must return 100% of bytes to zero drift.
     let queries: Vec<_> = (0..4)
         .map(|_| {
-            mm.create_query_budget(QueryId::new_v7(), Some(32 * 1024 * 1024))
+            mm.create_query_tracker(QueryId::new_v7(), Some(32 * 1024 * 1024))
                 .unwrap()
         })
         .collect();
@@ -149,13 +151,13 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
 
     for qb in &queries {
         assert_eq!(
-            qb.used_bytes(),
+            qb.reserved_bytes(),
             0,
             "query budget leaked bytes after thread exit"
         );
     }
     assert_eq!(
-        mm.used_bytes(),
+        mm.root_tracker().reserved_bytes(),
         0,
         "engine ledger leaked bytes after threads exited"
     );
@@ -187,60 +189,60 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
     pool.shutdown();
     assert_eq!(done.load(Ordering::Acquire), 64);
     for qb in &queries {
-        assert_eq!(qb.used_bytes(), 0);
+        assert_eq!(qb.reserved_bytes(), 0);
     }
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }
 
 #[test]
 fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
     let mm = test_manager(64 * 1024 * 1024, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
-    let io_pool = mm.pool_budget(BudgetDomain::IoBuffer).unwrap();
-    let buf_pool = mm.pool_budget(BudgetDomain::BufferManager).unwrap();
+    let io_pool = mm.pool_tracker(MemoryPool::IoBuffer);
+    let buf_pool = mm.pool_tracker(MemoryPool::BufferManager);
     let q_a = mm
-        .create_query_budget(QueryId::new_v7(), Some(8 * 1024 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(8 * 1024 * 1024))
         .unwrap();
     let q_b = mm
-        .create_query_budget(QueryId::new_v7(), Some(512 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(512 * 1024))
         .unwrap();
 
     // 1. Failing transfer (B lacks capacity): A retains ownership & accounting, Engine has zero spike.
     let mut res = q_a.reserve(1024 * 1024).unwrap();
-    assert_eq!(mm.used_bytes(), 1024 * 1024);
-    assert_eq!(mm.peak_used_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 1024 * 1024);
 
     let err = res.transfer_to(&q_b).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
     assert_eq!(err.sqlstate(), "53200");
-    assert_eq!(res.domain(), q_a.domain());
-    assert_eq!(q_a.used_bytes(), 1024 * 1024);
-    assert_eq!(q_b.used_bytes(), 0);
-    assert_eq!(mm.used_bytes(), 1024 * 1024);
-    assert_eq!(mm.peak_used_bytes(), 1024 * 1024);
+    assert_eq!(res.tracker().scope(), q_a.scope());
+    assert_eq!(q_a.reserved_bytes(), 1024 * 1024);
+    assert_eq!(q_b.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 1024 * 1024);
 
     // 2. Raise B limit and transfer A -> B (same parent pool) then B -> IoBuffer -> BufferManager (cross-parent).
     q_b.set_limit_bytes(4 * 1024 * 1024).unwrap();
     res.transfer_to(&q_b).unwrap();
-    assert_eq!(res.domain(), q_b.domain());
-    assert_eq!(q_a.used_bytes(), 0);
-    assert_eq!(q_b.used_bytes(), 1024 * 1024);
-    assert_eq!(mm.peak_used_bytes(), 1024 * 1024);
+    assert_eq!(res.tracker().scope(), q_b.scope());
+    assert_eq!(q_a.reserved_bytes(), 0);
+    assert_eq!(q_b.reserved_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 1024 * 1024);
 
     // Partial transfer: split 256 KiB from Q_B to IoBuffer.
     let mut split = res.transfer_bytes_to(256 * 1024, &io_pool).unwrap();
     assert_eq!(res.reserved_bytes(), 768 * 1024);
     assert_eq!(split.reserved_bytes(), 256 * 1024);
-    assert_eq!(q_b.used_bytes(), 768 * 1024);
-    assert_eq!(io_pool.used_bytes(), 256 * 1024);
-    assert_eq!(mm.used_bytes(), 1024 * 1024);
-    assert_eq!(mm.peak_used_bytes(), 1024 * 1024);
+    assert_eq!(q_b.reserved_bytes(), 768 * 1024);
+    assert_eq!(io_pool.reserved_bytes(), 256 * 1024);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 1024 * 1024);
 
     // Cross-pool transfer IoBuffer -> BufferManager.
     split.transfer_to(&buf_pool).unwrap();
-    assert_eq!(io_pool.used_bytes(), 0);
-    assert_eq!(buf_pool.used_bytes(), 256 * 1024);
-    assert_eq!(mm.used_bytes(), 1024 * 1024);
-    assert_eq!(mm.peak_used_bytes(), 1024 * 1024);
+    assert_eq!(io_pool.reserved_bytes(), 0);
+    assert_eq!(buf_pool.reserved_bytes(), 256 * 1024);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 1024 * 1024);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 1024 * 1024);
 
     // Invalid partial transfer (> held bytes) and cross-MemoryManager transfer rejected cleanly.
     assert_eq!(
@@ -252,7 +254,7 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
     );
     let other_mm = test_manager(64 * 1024 * 1024, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
     let other_q = other_mm
-        .create_query_budget(QueryId::new_v7(), Some(4 * 1024 * 1024))
+        .create_query_tracker(QueryId::new_v7(), Some(4 * 1024 * 1024))
         .unwrap();
     assert_eq!(
         split.transfer_to(&other_q).unwrap_err().kind(),
@@ -261,22 +263,22 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
 
     drop(split);
     drop(res);
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(mm.used_bytes(), 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 
     // 3. Concurrent transfer_to stress test: 8 threads hold 1 MiB each (= 8 MiB total)
-    //    and ping-pong transfer across 2 QueryBudgets + IoBuffer + BufferManager 2,000 times each.
-    //    Peak EngineBudget.used_bytes MUST NEVER exceed exactly 8 MiB (zero transient doubling!).
+    //    and ping-pong transfer across 2 query trackers + IoBuffer + BufferManager 2,000 times each.
+    //    Peak root.reserved_bytes MUST NEVER exceed exactly 8 MiB (zero transient doubling!).
     let stress_mm = test_manager(16 * 1024 * 1024, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
     let targets = vec![
         stress_mm
-            .create_query_budget(QueryId::new_v7(), Some(12 * 1024 * 1024))
+            .create_query_tracker(QueryId::new_v7(), Some(12 * 1024 * 1024))
             .unwrap(),
         stress_mm
-            .create_query_budget(QueryId::new_v7(), Some(12 * 1024 * 1024))
+            .create_query_tracker(QueryId::new_v7(), Some(12 * 1024 * 1024))
             .unwrap(),
-        stress_mm.pool_budget(BudgetDomain::IoBuffer).unwrap(),
-        stress_mm.pool_budget(BudgetDomain::BufferManager).unwrap(),
+        stress_mm.pool_tracker(MemoryPool::IoBuffer),
+        stress_mm.pool_tracker(MemoryPool::BufferManager),
     ];
 
     const THREADS: usize = 8;
@@ -292,8 +294,8 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
                 .unwrap()
         })
         .collect();
-    assert_eq!(stress_mm.used_bytes(), TOTAL_HELD);
-    assert_eq!(stress_mm.peak_used_bytes(), TOTAL_HELD);
+    assert_eq!(stress_mm.root_tracker().reserved_bytes(), TOTAL_HELD);
+    assert_eq!(stress_mm.root_tracker().peak_reserved_bytes(), TOTAL_HELD);
 
     let barrier = Arc::new(Barrier::new(THREADS + 1));
     let done = Arc::new(AtomicBool::new(false));
@@ -311,18 +313,21 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
         }));
     }
 
-    // Observer thread continuously asserts EngineBudget.used_bytes == TOTAL_HELD throughout transfers.
+    // Observer thread continuously asserts root.reserved_bytes == TOTAL_HELD throughout transfers.
     let observer_mm = stress_mm.clone();
     let observer_done = Arc::clone(&done);
     let observer_barrier = Arc::clone(&barrier);
     let observer = thread::spawn(move || {
         observer_barrier.wait();
         while !observer_done.load(Ordering::Acquire) {
-            assert_eq!(observer_mm.allocation_stats().live_bytes, TOTAL_HELD);
             assert_eq!(
-                observer_mm.used_bytes(),
+                observer_mm.root_tracker().allocation_stats().live_bytes,
+                TOTAL_HELD
+            );
+            assert_eq!(
+                observer_mm.root_tracker().reserved_bytes(),
                 TOTAL_HELD,
-                "EngineBudget.used_bytes fluctuated during concurrent transfer_to"
+                "root.reserved_bytes fluctuated during concurrent transfer_to"
             );
             thread::yield_now();
         }
@@ -332,17 +337,20 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
     done.store(true, Ordering::Release);
     observer.join().unwrap();
 
-    assert_eq!(stress_mm.used_bytes(), TOTAL_HELD);
+    assert_eq!(stress_mm.root_tracker().reserved_bytes(), TOTAL_HELD);
     assert_eq!(
-        stress_mm.peak_used_bytes(),
+        stress_mm.root_tracker().peak_reserved_bytes(),
         TOTAL_HELD,
         "concurrent transfer_to caused transient memory spike above TOTAL_HELD"
     );
-    assert_eq!(stress_mm.allocation_stats().peak_bytes, TOTAL_HELD);
+    assert_eq!(
+        stress_mm.root_tracker().allocation_stats().peak_bytes,
+        TOTAL_HELD
+    );
     drop(returned);
-    assert_eq!(stress_mm.allocation_stats().live_bytes, 0);
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(stress_mm.used_bytes(), 0);
+    assert_eq!(stress_mm.root_tracker().allocation_stats().live_bytes, 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(stress_mm.root_tracker().reserved_bytes(), 0);
 }
 
 struct RecordingSoftHook {
@@ -435,7 +443,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     // 1. Verify strict 3-step soft reclaim ordering at >= 75%:
     //    register hooks in REVERSE order to prove MemoryManager enforces stage order.
     let hook_log = Arc::new(Mutex::new(Vec::new()));
-    let buf_pool = mm.pool_budget(BudgetDomain::BufferManager).unwrap();
+    let buf_pool = mm.pool_tracker(MemoryPool::BufferManager);
     let hook_res = Arc::new(Mutex::new(Some(buf_pool.reserve(512 * 1024).unwrap())));
 
     let _g3 = mm.register_soft_reclaim_hook(Arc::new(RecordingSoftHook {
@@ -458,14 +466,14 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     }));
 
     let q_b = mm
-        .create_query_budget(QueryId::new_v7(), Some(limit))
+        .create_query_tracker(QueryId::new_v7(), Some(limit))
         .unwrap();
     let q_a = mm
-        .create_query_budget(QueryId::new_v7(), Some(limit))
+        .create_query_tracker(QueryId::new_v7(), Some(limit))
         .unwrap();
 
     // Push into Soft (>= 75%): hooks must run ShrinkReadahead -> EvictBufferCache -> FlushWriteBuffers.
-    let fill_to_soft = soft_bytes - mm.used_bytes() + 256 * 1024;
+    let fill_to_soft = soft_bytes - mm.root_tracker().reserved_bytes() + 256 * 1024;
     let res_b = Arc::new(Mutex::new(q_b.reserve(fill_to_soft).unwrap()));
     {
         let recorded = hook_log.lock().unwrap();
@@ -489,7 +497,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     // 2. Push into Hard (>= 85% and < 92%) and verify pressure transitions.
     {
         let mut guard = res_b.lock().unwrap();
-        let need_for_hard = spill_bytes - mm.used_bytes() + 64 * 1024;
+        let need_for_hard = spill_bytes - mm.root_tracker().reserved_bytes() + 64 * 1024;
         guard.try_grow(need_for_hard).unwrap();
     }
     assert_eq!(mm.pressure(), MemoryPressure::Hard);
@@ -521,7 +529,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
         approved_at >= b_released,
         "Query A must never be approved before Query B actually freed bytes"
     );
-    assert!(mm.used_bytes() <= hard_bytes);
+    assert!(mm.root_tracker().reserved_bytes() <= hard_bytes);
     let snap = mm.metrics_snapshot();
     assert!(snap.spill_triggers_total >= 1);
     assert!(snap.spilled_bytes_total > 0);
@@ -529,15 +537,15 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
 
     // 4. Fill right up to the exact 92% hard watermark (`Critical` pressure) and test:
     //    (a) Normal allocations are strictly rejected (even 1 byte) after bounded timeout;
-    //    (b) AllocationPriority::CriticalCommit (`SYSTEM_RESERVED`) succeeds inside 8% ReservedHeadroom;
+    //    (b) AllocationPriority::CriticalCommit succeeds inside 8% ReservedHeadroom;
     //    (c) CriticalCommit itself cannot exceed 100% engine_limit_bytes.
-    let gap_to_hard = hard_bytes - mm.used_bytes();
+    let gap_to_hard = hard_bytes - mm.root_tracker().reserved_bytes();
     if gap_to_hard > 0 {
         res_a.try_grow(gap_to_hard).unwrap();
     }
-    assert_eq!(mm.used_bytes(), hard_bytes);
+    assert_eq!(mm.root_tracker().reserved_bytes(), hard_bytes);
     assert_eq!(mm.pressure(), MemoryPressure::Critical);
-    assert_eq!(mm.headroom_used_bytes(), 0);
+    assert_eq!(mm.metrics_snapshot().headroom_used_bytes, 0);
 
     // Register a stubborn spill handle that frees nothing, verify bounded timeout -> ResourceExhausted.
     let _stubborn = q_b.register_spill_handle(Arc::new(StubbornSpillOperator));
@@ -552,17 +560,20 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
         "grow_or_reclaim should wait up to bounded timeout before rejecting"
     );
     assert_eq!(
-        mm.used_bytes(),
+        mm.root_tracker().reserved_bytes(),
         hard_bytes,
         "Normal allocation must NEVER encroach on 8% ReservedHeadroom"
     );
 
-    // Privileged CriticalCommit / SYSTEM_RESERVED path succeeds inside the 8% ReservedHeadroom!
-    let meta_pool = mm.pool_budget(BudgetDomain::MetaStore).unwrap();
+    // Privileged CriticalCommit path succeeds inside the 8% ReservedHeadroom!
+    let meta_pool = mm.pool_tracker(MemoryPool::MetaStore);
     let mut crit = meta_pool
-        .reserve_with_priority(headroom_bytes / 2, AllocationPriority::SYSTEM_RESERVED)
+        .reserve_with_priority(headroom_bytes / 2, AllocationPriority::CriticalCommit)
         .expect("CriticalCommit must be able to use 8% ReservedHeadroom");
-    assert_eq!(mm.headroom_used_bytes(), headroom_bytes / 2);
+    assert_eq!(
+        mm.metrics_snapshot().headroom_used_bytes,
+        headroom_bytes / 2
+    );
     assert_eq!(mm.pressure(), MemoryPressure::Critical);
 
     // Normal allocation is still strictly rejected while CriticalCommit uses headroom.
@@ -571,12 +582,12 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
         ErrorKind::ResourceExhausted
     );
 
-    // CriticalCommit can consume up to the full remaining headroom (100% of EngineBudget),
+    // CriticalCommit can consume up to the full remaining headroom (100% of engine budget),
     // but cannot exceed 100%.
-    let remaining_headroom = limit - mm.used_bytes();
+    let remaining_headroom = limit - mm.root_tracker().reserved_bytes();
     crit.try_grow(remaining_headroom).unwrap();
-    assert_eq!(mm.used_bytes(), limit);
-    assert_eq!(mm.headroom_used_bytes(), headroom_bytes);
+    assert_eq!(mm.root_tracker().reserved_bytes(), limit);
+    assert_eq!(mm.metrics_snapshot().headroom_used_bytes, headroom_bytes);
     assert_eq!(
         crit.try_grow(1).unwrap_err().kind(),
         ErrorKind::ResourceExhausted
@@ -587,9 +598,9 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     drop(_stubborn);
     drop(res_a);
     res_b.lock().unwrap().release();
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(mm.used_bytes(), 0);
-    assert_eq!(mm.headroom_used_bytes(), 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    assert_eq!(mm.metrics_snapshot().headroom_used_bytes, 0);
     assert_eq!(mm.pressure(), MemoryPressure::Normal);
 }
 
@@ -598,16 +609,16 @@ fn per_query_budget_spill_reclaim_and_from_options() {
     let runtime_cfg = brew_runtime::MemoryOptions::default();
     let mm = MemoryManager::from_options(&runtime_cfg, usize::MAX).unwrap();
     assert_eq!(
-        mm.limit_bytes(),
+        mm.engine_limit_bytes(),
         runtime_cfg.limit_bytes.as_usize().unwrap()
     );
 
-    // Engine has 4 GiB, while this single QueryBudget has a tight 1 MiB ceiling.
+    // Engine has 4 GiB, while this single query tracker has a tight 1 MiB ceiling.
     let qid = QueryId::new_v7();
-    let qb = mm.create_query_budget(qid, Some(1024 * 1024)).unwrap();
+    let qb = mm.create_query_tracker(qid, Some(1024 * 1024)).unwrap();
     let held = Arc::new(Mutex::new(qb.reserve(800 * 1024).unwrap()));
 
-    // Register a synchronous SpillHandle on this QueryBudget that frees 500 KiB on demand.
+    // Register a synchronous SpillHandle on this query tracker that frees 500 KiB on demand.
     struct SyncQuerySpill {
         held: Arc<Mutex<MemoryReservation>>,
         budget: Arc<brew_runtime::MemoryTracker>,
@@ -644,7 +655,7 @@ fn per_query_budget_spill_reclaim_and_from_options() {
         .reserve_or_reclaim(500 * 1024, Duration::from_millis(200))
         .expect("per-query spill must free enough bytes for retry to succeed");
     assert!(calls.load(Ordering::Acquire) >= 1);
-    assert!(qb.used_bytes() <= 1024 * 1024);
+    assert!(qb.reserved_bytes() <= 1024 * 1024);
 
     // Unregister spill handle and verify un-reclaimable per-query overflow returns ResourceExhausted.
     drop(guard);
@@ -657,16 +668,16 @@ fn per_query_budget_spill_reclaim_and_from_options() {
 
     drop(r2);
     held.lock().unwrap().release();
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(qb.used_bytes(), 0);
-    assert_eq!(mm.used_bytes(), 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(qb.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }
 
 #[test]
 fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
     let mm = test_manager(1024 * 1024, 1);
     let query = mm
-        .create_query_budget(QueryId::new_v7(), Some(128))
+        .create_query_tracker(QueryId::new_v7(), Some(128))
         .unwrap();
     let owner = Allocator::new(query.clone()).for_operator();
     let arena = Arena::new(owner.clone(), 128).unwrap();
@@ -679,7 +690,7 @@ fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
         assert!(arena.allocate(size, align).is_err());
     }
     assert!(owner.allocate(Layout::new::<()>()).is_err());
-    assert_eq!(mm.peak_used_bytes(), 0);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 0);
     let mut block = owner
         .allocate(Layout::from_size_align(48, 4096).unwrap())
         .unwrap();
@@ -690,17 +701,17 @@ fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
         assert!(block.resize(n).is_err());
         assert_eq!(block.as_slice().as_ptr(), addr);
         assert_eq!(block.as_slice(), &[7; 48]);
-        assert_eq!(query.used_bytes(), 48);
+        assert_eq!(query.reserved_bytes(), 48);
     }
     block.resize(80).unwrap();
     assert_eq!(block.as_slice().as_ptr() as usize % 4096, 0);
     assert_eq!(&block.as_slice()[48..], &[0; 32]);
     block.resize(16).unwrap();
     assert_eq!(block.as_slice(), &[7; 16]);
-    assert_eq!(mm.used_bytes(), 16);
-    assert_eq!(mm.allocation_stats().peak_bytes, 128);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 16);
+    assert_eq!(mm.root_tracker().allocation_stats().peak_bytes, 128);
     drop(block);
-    let stats = mm.allocation_stats();
+    let stats = mm.root_tracker().allocation_stats();
     assert_eq!(stats, owner.tracker().allocation_stats());
     assert_eq!(stats.allocated_bytes, 144);
     assert_eq!(stats.freed_bytes, 144);
@@ -710,27 +721,31 @@ fn managed_resize_requires_peak_capacity_and_preserves_prefix() {
 #[test]
 fn transfers_skip_every_common_ancestor_and_preserve_failed_owner() {
     let mm = test_manager(1024 * 1024, 1);
-    let pool = mm.pool_budget(BudgetDomain::QueryPool).unwrap();
+    let pool = mm.pool_tracker(MemoryPool::Queries);
     pool.set_limit_bytes(64).unwrap();
-    let a = mm.create_query_budget(QueryId::new_v7(), Some(64)).unwrap();
-    let b = mm.create_query_budget(QueryId::new_v7(), Some(32)).unwrap();
+    let a = mm
+        .create_query_tracker(QueryId::new_v7(), Some(64))
+        .unwrap();
+    let b = mm
+        .create_query_tracker(QueryId::new_v7(), Some(32))
+        .unwrap();
     let from = Allocator::new(a.clone()).for_operator();
     let to = Allocator::new(b.clone()).for_operator();
     let mut block = from.allocate(Layout::new::<[u64; 8]>()).unwrap();
-    let before = mm.allocation_stats();
-    let cas = mm.metrics_snapshot().global_cas_ops_total;
+    let before = mm.root_tracker().allocation_stats();
+    let cas = mm.metrics_snapshot().root_updates_total;
     let foreign = test_manager(1024 * 1024, 1);
-    let other = Allocator::new(foreign.pool_budget(BudgetDomain::Background).unwrap());
+    let other = Allocator::new(foreign.pool_tracker(MemoryPool::Background));
     for target in [&to, &other] {
         assert!(block.transfer_to(target.tracker()).is_err());
-        assert_eq!(block.domain(), a.domain());
+        assert!(Arc::ptr_eq(block.tracker(), from.tracker()));
         assert_eq!(from.tracker().allocation_stats(), before);
         assert_eq!(target.tracker().allocation_stats(), Default::default());
     }
     b.set_limit_bytes(64).unwrap();
     block.transfer_to(to.tracker()).unwrap();
-    assert_eq!(a.used_bytes(), 0);
-    assert_eq!(b.used_bytes(), 64);
+    assert_eq!(a.reserved_bytes(), 0);
+    assert_eq!(b.reserved_bytes(), 64);
     assert_eq!(from.tracker().allocation_stats().transferred_out_bytes, 64);
     assert_eq!(to.tracker().allocation_stats().transferred_in_bytes, 64);
     let second = to.for_operator();
@@ -738,20 +753,20 @@ fn transfers_skip_every_common_ancestor_and_preserve_failed_owner() {
     assert_eq!(to.tracker().allocation_stats().live_bytes, 0);
     assert_eq!(second.tracker().allocation_stats().live_bytes, 64);
     block.transfer_to(&pool).unwrap();
-    assert_eq!(b.used_bytes(), 0);
+    assert_eq!(b.reserved_bytes(), 0);
     block.transfer_to(from.tracker()).unwrap();
     assert_eq!(pool.allocation_stats(), before);
-    assert_eq!(mm.allocation_stats(), before);
-    assert_eq!(mm.metrics_snapshot().global_cas_ops_total, cas);
+    assert_eq!(mm.root_tracker().allocation_stats(), before);
+    assert_eq!(mm.metrics_snapshot().root_updates_total, cas);
     drop(block);
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     assert_eq!(from.tracker().allocation_stats().freed_bytes, 64);
 }
 
 #[test]
 fn arena_accounts_whole_blocks_and_reuses_only_after_reset() {
     let mm = test_manager(1024 * 1024, 1);
-    let owner = Allocator::new(mm.pool_budget(BudgetDomain::Background).unwrap());
+    let owner = Allocator::new(mm.pool_tracker(MemoryPool::Background));
     let mut arena = Arena::new(owner, 128).unwrap();
     let first = arena.allocate(3, 64).unwrap();
     first.fill(11);
@@ -759,37 +774,37 @@ fn arena_accounts_whole_blocks_and_reuses_only_after_reset() {
     let second = arena.allocate(32, 32).unwrap();
     second.fill(2);
     assert_eq!(second.as_ptr() as usize, addr as usize + 32);
-    assert_eq!(mm.used_bytes(), 128);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 128);
     assert!(arena.allocate(usize::MAX, 8).is_err());
     assert!(arena.allocate(8, 3).is_err());
     let large = arena.allocate(513, 4096).unwrap();
     assert_eq!(large.as_ptr() as usize % 4096, 0);
     assert_eq!(first, &[11; 3]);
     assert_eq!(second, &[2; 32]);
-    assert_eq!(mm.allocation_stats().live_bytes, 641);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 641);
     arena.reset();
-    assert_eq!(mm.used_bytes(), 128);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 128);
     assert_eq!(arena.allocate(128, 64).unwrap().as_ptr(), addr);
-    assert_eq!(mm.allocation_stats().allocated_bytes, 641);
+    assert_eq!(mm.root_tracker().allocation_stats().allocated_bytes, 641);
     arena.clear();
-    assert_eq!(mm.used_bytes(), 0);
-    assert_eq!(mm.allocation_stats().live_bytes, 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
 }
 
 #[test]
 fn shared_allocations_outlive_workers_without_slab_or_operator_drift() {
     let mm = test_manager(64 * 1024 * 1024, 4096);
-    let q = mm.create_query_budget(QueryId::new_v7(), None).unwrap();
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
     let owner = Allocator::new(q.clone()).for_operator();
     let first = Arc::new(owner.allocate(Layout::new::<[u64; 8]>()).unwrap());
-    assert_eq!(mm.used_bytes(), 4096);
-    assert_eq!(mm.allocation_stats().live_bytes, 64);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 4096);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 64);
     let peer = first.clone();
     drop(first);
     thread::spawn(move || drop(peer)).join().unwrap();
-    assert_eq!(mm.allocation_stats().live_bytes, 0);
-    assert_eq!(mm.used_bytes(), 4096 - 64);
-    MemoryManager::flush_current_thread_slab();
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 4096 - 64);
+    brew_runtime::flush_current_thread_slab();
     let (tx, rx) = std::sync::mpsc::sync_channel(128);
     thread::scope(|scope| {
         for _ in 0..4 {
@@ -807,9 +822,9 @@ fn shared_allocations_outlive_workers_without_slab_or_operator_drift() {
             drop(allocation);
         }
     });
-    assert_eq!(q.used_bytes(), 0);
-    assert_eq!(mm.used_bytes(), 0);
-    let stats = mm.allocation_stats();
+    assert_eq!(q.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    let stats = mm.root_tracker().allocation_stats();
     assert_eq!(stats.live_bytes, 0);
     assert_eq!(stats.allocated_bytes, 20001 * 64);
     assert_eq!(stats.freed_bytes, stats.allocated_bytes);
@@ -822,30 +837,32 @@ fn shared_allocations_outlive_workers_without_slab_or_operator_drift() {
 #[test]
 fn consume_reserved_at_capacity_rejects_wrong_owner_priority_or_size() {
     let mm = test_manager(1024 * 1024, 1);
-    let query = mm.create_query_budget(QueryId::new_v7(), Some(64)).unwrap();
+    let query = mm
+        .create_query_tracker(QueryId::new_v7(), Some(64))
+        .unwrap();
     let tracker = query.operator_tracker();
     let owner = Allocator::new(tracker.clone());
     let layout = Layout::new::<[u64; 8]>();
     assert!(tracker.set_limit_bytes(4096).is_err());
     drop(tracker.reserve(64).unwrap());
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     let token = tracker.reserve(64).unwrap();
-    assert_eq!(tracker.used_bytes(), 64);
-    assert_eq!(mm.allocation_stats().live_bytes, 0);
+    assert_eq!(tracker.reserved_bytes(), 64);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
     assert!(owner.allocate(layout).is_err());
-    let before = mm.metrics_snapshot().global_cas_ops_total;
+    let before = mm.metrics_snapshot().root_updates_total;
     let block = owner.allocate_reserved(layout, token).unwrap();
     assert!(Arc::ptr_eq(block.tracker(), &tracker));
-    assert_eq!(mm.metrics_snapshot().global_cas_ops_total, before);
-    assert_eq!(mm.used_bytes(), 64);
-    assert_eq!(mm.metrics_snapshot().managed.live_bytes, 64);
+    assert_eq!(mm.metrics_snapshot().root_updates_total, before);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 64);
+    assert_eq!(mm.metrics_snapshot().root.managed.live_bytes, 64);
     drop(block);
-    let before = mm.allocation_stats();
+    let before = mm.root_tracker().allocation_stats();
     let reject = |token| {
         assert!(owner.allocate_reserved(layout, token).is_err());
-        assert_eq!(mm.used_bytes(), 0);
-        assert_eq!(tracker.used_bytes(), 0);
-        assert_eq!(mm.allocation_stats(), before);
+        assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+        assert_eq!(tracker.reserved_bytes(), 0);
+        assert_eq!(mm.root_tracker().allocation_stats(), before);
     };
     reject(tracker.reserve(63).unwrap());
     reject(query.operator_tracker().reserve(64).unwrap());
@@ -860,32 +877,29 @@ fn consume_reserved_at_capacity_rejects_wrong_owner_priority_or_size() {
             .allocate_reserved(layout, tracker.reserve(64).unwrap())
             .is_err()
     );
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     let small = owner
         .allocate_reserved(Layout::new::<u64>(), tracker.reserve(64).unwrap())
         .unwrap();
-    assert_eq!(mm.used_bytes(), 8);
-    assert_eq!(tracker.used_bytes(), 8);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 8);
+    assert_eq!(tracker.reserved_bytes(), 8);
     assert_eq!(tracker.snapshot().managed.live_bytes, 8);
     drop(small);
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }
 
 #[test]
 fn pool_limit_rejection_rolls_back_query_and_operator_before_transfer_retry() {
     let mm = test_manager(1024 * 1024, 1);
-    let pool = mm.pool_budget(BudgetDomain::QueryPool).unwrap();
+    let pool = mm.pool_tracker(MemoryPool::Queries);
     let q = mm
-        .create_query_budget(QueryId::new_v7(), Some(128))
+        .create_query_tracker(QueryId::new_v7(), Some(128))
         .unwrap();
     let op = q.operator_tracker();
-    let source = mm
-        .pool_budget(BudgetDomain::Background)
-        .unwrap()
-        .operator_tracker();
+    let source = mm.pool_tracker(MemoryPool::Background).operator_tracker();
     pool.set_limit_bytes(32).unwrap();
     assert!(op.reserve(64).is_err());
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     let mut block = Allocator::new(source.clone())
         .allocate(Layout::new::<[u64; 8]>())
         .unwrap();
@@ -893,20 +907,125 @@ fn pool_limit_rejection_rolls_back_query_and_operator_before_transfer_retry() {
     assert!(block.transfer_to(&op).is_err());
     assert!(Arc::ptr_eq(&source, block.tracker()));
     for t in [&pool, &q, &op] {
-        assert_eq!(t.used_bytes(), 0);
+        assert_eq!(t.reserved_bytes(), 0);
         assert_eq!(t.allocation_stats(), Default::default());
     }
     pool.set_limit_bytes(64).unwrap();
     block.transfer_to(&op).unwrap();
     assert!(Arc::ptr_eq(&op, block.tracker()));
     for t in [&pool, &q, &op] {
-        assert_eq!(t.used_bytes(), 64);
+        assert_eq!(t.reserved_bytes(), 64);
         assert_eq!(t.allocation_stats().live_bytes, 64);
     }
     let after = mm.metrics_snapshot();
-    assert_eq!(before.global_cas_ops_total, after.global_cas_ops_total);
-    assert_eq!(before.managed, after.managed);
-    assert_eq!(source.used_bytes(), 0);
+    assert_eq!(before.root_updates_total, after.root_updates_total);
+    assert_eq!(before.root.managed, after.root.managed);
+    assert_eq!(source.reserved_bytes(), 0);
     drop(block);
-    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+}
+
+#[test]
+fn engine_is_the_common_ancestor_even_for_direct_root_reservations() {
+    use brew_runtime::MemoryScope;
+    let mm = test_manager(10000, 1);
+    let root = mm.root_tracker();
+    let pool = mm.pool_tracker(MemoryPool::Queries);
+    let q = mm
+        .create_query_tracker(QueryId::new_v7(), Some(128))
+        .unwrap();
+    let op = q.operator_tracker();
+    assert_eq!(root.scope(), MemoryScope::Engine);
+    assert!(root.parent().is_none());
+    assert!(Arc::ptr_eq(pool.parent().unwrap(), root));
+    assert!(Arc::ptr_eq(q.parent().unwrap(), &pool));
+    assert!(Arc::ptr_eq(op.parent().unwrap(), &q));
+    assert_eq!(op.scope(), MemoryScope::Operator);
+    assert_eq!(op.snapshot().limit_bytes, None);
+    assert!(root.set_limit_bytes(20000).is_err());
+    let mut block = Allocator::new(root.clone())
+        .allocate(Layout::new::<[u8; 64]>())
+        .unwrap();
+    let before = mm.metrics_snapshot();
+    block.transfer_to(&op).unwrap();
+    assert_eq!(op.reserved_bytes(), 64);
+    assert_eq!(mm.metrics_snapshot().root, before.root);
+    block.transfer_to(root).unwrap();
+    assert_eq!(mm.metrics_snapshot().root, before.root);
+    assert_eq!(
+        mm.metrics_snapshot().root_updates_total,
+        before.root_updates_total
+    );
+    assert_eq!(op.reserved_bytes(), 0);
+    drop(block);
+    let held = root.reserve(9200).unwrap();
+    assert!(op.reserve(1).is_err());
+    assert_eq!(op.reserved_bytes(), 0);
+    assert_eq!(pool.reserved_bytes(), 0);
+    let headroom = root
+        .reserve_with_priority(800, AllocationPriority::CriticalCommit)
+        .unwrap();
+    assert!(
+        root.reserve_with_priority(1, AllocationPriority::CriticalCommit)
+            .is_err()
+    );
+    drop((held, headroom));
+    assert_eq!(root.reserved_bytes(), 0);
+}
+
+#[test]
+fn manager_shutdown_keeps_release_paths_but_closes_admission_even_with_cached_credit() {
+    let mm = test_manager(1024 * 1024, 4096);
+    let weak = Arc::downgrade(&mm);
+    let root = mm.root_tracker().clone();
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let weak_q = Arc::downgrade(&q);
+    let op = q.operator_tracker();
+    let mut token = op.reserve(32).unwrap();
+    let block = Arc::new(
+        Allocator::new(op.clone())
+            .allocate(Layout::new::<[u8; 64]>())
+            .unwrap(),
+    );
+    let peer = block.clone();
+    drop((mm, q, block));
+    assert!(weak.upgrade().is_none());
+    assert_eq!(root.reserved_bytes(), 4096);
+    assert!(token.try_grow(1).is_err());
+    assert!(op.reserve(1).is_err());
+    assert_eq!(token.reserved_bytes(), 32);
+    thread::spawn(move || drop((token, peer))).join().unwrap();
+    assert_eq!(root.allocation_stats().live_bytes, 0);
+    assert_eq!(root.reserved_bytes(), 4096 - 96);
+    assert_eq!(op.reserved_bytes(), 0);
+    drop(op);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(root.reserved_bytes(), 0);
+    assert!(weak_q.upgrade().is_none());
+}
+
+#[test]
+fn callbacks_holding_tokens_do_not_form_ownership_cycles() {
+    let mm = test_manager(1024 * 1024, 1);
+    let root = mm.root_tracker().clone();
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let weak = Arc::downgrade(&q);
+    let hook = mm.register_soft_reclaim_hook(Arc::new(RecordingSoftHook {
+        stage: SoftReclaimStage::FlushWriteBuffers,
+        reclaim_amount: 32,
+        log: Default::default(),
+        held: Arc::new(Mutex::new(Some(q.reserve(32).unwrap()))),
+    }));
+    let guard = q.register_spill_handle(Arc::new(AsyncSpillOperator {
+        reservation: Arc::new(Mutex::new(q.reserve(64).unwrap())),
+        triggered: Default::default(),
+        release_delay: Duration::ZERO,
+        released_at: Default::default(),
+        budget: q.clone(),
+    }));
+    drop((mm, q));
+    assert_eq!(root.reserved_bytes(), 96);
+    drop((guard, hook));
+    assert_eq!(root.reserved_bytes(), 0);
+    assert!(weak.upgrade().is_none());
 }

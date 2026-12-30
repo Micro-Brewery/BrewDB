@@ -11,8 +11,8 @@
 //!   per-core Chase-Lev work-stealing deques, `25%` background concurrency quota,
 //!   idle-only elastic borrowing, cooperative [`WorkerLease::should_yield`], live
 //!   metrics, and leak-free graceful shutdown.
-//! - [`memory`]: Hierarchical 3-level [`MemoryManager`] (`EngineBudget → PoolBudget →
-//!   QueryBudget → MemoryReservation`), `512 KiB` `ThreadLocalSlab`, zero-spike atomic
+//! - [`memory`]: Hierarchical 3-level [`MemoryManager`] (`Engine → Pool →
+//!   Query → optional Operator`), `512 KiB` `ThreadLocalSlab`, zero-spike atomic
 //!   [`MemoryReservation::transfer_to`], 4-stage [`MemoryPressure`] watermarks
 //!   (`75% / 85% / 92%`) protecting `8% ReservedHeadroom`, ordered [`SoftReclaimHook`],
 //!   and [`SpillHandle`] reclamation coordination.
@@ -70,10 +70,10 @@ pub use io::{
     IoOp, IoOutcome, IoPermit, IoPriority, IoReadSlice, IoSubmission, IoToken, PosixPoolBackend,
 };
 pub use memory::{
-    AllocationPriority, AllocationStats, BudgetDomain, BudgetSnapshot, MemoryManager,
-    MemoryMetricsSnapshot, MemoryPressure, MemoryReservation, MemoryTracker, ReclaimRequest,
-    SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage, SpillHandle, SpillHandleGuard,
-    current_thread_slab_cached_bytes, flush_current_thread_slab,
+    AllocationPriority, AllocationStats, MemoryManager, MemoryMetricsSnapshot, MemoryPool,
+    MemoryPressure, MemoryReservation, MemoryScope, MemoryTracker, MemoryTrackerSnapshot,
+    ReclaimRequest, SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage, SpillHandle,
+    SpillHandleGuard, current_thread_slab_cached_bytes, flush_current_thread_slab,
 };
 pub use worker_pool::{
     RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolMetricsSnapshot, WorkerSubmitter,

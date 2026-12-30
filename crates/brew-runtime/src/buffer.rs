@@ -20,7 +20,7 @@
 //!   deterministically returns [`BrewError`] (`ErrorKind::ResourceExhausted` / `SQLSTATE 53200`).
 //! - **Single-flight miss coalescing**: concurrent misses for the same `BlockId` share one backend
 //!   load instead of amplifying duplicate I/O.
-//! - **`MemoryManager` integration**: resident blocks hold `PoolBudget::BufferManager`
+//! - **`MemoryManager` integration**: resident blocks hold `MemoryPool::BufferManager`
 //!   [`MemoryReservation`]s, and a [`SoftReclaimHook`] (`SoftReclaimStage::EvictBufferCache`)
 //!   evicts unpinned blocks on demand under memory pressure.
 
@@ -35,8 +35,8 @@ use crate::config::BufferManagerConfig;
 use crate::fs::{CachePolicy, FileHandle, FileId, FileIdentity};
 use crate::io::{IoManager, IoPriority};
 use crate::memory::{
-    BudgetDomain, MemoryManager, MemoryReservation, MemoryTracker, SoftReclaimGuard,
-    SoftReclaimHook, SoftReclaimStage,
+    MemoryManager, MemoryPool, MemoryReservation, MemoryTracker, SoftReclaimGuard, SoftReclaimHook,
+    SoftReclaimStage,
 };
 
 // S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
@@ -106,7 +106,7 @@ impl fmt::Display for BlockId {
     }
 }
 
-/// Stable heap-backed resident block entry protected by `PoolBudget::BufferManager` reservation.
+/// Stable heap-backed resident block entry protected by `MemoryPool::BufferManager` reservation.
 struct BlockEntry {
     payload: Box<[u8]>,
     size_bytes: usize,
@@ -748,7 +748,7 @@ struct BufferManagerInner {
     capacity_bytes: usize,
     shard_mask: usize,
     shards: Vec<RwLock<BufferShard>>,
-    buffer_pool: Arc<MemoryTracker>,
+    buffer_tracker: Arc<MemoryTracker>,
     query_pins: QueryPinTracker,
     reclaim_cursor: AtomicUsize,
 
@@ -956,11 +956,11 @@ impl BufferManager {
     /// Automatically registers a [`SoftReclaimHook`] at [`SoftReclaimStage::EvictBufferCache`].
     pub fn new(
         cfg: BufferManagerConfig,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
     ) -> Result<Self, BrewError> {
         cfg.validate()?;
 
-        let buffer_pool = memory_manager.pool_budget(BudgetDomain::BufferManager)?;
+        let buffer_tracker = memory_manager.pool_tracker(MemoryPool::BufferManager);
         let shard_cap = (cfg.capacity_bytes / cfg.shards).max(1);
         let mut shards = Vec::with_capacity(cfg.shards);
         for _ in 0..cfg.shards {
@@ -974,7 +974,7 @@ impl BufferManager {
             capacity_bytes: cfg.capacity_bytes,
             shard_mask: cfg.shards - 1,
             shards,
-            buffer_pool,
+            buffer_tracker,
             query_pins: QueryPinTracker::new(cfg.max_query_pin_bytes),
             reclaim_cursor: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(0),
@@ -1174,13 +1174,13 @@ impl BufferManager {
                         let _ = inner.reclaim_unpinned(excess);
                     }
 
-                    // Reserve from PoolBudget::BufferManager; on failure, try one emergency reclaim sweep.
-                    let reservation = match inner.buffer_pool.reserve(size_bytes) {
+                    // Reserve from MemoryPool::BufferManager; on failure, try one emergency reclaim sweep.
+                    let reservation = match inner.buffer_tracker.reserve(size_bytes) {
                         Ok(res) => res,
                         Err(first_err) => {
                             let freed = inner.reclaim_unpinned(size_bytes);
                             if freed > 0 {
-                                match inner.buffer_pool.reserve(size_bytes) {
+                                match inner.buffer_tracker.reserve(size_bytes) {
                                     Ok(res) => res,
                                     Err(err) => {
                                         guard.finish(Err(err.clone()));

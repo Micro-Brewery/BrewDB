@@ -833,7 +833,7 @@ mod io {
         assert_eq!(io.metrics_snapshot().inflight_total_ops, 2);
         assert_eq!(handle.upgrade().unwrap().logical_len().unwrap(), 0);
         assert!(path.exists());
-        assert!(mm.used_bytes() >= 3 * 4096);
+        assert!(mm.root_tracker().reserved_bytes() >= 3 * 4096);
         let IoOp::Write { buf, .. } = &write.resources().0 else {
             panic!()
         };
@@ -890,7 +890,7 @@ mod io {
         cache.invalidate(block);
         io.drain_buffer_pool();
         flush_current_thread_slab();
-        assert_eq!(mm.used_bytes(), 0);
+        assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     }
 
     #[test]
@@ -1073,7 +1073,7 @@ fn managed_pin_survives_slice_and_releases_on_last_remote_drop() {
     }
 
     let mm = MemoryManager::new(Default::default()).unwrap();
-    let query = mm.create_query_budget(QueryId::new_v7(), None).unwrap();
+    let query = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
     let mut block = Allocator::new(query)
         .allocate(std::alloc::Layout::new::<[u64; 4]>())
         .unwrap();
@@ -1086,12 +1086,12 @@ fn managed_pin_survives_slice_and_releases_on_last_remote_drop() {
     assert_eq!(view.as_slice().as_ptr() as usize, addr + 8);
     let copy = view.detach_pin();
     drop(values);
-    assert_eq!(mm.allocation_stats().live_bytes, 32);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 32);
     std::thread::spawn(move || assert_eq!(view.as_slice(), &[42]))
         .join()
         .unwrap();
-    assert_eq!(mm.allocation_stats().live_bytes, 0);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
     assert_eq!(copy.as_slice(), &[42]);
-    MemoryManager::flush_current_thread_slab();
-    assert_eq!(mm.used_bytes(), 0);
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }

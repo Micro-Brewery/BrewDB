@@ -13,13 +13,13 @@ use crate::memory::MemoryPressure;
 /// Default `ThreadLocalSlab` capacity (`512 KiB`), per `runtime.md` §4.2 / §7.1.
 pub const DEFAULT_THREAD_LOCAL_SLAB_BYTES: usize = 512 * 1024;
 
-/// Default `EngineBudget` hard ceiling (`4 GiB`) when not overridden by system sizing.
+/// Default `engine budget` hard ceiling (`4 GiB`) when not overridden by system sizing.
 pub const DEFAULT_ENGINE_MEMORY_LIMIT_BYTES: u64 = 4 * ByteSize::GIB;
 
 /// Default per-query memory budget ceiling (`512 MiB`).
 pub const DEFAULT_QUERY_MEMORY_LIMIT_BYTES: u64 = 512 * ByteSize::MIB;
 
-/// Default `EngineBudget` ratio of available physical memory (`80%`).
+/// Default `engine budget` ratio of available physical memory (`80%`).
 pub const DEFAULT_MEMORY_LIMIT_RATIO: f64 = 0.80;
 
 /// Default background worker concurrency cap ratio (`25%`).
@@ -193,7 +193,7 @@ impl MemoryWatermarks {
         Ok(())
     }
 
-    /// Fraction of `EngineBudget` reserved for `CriticalCommit` (`1.0 - hard_limit_ratio`, default `0.08`).
+    /// Fraction of `engine budget` reserved for `CriticalCommit` (`1.0 - hard_limit_ratio`, default `0.08`).
     #[inline]
     pub fn reserved_headroom_ratio(&self) -> f64 {
         1.0 - self.hard_limit_ratio.get()
@@ -326,17 +326,17 @@ config_namespace! {
     prefix = "runtime.memory",
     validate = MemoryOptions::validate_inner
     {
-        /// Fraction of system available memory targeted for `EngineBudget` (recommended 0.75-0.80).
+        /// Fraction of system available memory targeted for `engine budget` (recommended 0.75-0.80).
         pub limit_ratio: Ratio,
             default = default_ratio(DEFAULT_MEMORY_LIMIT_RATIO),
             mutability = ConfigMutability::StartupFrozen,
-            description = "Target ratio of system available memory allocated to EngineBudget";
+            description = "Target ratio of system available memory allocated to engine budget";
 
-        /// Hard byte ceiling for `EngineBudget` (includes the trailing `ReservedHeadroom`).
+        /// Hard byte ceiling for `engine budget` (includes the trailing `ReservedHeadroom`).
         pub limit_bytes: ByteSize,
             default = ByteSize::from_bytes(DEFAULT_ENGINE_MEMORY_LIMIT_BYTES),
             mutability = ConfigMutability::StartupFrozen,
-            description = "Hard byte ceiling for EngineBudget including ReservedHeadroom";
+            description = "Hard byte ceiling for engine budget including ReservedHeadroom";
 
         /// Per-thread `ThreadLocalSlab` batch reservation cache size (default 512 KiB).
         pub thread_slab_bytes: ByteSize,
@@ -612,7 +612,7 @@ pub(crate) fn compute_background_quota(worker_threads: usize, ratio: f64) -> usi
 /// Configuration for [`crate::MemoryManager`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemoryManagerConfig {
-    /// Hard byte ceiling for `EngineBudget` (including `ReservedHeadroom`).
+    /// Hard byte ceiling for `engine budget` (including `ReservedHeadroom`).
     pub engine_limit_bytes: usize,
     /// Per-thread `ThreadLocalSlab` batch size (default `512 KiB`).
     pub thread_slab_bytes: usize,

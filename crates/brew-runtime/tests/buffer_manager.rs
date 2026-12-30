@@ -282,10 +282,8 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
     let pin_b1 = bm.pin(q_b, b1).unwrap().expect("b1 must hit for Query B");
 
     // Shared block counted once in Engine & BufferManager pool.
-    let buf_pool = mm
-        .pool_budget(brew_runtime::BudgetDomain::BufferManager)
-        .unwrap();
-    assert_eq!(buf_pool.used_bytes(), 8 * MIB);
+    let buf_pool = mm.pool_tracker(brew_runtime::MemoryPool::BufferManager);
+    assert_eq!(buf_pool.reserved_bytes(), 8 * MIB);
     assert_eq!(bm.query_pinned_bytes(q_a), 8 * MIB);
     assert_eq!(bm.query_pinned_bytes(q_b), 8 * MIB);
     assert_eq!(bm.metrics_snapshot().pinned_bytes, 8 * MIB);
@@ -337,9 +335,9 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
 
     let freed_after_unpin = bm.reclaim_unpinned(64 * MIB);
     assert_eq!(freed_after_unpin, 8 * MIB);
-    MemoryManager::flush_current_thread_slab();
+    brew_runtime::flush_current_thread_slab();
     assert_eq!(bm.metrics_snapshot().resident_bytes, 0);
-    assert_eq!(buf_pool.used_bytes(), 0);
+    assert_eq!(buf_pool.reserved_bytes(), 0);
 }
 
 #[test]
@@ -403,7 +401,7 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     // registered `SoftReclaimHook` (EvictBufferCache) to evict unpinned blocks and succeed!
     let q_grow = QueryId::new_v7();
     let q_budget = mm
-        .create_query_budget(q_grow, Some(6 * 1024 * KIB))
+        .create_query_tracker(q_grow, Some(6 * 1024 * KIB))
         .unwrap();
     let res = q_budget
         .reserve_or_reclaim(5 * 1024 * KIB, Duration::from_millis(500))
@@ -433,8 +431,7 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     // Clean up remaining blocks and verify critical commit headroom works too.
     let _ = bm.reclaim_unpinned(usize::MAX);
     let _crit = mm
-        .pool_budget(brew_runtime::BudgetDomain::MetaStore)
-        .unwrap()
+        .pool_tracker(brew_runtime::MemoryPool::MetaStore)
         .reserve_with_priority(64 * KIB, AllocationPriority::CriticalCommit)
         .unwrap();
 }

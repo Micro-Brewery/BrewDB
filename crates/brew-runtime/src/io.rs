@@ -5,7 +5,7 @@
 //!
 //! Core engineering guarantees:
 //! - **4 KiB+ aligned page pool** ([`AlignedIoBuffer`] / [`AlignedBufferPool`]): safe RAII
-//!   wrapper over aligned heap pages backed by `PoolBudget::IoBuffer` [`crate::MemoryReservation`]s.
+//!   wrapper over aligned heap pages backed by `MemoryPool::IoBuffer` [`crate::MemoryReservation`]s.
 //! - **Dual-resource atomic admission**: every I/O request acquires both an [`IoPermit`]
 //!   concurrency slot and its [`AlignedIoBuffer`] memory reservation without ever holding one
 //!   resource while blocking on the other (deadlock-free).
@@ -33,8 +33,8 @@ use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;
 use crate::memory::{
-    AllocationPriority, BudgetDomain, MemoryManager, MemoryPressure, MemoryTracker,
-    SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage,
+    AllocationPriority, MemoryManager, MemoryPool, MemoryPressure, MemoryTracker, SoftReclaimGuard,
+    SoftReclaimHook, SoftReclaimStage,
 };
 
 /// Opaque unique token identifying a single submitted backend I/O operation.
@@ -88,7 +88,7 @@ const POOL_SIZE_CLASSES: [usize; 5] = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 102
 /// Safe RAII 4 KiB+ aligned page buffer satisfying Linux `O_DIRECT` alignment invariants.
 ///
 /// Base pointer is guaranteed to be aligned to `align` (a power of 2 >= 4096) and `capacity`
-/// is always a non-zero multiple of `align`. Backed by a `PoolBudget::IoBuffer`
+/// is always a non-zero multiple of `align`. Backed by a `MemoryPool::IoBuffer`
 /// [`crate::MemoryReservation`] and recycled into [`AlignedBufferPool`] when dropped under normal pressure.
 #[derive(Debug)]
 pub struct AlignedIoBuffer {
@@ -139,10 +139,7 @@ impl AlignedIoBuffer {
     }
 
     /// Detach from the pool only after successfully transferring the charge.
-    pub fn detach_and_transfer_budget(
-        &mut self,
-        target: &Arc<MemoryTracker>,
-    ) -> Result<(), BrewError> {
+    pub fn detach_and_transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError> {
         self.allocation
             .as_mut()
             .expect("allocation present until drop")
@@ -171,7 +168,7 @@ struct AlignedBufferPoolInner {
     align_bytes: usize,
     max_cached_bytes: usize,
     io_tracker: Arc<MemoryTracker>,
-    memory_manager: MemoryManager,
+    memory_manager: Arc<MemoryManager>,
     free_lists: Mutex<PoolFreeLists>,
     allocations_total: AtomicU64,
     reuses_total: AtomicU64,
@@ -266,18 +263,18 @@ impl AlignedBufferPoolInner {
     }
 }
 
-/// Self-implemented 4 KiB+ aligned page buffer pool accounted to `PoolBudget::IoBuffer`.
+/// Self-implemented 4 KiB+ aligned page buffer pool accounted to `MemoryPool::IoBuffer`.
 #[derive(Debug, Clone)]
 pub struct AlignedBufferPool {
     inner: Arc<AlignedBufferPoolInner>,
 }
 
 impl AlignedBufferPool {
-    /// Creates a new [`AlignedBufferPool`] backed by `memory_manager`'s `PoolBudget::IoBuffer`.
+    /// Creates a new [`AlignedBufferPool`] backed by `memory_manager`'s `MemoryPool::IoBuffer`.
     pub fn new(
         align_bytes: usize,
         pool_limit_bytes: usize,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
     ) -> Result<Self, BrewError> {
         if !align_bytes.is_power_of_two() || align_bytes < MIN_IO_ALIGN_BYTES {
             return Err(BrewError::invalid_input(format!(
@@ -290,16 +287,16 @@ impl AlignedBufferPool {
             )));
         }
 
-        let io_budget = memory_manager.pool_budget(BudgetDomain::IoBuffer)?;
-        let effective_limit = pool_limit_bytes.min(memory_manager.limit_bytes());
-        io_budget.set_limit_bytes(effective_limit)?;
+        let io_tracker = memory_manager.pool_tracker(MemoryPool::IoBuffer);
+        let effective_limit = pool_limit_bytes.min(memory_manager.engine_limit_bytes());
+        io_tracker.set_limit_bytes(effective_limit)?;
 
         let max_cached_bytes = (effective_limit / 4).min(8 * 1024 * 1024);
         Ok(Self {
             inner: Arc::new(AlignedBufferPoolInner {
                 align_bytes,
                 max_cached_bytes,
-                io_tracker: io_budget,
+                io_tracker,
                 memory_manager: memory_manager.clone(),
                 free_lists: Mutex::new(PoolFreeLists {
                     buckets: Default::default(),
@@ -1861,7 +1858,10 @@ impl fmt::Debug for IoManager {
 impl IoManager {
     /// Creates an [`IoManager`] selecting [`IoUringBackend`] on Linux when configured and
     /// permitted by the kernel, transparently falling back to [`PosixPoolBackend`] otherwise.
-    pub fn new(cfg: IoManagerConfig, memory_manager: &MemoryManager) -> Result<Self, BrewError> {
+    pub fn new(
+        cfg: IoManagerConfig,
+        memory_manager: &Arc<MemoryManager>,
+    ) -> Result<Self, BrewError> {
         cfg.validate()?;
 
         let (backend, io_uring_active, fallback_reason): (
@@ -1912,7 +1912,7 @@ impl IoManager {
     /// Creates an [`IoManager`] using an explicitly supplied [`IoBackend`] implementation.
     pub fn with_backend(
         cfg: IoManagerConfig,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
         backend: Arc<dyn IoBackend>,
     ) -> Result<Self, BrewError> {
         cfg.validate()?;
@@ -1922,7 +1922,7 @@ impl IoManager {
 
     fn from_parts(
         cfg: IoManagerConfig,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
         backend: Arc<dyn IoBackend>,
         io_uring_active: bool,
         io_uring_fallback_reason: Option<String>,
