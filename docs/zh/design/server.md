@@ -477,7 +477,7 @@ pub trait Authorizer: Send + Sync {
 
 M0.3f 实现[进程日志](workspace.md#46-进程日志)。每行 JSON 或文本均含 Unix 毫秒时间戳、级别、目标和消息。在有来源时附带稳定的 `event_code`、`query_id` 和执行内的 `task_id`。JSON 的 `fields` 独立存放业务字段，保留布尔与数字类型，非有限浮点数记为 null。两种格式都对字符串换行和控制字符转义。
 
-请求启用 io_uring 后启动降级到 POSIX 时记录 WARN `IO_URING_FALLBACK`，每个 FileSystem 首次直接 I/O 降级记录 WARN `DIRECT_IO_FALLBACK`。ERROR `WORKER_CONTEXT_PANIC`、`WORKER_TASK_PANIC` 和 `PIPELINE_CALLBACK_PANIC` 标识已捕获异常。释放组件锁后再记录，分配器内部禁止记日志。消息、目标、事件码与字段都应避免原始路径、SQL、凭据、错误文本和 panic 载荷。[字段脱敏](../../../crates/brew-common/src/logging/record.rs)在入队前替换匹配密码、令牌、SQL、密钥、路径等名称的敏感值。自由文本和任意字段名仍须调用方审查。Rust 的 panic hook 独立于该写线程。
+请求启用 io_uring 后启动降级到 POSIX 时记录 WARN `IO_URING_FALLBACK`，每个 FileSystem 首次直接 I/O 降级记录 WARN `DIRECT_IO_FALLBACK`。ERROR `WORKER_TASK_PANIC` 和 `PIPELINE_CALLBACK_PANIC` 标识已捕获异常。日志通过过滤后自动复制已有 ID。当前没有任务、查询 ID 为零、读取失败或递归读取身份时，均省略两个 ID。释放组件锁后再记录，分配器内部禁止记日志。消息、目标、事件码与字段都应避免原始路径、SQL、凭据、错误文本和 panic 载荷。[字段脱敏](../../../crates/brew-common/src/logging/record.rs)在入队前替换匹配密码、令牌、SQL、密钥、路径等名称的敏感值。自由文本和任意字段名仍须调用方审查。Rust 的 panic hook 独立于该写线程。
 
 启动前、关闭后或主输出写失败时，WARN 和 ERROR 同步尽力写标准错误。写线程内禁用日志宏。刷新失败由关闭调用返回，不重放记录。进程日志不提供轮转、审计或历史表保证。
 

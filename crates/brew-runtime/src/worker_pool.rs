@@ -252,7 +252,7 @@ pub struct WorkerPoolMetricsSnapshot {
     pub steals_total: u64,
     /// Total background task slices that observed a cooperative yield signal.
     pub bg_yields_total: u64,
-    /// Total tasks whose `run_slice` panicked and was caught by the worker loop.
+    /// Tasks that panicked in a slice, its continuation or final drop on this worker.
     pub panics_total: u64,
     /// Whether graceful shutdown has been initiated.
     pub is_shutdown: bool,

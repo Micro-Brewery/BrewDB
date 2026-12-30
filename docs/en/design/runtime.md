@@ -125,7 +125,9 @@ Background maintenance shares the same `WorkerPool` as foreground queries and en
 
 ### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
 
-M0.3f adds `RunnableTask::log_context()` with a query-only default. A PipelineTask stores the query ID and its execution-local task number. The worker binds that copy to TLS with `LogContext::scope` through `run_slice`, lease release and `after_slice`. RAII restores the prior context on normal return, nesting and unwinding. A resumed task binds its own context on whichever thread claims it. Lookup panic is reported and execution continues without attribution. No success event is emitted per slice. See [process logging](workspace.md#46-process-logging).
+M0.3f uses the worker's existing thread-local `CURRENT_WORKER` for task identity. Previously it identified only the pool and local deque. Only the dispatch loop knows which task was actually claimed after stealing or resumption. It moves the scheduled `Arc` into the worker's active task slot. Both `run_slice` and `after_slice` borrow that task across lease release, avoiding a per-slice reference count increment. The pipeline upgrades its existing weak self-reference when enqueueing. After completion or a caught panic the worker empties the slot before dropping the task or polling again.
+
+At thread startup the worker installs one function pointer with [process logging](workspace.md#46-process-logging) and removes it on exit. Only enabled events read `query_id()` and optional `task_id()` from the active task. PipelineTask exposes its existing execution-local number. Closure tasks have only a query ID. No IDs are copied at dispatch. The writer receives values without retaining the task.
 
 Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). `WorkerLease`'s `Drop` guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
 
@@ -152,13 +154,11 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
-    fn log_context(&self) -> LogContext {
-        LogContext { query_id: self.query_id(), task_id: None }
-    }
+    fn task_id(&self) -> Option<usize> { None }
     fn priority(&self) -> TaskPriority;
     /// Executes one slice while holding WorkerLease; caller drops Lease upon return.
     fn run_slice(&self, lease: &WorkerLease);
-    fn after_slice(self: Arc<Self>) {}
+    fn after_slice(&self) {}
 }
 
 pub struct WorkerLease {

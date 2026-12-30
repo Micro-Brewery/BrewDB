@@ -125,7 +125,9 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
-M0.3f 新增 `RunnableTask::log_context()`，默认只携带查询 ID。PipelineTask 保存查询 ID 和本次执行内的任务编号。Worker 通过 `LogContext::scope` 将副本绑定到 TLS，覆盖 `run_slice`、归还 Lease 与 `after_slice`。正常返回、嵌套和 panic 展开时都由 RAII 恢复原上下文。恢复执行的任务在实际领取它的线程上重新绑定。读取上下文发生 panic 时报告异常并继续执行任务，省略归属字段。成功时间片不逐片打点。参见[进程日志](workspace.md#46-进程日志)。
+M0.3f 复用工作线程已有的线程本地状态 `CURRENT_WORKER`。此前它只标识线程池和本地队列。窃取或恢复后，只有调度循环知道实际领取的任务，因此在这里将调度器交付的 `Arc` 移入当前任务槽位。`run_slice` 与归还 Lease 后的 `after_slice` 都借用这份任务，避免每片新增引用计数操作。Pipeline 重新入队时升级已有的自身弱引用。正常完成或捕获 panic 后，Worker 先清空槽位，再析构任务或领取下一项工作。
+
+线程启动时向[进程日志](workspace.md#46-进程日志)注册一个读取函数指针，退出时移除。只有通过过滤的事件才读取当前任务的 `query_id()` 和可选的 `task_id()`。PipelineTask 暴露已有的执行内编号，闭包任务只有查询 ID。调度时无需复制 ID，写线程只接收值，不持有任务。
 
 每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
 
@@ -152,13 +154,11 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
-    fn log_context(&self) -> LogContext {
-        LogContext { query_id: self.query_id(), task_id: None }
-    }
+    fn task_id(&self) -> Option<usize> { None }
     fn priority(&self) -> TaskPriority;
     /// 在持有 WorkerLease 期间执行一个时间片；返回后由调用方归还 Lease。
     fn run_slice(&self, lease: &WorkerLease);
-    fn after_slice(self: Arc<Self>) {}
+    fn after_slice(&self) {}
 }
 
 pub struct WorkerLease {

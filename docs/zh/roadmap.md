@@ -240,7 +240,7 @@ flowchart LR
 
 **M0.3e 排在 M0.3d 之后、M0.4 之前。** 冻结纯 `std` 的[指标框架](design/workspace.md#45-共享指标)和 [Runtime 注册](design/runtime.md#72-运行时指标)。验证共享计数器与仪表句柄、两位有效数字的原子 HDR 直方图、注册校验与整批回滚、弱引用生命周期，以及服务进程同一注册表与五个组件快照及启用时的进程级 Keg 快照一致。通过[并发写入与采集对照](../perf/2-histogram.md)比较互斥锁和每 Worker 本地合并。导出与性能剖析留在后续阶段。 验证[分片记账](../perf/3-memory-tracker.md)、跨线程释放、扩缩及归属移交，保持准入和预留峰值语义。
 
-**M0.3f 排在 M0.3e 之后、M0.4 之前。** 冻结[进程日志](design/workspace.md#46-进程日志)、WorkerPool 时间片上下文与[当前事件](design/server.md#64-结构化运行日志与关键诊断事件)。在共享注册表核对队列过载、输出失败和关闭结果，验证迁移、异常展开、过滤与脱敏，[实测生产者和调度开销](../perf/4-logging.md)。
+**M0.3f 排在 M0.3e 之后、M0.4 之前。** 冻结[进程日志](design/workspace.md#46-进程日志)、按需读取任务身份的机制与[当前事件](design/server.md#64-结构化运行日志与关键诊断事件)。在共享注册表核对队列过载、输出失败和关闭结果，验证迁移、异常展开、过滤与脱敏，[实测生产者和调度开销](../perf/4-logging.md)。
 
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
@@ -580,7 +580,7 @@ flowchart LR
 | `M0.3` | `PR-0.3c` `brew-pipeline` 执行骨架 | `Source`/`Operator`/`Sink`（直连 `M0.2` 真实 `brew-vector::Chunk`）、`PipelineSchedule`/`Event`、7 态 `TaskState` 无丢唤醒状态机、`CancelToken`、`inflight_io` 屏障与 10 万次竞态测试 | [runtime.md](design/runtime.md) 第 3、8 节 |
 | `M0.3` | `PR-0.3d` 受管分配 | `MemoryTracker`、`MemoryReservation`、`Allocator`、`Allocation`、`Arena`、I/O 复用、Pin 生命周期与宿主方案对照 | [runtime.md](design/runtime.md) 第 4、6、8 节 |
 | `M0.3` | `PR-0.3e` 指标框架 | `brew-common::metrics`、Runtime 注册、快照对账与并发直方图对照 | [workspace.md](design/workspace.md) §4.5、[runtime.md](design/runtime.md) §7.2 |
-| `M0.3` | `PR-0.3f` 进程日志 | `brew-common::logging`、Runtime 事件、任务上下文与队列指标 | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
+| `M0.3` | `PR-0.3f` 进程日志 | `brew-common::logging`、Runtime 事件、任务自动归属与队列指标 | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
 | `M0.4` | `PR-0.4a` 条件写抽象与三后端实现 | `brew-metastore` 条件写 Trait、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
 | `M0.4` | `PR-0.4b` C1–C9 正/负例与 `SIGKILL` 套件 | 故障注入代理包装存储（丢条件/复发 ETag/丢同步/延迟）、Store Contract **C1–C9** 自动化套件与 `file://` 进程强杀恢复压测 | [metastore-txn.md](design/metastore-txn.md) 第 2.3 节、第 10.2 节 |
 

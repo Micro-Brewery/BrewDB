@@ -1,53 +1,73 @@
 # 4. Process logging and task attribution
 
-Binding context raised the median cost of a minimal self-rescheduling slice by 13.87 ns (13.0%). Filtering a disabled call took 7.22 ns and made zero measured allocations. Avoid logging on successful task, allocation and I/O hot paths.
+Reading IDs only for enabled events reduced the median cost of a self-rescheduling slice from 124.78 to 108.82 ns (−12.8%). The result was 2.44 ns (+2.3%) above the merge base. A disabled DEBUG call took 4.68 ns with zero observed allocations. Enabled producers took 18.5% longer in this comparison.
 
-## Measurements
+## Method and results
 
-On a 40-vCPU Xeon Platinum 8168 KVM guest, Rust 1.98.1 x86-64 Linux, release builds with default features, run base `1e6d746f` then candidate `b99b13df` on CPUs 8–9 without individual thread pinning. Each row discards one warmup and reports the median and inclusive quartiles of nine batch means. Both builds used the counting system allocator below. Candidate-only paths have no equivalent on the base.
+Run release builds with default features on a 40-vCPU Xeon Platinum 8168 KVM guest, x86-64 Linux, Rust 1.98.1. All processes share CPUs 8–9 without individual thread pinning. Build from separate clean archives and run sequentially in the order base, previous, candidate. Repeat in reverse order, then in the original order. Each process runs ten batches per workload. Discard the first warmup per workload per process and pool the remaining 27 batch means. Entries show median ns/call and inclusive quartiles. The counting system allocator below is identical across versions.
 
-| Workload | Calls per batch | Median ns/call | Q1–Q3 ns/call |
-| --- | ---: | ---: | ---: |
-| Base, one worker, local continuation | 500,000 | 106.84 | 105.14–106.95 |
-| Candidate, same worker workload | 500,000 | 120.71 | 120.59–121.10 |
-| Candidate, DEBUG disabled by module rule | 5,000,000 | 7.22 | 7.17–7.27 |
-| Candidate, INFO message with two fields, JSON writer to `io::sink()` | 4,000 | 1,287.56 | 1,179.37–1,290.41 |
+| Workload | Calls per batch | Base `1e6d746f` | Previous PR `04ba1153` | Candidate `b3dd7fe3` |
+| --- | ---: | ---: | ---: | ---: |
+| One worker, local continuation | 500,000 | 106.38 (105.55–107.65) | 124.78 (119.84–126.31) | 108.82 (107.99–110.57) |
+| DEBUG disabled by module rule | 5,000,000 | unavailable | 7.72 (7.70–7.80) | 4.68 (4.66–4.75) |
+| INFO with two fields and JSON to `io::sink()` | 4,000 | unavailable | 909.30 (762.21–942.37) | 1,077.36 (817.13–1,115.13) |
 
-The chain runs before logger startup. Each task submits itself locally and the last signals the driver. This stresses context binding even with no messages. In an independent 20,000-slice Callgrind 3.22 pass, instruction references increased from 7,889,219 to 9,531,318. Context retrieval accounted for 100,000 and restoration for 200,000. The scope function includes work in its closure, so its 1,300,000 references cannot all be attributed to TLS. Adding `#[inline]` to scope and guard drop reduced total references to 9,352,357 but yielded 120.99 ns per slice against a fresh 106.03 ns base. We omitted the hints. Hardware counters were unavailable (`perf stat` exited 255 with `perf_event_paranoid=4`).
+The first workload runs before logger startup. A task submits itself locally and the last slice signals the driver. Previously the worker fetched identity and installed a copy even for silent tasks. Now the worker owns the current task and both callbacks borrow it. Only an enabled event copies the IDs through a function pointer installed once per worker. [Runtime tests](../../crates/brew-runtime/tests/logging.rs) count four identity reads for four enabled events over two executions, including a worker change. Neither submission nor disabled calls add a read.
 
-In an earlier pilot the process allocator observed three allocations during the first disabled batch as the writer started. With 50 ms for startup it observed zero in all ten batches. The filter matches the first of two preordered rules. This measures one prefix distribution. The integration test independently detects argument evaluation. Enabled time includes field capture, message formatting, admission and contention with the writer. It excludes sleep, final drain and physical file latency. The 4096-slot queue admitted all 40,000 records including warmup, with zero drops, write errors and residual depth. Separately, [the blocked writer test](../../crates/brew-common/tests/logging.rs) held one record in flight, admitted two of 4,000 arrivals and counted exactly 3,998 drops. Capacity bounds record count, not payload bytes. No SQL engine or querybrew corpus is available at this milestone.
+A separate Callgrind 3.22 pass runs one chain of 20,000 slices without the message workloads. Instruction references were 7,889,237 on the base, 9,531,202 previously and 8,285,497 in the candidate. The previous identity accessor and restoration alone accounted for 100,000 and 200,000 references. The candidate worker loop still handles task ownership and destructor panic isolation. The VM denied hardware counters (`perf stat` exited 255 with `perf_event_paranoid=4`).
+
+Both message workloads run inside a worker task with a real query ID. A 50 ms pause separates startup allocations from the measured loops. The process allocator observed zero allocations across all disabled batches. Before inlining the module filter, an exploratory comparison at `903c0064` measured 6.96 ns for disabled calls against 5.93 ns for a separate build of the previous PR. The final driver uses the first matching rule of two preordered rules. Binary layout and scheduling vary between builds, so these results cover only this target and host.
+
+The enabled path now performs identity lookup and panic isolation for each event. Its timing also includes field capture, message formatting, admission and contention with the writer. The quartiles overlap and the earlier exploratory comparison measured 1,000.74 ns against 1,017.23 ns. The final regression warrants caution for verbose workloads. This test cannot isolate the lookup cost or predict disk latency. The 4096-slot queue admitted all 40,000 records per process including warmup with zero drops, write errors and residual depth. The [blocked writer test](../../crates/brew-common/tests/logging.rs) separately held one record in flight, admitted two of 4,000 arrivals and counted 3,998 drops. Capacity bounds record count. Payload sizes vary. SQL and the querybrew runner are unavailable at this milestone.
 
 ## Reproduction
 
-Run from the candidate checkout with fresh release directories. Save the Rust block below as `target/logging/bench.rs`. Raw timings and profiles were kept under `target/logging/`, with the inlining trial in `inline/`. Driver SHA-256 values were `aa2792e6dfc85aa846de96812f29a85a353427b2ac470933a27915004359e210` (base) and `45f4d44c5fa4c0309ee24c68fe7aa7230948747604b82a94ec9c4bc410d07352` (candidate).
+From the checkout root, save the Rust block below as `target/logging/attribution/bench.rs` in a fresh directory and run the Bash block. Raw timings, logs and profiles are under that directory. The exploratory run used `target/logging/revision/`. The three driver SHA-256 values were as follows.
+
+| Revision | SHA-256 |
+| --- | --- |
+| Base | `5fcc945ab5a2b21c48f55d2bfc20907e01fc5f8a6f0b7a85b8ed8b61faf51d90` |
+| Previous | `6da23cd70aed5043eaebe79f5c8f3cc0c18fe1c6ca73d73053b27db7709deb67` |
+| Candidate | `fa46ef77cf220853f22df666f94ce7685ff2ba5f84075452987ee725cb17f415` |
 
 ```bash
 set -eu
-d=target/logging
-mkdir -p "$d/base"
-git archive 1e6d746f | tar -xf - -C "$d/base"
-(cd "$d/base" && cargo build --release -p brew-runtime --locked)
+d=target/logging/attribution
+echo $$ > "$d/pid"
+trap 'echo $? > "$d/status"' EXIT
 sed -e 's/500000/20000/g' -e 's/0\.\.10/0..1/g' "$d/bench.rs" > "$d/profile.rs"
-for label in base candidate
+for label in base previous candidate
 do
-  flags=""
-  out="$d/base/target/release"
-  if [ "$label" = candidate ]; then
-    cargo build --release -p brew-runtime --locked
-    flags=--cfg=candidate
-    out=target/release
-  fi
+  case "$label" in
+    base) rev=1e6d746f; flags="" ;;
+    previous) rev=04ba1153; flags=--cfg=candidate ;;
+    candidate) rev=b3dd7fe3; flags=--cfg=candidate ;;
+  esac
+  git rev-parse "$rev"
+  mkdir -p "$d/$label"
+  git archive "$rev" | tar -xf - -C "$d/$label"
+  (cd "$d/$label" && cargo build --release -p brew-runtime --locked)
+  out="$d/$label/target/release"
   libs=(-L "dependency=$out/deps" --extern "brew_common=$(find "$out/deps" -name 'libbrew_common-*.rlib' | head -1)" --extern "brew_runtime=$out/libbrew_runtime.rlib")
   rustc --edition 2024 -O $flags "$d/bench.rs" "${libs[@]}" -o "$d/$label-bench"
+  sha256sum "$d/$label-bench"
   taskset -c 8,9 "$d/$label-bench" > "$d/$label.txt"
   rustc --edition 2024 -O "$d/profile.rs" "${libs[@]}" -o "$d/$label-profile"
   valgrind --tool=callgrind --callgrind-out-file="$d/$label.cg" "$d/$label-profile"
   callgrind_annotate --auto=no "$d/$label.cg" > "$d/$label-profile.txt"
 done
+for label in candidate previous base base previous candidate
+do
+  k=2
+  if [ -e "$d/$label-2.txt" ]; then k=3; fi
+  taskset -c 8,9 "$d/$label-bench" > "$d/$label-$k.txt"
+done
 ```
 
 ```rust
 use brew_common::QueryId;
+#[cfg(candidate)]
+use brew_common::{debug, info};
 use brew_runtime::{RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolConfig};
 use std::sync::{
     Arc, Weak,
@@ -112,29 +132,38 @@ fn logs() {
     opts.set("log.filter", "other=trace,io::quiet=off").unwrap();
     let mut reg = MetricsRegistry::new();
     let logger = Logger::start(&opts, &mut reg, std::io::sink()).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    for _ in 0..10 {
-        let before = ALLOCS.load(Relaxed);
-        let t = Instant::now();
-        for n in 0..5000000 {
-            brew_common::debug!(target:"io::quiet::read", { n:n }, "value {n}");
+    let pool = WorkerPool::new(WorkerPoolConfig {
+        threads: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    pool.submit_fn(QueryId::new_v7(), TaskPriority::Analytical, |_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for _ in 0..10 {
+            let before = ALLOCS.load(Relaxed);
+            let t = Instant::now();
+            for n in 0..5000000 {
+                debug!(target:"io::quiet::read", { n:n }, "value {n}");
+            }
+            let ns = t.elapsed().as_nanos();
+            println!(
+                "disabled {} allocs {}",
+                ns as f64 / 5000000.,
+                ALLOCS.load(Relaxed) - before
+            );
         }
-        let ns = t.elapsed().as_nanos();
-        println!(
-            "disabled {} allocs {}",
-            ns as f64 / 5000000.,
-            ALLOCS.load(Relaxed) - before
-        );
-    }
-    for _ in 0..10 {
-        let t = Instant::now();
-        for n in 0..4000 {
-            brew_common::info!(event_code:"READ", { n:n, cached:true }, "value {n}");
+        for _ in 0..10 {
+            let t = Instant::now();
+            for n in 0..4000 {
+                info!(event_code:"READ", { n:n, cached:true }, "value {n}");
+            }
+            let sent = t.elapsed();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            println!("enabled {}", sent.as_nanos() as f64 / 4000.);
         }
-        let sent = t.elapsed();
-        std::thread::sleep(std::time::Duration::from_millis(25));
-        println!("enabled {}", sent.as_nanos() as f64 / 4000.);
-    }
+    })
+    .unwrap();
+    pool.shutdown_graceful();
     logger.shutdown().unwrap();
     for s in reg.collect().unwrap().samples {
         println!("{} {:?}", s.descriptor.name, s.value);
