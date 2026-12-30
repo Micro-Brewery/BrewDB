@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Duration;
 
-use brew_common::{DatabaseId, ErrorKind, QueryId};
+use brew_common::{ByteSize, DatabaseId, ErrorKind, QueryId, Ratio};
 use brew_runtime::{
     AllocationPriority, BlockId, BufferManager, BufferManagerConfig, FileId, FileIdentity,
     FileOpenOptions, FileSystem, IoManager, IoManagerConfig, IoPriority, MemoryManager,
@@ -61,7 +61,7 @@ fn cached_block_pin_contract_is_send_sync_static_and_address_stable() {
 
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -69,10 +69,10 @@ fn cached_block_pin_contract_is_send_sync_static_and_address_stable() {
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes: 16 * 1024 * 1024,
+            capacity_bytes: ByteSize::from_bytes((16 * 1024 * 1024) as u64),
             shards: 64,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 8 * 1024 * 1024,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((8 * 1024 * 1024) as u64),
         },
         &mm,
     )
@@ -119,7 +119,7 @@ fn s3fifo_resists_5x_cold_scan_pollution_compared_to_lru() {
 
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -127,10 +127,10 @@ fn s3fifo_resists_5x_cold_scan_pollution_compared_to_lru() {
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes,
+            capacity_bytes: ByteSize::from_bytes(capacity_bytes as u64),
             shards,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 16 * 1024 * 1024,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((16 * 1024 * 1024) as u64),
         },
         &mm,
     )
@@ -261,7 +261,7 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
     const MIB: usize = 1024 * 1024;
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes((256 * MIB) as u64),
+            limit_bytes: ByteSize::from_bytes((256 * MIB) as u64),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -269,10 +269,10 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes: 64 * MIB,
+            capacity_bytes: ByteSize::from_bytes((64 * MIB) as u64),
             shards: 64,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 12 * MIB,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((12 * MIB) as u64),
         },
         &mm,
     )
@@ -356,9 +356,9 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     let engine_limit = 10 * 1024 * KIB;
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes((engine_limit) as u64),
-            thread_slab_bytes: brew_common::ByteSize::from_bytes((64 * KIB) as u64),
-            default_query_limit_bytes: brew_common::ByteSize::from_bytes((8 * 1024 * KIB) as u64),
+            limit_bytes: ByteSize::from_bytes((engine_limit) as u64),
+            thread_slab_bytes: ByteSize::from_bytes((64 * KIB) as u64),
+            default_query_limit_bytes: ByteSize::from_bytes((8 * 1024 * KIB) as u64),
             reclaim_timeout_ms: 500,
             ..Default::default()
         },
@@ -368,10 +368,10 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
 
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes: 16 * 1024 * KIB,
+            capacity_bytes: ByteSize::from_bytes((16 * 1024 * KIB) as u64),
             shards: 64,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 4 * 1024 * KIB,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((4 * 1024 * KIB) as u64),
         },
         &mm,
     )
@@ -452,7 +452,7 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
 fn single_flight_coalesces_concurrent_misses_into_one_backend_load() {
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -460,10 +460,10 @@ fn single_flight_coalesces_concurrent_misses_into_one_backend_load() {
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes: 16 * 1024 * 1024,
+            capacity_bytes: ByteSize::from_bytes((16 * 1024 * 1024) as u64),
             shards: 64,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 8 * 1024 * 1024,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((8 * 1024 * 1024) as u64),
         },
         &mm,
     )
@@ -521,7 +521,7 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
 
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -531,10 +531,10 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
     let fs = FileSystem::default();
     let bm = BufferManager::new(
         BufferManagerConfig {
-            capacity_bytes: 16 * 1024 * 1024,
+            capacity_bytes: ByteSize::from_bytes((16 * 1024 * 1024) as u64),
             shards: 64,
-            s3fifo_small_ratio: 0.10,
-            max_query_pin_bytes: 8 * 1024 * 1024,
+            s3fifo_small_ratio: Ratio::new(0.10).unwrap(),
+            max_query_pin_bytes: ByteSize::from_bytes((8 * 1024 * 1024) as u64),
         },
         &mm,
     )

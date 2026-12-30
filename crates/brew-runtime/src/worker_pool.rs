@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 use brew_common::{BrewError, ConfigExtension, QueryId, Ratio};
 
 use crate::config::{
-    DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolOptions, compute_background_quota,
+    DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolConfig, compute_background_quota,
 };
 use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
@@ -696,15 +696,12 @@ fn pin_worker(handle: &JoinHandle<()>, cpu: usize) -> std::io::Result<()> {
 
 impl WorkerPool {
     /// Creates and starts a new [`WorkerPool`] with validated `cfg`.
-    pub fn new(cfg: WorkerPoolOptions) -> Result<Self, BrewError> {
+    pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError> {
         Self::with_thread_name_prefix(cfg, DEFAULT_WORKER_THREAD_NAME_PREFIX)
     }
 
     /// Specify the OS thread name prefix independently of the scheduling policy.
-    pub fn with_thread_name_prefix(
-        cfg: WorkerPoolOptions,
-        prefix: &str,
-    ) -> Result<Self, BrewError> {
+    pub fn with_thread_name_prefix(cfg: WorkerPoolConfig, prefix: &str) -> Result<Self, BrewError> {
         cfg.validate()?;
         if prefix.trim().is_empty() || prefix.contains('\0') {
             return Err(BrewError::invalid_input(
@@ -1208,7 +1205,7 @@ mod tests {
             ])
             .unwrap();
         let pool =
-            WorkerPool::new(options.extension::<WorkerPoolOptions>().unwrap().clone()).unwrap();
+            WorkerPool::new(options.extension::<WorkerPoolConfig>().unwrap().clone()).unwrap();
         let (tx, rx) = mpsc::channel();
         let both = Arc::new(Barrier::new(2));
         for _ in 0..2 {
@@ -1229,7 +1226,7 @@ mod tests {
 
     #[test]
     fn local_overflow_preserves_priority_streak_and_accounting() {
-        let pool = WorkerPool::new(WorkerPoolOptions {
+        let pool = WorkerPool::new(WorkerPoolConfig {
             threads: 1,
             ..Default::default()
         })
@@ -1286,7 +1283,7 @@ mod tests {
 
     #[test]
     fn worker_reuses_pool_and_releases_slots_once_across_panics() {
-        let pool = WorkerPool::new(WorkerPoolOptions {
+        let pool = WorkerPool::new(WorkerPoolConfig {
             threads: 1,
             ..Default::default()
         })
@@ -1322,7 +1319,7 @@ mod tests {
         const WORKERS: usize = 4;
         const PREFIX: usize = LOCAL_CAPACITY * 2;
         for _ in 0..12 {
-            let pool = WorkerPool::new(WorkerPoolOptions {
+            let pool = WorkerPool::new(WorkerPoolConfig {
                 threads: WORKERS,
                 ..Default::default()
             })
@@ -1375,7 +1372,7 @@ mod tests {
 
     #[test]
     fn overflow_visible_before_parent_returns() {
-        let pool = WorkerPool::new(WorkerPoolOptions {
+        let pool = WorkerPool::new(WorkerPoolConfig {
             threads: 2,
             ..Default::default()
         })

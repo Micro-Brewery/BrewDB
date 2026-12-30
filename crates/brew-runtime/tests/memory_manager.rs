@@ -10,7 +10,7 @@ use brew_common::{ErrorKind, QueryId};
 use brew_runtime::{
     AllocationPriority, Allocator, Arena, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
     MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, ReclaimRequest,
-    SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolOptions,
+    SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolConfig,
     current_thread_slab_cached_bytes,
 };
 
@@ -167,9 +167,9 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
 
     // 3. WorkerPool integration: WorkerLease::drop flushes ThreadLocalSlab deterministically
     //    without waiting for OS worker threads to exit.
-    let pool = WorkerPool::new(WorkerPoolOptions {
+    let pool = WorkerPool::new(WorkerPoolConfig {
         threads: 4,
-        ..WorkerPoolOptions::default()
+        ..WorkerPoolConfig::default()
     })
     .unwrap();
     let done = Arc::new(AtomicUsize::new(0));

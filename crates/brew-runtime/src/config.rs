@@ -148,19 +148,19 @@ fn ratio_to_bytes(limit_bytes: usize, ratio: f64) -> usize {
 /// Consumers read their typed extension directly from the published snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
-    pub worker: WorkerPoolOptions,
+    pub worker: WorkerPoolConfig,
     pub memory: MemoryManagerConfig,
-    pub buffer: BufferOptions,
-    pub io: IoOptions,
+    pub buffer: BufferManagerConfig,
+    pub io: IoManagerConfig,
 }
 
 impl RuntimeConfig {
     /// Register all namespaces atomically, preserving unrelated extensions.
     pub fn register(self, options: &mut ConfigOptions) -> Result<(), BrewError> {
-        if options.extension::<WorkerPoolOptions>().is_some()
+        if options.extension::<WorkerPoolConfig>().is_some()
             || options.extension::<MemoryManagerConfig>().is_some()
-            || options.extension::<BufferOptions>().is_some()
-            || options.extension::<IoOptions>().is_some()
+            || options.extension::<BufferManagerConfig>().is_some()
+            || options.extension::<IoManagerConfig>().is_some()
         {
             return Err(BrewError::already_exists(
                 "runtime namespace already registered",
@@ -178,9 +178,9 @@ impl RuntimeConfig {
 
 config_namespace! {
     /// Typed settings under runtime.worker.
-    pub struct WorkerPoolOptions,
+    pub struct WorkerPoolConfig,
     prefix = "runtime.worker",
-    validate = WorkerPoolOptions::validate_inner
+    validate = WorkerPoolConfig::validate_inner
     {
         /// Number of dedicated synchronous OS compute threads in `WorkerPool`.
         pub threads: usize,
@@ -266,9 +266,9 @@ config_namespace! {
 
 config_namespace! {
     /// Typed settings under runtime.buffer.
-    pub struct BufferOptions,
+    pub struct BufferManagerConfig,
     prefix = "runtime.buffer",
-    validate = BufferOptions::validate_inner
+    validate = BufferManagerConfig::validate_inner
     {
         /// Total byte capacity of the shared S3-FIFO `BufferManager` block cache (default 1 GiB).
         pub capacity_bytes: ByteSize,
@@ -298,9 +298,9 @@ config_namespace! {
 
 config_namespace! {
     /// Typed settings under runtime.io.
-    pub struct IoOptions,
+    pub struct IoManagerConfig,
     prefix = "runtime.io",
-    validate = IoOptions::validate_inner
+    validate = IoManagerConfig::validate_inner
     {
         /// Whether to enable `O_DIRECT` on supported Linux local filesystems (auto-degrades on tmpfs/EINVAL).
         pub direct_enabled: bool,
@@ -364,7 +364,7 @@ config_namespace! {
     }
 }
 
-impl WorkerPoolOptions {
+impl WorkerPoolConfig {
     fn validate_inner(&self) -> Result<(), BrewError> {
         if self.threads == 0 {
             return Err(BrewError::invalid_input(
@@ -508,47 +508,6 @@ impl MemoryManagerConfig {
     }
 }
 
-impl BufferOptions {
-    fn validate_inner(&self) -> Result<(), BrewError> {
-        self.buffer_manager_config().map(|_| ())
-    }
-
-    /// Resolve numeric units and validate the complete namespace.
-    pub fn buffer_manager_config(&self) -> Result<BufferManagerConfig, BrewError> {
-        let cfg = BufferManagerConfig {
-            capacity_bytes: self.capacity_bytes.as_usize()?,
-            shards: self.shards,
-            s3fifo_small_ratio: self.s3fifo_small_ratio.get(),
-            max_query_pin_bytes: self.max_query_pin_bytes.as_usize()?,
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
-
-impl IoOptions {
-    fn validate_inner(&self) -> Result<(), BrewError> {
-        self.io_manager_config().map(|_| ())
-    }
-
-    /// Resolve numeric units and validate the complete namespace.
-    pub fn io_manager_config(&self) -> Result<IoManagerConfig, BrewError> {
-        let cfg = IoManagerConfig {
-            direct_io_enabled: self.direct_enabled,
-            io_uring_enabled: self.uring_enabled,
-            align_bytes: self.align_bytes,
-            buffer_pool_bytes: self.buffer_pool_bytes.as_usize()?,
-            max_concurrency: self.max_concurrency,
-            reserved_commit_ratio: self.reserved_commit_ratio.get(),
-            readahead_window_bytes: self.readahead_window_bytes.as_usize()?,
-            posix_pool_threads: self.posix_pool_threads,
-            io_uring_entries: self.uring_entries,
-            admission_timeout: Duration::from_millis(self.admission_timeout_ms),
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
 /// Computes `max(1, floor(worker_threads * ratio))` clamped to `[1, worker_threads]`.
 #[inline]
 pub(crate) fn compute_background_quota(worker_threads: usize, ratio: f64) -> usize {
@@ -556,34 +515,10 @@ pub(crate) fn compute_background_quota(worker_threads: usize, ratio: f64) -> usi
     raw.clamp(1, worker_threads.max(1))
 }
 
-/// Configuration for [`crate::BufferManager`], aligned with `docs/zh/design/runtime.md` §5 & §7.1.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BufferManagerConfig {
-    /// Total byte capacity across all shards.
-    pub capacity_bytes: usize,
-    /// Number of independent concurrency shards (power of 2 in `64..=256`).
-    pub shards: usize,
-    /// S3-FIFO `Small Queue` fraction of each shard's capacity (`(0.0, 0.5]`, default `0.10`).
-    pub s3fifo_small_ratio: f64,
-    /// Default maximum deduplicated pinned bytes per active `QueryId`.
-    pub max_query_pin_bytes: usize,
-}
-
-impl Default for BufferManagerConfig {
-    fn default() -> Self {
-        Self {
-            capacity_bytes: DEFAULT_BUFFER_CAPACITY_BYTES as usize,
-            shards: default_buffer_shards(),
-            s3fifo_small_ratio: DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
-            max_query_pin_bytes: DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES as usize,
-        }
-    }
-}
-
 impl BufferManagerConfig {
     /// Validates capacity, power-of-2 shard count (`64..=256`), S3-FIFO ratio, and query pin cap.
-    pub fn validate(&self) -> Result<(), BrewError> {
-        if self.capacity_bytes == 0 {
+    fn validate_inner(&self) -> Result<(), BrewError> {
+        if self.capacity_bytes.as_usize()? == 0 {
             return Err(BrewError::invalid_input(
                 "runtime.buffer.capacity_bytes must be > 0",
             ));
@@ -596,16 +531,16 @@ impl BufferManagerConfig {
                 self.shards
             )));
         }
-        if !self.s3fifo_small_ratio.is_finite()
-            || self.s3fifo_small_ratio <= 0.0
-            || self.s3fifo_small_ratio > MAX_BUFFER_S3FIFO_SMALL_RATIO
+        if !self.s3fifo_small_ratio.get().is_finite()
+            || self.s3fifo_small_ratio.get() <= 0.0
+            || self.s3fifo_small_ratio.get() > MAX_BUFFER_S3FIFO_SMALL_RATIO
         {
             return Err(BrewError::invalid_input(format!(
                 "runtime.buffer.s3fifo_small_ratio must be finite and in (0.0, {MAX_BUFFER_S3FIFO_SMALL_RATIO}], got {}",
-                self.s3fifo_small_ratio
+                self.s3fifo_small_ratio.get()
             )));
         }
-        if self.max_query_pin_bytes == 0 {
+        if self.max_query_pin_bytes.as_usize()? == 0 {
             return Err(BrewError::invalid_input(
                 "runtime.buffer.max_query_pin_bytes must be > 0",
             ));
@@ -614,51 +549,9 @@ impl BufferManagerConfig {
     }
 }
 
-/// Configuration for [`crate::IoManager`], aligned with `docs/zh/design/runtime.md` §6 & §7.1.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IoManagerConfig {
-    /// Whether `O_DIRECT` is enabled by default when opening local files.
-    pub direct_io_enabled: bool,
-    /// Whether Linux `IoUringBackend` is preferred over `PosixPoolBackend`.
-    pub io_uring_enabled: bool,
-    /// Minimum byte alignment for aligned page buffers (`>= 4096`, power of 2).
-    pub align_bytes: usize,
-    /// Byte ceiling for the aligned I/O page buffer pool.
-    pub buffer_pool_bytes: usize,
-    /// Total concurrent in-flight I/O slot count (`>= 4`).
-    pub max_concurrency: usize,
-    /// Fraction of I/O slots reserved for high-priority commit/flush/recovery (`(0.0, 0.5]`, min 2 slots).
-    pub reserved_commit_ratio: f64,
-    /// Initial asynchronous readahead window in bytes (0 disables readahead).
-    pub readahead_window_bytes: usize,
-    /// Thread count for the `PosixPoolBackend` fallback I/O worker pool (`>= 1`).
-    pub posix_pool_threads: usize,
-    /// Linux `io_uring` submission queue entry depth (power of 2 in `16..=4096`).
-    pub io_uring_entries: u32,
-    /// Bounded wait timeout for dual-resource I/O admission.
-    pub admission_timeout: Duration,
-}
-
-impl Default for IoManagerConfig {
-    fn default() -> Self {
-        Self {
-            direct_io_enabled: DEFAULT_IO_DIRECT_ENABLED,
-            io_uring_enabled: DEFAULT_IO_URING_ENABLED,
-            align_bytes: DEFAULT_IO_ALIGN_BYTES,
-            buffer_pool_bytes: DEFAULT_IO_BUFFER_POOL_BYTES as usize,
-            max_concurrency: DEFAULT_IO_MAX_CONCURRENCY,
-            reserved_commit_ratio: DEFAULT_IO_RESERVED_COMMIT_RATIO,
-            readahead_window_bytes: DEFAULT_IO_READAHEAD_WINDOW_BYTES as usize,
-            posix_pool_threads: DEFAULT_IO_POSIX_POOL_THREADS,
-            io_uring_entries: DEFAULT_IO_URING_ENTRIES,
-            admission_timeout: Duration::from_millis(DEFAULT_IO_ADMISSION_TIMEOUT_MS),
-        }
-    }
-}
-
 impl IoManagerConfig {
     /// Validates alignment, buffer pool cap, concurrency slots, reserved ratio, and timeout.
-    pub fn validate(&self) -> Result<(), BrewError> {
+    fn validate_inner(&self) -> Result<(), BrewError> {
         if !self.align_bytes.is_power_of_two()
             || !(MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&self.align_bytes)
         {
@@ -667,10 +560,12 @@ impl IoManagerConfig {
                 self.align_bytes
             )));
         }
-        if self.buffer_pool_bytes < self.align_bytes {
+        self.readahead_window_bytes.as_usize()?;
+        if self.buffer_pool_bytes.as_usize()? < self.align_bytes {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.buffer_pool_bytes ({}) must be >= runtime.io.align_bytes ({})",
-                self.buffer_pool_bytes, self.align_bytes
+                self.buffer_pool_bytes.as_usize()?,
+                self.align_bytes
             )));
         }
         if self.max_concurrency < MIN_IO_MAX_CONCURRENCY {
@@ -679,13 +574,13 @@ impl IoManagerConfig {
                 self.max_concurrency
             )));
         }
-        if !self.reserved_commit_ratio.is_finite()
-            || self.reserved_commit_ratio <= 0.0
-            || self.reserved_commit_ratio > MAX_IO_RESERVED_COMMIT_RATIO
+        if !self.reserved_commit_ratio.get().is_finite()
+            || self.reserved_commit_ratio.get() <= 0.0
+            || self.reserved_commit_ratio.get() > MAX_IO_RESERVED_COMMIT_RATIO
         {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.reserved_commit_ratio must be finite and in (0.0, {MAX_IO_RESERVED_COMMIT_RATIO}], got {}",
-                self.reserved_commit_ratio
+                self.reserved_commit_ratio.get()
             )));
         }
         if self.posix_pool_threads == 0 {
@@ -693,16 +588,15 @@ impl IoManagerConfig {
                 "runtime.io.posix_pool_threads must be >= 1, got 0",
             ));
         }
-        if !self.io_uring_entries.is_power_of_two() || !(16..=4096).contains(&self.io_uring_entries)
-        {
+        if !self.uring_entries.is_power_of_two() || !(16..=4096).contains(&self.uring_entries) {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.uring_entries must be a power of 2 in 16..=4096, got {}",
-                self.io_uring_entries
+                self.uring_entries
             )));
         }
-        if self.admission_timeout.is_zero()
+        if self.admission_timeout_ms == 0
             || std::time::Instant::now()
-                .checked_add(self.admission_timeout)
+                .checked_add(Duration::from_millis(self.admission_timeout_ms))
                 .is_none()
         {
             return Err(BrewError::invalid_input(
@@ -716,7 +610,8 @@ impl IoManagerConfig {
     /// `max(2, ceil(max_concurrency * reserved_commit_ratio))`, leaving at least 1 general slot.
     #[inline]
     pub fn reserved_commit_slots(&self) -> usize {
-        let raw = ((self.max_concurrency as f64) * self.reserved_commit_ratio).ceil() as usize;
+        let raw =
+            ((self.max_concurrency as f64) * self.reserved_commit_ratio.get()).ceil() as usize;
         raw.max(MIN_IO_RESERVED_COMMIT_SLOTS)
             .min(self.max_concurrency.saturating_sub(1).max(1))
     }

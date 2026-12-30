@@ -29,6 +29,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
+use brew_common::ConfigExtension;
 use brew_common::{BrewError, DatabaseId, QueryId};
 
 use crate::config::BufferManagerConfig;
@@ -961,21 +962,21 @@ impl BufferManager {
         cfg.validate()?;
 
         let buffer_tracker = memory_manager.pool_tracker(MemoryPool::BufferManager);
-        let shard_cap = (cfg.capacity_bytes / cfg.shards).max(1);
+        let shard_cap = (cfg.capacity_bytes.as_usize()? / cfg.shards).max(1);
         let mut shards = Vec::with_capacity(cfg.shards);
         for _ in 0..cfg.shards {
             shards.push(RwLock::new(BufferShard::new(
                 shard_cap,
-                cfg.s3fifo_small_ratio,
+                cfg.s3fifo_small_ratio.get(),
             )));
         }
 
         let inner = Arc::new(BufferManagerInner {
-            capacity_bytes: cfg.capacity_bytes,
+            capacity_bytes: cfg.capacity_bytes.as_usize()?,
             shard_mask: cfg.shards - 1,
             shards,
             buffer_tracker,
-            query_pins: QueryPinTracker::new(cfg.max_query_pin_bytes),
+            query_pins: QueryPinTracker::new(cfg.max_query_pin_bytes.as_usize()?),
             reclaim_cursor: AtomicUsize::new(0),
             resident_bytes: AtomicUsize::new(0),
             resident_blocks: AtomicUsize::new(0),
@@ -1396,7 +1397,7 @@ fn hash_block_id(id: BlockId) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BufferOptions, MemoryManagerConfig, RuntimeConfig};
+    use crate::{BufferManagerConfig, MemoryManagerConfig, RuntimeConfig};
     use brew_common::ConfigOptions;
 
     #[test]
@@ -1414,11 +1415,7 @@ mod tests {
                     .set("runtime.buffer.s3fifo_small_ratio", "0.25")
                     .unwrap();
             }
-            let cfg = options
-                .extension::<BufferOptions>()
-                .unwrap()
-                .buffer_manager_config()
-                .unwrap();
+            let cfg = options.extension::<BufferManagerConfig>().unwrap().clone();
             let manager = BufferManager::new(cfg, &memory).unwrap();
             for shard in &manager.handle.inner.shards {
                 assert_eq!(shard.read().unwrap().small_capacity_bytes, target);

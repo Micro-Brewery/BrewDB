@@ -6,9 +6,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
-use brew_common::{DatabaseId, ErrorKind};
+use brew_common::{ByteSize, DatabaseId, ErrorKind, Ratio};
 use brew_runtime::{
     CachePolicy, FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager,
     IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, OpenPurpose, PosixPoolBackend,
@@ -252,7 +251,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
 
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(128 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(128 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -284,7 +283,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     // 1. Explicit PosixPoolBackend validation.
     let posix_io = IoManager::with_backend(
         IoManagerConfig {
-            io_uring_enabled: false,
+            uring_enabled: false,
             ..IoManagerConfig::default()
         },
         &mm,
@@ -306,8 +305,8 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     {
         let uring_io = IoManager::new(
             IoManagerConfig {
-                io_uring_enabled: true,
-                direct_io_enabled: true,
+                uring_enabled: true,
+                direct_enabled: true,
                 ..IoManagerConfig::default()
             },
             &mm,
@@ -373,7 +372,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
 fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
             ..MemoryManagerConfig::default()
         },
         usize::MAX,
@@ -485,9 +484,9 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     const KIB: usize = 1024;
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            limit_bytes: brew_common::ByteSize::from_bytes((512 * KIB) as u64),
-            thread_slab_bytes: brew_common::ByteSize::from_bytes((16 * KIB) as u64),
-            default_query_limit_bytes: brew_common::ByteSize::from_bytes((256 * KIB) as u64),
+            limit_bytes: ByteSize::from_bytes((512 * KIB) as u64),
+            thread_slab_bytes: ByteSize::from_bytes((16 * KIB) as u64),
+            default_query_limit_bytes: ByteSize::from_bytes((256 * KIB) as u64),
             reclaim_timeout_ms: 100,
             ..Default::default()
         },
@@ -497,10 +496,10 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
 
     let io_cfg = IoManagerConfig {
         max_concurrency: 10,
-        reserved_commit_ratio: 0.20, // 2 reserved commit slots, 8 general slots
-        buffer_pool_bytes: 64 * KIB,
-        readahead_window_bytes: 256 * KIB,
-        admission_timeout: Duration::from_millis(100),
+        reserved_commit_ratio: Ratio::new(0.20).unwrap(), // 2 reserved commit slots, 8 general slots
+        buffer_pool_bytes: ByteSize::from_bytes((64 * KIB) as u64),
+        readahead_window_bytes: ByteSize::from_bytes((256 * KIB) as u64),
+        admission_timeout_ms: 100,
         ..IoManagerConfig::default()
     };
     assert_eq!(io_cfg.general_slots(), 8);
@@ -596,7 +595,7 @@ fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
     use brew_runtime::{AlignedBufferPool, AllocationPriority::Normal, MemoryPool};
     let mm = MemoryManager::new(
         MemoryManagerConfig {
-            thread_slab_bytes: brew_common::ByteSize::from_bytes(1),
+            thread_slab_bytes: ByteSize::from_bytes(1),
             ..Default::default()
         },
         usize::MAX,

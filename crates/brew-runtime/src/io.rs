@@ -26,6 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use brew_common::ConfigExtension;
 use brew_common::{BrewError, ErrorKind};
 
 use crate::allocation::{Allocation, Allocator};
@@ -1871,8 +1872,8 @@ impl IoManager {
         ) = {
             #[cfg(target_os = "linux")]
             {
-                if cfg.io_uring_enabled {
-                    match IoUringBackend::new(cfg.io_uring_entries) {
+                if cfg.uring_enabled {
+                    match IoUringBackend::new(cfg.uring_entries) {
                         Ok(uring) => (Arc::new(uring), true, None),
                         Err(err) => {
                             let posix = PosixPoolBackend::new(cfg.posix_pool_threads)?;
@@ -1891,7 +1892,7 @@ impl IoManager {
             #[cfg(not(target_os = "linux"))]
             {
                 let posix = PosixPoolBackend::new(cfg.posix_pool_threads)?;
-                let reason = if cfg.io_uring_enabled {
+                let reason = if cfg.uring_enabled {
                     Some("io_uring unavailable on non-Linux platform".to_owned())
                 } else {
                     None
@@ -1927,8 +1928,11 @@ impl IoManager {
         io_uring_active: bool,
         io_uring_fallback_reason: Option<String>,
     ) -> Result<Self, BrewError> {
-        let buffer_pool =
-            AlignedBufferPool::new(cfg.align_bytes, cfg.buffer_pool_bytes, memory_manager)?;
+        let buffer_pool = AlignedBufferPool::new(
+            cfg.align_bytes,
+            cfg.buffer_pool_bytes.as_usize()?,
+            memory_manager,
+        )?;
         let reserved_commit_slots = cfg.reserved_commit_slots();
         let general_slots = cfg.general_slots();
 
@@ -1940,9 +1944,9 @@ impl IoManager {
                 active_reserved: 0,
             }),
             cvar: Condvar::new(),
-            initial_readahead_bytes: cfg.readahead_window_bytes,
+            initial_readahead_bytes: cfg.readahead_window_bytes.as_usize()?,
             align_bytes: cfg.align_bytes,
-            readahead_window_bytes: AtomicUsize::new(cfg.readahead_window_bytes),
+            readahead_window_bytes: AtomicUsize::new(cfg.readahead_window_bytes.as_usize()?),
             readahead_shrink_total: AtomicU64::new(0),
             backpressure_wait_total: AtomicU64::new(0),
         });
@@ -1952,7 +1956,7 @@ impl IoManager {
             io_uring_active,
             io_uring_fallback_reason,
             align_bytes: cfg.align_bytes,
-            admission_timeout: cfg.admission_timeout,
+            admission_timeout: Duration::from_millis(cfg.admission_timeout_ms),
             admission,
             buffer_pool,
             next_token: AtomicU64::new(1),

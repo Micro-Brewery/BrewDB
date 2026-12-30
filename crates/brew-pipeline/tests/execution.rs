@@ -8,13 +8,13 @@ use brew_common::{
     QueryId,
 };
 use brew_pipeline::*;
-use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolOptions};
+use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
 use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn pool(worker_threads: usize) -> WorkerPool {
-    WorkerPool::new(WorkerPoolOptions {
+    WorkerPool::new(WorkerPoolConfig {
         threads: worker_threads,
         ..Default::default()
     })
