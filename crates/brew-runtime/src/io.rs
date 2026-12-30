@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use brew_common::ConfigExtension;
 use brew_common::{BrewError, ErrorKind};
 
-use crate::allocation::{Allocation, Allocator};
+use crate::allocator::{Allocation, Allocator};
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;

@@ -1,8 +1,18 @@
 //! Explicit managed memory. Only reservations admit work. Trackers observe
 //! successful backing allocations and ownership changes on the same tree.
+//! The `keg` feature binds all three storage operations to KegAllocator
+//! at compile time. Otherwise they use the host's global allocator.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc, realloc};
-use std::cell::{Cell, RefCell};
+#[cfg(feature = "keg")]
+mod keg;
+#[cfg(feature = "keg")]
+pub use keg::KegAllocator;
+
+#[cfg(feature = "keg")]
+use std::alloc::GlobalAlloc;
+use std::alloc::Layout;
+#[cfg(test)]
+use std::cell::Cell;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
@@ -90,7 +100,7 @@ impl Allocator {
 
 #[cfg(test)]
 thread_local! {
-    static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
 }
 
 fn allocate_zeroed(layout: Layout) -> *mut u8 {
@@ -99,10 +109,15 @@ fn allocate_zeroed(layout: Layout) -> *mut u8 {
         return std::ptr::null_mut();
     }
     // SAFETY: Layout guarantees valid alignment and the caller rejects size zero.
-    unsafe { alloc_zeroed(layout) }
+    unsafe {
+        #[cfg(feature = "keg")]
+        return KegAllocator.alloc_zeroed(layout);
+        #[cfg(not(feature = "keg"))]
+        std::alloc::alloc_zeroed(layout)
+    }
 }
 
-fn checked_layout(bytes: usize, align: usize) -> Result<Layout, BrewError> {
+pub(crate) fn checked_layout(bytes: usize, align: usize) -> Result<Layout, BrewError> {
     if bytes == 0 {
         return Err(BrewError::invalid_input("allocation size must be positive"));
     }
@@ -118,7 +133,7 @@ pub struct Allocation {
     reservation: MemoryReservation,
 }
 
-// SAFETY: The global allocator supports cross-thread deallocation. This value
+// SAFETY: Both backends support cross-thread deallocation. This value
 // uniquely owns the allocation and its reservation, both independent of TLS.
 unsafe impl Send for Allocation {}
 // SAFETY: Shared references expose only initialized immutable bytes.
@@ -139,6 +154,12 @@ impl Allocation {
         self.reservation.priority()
     }
 
+    // Arena may have live disjoint loans. Forming a whole-block slice here
+    // would alias those loans, so expose only the stable raw pointer.
+    pub(crate) fn as_non_null(&self) -> NonNull<u8> {
+        self.ptr
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: The original zeroed allocation remains live while borrowed.
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.capacity()) }
@@ -150,8 +171,8 @@ impl Allocation {
     }
 
     /// Resize at the original alignment. Charge growth before calling the
-    /// host, and release shrinkage only on success. The host can briefly use
-    /// more RSS while moving storage. A null result preserves the old block.
+    /// original backend and release shrinkage only on success. Moving storage
+    /// may briefly raise RSS. A null result preserves the old block.
     pub fn resize(&mut self, bytes: usize) -> Result<(), BrewError> {
         let old = self.capacity();
         if bytes == old {
@@ -188,7 +209,12 @@ impl Allocation {
         }
         // SAFETY: the unique block still has its original layout. The new
         // size is nonzero and validated with exactly the same alignment.
-        unsafe { realloc(self.ptr.as_ptr(), self.layout, layout.size()) }
+        unsafe {
+            #[cfg(feature = "keg")]
+            return KegAllocator.realloc(self.ptr.as_ptr(), self.layout, layout.size());
+            #[cfg(not(feature = "keg"))]
+            std::alloc::realloc(self.ptr.as_ptr(), self.layout, layout.size())
+        }
     }
 
     /// Move the charge without reallocating or touching common ancestors.
@@ -200,88 +226,14 @@ impl Allocation {
 impl Drop for Allocation {
     fn drop(&mut self) {
         // SAFETY: This is the unique owner, using the original allocation layout.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        unsafe {
+            #[cfg(feature = "keg")]
+            KegAllocator.dealloc(self.ptr.as_ptr(), self.layout);
+            #[cfg(not(feature = "keg"))]
+            std::alloc::dealloc(self.ptr.as_ptr(), self.layout);
+        }
         self.tracker().record_free(self.capacity());
         // Drop glue releases the reservation last.
-    }
-}
-
-/// A movable bump arena for short-lived byte slices. Only backing blocks
-/// are accounted. Multiple disjoint slices may be live at once.
-///
-/// ```compile_fail
-/// fn invalid(arena: &mut brew_runtime::Arena) {
-///     let slice = arena.allocate(8, 8).unwrap();
-///     arena.reset();
-///     slice[0] = 1;
-/// }
-/// ```
-#[derive(Debug)]
-pub struct Arena {
-    allocator: Allocator,
-    block_size: usize,
-    blocks: RefCell<Vec<Allocation>>,
-    offset: Cell<usize>,
-}
-
-impl Arena {
-    pub fn new(allocator: Allocator, block_size: usize) -> Result<Self, BrewError> {
-        checked_layout(block_size, 1)?;
-        Ok(Self {
-            allocator,
-            block_size,
-            blocks: RefCell::default(),
-            offset: Cell::new(0),
-        })
-    }
-
-    /// Return fresh disjoint space. Bytes reused after reset have unspecified contents.
-    #[allow(clippy::mut_from_ref)] // Monotonic cursor, exclusive reset, !Sync.
-    pub fn allocate(&self, bytes: usize, align: usize) -> Result<&mut [u8], BrewError> {
-        checked_layout(bytes, align)?;
-        let mut blocks = self.blocks.borrow_mut();
-        let available = blocks.last().and_then(|block| {
-            let cursor = self.offset.get();
-            let padding = block.ptr.as_ptr().wrapping_add(cursor).align_offset(align);
-            let start = cursor.checked_add(padding)?;
-            (bytes <= block.capacity().checked_sub(start)?).then_some((block.ptr, start))
-        });
-        let (ptr, offset) = match available {
-            Some(range) => range,
-            None => {
-                blocks.try_reserve(1).map_err(|_| {
-                    BrewError::memory_limit_exceeded("arena metadata allocation failed")
-                })?;
-                let block = self
-                    .allocator
-                    .allocate(checked_layout(bytes.max(self.block_size), align)?)?;
-                let ptr = block.ptr;
-                blocks.push(block);
-                (ptr, 0)
-            }
-        };
-        self.offset.set(offset + bytes);
-        // SAFETY: The range fits in a live aligned block. Moving Allocation
-        // handles never moves their bytes. No slice of an entire block is
-        // formed here. Cursor advances before returning, and reset, clear
-        // and drop all require exclusive access once every loan ends.
-        Ok(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr().add(offset), bytes) })
-    }
-
-    /// Retain at most one ordinary first block for reuse.
-    pub fn reset(&mut self) {
-        let blocks = self.blocks.get_mut();
-        let keep = blocks
-            .first()
-            .is_some_and(|b| b.capacity() == self.block_size);
-        blocks.truncate(usize::from(keep));
-        self.offset.set(0);
-    }
-
-    /// Release all backing blocks.
-    pub fn clear(&mut self) {
-        self.blocks.get_mut().clear();
-        self.offset.set(0);
     }
 }
 
@@ -291,7 +243,7 @@ mod tests {
     use crate::{AlignedBufferPool, MemoryManager, MemoryManagerConfig, MemoryPool};
 
     #[test]
-    fn null_from_host_rolls_back_after_admission() {
+    fn null_from_backend_rolls_back_after_admission() {
         let mm = MemoryManager::new(
             MemoryManagerConfig {
                 thread_slab_bytes: brew_common::ByteSize::from_bytes(1),
@@ -322,24 +274,16 @@ mod tests {
             assert_eq!(mm.root_tracker().reserved_bytes(), 16);
             assert_eq!(mm.root_tracker().allocation_stats(), before);
         }
-        let arena = Arena::new(allocator, 64).unwrap();
-        let first = arena.allocate(60, 4).unwrap();
-        first[0] = 1;
-        FAIL_NEXT.set(true);
-        assert!(arena.allocate(16, 8).is_err());
-        arena.allocate(4, 4).unwrap()[0] = 2;
-        assert_eq!(first[0], 1);
-        assert_eq!(mm.root_tracker().reserved_bytes(), 80);
         let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
         FAIL_NEXT.set(true);
         assert!(
             pool.try_acquire(1, 4096, AllocationPriority::Normal)
                 .is_err()
         );
-        assert_eq!(mm.root_tracker().reserved_bytes(), 80);
-        drop((arena, bytes));
+        assert_eq!(mm.root_tracker().reserved_bytes(), 16);
+        drop(bytes);
         assert_eq!(mm.root_tracker().reserved_bytes(), 0);
-        assert_eq!(mm.root_tracker().allocation_stats().allocated_bytes, 80);
-        assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 80);
+        assert_eq!(mm.root_tracker().allocation_stats().allocated_bytes, 16);
+        assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 16);
     }
 }

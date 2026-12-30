@@ -1,7 +1,7 @@
 //! Single-node shared runtime foundation (Layer 0).
 //!
 //! `brew-runtime` depends exclusively on `brew-common` plus minimal low-level OS
-//! primitives (Unix `libc` and Linux `io-uring`), and remains strictly
+//! primitives (Unix `libc` and Linux `io-uring`) and optional mimalloc 2. It remains strictly
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` through `PR-0.3d`)
@@ -16,7 +16,7 @@
 //!   [`MemoryReservation::transfer_to`], 4-stage [`MemoryPressure`] watermarks
 //!   (`75% / 85% / 92%`) protecting `8% ReservedHeadroom`, ordered [`SoftReclaimHook`],
 //!   and [`SpillHandle`] reclamation coordination.
-//! - [`allocation`]: [`Allocator`] and [`Arena`] bind backing blocks to a single [`MemoryTracker`]
+//! - [`allocator`] and [`arena`]: [`Allocator`] and [`Arena`] bind backing blocks to a single [`MemoryTracker`]
 //!   through [`MemoryReservation`]. The host selects the global allocator.
 //! - [`buffer`]: 64–256 sharded S3-FIFO [`BufferManager`] (`Small 10%` / `Main 90%` / `Ghost`),
 //!   [`BlockId`], read-only zero-`brew-vector`-dependency [`CachedBlockPin`], per-`QueryId`
@@ -29,7 +29,8 @@
 //!   high-priority commit/flush slots, dynamic readahead shrinking, unaligned `O_DIRECT` read
 //!   expansion & tail truncation, Linux [`IoUringBackend`], and cross-platform [`PosixPoolBackend`].
 
-pub mod allocation;
+pub mod allocator;
+pub mod arena;
 pub mod buffer;
 pub mod config;
 mod constants;
@@ -39,7 +40,10 @@ pub mod io;
 pub mod memory;
 pub mod worker_pool;
 
-pub use allocation::{Allocation, Allocator, Arena};
+#[cfg(feature = "keg")]
+pub use allocator::KegAllocator;
+pub use allocator::{Allocation, Allocator};
+pub use arena::Arena;
 pub use buffer::{BlockId, BufferManager, BufferMetricsSnapshot, CachedBlockPin};
 pub use config::{
     BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,

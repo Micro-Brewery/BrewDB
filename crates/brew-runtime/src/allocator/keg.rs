@@ -1,4 +1,4 @@
-//! Process heap for the standalone server, adapted from brew-cli at 63db6a1a.
+//! Shared Keg heap, adapted from brew-cli at 63db6a1a.
 //! Dispatch is determined by layout alone so any thread can grow or free a block.
 //! The mapping cache never calls Rust allocation while it holds its lock.
 
@@ -353,20 +353,17 @@ mod system {
     }
 }
 
-/// mimalloc, with the alignment decided at the call rather than inside the library.
+/// The same physical heap can serve managed allocations and a binary's
+/// global allocator. All instances share one bounded mapping cache.
+/// Constructing this value never changes the host's global allocator.
 #[derive(Debug)]
-pub(crate) struct MiMalloc;
+pub struct KegAllocator;
 
-// SAFETY: every method below hands its arguments to mimalloc and returns what mimalloc returns, so
-// the blocks are mimalloc's blocks and they are freed by the one call that takes one back. What
-// this implementation adds is the choice of entry point, and [`given`] is the whole of it: a size
-// and alignment it accepts are ones mimalloc itself would have served from the plain allocator
-// after reaching the same conclusion, so the pointer satisfies the layout it was asked for. The
-// exception is a block [`mapped`] accepts, which is a mapping of its own: page aligned, so aligned
-// for any alignment up to a page, which is all `mapped` accepts, and zeroed by the kernel. Whether
-// a block is one is decided from its layout alone, so it is freed and grown by the calls that
-// match the one that made it.
-unsafe impl GlobalAlloc for MiMalloc {
+// SAFETY: layout determines the backend on every thread. Ordinary blocks
+// follow mimalloc's natural alignment rules or use its aligned API. Mappings
+// satisfy every supported alignment, and only disjoint free ranges enter
+// the cache. Each zeroed request clears dirty pages before returning them.
+unsafe impl GlobalAlloc for KegAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if mapped(layout.size(), layout.align()) {
             return mapping(layout.size()).0;
@@ -453,7 +450,7 @@ mod tests {
     use std::alloc::{GlobalAlloc, Layout};
 
     use super::{
-        GIVEN, KEPT_BLOCKS, KEPT_BYTES, Kept, MAPPED_FROM, MAPS, MiMalloc, PAGE, ROUNDED_FROM,
+        GIVEN, KEPT_BLOCKS, KEPT_BYTES, KegAllocator, Kept, MAPPED_FROM, MAPS, PAGE, ROUNDED_FROM,
         ROUNDED_UPTO, binned, given, mapped,
     };
 
@@ -627,7 +624,7 @@ mod tests {
     /// as zeros even though the block before it wrote to every byte.
     #[test]
     fn a_kept_mapping_comes_back_cleared() {
-        let heap = MiMalloc;
+        let heap = KegAllocator;
         for size in [
             MAPPED_FROM * 4,
             MAPPED_FROM * 2 + 5,
@@ -654,7 +651,7 @@ mod tests {
     /// the bound to mimalloc and grows across it again, and a zeroed one reads as zeros.
     #[test]
     fn a_block_keeps_its_bytes_across_the_bound() {
-        let heap = MiMalloc;
+        let heap = KegAllocator;
         let fill = |block: *mut u8, size: usize| {
             for at in (0..size).step_by(4093) {
                 // SAFETY: `at` is inside the block of `size` bytes.
@@ -704,31 +701,22 @@ mod tests {
     }
 
     #[test]
-    fn cross_thread_free_and_overaligned_growth() {
-        for size in [1731, MAPPED_FROM + 313] {
-            let bytes = vec![0x55_u8; size];
-            std::thread::spawn(move || {
-                assert!(bytes.iter().all(|&b| b == 0x55));
-                drop(bytes);
-            })
-            .join()
-            .unwrap();
-        }
+    fn overaligned_growth() {
         for align in [16, 64, PAGE, 2 * PAGE] {
             let mut layout = Layout::from_size_align(7, align).unwrap();
             // SAFETY: each successful resize replaces the sole live block and layout.
             unsafe {
-                let mut block = MiMalloc.alloc_zeroed(layout);
+                let mut block = KegAllocator.alloc_zeroed(layout);
                 assert!(!block.is_null());
                 block.write_bytes(0x42, 7);
                 for size in [1307, MAPPED_FROM + 1, MAPPED_FROM * 3, 7] {
-                    block = MiMalloc.realloc(block, layout, size);
+                    block = KegAllocator.realloc(block, layout, size);
                     assert!(!block.is_null());
                     assert_eq!(block as usize % align, 0);
                     assert_eq!(std::slice::from_raw_parts(block, 7), &[0x42; 7]);
                     layout = Layout::from_size_align(size, align).unwrap();
                 }
-                MiMalloc.dealloc(block, layout);
+                KegAllocator.dealloc(block, layout);
             }
         }
     }
@@ -745,16 +733,16 @@ mod tests {
             let layout = Layout::from_size_align(old, PAGE).unwrap();
             // SAFETY: failed realloc leaves the original allocation live.
             unsafe {
-                let block = MiMalloc.alloc(layout);
+                let block = KegAllocator.alloc(layout);
                 assert!(!block.is_null());
                 block.write_bytes(0x56, old);
-                assert!(MiMalloc.realloc(block, layout, size).is_null());
+                assert!(KegAllocator.realloc(block, layout, size).is_null());
                 assert!(
                     std::slice::from_raw_parts(block, old)
                         .iter()
                         .all(|&b| b == 0x56)
                 );
-                MiMalloc.dealloc(block, layout);
+                KegAllocator.dealloc(block, layout);
             }
         }
     }

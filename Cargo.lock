@@ -154,6 +154,7 @@ dependencies = [
  "brew-common",
  "io-uring",
  "libc",
+ "libmimalloc-sys",
 ]
 
 [[package]]
@@ -202,9 +203,8 @@ dependencies = [
 name = "brewdb"
 version = "0.1.0"
 dependencies = [
+ "brew-runtime",
  "brew-server",
- "libc",
- "libmimalloc-sys",
 ]
 
 [[package]]

@@ -768,34 +768,6 @@ fn transfers_skip_every_common_ancestor_and_preserve_failed_owner() {
 }
 
 #[test]
-fn arena_accounts_whole_blocks_and_reuses_only_after_reset() {
-    let mm = test_manager(1024 * 1024, 1);
-    let owner = Allocator::new(mm.pool_tracker(MemoryPool::Background));
-    let mut arena = Arena::new(owner, 128).unwrap();
-    let first = arena.allocate(3, 64).unwrap();
-    first.fill(11);
-    let addr = first.as_ptr();
-    let second = arena.allocate(32, 32).unwrap();
-    second.fill(2);
-    assert_eq!(second.as_ptr() as usize, addr as usize + 32);
-    assert_eq!(mm.root_tracker().reserved_bytes(), 128);
-    assert!(arena.allocate(usize::MAX, 8).is_err());
-    assert!(arena.allocate(8, 3).is_err());
-    let large = arena.allocate(513, 4096).unwrap();
-    assert_eq!(large.as_ptr() as usize % 4096, 0);
-    assert_eq!(first, &[11; 3]);
-    assert_eq!(second, &[2; 32]);
-    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 641);
-    arena.reset();
-    assert_eq!(mm.root_tracker().reserved_bytes(), 128);
-    assert_eq!(arena.allocate(128, 64).unwrap().as_ptr(), addr);
-    assert_eq!(mm.root_tracker().allocation_stats().allocated_bytes, 641);
-    arena.clear();
-    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
-    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
-}
-
-#[test]
 fn shared_allocations_outlive_workers_without_slab_or_operator_drift() {
     let mm = test_manager(64 * 1024 * 1024, 4096);
     let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
@@ -1127,4 +1099,46 @@ fn aligned_resize_crosses_mapping_boundary_and_zeroes_reexposed_bytes() {
         }
     }
     assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+}
+
+#[test]
+fn physical_backend_survives_transfer_resize_and_remote_drop() {
+    // There is no global KegAllocator in this executable, including
+    // when the managed path is compiled with the keg feature.
+    let mm = test_manager(8 << 20, 1);
+    let owner = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let target = mm.pool_tracker(MemoryPool::Background);
+    let allocator = Allocator::new(owner).for_operator();
+    let layout = Layout::from_size_align(16385, 4096).unwrap();
+    let token = allocator.tracker().reserve(layout.size()).unwrap();
+    let mut block = allocator.allocate_reserved(layout, token).unwrap();
+    assert!(block.as_slice().iter().all(|&b| b == 0));
+    block.as_mut_slice().fill(42);
+    let ptr = block.as_slice().as_ptr();
+    let before = mm.root_tracker().snapshot();
+    target.set_limit_bytes(layout.size() - 1).unwrap();
+    assert!(block.transfer_to(&target).is_err());
+    assert!(Arc::ptr_eq(block.tracker(), allocator.tracker()));
+    target.set_limit_bytes(1 << 20).unwrap();
+    block.transfer_to(&target).unwrap();
+    assert_eq!(block.as_slice().as_ptr(), ptr);
+    assert_eq!(mm.root_tracker().snapshot(), before);
+    assert!(block.resize(2 << 20).is_err());
+    assert_eq!(block.as_slice().as_ptr(), ptr);
+    assert_eq!(mm.root_tracker().snapshot(), before);
+
+    thread::spawn(move || {
+        for size in [262145, 524288, 65536, 262144] {
+            block.resize(size).unwrap();
+            assert_eq!(block.as_slice().as_ptr() as usize % 4096, 0);
+            assert!(block.as_slice()[..layout.size()].iter().all(|&b| b == 42));
+            assert!(block.as_slice()[layout.size()..].iter().all(|&b| b == 0));
+        }
+        drop(block);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(target.reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
 }

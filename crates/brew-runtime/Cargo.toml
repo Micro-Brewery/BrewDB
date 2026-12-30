@@ -10,8 +10,12 @@ description = "Single-node shared runtime foundation: WorkerPool, MemoryManager,
 [lints]
 workspace = true
 
+[features]
+keg = ["dep:libmimalloc-sys"]
+
 [dependencies]
 brew-common.workspace = true
+libmimalloc-sys = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
