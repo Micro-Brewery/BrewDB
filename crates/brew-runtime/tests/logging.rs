@@ -52,6 +52,30 @@ fn task_migration_panic_reuse_and_direct_io_fallback() {
     let first = make_pool();
     let second = make_pool();
     first.register_metrics(&mut registry).unwrap();
+    #[cfg(feature = "keg")]
+    brew_runtime::KegAllocator::register_metrics(&mut registry).unwrap();
+    let snapshot = registry.collect().unwrap();
+    assert_eq!(
+        snapshot
+            .samples
+            .iter()
+            .filter(|s| s.descriptor.name.starts_with("log."))
+            .count(),
+        5
+    );
+    assert!(
+        snapshot
+            .samples
+            .iter()
+            .any(|s| s.descriptor.name.starts_with("worker."))
+    );
+    assert_eq!(
+        snapshot
+            .samples
+            .iter()
+            .any(|s| s.descriptor.name.starts_with("keg.")),
+        cfg!(feature = "keg")
+    );
     let context = LogContext {
         query_id: QueryId::new_v7(),
         task_id: Some(42),
