@@ -182,7 +182,7 @@ fn separate_engines_preserve_slabs_managed_capacity_and_transfer_attribution() {
         &MetricValue::Counter(64)
     );
     assert_eq!(
-        value(&after, "memory.peak_used_bytes", &engine),
-        &MetricValue::Gauge(64)
+        value(&after, "memory.peak_reserved_bytes", &engine),
+        &MetricValue::Gauge(managed.peak_reserved_bytes as i128)
     );
 }

@@ -1,4 +1,4 @@
-//! Internal scheduling policies. None of these are configuration keys.
+//! Internal runtime policies. None of these are configuration keys.
 
 pub(crate) mod worker_pool {
     /// Tasks per worker. The Chase-Lev ring masks indices with capacity - 1.
@@ -36,6 +36,14 @@ pub(crate) mod io {
 
 pub(crate) mod memory {
     use std::time::Duration;
+
+    // Long-lived ancestors see all writers. Bound per-query storage separately.
+    pub(crate) const SHARED_SHARDS: usize = 64;
+    pub(crate) const QUERY_SHARDS: usize = 16;
+    const _: () = {
+        assert!(SHARED_SHARDS.is_power_of_two());
+        assert!(QUERY_SHARDS.is_power_of_two());
+    };
 
     /// Maximum sleep between reclaim checks. Release notifications can wake
     /// waiters earlier and the remaining hard-limit timeout always wins.
