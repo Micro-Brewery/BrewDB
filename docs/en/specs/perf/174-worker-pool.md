@@ -34,3 +34,42 @@ Separately collected 1×128 user cycles fell from 2.208 billion to 1.900 billion
 1×128 still regresses clearly. The quartile ranges overlap at 1×1024 and the magnitude varies. A 1×1024 sample still recorded 121,632 overflows because one burst exceeds ring capacity. We retained bounded local storage and immediate publication. These measurements do not cover SQL performance.
 
 Local artifacts under `target/querybrew/` include `samples.tsv`, `retest/samples.tsv` and `final/samples.tsv` for the original run, repeat and updated code. The `diagnostic/` directory contains counting builds, variants, commands, raw perf data and reports.
+
+## Publishing 32 tasks on overflow
+
+At `decb670c` the owner moves the oldest 32 tasks only when all 256 slots are full. It locks the global analytical input buffer, reserves space and advances top with one CAS. Only the owner can change bottom, so a successful CAS grants the entire range exclusively. The owner moves the tasks in FIFO order, frees their slots and keeps the new task local. Unlocking publishes the batch. If a thief wins, a slot is still pinned or the logical index is exhausted, the new task goes directly to the global queue. Transfers remain inside the submission gate and do not increment task counts. After 16 consecutive local tasks the worker still polls globally, taking older work first, then resumes local LIFO. This changes the order of individual tasks within the same priority.
+
+We rotated `3e4f424c`, `d90713f6` and the batched build with three warmups and 15 fresh-process samples per version. Tables give median ns/item [Q1, Q3]. The original driver reused both existing baseline binaries. A separate pool-only driver added bursts of 1, 8 and 1024. Compare versions within each driver. Prototypes moving 32, 64 and 128 items reduced 4×128 time by 7.4%, 6.9% and 7.4% relative to per-item overflow. The smallest batch achieved comparable gains with the fewest moves under the lock.
+
+| Scenario | Crossbeam | Per item | Batched | vs per item | vs Crossbeam |
+|---|---:|---:|---:|---:|---:|
+| pair1 | 21.4 [21.3, 21.6] | 18.7 [18.6, 18.8] | 19.0 [18.7, 19.1] | +1.5% | -11.4% |
+| pair128 | 18.6 [18.5, 18.8] | 14.8 [14.7, 15.0] | 15.0 [14.8, 15.1] | +0.9% | -19.4% |
+| steal1 | 158.0 [153.3, 167.4] | 123.9 [116.3, 127.6] | 118.4 [115.7, 125.9] | -4.5% | -25.1% |
+| steal4 | 298.8 [294.1, 308.7] | 204.8 [199.5, 210.0] | 202.9 [198.3, 207.5] | -1.0% | -32.1% |
+| pool1x128 | 162.5 [161.3, 163.5] | 178.7 [177.5, 179.4] | 161.2 [160.5, 161.9] | -9.8% | -0.8% |
+| pool1x1024 | 160.9 [152.9, 172.1] | 192.0 [172.8, 195.6] | 172.9 [164.8, 184.8] | -10.0% | +7.4% |
+| pool4x128 | 400.4 [394.6, 408.9] | 348.2 [340.0, 356.7] | 321.5 [313.4, 324.6] | -7.7% | -19.7% |
+| pool4x0 | 682.5 [668.4, 692.3] | 405.4 [395.7, 409.9] | 411.4 [392.1, 419.8] | +1.5% | -39.7% |
+
+Separate pool-only results follow.
+
+| Scenario | Crossbeam | Per item | Batched | vs per item | vs Crossbeam |
+|---|---:|---:|---:|---:|---:|
+| pool1x128 | 163.7 [162.5, 165.8] | 179.2 [178.0, 181.4] | 165.1 [163.8, 166.1] | -7.9% | +0.8% |
+| pool1x1024 | 178.7 [164.0, 194.8] | 194.3 [183.1, 211.9] | 182.4 [169.7, 191.9] | -6.1% | +2.1% |
+| pool4x128 | 417.1 [410.8, 423.8] | 409.8 [403.0, 411.8] | 371.8 [364.7, 379.4] | -9.3% | -10.9% |
+| pool4x0 | 666.3 [655.9, 679.9] | 436.5 [433.3, 458.0] | 458.0 [453.6, 461.8] | +4.9% | -31.3% |
+| pool1x1 | 1136.1 [1114.0, 1170.0] | 900.5 [867.5, 946.6] | 916.7 [906.5, 937.6] | +1.8% | -19.3% |
+| pool1x8 | 329.1 [317.0, 344.3] | 276.6 [261.9, 292.1] | 283.9 [267.4, 289.9] | +2.7% | -13.7% |
+| pool4x1 | 1154.2 [1139.2, 1184.9] | 1058.2 [1047.5, 1064.2] | 1058.5 [1048.2, 1073.7] | +0.0% | -8.3% |
+| pool4x8 | 469.7 [466.4, 473.1] | 426.4 [423.2, 430.0] | 427.6 [425.1, 430.4] | +0.3% | -8.9% |
+| pool4x1024 | 384.5 [380.1, 391.0] | 410.2 [405.1, 414.8] | 351.3 [346.7, 353.3] | -14.4% | -8.6% |
+
+Large bursts benefit consistently, though 1×1024 still regresses against Crossbeam. Low-fanout quartile ranges overlap. Direct global submissions took 1.5% and 4.9% longer despite never using the overflow path. The measurements do not attribute these differences directly to migration.
+
+Separate perf runs repeated each scenario 15 times with the same release libraries. At 4×1024, the contended mutex path fell from 5.76% to 0.13% of self cycle samples. Context switches fell from 8651 to 2233. Aggregate user cycles rose from 7.310 to 8.987 billion as instructions fell from 989 to 923 million. Lower elapsed time still cost more CPU cycles.
+
+There is no additional resident ring or staging array. Global storage can grow under the lock, and each transfer holds it for 32 moves. GNU time measured median peak process RSS over five separate processes per scenario. In Crossbeam, per-item and batched order, 1×1024 used 2560/5120/5440 KiB, 4×1024 used 2240/4480/4800 KiB and 4×128 used 2240/3840/3200 KiB. These totals include the allocator and the rest of the process.
+
+Local `target/querybrew/batch/` contains `all.tsv`, `exact.tsv`, `primary.tsv`, `extended.tsv`, `memory-final.tsv`, `profile-*.stat`, `profile-*.data`, `profile-*.report`, build scripts and binary digests.
