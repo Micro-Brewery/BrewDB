@@ -212,7 +212,8 @@ const BANNED_NETWORK_CRATES: &[&str] = &[
 
 /// Business crates permitted to transitively reach heavy external format crates (`parquet`/`csv`/`arrow*`)
 /// via `brew-formats` (Guardrail #8). Only `brew-formats` may declare them as direct normal dependencies.
-const TRANSITIVE_FORMAT_ALLOWED: &[&str] = &["brew-formats", "brew-engine", "brew-server", "brewdb"];
+const TRANSITIVE_FORMAT_ALLOWED: &[&str] =
+    &["brew-formats", "brew-engine", "brew-server", "brewdb"];
 
 fn is_heavy_format_crate(name: &str) -> bool {
     matches!(name, "parquet" | "csv" | "arrow") || name.starts_with("arrow-")
@@ -331,7 +332,10 @@ pub(crate) fn run_check_deps() -> Result<String, String> {
             EXPECTED_MEMBERS.len()
         ))
     } else {
-        let mut msg = format!("check-deps FAILED with {} violation(s):\n", violations.len());
+        let mut msg = format!(
+            "check-deps FAILED with {} violation(s):\n",
+            violations.len()
+        );
         for (idx, v) in violations.iter().enumerate() {
             msg.push_str(&format!("  {}. {}\n", idx + 1, v));
         }
@@ -401,7 +405,12 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
                 if !metadata.workspace_root.is_empty() {
                     let norm_root = metadata.workspace_root.replace('\\', "/");
                     let norm_manifest = pkg.manifest_path.replace('\\', "/");
-                    let expected_prefix = format!("{}/{}{}/", norm_root.trim_end_matches('/'), spec.dir_prefix, pkg.name);
+                    let expected_prefix = format!(
+                        "{}/{}{}/",
+                        norm_root.trim_end_matches('/'),
+                        spec.dir_prefix,
+                        pkg.name
+                    );
                     if !norm_manifest.starts_with(&expected_prefix) {
                         violations.push(Violation {
                             rule: "workspace-layout",
@@ -438,8 +447,8 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
             for dep in &node.deps {
                 // `kind == None` denotes a normal dependency (not dev/build).
                 // If `dep_kinds` is empty (synthetic or legacy), treat as normal.
-                let is_normal = dep.dep_kinds.is_empty()
-                    || dep.dep_kinds.iter().any(|dk| dk.kind.is_none());
+                let is_normal =
+                    dep.dep_kinds.is_empty() || dep.dep_kinds.iter().any(|dk| dk.kind.is_none());
                 if is_normal {
                     entry.push(dep.pkg.as_str());
                 }
@@ -454,7 +463,12 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
     }
 
     // 2. Guardrail #1: Strict DAG (no cycles) & no lower layer depending on higher layer.
-    detect_cycles(&member_id_by_name, &normal_graph, &pkg_by_id, &mut violations);
+    detect_cycles(
+        &member_id_by_name,
+        &normal_graph,
+        &pkg_by_id,
+        &mut violations,
+    );
 
     for (src_name, src_id) in &member_id_by_name {
         let src_spec = spec_by_name[src_name];
@@ -624,13 +638,20 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
     }
 
     // 8. Guardrail #7: `brew-tap/client` feature isolation (`brew-server` OFF, `brewtap` ON).
-    validate_brew_tap_feature_isolation(&member_pkg_by_name, &normal_graph, &pkg_by_id, &mut violations);
+    validate_brew_tap_feature_isolation(
+        &member_pkg_by_name,
+        &normal_graph,
+        &pkg_by_id,
+        &mut violations,
+    );
 
     // 9. Guardrail #8: Zero external metadata DBs anywhere; heavy format crates isolated to `brew-formats`.
     for (member_name, pkg) in &member_pkg_by_name {
         // Direct normal dependencies check for heavy format crates.
         for dep in &pkg.dependencies {
-            if dep.kind.is_none() && is_heavy_format_crate(&dep.name) && *member_name != "brew-formats"
+            if dep.kind.is_none()
+                && is_heavy_format_crate(&dep.name)
+                && *member_name != "brew-formats"
             {
                 violations.push(Violation {
                     rule: "guardrail-8-heavy-formats-isolated",
@@ -835,13 +856,12 @@ fn compute_active_features_for_root<'a>(
     let mut pkg_queue: VecDeque<&'a str> = VecDeque::new();
     let mut feat_queue: VecDeque<(&'a str, String)> = VecDeque::new();
 
-    let enqueue_pkg = |pkg_id: &'a str,
-                       visited: &mut BTreeSet<&'a str>,
-                       pq: &mut VecDeque<&'a str>| {
-        if visited.insert(pkg_id) {
-            pq.push_back(pkg_id);
-        }
-    };
+    let enqueue_pkg =
+        |pkg_id: &'a str, visited: &mut BTreeSet<&'a str>, pq: &mut VecDeque<&'a str>| {
+            if visited.insert(pkg_id) {
+                pq.push_back(pkg_id);
+            }
+        };
 
     let enqueue_feat = |pkg_id: &'a str,
                         feat: String,
@@ -962,10 +982,16 @@ mod tests {
             ("brew-common", &[]),
             ("brew-vector", &["brew-common"]),
             ("brew-runtime", &["brew-common"]),
-            ("brew-pipeline", &["brew-common", "brew-vector", "brew-runtime"]),
+            (
+                "brew-pipeline",
+                &["brew-common", "brew-vector", "brew-runtime"],
+            ),
             ("brew-metastore", &["brew-common", "brew-runtime"]),
             ("brew-txn", &["brew-common", "brew-runtime"]),
-            ("brew-vortex", &["brew-common", "brew-vector", "brew-runtime"]),
+            (
+                "brew-vortex",
+                &["brew-common", "brew-vector", "brew-runtime"],
+            ),
             (
                 "brew-cellar",
                 &[
@@ -1085,7 +1111,8 @@ mod tests {
                         name: (*dep_name).to_owned(),
                         rename: None,
                         kind: None,
-                        uses_default_features: !(spec.name == "brew-server" && *dep_name == "brew-tap"),
+                        uses_default_features: !(spec.name == "brew-server"
+                            && *dep_name == "brew-tap"),
                         features: dep_feats,
                         optional: false,
                     }
@@ -1307,12 +1334,9 @@ mod tests {
         tap_dep.features.push("client".to_owned());
 
         let violations = validate_metadata(&meta);
-        assert!(
-            violations
-                .iter()
-                .any(|v| v.rule == "guardrail-7-feature-isolation"
-                    && v.message.contains("brew-server"))
-        );
+        assert!(violations.iter().any(
+            |v| v.rule == "guardrail-7-feature-isolation" && v.message.contains("brew-server")
+        ));
     }
 
     #[test]
