@@ -5,7 +5,7 @@
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` through `PR-0.3f`)
-//! - Worker slices bind [`brew_common::logging::LogContext`] across task handoffs.
+//! - Worker threads expose their current task for on-demand attribution.
 //! - Register each manager once with the service's [`brew_common::MetricsRegistry`].
 //!   With `keg`, call `KegAllocator::register_metrics` once on that same registry.
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),

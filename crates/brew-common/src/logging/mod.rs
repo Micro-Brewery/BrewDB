@@ -34,33 +34,26 @@ pub use config::{Level, LogConfig, LogQueueConfig};
 use record::Record;
 pub use record::{Field, Value};
 
+type TaskReader = fn() -> Option<(QueryId, Option<usize>)>;
+
 thread_local! {
-    static CONTEXT: Cell<Option<LogContext>> = const { Cell::new(None) };
+    static TASK_READER: Cell<Option<TaskReader>> = const { Cell::new(None) };
     static IN_WRITER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Owned by the task. Only the currently executing slice is thread-local.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LogContext {
-    pub query_id: QueryId,
-    pub task_id: Option<usize>,
+/// Install the scheduler's current-task lookup once on this OS thread.
+/// Threads without a scheduler need no registration.
+pub fn set_task_reader(reader: Option<TaskReader>) {
+    TASK_READER.set(reader);
 }
 
-impl LogContext {
-    pub fn current() -> Option<Self> {
-        CONTEXT.get()
-    }
-
-    pub fn scope<T>(self, run: impl FnOnce() -> T) -> T {
-        struct Restore(Option<LogContext>);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                CONTEXT.set(self.0);
-            }
-        }
-        let _restore = Restore(CONTEXT.replace(Some(self)));
-        run()
-    }
+fn current_task() -> Option<(QueryId, Option<usize>)> {
+    // A task implementation may itself log or panic while reporting its IDs.
+    // Suppress recursive lookups and omit attribution on failure.
+    let reader = TASK_READER.take()?;
+    let task = std::panic::catch_unwind(reader).ok().flatten();
+    TASK_READER.set(Some(reader));
+    task.filter(|(query, _)| !query.is_nil())
 }
 
 #[derive(Default)]
@@ -235,7 +228,7 @@ pub fn emit(
         event_code,
         fields,
         message,
-        context: LogContext::current(),
+        task: current_task(),
     };
     if let Some(process) = PROCESS.get() {
         let sender = process.sender.read().unwrap_or_else(|e| e.into_inner());

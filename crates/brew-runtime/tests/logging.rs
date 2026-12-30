@@ -1,35 +1,67 @@
-use std::sync::{Arc, mpsc};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use std::thread;
 use std::time::Duration;
 
-use brew_common::logging::{LogConfig, LogContext, Logger};
-use brew_common::{ConfigOptions, DatabaseId, MetricsRegistry, QueryId, info};
+use brew_common::logging::{LogConfig, Logger};
+use brew_common::{ConfigOptions, DatabaseId, MetricsRegistry, QueryId, debug, info};
 use brew_runtime::{
     FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, RunnableTask, TaskPriority,
     WorkerLease, WorkerPool, WorkerPoolConfig,
 };
 
 struct Migrating {
-    context: LogContext,
-    observed: mpsc::Sender<(thread::ThreadId, Option<LogContext>)>,
+    query: QueryId,
+    reads: AtomicUsize,
+    observed: mpsc::Sender<thread::ThreadId>,
 }
 
 impl RunnableTask for Migrating {
     fn query_id(&self) -> QueryId {
-        self.context.query_id
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.query
     }
-    fn log_context(&self) -> LogContext {
-        self.context
+    fn task_id(&self) -> Option<usize> {
+        Some(42)
     }
     fn priority(&self) -> TaskPriority {
         TaskPriority::Interactive
     }
 
     fn run_slice(&self, _: &WorkerLease) {
+        debug!("disabled lookup");
         info!(event_code: "SLICE", { count: 1 }, "migrated\nslice");
-        self.observed
-            .send((thread::current().id(), LogContext::current()))
-            .unwrap();
+        self.observed.send(thread::current().id()).unwrap();
+    }
+
+    fn after_slice(&self) {
+        info!("after");
+    }
+}
+
+struct PanickingDrop;
+
+impl Drop for PanickingDrop {
+    fn drop(&mut self) {
+        info!("outside task");
+        panic!("injected destructor panic");
+    }
+}
+
+impl RunnableTask for PanickingDrop {
+    fn query_id(&self) -> QueryId {
+        panic!("a filtered call must not read the query ID")
+    }
+
+    fn priority(&self) -> TaskPriority {
+        TaskPriority::Interactive
+    }
+
+    fn run_slice(&self, _: &WorkerLease) {
+        debug!("disabled");
     }
 }
 
@@ -76,19 +108,20 @@ fn task_migration_panic_reuse_and_direct_io_fallback() {
             .any(|s| s.descriptor.name.starts_with("keg.")),
         cfg!(feature = "keg")
     );
-    let context = LogContext {
-        query_id: QueryId::new_v7(),
-        task_id: Some(42),
-    };
+    let query = QueryId::new_v7();
     let (observed, rx) = mpsc::channel();
-    let task = Arc::new(Migrating { context, observed });
+    let task = Arc::new(Migrating {
+        query,
+        reads: AtomicUsize::new(0),
+        observed,
+    });
     first.submit(task.clone()).unwrap();
     first.shutdown_graceful();
-    second.submit(task).unwrap();
-    let (a, ctx_a) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    let (b, ctx_b) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    second.submit(task.clone()).unwrap();
+    let a = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let b = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_ne!(a, b);
-    assert_eq!((ctx_a, ctx_b), (Some(context), Some(context)));
+    second.submit(Arc::new(PanickingDrop)).unwrap();
 
     let failed = QueryId::new_v7();
     second
@@ -99,19 +132,14 @@ fn task_migration_panic_reuse_and_direct_io_fallback() {
     let next = QueryId::new_v7();
     second
         .submit_fn(next, TaskPriority::Interactive, move |_| {
-            assert_eq!(
-                LogContext::current(),
-                Some(LogContext {
-                    query_id: next,
-                    task_id: None
-                })
-            );
             info!("next");
         })
         .unwrap();
     second.shutdown_graceful();
-    assert_eq!(second.metrics_snapshot().panics_total, 1);
-    assert_eq!(LogContext::current(), None);
+    assert_eq!(second.metrics_snapshot().panics_total, 2);
+    // Two enabled messages per execution. Neither scheduling nor disabled
+    // messages may call the task's identity accessor.
+    assert_eq!(task.reads.load(Ordering::Relaxed), 4);
 
     let fs = FileSystem::new(
         FsCapabilities::LOCAL_DEFAULT.without(FsCapabilities::DIRECT_IO),
@@ -129,15 +157,18 @@ fn task_migration_panic_reuse_and_direct_io_fallback() {
     let text = std::fs::read_to_string(&path).unwrap();
     std::fs::remove_file(path).unwrap();
     let lines: Vec<_> = text.lines().collect();
-    assert_eq!(lines.len(), 5, "{text}");
-    for line in &lines[..2] {
-        assert!(line.contains(&format!(
-            "query_id=\"{}\" task_id=42 message=\"migrated\\nslice\" count=1",
-            context.query_id
-        )));
+    assert_eq!(lines.len(), 9, "{text}");
+    for pair in lines[..4].as_chunks::<2>().0 {
+        for line in pair {
+            assert!(line.contains(&format!("query_id=\"{query}\" task_id=42")));
+        }
+        assert!(pair[0].contains(r#"message="migrated\nslice" count=1"#));
+        assert!(pair[1].contains("after"));
     }
-    assert!(lines[2].contains("WORKER_TASK_PANIC") && lines[2].contains(&failed.to_string()));
-    assert!(lines[3].contains(&next.to_string()) && !lines[3].contains("task_id"));
-    assert!(lines[4].contains("DIRECT_IO_FALLBACK") && !lines[4].contains("query_id"));
+    assert!(lines[4].contains("outside task") && !lines[4].contains("query_id"));
+    assert!(lines[5].contains("drop panic") && !lines[5].contains("query_id"));
+    assert!(lines[6].contains("WORKER_TASK_PANIC") && lines[6].contains(&failed.to_string()));
+    assert!(lines[7].contains(&next.to_string()) && !lines[7].contains("task_id"));
+    assert!(lines[8].contains("DIRECT_IO_FALLBACK") && !lines[8].contains("query_id"));
     assert!(!text.contains("private"));
 }

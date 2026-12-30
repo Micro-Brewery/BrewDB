@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Duration;
 
-use brew_common::logging::{LogConfig, LogContext, LogQueueConfig, Logger};
+use brew_common::logging::{LogConfig, LogQueueConfig, Logger, set_task_reader};
 use brew_common::{
     ConfigOptions, ConfigSource, MetricValue, MetricsRegistry, QueryId, debug, error, info, trace,
     warn,
@@ -72,26 +72,45 @@ fn config_and_validation() {
 }
 
 #[test]
-fn nested_scope_restores_after_panic() {
-    let outer = LogContext {
-        query_id: QueryId::new_v7(),
-        task_id: None,
-    };
-    let inner = LogContext {
-        query_id: QueryId::new_v7(),
-        task_id: Some(5),
-    };
-    outer.scope(|| {
-        assert!(
-            std::panic::catch_unwind(|| inner.scope(|| {
-                assert_eq!(LogContext::current(), Some(inner));
-                panic!("unwind");
-            }))
-            .is_err()
-        );
-        assert_eq!(LogContext::current(), Some(outer));
+fn reader_reentry_panic_and_absent_identity() {
+    let stderr = isolated("reader_reentry_panic_and_absent_identity", || {
+        thread_local! {
+            static CALLS: Cell<u32> = const { Cell::new(0) };
+        }
+        set_task_reader(Some(|| {
+            let call = CALLS.get();
+            CALLS.set(call + 1);
+            match call {
+                0 => panic!("injected identity failure"),
+                1 => Some((QueryId::nil(), Some(42))),
+                _ => {
+                    warn!("nested");
+                    Some((QueryId::new_v7(), Some(7)))
+                }
+            }
+        }));
+        debug!("filtered");
+        assert_eq!(CALLS.get(), 0);
+        warn!("failed");
+        warn!("nil");
+        warn!("restored");
+        set_task_reader(None);
+        warn!("removed");
+        assert_eq!(CALLS.get(), 3);
     });
-    assert_eq!(LogContext::current(), None);
+    if std::env::var_os("BREW_LOG_TEST_CHILD").is_none() {
+        let lines: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.contains(" WARN "))
+            .collect();
+        assert_eq!(lines.len(), 5, "{stderr}");
+        for (i, line) in lines.iter().enumerate() {
+            assert_eq!(line.contains("query_id="), i == 3);
+            assert_eq!(line.contains("task_id="), i == 3);
+        }
+        assert!(lines[2].contains("nested"));
+        assert!(lines[3].contains("restored") && lines[3].contains("task_id=7"));
+    }
 }
 
 #[test]

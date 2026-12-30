@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
-use brew_common::{BrewError, BrewResult, QueryId, logging::LogContext};
+use brew_common::{BrewError, BrewResult, QueryId, error};
 use brew_runtime::{
     IoManager, IoToken, RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerSubmitter,
 };
@@ -344,10 +344,6 @@ impl Run {
             let id = progress.next_id();
             let task = Arc::new_cyclic(|this| PipelineTask {
                 id,
-                context: LogContext {
-                    query_id: self.query,
-                    task_id: Some(id),
-                },
                 this: this.clone(),
                 run: self.clone(),
                 state: AtomicU8::new(TaskState::Idle as u8),
@@ -447,7 +443,6 @@ struct Slot {
 
 struct PipelineTask {
     id: usize,
-    context: LogContext,
     this: Weak<Self>,
     run: Arc<Run>,
     state: AtomicU8,
@@ -484,10 +479,14 @@ impl PipelineTask {
             .is_ok()
     }
 
-    fn enqueue(self: &Arc<Self>) {
+    fn enqueue(&self) {
         if self.run.cancel.is_cancelled() {
             self.finish();
-        } else if let Err(error) = self.run.pool.submit(self.clone()) {
+        } else if let Err(error) = self
+            .run
+            .pool
+            .submit(self.this.upgrade().expect("live task"))
+        {
             self.run.fail(error);
             self.finish();
         }
@@ -524,7 +523,7 @@ impl PipelineTask {
         }
     }
 
-    fn commit_suspend(self: &Arc<Self>) {
+    fn commit_suspend(&self) {
         use TaskState::*;
         if self.run.cancel.is_cancelled() {
             self.finish();
@@ -540,8 +539,8 @@ impl RunnableTask for PipelineTask {
         self.run.query
     }
 
-    fn log_context(&self) -> LogContext {
-        self.context
+    fn task_id(&self) -> Option<usize> {
+        Some(self.id)
     }
 
     fn priority(&self) -> TaskPriority {
@@ -580,7 +579,7 @@ impl RunnableTask for PipelineTask {
             Ok(step)
         }))
         .unwrap_or_else(|_| {
-            brew_common::error!(event_code: "PIPELINE_CALLBACK_PANIC", "pipeline callback panicked");
+            error!(event_code: "PIPELINE_CALLBACK_PANIC", "pipeline callback panicked");
             Err(BrewError::internal("pipeline callback panicked"))
         });
         let mut slot = self.slot.lock().unwrap();
@@ -588,7 +587,7 @@ impl RunnableTask for PipelineTask {
         slot.result = Some(result);
     }
 
-    fn after_slice(self: Arc<Self>) {
+    fn after_slice(&self) {
         let result = self.slot.lock().unwrap().result.take().unwrap();
         match result {
             Ok(Step::Blocked(_wait)) => {
@@ -622,7 +621,10 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
-    use brew_common::{BrewResult, QueryId};
+    use brew_common::{
+        BrewResult, ConfigOptions, MetricsRegistry, QueryId, info,
+        logging::{LogConfig, Logger},
+    };
     use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
     use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
@@ -676,9 +678,9 @@ mod tests {
             local: &mut dyn Any,
             input: &Chunk,
         ) -> BrewResult<SinkResult> {
-            let context = brew_common::logging::LogContext::current().unwrap();
-            assert_eq!(context.query_id, ctx.query_id());
-            assert_eq!(context.task_id, Some(ctx.execution.task.id));
+            if self.consumed.load(Ordering::Relaxed) == 0 {
+                info!("first batch");
+            }
             let pending = local.downcast_mut::<bool>().unwrap();
             *pending = !*pending;
             if *pending {
@@ -700,6 +702,16 @@ mod tests {
 
     #[test]
     fn race_commit_suspend_against_wake_100k() {
+        let query = QueryId::new_v7();
+        let path = std::env::temp_dir().join(format!("brew-pipeline-{query}.log"));
+        let mut options = ConfigOptions::new();
+        LogConfig::register(&mut options).unwrap();
+        let logger = Logger::start(
+            &options,
+            &mut MetricsRegistry::new(),
+            std::fs::File::create(&path).unwrap(),
+        )
+        .unwrap();
         let pool = WorkerPool::new(WorkerPoolConfig {
             threads: 2,
             ..Default::default()
@@ -721,15 +733,18 @@ mod tests {
                 vec![],
             )
             .unwrap();
-        let run =
-            builder
-                .build()
-                .unwrap()
-                .execute(&pool, QueryId::new_v7(), TaskPriority::Analytical);
+        let run = builder
+            .build()
+            .unwrap()
+            .execute(&pool, query, TaskPriority::Analytical);
+        let mut first_task = None;
         for round in 0..ROUNDS {
             let waker = rx
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap_or_else(|_| panic!("lost wake before round {round}"));
+            if round == 0 {
+                first_task = Some(waker.task.upgrade().unwrap().id);
+            }
             // Worker has returned its lease and is about to commit suspension.
             barrier.wait();
             waker.wake();
@@ -737,6 +752,15 @@ mod tests {
         }
         run.wait_timeout(Duration::from_secs(5)).unwrap().unwrap();
         pool.shutdown();
+        logger.shutdown().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let ids = format!(
+            r#""query_id":"{query}","task_id":{},"message":"first batch""#,
+            first_task.unwrap()
+        );
+        // The same sink call is retried after suspension.
+        assert_eq!(text.matches(&ids).count(), 2, "{text}");
         let metrics = pool.metrics_snapshot();
         // Stage initialization, first slice, one resume per round, finalize.
         assert_eq!(metrics.submitted_total, u64::from(ROUNDS) + 3);

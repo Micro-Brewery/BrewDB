@@ -22,8 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::ConfigExtension;
-use brew_common::{BrewError, DatabaseId};
+use brew_common::{BrewError, ConfigExtension, DatabaseId, warn};
 
 use crate::config::{DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_DIRECT_ENABLED, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::MAX_RECENT_FALLBACK_EVENTS;
@@ -410,7 +409,7 @@ impl FsInner {
         drop(events);
         // A mount can reject every open. Report only its first occurrence per filesystem.
         if previous == 0 {
-            brew_common::warn!(event_code: "DIRECT_IO_FALLBACK",
+            warn!(event_code: "DIRECT_IO_FALLBACK",
                 { file_id: file_id.to_string() }, "direct I/O unavailable, using buffered I/O");
         }
     }

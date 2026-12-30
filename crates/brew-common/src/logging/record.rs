@@ -1,7 +1,8 @@
 use std::fmt::Write;
 use std::time::SystemTime;
 
-use super::{Level, LogContext};
+use super::Level;
+use crate::QueryId;
 
 #[derive(Debug)]
 pub enum Value {
@@ -80,7 +81,7 @@ pub(super) struct Record {
     pub target: &'static str,
     pub event_code: Option<&'static str>,
     pub message: String,
-    pub context: Option<LogContext>,
+    pub task: Option<(QueryId, Option<usize>)>,
     pub fields: Vec<Field>,
 }
 
@@ -129,10 +130,10 @@ impl Record {
             });
             quoted(out, code);
         }
-        if let Some(ctx) = self.context {
+        if let Some((query_id, task_id)) = self.task {
             out.push_str(if json { ",\"query_id\":" } else { " query_id=" });
-            write!(out, "\"{}\"", ctx.query_id).unwrap();
-            if let Some(id) = ctx.task_id {
+            write!(out, "\"{}\"", query_id).unwrap();
+            if let Some(id) = task_id {
                 out.push_str(if json { ",\"task_id\":" } else { " task_id=" });
                 write!(out, "{id}").unwrap();
             }
