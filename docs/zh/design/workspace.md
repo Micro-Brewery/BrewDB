@@ -230,6 +230,21 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 
 独立的 `HistogramSnapshot` 从已复制的桶计算样本数。并发写入时，各桶、极值、截断数和总和的两个字可能对应不同时刻，进位也可能尚未完成。精确统计应在写入静止后采集。空分布各结果为零。分位按浮点数计算秩并向上取整，报告所在槽的闭区间上界，最高不超过实测最大值。槽量化误差小于截断值的 1%。分位参数非正或为 NaN 时返回最小值，大于等于一时返回最大值。`buckets()` 依次列出非空闭区间及各自计数。合并用于互不重叠的样本集，上限不符时在修改前拒绝，不能叠加同一来源的连续累计快照。计数在 `u64::MAX` 饱和，溢出时 `overflowed()` 为真，总和报告 `u128::MAX`，此时不应使用均值或分位。
 
+### 4.6 进程日志
+
+[`brew-common::logging`](../../../crates/brew-common/src/logging/mod.rs) 只使用 `std`。应用启动覆盖值前调用 `LogConfig::register(&mut options)`，由 `config_namespace!` 原子注册两个启动冻结的命名空间。服务在 Runtime 之前用同一服务注册表和实现 `Write + Send + 'static` 的输出（标准错误或文件）调用一次 `Logger::start(&options, &mut registry, output)`。工作线程退出后，所有者调用 `shutdown()`。Drop 也排空，但忽略错误。首次启动成功后，进程内不能再次启动。服务入口的装配归 M5.1。
+
+| 启动键 | 默认值 | 校验 |
+| --- | --- | --- |
+| `log.level` | `info` | 从静默到详细依次为 `off`、`error`、`warn`、`info`、`debug`、`trace` |
+| `log.format` | `json` | `json` 或 `text` |
+| `log.filter` | 空 | 逗号分隔的 `module=level` 规则，模块唯一，例如 `brew_runtime=warn,brew_runtime::io=debug`。按完整 `::` 段匹配，最长前缀优先。 |
+| `log.queue.capacity` | 4096 | 1–65536 条。假设每秒 4 万条，可容纳约 102 ms 的输出停顿。按每条 512 字节估计，载荷约为 2 MiB。这些是选型假设，字符串实际长度可变，没有字节硬上限。 |
+
+`error!`、`warn!`、`info!`、`debug!`、`trace!` 默认使用 `module_path!()`。不可变的预排序规则在参数求值、分配、捕获 TLS 上下文及加锁前完成过滤。启用时，调用方持有格式化后的消息和类型化字段，例如 `info!(target: "io", event_code: "READ", { bytes: n, cached: true }, "read {} blocks", count)`。预留容量和调用 `sync_channel` 的 `try_send` 时，短暂持有读锁保护发送端生命周期。队满时所有级别均丢弃新记录。独立 OS 写线程逐行编码和输出。关闭时先停止接收，等在途发送结束，断开发送端，排空、刷新并等待线程结束。输出永久阻塞也会拖住关闭。
+
+服务注册表只注册一批无标签指标。`log.written_total` 统计主输出写成功次数，`log.dropped_total` 统计队满和断连拒绝次数，`log.write_errors_total` 统计写入和刷新失败次数。`log.queue.depth` 包含预留槽位，排除正在写的记录。`log.queue.capacity` 固定。关闭后仍可读最终计数，尽力写入的应急标准错误不计入主输出。参见[事件与隐私规则](server.md#64-结构化运行日志与关键诊断事件)和[实测](../../perf/4-logging.md)。
+
 ## 5. 架构依赖护栏与自动化校验（CI 强制规则）
 
 以下 8 条架构硬禁令须在 Workspace 建立之初即通过 `cargo metadata --format-version 1` 依赖图脚本与 `cargo-deny` 纳入 CI 强制门禁，任何违背均直接阻断合并：

@@ -57,7 +57,7 @@ flowchart LR
         M13["M1.3 State Machine / Checkpoint Pack / Readers"]
         M14["M1.4 catalog Registry & Cross-Table 2PC"]
         M15["M1.5 3-Part GC & I1–I16 Model Checking"]
-        M03 --> M03d["M0.3d Managed allocation"] --> M03e["M0.3e Metrics"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
+        M03 --> M03d["M0.3d Managed allocation"] --> M03e["M0.3e Metrics"] --> M03f["M0.3f Process logging"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
     end
 
     subgraph T2["Track 2 · Columnar Format & Table Storage"]
@@ -240,10 +240,12 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 **M0.3e follows M0.3d and precedes M0.4.** Freeze the pure-`std` [metrics framework](design/workspace.md#45-shared-metrics) and [runtime registrations](design/runtime.md#72-runtime-metrics). Test shared counter and gauge handles, two-digit atomic HDR histograms, validation and batch rollback, weak lifetimes and one service registry matching all five component snapshots plus the process Keg snapshot when enabled. [Compare concurrent writes and collection](../perf/2-histogram.md) against a mutex and worker-local merge. Keep exporters and profiling out of this slice. Verify [sharded allocation accounting](../perf/3-memory-tracker.md), cross-thread frees, resize and transfer without changing admission or reservation peaks.
 
+**M0.3f follows M0.3e and precedes M0.4.** Freeze [process diagnostics](design/workspace.md#46-process-logging), WorkerPool slice context and [current events](design/server.md#64-structured-runtime-logs-and-key-diagnostic-events). Reconcile queue overload, failed output and shutdown in the shared registry. Test migration, unwinding, filtering and redaction. [Measure producer and scheduler costs](../perf/4-logging.md).
+
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
 - **Crates:** `brew-metastore` (store primitives layer), `xtask` (fault-injection / conformance harness).
-- **Prerequisites:** `M0.1`, `M0.3` through `M0.3e`.
+- **Prerequisites:** `M0.1`, `M0.3` through `M0.3f`.
 - **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 2):
   - Abstract unified conditional-write store primitives: `put_immutable` (Create-if-absent: S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`, local `file://` staged file + `sync_all` + `link` + dir sync) and `If-Match` ETag CAS; mandatory open-time `probe_conditional_writes`;
   - Implement all three backends: S3-compatible object store (covering S3/GCS/Azure semantics), durable local directory `file://` (with timestamp floor preventing ETag reuse and uncertain-write fd/dir sync barrier; **explicitly process crash/kill safe only—no OS-crash or power-loss guarantee**), and in-memory `mem://`;
@@ -578,6 +580,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | `M0.3` | `PR-0.3c` `brew-pipeline` Execution Skeleton | `Source`/`Operator`/`Sink` (directly on real `M0.2` `brew-vector::Chunk`), `PipelineSchedule`/`Event`, 7-state `TaskState` lost-wakeup-free state machine, `CancelToken`, `inflight_io` barrier & 100k race stress test | [runtime.md](design/runtime.md) Sections 3, 8 |
 | `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
 | `M0.3` | `PR-0.3e` Metrics | `brew-common::metrics`, Runtime registration, snapshot reconciliation and concurrent histogram comparison | [workspace.md](design/workspace.md) §4.5, [runtime.md](design/runtime.md) §7.2 |
+| `M0.3` | `PR-0.3f` Process logging | `brew-common::logging`, Runtime events, task context and queue metrics | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
 | `M0.4` | `PR-0.4a` Conditional-Write Abstraction & 3 Backends | `brew-metastore` store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
@@ -607,6 +610,9 @@ cargo test -p brew-vector -- --nocapture                      # Covers 11 Forms,
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lost-wakeup stress, S3-FIFO, 4 watermarks, O_DIRECT & tmpfs fallback
 cargo test -p brew-common --lib metrics
 cargo test -p brew-common --test metrics
+cargo test -p brew-common --test logging
+cargo test -p brew-runtime --test logging
+cargo test -p brew-runtime --features keg --test logging
 cargo tree -p brew-common --edges normal
 cargo test -p brew-runtime --test metrics
 cargo test -p brew-runtime --features keg --test metrics

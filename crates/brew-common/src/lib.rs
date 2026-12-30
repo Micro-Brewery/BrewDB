@@ -11,7 +11,7 @@
 //! - [`types`]: Canonical [`LogicalType`] definitions and lossless implicit coercion rules.
 //! - [`schema`]: Pure logical [`Field`] and [`Schema`] metadata (no mandatory `ColumnId`,
 //!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
-//! - [`error`]: Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
+//! - [`error`](mod@error): Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
 //!   PostgreSQL `SQLSTATE` / BrewTap V1 error-code mappings and preserved `source()` chains.
 //! - [`logging`]: Process diagnostics, task context and bounded asynchronous output.
 //! - [`metrics`]: Shared metric handles, descriptors and snapshot collection.

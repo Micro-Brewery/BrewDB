@@ -125,6 +125,8 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
+M0.3f 新增 `RunnableTask::log_context()`，默认只携带查询 ID。PipelineTask 保存查询 ID 和本次执行内的任务编号。Worker 通过 `LogContext::scope` 将副本绑定到 TLS，覆盖 `run_slice`、归还 Lease 与 `after_slice`。正常返回、嵌套和 panic 展开时都由 RAII 恢复原上下文。恢复执行的任务在实际领取它的线程上重新绑定。读取上下文发生 panic 时报告异常并继续执行任务，省略归属字段。成功时间片不逐片打点。参见[进程日志](workspace.md#46-进程日志)。
+
 每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
 
 ```rust
@@ -150,6 +152,9 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
+    fn log_context(&self) -> LogContext {
+        LogContext { query_id: self.query_id(), task_id: None }
+    }
     fn priority(&self) -> TaskPriority;
     /// 在持有 WorkerLease 期间执行一个时间片；返回后由调用方归还 Lease。
     fn run_slice(&self, lease: &WorkerLease);
@@ -782,6 +787,7 @@ pub trait IoBackend: Send + Sync {
 
 ```rust
 let mut registry = MetricsRegistry::new();
+let logger = Logger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -794,10 +800,11 @@ let snapshot = registry.collect()?;
 
 每次注册先校验整批指标，全部通过才写入。发生冲突时已注册批次保持不变，启动流程应丢弃尚未对外发布的注册表。五个组件通过弱引用读取已有状态。组件状态销毁后，采集跳过该组样本，保留描述符。开启 `keg` 时，五个组件全部销毁后仍可采集进程映射缓存。关闭时没有 `keg.*` 描述符或样本。
 
-任务、分配和 I/O 路径不增加额外写入、字符串拼接或注册表查找。每组每轮只读一次所属组件快照。各字段加载之间状态仍可变化，采集面向管理操作，可能获取组件已有锁。
+指标采集在任务、分配和 I/O 路径不增加额外写入、字符串拼接或注册表查找。每组每轮只读一次所属组件快照。各字段加载之间状态仍可变化，采集面向管理操作，可能获取组件已有锁。
 
-| 归属 | M0.3e 指标和维度 |
+| 归属 | M0.3e–f 指标和维度 |
 | --- | --- |
+| Logger | 单批进程指标覆盖写入、丢弃、输出失败、队列深度和容量，见 [§4.6](workspace.md#46-进程日志)。 |
 | WorkerPool | `worker.*` 覆盖工作线程占用、配额、按 `priority` 分组的排队量、提交、完成、窃取、让出、异常与关闭状态。 |
 | MemoryManager | `memory.*` 覆盖各水位、保留空间、压力等级（0 至 3）、活跃查询、回收、Spill 和拒绝次数。按 `domain` 列出 Engine 与五个池的限额、预留、预留峰值、受管容量、累计分配、释放和移交。根统计已包含子节点。 |
 | BufferManager | `buffer.*` 覆盖缓存和队列占用、固定量、命中、未命中、S3-FIFO 变化、并发请求合并、压力回收和固定拒绝次数。 |

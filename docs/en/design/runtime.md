@@ -125,6 +125,8 @@ Background maintenance shares the same `WorkerPool` as foreground queries and en
 
 ### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
 
+M0.3f adds `RunnableTask::log_context()` with a query-only default. A PipelineTask stores the query ID and its execution-local task number. The worker binds that copy to TLS with `LogContext::scope` through `run_slice`, lease release and `after_slice`. RAII restores the prior context on normal return, nesting and unwinding. A resumed task binds its own context on whichever thread claims it. Lookup panic is reported and execution continues without attribution. No success event is emitted per slice. See [process logging](workspace.md#46-process-logging).
+
 Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). `WorkerLease`'s `Drop` guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
 
 ```rust
@@ -150,6 +152,9 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
+    fn log_context(&self) -> LogContext {
+        LogContext { query_id: self.query_id(), task_id: None }
+    }
     fn priority(&self) -> TaskPriority;
     /// Executes one slice while holding WorkerLease; caller drops Lease upon return.
     fn run_slice(&self, lease: &WorkerLease);
@@ -782,6 +787,7 @@ The standalone service has one Engine. All sessions and attached databases share
 
 ```rust
 let mut registry = MetricsRegistry::new();
+let logger = Logger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -794,10 +800,11 @@ let snapshot = registry.collect()?;
 
 Each registration validates a whole batch before publishing it. A conflict preserves earlier batches. Startup must discard the unpublished registry on failure. The five managers use weak references. After a manager's state expires, collection skips its samples and retains its descriptors. With `keg`, the process cache remains observable after all five managers drop. Without it there are no `keg.*` descriptors or samples.
 
-No extra writes, string construction or registry lookup are added to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
+Metric collection adds no writes, string construction or registry lookup to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
 
-| Owner | M0.3e inventory and dimensions |
+| Owner | M0.3e–f inventory and dimensions |
 | --- | --- |
+| Logger | One process batch covers writes, rejected records, output failures and queue depth and capacity. See [§4.6](workspace.md#46-process-logging). |
 | WorkerPool | `worker.*` includes occupancy, quota, queue depth by `priority`, submissions, completions, steals, yields, panics and shutdown. |
 | MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved bytes, peak reserved bytes, live managed bytes and cumulative allocation, release and transfer totals. Engine totals already include children. |
 | BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |

@@ -475,7 +475,13 @@ pub trait Authorizer: Send + Sync {
 
 ### 6.4 结构化运行日志与关键诊断事件
 
-服务进程运行日志支持 `json`（生产默认）与 `text`（本地开发）两种输出格式，全部业务路径通过统一上下文注入 `query_id`、`session_id`、`txn_id`、`database_id`、`table_id` 实现全链路日志串联：
+M0.3f 实现[进程日志](workspace.md#46-进程日志)。每行 JSON 或文本均含 Unix 毫秒时间戳、级别、目标和消息。在有来源时附带稳定的 `event_code`、`query_id` 和执行内的 `task_id`。JSON 的 `fields` 独立存放业务字段，保留布尔与数字类型，非有限浮点数记为 null。两种格式都对字符串换行和控制字符转义。
+
+请求启用 io_uring 后启动降级到 POSIX 时记录 WARN `IO_URING_FALLBACK`，每个 FileSystem 首次直接 I/O 降级记录 WARN `DIRECT_IO_FALLBACK`。ERROR `WORKER_CONTEXT_PANIC`、`WORKER_TASK_PANIC` 和 `PIPELINE_CALLBACK_PANIC` 标识已捕获异常。释放组件锁后再记录，分配器内部禁止记日志。消息、目标、事件码与字段都应避免原始路径、SQL、凭据、错误文本和 panic 载荷。[字段脱敏](../../../crates/brew-common/src/logging/record.rs)在入队前替换匹配密码、令牌、SQL、密钥、路径等名称的敏感值。自由文本和任意字段名仍须调用方审查。Rust 的 panic hook 独立于该写线程。
+
+启动前、关闭后或主输出写失败时，WARN 和 ERROR 同步尽力写标准错误。写线程内禁用日志宏。刷新失败由关闭调用返回，不重放记录。进程日志不提供轮转、审计或历史表保证。
+
+后续模块在任务具备真实绑定后补充 `session_id`、`txn_id`、`database_id` 和 `table_id`。下列慢查询与内核事件属于后续契约。
 
 - **慢查询日志**：查询总墙钟耗时 `>= slow_query_threshold_ms`（默认 `1000 ms`）时自动输出结构化慢查询事件（含 `query_id`、`user_id`、截断/脱敏 SQL、计划/执行/等待耗时分解、峰值内存、Spill 字节数与扫描文件/裁剪数）。
 - **关键内核诊断事件清单**（必须带稳定 `event_code` 结构化字段）：
