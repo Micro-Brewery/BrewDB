@@ -40,9 +40,9 @@ pub mod io;
 pub mod memory;
 pub mod worker_pool;
 
-#[cfg(feature = "keg")]
-pub use allocator::KegAllocator;
 pub use allocator::{Allocation, Allocator};
+#[cfg(feature = "keg")]
+pub use allocator::{KegAllocator, KegCacheSnapshot};
 pub use arena::Arena;
 pub use buffer::{BlockId, BufferManager, BufferMetricsSnapshot, CachedBlockPin};
 pub use config::{

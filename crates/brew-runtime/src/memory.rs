@@ -253,6 +253,8 @@ pub struct MemoryManager {
     soft_reclaim_hooks: RwLock<Vec<Weak<dyn SoftReclaimHook>>>,
     active_queries: RwLock<HashMap<QueryId, Weak<MemoryTracker>>>,
 
+    #[cfg(feature = "keg")]
+    last_cache_cleanup: Mutex<Option<(Instant, MemoryPressure)>>,
     reclaim_mutex: Mutex<()>,
     reclaim_cvar: Condvar,
 }
@@ -387,6 +389,45 @@ impl MemoryManager {
         dispatched
     }
 
+    // Process mappings have no logical owner. Keep this out of every
+    // reclaimed-byte total, admission decision and spill target.
+    #[cfg(feature = "keg")]
+    fn clean_mapping_cache(&self, pressure: MemoryPressure, target: usize, before: Option<usize>) {
+        use crate::KegAllocator;
+        if pressure == MemoryPressure::Normal {
+            return;
+        }
+        let cached = KegAllocator::cached_bytes();
+        if cached == 0 {
+            return;
+        }
+        {
+            let mut last = self
+                .last_cache_cleanup
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // Coalesce repeated maintenance within one reclaim wait step.
+            // Escalation and mappings returned by callbacks get a fresh pass.
+            if last.is_some_and(|(when, level)| {
+                pressure <= level
+                    && when.elapsed() < crate::constants::memory::RECLAIM_WAIT_STEP
+                    && before.is_none_or(|old| cached <= old)
+            }) {
+                return;
+            }
+            *last = Some((Instant::now(), pressure));
+        }
+        match pressure {
+            MemoryPressure::Reclaim => {
+                KegAllocator::trim(target);
+            }
+            MemoryPressure::Spill | MemoryPressure::Critical => {
+                KegAllocator::purge();
+            }
+            MemoryPressure::Normal => {}
+        }
+    }
+
     /// Runs best-effort watermark-driven maintenance after a successful reservation.
     fn check_post_reserve_pressure(&self, delta: usize, config: &MemoryManagerConfig) {
         let used = self.root.reserved_bytes();
@@ -398,6 +439,8 @@ impl MemoryManager {
             MemoryPressure::Spill | MemoryPressure::Critical => config.spill_limit_bytes(limit),
         };
         let target = used.saturating_sub(threshold).max(delta);
+        #[cfg(feature = "keg")]
+        let before = crate::KegAllocator::cached_bytes();
         let freed = self.run_soft_reclaim(target);
         if pressure >= MemoryPressure::Spill && freed < target {
             let urgency = if pressure == MemoryPressure::Critical {
@@ -407,6 +450,8 @@ impl MemoryManager {
             };
             self.trigger_cross_query_spill(target - freed, urgency, config.hard_limit_bytes(limit));
         }
+        #[cfg(feature = "keg")]
+        self.clean_mapping_cache(pressure, target, Some(before));
     }
 
     fn live_query_count(&self) -> usize {
@@ -432,6 +477,7 @@ fn update_peak(peak: &AtomicUsize, candidate: usize) {
 #[derive(Clone, Copy)]
 enum Admission<'a> {
     Reserve(&'a MemoryManager, usize),
+    Refill(&'a MemoryManager, usize),
     Transfer(&'a MemoryTracker),
 }
 
@@ -712,7 +758,9 @@ impl MemoryTracker {
         };
         for node in self.until(stop) {
             let limit = if node.parent.is_none() {
-                let Admission::Reserve(manager, ceiling) = admission else {
+                let (Admission::Reserve(manager, ceiling) | Admission::Refill(manager, ceiling)) =
+                    admission
+                else {
                     unreachable!("common ancestor excludes root")
                 };
                 manager.root_updates_total.fetch_add(1, Ordering::Relaxed);
@@ -729,6 +777,14 @@ impl MemoryTracker {
                 Ok(old) => update_peak(&node.peak_reserved_bytes, old + bytes),
                 Err(used) => {
                     self.release_until(bytes, Some(node));
+                    // A hard root denial can precede any successful pressure
+                    // transition. Speculative slab misses are not admissions.
+                    #[cfg(feature = "keg")]
+                    if node.parent.is_none()
+                        && let Admission::Reserve(manager, _) = admission
+                    {
+                        manager.clean_mapping_cache(MemoryPressure::Critical, bytes, None);
+                    }
                     return Err(self.attach_error_context(BrewError::memory_limit_exceeded(format!(
                         "memory limit exceeded on {:?}: requested={bytes}, reserved={used}, limit={limit}",node.scope
                     ))));
@@ -822,7 +878,7 @@ impl ThreadLocalSlab {
         } else if tracker
             .charge(
                 manager.slab_bytes,
-                Admission::Reserve(
+                Admission::Refill(
                     manager,
                     config
                         .soft_limit_bytes(manager.engine_limit_bytes())
@@ -995,11 +1051,10 @@ impl MemoryReservation {
             let config = manager.config();
             let hard = config.hard_limit_bytes(manager.engine_limit_bytes());
             let ceiling = manager.ceiling_for(self.priority, &config);
-            let deficit = manager
-                .root
-                .reserved_bytes()
-                .saturating_add(delta)
-                .saturating_sub(ceiling);
+            let used = manager.root.reserved_bytes();
+            let deficit = used.saturating_add(delta).saturating_sub(ceiling);
+            #[cfg(feature = "keg")]
+            let before = crate::KegAllocator::cached_bytes();
             if deficit > 0 {
                 manager.run_soft_reclaim(deficit);
             }
@@ -1025,6 +1080,18 @@ impl MemoryReservation {
                 if remaining > 0 {
                     manager.trigger_cross_query_spill(remaining, 2, hard);
                 }
+            }
+
+            // Reclaim callbacks may have just returned additional physical
+            // mappings. Preserve the pressure that prompted the request.
+            #[cfg(feature = "keg")]
+            {
+                let pressure = if deficit > 0 {
+                    MemoryPressure::Critical
+                } else {
+                    config.pressure_for(used, manager.engine_limit_bytes())
+                };
+                manager.clean_mapping_cache(pressure, delta, Some(before));
             }
 
             // Re-attempt immediately in case hooks/spill handles released synchronously.
@@ -1182,6 +1249,8 @@ impl MemoryManager {
                 root_updates_total: AtomicU64::new(0),
                 soft_reclaim_hooks: RwLock::new(Vec::new()),
                 active_queries: RwLock::new(HashMap::new()),
+                #[cfg(feature = "keg")]
+                last_cache_cleanup: Mutex::new(None),
                 reclaim_mutex: Mutex::new(()),
                 reclaim_cvar: Condvar::new(),
             }

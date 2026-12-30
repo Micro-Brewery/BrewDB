@@ -64,18 +64,54 @@ struct Kept {
     ranges: [(usize, usize); KEPT_BLOCKS],
     count: usize,
     bytes: usize,
+    hits: u64,
+    misses: u64,
+    trimmed: u64,
+    unmap_failures: u64,
 }
 
-static KEPT: Mutex<Kept> = Mutex::new(Kept {
-    ranges: [(0, 0); KEPT_BLOCKS],
-    count: 0,
-    bytes: 0,
-});
+static KEPT: Mutex<Kept> = Mutex::new(Kept::new());
 
-/// The ranges [`Kept::put`] pushed out, for the caller to unmap once the lock is let go.
+/// Free ranges detached for unmapping after releasing the lock.
 type Out = ([(usize, usize); KEPT_BLOCKS + 1], usize);
 
 impl Kept {
+    const fn new() -> Self {
+        Self {
+            ranges: [(0, 0); KEPT_BLOCKS],
+            count: 0,
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+            trimmed: 0,
+            unmap_failures: 0,
+        }
+    }
+
+    // Take only complete free pages, oldest first. Clip before rounding so
+    // even usize::MAX is safe. The detached prefix has a single owner.
+    fn detach(&mut self, target: usize) -> Out {
+        let mut remaining = paged(target.min(self.bytes));
+        let mut out = ([(0, 0); KEPT_BLOCKS + 1], 0);
+        let mut removed = 0;
+        self.bytes -= remaining;
+        while remaining != 0 {
+            let (start, len) = self.ranges[removed];
+            let take = remaining.min(len);
+            out.0[out.1] = (start, take);
+            out.1 += 1;
+            remaining -= take;
+            if take == len {
+                removed += 1;
+            } else {
+                self.ranges[removed] = (start + take, len - take);
+            }
+        }
+        self.ranges.copy_within(removed..self.count, 0);
+        self.count -= removed;
+        out
+    }
+
     fn remove(&mut self, at: usize) -> (usize, usize) {
         let range = self.ranges[at];
         self.ranges.copy_within(at + 1..self.count, at);
@@ -177,11 +213,26 @@ fn kept() -> std::sync::MutexGuard<'static, Kept> {
 ///
 /// The range is mapped, on a page at both ends, and nothing reads it after.
 unsafe fn keep(start: usize, len: usize) {
-    let (out, left) = kept().put(start, len);
-    for &(at, len) in &out[..left] {
-        // SAFETY: a range that left the set is one nothing holds.
-        unsafe { system::unmap(at as *mut u8, len) };
+    let detached = kept().put(start, len);
+    // SAFETY: put returns only disjoint free pages now owned by this call.
+    unsafe { release_ranges(detached) };
+}
+
+/// # Safety
+/// All ranges must be detached from the cache with no live references.
+unsafe fn release_ranges((ranges, count): Out) -> usize {
+    let mut released = 0;
+    for &(start, len) in &ranges[..count] {
+        // SAFETY: no allocator lock is held and no other caller owns these pages.
+        if unsafe { system::unmap(start as *mut u8, len) } {
+            released += len;
+        } else {
+            // Never expose a failed range for reuse or claim it as released.
+            let mut cache = kept();
+            cache.unmap_failures = cache.unmap_failures.saturating_add(1);
+        }
     }
+    released
 }
 
 /// A mapping for a block of `size` bytes, out of the kept ranges when they have one and fresh
@@ -192,8 +243,14 @@ fn mapping(size: usize) -> (*mut u8, usize) {
     let (fit, longest) = {
         let mut kept = kept();
         match kept.fit(len) {
-            Some(start) => (Some(start), None),
-            None => (None, kept.longest()),
+            Some(start) => {
+                kept.hits = kept.hits.saturating_add(1);
+                (Some(start), None)
+            }
+            None => {
+                kept.misses = kept.misses.saturating_add(1);
+                (None, kept.longest())
+            }
         }
     };
     if let Some(start) = fit {
@@ -307,16 +364,23 @@ mod system {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        pub(super) static FAIL_UNMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
     /// Gives back a mapping [`map`] or [`remap`] made of `size` bytes.
     ///
     /// # Safety
     ///
     /// `block` is such a mapping and nothing reads it after.
-    pub(super) unsafe fn unmap(block: *mut u8, size: usize) {
-        // SAFETY: the caller's. The kernel rounds the length up to the page as it did at the map.
-        unsafe {
-            munmap(block.cast(), size);
+    pub(super) unsafe fn unmap(block: *mut u8, size: usize) -> bool {
+        #[cfg(test)]
+        if FAIL_UNMAP.replace(false) {
+            return false;
         }
+        // SAFETY: the caller's. The kernel rounds the length up to the page as it did at the map.
+        unsafe { munmap(block.cast(), size) == 0 }
     }
 
     /// The mapping of `old` bytes at `block` resized to `new`, moved if it has to be, or null with
@@ -346,7 +410,9 @@ mod system {
         std::ptr::null_mut()
     }
 
-    pub(super) unsafe fn unmap(_block: *mut u8, _size: usize) {}
+    pub(super) unsafe fn unmap(_block: *mut u8, _size: usize) -> bool {
+        false
+    }
 
     pub(super) unsafe fn remap(_block: *mut u8, _old: usize, _new: usize) -> *mut u8 {
         std::ptr::null_mut()
@@ -358,6 +424,63 @@ mod system {
 /// Constructing this value never changes the host's global allocator.
 #[derive(Debug)]
 pub struct KegAllocator;
+
+/// One process-wide view of free mappings. Totals are cumulative.
+/// In-flight detached ranges are neither cached nor counted as released yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KegCacheSnapshot {
+    pub cached_bytes: usize,
+    pub cached_ranges: usize,
+    /// New mapped blocks served in full by a cached range.
+    pub hits_total: u64,
+    /// No full fit, including when a smaller cached range is later expanded.
+    pub misses_total: u64,
+    /// Successful trim and purge bytes only. Excludes automatic cap evictions.
+    pub trimmed_bytes_total: u64,
+    /// Failed munmap calls from both explicit cleanup and cap evictions.
+    pub unmap_failures_total: u64,
+}
+
+impl KegAllocator {
+    /// Free cached mappings across all engines. This is neither RSS nor a reservation.
+    pub fn cached_bytes() -> usize {
+        kept().bytes
+    }
+
+    pub fn snapshot() -> KegCacheSnapshot {
+        let cache = kept();
+        KegCacheSnapshot {
+            cached_bytes: cache.bytes,
+            cached_ranges: cache.count,
+            hits_total: cache.hits,
+            misses_total: cache.misses,
+            trimmed_bytes_total: cache.trimmed,
+            unmap_failures_total: cache.unmap_failures,
+        }
+    }
+
+    /// Try to release `target` bytes, rounded up to a page and limited to
+    /// available free mappings. Returns only bytes successfully unmapped.
+    pub fn trim(target: usize) -> usize {
+        let detached = {
+            let mut cache = kept();
+            if target == 0 || cache.bytes == 0 {
+                return 0;
+            }
+            cache.detach(target)
+        };
+        // SAFETY: detach removed these free pages under the cache lock.
+        let released = unsafe { release_ranges(detached) };
+        let mut cache = kept();
+        cache.trimmed = cache.trimmed.saturating_add(released as u64);
+        released
+    }
+
+    /// Release all mappings free at the instant of detachment.
+    pub fn purge() -> usize {
+        Self::trim(usize::MAX)
+    }
+}
 
 // SAFETY: layout determines the backend on every thread. Ordinary blocks
 // follow mimalloc's natural alignment rules or use its aligned API. Mappings
@@ -530,11 +653,7 @@ mod tests {
     #[test]
     fn a_kept_range_is_cut_and_joined() {
         const K: usize = 1 << 10;
-        let mut kept = Kept {
-            ranges: [(0, 0); KEPT_BLOCKS],
-            count: 0,
-            bytes: 0,
-        };
+        let mut kept = Kept::new();
         assert_eq!(kept.put(1 << 30, 64 * K).1, 0);
         assert_eq!(kept.put(2 << 30, 1024 * K).1, 0);
         assert_eq!(
@@ -573,11 +692,7 @@ mod tests {
 
     #[test]
     fn separated_parallel_workspaces_are_reused_within_the_byte_budget() {
-        let mut kept = Kept {
-            ranges: [(0, 0); KEPT_BLOCKS],
-            count: 0,
-            bytes: 0,
-        };
+        let mut kept = Kept::new();
         let bytes = 2 << 20;
         for lane in 0..40 {
             let (_, evicted) = kept.put((lane + 1) * bytes * 2, bytes);
@@ -596,11 +711,7 @@ mod tests {
 
     #[test]
     fn retained_workspaces_obey_both_eviction_bounds() {
-        let mut kept = Kept {
-            ranges: [(0, 0); KEPT_BLOCKS],
-            count: 0,
-            bytes: 0,
-        };
+        let mut kept = Kept::new();
         for lane in 0..KEPT_BLOCKS + 5 {
             let (out, evicted) = kept.put((lane + 1) * PAGE * 2, PAGE);
             assert!(kept.count <= KEPT_BLOCKS);
@@ -618,6 +729,44 @@ mod tests {
         assert_eq!(evicted, 1);
         assert_eq!(out[0], (2 << 30, KEPT_BYTES + PAGE));
         assert_eq!(kept.bytes, KEPT_BYTES);
+    }
+
+    #[test]
+    fn detach_spans_whole_ranges_and_leaves_a_partial_tail() {
+        let mut cache = Kept::new();
+        let unit = super::paged(1);
+        for i in 1..=KEPT_BLOCKS {
+            cache.put(i * 4 * unit, 2 * unit);
+        }
+        let (ranges, count) = cache.detach(3 * unit);
+        assert_eq!(&ranges[..count], &[(4 * unit, 2 * unit), (8 * unit, unit)]);
+        assert_eq!(cache.ranges[0], (9 * unit, unit));
+        assert_eq!(cache.count, KEPT_BLOCKS - 1);
+        assert_eq!(cache.bytes, (2 * KEPT_BLOCKS - 3) * unit);
+        assert_eq!(cache.detach(usize::MAX).1, KEPT_BLOCKS - 1);
+        assert_eq!((cache.count, cache.bytes), (0, 0));
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn failed_unmap_counts_one_failure_and_no_released_bytes() {
+        let len = super::paged(1);
+        let ptr = super::system::map(len);
+        assert!(!ptr.is_null());
+        let mut batch = ([(0, 0); KEPT_BLOCKS + 1], 1);
+        batch.0[0] = (ptr as usize, len);
+        let before = KegAllocator::snapshot().unmap_failures_total;
+        super::system::FAIL_UNMAP.set(true);
+        // SAFETY: the batch owns one private page. The injected failure leaves
+        // it intact for the real unmap below.
+        unsafe {
+            assert_eq!(super::release_ranges(batch), 0);
+            assert!(super::system::unmap(ptr, len));
+        }
+        assert_eq!(KegAllocator::snapshot().unmap_failures_total, before + 1);
     }
 
     /// A freed big block comes back to the next one, grown or shrunk to it, and a zeroed one reads

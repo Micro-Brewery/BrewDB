@@ -6,7 +6,7 @@
 #[cfg(feature = "keg")]
 mod keg;
 #[cfg(feature = "keg")]
-pub use keg::KegAllocator;
+pub use keg::{KegAllocator, KegCacheSnapshot};
 
 #[cfg(feature = "keg")]
 use std::alloc::GlobalAlloc;
