@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 brew-common.workspace = true
+crossbeam-deque.workspace = true
