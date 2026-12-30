@@ -1,14 +1,29 @@
-# 174. Overflow costs for bursts of small WorkerPool tasks
+# 0. Overflow costs for bursts of small WorkerPool tasks
 
-[中文](../../../zh/specs/perf/174-worker-pool.md) · English
+Moving the oldest 32 tasks when a local queue fills reduced elapsed time by 14.4% for four workers and 1024 children per parent in the extended benchmark, relative to per-item overflow. One worker with the same burst size still took longer than Crossbeam. The tables below keep the original measurements for each stage and driver separate.
 
 ## Reproduction
 
-The measurements below predate the module move. [PR #6](https://github.com/Micro-Brewery/BrewDB/pull/6) reports the rerun separately against Crossbeam (`3e4f424c`) and the previous batch implementation (`e660b7d8`). From `target/querybrew/compare.rs`, load the private module with `#[path = "../../crates/brew-runtime/src/deque.rs"]`. For older bounded builds, resolve the path in that checkout. The pool driver uses the public `WorkerPool` API.
+The measurements below predate the module move. [PR #6](https://github.com/Micro-Brewery/BrewDB/pull/6) reports the separate rerun of `8fc37887` against Crossbeam (`3e4f424c`) and the previous batch implementation (`e660b7d8`). Save `build.sh`, `compare.rs`, `pool.rs` and `run.py` from the PR under `target/querybrew/ownership/`. The build script prepares `target/querybrew/compare.rs` in a separate snapshot of each revision. It loads the moved private module with `#[path = "../../crates/brew-runtime/src/deque.rs"]` and resolves older paths in their respective snapshots. The pool driver uses the public `WorkerPool` API.
 
-Use the [PR #6 driver](https://github.com/Micro-Brewery/BrewDB/pull/6) with Rust 1.98.1 release builds on the same Xeon Platinum 8168 VM. Restrict the process to CPUs 12–16 without pinning individual threads. Run the two versions sequentially, alternating their order, with three warmups and 15 samples each in fresh processes. In the pool tests the main thread continuously submits analytical parents. Each parent uses `spawn_local` to create a burst of nearly empty children, totaling 131,072 children. Timing includes parent work, notifications and shutdown. The suffix gives worker count × children per parent. Zero means direct global submission.
+To reproduce the module move comparison, run these commands from the root of a checkout containing all three commits.
 
-Relative to merge base `3e4f424c`, revision `23ef0218` took 26.2%, 12.4% and 18.8% longer for 1×128, 1×1024 and 4×128. A rerun of the same binaries measured 29.1%, 21.5% and 19.0% regressions.
+```bash
+d=target/querybrew/ownership
+bash "$d/build.sh" 3e4f424c old
+bash "$d/build.sh" e660b7d8 current
+bash "$d/build.sh" 8fc37887 final
+python3 "$d/run.py" primary exact-old exact-current exact-final
+python3 "$d/run.py" extended old current final
+```
+
+To compare per-item and batched overflow, save the previous binaries and samples separately, then use `d90713f6` for `current` and `decb670c` for `final`. The documentation commit `e660b7d8` produced the same hashes as `decb670c` for both drivers and the release library in the original builds.
+
+## Initial comparison with Crossbeam
+
+Use Rust 1.98.1 release builds on the same Xeon Platinum 8168 VM. Restrict the process to CPUs 12–16 without pinning individual threads. Run the two versions sequentially, alternating their order, with three warmups and 15 samples each in fresh processes. In the pool tests the main thread continuously submits analytical parents. Each parent uses `spawn_local` to create a burst of nearly empty children, totaling 131,072 children. Timing includes parent work, notifications and shutdown. The suffix gives worker count × children per parent. Zero means direct global submission.
+
+Relative to the original merge base `3e4f424c`, revision `23ef0218` took 26.2%, 12.4% and 18.8% longer for 1×128, 1×1024 and 4×128. A rerun of the same binaries measured 29.1%, 21.5% and 19.0% regressions.
 
 ## Diagnosis
 
