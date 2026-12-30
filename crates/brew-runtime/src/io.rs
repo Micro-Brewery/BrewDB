@@ -5,7 +5,7 @@
 //!
 //! Core engineering guarantees:
 //! - **4 KiB+ aligned page pool** ([`AlignedIoBuffer`] / [`AlignedBufferPool`]): safe RAII
-//!   wrapper over aligned heap pages backed by `PoolBudget::IoBuffer` [`MemoryReservation`]s.
+//!   wrapper over aligned heap pages backed by `MemoryPool::IoBuffer` [`crate::MemoryReservation`]s.
 //! - **Dual-resource atomic admission**: every I/O request acquires both an [`IoPermit`]
 //!   concurrency slot and its [`AlignedIoBuffer`] memory reservation without ever holding one
 //!   resource while blocking on the other (deadlock-free).
@@ -19,23 +19,23 @@
 //!   `ftruncate`s non-4 KiB write tails to exact logical file length; degrades transparently on
 //!   `EINVAL` (`tmpfs` / `OverlayFS`) and issues `posix_fadvise(POSIX_FADV_DONTNEED)` on buffered I/O.
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use brew_common::ConfigExtension;
 use brew_common::{BrewError, ErrorKind};
 
+use crate::allocator::{Allocation, Allocator};
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;
 use crate::memory::{
-    AllocationPriority, BudgetDomain, BudgetNode, MemoryManager, MemoryPressure, MemoryReservation,
-    SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage,
+    AllocationPriority, MemoryManager, MemoryPool, MemoryPressure, MemoryTracker, SoftReclaimGuard,
+    SoftReclaimHook, SoftReclaimStage,
 };
 
 /// Opaque unique token identifying a single submitted backend I/O operation.
@@ -89,131 +89,62 @@ const POOL_SIZE_CLASSES: [usize; 5] = [4 * 1024, 16 * 1024, 64 * 1024, 256 * 102
 /// Safe RAII 4 KiB+ aligned page buffer satisfying Linux `O_DIRECT` alignment invariants.
 ///
 /// Base pointer is guaranteed to be aligned to `align` (a power of 2 >= 4096) and `capacity`
-/// is always a non-zero multiple of `align`. Backed by a `PoolBudget::IoBuffer`
-/// [`MemoryReservation`] and recycled into [`AlignedBufferPool`] when dropped under normal pressure.
+/// is always a non-zero multiple of `align`. Backed by a `MemoryPool::IoBuffer`
+/// [`crate::MemoryReservation`] and recycled into [`AlignedBufferPool`] when dropped under normal pressure.
+#[derive(Debug)]
 pub struct AlignedIoBuffer {
-    ptr: NonNull<u8>,
-    capacity: usize,
-    align: usize,
-    reservation: Option<MemoryReservation>,
+    allocation: Option<Allocation>,
     pool: Option<Weak<AlignedBufferPoolInner>>,
 }
 
-// SAFETY: `AlignedIoBuffer` uniquely owns its heap allocation (`ptr`, `capacity`, `align`),
-// never exposes aliased mutable pointers, and all associated handles (`MemoryReservation`, `Weak`)
-// are `Send + Sync`.
-unsafe impl Send for AlignedIoBuffer {}
-// SAFETY: Shared references `&AlignedIoBuffer` only expose immutable byte slices `&[u8]`.
-unsafe impl Sync for AlignedIoBuffer {}
-
-impl fmt::Debug for AlignedIoBuffer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AlignedIoBuffer")
-            .field("ptr", &self.ptr)
-            .field("capacity", &self.capacity)
-            .field("align", &self.align)
-            .field(
-                "reserved_bytes",
-                &self
-                    .reservation
-                    .as_ref()
-                    .map_or(0, MemoryReservation::reserved_bytes),
-            )
-            .finish()
-    }
-}
-
 impl AlignedIoBuffer {
-    /// Allocates a standalone zeroed aligned buffer backed by `reservation` (which must hold
-    /// exactly `capacity` bytes).
-    fn allocate_fresh(
-        capacity: usize,
-        align: usize,
-        reservation: MemoryReservation,
-        pool: Option<Weak<AlignedBufferPoolInner>>,
-    ) -> Result<Self, BrewError> {
-        debug_assert!(align.is_power_of_two() && align >= MIN_IO_ALIGN_BYTES);
-        debug_assert!(capacity > 0 && capacity.is_multiple_of(align));
-        debug_assert_eq!(reservation.reserved_bytes(), capacity);
-
-        let layout = Layout::from_size_align(capacity, align).map_err(|err| {
-            BrewError::invalid_input(format!(
-                "invalid aligned buffer layout (capacity={capacity}, align={align}): {err}"
-            ))
-        })?;
-        // SAFETY: `layout.size() == capacity > 0` and `align` is a valid power of two.
-        let raw = unsafe { alloc_zeroed(layout) };
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(BrewError::memory_limit_exceeded(format!(
-                "OS failed to allocate {capacity}-byte {align}-aligned I/O buffer"
-            )));
-        };
-
-        Ok(Self {
-            ptr,
-            capacity,
-            align,
-            reservation: Some(reservation),
-            pool,
-        })
+    const fn allocation(&self) -> &Allocation {
+        self.allocation
+            .as_ref()
+            .expect("allocation present until drop")
     }
 
-    /// Total capacity in bytes (guaranteed non-zero multiple of [`Self::align`]).
-    #[inline]
+    /// Total capacity in bytes (non-zero multiple of the alignment).
     pub const fn capacity(&self) -> usize {
-        self.capacity
+        self.allocation().capacity()
     }
 
-    /// Guaranteed alignment of the base pointer in bytes (`>= 4096`, power of 2).
-    #[inline]
+    /// Guaranteed alignment of the base pointer in bytes.
     pub const fn align(&self) -> usize {
-        self.align
+        self.allocation().align()
     }
 
-    /// Base address as an integer for alignment diagnostics/assertions.
-    #[inline]
     pub fn addr(&self) -> usize {
-        self.ptr.as_ptr() as usize
+        self.as_slice().as_ptr() as usize
     }
 
-    /// Returns an immutable view of the full aligned buffer.
-    #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: `self.ptr` points to `self.capacity` initialized bytes valid for `&self`.
-        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.capacity) }
+        self.allocation().as_slice()
     }
 
-    /// Returns a mutable view of the full aligned buffer.
-    #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: `&mut self` guarantees exclusive access to `self.capacity` initialized bytes.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.capacity) }
+        self.allocation
+            .as_mut()
+            .expect("allocation present until drop")
+            .as_mut_slice()
     }
 
-    /// Raw const pointer for kernel I/O submission (`io_uring` write).
     #[cfg(target_os = "linux")]
-    #[inline]
     pub(crate) fn as_ptr(&self) -> *const u8 {
-        self.ptr.as_ptr()
+        self.as_slice().as_ptr()
     }
 
-    /// Raw mut pointer for kernel I/O submission (`io_uring` read).
     #[cfg(target_os = "linux")]
-    #[inline]
     pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.ptr.as_ptr()
+        self.as_mut_slice().as_mut_ptr()
     }
 
-    /// Detaches this buffer from its [`AlignedBufferPool`] free list and atomically transfers
-    /// its [`MemoryReservation`] to `target` with zero transient spike on `EngineBudget`.
-    #[allow(dead_code)]
-    pub(crate) fn detach_and_transfer_budget(
-        &mut self,
-        target: &Arc<BudgetNode>,
-    ) -> Result<(), BrewError> {
-        if let Some(res) = &mut self.reservation {
-            res.transfer_to(target)?;
-        }
+    /// Detach from the pool only after successfully transferring the charge.
+    pub fn detach_and_transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError> {
+        self.allocation
+            .as_mut()
+            .expect("allocation present until drop")
+            .transfer_to(target)?;
         self.pool = None;
         Ok(())
     }
@@ -221,69 +152,24 @@ impl AlignedIoBuffer {
 
 impl Drop for AlignedIoBuffer {
     fn drop(&mut self) {
-        if self.capacity == 0 {
-            return;
-        }
-        if let Some(weak_pool) = self.pool.take()
-            && let Some(pool) = weak_pool.upgrade()
-            && let Some(reservation) = self.reservation.take()
+        if let Some(pool) = self.pool.as_ref().and_then(Weak::upgrade)
+            && let Some(allocation) = self.allocation.take()
         {
-            match pool.try_recycle(self.ptr, self.capacity, self.align, reservation) {
-                Ok(()) => {
-                    self.capacity = 0;
-                    return;
-                }
-                Err(returned_reservation) => {
-                    self.reservation = Some(returned_reservation);
-                }
-            }
+            pool.try_recycle(allocation);
         }
-
-        let layout = Layout::from_size_align(self.capacity, self.align)
-            .expect("AlignedIoBuffer layout was validated on allocation");
-        // SAFETY: `self.ptr` was allocated with `alloc_zeroed(layout)` and has not been recycled.
-        unsafe {
-            dealloc(self.ptr.as_ptr(), layout);
-        }
-        self.capacity = 0;
-    }
-}
-
-struct PooledEntry {
-    ptr: NonNull<u8>,
-    capacity: usize,
-    align: usize,
-    _reservation: MemoryReservation,
-}
-
-// SAFETY: `PooledEntry` exclusively owns its heap allocation and `MemoryReservation`.
-unsafe impl Send for PooledEntry {}
-
-impl Drop for PooledEntry {
-    fn drop(&mut self) {
-        if self.capacity == 0 {
-            return;
-        }
-        let layout = Layout::from_size_align(self.capacity, self.align)
-            .expect("PooledEntry layout was validated on allocation");
-        // SAFETY: `self.ptr` was allocated with `alloc_zeroed(layout)` and uniquely owned.
-        unsafe {
-            dealloc(self.ptr.as_ptr(), layout);
-        }
-        self.capacity = 0;
     }
 }
 
 struct PoolFreeLists {
-    buckets: [Vec<PooledEntry>; POOL_SIZE_CLASSES.len()],
+    buckets: [Vec<Allocation>; POOL_SIZE_CLASSES.len()],
     cached_bytes: usize,
 }
 
 struct AlignedBufferPoolInner {
     align_bytes: usize,
     max_cached_bytes: usize,
-    io_budget: Arc<BudgetNode>,
-    memory_manager: MemoryManager,
+    io_tracker: Arc<MemoryTracker>,
+    memory_manager: Arc<MemoryManager>,
     free_lists: Mutex<PoolFreeLists>,
     allocations_total: AtomicU64,
     reuses_total: AtomicU64,
@@ -319,7 +205,7 @@ impl AlignedBufferPoolInner {
         align_up_usize(needed, eff_align)
     }
 
-    fn try_pop_cached(&self, capacity: usize, align: usize) -> Option<PooledEntry> {
+    fn try_pop_cached(&self, capacity: usize, align: usize) -> Option<Allocation> {
         let idx = self.size_class_index(capacity)?;
         let mut lists = self
             .free_lists
@@ -327,71 +213,47 @@ impl AlignedBufferPoolInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let pos = lists.buckets[idx]
             .iter()
-            .rposition(|e| e.capacity == capacity && e.align >= align)?;
+            .rposition(|e| e.align() >= align)?;
         let entry = lists.buckets[idx].swap_remove(pos);
-        lists.cached_bytes = lists.cached_bytes.saturating_sub(entry.capacity);
+        lists.cached_bytes = lists.cached_bytes.saturating_sub(entry.capacity());
         Some(entry)
     }
 
-    fn try_recycle(
-        &self,
-        ptr: NonNull<u8>,
-        capacity: usize,
-        align: usize,
-        reservation: MemoryReservation,
-    ) -> Result<(), MemoryReservation> {
-        // Never hoard buffers under Soft/Hard/Critical pressure or for non-normal reservations.
+    fn try_recycle(&self, allocation: Allocation) {
         if self.memory_manager.pressure() != MemoryPressure::Normal
-            || reservation.priority() != AllocationPriority::Normal
+            || allocation.priority() != AllocationPriority::Normal
         {
-            return Err(reservation);
+            return;
         }
+        let capacity = allocation.capacity();
         let Some(idx) = self.size_class_index(capacity) else {
-            return Err(reservation);
+            return;
         };
-        let mut lists = self
-            .free_lists
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if lists.cached_bytes.saturating_add(capacity) > self.max_cached_bytes {
-            return Err(reservation);
+        let mut lists = self.free_lists.lock().unwrap_or_else(|e| e.into_inner());
+        if capacity <= self.max_cached_bytes - lists.cached_bytes
+            && lists.buckets[idx].try_reserve(1).is_ok()
+        {
+            lists.buckets[idx].push(allocation);
+            lists.cached_bytes += capacity;
         }
-        lists.cached_bytes += capacity;
-        lists.buckets[idx].push(PooledEntry {
-            ptr,
-            capacity,
-            align,
-            _reservation: reservation,
-        });
-        Ok(())
     }
 
     fn reclaim_cached(&self, target_bytes: usize) -> usize {
-        let mut freed_entries = Vec::new();
-        let mut freed_bytes = 0usize;
-        {
-            let mut lists = self
-                .free_lists
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            // Reclaim largest idle buffers first to shed memory quickly.
-            for bucket in lists.buckets.iter_mut().rev() {
-                while freed_bytes < target_bytes {
-                    let Some(entry) = bucket.pop() else {
-                        break;
-                    };
-                    freed_bytes = freed_bytes.saturating_add(entry.capacity);
-                    freed_entries.push(entry);
-                }
-                if freed_bytes >= target_bytes {
+        // Avoid allocating a temporary vector during memory pressure. Drop
+        // each block outside the lock so a release never blocks pool access.
+        let mut freed = 0;
+        while freed < target_bytes {
+            let entry = {
+                let mut lists = self.free_lists.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(entry) = lists.buckets.iter_mut().rev().find_map(Vec::pop) else {
                     break;
-                }
-            }
-            lists.cached_bytes = lists.cached_bytes.saturating_sub(freed_bytes);
+                };
+                lists.cached_bytes -= entry.capacity();
+                entry
+            };
+            freed = freed.saturating_add(entry.capacity());
         }
-        // Drop entries outside the lock so memory deallocation and reservation release don't block pool ops.
-        drop(freed_entries);
-        freed_bytes
+        freed
     }
 
     fn cached_bytes(&self) -> usize {
@@ -402,18 +264,18 @@ impl AlignedBufferPoolInner {
     }
 }
 
-/// Self-implemented 4 KiB+ aligned page buffer pool accounted to `PoolBudget::IoBuffer`.
+/// Self-implemented 4 KiB+ aligned page buffer pool accounted to `MemoryPool::IoBuffer`.
 #[derive(Debug, Clone)]
 pub struct AlignedBufferPool {
     inner: Arc<AlignedBufferPoolInner>,
 }
 
 impl AlignedBufferPool {
-    /// Creates a new [`AlignedBufferPool`] backed by `memory_manager`'s `PoolBudget::IoBuffer`.
+    /// Creates a new [`AlignedBufferPool`] backed by `memory_manager`'s `MemoryPool::IoBuffer`.
     pub fn new(
         align_bytes: usize,
         pool_limit_bytes: usize,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
     ) -> Result<Self, BrewError> {
         if !align_bytes.is_power_of_two() || align_bytes < MIN_IO_ALIGN_BYTES {
             return Err(BrewError::invalid_input(format!(
@@ -426,16 +288,16 @@ impl AlignedBufferPool {
             )));
         }
 
-        let io_budget = memory_manager.pool_budget(BudgetDomain::IoBuffer)?;
-        let effective_limit = pool_limit_bytes.min(memory_manager.limit_bytes());
-        io_budget.set_limit_bytes(effective_limit)?;
+        let io_tracker = memory_manager.pool_tracker(MemoryPool::IoBuffer);
+        let effective_limit = pool_limit_bytes.min(memory_manager.engine_limit_bytes());
+        io_tracker.set_limit_bytes(effective_limit)?;
 
         let max_cached_bytes = (effective_limit / 4).min(8 * 1024 * 1024);
         Ok(Self {
             inner: Arc::new(AlignedBufferPoolInner {
                 align_bytes,
                 max_cached_bytes,
-                io_budget,
+                io_tracker,
                 memory_manager: memory_manager.clone(),
                 free_lists: Mutex::new(PoolFreeLists {
                     buckets: Default::default(),
@@ -455,60 +317,35 @@ impl AlignedBufferPool {
         priority: AllocationPriority,
     ) -> Result<AlignedIoBuffer, BrewError> {
         let eff_align = align.max(self.inner.align_bytes);
-        if !eff_align.is_power_of_two() {
+        if !align.is_power_of_two() {
             return Err(BrewError::invalid_input(format!(
-                "aligned buffer alignment must be power of 2, got {eff_align}"
+                "aligned buffer alignment must be power of 2, got {align}"
             )));
         }
         let capacity = self.inner.round_up_capacity(min_bytes, eff_align)?;
 
-        // Fast path: reuse a cached aligned buffer with its existing MemoryReservation.
-        if let Some(mut entry) = self.inner.try_pop_cached(capacity, eff_align) {
-            let ptr = entry.ptr;
-            let cap = entry.capacity;
-            let entry_align = entry.align;
-            // Disarm PooledEntry::drop before moving raw pointer and reservation out.
-            entry.capacity = 0;
-            // Extract reservation by swapping with an empty placeholder.
-            let empty_res = self.inner.io_budget.empty_reservation(priority);
-            let reservation = std::mem::replace(&mut entry._reservation, empty_res);
+        let allocation = if let Some(entry) = self.inner.try_pop_cached(capacity, eff_align) {
             self.inner.reuses_total.fetch_add(1, Ordering::Relaxed);
-            return Ok(AlignedIoBuffer {
-                ptr,
-                capacity: cap,
-                align: entry_align,
-                reservation: Some(reservation),
-                pool: Some(Arc::downgrade(&self.inner)),
-            });
-        }
-
-        // Slow path: reserve from PoolBudget::IoBuffer; if constrained by idle cached buffers in
-        // other size classes, reclaim cached buffers and retry once.
-        let reservation = match self
-            .inner
-            .io_budget
-            .reserve_with_priority(capacity, priority)
-        {
-            Ok(res) => res,
-            Err(first_err) => {
-                let freed = self.inner.reclaim_cached(capacity);
-                if freed > 0 {
-                    self.inner
-                        .io_budget
-                        .reserve_with_priority(capacity, priority)?
-                } else {
-                    return Err(first_err);
-                }
-            }
+            entry
+        } else {
+            let layout = std::alloc::Layout::from_size_align(capacity, eff_align)
+                .map_err(|_| BrewError::invalid_input("invalid aligned I/O layout"))?;
+            let tracker = &self.inner.io_tracker;
+            let reserve = || tracker.reserve_with_priority(capacity, priority);
+            let reservation = match reserve() {
+                Ok(token) => token,
+                Err(_) if self.inner.reclaim_cached(capacity) > 0 => reserve()?,
+                Err(err) => return Err(err),
+            };
+            let fresh = Allocator::with_priority(tracker.clone(), priority)
+                .allocate_reserved(layout, reservation)?;
+            self.inner.allocations_total.fetch_add(1, Ordering::Relaxed);
+            fresh
         };
-
-        self.inner.allocations_total.fetch_add(1, Ordering::Relaxed);
-        AlignedIoBuffer::allocate_fresh(
-            capacity,
-            eff_align,
-            reservation,
-            Some(Arc::downgrade(&self.inner)),
-        )
+        Ok(AlignedIoBuffer {
+            allocation: Some(allocation),
+            pool: Some(Arc::downgrade(&self.inner)),
+        })
     }
 
     /// Reclaims up to `target_bytes` of idle cached buffers back to `MemoryManager`.
@@ -2022,7 +1859,10 @@ impl fmt::Debug for IoManager {
 impl IoManager {
     /// Creates an [`IoManager`] selecting [`IoUringBackend`] on Linux when configured and
     /// permitted by the kernel, transparently falling back to [`PosixPoolBackend`] otherwise.
-    pub fn new(cfg: IoManagerConfig, memory_manager: &MemoryManager) -> Result<Self, BrewError> {
+    pub fn new(
+        cfg: IoManagerConfig,
+        memory_manager: &Arc<MemoryManager>,
+    ) -> Result<Self, BrewError> {
         cfg.validate()?;
 
         let (backend, io_uring_active, fallback_reason): (
@@ -2032,8 +1872,8 @@ impl IoManager {
         ) = {
             #[cfg(target_os = "linux")]
             {
-                if cfg.io_uring_enabled {
-                    match IoUringBackend::new(cfg.io_uring_entries) {
+                if cfg.uring_enabled {
+                    match IoUringBackend::new(cfg.uring_entries) {
                         Ok(uring) => (Arc::new(uring), true, None),
                         Err(err) => {
                             let posix = PosixPoolBackend::new(cfg.posix_pool_threads)?;
@@ -2052,7 +1892,7 @@ impl IoManager {
             #[cfg(not(target_os = "linux"))]
             {
                 let posix = PosixPoolBackend::new(cfg.posix_pool_threads)?;
-                let reason = if cfg.io_uring_enabled {
+                let reason = if cfg.uring_enabled {
                     Some("io_uring unavailable on non-Linux platform".to_owned())
                 } else {
                     None
@@ -2073,7 +1913,7 @@ impl IoManager {
     /// Creates an [`IoManager`] using an explicitly supplied [`IoBackend`] implementation.
     pub fn with_backend(
         cfg: IoManagerConfig,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
         backend: Arc<dyn IoBackend>,
     ) -> Result<Self, BrewError> {
         cfg.validate()?;
@@ -2083,13 +1923,16 @@ impl IoManager {
 
     fn from_parts(
         cfg: IoManagerConfig,
-        memory_manager: &MemoryManager,
+        memory_manager: &Arc<MemoryManager>,
         backend: Arc<dyn IoBackend>,
         io_uring_active: bool,
         io_uring_fallback_reason: Option<String>,
     ) -> Result<Self, BrewError> {
-        let buffer_pool =
-            AlignedBufferPool::new(cfg.align_bytes, cfg.buffer_pool_bytes, memory_manager)?;
+        let buffer_pool = AlignedBufferPool::new(
+            cfg.align_bytes,
+            cfg.buffer_pool_bytes.as_usize()?,
+            memory_manager,
+        )?;
         let reserved_commit_slots = cfg.reserved_commit_slots();
         let general_slots = cfg.general_slots();
 
@@ -2101,9 +1944,9 @@ impl IoManager {
                 active_reserved: 0,
             }),
             cvar: Condvar::new(),
-            initial_readahead_bytes: cfg.readahead_window_bytes,
+            initial_readahead_bytes: cfg.readahead_window_bytes.as_usize()?,
             align_bytes: cfg.align_bytes,
-            readahead_window_bytes: AtomicUsize::new(cfg.readahead_window_bytes),
+            readahead_window_bytes: AtomicUsize::new(cfg.readahead_window_bytes.as_usize()?),
             readahead_shrink_total: AtomicU64::new(0),
             backpressure_wait_total: AtomicU64::new(0),
         });
@@ -2113,7 +1956,7 @@ impl IoManager {
             io_uring_active,
             io_uring_fallback_reason,
             align_bytes: cfg.align_bytes,
-            admission_timeout: cfg.admission_timeout,
+            admission_timeout: Duration::from_millis(cfg.admission_timeout_ms),
             admission,
             buffer_pool,
             next_token: AtomicU64::new(1),

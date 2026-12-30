@@ -1,4 +1,4 @@
-//! Contract tests for `RuntimeConfig` (`runtime.*`) and `MemoryWatermarks`.
+//! Contract tests for `RuntimeConfig` (`runtime.*`) and `MemoryManagerConfig`.
 
 use std::time::Duration;
 
@@ -7,18 +7,18 @@ use brew_common::{
     ErrorKind, Ratio,
 };
 use brew_runtime::{
-    BufferManagerConfig, BufferOptions, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO,
-    DEFAULT_BUFFER_CAPACITY_BYTES, DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES,
-    DEFAULT_BUFFER_S3FIFO_SMALL_RATIO, DEFAULT_ENGINE_MEMORY_LIMIT_BYTES,
-    DEFAULT_IO_ADMISSION_TIMEOUT_MS, DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_BUFFER_POOL_BYTES,
-    DEFAULT_IO_DIRECT_ENABLED, DEFAULT_IO_MAX_CONCURRENCY, DEFAULT_IO_POSIX_POOL_THREADS,
-    DEFAULT_IO_READAHEAD_WINDOW_BYTES, DEFAULT_IO_RESERVED_COMMIT_RATIO, DEFAULT_IO_URING_ENABLED,
-    DEFAULT_IO_URING_ENTRIES, DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO,
-    DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS, DEFAULT_MEMORY_SOFT_LIMIT_RATIO,
-    DEFAULT_MEMORY_SPILL_LIMIT_RATIO, DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
-    DEFAULT_RESERVED_HEADROOM_RATIO, DEFAULT_THREAD_LOCAL_SLAB_BYTES, FileSystem, IoManagerConfig,
-    IoOptions, MAX_BUFFER_SHARDS, MIN_BUFFER_SHARDS, MemoryManager, MemoryOptions, MemoryPressure,
-    MemoryWatermarks, RuntimeConfig, WorkerPool, WorkerPoolOptions,
+    BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,
+    DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES, DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
+    DEFAULT_ENGINE_MEMORY_LIMIT_BYTES, DEFAULT_IO_ADMISSION_TIMEOUT_MS, DEFAULT_IO_ALIGN_BYTES,
+    DEFAULT_IO_BUFFER_POOL_BYTES, DEFAULT_IO_DIRECT_ENABLED, DEFAULT_IO_MAX_CONCURRENCY,
+    DEFAULT_IO_POSIX_POOL_THREADS, DEFAULT_IO_READAHEAD_WINDOW_BYTES,
+    DEFAULT_IO_RESERVED_COMMIT_RATIO, DEFAULT_IO_URING_ENABLED, DEFAULT_IO_URING_ENTRIES,
+    DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS,
+    DEFAULT_MEMORY_SOFT_LIMIT_RATIO, DEFAULT_MEMORY_SPILL_LIMIT_RATIO,
+    DEFAULT_QUERY_MEMORY_LIMIT_BYTES, DEFAULT_RESERVED_HEADROOM_RATIO,
+    DEFAULT_THREAD_LOCAL_SLAB_BYTES, FileSystem, IoManagerConfig, MAX_BUFFER_SHARDS,
+    MIN_BUFFER_SHARDS, MemoryManager, MemoryManagerConfig, MemoryPressure, RuntimeConfig,
+    WorkerPool, WorkerPoolConfig,
 };
 
 #[test]
@@ -28,8 +28,8 @@ fn runtime_config_registration_defaults_and_dotted_keys() {
         .register(&mut opts)
         .expect("default RuntimeConfig must validate and register");
 
-    let worker = opts.extension::<WorkerPoolOptions>().unwrap();
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let worker = opts.extension::<WorkerPoolConfig>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert!(worker.threads >= 1);
     assert!(!worker.pin_cpu_affinity);
     assert_eq!(
@@ -62,10 +62,7 @@ fn runtime_config_registration_defaults_and_dotted_keys() {
         memory.hard_limit_ratio.get(),
         DEFAULT_MEMORY_HARD_LIMIT_RATIO
     );
-    assert!(
-        (memory.watermarks().reserved_headroom_ratio() - DEFAULT_RESERVED_HEADROOM_RATIO).abs()
-            < 1e-12
-    );
+    assert!((memory.reserved_headroom_ratio() - DEFAULT_RESERVED_HEADROOM_RATIO).abs() < 1e-12);
     assert_eq!(memory.reclaim_timeout_ms, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS);
     assert_eq!(
         memory.reclaim_timeout(),
@@ -128,8 +125,8 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
     ])
     .expect("valid BREWDB_RUNTIME__* env vars must apply");
 
-    let worker = opts.extension::<WorkerPoolOptions>().unwrap();
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let worker = opts.extension::<WorkerPoolConfig>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert_eq!(worker.threads, 4);
     assert_eq!(memory.limit_bytes, ByteSize::from_gib(2).unwrap());
     assert_eq!(memory.soft_limit_ratio, Ratio::new(0.70).unwrap());
@@ -168,7 +165,7 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
         .unwrap();
     assert_eq!(
         updated
-            .extension::<MemoryOptions>()
+            .extension::<MemoryManagerConfig>()
             .unwrap()
             .hard_limit_ratio,
         Ratio::new(0.91).unwrap()
@@ -185,7 +182,7 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
     assert_eq!(
         store
             .snapshot()
-            .extension::<MemoryOptions>()
+            .extension::<MemoryManagerConfig>()
             .unwrap()
             .soft_limit_ratio,
         Ratio::new(0.72).unwrap()
@@ -276,23 +273,32 @@ fn runtime_config_rejects_invalid_watermarks_threads_and_zero_limits() {
     }
 
     // Direct struct validation checks.
-    let raw = WorkerPoolOptions {
+    let raw = WorkerPoolConfig {
         threads: 0,
-        ..WorkerPoolOptions::default()
+        ..WorkerPoolConfig::default()
     };
     assert_eq!(raw.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
 
-    assert!(MemoryWatermarks::new(0.75, 0.85, 0.92).is_ok());
-    assert!(MemoryWatermarks::new(0.50, 0.70, 0.95).is_ok());
-    assert!(MemoryWatermarks::new(0.49, 0.70, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.80, 0.80, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.75, 0.92, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.75, 0.85, 0.96).is_err());
+    let validate_ratios = |soft, spill, hard| {
+        MemoryManagerConfig {
+            soft_limit_ratio: Ratio::new(soft).unwrap(),
+            spill_limit_ratio: Ratio::new(spill).unwrap(),
+            hard_limit_ratio: Ratio::new(hard).unwrap(),
+            ..Default::default()
+        }
+        .validate()
+    };
+    assert!(validate_ratios(0.75, 0.85, 0.92).is_ok());
+    assert!(validate_ratios(0.50, 0.70, 0.95).is_ok());
+    assert!(validate_ratios(0.49, 0.70, 0.92).is_err());
+    assert!(validate_ratios(0.80, 0.80, 0.92).is_err());
+    assert!(validate_ratios(0.75, 0.92, 0.92).is_err());
+    assert!(validate_ratios(0.75, 0.85, 0.96).is_err());
 }
 
 #[test]
 fn memory_watermarks_byte_thresholds_and_pressure_boundaries() {
-    let wm = MemoryWatermarks::default();
+    let wm = MemoryManagerConfig::default();
     let limit = 10_000;
     assert_eq!(wm.soft_limit_bytes(limit), 7_500);
     assert_eq!(wm.spill_limit_bytes(limit), 8_500);
@@ -301,10 +307,10 @@ fn memory_watermarks_byte_thresholds_and_pressure_boundaries() {
 
     assert_eq!(wm.pressure_for(0, limit), MemoryPressure::Normal);
     assert_eq!(wm.pressure_for(7_499, limit), MemoryPressure::Normal);
-    assert_eq!(wm.pressure_for(7_500, limit), MemoryPressure::Soft);
-    assert_eq!(wm.pressure_for(8_499, limit), MemoryPressure::Soft);
-    assert_eq!(wm.pressure_for(8_500, limit), MemoryPressure::Hard);
-    assert_eq!(wm.pressure_for(9_199, limit), MemoryPressure::Hard);
+    assert_eq!(wm.pressure_for(7_500, limit), MemoryPressure::Reclaim);
+    assert_eq!(wm.pressure_for(8_499, limit), MemoryPressure::Reclaim);
+    assert_eq!(wm.pressure_for(8_500, limit), MemoryPressure::Spill);
+    assert_eq!(wm.pressure_for(9_199, limit), MemoryPressure::Spill);
     assert_eq!(wm.pressure_for(9_200, limit), MemoryPressure::Critical);
     assert_eq!(wm.pressure_for(10_000, limit), MemoryPressure::Critical);
 }
@@ -316,8 +322,8 @@ fn runtime_config_buffer_and_io_defaults_mutability_and_validation() {
         .register(&mut opts)
         .expect("default RuntimeConfig must register cleanly");
 
-    let buffer = opts.extension::<BufferOptions>().unwrap();
-    let io = opts.extension::<IoOptions>().unwrap();
+    let buffer = opts.extension::<BufferManagerConfig>().unwrap();
+    let io = opts.extension::<IoManagerConfig>().unwrap();
     assert_eq!(
         buffer.capacity_bytes.as_u64(),
         DEFAULT_BUFFER_CAPACITY_BYTES
@@ -382,13 +388,11 @@ fn runtime_config_buffer_and_io_defaults_mutability_and_validation() {
         ConfigMutability::DynamicSystem
     );
 
-    // Derived typed configs validate and compute reserved commit slots (>= 2, ~15%).
-    let buf_cfg: BufferManagerConfig = buffer.buffer_manager_config().unwrap();
-    buf_cfg.validate().unwrap();
-    let io_cfg: IoManagerConfig = io.io_manager_config().unwrap();
-    io_cfg.validate().unwrap();
-    assert_eq!(io_cfg.reserved_commit_slots(), 10); // ceil(64 * 0.15) = 10
-    assert_eq!(io_cfg.general_slots(), 54);
+    // Registered configs validate and compute reserved commit slots (>= 2, ~15%).
+    buffer.validate().unwrap();
+    io.validate().unwrap();
+    assert_eq!(io.reserved_commit_slots(), 10); // ceil(64 * 0.15) = 10
+    assert_eq!(io.general_slots(), 54);
 
     // Invalid buffer / io configurations are deterministically rejected.
     let invalid_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
@@ -461,7 +465,7 @@ fn runtime_config_buffer_and_io_defaults_mutability_and_validation() {
 }
 
 #[test]
-fn runtime_options_are_consumed_without_registering_internal_policies() {
+fn runtime_configs_are_consumed_without_registering_internal_policies() {
     let mut opts = ConfigOptions::new();
     RuntimeConfig::default().register(&mut opts).unwrap();
     assert_eq!(opts.entries().len(), 26);
@@ -484,45 +488,60 @@ fn runtime_options_are_consumed_without_registering_internal_policies() {
         ("BREWDB_RUNTIME__MEMORY__LIMIT_RATIO", "0.5"),
         ("BREWDB_RUNTIME__MEMORY__LIMIT_BYTES", "128MiB"),
         ("BREWDB_RUNTIME__IO__DIRECT_ENABLED", "false"),
+        ("BREWDB_RUNTIME__BUFFER__CAPACITY_BYTES", "8MiB"),
         ("BREWDB_RUNTIME__IO__ALIGN_BYTES", "8192"),
+        ("BREWDB_RUNTIME__IO__URING_ENABLED", "false"),
+        ("BREWDB_RUNTIME__IO__MAX_CONCURRENCY", "20"),
+        ("BREWDB_RUNTIME__IO__RESERVED_COMMIT_RATIO", "0.25"),
+        ("BREWDB_RUNTIME__IO__READAHEAD_WINDOW_BYTES", "2MiB"),
     ])
     .unwrap();
     assert!(RuntimeConfig::default().register(&mut opts).is_err());
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert_eq!(
-        MemoryManager::from_options(memory, 128 << 20)
+        MemoryManager::new(memory.clone(), 128 << 20)
             .unwrap()
-            .limit_bytes(),
+            .engine_limit_bytes(),
         64 << 20
     );
     assert_eq!(
-        MemoryManager::from_options(memory, 512 << 20)
+        MemoryManager::new(memory.clone(), 512 << 20)
             .unwrap()
-            .limit_bytes(),
+            .engine_limit_bytes(),
         128 << 20
     );
-    assert!(MemoryManager::from_options(memory, 1).is_err());
-    let io = opts
-        .extension::<IoOptions>()
-        .unwrap()
-        .io_manager_config()
-        .unwrap();
-    let fs = FileSystem::from_io_config(&io).unwrap();
+    assert!(MemoryManager::new(memory.clone(), 1).is_err());
+    let io = opts.extension::<IoManagerConfig>().unwrap();
+    let fs = FileSystem::from_io_config(io).unwrap();
     assert!(!fs.default_direct_io());
     assert_eq!(fs.align_bytes(), 8192);
-    let pool = WorkerPool::new(opts.extension::<WorkerPoolOptions>().unwrap().clone()).unwrap();
+    let manager = MemoryManager::new(memory.clone(), 512 << 20).unwrap();
+    let buffer = brew_runtime::BufferManager::new(
+        opts.extension::<BufferManagerConfig>().unwrap().clone(),
+        &manager,
+    )
+    .unwrap();
+    assert_eq!(buffer.metrics_snapshot().capacity_bytes, 8 << 20);
+    let io = brew_runtime::IoManager::new(io.clone(), &manager).unwrap();
+    let metrics = io.metrics_snapshot();
+    assert!(!metrics.io_uring_active);
+    assert_eq!(metrics.align_bytes, 8192);
+    assert_eq!(metrics.reserved_commit_slots, 5);
+    assert_eq!(metrics.general_slots, 15);
+    assert_eq!(metrics.readahead_window_bytes, 2 << 20);
+    let pool = WorkerPool::new(opts.extension::<WorkerPoolConfig>().unwrap().clone()).unwrap();
     assert_eq!(pool.worker_count(), 4);
     assert_eq!(pool.background_quota(), 1);
     let store = ConfigStore::new(opts).unwrap();
     let old = store.snapshot();
     let key = "runtime.worker.background_max_workers_ratio";
     let snapshot = store.apply_dynamic_system(&[(key, "0.5")]).unwrap();
-    let worker = snapshot.extension::<WorkerPoolOptions>().unwrap();
+    let worker = snapshot.extension::<WorkerPoolConfig>().unwrap();
     pool.set_background_max_workers_ratio(worker.background_max_workers_ratio)
         .unwrap();
     assert_eq!(pool.background_quota(), 2);
     assert_eq!(
-        old.extension::<WorkerPoolOptions>()
+        old.extension::<WorkerPoolConfig>()
             .unwrap()
             .background_quota(),
         1
@@ -530,7 +549,7 @@ fn runtime_options_are_consumed_without_registering_internal_policies() {
     let reset = store.reset_dynamic_system(key).unwrap();
     assert_eq!(
         reset
-            .extension::<WorkerPoolOptions>()
+            .extension::<WorkerPoolConfig>()
             .unwrap()
             .background_quota(),
         1
@@ -560,7 +579,7 @@ fn failed_namespace_registration_or_cross_field_update_is_atomic() {
     assert!(err.to_string().contains("runtime.io.align_bytes"));
     assert!(!opts.is_overridden("runtime.worker.threads"));
     assert_eq!(
-        opts.extension::<IoOptions>().unwrap().align_bytes,
+        opts.extension::<IoManagerConfig>().unwrap().align_bytes,
         DEFAULT_IO_ALIGN_BYTES
     );
 }

@@ -6,13 +6,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
-use brew_common::{DatabaseId, ErrorKind};
+use brew_common::{ByteSize, DatabaseId, ErrorKind, Ratio};
 use brew_runtime::{
     CachePolicy, FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager,
-    IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, MemoryWatermarks, OpenPurpose,
-    PosixPoolBackend, resolve_local_path,
+    IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, OpenPurpose, PosixPoolBackend,
+    resolve_local_path,
 };
 
 struct TempDirGuard(PathBuf);
@@ -228,7 +227,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
         .open(&uri, FileOpenOptions::read_only_block(id_v2))
         .unwrap();
 
-    let mm = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
     let io = IoManager::with_backend(
         IoManagerConfig::default(),
         &mm,
@@ -250,10 +249,13 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     let base_dir = std::env::temp_dir();
     let dir = TempDirGuard::in_base(&base_dir, "brew_rt_direct");
 
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 128 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: ByteSize::from_bytes(128 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
 
     let fs = FileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
@@ -281,7 +283,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     // 1. Explicit PosixPoolBackend validation.
     let posix_io = IoManager::with_backend(
         IoManagerConfig {
-            io_uring_enabled: false,
+            uring_enabled: false,
             ..IoManagerConfig::default()
         },
         &mm,
@@ -303,8 +305,8 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     {
         let uring_io = IoManager::new(
             IoManagerConfig {
-                io_uring_enabled: true,
-                direct_io_enabled: true,
+                uring_enabled: true,
+                direct_enabled: true,
                 ..IoManagerConfig::default()
             },
             &mm,
@@ -368,10 +370,13 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
 
 #[test]
 fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
 
@@ -477,21 +482,24 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
 fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     // Configure tight IoBuffer pool (64 KiB) and 10 concurrency slots with 20% reserved (8 general + 2 reserved commit).
     const KIB: usize = 1024;
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 512 * KIB,
-        thread_slab_bytes: 16 * KIB,
-        default_query_limit_bytes: 256 * KIB,
-        watermarks: MemoryWatermarks::new(0.75, 0.85, 0.92).unwrap(),
-        reclaim_timeout: Duration::from_millis(100),
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: ByteSize::from_bytes((512 * KIB) as u64),
+            thread_slab_bytes: ByteSize::from_bytes((16 * KIB) as u64),
+            default_query_limit_bytes: ByteSize::from_bytes((256 * KIB) as u64),
+            reclaim_timeout_ms: 100,
+            ..Default::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
 
     let io_cfg = IoManagerConfig {
         max_concurrency: 10,
-        reserved_commit_ratio: 0.20, // 2 reserved commit slots, 8 general slots
-        buffer_pool_bytes: 64 * KIB,
-        readahead_window_bytes: 256 * KIB,
-        admission_timeout: Duration::from_millis(100),
+        reserved_commit_ratio: Ratio::new(0.20).unwrap(), // 2 reserved commit slots, 8 general slots
+        buffer_pool_bytes: ByteSize::from_bytes((64 * KIB) as u64),
+        readahead_window_bytes: ByteSize::from_bytes((256 * KIB) as u64),
+        admission_timeout_ms: 100,
         ..IoManagerConfig::default()
     };
     assert_eq!(io_cfg.general_slots(), 8);
@@ -571,7 +579,7 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     let initial_ra = io.readahead_window_bytes();
     assert_eq!(initial_ra, 256 * KIB);
     let q_budget = mm
-        .create_query_budget(brew_common::QueryId::new_v7(), Some(450 * KIB))
+        .create_query_tracker(brew_common::QueryId::new_v7(), Some(450 * KIB))
         .unwrap();
     // 400 KiB > 75% of 512 KiB (384 KiB) -> enters Soft pressure and fires SoftReclaimHook!
     let _pressure_res = q_budget.reserve(400 * KIB).unwrap();
@@ -580,4 +588,47 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
         "MemoryManager Soft watermark must shrink IoManager readahead window"
     );
     assert!(io.metrics_snapshot().readahead_shrink_total >= 1);
+}
+
+#[test]
+fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
+    use brew_runtime::{AlignedBufferPool, AllocationPriority::Normal, MemoryPool};
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            thread_slab_bytes: ByteSize::from_bytes(1),
+            ..Default::default()
+        },
+        usize::MAX,
+    )
+    .unwrap();
+    let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
+    let target = mm.pool_tracker(MemoryPool::BufferManager);
+    let io = mm.pool_tracker(MemoryPool::IoBuffer);
+    target.set_limit_bytes(1).unwrap();
+    assert!(pool.try_acquire(usize::MAX, 4096, Normal).is_err());
+    assert!(pool.try_acquire(1, 3, Normal).is_err());
+    let mut buf = pool.try_acquire(2, 4096, Normal).unwrap();
+    let addr = buf.addr();
+    let before = mm.root_tracker().allocation_stats();
+    assert_eq!(before.live_bytes, 4096);
+    assert!(buf.detach_and_transfer_to(&target).is_err());
+    drop(buf);
+    assert_eq!(pool.cached_bytes(), 4096);
+    assert_eq!(io.allocation_stats(), before);
+    let mut reused = pool.try_acquire(1, 4096, Normal).unwrap();
+    assert_eq!(reused.addr(), addr);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 4096);
+    assert_eq!(mm.root_tracker().allocation_stats(), before);
+    target.set_limit_bytes(4096).unwrap();
+    reused.detach_and_transfer_to(&target).unwrap();
+    assert_eq!(mm.root_tracker().allocation_stats(), before);
+    assert_eq!(io.allocation_stats().live_bytes, 0);
+    assert_eq!(target.allocation_stats().live_bytes, 4096);
+    drop(reused);
+    assert_eq!(pool.cached_bytes(), 0);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    drop(pool.try_acquire(1, 4096, Normal).unwrap());
+    assert_eq!(pool.drain_cached(), 4096);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+    assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 8192);
 }

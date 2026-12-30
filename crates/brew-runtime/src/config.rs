@@ -13,13 +13,13 @@ use crate::memory::MemoryPressure;
 /// Default `ThreadLocalSlab` capacity (`512 KiB`), per `runtime.md` §4.2 / §7.1.
 pub const DEFAULT_THREAD_LOCAL_SLAB_BYTES: usize = 512 * 1024;
 
-/// Default `EngineBudget` hard ceiling (`4 GiB`) when not overridden by system sizing.
+/// Default `engine budget` hard ceiling (`4 GiB`) when not overridden by system sizing.
 pub const DEFAULT_ENGINE_MEMORY_LIMIT_BYTES: u64 = 4 * ByteSize::GIB;
 
 /// Default per-query memory budget ceiling (`512 MiB`).
 pub const DEFAULT_QUERY_MEMORY_LIMIT_BYTES: u64 = 512 * ByteSize::MIB;
 
-/// Default `EngineBudget` ratio of available physical memory (`80%`).
+/// Default `engine budget` ratio of available physical memory (`80%`).
 pub const DEFAULT_MEMORY_LIMIT_RATIO: f64 = 0.80;
 
 /// Default background worker concurrency cap ratio (`25%`).
@@ -131,118 +131,6 @@ fn default_ratio(value: f64) -> Ratio {
     Ratio::new(value).expect("compiled-in default ratio must be in [0.0, 1.0]")
 }
 
-/// Validated 4-stage memory watermarks guarding the `ReservedHeadroom` survival margin.
-///
-/// Enforces invariant V1 (`docs/zh/design/runtime.md` §4.4 and `docs/zh/design/server.md` §7.1):
-/// `0.50 <= soft_limit_ratio < spill_limit_ratio < hard_limit_ratio <= 0.95`,
-/// preserving at least `5%` (default `8%`) `ReservedHeadroom` (`1.0 - hard_limit_ratio`)
-/// exclusively for `AllocationPriority::CriticalCommit` paths.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MemoryWatermarks {
-    /// Soft watermark (`[0.50, spill)`): enters [`MemoryPressure::Soft`].
-    pub soft_limit_ratio: Ratio,
-    /// Spill watermark (`(soft, hard)`): enters [`MemoryPressure::Hard`] (active spill).
-    pub spill_limit_ratio: Ratio,
-    /// Hard watermark (`(spill, 0.95]`): enters [`MemoryPressure::Critical`]; normal allocations stop here.
-    pub hard_limit_ratio: Ratio,
-}
-
-impl Default for MemoryWatermarks {
-    fn default() -> Self {
-        Self {
-            soft_limit_ratio: default_ratio(DEFAULT_MEMORY_SOFT_LIMIT_RATIO),
-            spill_limit_ratio: default_ratio(DEFAULT_MEMORY_SPILL_LIMIT_RATIO),
-            hard_limit_ratio: default_ratio(DEFAULT_MEMORY_HARD_LIMIT_RATIO),
-        }
-    }
-}
-
-impl MemoryWatermarks {
-    /// Constructs and validates a [`MemoryWatermarks`] triple from raw ratios.
-    pub fn new(soft: f64, spill: f64, hard: f64) -> Result<Self, BrewError> {
-        let watermarks = Self {
-            soft_limit_ratio: Ratio::new(soft)?,
-            spill_limit_ratio: Ratio::new(spill)?,
-            hard_limit_ratio: Ratio::new(hard)?,
-        };
-        watermarks.validate()?;
-        Ok(watermarks)
-    }
-
-    /// Validates `0.50 <= soft < spill < hard <= 0.95`.
-    pub fn validate(&self) -> Result<(), BrewError> {
-        let soft = self.soft_limit_ratio.get();
-        let spill = self.spill_limit_ratio.get();
-        let hard = self.hard_limit_ratio.get();
-
-        if soft < MIN_MEMORY_SOFT_LIMIT_RATIO {
-            return Err(BrewError::invalid_input(format!(
-                "runtime.memory.soft_limit_ratio ({soft}) must be >= {MIN_MEMORY_SOFT_LIMIT_RATIO}"
-            )));
-        }
-        if !(soft < spill && spill < hard) {
-            return Err(BrewError::invalid_input(format!(
-                "require runtime.memory.soft_limit_ratio ({soft}) < runtime.memory.spill_limit_ratio ({spill}) < runtime.memory.hard_limit_ratio ({hard})"
-            )));
-        }
-        if hard > MAX_MEMORY_HARD_LIMIT_RATIO {
-            return Err(BrewError::invalid_input(format!(
-                "runtime.memory.hard_limit_ratio ({hard}) must be <= {MAX_MEMORY_HARD_LIMIT_RATIO} to preserve at least 5% ReservedHeadroom"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Fraction of `EngineBudget` reserved for `CriticalCommit` (`1.0 - hard_limit_ratio`, default `0.08`).
-    #[inline]
-    pub fn reserved_headroom_ratio(&self) -> f64 {
-        1.0 - self.hard_limit_ratio.get()
-    }
-
-    /// Soft watermark byte threshold for a given `engine_limit_bytes`.
-    #[inline]
-    pub fn soft_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
-        ratio_to_bytes(engine_limit_bytes, self.soft_limit_ratio.get())
-            .min(self.spill_limit_bytes(engine_limit_bytes))
-    }
-
-    /// Spill watermark byte threshold for a given `engine_limit_bytes`.
-    #[inline]
-    pub fn spill_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
-        ratio_to_bytes(engine_limit_bytes, self.spill_limit_ratio.get())
-            .min(self.hard_limit_bytes(engine_limit_bytes))
-    }
-
-    /// Hard watermark byte threshold for a given `engine_limit_bytes`.
-    ///
-    /// Normal allocations are strictly prohibited from exceeding this value,
-    /// protecting the remaining `ReservedHeadroom` bytes (`engine_limit_bytes - hard_limit_bytes`).
-    #[inline]
-    pub fn hard_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
-        ratio_to_bytes(engine_limit_bytes, self.hard_limit_ratio.get()).min(engine_limit_bytes)
-    }
-
-    /// Number of bytes reserved as `ReservedHeadroom` (`engine_limit_bytes - hard_limit_bytes`).
-    #[inline]
-    pub fn reserved_headroom_bytes(&self, engine_limit_bytes: usize) -> usize {
-        engine_limit_bytes.saturating_sub(self.hard_limit_bytes(engine_limit_bytes))
-    }
-
-    /// Classifies `used_bytes` relative to `engine_limit_bytes` into one of the 4 [`MemoryPressure`] zones.
-    #[inline]
-    pub fn pressure_for(&self, used_bytes: usize, engine_limit_bytes: usize) -> MemoryPressure {
-        if used_bytes >= self.hard_limit_bytes(engine_limit_bytes) {
-            MemoryPressure::Critical
-        } else if used_bytes >= self.spill_limit_bytes(engine_limit_bytes) {
-            MemoryPressure::Hard
-        } else if used_bytes >= self.soft_limit_bytes(engine_limit_bytes) {
-            MemoryPressure::Soft
-        } else {
-            MemoryPressure::Normal
-        }
-    }
-}
-
 #[inline]
 fn ratio_to_bytes(limit_bytes: usize, ratio: f64) -> usize {
     if limit_bytes == 0 || ratio <= 0.0 {
@@ -260,19 +148,19 @@ fn ratio_to_bytes(limit_bytes: usize, ratio: f64) -> usize {
 /// Consumers read their typed extension directly from the published snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct RuntimeConfig {
-    pub worker: WorkerPoolOptions,
-    pub memory: MemoryOptions,
-    pub buffer: BufferOptions,
-    pub io: IoOptions,
+    pub worker: WorkerPoolConfig,
+    pub memory: MemoryManagerConfig,
+    pub buffer: BufferManagerConfig,
+    pub io: IoManagerConfig,
 }
 
 impl RuntimeConfig {
     /// Register all namespaces atomically, preserving unrelated extensions.
     pub fn register(self, options: &mut ConfigOptions) -> Result<(), BrewError> {
-        if options.extension::<WorkerPoolOptions>().is_some()
-            || options.extension::<MemoryOptions>().is_some()
-            || options.extension::<BufferOptions>().is_some()
-            || options.extension::<IoOptions>().is_some()
+        if options.extension::<WorkerPoolConfig>().is_some()
+            || options.extension::<MemoryManagerConfig>().is_some()
+            || options.extension::<BufferManagerConfig>().is_some()
+            || options.extension::<IoManagerConfig>().is_some()
         {
             return Err(BrewError::already_exists(
                 "runtime namespace already registered",
@@ -290,9 +178,9 @@ impl RuntimeConfig {
 
 config_namespace! {
     /// Typed settings under runtime.worker.
-    pub struct WorkerPoolOptions,
+    pub struct WorkerPoolConfig,
     prefix = "runtime.worker",
-    validate = WorkerPoolOptions::validate_inner
+    validate = WorkerPoolConfig::validate_inner
     {
         /// Number of dedicated synchronous OS compute threads in `WorkerPool`.
         pub threads: usize,
@@ -322,21 +210,21 @@ config_namespace! {
 
 config_namespace! {
     /// Typed settings under runtime.memory.
-    pub struct MemoryOptions,
+    pub struct MemoryManagerConfig,
     prefix = "runtime.memory",
-    validate = MemoryOptions::validate_inner
+    validate = MemoryManagerConfig::validate_inner
     {
-        /// Fraction of system available memory targeted for `EngineBudget` (recommended 0.75-0.80).
+        /// Fraction of system available memory targeted for `engine budget` (recommended 0.75-0.80).
         pub limit_ratio: Ratio,
             default = default_ratio(DEFAULT_MEMORY_LIMIT_RATIO),
             mutability = ConfigMutability::StartupFrozen,
-            description = "Target ratio of system available memory allocated to EngineBudget";
+            description = "Target ratio of system available memory allocated to engine budget";
 
-        /// Hard byte ceiling for `EngineBudget` (includes the trailing `ReservedHeadroom`).
+        /// Hard byte ceiling for `engine budget` (includes the trailing `ReservedHeadroom`).
         pub limit_bytes: ByteSize,
             default = ByteSize::from_bytes(DEFAULT_ENGINE_MEMORY_LIMIT_BYTES),
             mutability = ConfigMutability::StartupFrozen,
-            description = "Hard byte ceiling for EngineBudget including ReservedHeadroom";
+            description = "Hard byte ceiling for engine budget including ReservedHeadroom";
 
         /// Per-thread `ThreadLocalSlab` batch reservation cache size (default 512 KiB).
         pub thread_slab_bytes: ByteSize,
@@ -378,9 +266,9 @@ config_namespace! {
 
 config_namespace! {
     /// Typed settings under runtime.buffer.
-    pub struct BufferOptions,
+    pub struct BufferManagerConfig,
     prefix = "runtime.buffer",
-    validate = BufferOptions::validate_inner
+    validate = BufferManagerConfig::validate_inner
     {
         /// Total byte capacity of the shared S3-FIFO `BufferManager` block cache (default 1 GiB).
         pub capacity_bytes: ByteSize,
@@ -410,9 +298,9 @@ config_namespace! {
 
 config_namespace! {
     /// Typed settings under runtime.io.
-    pub struct IoOptions,
+    pub struct IoManagerConfig,
     prefix = "runtime.io",
-    validate = IoOptions::validate_inner
+    validate = IoManagerConfig::validate_inner
     {
         /// Whether to enable `O_DIRECT` on supported Linux local filesystems (auto-degrades on tmpfs/EINVAL).
         pub direct_enabled: bool,
@@ -476,7 +364,7 @@ config_namespace! {
     }
 }
 
-impl WorkerPoolOptions {
+impl WorkerPoolConfig {
     fn validate_inner(&self) -> Result<(), BrewError> {
         if self.threads == 0 {
             return Err(BrewError::invalid_input(
@@ -503,57 +391,116 @@ impl WorkerPoolOptions {
     }
 }
 
-impl MemoryOptions {
+impl MemoryManagerConfig {
     fn validate_inner(&self) -> Result<(), BrewError> {
-        self.byte_limits().map(|_| ())
-    }
-
-    fn byte_limits(&self) -> Result<MemoryManagerConfig, BrewError> {
         let ratio = self.limit_ratio.get();
         if ratio <= 0.0 || ratio > MAX_MEMORY_HARD_LIMIT_RATIO {
             return Err(BrewError::invalid_input(format!(
                 "runtime.memory.limit_ratio must be in (0, {MAX_MEMORY_HARD_LIMIT_RATIO}]"
             )));
         }
-        let cfg = MemoryManagerConfig {
-            engine_limit_bytes: self.limit_bytes.as_usize()?,
-            thread_slab_bytes: self.thread_slab_bytes.as_usize()?,
-            default_query_limit_bytes: self.default_query_limit_bytes.as_usize()?,
-            watermarks: self.watermarks(),
-            reclaim_timeout: self.reclaim_timeout(),
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-
-    /// Resolve the host-provided available bytes once at startup. Both the
-    /// explicit ceiling and the ratio protect memory outside this engine.
-    pub fn memory_manager_config(
-        &self,
-        available_bytes: usize,
-    ) -> Result<MemoryManagerConfig, BrewError> {
-        let mut cfg = self.byte_limits()?;
-        cfg.engine_limit_bytes = cfg
-            .engine_limit_bytes
-            .min(ratio_to_bytes(available_bytes, self.limit_ratio.get()));
-        if cfg.engine_limit_bytes == 0 {
+        for (name, bytes) in [
+            ("limit_bytes", self.limit_bytes),
+            ("thread_slab_bytes", self.thread_slab_bytes),
+            ("default_query_limit_bytes", self.default_query_limit_bytes),
+        ] {
+            if bytes.as_usize()? == 0 {
+                return Err(BrewError::invalid_input(format!(
+                    "runtime.memory.{name} must be > 0"
+                )));
+            }
+        }
+        if self.reclaim_timeout_ms == 0
+            || std::time::Instant::now()
+                .checked_add(self.reclaim_timeout())
+                .is_none()
+        {
             return Err(BrewError::invalid_input(
-                "runtime.memory.limit_ratio yields a zero-byte budget for available memory",
+                "runtime.memory.reclaim_timeout_ms must be positive and fit a monotonic deadline",
             ));
         }
-        Ok(cfg)
+        let soft = self.soft_limit_ratio.get();
+        let spill = self.spill_limit_ratio.get();
+        let hard = self.hard_limit_ratio.get();
+
+        if soft < MIN_MEMORY_SOFT_LIMIT_RATIO {
+            return Err(BrewError::invalid_input(format!(
+                "runtime.memory.soft_limit_ratio ({soft}) must be >= {MIN_MEMORY_SOFT_LIMIT_RATIO}"
+            )));
+        }
+        if !(soft < spill && spill < hard) {
+            return Err(BrewError::invalid_input(format!(
+                "require runtime.memory.soft_limit_ratio ({soft}) < runtime.memory.spill_limit_ratio ({spill}) < runtime.memory.hard_limit_ratio ({hard})"
+            )));
+        }
+        if hard > MAX_MEMORY_HARD_LIMIT_RATIO {
+            return Err(BrewError::invalid_input(format!(
+                "runtime.memory.hard_limit_ratio ({hard}) must be <= {MAX_MEMORY_HARD_LIMIT_RATIO} to preserve at least 5% ReservedHeadroom"
+            )));
+        }
+        Ok(())
     }
 
-    /// Returns the [`MemoryWatermarks`] configured by this namespace.
+    pub(crate) fn engine_limit_bytes(&self, available_bytes: usize) -> Result<usize, BrewError> {
+        self.validate_inner()?;
+        let limit = self
+            .limit_bytes
+            .as_usize()?
+            .min(ratio_to_bytes(available_bytes, self.limit_ratio.get()));
+        if limit == 0 {
+            return Err(BrewError::invalid_input(
+                "available memory yields a zero-byte budget",
+            ));
+        }
+        Ok(limit)
+    }
+
+    /// Fraction of `engine budget` reserved for `CriticalCommit` (`1.0 - hard_limit_ratio`, default `0.08`).
     #[inline]
-    pub fn watermarks(&self) -> MemoryWatermarks {
-        MemoryWatermarks {
-            soft_limit_ratio: self.soft_limit_ratio,
-            spill_limit_ratio: self.spill_limit_ratio,
-            hard_limit_ratio: self.hard_limit_ratio,
+    pub fn reserved_headroom_ratio(&self) -> f64 {
+        1.0 - self.hard_limit_ratio.get()
+    }
+
+    /// Soft watermark byte threshold for a given `engine_limit_bytes`.
+    #[inline]
+    pub fn soft_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
+        ratio_to_bytes(engine_limit_bytes, self.soft_limit_ratio.get())
+    }
+
+    /// Spill watermark byte threshold for a given `engine_limit_bytes`.
+    #[inline]
+    pub fn spill_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
+        ratio_to_bytes(engine_limit_bytes, self.spill_limit_ratio.get())
+    }
+
+    /// Hard watermark byte threshold for a given `engine_limit_bytes`.
+    ///
+    /// Normal allocations are strictly prohibited from exceeding this value,
+    /// protecting the remaining `ReservedHeadroom` bytes (`engine_limit_bytes - hard_limit_bytes`).
+    #[inline]
+    pub fn hard_limit_bytes(&self, engine_limit_bytes: usize) -> usize {
+        ratio_to_bytes(engine_limit_bytes, self.hard_limit_ratio.get()).min(engine_limit_bytes)
+    }
+
+    /// Number of bytes reserved as `ReservedHeadroom` (`engine_limit_bytes - hard_limit_bytes`).
+    #[inline]
+    pub fn reserved_headroom_bytes(&self, engine_limit_bytes: usize) -> usize {
+        engine_limit_bytes.saturating_sub(self.hard_limit_bytes(engine_limit_bytes))
+    }
+
+    /// Classifies `used_bytes` relative to `engine_limit_bytes` into one of the 4 [`MemoryPressure`] zones.
+    #[inline]
+    pub fn pressure_for(&self, used_bytes: usize, engine_limit_bytes: usize) -> MemoryPressure {
+        if used_bytes >= self.hard_limit_bytes(engine_limit_bytes) {
+            MemoryPressure::Critical
+        } else if used_bytes >= self.spill_limit_bytes(engine_limit_bytes) {
+            MemoryPressure::Spill
+        } else if used_bytes >= self.soft_limit_bytes(engine_limit_bytes) {
+            MemoryPressure::Reclaim
+        } else {
+            MemoryPressure::Normal
         }
     }
-
     /// Returns the configured reclaim wait timeout as a [`Duration`].
     #[inline]
     pub const fn reclaim_timeout(&self) -> Duration {
@@ -561,47 +508,6 @@ impl MemoryOptions {
     }
 }
 
-impl BufferOptions {
-    fn validate_inner(&self) -> Result<(), BrewError> {
-        self.buffer_manager_config().map(|_| ())
-    }
-
-    /// Resolve numeric units and validate the complete namespace.
-    pub fn buffer_manager_config(&self) -> Result<BufferManagerConfig, BrewError> {
-        let cfg = BufferManagerConfig {
-            capacity_bytes: self.capacity_bytes.as_usize()?,
-            shards: self.shards,
-            s3fifo_small_ratio: self.s3fifo_small_ratio.get(),
-            max_query_pin_bytes: self.max_query_pin_bytes.as_usize()?,
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
-
-impl IoOptions {
-    fn validate_inner(&self) -> Result<(), BrewError> {
-        self.io_manager_config().map(|_| ())
-    }
-
-    /// Resolve numeric units and validate the complete namespace.
-    pub fn io_manager_config(&self) -> Result<IoManagerConfig, BrewError> {
-        let cfg = IoManagerConfig {
-            direct_io_enabled: self.direct_enabled,
-            io_uring_enabled: self.uring_enabled,
-            align_bytes: self.align_bytes,
-            buffer_pool_bytes: self.buffer_pool_bytes.as_usize()?,
-            max_concurrency: self.max_concurrency,
-            reserved_commit_ratio: self.reserved_commit_ratio.get(),
-            readahead_window_bytes: self.readahead_window_bytes.as_usize()?,
-            posix_pool_threads: self.posix_pool_threads,
-            io_uring_entries: self.uring_entries,
-            admission_timeout: Duration::from_millis(self.admission_timeout_ms),
-        };
-        cfg.validate()?;
-        Ok(cfg)
-    }
-}
 /// Computes `max(1, floor(worker_threads * ratio))` clamped to `[1, worker_threads]`.
 #[inline]
 pub(crate) fn compute_background_quota(worker_threads: usize, ratio: f64) -> usize {
@@ -609,93 +515,10 @@ pub(crate) fn compute_background_quota(worker_threads: usize, ratio: f64) -> usi
     raw.clamp(1, worker_threads.max(1))
 }
 
-/// Configuration for [`crate::MemoryManager`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryManagerConfig {
-    /// Hard byte ceiling for `EngineBudget` (including `ReservedHeadroom`).
-    pub engine_limit_bytes: usize,
-    /// Per-thread `ThreadLocalSlab` batch size (default `512 KiB`).
-    pub thread_slab_bytes: usize,
-    /// Default per-query budget limit.
-    pub default_query_limit_bytes: usize,
-    /// 4-stage watermarks protecting `ReservedHeadroom`.
-    pub watermarks: MemoryWatermarks,
-    /// Bounded wait timeout when waiting for reclaim at the hard limit.
-    pub reclaim_timeout: Duration,
-}
-
-impl Default for MemoryManagerConfig {
-    fn default() -> Self {
-        Self {
-            engine_limit_bytes: DEFAULT_ENGINE_MEMORY_LIMIT_BYTES as usize,
-            thread_slab_bytes: DEFAULT_THREAD_LOCAL_SLAB_BYTES,
-            default_query_limit_bytes: DEFAULT_QUERY_MEMORY_LIMIT_BYTES as usize,
-            watermarks: MemoryWatermarks::default(),
-            reclaim_timeout: Duration::from_millis(DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS),
-        }
-    }
-}
-
-impl MemoryManagerConfig {
-    /// Validates all memory manager limits, slab size, watermarks, and reclaim timeout.
-    pub fn validate(&self) -> Result<(), BrewError> {
-        if self.engine_limit_bytes == 0 {
-            return Err(BrewError::invalid_input(
-                "runtime.memory.limit_bytes must be > 0",
-            ));
-        }
-        if self.thread_slab_bytes == 0 {
-            return Err(BrewError::invalid_input(
-                "runtime.memory.thread_slab_bytes must be > 0",
-            ));
-        }
-        if self.default_query_limit_bytes == 0 {
-            return Err(BrewError::invalid_input(
-                "runtime.memory.default_query_limit_bytes must be > 0",
-            ));
-        }
-        self.watermarks.validate()?;
-        if self.reclaim_timeout.is_zero()
-            || std::time::Instant::now()
-                .checked_add(self.reclaim_timeout)
-                .is_none()
-        {
-            return Err(BrewError::invalid_input(
-                "runtime.memory.reclaim_timeout_ms must be positive and fit a monotonic deadline",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Configuration for [`crate::BufferManager`], aligned with `docs/zh/design/runtime.md` §5 & §7.1.
-#[derive(Debug, Clone, PartialEq)]
-pub struct BufferManagerConfig {
-    /// Total byte capacity across all shards.
-    pub capacity_bytes: usize,
-    /// Number of independent concurrency shards (power of 2 in `64..=256`).
-    pub shards: usize,
-    /// S3-FIFO `Small Queue` fraction of each shard's capacity (`(0.0, 0.5]`, default `0.10`).
-    pub s3fifo_small_ratio: f64,
-    /// Default maximum deduplicated pinned bytes per active `QueryId`.
-    pub max_query_pin_bytes: usize,
-}
-
-impl Default for BufferManagerConfig {
-    fn default() -> Self {
-        Self {
-            capacity_bytes: DEFAULT_BUFFER_CAPACITY_BYTES as usize,
-            shards: default_buffer_shards(),
-            s3fifo_small_ratio: DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
-            max_query_pin_bytes: DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES as usize,
-        }
-    }
-}
-
 impl BufferManagerConfig {
     /// Validates capacity, power-of-2 shard count (`64..=256`), S3-FIFO ratio, and query pin cap.
-    pub fn validate(&self) -> Result<(), BrewError> {
-        if self.capacity_bytes == 0 {
+    fn validate_inner(&self) -> Result<(), BrewError> {
+        if self.capacity_bytes.as_usize()? == 0 {
             return Err(BrewError::invalid_input(
                 "runtime.buffer.capacity_bytes must be > 0",
             ));
@@ -708,16 +531,16 @@ impl BufferManagerConfig {
                 self.shards
             )));
         }
-        if !self.s3fifo_small_ratio.is_finite()
-            || self.s3fifo_small_ratio <= 0.0
-            || self.s3fifo_small_ratio > MAX_BUFFER_S3FIFO_SMALL_RATIO
+        if !self.s3fifo_small_ratio.get().is_finite()
+            || self.s3fifo_small_ratio.get() <= 0.0
+            || self.s3fifo_small_ratio.get() > MAX_BUFFER_S3FIFO_SMALL_RATIO
         {
             return Err(BrewError::invalid_input(format!(
                 "runtime.buffer.s3fifo_small_ratio must be finite and in (0.0, {MAX_BUFFER_S3FIFO_SMALL_RATIO}], got {}",
-                self.s3fifo_small_ratio
+                self.s3fifo_small_ratio.get()
             )));
         }
-        if self.max_query_pin_bytes == 0 {
+        if self.max_query_pin_bytes.as_usize()? == 0 {
             return Err(BrewError::invalid_input(
                 "runtime.buffer.max_query_pin_bytes must be > 0",
             ));
@@ -726,51 +549,9 @@ impl BufferManagerConfig {
     }
 }
 
-/// Configuration for [`crate::IoManager`], aligned with `docs/zh/design/runtime.md` §6 & §7.1.
-#[derive(Debug, Clone, PartialEq)]
-pub struct IoManagerConfig {
-    /// Whether `O_DIRECT` is enabled by default when opening local files.
-    pub direct_io_enabled: bool,
-    /// Whether Linux `IoUringBackend` is preferred over `PosixPoolBackend`.
-    pub io_uring_enabled: bool,
-    /// Minimum byte alignment for aligned page buffers (`>= 4096`, power of 2).
-    pub align_bytes: usize,
-    /// Byte ceiling for the aligned I/O page buffer pool.
-    pub buffer_pool_bytes: usize,
-    /// Total concurrent in-flight I/O slot count (`>= 4`).
-    pub max_concurrency: usize,
-    /// Fraction of I/O slots reserved for high-priority commit/flush/recovery (`(0.0, 0.5]`, min 2 slots).
-    pub reserved_commit_ratio: f64,
-    /// Initial asynchronous readahead window in bytes (0 disables readahead).
-    pub readahead_window_bytes: usize,
-    /// Thread count for the `PosixPoolBackend` fallback I/O worker pool (`>= 1`).
-    pub posix_pool_threads: usize,
-    /// Linux `io_uring` submission queue entry depth (power of 2 in `16..=4096`).
-    pub io_uring_entries: u32,
-    /// Bounded wait timeout for dual-resource I/O admission.
-    pub admission_timeout: Duration,
-}
-
-impl Default for IoManagerConfig {
-    fn default() -> Self {
-        Self {
-            direct_io_enabled: DEFAULT_IO_DIRECT_ENABLED,
-            io_uring_enabled: DEFAULT_IO_URING_ENABLED,
-            align_bytes: DEFAULT_IO_ALIGN_BYTES,
-            buffer_pool_bytes: DEFAULT_IO_BUFFER_POOL_BYTES as usize,
-            max_concurrency: DEFAULT_IO_MAX_CONCURRENCY,
-            reserved_commit_ratio: DEFAULT_IO_RESERVED_COMMIT_RATIO,
-            readahead_window_bytes: DEFAULT_IO_READAHEAD_WINDOW_BYTES as usize,
-            posix_pool_threads: DEFAULT_IO_POSIX_POOL_THREADS,
-            io_uring_entries: DEFAULT_IO_URING_ENTRIES,
-            admission_timeout: Duration::from_millis(DEFAULT_IO_ADMISSION_TIMEOUT_MS),
-        }
-    }
-}
-
 impl IoManagerConfig {
     /// Validates alignment, buffer pool cap, concurrency slots, reserved ratio, and timeout.
-    pub fn validate(&self) -> Result<(), BrewError> {
+    fn validate_inner(&self) -> Result<(), BrewError> {
         if !self.align_bytes.is_power_of_two()
             || !(MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&self.align_bytes)
         {
@@ -779,10 +560,12 @@ impl IoManagerConfig {
                 self.align_bytes
             )));
         }
-        if self.buffer_pool_bytes < self.align_bytes {
+        self.readahead_window_bytes.as_usize()?;
+        if self.buffer_pool_bytes.as_usize()? < self.align_bytes {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.buffer_pool_bytes ({}) must be >= runtime.io.align_bytes ({})",
-                self.buffer_pool_bytes, self.align_bytes
+                self.buffer_pool_bytes.as_usize()?,
+                self.align_bytes
             )));
         }
         if self.max_concurrency < MIN_IO_MAX_CONCURRENCY {
@@ -791,13 +574,13 @@ impl IoManagerConfig {
                 self.max_concurrency
             )));
         }
-        if !self.reserved_commit_ratio.is_finite()
-            || self.reserved_commit_ratio <= 0.0
-            || self.reserved_commit_ratio > MAX_IO_RESERVED_COMMIT_RATIO
+        if !self.reserved_commit_ratio.get().is_finite()
+            || self.reserved_commit_ratio.get() <= 0.0
+            || self.reserved_commit_ratio.get() > MAX_IO_RESERVED_COMMIT_RATIO
         {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.reserved_commit_ratio must be finite and in (0.0, {MAX_IO_RESERVED_COMMIT_RATIO}], got {}",
-                self.reserved_commit_ratio
+                self.reserved_commit_ratio.get()
             )));
         }
         if self.posix_pool_threads == 0 {
@@ -805,16 +588,15 @@ impl IoManagerConfig {
                 "runtime.io.posix_pool_threads must be >= 1, got 0",
             ));
         }
-        if !self.io_uring_entries.is_power_of_two() || !(16..=4096).contains(&self.io_uring_entries)
-        {
+        if !self.uring_entries.is_power_of_two() || !(16..=4096).contains(&self.uring_entries) {
             return Err(BrewError::invalid_input(format!(
                 "runtime.io.uring_entries must be a power of 2 in 16..=4096, got {}",
-                self.io_uring_entries
+                self.uring_entries
             )));
         }
-        if self.admission_timeout.is_zero()
+        if self.admission_timeout_ms == 0
             || std::time::Instant::now()
-                .checked_add(self.admission_timeout)
+                .checked_add(Duration::from_millis(self.admission_timeout_ms))
                 .is_none()
         {
             return Err(BrewError::invalid_input(
@@ -828,7 +610,8 @@ impl IoManagerConfig {
     /// `max(2, ceil(max_concurrency * reserved_commit_ratio))`, leaving at least 1 general slot.
     #[inline]
     pub fn reserved_commit_slots(&self) -> usize {
-        let raw = ((self.max_concurrency as f64) * self.reserved_commit_ratio).ceil() as usize;
+        let raw =
+            ((self.max_concurrency as f64) * self.reserved_commit_ratio.get()).ceil() as usize;
         raw.max(MIN_IO_RESERVED_COMMIT_SLOTS)
             .min(self.max_concurrency.saturating_sub(1).max(1))
     }

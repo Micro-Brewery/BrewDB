@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use brew_common::ConfigExtension;
 use brew_common::{BrewError, DatabaseId};
 
 use crate::config::{DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_DIRECT_ENABLED, MIN_IO_ALIGN_BYTES};
@@ -469,7 +470,7 @@ impl FileSystem {
     /// Share the validated direct-I/O policy and alignment with the I/O manager.
     pub fn from_io_config(cfg: &crate::IoManagerConfig) -> Result<Self, BrewError> {
         cfg.validate()?;
-        Self::local(cfg.direct_io_enabled, cfg.align_bytes)
+        Self::local(cfg.direct_enabled, cfg.align_bytes)
     }
 
     /// Returns this filesystem's declared [`FsCapabilities`].

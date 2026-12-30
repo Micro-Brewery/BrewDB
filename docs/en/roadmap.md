@@ -57,7 +57,7 @@ flowchart LR
         M13["M1.3 State Machine / Checkpoint Pack / Readers"]
         M14["M1.4 catalog Registry & Cross-Table 2PC"]
         M15["M1.5 3-Part GC & I1–I16 Model Checking"]
-        M03 --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
+        M03 --> M03d["M0.3d Managed allocation"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
     end
 
     subgraph T2["Track 2 · Columnar Format & Table Storage"]
@@ -89,7 +89,7 @@ flowchart LR
     M01 --> M02
     M02 --> M03
     M02 --> M21
-    M03 --> M21
+    M03d --> M21
     M02 --> M31
     M01 --> H1
 
@@ -173,7 +173,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | --- | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | Layer 0 · `lib` | Frozen in M0 | `M0.1` | 10 cross-layer typed IDs (incl. `CommitNumber`/`SequenceNumber`), `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`) |
 | 2 | `brew-vector` | Layer 0 · `lib` | Frozen in M0 + Extension | `M0.2` (data plane), `M3.1` (kernels) | `M0.2` freezes `Vector`, 11 `Form`s, `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `Buffer<T>`, `BufferPin`, `validate_vector_chunk_size`, `Validity`/`Live<'l>`, `Selection`, `StringView`, `DictIdentity`; `M3.1` freezes `for_each_layout!` primitives & dictionary check kernels |
-| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryWatermarks`/`BudgetDomain`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`, `FileSystem`/`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`, `FileSystem`/`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-metastore` | Layer 1 · `lib` | Frozen in M0 + Contract PR | `M0.4` (Store), `M1.1` (Head Log) | `M0.4` freezes conditional-write store primitives & C1–C9 harness; `M1.1`–`M1.5` contract PRs freeze `head`/Record/`wal/` Protobuf schemas, `Writer`/`Reader`/`PreparedAttempt`, Lease JSON, Checkpoint Pack & `Collector` |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
@@ -207,7 +207,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** None (initial kickoff).
 - **Core Deliverables** (see [workspace.md](design/workspace.md) Sections 2–6):
   - Initialize `crates/` (19 libraries) and `bins/` (`brewdb`, `brewtap`) layout with shared root `Cargo.toml` dependency declarations;
-  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryWatermarks}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-metastore::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
+  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-metastore::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
   - Implement automated enforcement for all 8 architectural dependency guardrails in `xtask` and `deny.toml` (via `cargo metadata --format-version 1` and `cargo-deny`).
 - **Mandatory Automated Acceptance Gate:**
   - `cargo check --workspace --all-targets` passes with zero warnings;
@@ -230,16 +230,18 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Crates:** `brew-runtime`, `brew-pipeline`.
 - **Prerequisites:** `M0.1`, `M0.2` (`brew-pipeline` compiles directly against the real `brew-vector::Chunk` frozen in `M0.2` with zero temporary placeholders; the `brew-runtime` portion can start immediately after `M0.1`).
 - **Core Deliverables** (see [runtime.md](design/runtime.md) Sections 2–7):
-  - `brew-runtime`: `WorkerPool` (sync OS threads, 3-tier `Interactive`/`Analytical`/`Background` priorities, Chase-Lev work-stealing, `25%` background cap & elastic borrowing, `WorkerLease` Morsel/Chunk yield); `MemoryManager` (`EngineBudget`, `PoolBudget`, `QueryBudget`, `MemoryReservation`, `MemoryWatermarks`, `ThreadLocalSlab = 512 KiB`, atomic `transfer_to`, 4 watermarks `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`); sharded S3-FIFO `BufferManager` (64–256 shards, `Small 10%`/`Main 90%`/`Ghost`, per-`QueryId` deduplicated pin cap, `CachedBlockPin::as_bytes()` with zero `brew-vector` dep); `FileSystem` & `IoManager` (`OpenPurpose`/`CachePolicy`, `IoUringBackend` default `O_DIRECT` + 4 KiB aligned pool + unaligned slice/tail truncation, `tmpfs` fallback, `PosixPoolBackend`, dual-resource admission & 15% reserved commit lane);
+  - `brew-runtime`: `WorkerPool` (sync OS threads, 3-tier `Interactive`/`Analytical`/`Background` priorities, Chase-Lev work-stealing, `25%` background cap & elastic borrowing, `WorkerLease` Morsel/Chunk yield); `MemoryManager` (`MemoryTracker`, `MemoryScope`, `MemoryPool`, `MemoryReservation`, `MemoryManagerConfig`, `ThreadLocalSlab = 512 KiB`, atomic `transfer_to`, 4 watermarks `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`); sharded S3-FIFO `BufferManager` (64–256 shards, `Small 10%`/`Main 90%`/`Ghost`, per-`QueryId` deduplicated pin cap, `CachedBlockPin::as_bytes()` with zero `brew-vector` dep); `FileSystem` & `IoManager` (`OpenPurpose`/`CachePolicy`, `IoUringBackend` default `O_DIRECT` + 4 KiB aligned pool + unaligned slice/tail truncation, `tmpfs` fallback, `PosixPoolBackend`, dual-resource admission & 15% reserved commit lane);
   - `brew-pipeline`: `Source`/`Operator`/`Sink`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event` advancement, 7-state `TaskState` lost-wakeup-free atomic state machine, `CancelToken`, and `inflight_io == 0` cleanup barrier.
-- **Mandatory Automated Acceptance Gate** (all 8 items in [runtime.md](design/runtime.md) Section 8):
+- **Mandatory Automated Acceptance Gate** (all 9 items in [runtime.md](design/runtime.md) Section 8):
   - Single-core slow read never blocks hot read + 100k same-nanosecond `commit_suspend`/`wake` race stress test: **0 lost wakeups, 0 double wakeups, 0 duplicate consumptions**;
   - Zero leaked reservations/pins/temp files on cancel + late I/O; zero drift in Thread-Local Slab & `transfer_to`; 4-tier watermarks & `8% ReservedHeadroom` non-overdraw; S3-FIFO 5× cold-scan pollution test vs. LRU; per-query deduplicated pin cap; `O_DIRECT` unaligned reads/exact tail truncation & `tmpfs` fallback; background yield at Chunk boundaries.
+
+**M0.3d follows PR-0.3c and precedes M0.4.** Freeze the Engine-rooted `MemoryTracker` tree, reservation consumption, managed `realloc`, byte arenas and I/O recycling in [runtime §4](design/runtime.md). Register and consume `WorkerPoolConfig`, `MemoryManagerConfig`, `BufferManagerConfig` and `IoManagerConfig` directly. Verify coherent pressure updates, ancestor rollback, zero movement at shared ancestors, final drops after manager shutdown and the pipeline/vector pin contract. Runtime uses the host allocator by default and supports direct `KegAllocator` calls with `brew-runtime/keg`. Keep `brewdb` free of global heap registration and feature forwarding. Defer allocator selection to startup configuration. Compare both builds with [isolated allocator trials](../perf/1-managed-allocation.md). Verify page-rounded trim, purge on pressure or admission failure, shared cache statistics, independent Engine budgets and live mappings under concurrent cleanup.
 
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
 - **Crates:** `brew-metastore` (store primitives layer), `xtask` (fault-injection / conformance harness).
-- **Prerequisites:** `M0.1`, `M0.3`.
+- **Prerequisites:** `M0.1`, `M0.3` through `M0.3d`.
 - **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 2):
   - Abstract unified conditional-write store primitives: `put_immutable` (Create-if-absent: S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`, local `file://` staged file + `sync_all` + `link` + dir sync) and `If-Match` ETag CAS; mandatory open-time `probe_conditional_writes`;
   - Implement all three backends: S3-compatible object store (covering S3/GCS/Azure semantics), durable local directory `file://` (with timestamp floor preventing ETag reuse and uncertain-write fd/dir sync barrier; **explicitly process crash/kill safe only—no OS-crash or power-loss guarantee**), and in-memory `mem://`;
@@ -572,6 +574,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | `M0.3` | `PR-0.3a` `WorkerPool` & `MemoryManager` | Sync OS worker pool, 3-tier priorities & Chase-Lev deques, 25% bg quota/yield; 3-tier budgets, `ThreadLocalSlab`, `transfer_to`, 4 watermarks + 8% `ReservedHeadroom` | [runtime.md](design/runtime.md) Sections 2, 4 |
 | `M0.3` | `PR-0.3b` `BufferManager`, `FileSystem` & `IoManager` | Sharded S3-FIFO, `CachedBlockPin`, per-query deduplicated pin cap; `IoUringBackend` (`O_DIRECT` + 4 KiB pool + tail truncation + `tmpfs` fallback), `PosixPoolBackend`, dual admission | [runtime.md](design/runtime.md) Sections 5, 6 |
 | `M0.3` | `PR-0.3c` `brew-pipeline` Execution Skeleton | `Source`/`Operator`/`Sink` (directly on real `M0.2` `brew-vector::Chunk`), `PipelineSchedule`/`Event`, 7-state `TaskState` lost-wakeup-free state machine, `CancelToken`, `inflight_io` barrier & 100k race stress test | [runtime.md](design/runtime.md) Sections 3, 8 |
+| `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
 | `M0.4` | `PR-0.4a` Conditional-Write Abstraction & 3 Backends | `brew-metastore` store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
@@ -592,12 +595,20 @@ cargo tree -p brew-metastore --edges normal                   # Asserts zero bre
 cargo tree -p brewtap --edges normal,features                 # Asserts brew-tap/client enabled & zero brew-engine / brew-server / brew-runtime
 cargo tree -p brew-server --edges normal,features             # Asserts brew-tap/client is NEVER enabled
 cargo tree -p brew-vector --edges normal                      # Asserts zero brew-runtime / arrow / parquet / networking crates
+cargo tree -p brew-runtime --edges normal                     # No brew-vector or host allocator dependency
 
 # 3. brew-vector core data-plane contracts, Pinned alignment & DictIdentity unit tests (mandatory from M0.2)
 cargo test -p brew-vector -- --nocapture                      # Covers 11 Forms, Pinned alignment/detach_pin, Validity collapse, Selection bitmap & DictIdentity
 
 # 4. Runtime & Pipeline concurrency races, memory watermarks & O_DIRECT tests (mandatory from M0.3)
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lost-wakeup stress, S3-FIFO, 4 watermarks, O_DIRECT & tmpfs fallback
+cargo test -p brew-runtime --no-default-features
+cargo test -p brew-runtime --features keg
+cargo test -p brew-runtime --features keg --test keg
+cargo tree -p brew-runtime --features keg --edges normal,features
+cargo test -p brewdb
+cargo tree -p brewdb --edges normal,features
+cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/keg activation
 
 # 5. Store Contract C1–C9 positive/negative conformance & file:// SIGKILL recovery (mandatory from M0.4)
 cargo test -p brew-metastore --test store_contract_c1_c9      # Covers mem://, file://, S3-compatible store & all negative wrappers

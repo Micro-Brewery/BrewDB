@@ -611,7 +611,7 @@ mod tests {
     use std::time::Duration;
 
     use brew_common::{BrewResult, QueryId};
-    use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolOptions};
+    use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
     use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
     use crate::{
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn race_commit_suspend_against_wake_100k() {
-        let pool = WorkerPool::new(WorkerPoolOptions {
+        let pool = WorkerPool::new(WorkerPoolConfig {
             threads: 2,
             ..Default::default()
         })
