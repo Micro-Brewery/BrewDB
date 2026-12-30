@@ -236,7 +236,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Single-core slow read never blocks hot read + 100k same-nanosecond `commit_suspend`/`wake` race stress test: **0 lost wakeups, 0 double wakeups, 0 duplicate consumptions**;
   - Zero leaked reservations/pins/temp files on cancel + late I/O; zero drift in Thread-Local Slab & `transfer_to`; 4-tier watermarks & `8% ReservedHeadroom` non-overdraw; S3-FIFO 5× cold-scan pollution test vs. LRU; per-query deduplicated pin cap; `O_DIRECT` unaligned reads/exact tail truncation & `tmpfs` fallback; background yield at Chunk boundaries.
 
-**M0.3d follows PR-0.3c and precedes M0.4.** Freeze the Engine-rooted `MemoryTracker` tree, reservation consumption, managed `realloc`, byte arenas and I/O recycling in [runtime §4](design/runtime.md). Register and consume `WorkerPoolConfig`, `MemoryManagerConfig`, `BufferManagerConfig` and `IoManagerConfig` directly. Verify coherent pressure updates, ancestor rollback, zero movement at shared ancestors, final drops after manager shutdown and the pipeline/vector pin contract. Select the physical path at compile time. Standalone `brewdb` enables direct `KegAllocator` calls and registers the same heap for process allocations. Without `keg`, managed allocations use the host allocator (System in the standalone fallback). Compare both builds with [isolated allocator trials](../perf/1-managed-allocation.md).
+**M0.3d follows PR-0.3c and precedes M0.4.** Freeze the Engine-rooted `MemoryTracker` tree, reservation consumption, managed `realloc`, byte arenas and I/O recycling in [runtime §4](design/runtime.md). Register and consume `WorkerPoolConfig`, `MemoryManagerConfig`, `BufferManagerConfig` and `IoManagerConfig` directly. Verify coherent pressure updates, ancestor rollback, zero movement at shared ancestors, final drops after manager shutdown and the pipeline/vector pin contract. Select the physical path at compile time. Standalone `brewdb` enables direct `KegAllocator` calls and registers the same heap for process allocations. Without `keg`, managed allocations use the host allocator (System in the standalone fallback). Compare both builds with [isolated allocator trials](../perf/1-managed-allocation.md). Verify page-rounded trim, purge on pressure or admission failure, shared cache statistics, independent Engine budgets and live mappings under concurrent cleanup.
 
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
@@ -604,6 +604,7 @@ cargo test -p brew-vector -- --nocapture                      # Covers 11 Forms,
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lost-wakeup stress, S3-FIFO, 4 watermarks, O_DIRECT & tmpfs fallback
 cargo test -p brew-runtime --no-default-features
 cargo test -p brew-runtime --features keg
+cargo test -p brew-runtime --features keg --test keg
 cargo tree -p brew-runtime --features keg --edges normal,features
 cargo test -p brewdb
 cargo test -p brewdb --no-default-features
