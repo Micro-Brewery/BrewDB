@@ -362,3 +362,217 @@ d0658de6e51ed56cabba43888a84858cda637b4aeff6e43e89907baa4110747d  Cargo.lock
 519b7c752017655d1d3ec0f957f53694ca7f71b01e958dc240df1e57743d374f  hybrid
 567efa52ecf445d5966025e1dcfd6b927a986472d272be3742f74a4a373baf12  je/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 ```
+
+## Follow-up on System cross-thread free at 06fe960e
+
+**Keep the release and synchronization code unchanged.** The slowdown depends on placement and how fast the producer and consumer overtake each other. Neither isolated reservation traffic nor a single additional wake explains the earlier 37% result. Twelve new rotating rounds using the original System executables and shared 10–11 affinity yielded 1,705 ns (IQR 59) before and 1,701 ns (IQR 229) after. The corresponding hybrid pair took 1,344 and 1,315 ns. This does not invalidate the earlier paired slowdown. With producer on 10 and consumer on 12 the System gap reappeared, from 1,617 to 2,191 ns, alongside a rise from 273 to 7,186 producer minor faults per measured pass. Hybrid took 1,319 and 1,316 ns. With both threads on 10, System took 1,794 and 1,742 ns. These placement controls used four rounds and depth 256.
+
+The table uses the same standalone server heap from `06fe960e` for both hybrid builds, CPUs 10 and 11 pinned separately, 8,192 warmups and 65,536 timed operations per process. Each cell gives median ns/op (inclusive IQR) over six rounds. `chan` moves only 48 bytes of inline data. `raw` uses a 16 KiB zeroed 16-byte aligned Box touched every 4 KiB. `token` only reserves and returns the same capacity. `both` ships the raw block and token together, dropping storage first. `managed` also updates allocation counters. All five payloads have equal size. Local loops omit the channel. Cross-thread timings include consumer completion and thread join. These overlapping costs cannot be subtracted as independent stages.
+
+| Depth | Payload | System 59172c09 | System 06fe960e | Hybrid 59172c09 | Hybrid 06fe960e |
+| --- | --- | ---: | ---: | ---: | ---: |
+| local | chan | 2 (0) | 2 (0) | 2 (0) | 2 (1) |
+| local | raw | 122 (3) | 121 (4) | 356 (17) | 352 (6) |
+| local | token | 134 (53) | 113 (2) | 114 (1) | 124 (29) |
+| local | both | 228 (3) | 224 (13) | 463 (5) | 467 (10) |
+| local | managed | 305 (7) | 309 (5) | 552 (19) | 548 (28) |
+| 1 | chan | 18,974 (546) | 18,725 (775) | 18,597 (656) | 18,739 (393) |
+| 1 | raw | 18,651 (847) | 18,790 (379) | 18,713 (562) | 18,959 (223) |
+| 1 | token | 18,559 (354) | 18,646 (736) | 18,125 (210) | 18,565 (229) |
+| 1 | both | 18,704 (276) | 18,911 (267) | 18,483 (621) | 18,502 (415) |
+| 1 | managed | 18,369 (532) | 18,559 (677) | 18,293 (591) | 18,365 (728) |
+| 16 | chan | 1,098 (215) | 1,162 (81) | 1,049 (271) | 1,000 (217) |
+| 16 | raw | 2,130 (230) | 2,097 (295) | 1,148 (21) | 1,121 (45) |
+| 16 | token | 1,566 (50) | 1,490 (58) | 1,566 (61) | 1,468 (64) |
+| 16 | both | 1,747 (59) | 1,634 (81) | 1,349 (110) | 1,287 (28) |
+| 16 | managed | 1,812 (157) | 1,871 (114) | 1,469 (78) | 1,541 (68) |
+| 256 | chan | 105 (78) | 55 (24) | 71 (9) | 96 (72) |
+| 256 | raw | 2,041 (292) | 2,193 (293) | 1,151 (24) | 1,152 (69) |
+| 256 | token | 1,525 (79) | 1,476 (46) | 1,530 (27) | 1,439 (55) |
+| 256 | both | 1,697 (63) | 1,601 (110) | 1,202 (21) | 1,132 (36) |
+| 256 | managed | 1,752 (59) | 1,821 (338) | 1,448 (38) | 1,398 (116) |
+
+- At depth one the channel dominates. A separate depth-256 probe counts failed `try_send` and `try_recv` before blocking. On System at 06fe960e the token producer found a full queue 28.5% of the time, while the raw consumer found an empty queue 14.2% of the time. For managed blocks the corresponding values were 16.5% and below 0.1%. Probing changes timing and those runs are excluded from the table.
+- On CPUs 14 and 15, `strace -f -e trace=futex` found exactly 73,728 broadcasts returning zero at a single address for each version in both token and managed runs. Two barrier wakes were separate. A scratch variant counted registered reclaim waiters under the existing mutex and skipped empty broadcasts. Over ten rotating rounds at depth 256 this reduced System token time from 1,516 to 453 ns, yet managed time rose from 1,708 to 1,824 ns and median consumer voluntary context switches rose from 318.5 to 6,021 per pass.
+- A separate `#[repr(align(64))]` experiment on `AllocationCounters` reduced pinned System managed time to 1,650 ns and hybrid from 1,385 to 1,274 ns. In the original shared-affinity driver a fresh unmodified System rebuild took 1,659 ns, padding took 2,293 ns and suppressing wakes took 2,509 ns. Padding also changes object size and placement. No hardware counter evidence identifies false sharing.
+- With `MALLOC_TRIM_THRESHOLD_=-1` only in diagnostic subprocesses on 14 and 15, System raw time at 06fe960e fell from 2,307 to 1,377 ns and median producer minor faults from 9,414 to four. Managed time fell from 1,708 to 1,627 ns, with faults falling from 1,245.5 to zero. This implicates heap page recycling and scheduling in the variability without isolating a single cause. These are virtual CPUs, and the 14–15 diagnostic runs overlapped some 10–11 samples. No allocator environment or cache-line overrides ship.
+
+<details>
+<summary>Reproduce the pinned decomposition</summary>
+
+Use the previous two standalone drivers at their recorded revisions. Collect both output directories in the same `target/querybrew`, create `diagnose` beneath it, and run the following from that directory. The archives contain unmodified sources. Each CSV row records probe flag, consumer CPU, round, queue depth, payload, heap, revision, count, elapsed ns, full and empty observations, then CPU µs, voluntary and involuntary switches and minor faults for producer and consumer. `initial.csv`, `isolated.csv`, `trial.csv`, `replay.csv`, traces and hashes in `build.log` are local artifacts. For the placement controls use the same driver with CPUs 14 and 15, rotating variant order and reversing every other round. For shared affinity use the earlier `remote` command with `taskset -c 10,11`.
+
+```bash
+cat >main.rs <<'RS'
+use brew_runtime::{Allocation,Allocator,MemoryManager};
+use std::{alloc::Layout,hint::black_box,sync::{Barrier,mpsc::sync_channel},time::Instant};
+#[cfg(feature="hybrid")] mod heap;
+#[cfg(feature="hybrid")] #[global_allocator] static GLOBAL:heap::MiMalloc=heap::MiMalloc;
+const N:usize=65536;
+const SIZE:usize=16384;
+fn touch(s:&mut [u8]) {for v in s.iter_mut().step_by(4096) {*v=42;} black_box(s);}
+fn raw()->Box<[u128;1024]> {
+    // SAFETY: all-zero u128 is valid, and the unique slice has SIZE bytes.
+    let mut b=unsafe {Box::<[u128;1024]>::new_zeroed().assume_init()};
+    touch(unsafe{std::slice::from_raw_parts_mut(b.as_mut_ptr().cast(),SIZE)});
+    b
+}
+fn pin(cpu:usize) {
+    // SAFETY: initialized CPU set and valid Linux thread ID (self).
+    unsafe {
+        let mut set:libc::cpu_set_t=std::mem::zeroed();
+        libc::CPU_SET(cpu,&mut set);
+        assert_eq!(libc::sched_setaffinity(0,size_of_val(&set),&set),0);
+        assert_eq!(libc::sched_getcpu(),cpu as i32);
+    }
+}
+fn usage()->[i64;4] {
+    // SAFETY: getrusage writes the supplied record before any fields are read.
+    unsafe {
+        let mut r:libc::rusage=std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_THREAD,&mut r),0);
+        let us=|t:libc::timeval|t.tv_sec*1_000_000+t.tv_usec;
+        [us(r.ru_utime)+us(r.ru_stime),r.ru_nvcsw,r.ru_nivcsw,r.ru_minflt]
+    }
+}
+fn delta(from:[i64;4])->[i64;4] {let end=usage();std::array::from_fn(|i|end[i]-from[i])}
+fn bench<T:Send>(depth:usize,consumer:usize,make:impl Fn()->T) {
+    assert_eq!(size_of::<T>(),size_of::<Allocation>());
+    for n in [N/8,N] {
+        let mut full=0usize;
+        let mut empty=0usize;
+        let mut cons=[0;4];
+        let probe=std::env::var_os("PROBE").is_some();
+        let mut elapsed=0;
+        let mut prod=[0;4];
+        if depth==0 {
+            let start=Instant::now();
+            let p=usage();
+            for _ in 0..n { drop(black_box(make())); }
+            prod=delta(p);
+            elapsed=start.elapsed().as_nanos();
+        } else {
+            let barrier=Barrier::new(2);
+            let (tx,rx)=sync_channel::<T>(depth);
+            std::thread::scope(|s| {
+                let barrier_ref=&barrier; let e=&mut empty; let consumer=s.spawn(move || {
+                    pin(consumer);
+                    let c=usage();
+                    barrier_ref.wait();
+                    for _ in 0..n {
+                        let item=if probe {rx.try_recv().unwrap_or_else(|_|{*e+=1;rx.recv().unwrap()})}
+                            else {rx.recv().unwrap()};
+                        drop(black_box(item));
+                    }
+                    delta(c)
+                });
+                let p=usage();
+                barrier.wait();
+                let start=Instant::now();
+                for _ in 0..n {
+                    let item=make();
+                    if probe {
+                        if let Err(std::sync::mpsc::TrySendError::Full(x))=tx.try_send(item){
+                            full+=1;
+                            tx.send(x).unwrap();
+                        }
+                    }else{tx.send(item).unwrap();}
+                }
+                prod=delta(p);
+                cons=consumer.join().unwrap();
+                elapsed=start.elapsed().as_nanos();
+            });
+        }
+        if n==N {
+            print!("{n},{elapsed},{full},{empty}");
+            for v in prod.into_iter().chain(cons){print!(",{v}");}
+            println!();
+        }
+    }
+}
+fn main() {
+    let args:Vec<_>=std::env::args().collect();
+    let d=args[2].parse().unwrap();
+    let c=args[4].parse().unwrap();
+    pin(args[3].parse().unwrap());
+    let mm=MemoryManager::new(Default::default(),usize::MAX).unwrap();
+    let q=mm.create_query_tracker(brew_common::QueryId::new_v7(),None).unwrap();
+    let a=Allocator::new(q.clone());
+    match args[1].as_str() {
+        "chan"=>bench(d,c,||black_box([0usize;6])),
+        "raw"=>bench(d,c,||(raw(),[0usize;5])),
+        "token"=>bench(d,c,||(q.reserve(SIZE).unwrap(),[0usize;3])),
+        "both"=>bench(d,c,||{
+            let r=q.reserve(SIZE).unwrap();
+            (raw(),r,[0usize;2])
+        }),
+        "managed"=>bench(d,c,||{
+            let mut b=a.allocate(Layout::from_size_align(SIZE,16).unwrap()).unwrap();
+            touch(b.as_mut_slice());
+            b
+        }),
+        _=>panic!()
+    }
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(mm.root_tracker().reserved_bytes(),0);
+    assert_eq!(mm.root_tracker().allocation_stats().live_bytes,0);
+}
+RS
+set -eu
+for sha in 59172c09 06fe960e; do
+ mkdir -p "$sha/harness/src"
+ git -C ../../.. archive "$sha" | tar -x -C "$sha"
+ sed -e 's@../../../crates@../crates@g' ../allocator-final/Cargo.toml >"$sha/harness/Cargo.toml"
+ cp ../allocator-final/Cargo.lock "$sha/harness"
+ git show 06fe960e:bins/brewdb/src/heap.rs >"$sha/harness/src/heap.rs"
+ cp main.rs "$sha/harness/src/main.rs"
+ if test "$sha" = 59172c09; then
+  python3 - "$sha/harness/src/main.rs" <<'PYOLD'
+import sys
+from pathlib import Path
+p=Path(sys.argv[1])
+s=p.read_text()
+old=Path('../allocator-before/src/main.rs').read_text().splitlines()
+for word in ['let mm','let q','flush_current_thread_slab','reserved_bytes','allocation_stats']:
+ line=next(l for l in s.splitlines() if word in l)
+ old_word='used_bytes' if word=='reserved_bytes' else word
+ original=next(l for l in old if old_word in l)
+ s=s.replace(line,original.replace(' = ','='))
+p.write_text(s)
+PYOLD
+ fi
+ (cd "$sha/harness"
+ for mode in '' hybrid; do
+  cargo build --release --offline --locked --features "$mode"
+  cp target/release/allocbench "../../$sha-${mode:-system}"
+ done)
+done
+sha256sum *-system *-hybrid main.rs
+python3 - <<'PYRUN'
+import csv,os,sys,subprocess
+for k in ['MALLOC_CONF','LD_PRELOAD','MALLOC_ARENA_MAX','MIMALLOC_PURGE_DELAY','PROBE']:
+ os.environ.pop(k,None)
+name,old,new='initial','59172c09','06fe960e'
+rows=0
+with open(name+'.csv','w') as f:
+ for probe,cpu,depths,cases,n in [
+  (0,11,[0,256,16,1],['chan','token','raw','both','managed'],6),
+  (1,11,[256],['chan','token','raw','both','managed'],6),
+  (0,10,[256],['token','managed'],4),
+  (0,12,[256],['token','managed'],4)]:
+  for r in range(n):
+   for depth in depths:
+    for case in cases:
+     for heap in ['system','hybrid'][::(-1)**r]:
+      for rev in [old,new][::(-1)**r]:
+       cmd=['./'+rev+'-'+heap,case,str(depth),'10',str(cpu)]
+       env=os.environ.copy()
+       if probe:env['PROBE']='1'
+       result=subprocess.check_output(cmd,text=True,env=env).strip()
+       print(probe,cpu,r,depth,case,heap,rev,result,sep=',',file=f,flush=True)
+       rows+=1
+   print(probe,cpu,r,rows,flush=True)
+PYRUN
+```
+
+</details>
