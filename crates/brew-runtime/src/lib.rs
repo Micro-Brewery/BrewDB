@@ -4,7 +4,9 @@
 //! primitives (Unix `libc` and Linux `io-uring`) and optional mimalloc 2. It remains strictly
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
-//! # Scope (`M0.3` through `PR-0.3d`)
+//! # Scope (`M0.3` through `PR-0.3e`)
+//! - Managers register live component snapshots with [`brew_common::MetricsRegistry`].
+//!   Process-level Keg metrics are opt-in and registered separately.
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),
 //!   [`WorkerPoolConfig`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
 //! - [`worker_pool`]: Synchronous OS [`WorkerPool`] with 3-level [`TaskPriority`],

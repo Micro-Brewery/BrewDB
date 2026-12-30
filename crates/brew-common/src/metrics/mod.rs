@@ -1,4 +1,23 @@
-//! Shared metric instruments and sampling for a single engine.
+//! Explicitly scoped, shared metrics with no process singleton.
+//!
+//! Bind static series at startup. Cloned handles share storage,
+//! while every collection produces independent values.
+//!
+//! ```
+//! use brew_common::metrics::{Counter, MetricDescriptor, MetricKind, MetricUnit,
+//!                            MetricValue, MetricsRegistry};
+//!
+//! let mut registry = MetricsRegistry::new();
+//! let requests = Counter::default();
+//! registry.register_counter(
+//!     MetricDescriptor::new("io.requests_total", "Completed requests",
+//!         MetricKind::Counter, MetricUnit::Count).with_label("operation", "read"),
+//!     &requests,
+//! )?;
+//! requests.add(3);
+//! assert_eq!(registry.collect()?.samples[0].value, MetricValue::Counter(3));
+//! # Ok::<(), brew_common::BrewError>(())
+//! ```
 mod histogram;
 pub use histogram::{Histogram, HistogramSnapshot};
 
@@ -108,7 +127,18 @@ impl MetricDescriptor {
                     || value.trim().is_empty()
                     || matches!(
                         key,
-                        "query_id" | "task_id" | "session_id" | "path" | "error_message"
+                        "query_id"
+                            | "task_id"
+                            | "session_id"
+                            | "request_id"
+                            | "trace_id"
+                            | "pipeline_id"
+                            | "operator_id"
+                            | "file_id"
+                            | "os_tid"
+                            | "path"
+                            | "sql"
+                            | "error_message"
                     )
             })
             || self.labels.windows(2).any(|pair| pair[0].0 == pair[1].0)
@@ -272,12 +302,9 @@ impl MetricsRegistry {
         }
         for descriptor in &mut descriptors {
             descriptor.validate()?;
-            for prior in self.descriptors() {
-                descriptor.check_family(prior)?;
-            }
         }
         for (i, descriptor) in descriptors.iter().enumerate() {
-            for prior in &descriptors[..i] {
+            for prior in self.descriptors().chain(&descriptors[..i]) {
                 descriptor.check_family(prior)?;
             }
         }

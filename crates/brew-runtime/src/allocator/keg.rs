@@ -442,6 +442,56 @@ pub struct KegCacheSnapshot {
 }
 
 impl KegAllocator {
+    /// Register the six process-wide mapping metrics once, separately from engine registries.
+    pub fn register_metrics(
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::{Bytes, Count},
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+
+        registry.register_batch(
+            vec![
+                metric("keg.cached_bytes", "Free mapped capacity", Gauge, Bytes),
+                metric("keg.cached_ranges", "Free mapping ranges", Gauge, Count),
+                metric("keg.hits_total", "Full mapping cache fits", Counter, Count),
+                metric(
+                    "keg.misses_total",
+                    "Mappings without a full fit",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "keg.trimmed_bytes_total",
+                    "Successfully unmapped by explicit or pressure cleanup",
+                    Counter,
+                    Bytes,
+                ),
+                metric(
+                    "keg.unmap_failures_total",
+                    "Failed unmap calls including automatic evictions",
+                    Counter,
+                    Count,
+                ),
+            ],
+            move || {
+                let s = Self::snapshot();
+                Some(vec![
+                    MetricValue::Gauge(s.cached_bytes as i128),
+                    MetricValue::Gauge(s.cached_ranges as i128),
+                    MetricValue::Counter(s.hits_total),
+                    MetricValue::Counter(s.misses_total),
+                    MetricValue::Counter(s.trimmed_bytes_total),
+                    MetricValue::Counter(s.unmap_failures_total),
+                ])
+            },
+        )
+    }
+
     /// Free cached mappings across all engines. This is neither RSS nor a reservation.
     pub fn cached_bytes() -> usize {
         kept().bytes

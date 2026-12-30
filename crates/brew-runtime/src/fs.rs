@@ -582,6 +582,60 @@ impl FileSystem {
         })
     }
 
+    /// Register one weakly held group. Each collection reads one component snapshot.
+    pub fn register_metrics(
+        &self,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{MetricDescriptor, MetricKind::Counter, MetricUnit::Count, MetricValue};
+        let metric = MetricDescriptor::new;
+        let weak = Arc::downgrade(&self.inner);
+        registry.register_batch(
+            vec![
+                metric("fs.opens_total", "File opens", Counter, Count),
+                metric("fs.direct_opens_total", "Direct file opens", Counter, Count),
+                metric(
+                    "fs.buffered_opens_total",
+                    "Buffered file opens",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "fs.direct_fallbacks_total",
+                    "Direct I/O fallbacks",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "fs.capability_rejections_total",
+                    "Unsupported file operations",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "fs.fadvise_dontneed_total",
+                    "DONTNEED hints",
+                    Counter,
+                    Count,
+                ),
+            ],
+            move || {
+                let s = Self {
+                    inner: weak.upgrade()?,
+                }
+                .metrics_snapshot();
+                Some(vec![
+                    MetricValue::Counter(s.opens_total),
+                    MetricValue::Counter(s.direct_io_opens_total),
+                    MetricValue::Counter(s.buffered_opens_total),
+                    MetricValue::Counter(s.direct_io_fallbacks_total),
+                    MetricValue::Counter(s.capability_rejections_total),
+                    MetricValue::Counter(s.fadvise_dontneed_total),
+                ])
+            },
+        )
+    }
+
     /// Captures a point-in-time [`FsMetricsSnapshot`].
     pub fn metrics_snapshot(&self) -> FsMetricsSnapshot {
         let recent_fallback_events = self

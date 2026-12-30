@@ -233,3 +233,37 @@ fn speculative_slab_refill_is_not_a_hard_denial() {
     assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     KegAllocator::purge();
 }
+
+#[test]
+fn process_metrics_match_one_cache_snapshot_without_engine_registration() {
+    use brew_common::{
+        MetricValue::{Counter, Gauge},
+        MetricsRegistry,
+    };
+    let _guard = SERIAL.lock().unwrap();
+    KegAllocator::purge();
+    let mut registry = MetricsRegistry::new();
+    KegAllocator::register_metrics(&mut registry).unwrap();
+    assert!(KegAllocator::register_metrics(&mut registry).is_err());
+    let mm = engine();
+    drop(block(&mm, 2 * MIB));
+    drop(block(&mm, MIB));
+    KegAllocator::trim(MIB);
+    drop(mm);
+    let s = KegAllocator::snapshot();
+    let samples = registry.collect().unwrap().samples;
+    let expected = [
+        ("keg.cached_bytes", Gauge(s.cached_bytes as i128)),
+        ("keg.cached_ranges", Gauge(s.cached_ranges as i128)),
+        ("keg.hits_total", Counter(s.hits_total)),
+        ("keg.misses_total", Counter(s.misses_total)),
+        ("keg.trimmed_bytes_total", Counter(s.trimmed_bytes_total)),
+        ("keg.unmap_failures_total", Counter(s.unmap_failures_total)),
+    ];
+    assert_eq!(samples.len(), expected.len());
+    for (name, value) in expected {
+        let sample = samples.iter().find(|s| s.descriptor.name == name).unwrap();
+        assert_eq!(sample.value, value);
+    }
+    KegAllocator::purge();
+}

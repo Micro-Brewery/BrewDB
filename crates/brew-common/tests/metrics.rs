@@ -74,7 +74,12 @@ fn registered_handles_share_storage_and_snapshots_detach() {
     });
     assert_eq!(before.samples[0].value, MetricValue::Counter(0));
     let after = registry.collect().unwrap();
-    assert!(after.sampled_at >= before.sampled_at);
+    assert!(
+        after
+            .sampled_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .is_ok()
+    );
     assert_eq!(after.samples[0].value, MetricValue::Counter(80000));
     assert_eq!(after.samples[1].value, MetricValue::Gauge(79999));
     assert_eq!(

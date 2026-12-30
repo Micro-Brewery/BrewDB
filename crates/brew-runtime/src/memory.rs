@@ -1358,6 +1358,188 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Sample the root and built-in pools from one ledger snapshot. Query and
+    /// operator identities stay out of engine metric labels.
+    pub fn register_metrics(
+        self: &Arc<Self>,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::{Bytes, Count},
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+        let mut descriptors = vec![
+            metric(
+                "memory.reclaim_limit_bytes",
+                "Reclaim threshold",
+                Gauge,
+                Bytes,
+            ),
+            metric("memory.spill_limit_bytes", "Spill threshold", Gauge, Bytes),
+            metric(
+                "memory.hard_limit_bytes",
+                "Normal admission limit",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.reserved_headroom_bytes",
+                "Reserved critical headroom",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.headroom_used_bytes",
+                "Used critical headroom",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.pressure",
+                "Pressure level from normal (0) to critical (3)",
+                Gauge,
+                Count,
+            ),
+            metric("memory.active_queries", "Live query trackers", Gauge, Count),
+            metric(
+                "memory.reclaim_triggers_total",
+                "Soft reclaim triggers",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.spill_triggers_total",
+                "Spill triggers",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.spilled_bytes_total",
+                "Spilled bytes",
+                Counter,
+                Bytes,
+            ),
+            metric(
+                "memory.reclaimed_bytes_total",
+                "Logical bytes reclaimed",
+                Counter,
+                Bytes,
+            ),
+            metric(
+                "memory.hard_limit_rejects_total",
+                "Hard limit rejections",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.root_updates_total",
+                "Root budget updates",
+                Counter,
+                Count,
+            ),
+        ];
+        let pools = self.pools.iter().map(|p| match p.scope {
+            MemoryScope::Pool(MemoryPool::Queries) => "queries",
+            MemoryScope::Pool(MemoryPool::BufferManager) => "buffer_manager",
+            MemoryScope::Pool(MemoryPool::MetaStore) => "metastore",
+            MemoryScope::Pool(MemoryPool::IoBuffer) => "io_buffer",
+            MemoryScope::Pool(MemoryPool::Background) => "background",
+            _ => unreachable!("built-in memory pool"),
+        });
+        for domain in std::iter::once("engine").chain(pools) {
+            descriptors.extend(
+                [
+                    metric(
+                        "memory.limit_bytes",
+                        "Configured domain limit",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.reserved_bytes",
+                        "Reserved capacity including slab credit",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.peak_reserved_bytes",
+                        "Peak reserved capacity",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric("memory.used_bytes", "Live managed capacity", Gauge, Bytes),
+                    metric(
+                        "memory.peak_used_bytes",
+                        "Peak managed capacity",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.allocated_bytes_total",
+                        "Managed capacity allocated",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.freed_bytes_total",
+                        "Managed capacity freed",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.transferred_in_bytes_total",
+                        "Managed capacity transferred in",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.transferred_out_bytes_total",
+                        "Managed capacity transferred out",
+                        Counter,
+                        Bytes,
+                    ),
+                ]
+                .map(|d| d.with_label("domain", domain)),
+            );
+        }
+        let weak = Arc::downgrade(self);
+        registry.register_batch(descriptors, move || {
+            let s = weak.upgrade()?.metrics_snapshot();
+            let mut values = vec![
+                MetricValue::Gauge(s.soft_limit_bytes as i128),
+                MetricValue::Gauge(s.spill_limit_bytes as i128),
+                MetricValue::Gauge(s.hard_limit_bytes as i128),
+                MetricValue::Gauge(s.reserved_headroom_bytes as i128),
+                MetricValue::Gauge(s.headroom_used_bytes as i128),
+                MetricValue::Gauge(s.pressure as i128),
+                MetricValue::Gauge(s.active_queries as i128),
+                MetricValue::Counter(s.soft_reclaim_triggers_total),
+                MetricValue::Counter(s.spill_triggers_total),
+                MetricValue::Counter(s.spilled_bytes_total),
+                MetricValue::Counter(s.reclaimed_bytes_total),
+                MetricValue::Counter(s.hard_limit_rejects_total),
+                MetricValue::Counter(s.root_updates_total),
+            ];
+            for s in std::iter::once(&s.root).chain(&s.pools) {
+                values.extend([
+                    MetricValue::Gauge(s.limit_bytes.expect("engine and pools have limits") as i128),
+                    MetricValue::Gauge(s.reserved_bytes as i128),
+                    MetricValue::Gauge(s.peak_reserved_bytes as i128),
+                    MetricValue::Gauge(s.managed.live_bytes as i128),
+                    MetricValue::Gauge(s.managed.peak_bytes as i128),
+                    MetricValue::Counter(s.managed.allocated_bytes),
+                    MetricValue::Counter(s.managed.freed_bytes),
+                    MetricValue::Counter(s.managed.transferred_in_bytes),
+                    MetricValue::Counter(s.managed.transferred_out_bytes),
+                ]);
+            }
+            Some(values)
+        })
+    }
+
     pub fn metrics_snapshot(&self) -> MemoryMetricsSnapshot {
         let root = self.root.snapshot();
         let used = root.reserved_bytes;
