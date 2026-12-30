@@ -32,6 +32,8 @@ brew-vector = { path = "crates/brew-vector" }
 brew-runtime = { path = "crates/brew-runtime" }
 brew-pipeline = { path = "crates/brew-pipeline" }
 crossbeam-deque = "0.8"
+libc = "0.2"
+io-uring = "0.7"
 
 # Layer 1
 brew-metastore = { path = "crates/brew-metastore" }
