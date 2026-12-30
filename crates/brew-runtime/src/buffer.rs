@@ -1337,6 +1337,112 @@ impl BufferManager {
         }
     }
 
+    /// Register one weakly held group. Each collection reads one component snapshot.
+    pub fn register_metrics(
+        &self,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::{Bytes, Count},
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+        let weak = Arc::downgrade(&self.handle);
+        registry.register_batch(
+            vec![
+                metric(
+                    "buffer.capacity_bytes",
+                    "Configured buffer capacity",
+                    Gauge,
+                    Bytes,
+                ),
+                metric("buffer.shards", "Cache shards", Gauge, Count),
+                metric("buffer.resident_bytes", "Resident capacity", Gauge, Bytes),
+                metric("buffer.resident_blocks", "Resident blocks", Gauge, Count),
+                metric(
+                    "buffer.small_bytes",
+                    "Small queue capacity in use",
+                    Gauge,
+                    Bytes,
+                ),
+                metric(
+                    "buffer.main_bytes",
+                    "Main queue capacity in use",
+                    Gauge,
+                    Bytes,
+                ),
+                metric("buffer.ghost_entries", "Ghost queue entries", Gauge, Count),
+                metric("buffer.pinned_bytes", "Pinned capacity", Gauge, Bytes),
+                metric("buffer.pinned_blocks", "Pinned blocks", Gauge, Count),
+                metric("buffer.hits_total", "Cache hits", Counter, Count),
+                metric("buffer.misses_total", "Cache misses", Counter, Count),
+                metric(
+                    "buffer.promotions_total",
+                    "S3-FIFO promotions",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "buffer.ghost_hits_total",
+                    "Ghost queue hits",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "buffer.evictions_total",
+                    "S3-FIFO evictions",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "buffer.reclaimed_bytes_total",
+                    "Capacity released by soft reclaim",
+                    Counter,
+                    Bytes,
+                ),
+                metric(
+                    "buffer.coalesced_total",
+                    "Coalesced cache misses",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "buffer.pin_rejects_total",
+                    "Query pin rejections",
+                    Counter,
+                    Count,
+                ),
+            ],
+            move || {
+                let s = Self {
+                    handle: weak.upgrade()?,
+                }
+                .metrics_snapshot();
+                Some(vec![
+                    MetricValue::Gauge(s.capacity_bytes as i128),
+                    MetricValue::Gauge(s.shards as i128),
+                    MetricValue::Gauge(s.resident_bytes as i128),
+                    MetricValue::Gauge(s.resident_blocks as i128),
+                    MetricValue::Gauge(s.small_bytes as i128),
+                    MetricValue::Gauge(s.main_bytes as i128),
+                    MetricValue::Gauge(s.ghost_entries as i128),
+                    MetricValue::Gauge(s.pinned_bytes as i128),
+                    MetricValue::Gauge(s.pinned_blocks as i128),
+                    MetricValue::Counter(s.hits_total),
+                    MetricValue::Counter(s.misses_total),
+                    MetricValue::Counter(s.promotions_total),
+                    MetricValue::Counter(s.ghost_hits_total),
+                    MetricValue::Counter(s.evictions_total),
+                    MetricValue::Counter(s.soft_reclaimed_bytes_total),
+                    MetricValue::Counter(s.single_flight_coalesced_total),
+                    MetricValue::Counter(s.query_pin_rejects_total),
+                ])
+            },
+        )
+    }
+
     /// Captures a point-in-time [`BufferMetricsSnapshot`].
     pub fn metrics_snapshot(&self) -> BufferMetricsSnapshot {
         let inner = &self.handle.inner;

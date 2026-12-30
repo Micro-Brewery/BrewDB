@@ -2690,9 +2690,122 @@ impl IoManager {
         self.handle.inner.backend.cancel(token)
     }
 
+    /// Register one weakly held group. Each collection reads one component snapshot.
+    pub fn register_metrics(
+        &self,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::{Bytes, Count},
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+        let weak = Arc::downgrade(&self.handle.inner);
+        registry.register_batch(
+            vec![
+                metric("io.uring_active", "Kernel ring active", Gauge, Count),
+                metric("io.alignment_bytes", "Buffer alignment", Gauge, Bytes),
+                metric(
+                    "io.max_concurrency",
+                    "Maximum I/O concurrency",
+                    Gauge,
+                    Count,
+                ),
+                metric("io.slots", "Available lane capacity", Gauge, Count)
+                    .with_label("lane", "general"),
+                metric("io.slots", "Available lane capacity", Gauge, Count)
+                    .with_label("lane", "commit"),
+                metric("io.inflight", "In-flight operations", Gauge, Count)
+                    .with_label("lane", "general"),
+                metric("io.inflight", "In-flight operations", Gauge, Count)
+                    .with_label("lane", "commit"),
+                metric(
+                    "io.readahead_window_bytes",
+                    "Current read-ahead window",
+                    Gauge,
+                    Bytes,
+                ),
+                metric(
+                    "io.readahead_shrink_total",
+                    "Read-ahead reductions",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "io.backpressure_wait_total",
+                    "Waits for admission",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "io.logical_requests_total",
+                    "Logical I/O requests",
+                    Counter,
+                    Count,
+                )
+                .with_label("operation", "read"),
+                metric(
+                    "io.logical_requests_total",
+                    "Logical I/O requests",
+                    Counter,
+                    Count,
+                )
+                .with_label("operation", "write"),
+                metric(
+                    "io.sync_requests_total",
+                    "File sync requests",
+                    Counter,
+                    Count,
+                ),
+                metric("io.logical_bytes_total", "Logical bytes", Counter, Bytes)
+                    .with_label("operation", "read"),
+                metric("io.logical_bytes_total", "Logical bytes", Counter, Bytes)
+                    .with_label("operation", "write"),
+                metric("io.backend_bytes_total", "Backend bytes", Counter, Bytes)
+                    .with_label("operation", "read"),
+                metric("io.backend_bytes_total", "Backend bytes", Counter, Bytes)
+                    .with_label("operation", "write"),
+                metric(
+                    "io.pooled_buffer_cached_bytes",
+                    "Cached aligned buffer capacity",
+                    Gauge,
+                    Bytes,
+                ),
+            ],
+            move || {
+                let s = Self::snapshot_inner(weak.upgrade()?.as_ref());
+                Some(vec![
+                    MetricValue::Gauge(s.io_uring_active as i128),
+                    MetricValue::Gauge(s.align_bytes as i128),
+                    MetricValue::Gauge(s.max_concurrency as i128),
+                    MetricValue::Gauge(s.general_slots as i128),
+                    MetricValue::Gauge(s.reserved_commit_slots as i128),
+                    MetricValue::Gauge(s.inflight_general_ops as i128),
+                    MetricValue::Gauge(s.inflight_reserved_commit_ops as i128),
+                    MetricValue::Gauge(s.readahead_window_bytes as i128),
+                    MetricValue::Counter(s.readahead_shrink_total),
+                    MetricValue::Counter(s.backpressure_wait_total),
+                    MetricValue::Counter(s.logical_read_requests_total),
+                    MetricValue::Counter(s.logical_write_requests_total),
+                    MetricValue::Counter(s.sync_requests_total),
+                    MetricValue::Counter(s.logical_read_bytes_total),
+                    MetricValue::Counter(s.logical_write_bytes_total),
+                    MetricValue::Counter(s.backend_read_bytes_total),
+                    MetricValue::Counter(s.backend_write_bytes_total),
+                    MetricValue::Gauge(s.pooled_buffer_cached_bytes as i128),
+                ])
+            },
+        )
+    }
+
     /// Captures a point-in-time [`IoMetricsSnapshot`].
     pub fn metrics_snapshot(&self) -> IoMetricsSnapshot {
-        let inner = &self.handle.inner;
+        Self::snapshot_inner(&self.handle.inner)
+    }
+
+    fn snapshot_inner(inner: &IoManagerInner) -> IoMetricsSnapshot {
         let (general_slots, reserved_commit_slots, active_general, active_reserved) = {
             let st = inner
                 .admission

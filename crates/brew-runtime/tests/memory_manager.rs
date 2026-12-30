@@ -347,7 +347,7 @@ fn transfer_to_is_atomic_and_zero_spike_under_concurrency() {
         "concurrent transfer_to caused transient memory spike above TOTAL_HELD"
     );
     assert_eq!(
-        stress_mm.root_tracker().allocation_stats().peak_bytes,
+        stress_mm.root_tracker().allocation_stats().live_bytes,
         TOTAL_HELD
     );
     drop(returned);
@@ -713,7 +713,7 @@ fn managed_resize_charges_deltas_but_a_second_block_needs_full_capacity() {
     block.resize(16).unwrap();
     assert_eq!(block.as_slice(), &[7; 16]);
     assert_eq!(mm.root_tracker().reserved_bytes(), 16);
-    assert_eq!(mm.root_tracker().allocation_stats().peak_bytes, 80);
+    assert_eq!(mm.root_tracker().peak_reserved_bytes(), 80);
     drop(block);
     let stats = mm.root_tracker().allocation_stats();
     assert_eq!(stats, owner.tracker().allocation_stats());
@@ -1147,4 +1147,55 @@ fn physical_backend_survives_transfer_resize_and_remote_drop() {
     assert_eq!(target.reserved_bytes(), 0);
     assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     assert_eq!(mm.root_tracker().allocation_stats().live_bytes, 0);
+}
+
+#[test]
+fn cross_thread_resize_transfer_and_free_preserve_all_scope_totals() {
+    let mm = test_manager(64 << 20, 1);
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let op = q.operator_tracker();
+    let target = mm.pool_tracker(MemoryPool::IoBuffer);
+    let count = 96;
+    let allocator = Allocator::new(op.clone());
+    let blocks: Vec<_> = (0..count)
+        .map(|_| allocator.allocate(Layout::new::<[u8; 64]>()).unwrap())
+        .collect();
+    let resized = thread::scope(|s| {
+        let joins: Vec<_> = blocks
+            .into_iter()
+            .map(|mut block| {
+                let target = &target;
+                s.spawn(move || {
+                    block.resize(128).unwrap();
+                    block.transfer_to(target).unwrap();
+                    block.resize(32).unwrap();
+                    block
+                })
+            })
+            .collect();
+        joins
+            .into_iter()
+            .map(|j| j.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    for tracker in [&op, &q, &mm.pool_tracker(MemoryPool::Queries)] {
+        let stats = tracker.allocation_stats();
+        assert_eq!(stats.live_bytes, 0);
+        assert_eq!(stats.allocated_bytes, count * 128);
+        assert_eq!(stats.transferred_out_bytes, count * 128);
+        assert_eq!(stats.freed_bytes, 0);
+    }
+    assert_eq!(target.allocation_stats().transferred_in_bytes, count * 128);
+    assert_eq!(target.allocation_stats().live_bytes as u64, count * 32);
+    drop(resized);
+    assert_eq!(target.allocation_stats().freed_bytes, count * 128);
+    let stats = mm.root_tracker().allocation_stats();
+    assert_eq!(stats.live_bytes, 0);
+    assert_eq!(stats.allocated_bytes, count * 128);
+    assert_eq!(stats.freed_bytes, count * 128);
+    assert_eq!(
+        (stats.transferred_in_bytes, stats.transferred_out_bytes),
+        (0, 0)
+    );
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }

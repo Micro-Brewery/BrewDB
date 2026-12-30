@@ -156,11 +156,18 @@ fn callbacks<T: ?Sized>(registry: &RwLock<Vec<Weak<T>>>) -> Vec<Arc<T>> {
         .collect()
 }
 
-/// Counters for a budget subtree or one explicitly instrumented operator.
+// A thread picks a stripe once, even outside WorkerPool. Collisions are safe.
+// The stripe owns no credit and needs no flush on thread exit or task migration.
+thread_local! {
+    static ALLOCATION_WRITER: usize = {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    };
+}
+
+#[repr(align(64))]
 #[derive(Debug, Default)]
-struct AllocationCounters {
-    live: AtomicUsize,
-    peak: AtomicUsize,
+struct AllocationShard {
     allocated: AtomicU64,
     freed: AtomicU64,
     transferred_in: AtomicU64,
@@ -169,40 +176,59 @@ struct AllocationCounters {
 
 /// Byte counters sampled independently. At quiescence live = allocated + in - freed - out.
 /// Capacity is the requested layout size, excluding allocator overhead and metadata.
+/// Concurrent samples can mix different instants and must never drive admission.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AllocationStats {
     pub live_bytes: usize,
-    pub peak_bytes: usize,
     pub allocated_bytes: u64,
     pub freed_bytes: u64,
     pub transferred_in_bytes: u64,
     pub transferred_out_bytes: u64,
 }
 
+struct AllocationCounters(Box<[AllocationShard]>);
+
 impl AllocationCounters {
+    fn new(scope: MemoryScope) -> Self {
+        use crate::constants::memory::{QUERY_SHARDS, SHARED_SHARDS};
+        let count = match scope {
+            MemoryScope::Engine | MemoryScope::Pool(_) => SHARED_SHARDS,
+            MemoryScope::Query(_) => QUERY_SHARDS,
+            MemoryScope::Operator => 1,
+        };
+        Self((0..count).map(|_| AllocationShard::default()).collect())
+    }
+
+    fn shard(&self, writer: usize) -> &AllocationShard {
+        &self.0[writer & (self.0.len() - 1)]
+    }
+
     fn snapshot(&self) -> AllocationStats {
-        AllocationStats {
-            live_bytes: self.live.load(Ordering::Relaxed),
-            peak_bytes: self.peak.load(Ordering::Relaxed),
-            allocated_bytes: self.allocated.load(Ordering::Relaxed),
-            freed_bytes: self.freed.load(Ordering::Relaxed),
-            transferred_in_bytes: self.transferred_in.load(Ordering::Relaxed),
-            transferred_out_bytes: self.transferred_out.load(Ordering::Relaxed),
+        let mut stats = AllocationStats::default();
+        for shard in &self.0 {
+            stats.allocated_bytes = stats
+                .allocated_bytes
+                .wrapping_add(shard.allocated.load(Ordering::Relaxed));
+            stats.freed_bytes = stats
+                .freed_bytes
+                .wrapping_add(shard.freed.load(Ordering::Relaxed));
+            stats.transferred_in_bytes = stats
+                .transferred_in_bytes
+                .wrapping_add(shard.transferred_in.load(Ordering::Relaxed));
+            stats.transferred_out_bytes = stats
+                .transferred_out_bytes
+                .wrapping_add(shard.transferred_out.load(Ordering::Relaxed));
         }
-    }
-
-    fn acquire(&self, bytes: usize, counter: &AtomicU64) {
-        let live = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
-        if live > self.peak.load(Ordering::Relaxed) {
-            self.peak.fetch_max(live, Ordering::Relaxed);
-        }
-        counter.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    fn release(&self, bytes: usize, counter: &AtomicU64) {
-        let previous = self.live.fetch_sub(bytes, Ordering::Relaxed);
-        debug_assert!(previous >= bytes);
-        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+        // A remote free can have no matching allocation in its stripe. Sum first,
+        // preserving the counters' modulo arithmetic over long process lifetimes.
+        // Clamp a transient negative sample instead of reporting exabytes.
+        let live = stats
+            .allocated_bytes
+            .wrapping_add(stats.transferred_in_bytes)
+            .wrapping_sub(stats.freed_bytes)
+            .wrapping_sub(stats.transferred_out_bytes) as i64;
+        stats.live_bytes = usize::try_from(live.max(0)).unwrap_or(usize::MAX);
+        stats
     }
 }
 
@@ -549,16 +575,22 @@ impl MemoryTracker {
     }
 
     pub(crate) fn record_allocation(&self, bytes: usize) {
+        let writer = ALLOCATION_WRITER.with(|id| *id);
         for node in self.path() {
-            let stats = &node.managed;
-            stats.acquire(bytes, &stats.allocated);
+            node.managed
+                .shard(writer)
+                .allocated
+                .fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn record_free(&self, bytes: usize) {
+        let writer = ALLOCATION_WRITER.with(|id| *id);
         for node in self.path() {
-            let stats = &node.managed;
-            stats.release(bytes, &stats.freed);
+            node.managed
+                .shard(writer)
+                .freed
+                .fetch_add(bytes as u64, Ordering::Relaxed);
         }
     }
 
@@ -579,7 +611,7 @@ impl MemoryTracker {
             limit_bytes: limit.map(AtomicUsize::new),
             reserved_bytes: AtomicUsize::new(0),
             peak_reserved_bytes: AtomicUsize::new(0),
-            managed: AllocationCounters::default(),
+            managed: AllocationCounters::new(scope),
             spill_handles: RwLock::new(Vec::new()),
         })
     }
@@ -817,11 +849,18 @@ impl MemoryTracker {
         }
         target.charge(bytes, Admission::Transfer(common))?;
         if managed {
+            let writer = ALLOCATION_WRITER.with(|id| *id);
             for node in self.until(Some(common)) {
-                node.managed.release(bytes, &node.managed.transferred_out);
+                node.managed
+                    .shard(writer)
+                    .transferred_out
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
             }
             for node in target.until(Some(common)) {
-                node.managed.acquire(bytes, &node.managed.transferred_in);
+                node.managed
+                    .shard(writer)
+                    .transferred_in
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
             }
         }
         self.release_until(bytes, Some(common));
@@ -1358,6 +1397,181 @@ impl MemoryManager {
         Ok(())
     }
 
+    /// Sample the root and built-in pools from one ledger snapshot. Query and
+    /// operator identities stay out of engine metric labels.
+    pub fn register_metrics(
+        self: &Arc<Self>,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::{Bytes, Count},
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+        let mut descriptors = vec![
+            metric(
+                "memory.reclaim_limit_bytes",
+                "Reclaim threshold",
+                Gauge,
+                Bytes,
+            ),
+            metric("memory.spill_limit_bytes", "Spill threshold", Gauge, Bytes),
+            metric(
+                "memory.hard_limit_bytes",
+                "Normal admission limit",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.reserved_headroom_bytes",
+                "Reserved critical headroom",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.headroom_used_bytes",
+                "Used critical headroom",
+                Gauge,
+                Bytes,
+            ),
+            metric(
+                "memory.pressure",
+                "Pressure level from normal (0) to critical (3)",
+                Gauge,
+                Count,
+            ),
+            metric("memory.active_queries", "Live query trackers", Gauge, Count),
+            metric(
+                "memory.reclaim_triggers_total",
+                "Soft reclaim triggers",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.spill_triggers_total",
+                "Spill triggers",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.spilled_bytes_total",
+                "Spilled bytes",
+                Counter,
+                Bytes,
+            ),
+            metric(
+                "memory.reclaimed_bytes_total",
+                "Logical bytes reclaimed",
+                Counter,
+                Bytes,
+            ),
+            metric(
+                "memory.hard_limit_rejects_total",
+                "Hard limit rejections",
+                Counter,
+                Count,
+            ),
+            metric(
+                "memory.root_updates_total",
+                "Root budget updates",
+                Counter,
+                Count,
+            ),
+        ];
+        let pools = self.pools.iter().map(|p| match p.scope {
+            MemoryScope::Pool(MemoryPool::Queries) => "queries",
+            MemoryScope::Pool(MemoryPool::BufferManager) => "buffer_manager",
+            MemoryScope::Pool(MemoryPool::MetaStore) => "metastore",
+            MemoryScope::Pool(MemoryPool::IoBuffer) => "io_buffer",
+            MemoryScope::Pool(MemoryPool::Background) => "background",
+            _ => unreachable!("built-in memory pool"),
+        });
+        for domain in std::iter::once("engine").chain(pools) {
+            descriptors.extend(
+                [
+                    metric(
+                        "memory.limit_bytes",
+                        "Configured domain limit",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.reserved_bytes",
+                        "Reserved capacity including slab credit",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.peak_reserved_bytes",
+                        "Peak reserved capacity",
+                        Gauge,
+                        Bytes,
+                    ),
+                    metric("memory.used_bytes", "Live managed capacity", Gauge, Bytes),
+                    metric(
+                        "memory.allocated_bytes_total",
+                        "Managed capacity allocated",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.freed_bytes_total",
+                        "Managed capacity freed",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.transferred_in_bytes_total",
+                        "Managed capacity transferred in",
+                        Counter,
+                        Bytes,
+                    ),
+                    metric(
+                        "memory.transferred_out_bytes_total",
+                        "Managed capacity transferred out",
+                        Counter,
+                        Bytes,
+                    ),
+                ]
+                .map(|d| d.with_label("domain", domain)),
+            );
+        }
+        let weak = Arc::downgrade(self);
+        registry.register_batch(descriptors, move || {
+            let s = weak.upgrade()?.metrics_snapshot();
+            let mut values = vec![
+                MetricValue::Gauge(s.soft_limit_bytes as i128),
+                MetricValue::Gauge(s.spill_limit_bytes as i128),
+                MetricValue::Gauge(s.hard_limit_bytes as i128),
+                MetricValue::Gauge(s.reserved_headroom_bytes as i128),
+                MetricValue::Gauge(s.headroom_used_bytes as i128),
+                MetricValue::Gauge(s.pressure as i128),
+                MetricValue::Gauge(s.active_queries as i128),
+                MetricValue::Counter(s.soft_reclaim_triggers_total),
+                MetricValue::Counter(s.spill_triggers_total),
+                MetricValue::Counter(s.spilled_bytes_total),
+                MetricValue::Counter(s.reclaimed_bytes_total),
+                MetricValue::Counter(s.hard_limit_rejects_total),
+                MetricValue::Counter(s.root_updates_total),
+            ];
+            for s in std::iter::once(&s.root).chain(&s.pools) {
+                values.extend([
+                    MetricValue::Gauge(s.limit_bytes.expect("engine and pools have limits") as i128),
+                    MetricValue::Gauge(s.reserved_bytes as i128),
+                    MetricValue::Gauge(s.peak_reserved_bytes as i128),
+                    MetricValue::Gauge(s.managed.live_bytes as i128),
+                    MetricValue::Counter(s.managed.allocated_bytes),
+                    MetricValue::Counter(s.managed.freed_bytes),
+                    MetricValue::Counter(s.managed.transferred_in_bytes),
+                    MetricValue::Counter(s.managed.transferred_out_bytes),
+                ]);
+            }
+            Some(values)
+        })
+    }
+
     pub fn metrics_snapshot(&self) -> MemoryMetricsSnapshot {
         let root = self.root.snapshot();
         let used = root.reserved_bytes;
@@ -1381,5 +1595,28 @@ impl MemoryManager {
             root_updates_total: self.root_updates_total.load(Ordering::Relaxed),
             pools: self.pools.iter().map(|pool| pool.snapshot()).collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_before_subtracting_remote_frees_and_handle_wraparound() {
+        let counters = AllocationCounters::new(MemoryScope::Engine);
+        let a = counters.shard(0);
+        let b = counters.shard(1);
+        assert!(!std::ptr::eq(a, b));
+        assert!(std::ptr::eq(a, counters.shard(counters.0.len())));
+        b.freed.store(100, Ordering::Relaxed);
+        // A reader that missed the allocation must not report a huge gauge.
+        assert_eq!(counters.snapshot().live_bytes, 0);
+        a.allocated.store(112, Ordering::Relaxed);
+        assert_eq!(counters.snapshot().live_bytes, 12);
+        a.allocated.store(u64::MAX, Ordering::Relaxed);
+        b.allocated.store(5, Ordering::Relaxed);
+        b.freed.store(u64::MAX - 3, Ordering::Relaxed);
+        assert_eq!(counters.snapshot().live_bytes, 8);
     }
 }

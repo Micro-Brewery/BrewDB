@@ -13,6 +13,7 @@
 //!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
 //! - [`error`]: Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
 //!   PostgreSQL `SQLSTATE` / BrewTap V1 error-code mappings and preserved `source()` chains.
+//! - [`metrics`]: Shared metric handles, descriptors and snapshot collection.
 //! - [`config`]: Modular dotted configuration framework (`config_namespace!`,
 //!   [`ConfigField`], [`ConfigExtension`], [`Extensions`], [`ConfigOptions`],
 //!   6-level [`ConfigSource`] precedence, atomic validation, 4-layer runtime snapshots,
@@ -21,6 +22,7 @@
 pub mod config;
 pub mod error;
 pub mod id;
+pub mod metrics;
 pub mod schema;
 pub mod types;
 
@@ -34,6 +36,10 @@ pub use error::{BrewError, BrewResult, ErrorKind, ErrorMetadata, ErrorStage, is_
 pub use id::{
     AttemptId, ColumnId, CommitNumber, DatabaseId, QueryId, SchemaId, SequenceNumber, TableId,
     TxnId, UserId,
+};
+pub use metrics::{
+    Counter, Gauge, Histogram, HistogramSnapshot, MetricDescriptor, MetricKind, MetricSample,
+    MetricUnit, MetricValue, MetricsRegistry, MetricsSnapshot,
 };
 pub use schema::{Field, Schema};
 pub use types::{LogicalType, MAX_DECIMAL128_PRECISION, StructField, TimeUnit};

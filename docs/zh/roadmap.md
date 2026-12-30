@@ -57,7 +57,7 @@ flowchart LR
         M13["M1.3 状态机 / Checkpoint Pack / 读路径"]
         M14["M1.4 catalog 注册表与跨表 2PC"]
         M15["M1.5 三段式 GC 与 I1–I16 模型检验"]
-        M03 --> M03d["M0.3d 受管分配"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
+        M03 --> M03d["M0.3d 受管分配"] --> M03e["M0.3e 指标框架"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
     end
 
     subgraph T2["工作流 2 · 列式文件与表存储线"]
@@ -232,16 +232,18 @@ flowchart LR
 - **核心交付内容**（依据 [runtime.md](design/runtime.md) 第 2–7 节）：
   - `brew-runtime`：`WorkerPool`（同步 OS 线程池、3 级优先级 `Interactive`/`Analytical`/`Background`、Chase-Lev Work-Stealing、后台 `25%` 配额与弹性借用、`WorkerLease` Morsel/Chunk 边界让出）；`MemoryManager`（`MemoryTracker`、`MemoryScope`、`MemoryPool`、`MemoryReservation`、`MemoryManagerConfig`、`ThreadLocalSlab = 512 KiB`、`transfer_to` 原子移交、4 段水位 `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`）；分片 S3-FIFO `BufferManager`（64–256 分片、`Small 10%`/`Main 90%`/`Ghost`、按 `QueryId` 去重 Pin 上限、`CachedBlockPin::as_bytes()` 零依赖 `brew-vector`）；`FileSystem` 与 `IoManager`（`OpenPurpose`/`CachePolicy`、`IoUringBackend` 默认 `O_DIRECT` + 4 KiB 对齐缓冲池 + 非对齐切片/尾块截断、`tmpfs` 自动降级、`PosixPoolBackend` 回退、双资源原子准入与 15% 提交保留槽位）；
   - `brew-pipeline`：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、7 态 `TaskState` 无丢唤醒原子状态机、`CancelToken` 与 `inflight_io == 0` 清理屏障。
-- **强制自动化验收门禁**（[runtime.md](design/runtime.md) 第 8 节全部 9 项）：
+- **强制自动化验收门禁**（[runtime.md](design/runtime.md) 第 8 节全部 10 项）：
   - 单核慢读不阻塞热读 + 10 万次同纳秒 `commit_suspend`/`wake` 竞态压测：**0 丢唤醒、0 双唤醒、0 重复消费**；
   - 取消与迟到 I/O 清理后预留/Pin/临时文件归零；Thread-Local Slab 与 `transfer_to` 零波动；4 段水位与 `8% ReservedHeadroom` 不可透支验证；S3-FIFO 抗 5× 冷扫污染对照 LRU；按 Query 去重 Pin 上限；`O_DIRECT` 非对齐读/尾块精确截断及 `tmpfs` 降级；后台任务在 Chunk 边界快速让出。
 
 **M0.3d 排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4 节](design/runtime.md)冻结以 Engine 为根的 `MemoryTracker` 树、预留消费、受管 `realloc`、字节 Arena 和 I/O 复用。直接注册和消费 `WorkerPoolConfig`、`MemoryManagerConfig`、`BufferManagerConfig`、`IoManagerConfig`。验证压力更新一致性、祖先拒绝回滚、共享祖先零波动、管理器销毁后最终释放及 Pipeline 与 Vector 的 Pin 契约。Runtime 默认沿用宿主分配器，启用 `brew-runtime/keg` 可直调 `KegAllocator`。`brewdb` 不注册全局分配器，也不转发分配器特性。后续通过启动配置统一选型。通过[隔离实验](../perf/1-managed-allocation.md)对比两种构建。验证按页收缩、压力或准入失败时清理、共享缓存统计、各 Engine 预算独立及并发清理时存活映射安全。
 
+**M0.3e 排在 M0.3d 之后、M0.4 之前。** 冻结纯 `std` 的[指标框架](design/workspace.md#45-共享指标)和 [Runtime 注册](design/runtime.md#72-运行时指标)。验证共享计数器与仪表句柄、两位有效数字的原子 HDR 直方图、注册校验与整批回滚、实例隔离、弱引用生命周期、五个组件与可选进程级 Keg 快照一致性。通过[并发写入与采集对照](../perf/2-histogram.md)比较互斥锁和每 Worker 本地合并。导出与性能剖析留在后续阶段。 验证[分片记账](../perf/3-memory-tracker.md)、跨线程释放、扩缩及归属移交，保持准入和预留峰值语义。
+
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
 - **涉及 Crate**：`brew-metastore`（存储原语层）、`xtask`（故障注入/合规测试驱动）。
-- **前置依赖**：`M0.1`、`M0.3`（含 `M0.3d`）。
+- **前置依赖**：`M0.1`、`M0.3`（含 `M0.3e`）。
 - **核心交付内容**（依据 [metastore-txn.md](design/metastore-txn.md) 第 2 节）：
   - 抽象统一条件写对象存储接口：`put_immutable`（Create-if-absent：S3 `If-None-Match: *`、GCS `ifGenerationMatch=0`、本地 `file://` staged file + `sync_all` + `link` + 目录 sync）与 `If-Match` ETag CAS；打开期强制执行 `probe_conditional_writes`；
   - 实现三大后端：S3 兼容对象存储后端（覆盖 S3/GCS/Azure 接口契约）、耐久本地目录 `file://`（含时间戳 floor 防 ETag 复用与不确定写读回 fd/目录 sync 屏障，**明确仅进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全**）及内存 `mem://`；
@@ -575,6 +577,7 @@ flowchart LR
 | `M0.3` | `PR-0.3b` `BufferManager`、`FileSystem` 与 `IoManager` | 分片 S3-FIFO、`CachedBlockPin`、按 Query 去重 Pin 上限；`IoUringBackend`（`O_DIRECT` + 4 KiB 池 + 尾块截断 + `tmpfs` 降级）、`PosixPoolBackend` 与双资源准入 | [runtime.md](design/runtime.md) 第 5、6 节 |
 | `M0.3` | `PR-0.3c` `brew-pipeline` 执行骨架 | `Source`/`Operator`/`Sink`（直连 `M0.2` 真实 `brew-vector::Chunk`）、`PipelineSchedule`/`Event`、7 态 `TaskState` 无丢唤醒状态机、`CancelToken`、`inflight_io` 屏障与 10 万次竞态测试 | [runtime.md](design/runtime.md) 第 3、8 节 |
 | `M0.3` | `PR-0.3d` 受管分配 | `MemoryTracker`、`MemoryReservation`、`Allocator`、`Allocation`、`Arena`、I/O 复用、Pin 生命周期与宿主方案对照 | [runtime.md](design/runtime.md) 第 4、6、8 节 |
+| `M0.3` | `PR-0.3e` 指标框架 | `brew-common::metrics`、Runtime 注册、快照对账与并发直方图对照 | [workspace.md](design/workspace.md) §4.5、[runtime.md](design/runtime.md) §7.2 |
 | `M0.4` | `PR-0.4a` 条件写抽象与三后端实现 | `brew-metastore` 条件写 Trait、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
 | `M0.4` | `PR-0.4b` C1–C9 正/负例与 `SIGKILL` 套件 | 故障注入代理包装存储（丢条件/复发 ETag/丢同步/延迟）、Store Contract **C1–C9** 自动化套件与 `file://` 进程强杀恢复压测 | [metastore-txn.md](design/metastore-txn.md) 第 2.3 节、第 10.2 节 |
 
@@ -602,6 +605,11 @@ cargo test -p brew-vector -- --nocapture                      # 覆盖 11 种 Fo
 
 # 4. Runtime & Pipeline 并发竞态、内存水位与 O_DIRECT 测试（M0.3 起强制）
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # 含 10 万次无丢唤醒压测、S3-FIFO、4 段水位、O_DIRECT 对齐与 tmpfs 降级
+cargo test -p brew-common --lib metrics
+cargo test -p brew-common --test metrics
+cargo tree -p brew-common --edges normal
+cargo test -p brew-runtime --test metrics
+cargo test -p brew-runtime --features keg --test metrics
 cargo test -p brew-runtime --no-default-features
 cargo test -p brew-runtime --features keg
 cargo test -p brew-runtime --features keg --test keg

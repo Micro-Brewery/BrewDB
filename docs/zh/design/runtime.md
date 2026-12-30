@@ -519,9 +519,11 @@ impl Drop for MemoryReservation {
 | 指标 | 含义 |
 | --- | --- |
 | `reserved_bytes`、`peak_reserved_bytes` | 已占预算，查询、池与引擎层包含 slab 未用余额。即使后续准入失败，临时预留也可能抬高峰值。 |
-| `allocation_stats()` 或快照中的 `managed` | 分配成功的 Layout 容量和峰值，包含空闲池缓冲及 Arena 底层块，排除元数据、分配器内部余量和非受管内存。 |
+| `allocation_stats()` 或快照中的 `managed` | 当前持有的受管 Layout 容量，包含空闲池缓冲及 Arena 底层块，排除元数据、分配器内部余量和非受管内存。 |
 | 累计字节数 | 静止时持有量 = 分配 + 转入 − 释放 − 转出。并发更新期间独立采样的原子字段可能存在时间差。移交不增加物理分配或释放总量。 |
 | 进程 RSS | 操作系统独立观测的驻留量，含其他内存。释放底层块不保证 RSS 随之下降。 |
+
+M0.3e 按线程分片累计字节数。Engine 和每个池各有 64 个按缓存行对齐的分片，Query 有 16 个，Operator 有 1 个。线程按固定序号取模选取分片。成功分配或释放时每层只更新一个原子计数，移交跳过共同祖先。释放可能发生在其他线程，因此采集时先对全部分片求和再相减。累计值按 2^64 回绕，并发采样出现的暂时负值按零展示，静止后精确。准入仍由预算控制。仅保留预留峰值 `peak_reserved_bytes`，各分片峰值可能发生在不同时刻，无法相加得到受管容量峰值。
 
 `allocate(layout)` 自动预留。显式准入后，`allocate_reserved(layout, reservation)` 按值消费凭证，即使预算恰好用满也无需再扣款。归属节点身份与优先级必须完全一致。不匹配或空布局返回输入错误，额度不足或宿主返回空指针则返回资源不足。多余额度经 `shrink` 归还。所有错误均按 slab 策略归还整张凭证。调用者可提前拆分凭证以保留备用额度。
 
@@ -774,9 +776,20 @@ pub trait IoBackend: Send + Sync {
 
 [内部常量](../../../crates/brew-runtime/src/constants.rs) 不参与注册和覆盖。WorkerPool 每线程本地环形队列容量为 256 项，满时溢出 32 项，每批最多窃取 32 项，连续本地出队 16 次后强制轮询全局队列，空闲时自旋 32 次。I/O 准入和内存回收的单次等待分别最多 5 ms 和 10 ms，均受剩余总超时限制。I/O 完成轮询最多 5000 µs，错误退避 1 ms。
 
-### 7.2 默认汇总指标与按需追踪开关
+### 7.2 运行时指标
 
-`brew-runtime` 与 `brew-pipeline` 默认以低开销每线程累加器采集汇总指标，统一暴露给 `system` 虚拟表、Ops HTTP 只读端点与 `EXPLAIN ANALYZE`：
+各组件按[公共契约](workspace.md#45-共享指标)提供 `register_metrics(&mut MetricsRegistry)`。调用方指定注册表，Engine 组件以弱引用读取已有状态。任务、分配和 I/O 路径不增加额外写入、字符串拼接或注册表查找。每组每轮只读一次所属组件快照。各字段加载之间状态仍可变化，采集面向管理操作，可能获取组件已有锁。
+
+| 归属 | M0.3e 指标和维度 |
+| --- | --- |
+| WorkerPool | `worker.*` 覆盖工作线程占用、配额、按 `priority` 分组的排队量、提交、完成、窃取、让出、异常与关闭状态。 |
+| MemoryManager | `memory.*` 覆盖各水位、保留空间、压力等级（0 至 3）、活跃查询、回收、Spill 和拒绝次数。按 `domain` 列出 Engine 与五个池的限额、预留、预留峰值、受管容量、累计分配、释放和移交。根统计已包含子节点。 |
+| BufferManager | `buffer.*` 覆盖缓存和队列占用、固定量、命中、未命中、S3-FIFO 变化、并发请求合并、压力回收和固定拒绝次数。 |
+| FileSystem | `fs.*` 统计文件打开、直接与缓冲模式、回退、能力拒绝和缓存提示，不输出路径或事件文本。 |
+| IoManager | `io.*` 覆盖对齐、并发、按 `lane` 分组的槽位与占用、内核环启用状态、预读、背压、同步、缓冲池缓存量及按 `operation` 分组的逻辑与后端总量。比率由对应总量派生。 |
+| KegAllocator | 开启 `keg` 后在独立进程注册表显式调用 `KegAllocator::register_metrics`。一次快照提供 `keg.` 下的 `cached_bytes`、`cached_ranges`、`hits_total`、`misses_total`、`trimmed_bytes_total` 与 `unmap_failures_total`。不得跨 Engine 重复相加。 |
+
+下表是后续消费端和扩展采集目标。按数据库与用途细分、I/O 计时、任务追踪、查询 Profile、历史持久化、系统表和 HTTP 导出仍在各自阶段交付。[直方图对照实验](../../perf/2-histogram.md)只测量指标本身的开销。
 
 | 指标分组 | 核心指标项 | 维度标签 | 采集模式 |
 | --- | --- | --- | --- |
@@ -789,7 +802,7 @@ pub trait IoBackend: Send + Sync {
 
 ## 8. 模块级验收与故障注入清单
 
-以下 9 项模块级验收测试直接落地在 `brew-runtime` 与 `brew-pipeline` 的单元、并发压测与故障注入测试套件中（零 SQL 与存储引擎依赖即可确定性运行）：
+以下 10 项模块级验收测试直接落地在 `brew-common`、`brew-runtime` 与 `brew-pipeline` 的单元、并发压测与故障注入测试套件中（零 SQL 与存储引擎依赖即可确定性运行）：
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
@@ -802,3 +815,4 @@ pub trait IoBackend: Send + Sync {
 | 7 | **`O_DIRECT` 4 KiB 非对齐读/尾块截断精确性及 `tmpfs` 降级测试** | 在支持 `O_DIRECT` 的 Linux 本地文件系统上，对随机非对齐偏移与长度（如 `offset = 13, len = 5000`、`offset = 4095, len = 2`）执行读校验；执行结尾不足 4 KiB（如 `8192 + 37` B）的顺序写与最终 Flush/重开校验；再将目标路径指向 `tmpfs`（或关闭 `runtime.io.direct_enabled`）重复读写 | 非对齐读返回字节与源数据逐字节一致且准确上报 `backend_read_bytes >= logical_read_bytes`；尾块写入后磁盘精确文件长度为 `8229` B 且重开校验和通过；`tmpfs` 环境记录清晰降级告警并经 Buffered I/O + `posix_fadvise` 无报错通过 |
 | 8 | **后台 Compaction 遇高优交互查询在 Morsel 边界快速让出测试** | 先仅运行后台 `Background` Compaction Pipeline 使其通过弹性借用占满 100% 计算核；稳定后突发注入一批 `Interactive` 点查任务，测量交互任务从提交到获取 `WorkerLease` 的排队尾延迟与后台活跃核数变化 | 后台任务在当前 Morsel/Chunk（默认 `8192` 行）边界立即检测到前台压力信号并归还借用的 `WorkerLease`，后台并发快速回落至 `<= 25%` 配额，`Interactive` 任务 P99 调度排队延迟受单 Chunk 计算耗时严格封顶 |
 | 9 | 受管分配 | 准入后注入空指针，父级限额拒绝移交，临近限额扩缩，复用 I/O 缓冲，重置 Arena 并跨线程释放共享 Pin | 无重复计费，冲刷 slab 后无泄漏。失败保留原数据，仅统计底层块，移交全程引擎总量不变。 |
+| 10 | 指标框架 | 注入重复序列和冲突批次，并发写入与采集，移交存活内存并销毁组件 | 注册整批生效，不重复计费，各 Engine 相互隔离，写入线程退出后总数精确。单独核对 Keg 进程六项指标。 |

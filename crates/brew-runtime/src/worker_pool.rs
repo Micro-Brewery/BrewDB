@@ -881,6 +881,93 @@ impl WorkerPool {
         }
     }
 
+    /// Register one weakly held group. Each collection reads one component snapshot.
+    pub fn register_metrics(
+        &self,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<()> {
+        use brew_common::{
+            MetricDescriptor,
+            MetricKind::{Counter, Gauge},
+            MetricUnit::Count,
+            MetricValue,
+        };
+        let metric = MetricDescriptor::new;
+        let weak = Arc::downgrade(&self.inner);
+        registry.register_batch(
+            vec![
+                metric("worker.threads", "Configured worker threads", Gauge, Count),
+                metric(
+                    "worker.active_leases",
+                    "Workers executing a slice",
+                    Gauge,
+                    Count,
+                ),
+                metric("worker.idle", "Parked workers", Gauge, Count),
+                metric(
+                    "worker.active_foreground",
+                    "Workers executing foreground slices",
+                    Gauge,
+                    Count,
+                ),
+                metric(
+                    "worker.active_background",
+                    "Workers executing background slices",
+                    Gauge,
+                    Count,
+                ),
+                metric(
+                    "worker.background_quota",
+                    "Background concurrency quota",
+                    Gauge,
+                    Count,
+                ),
+                metric("worker.queued", "Queued tasks", Gauge, Count)
+                    .with_label("priority", "interactive"),
+                metric("worker.queued", "Queued tasks", Gauge, Count)
+                    .with_label("priority", "analytical"),
+                metric("worker.queued", "Queued tasks", Gauge, Count)
+                    .with_label("priority", "background"),
+                metric("worker.submitted_total", "Submitted tasks", Counter, Count),
+                metric("worker.completed_total", "Completed tasks", Counter, Count),
+                metric(
+                    "worker.steals_total",
+                    "Successful task steals",
+                    Counter,
+                    Count,
+                ),
+                metric(
+                    "worker.background_yields_total",
+                    "Background yields",
+                    Counter,
+                    Count,
+                ),
+                metric("worker.panics_total", "Caught task panics", Counter, Count),
+                metric("worker.shutdown", "Shutdown requested", Gauge, Count),
+            ],
+            move || {
+                let s = weak.upgrade()?.metrics_snapshot();
+                Some(vec![
+                    MetricValue::Gauge(s.worker_threads as i128),
+                    MetricValue::Gauge(s.active_workers as i128),
+                    MetricValue::Gauge(s.idle_workers as i128),
+                    MetricValue::Gauge(s.active_fg_workers as i128),
+                    MetricValue::Gauge(s.active_bg_workers as i128),
+                    MetricValue::Gauge(s.bg_quota as i128),
+                    MetricValue::Gauge(s.queued_interactive as i128),
+                    MetricValue::Gauge(s.queued_analytical as i128),
+                    MetricValue::Gauge(s.queued_background as i128),
+                    MetricValue::Counter(s.submitted_total),
+                    MetricValue::Counter(s.completed_total),
+                    MetricValue::Counter(s.steals_total),
+                    MetricValue::Counter(s.bg_yields_total),
+                    MetricValue::Counter(s.panics_total),
+                    MetricValue::Gauge(s.is_shutdown as i128),
+                ])
+            },
+        )
+    }
+
     /// Captures a point-in-time metrics snapshot of the pool.
     pub fn metrics_snapshot(&self) -> WorkerPoolMetricsSnapshot {
         self.inner.metrics_snapshot()

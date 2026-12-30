@@ -57,7 +57,7 @@ flowchart LR
         M13["M1.3 State Machine / Checkpoint Pack / Readers"]
         M14["M1.4 catalog Registry & Cross-Table 2PC"]
         M15["M1.5 3-Part GC & I1–I16 Model Checking"]
-        M03 --> M03d["M0.3d Managed allocation"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
+        M03 --> M03d["M0.3d Managed allocation"] --> M03e["M0.3e Metrics"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
     end
 
     subgraph T2["Track 2 · Columnar Format & Table Storage"]
@@ -232,16 +232,18 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Core Deliverables** (see [runtime.md](design/runtime.md) Sections 2–7):
   - `brew-runtime`: `WorkerPool` (sync OS threads, 3-tier `Interactive`/`Analytical`/`Background` priorities, Chase-Lev work-stealing, `25%` background cap & elastic borrowing, `WorkerLease` Morsel/Chunk yield); `MemoryManager` (`MemoryTracker`, `MemoryScope`, `MemoryPool`, `MemoryReservation`, `MemoryManagerConfig`, `ThreadLocalSlab = 512 KiB`, atomic `transfer_to`, 4 watermarks `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`); sharded S3-FIFO `BufferManager` (64–256 shards, `Small 10%`/`Main 90%`/`Ghost`, per-`QueryId` deduplicated pin cap, `CachedBlockPin::as_bytes()` with zero `brew-vector` dep); `FileSystem` & `IoManager` (`OpenPurpose`/`CachePolicy`, `IoUringBackend` default `O_DIRECT` + 4 KiB aligned pool + unaligned slice/tail truncation, `tmpfs` fallback, `PosixPoolBackend`, dual-resource admission & 15% reserved commit lane);
   - `brew-pipeline`: `Source`/`Operator`/`Sink`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event` advancement, 7-state `TaskState` lost-wakeup-free atomic state machine, `CancelToken`, and `inflight_io == 0` cleanup barrier.
-- **Mandatory Automated Acceptance Gate** (all 9 items in [runtime.md](design/runtime.md) Section 8):
+- **Mandatory Automated Acceptance Gate** (all 10 items in [runtime.md](design/runtime.md) Section 8):
   - Single-core slow read never blocks hot read + 100k same-nanosecond `commit_suspend`/`wake` race stress test: **0 lost wakeups, 0 double wakeups, 0 duplicate consumptions**;
   - Zero leaked reservations/pins/temp files on cancel + late I/O; zero drift in Thread-Local Slab & `transfer_to`; 4-tier watermarks & `8% ReservedHeadroom` non-overdraw; S3-FIFO 5× cold-scan pollution test vs. LRU; per-query deduplicated pin cap; `O_DIRECT` unaligned reads/exact tail truncation & `tmpfs` fallback; background yield at Chunk boundaries.
 
 **M0.3d follows PR-0.3c and precedes M0.4.** Freeze the Engine-rooted `MemoryTracker` tree, reservation consumption, managed `realloc`, byte arenas and I/O recycling in [runtime §4](design/runtime.md). Register and consume `WorkerPoolConfig`, `MemoryManagerConfig`, `BufferManagerConfig` and `IoManagerConfig` directly. Verify coherent pressure updates, ancestor rollback, zero movement at shared ancestors, final drops after manager shutdown and the pipeline/vector pin contract. Runtime uses the host allocator by default and supports direct `KegAllocator` calls with `brew-runtime/keg`. Keep `brewdb` free of global heap registration and feature forwarding. Defer allocator selection to startup configuration. Compare both builds with [isolated allocator trials](../perf/1-managed-allocation.md). Verify page-rounded trim, purge on pressure or admission failure, shared cache statistics, independent Engine budgets and live mappings under concurrent cleanup.
 
+**M0.3e follows M0.3d and precedes M0.4.** Freeze the pure-`std` [metrics framework](design/workspace.md#45-shared-metrics) and [runtime registrations](design/runtime.md#72-runtime-metrics). Test shared counter and gauge handles, two-digit atomic HDR histograms, validation and batch rollback, isolation, weak lifetimes and agreement with the five component snapshots and optional process Keg snapshot. [Compare concurrent writes and collection](../perf/2-histogram.md) against a mutex and worker-local merge. Keep exporters and profiling out of this slice. Verify [sharded allocation accounting](../perf/3-memory-tracker.md), cross-thread frees, resize and transfer without changing admission or reservation peaks.
+
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
 - **Crates:** `brew-metastore` (store primitives layer), `xtask` (fault-injection / conformance harness).
-- **Prerequisites:** `M0.1`, `M0.3` through `M0.3d`.
+- **Prerequisites:** `M0.1`, `M0.3` through `M0.3e`.
 - **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 2):
   - Abstract unified conditional-write store primitives: `put_immutable` (Create-if-absent: S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`, local `file://` staged file + `sync_all` + `link` + dir sync) and `If-Match` ETag CAS; mandatory open-time `probe_conditional_writes`;
   - Implement all three backends: S3-compatible object store (covering S3/GCS/Azure semantics), durable local directory `file://` (with timestamp floor preventing ETag reuse and uncertain-write fd/dir sync barrier; **explicitly process crash/kill safe only—no OS-crash or power-loss guarantee**), and in-memory `mem://`;
@@ -575,6 +577,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | `M0.3` | `PR-0.3b` `BufferManager`, `FileSystem` & `IoManager` | Sharded S3-FIFO, `CachedBlockPin`, per-query deduplicated pin cap; `IoUringBackend` (`O_DIRECT` + 4 KiB pool + tail truncation + `tmpfs` fallback), `PosixPoolBackend`, dual admission | [runtime.md](design/runtime.md) Sections 5, 6 |
 | `M0.3` | `PR-0.3c` `brew-pipeline` Execution Skeleton | `Source`/`Operator`/`Sink` (directly on real `M0.2` `brew-vector::Chunk`), `PipelineSchedule`/`Event`, 7-state `TaskState` lost-wakeup-free state machine, `CancelToken`, `inflight_io` barrier & 100k race stress test | [runtime.md](design/runtime.md) Sections 3, 8 |
 | `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
+| `M0.3` | `PR-0.3e` Metrics | `brew-common::metrics`, Runtime registration, snapshot reconciliation and concurrent histogram comparison | [workspace.md](design/workspace.md) §4.5, [runtime.md](design/runtime.md) §7.2 |
 | `M0.4` | `PR-0.4a` Conditional-Write Abstraction & 3 Backends | `brew-metastore` store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
@@ -602,6 +605,11 @@ cargo test -p brew-vector -- --nocapture                      # Covers 11 Forms,
 
 # 4. Runtime & Pipeline concurrency races, memory watermarks & O_DIRECT tests (mandatory from M0.3)
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lost-wakeup stress, S3-FIFO, 4 watermarks, O_DIRECT & tmpfs fallback
+cargo test -p brew-common --lib metrics
+cargo test -p brew-common --test metrics
+cargo tree -p brew-common --edges normal
+cargo test -p brew-runtime --test metrics
+cargo test -p brew-runtime --features keg --test metrics
 cargo test -p brew-runtime --no-default-features
 cargo test -p brew-runtime --features keg
 cargo test -p brew-runtime --features keg --test keg
