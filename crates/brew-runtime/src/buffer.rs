@@ -35,8 +35,8 @@ use crate::config::BufferManagerConfig;
 use crate::fs::{CachePolicy, FileHandle, FileId, FileIdentity};
 use crate::io::{IoManager, IoPriority};
 use crate::memory::{
-    BudgetDomain, BudgetNode, MemoryManager, MemoryReservation, SoftReclaimGuard, SoftReclaimHook,
-    SoftReclaimStage,
+    BudgetDomain, MemoryManager, MemoryReservation, MemoryTracker, SoftReclaimGuard,
+    SoftReclaimHook, SoftReclaimStage,
 };
 
 // S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
@@ -748,7 +748,7 @@ struct BufferManagerInner {
     capacity_bytes: usize,
     shard_mask: usize,
     shards: Vec<RwLock<BufferShard>>,
-    buffer_pool: Arc<BudgetNode>,
+    buffer_pool: Arc<MemoryTracker>,
     query_pins: QueryPinTracker,
     reclaim_cursor: AtomicUsize,
 

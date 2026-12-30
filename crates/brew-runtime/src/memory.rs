@@ -115,7 +115,7 @@ pub struct ReclaimRequest {
     pub urgency: u8,
 }
 
-/// Callback registered by spillable operators on their owning [`BudgetNode`] (`QueryBudget`).
+/// Callback registered by spillable operators on their owning [`MemoryTracker`] (`QueryBudget`).
 pub trait SpillHandle: Send + Sync {
     /// Approximate bytes currently spillable by this operator.
     fn spillable_bytes(&self) -> usize;
@@ -126,7 +126,7 @@ pub trait SpillHandle: Send + Sync {
 
 /// RAII handle that automatically unregisters a [`SpillHandle`] when dropped.
 pub struct SpillHandleGuard {
-    budget: Arc<BudgetNode>,
+    budget: Arc<MemoryTracker>,
     id: u64,
 }
 
@@ -160,13 +160,64 @@ struct SpillHandleEntry {
     handle: Arc<dyn SpillHandle>,
 }
 
-/// Point-in-time snapshot of a single [`BudgetNode`].
+/// Counters for a budget subtree or one explicitly instrumented operator.
+#[derive(Debug, Default)]
+struct AllocationCounters {
+    live: AtomicUsize,
+    peak: AtomicUsize,
+    allocated: AtomicU64,
+    freed: AtomicU64,
+    transferred_in: AtomicU64,
+    transferred_out: AtomicU64,
+}
+
+/// Byte counters sampled independently. At quiescence live = allocated + in - freed - out.
+/// Capacity is the requested layout size, excluding allocator overhead and metadata.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct AllocationStats {
+    pub live_bytes: usize,
+    pub peak_bytes: usize,
+    pub allocated_bytes: u64,
+    pub freed_bytes: u64,
+    pub transferred_in_bytes: u64,
+    pub transferred_out_bytes: u64,
+}
+
+impl AllocationCounters {
+    fn snapshot(&self) -> AllocationStats {
+        AllocationStats {
+            live_bytes: self.live.load(Ordering::Relaxed),
+            peak_bytes: self.peak.load(Ordering::Relaxed),
+            allocated_bytes: self.allocated.load(Ordering::Relaxed),
+            freed_bytes: self.freed.load(Ordering::Relaxed),
+            transferred_in_bytes: self.transferred_in.load(Ordering::Relaxed),
+            transferred_out_bytes: self.transferred_out.load(Ordering::Relaxed),
+        }
+    }
+
+    fn acquire(&self, bytes: usize, counter: &AtomicU64) {
+        let live = self.live.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if live > self.peak.load(Ordering::Relaxed) {
+            self.peak.fetch_max(live, Ordering::Relaxed);
+        }
+        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    fn release(&self, bytes: usize, counter: &AtomicU64) {
+        let previous = self.live.fetch_sub(bytes, Ordering::Relaxed);
+        debug_assert!(previous >= bytes);
+        counter.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+}
+
+/// Point-in-time snapshot of a single [`MemoryTracker`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetSnapshot {
     pub domain: BudgetDomain,
     pub limit_bytes: usize,
     pub used_bytes: usize,
     pub peak_used_bytes: usize,
+    pub managed: AllocationStats,
 }
 
 /// Point-in-time observability snapshot of the entire [`MemoryManager`].
@@ -179,6 +230,7 @@ pub struct MemoryMetricsSnapshot {
     pub reserved_headroom_bytes: usize,
     pub used_bytes: usize,
     pub peak_used_bytes: usize,
+    pub managed: AllocationStats,
     pub headroom_used_bytes: usize,
     pub pressure: MemoryPressure,
     pub active_queries: usize,
@@ -200,6 +252,7 @@ struct EngineBudgetInner {
 
     used_bytes: AtomicUsize,
     peak_used_bytes: AtomicUsize,
+    managed: AllocationCounters,
 
     soft_reclaim_triggers_total: AtomicU64,
     spill_triggers_total: AtomicU64,
@@ -210,7 +263,7 @@ struct EngineBudgetInner {
 
     next_hook_id: AtomicU64,
     soft_reclaim_hooks: RwLock<Vec<SoftReclaimEntry>>,
-    active_queries: RwLock<HashMap<QueryId, Weak<BudgetNode>>>,
+    active_queries: RwLock<HashMap<QueryId, Weak<MemoryTracker>>>,
 
     reclaim_mutex: Mutex<()>,
     reclaim_cvar: Condvar,
@@ -396,7 +449,7 @@ impl EngineBudgetInner {
 
     /// Dispatches cross-query [`ReclaimRequest`]s ranked by excess over fair share (`used / fair_share`).
     fn trigger_cross_query_spill(&self, target_bytes: usize, urgency: u8) -> bool {
-        let queries: Vec<Arc<BudgetNode>> = {
+        let queries: Vec<Arc<MemoryTracker>> = {
             let guard = self
                 .active_queries
                 .read()
@@ -410,7 +463,7 @@ impl EngineBudgetInner {
         let active_count = queries.len().max(1);
         let fair_share = (self.hard_limit_bytes() / active_count).max(1);
 
-        let mut candidates: Vec<(f64, usize, Arc<BudgetNode>)> = queries
+        let mut candidates: Vec<(f64, usize, Arc<MemoryTracker>)> = queries
             .into_iter()
             .filter_map(|node| {
                 let spillable = node.total_spillable_bytes();
@@ -466,22 +519,23 @@ fn update_peak(peak: &AtomicUsize, candidate: usize) {
     }
 }
 
-/// Node in the 3-level memory budget hierarchy (`PoolBudget` or `QueryBudget`).
-pub struct BudgetNode {
+/// Pool, query or optional statistics-only operator in the memory budget tree.
+pub struct MemoryTracker {
     engine: Arc<EngineBudgetInner>,
-    parent: Option<Arc<BudgetNode>>,
+    parent: Option<Arc<MemoryTracker>>,
     domain: BudgetDomain,
-    limit_bytes: AtomicUsize,
+    limit_bytes: Option<AtomicUsize>,
     used_bytes: AtomicUsize,
     peak_used_bytes: AtomicUsize,
+    managed: AllocationCounters,
     spill_handles: RwLock<Vec<SpillHandleEntry>>,
 }
 
-impl fmt::Debug for BudgetNode {
+impl fmt::Debug for MemoryTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BudgetNode")
+        f.debug_struct("MemoryTracker")
             .field("domain", &self.domain)
-            .field("limit_bytes", &self.limit_bytes.load(Ordering::Relaxed))
+            .field("limit_bytes", &self.limit_bytes())
             .field("used_bytes", &self.used_bytes.load(Ordering::Relaxed))
             .field(
                 "peak_used_bytes",
@@ -491,20 +545,86 @@ impl fmt::Debug for BudgetNode {
     }
 }
 
-impl BudgetNode {
+impl MemoryTracker {
+    /// Managed capacities attributed to this node, including its children.
+    pub fn allocation_stats(&self) -> AllocationStats {
+        self.managed.snapshot()
+    }
+
+    /// An operator has no cap of its own. Sibling operators share their
+    /// parent's slab, limits and spill registry. There is only one optional
+    /// statistics level, so calling this on a leaf makes another sibling.
+    pub fn operator_tracker(self: &Arc<Self>) -> Arc<Self> {
+        let parent = self.limit_owner();
+        Self::new(self.engine.clone(), Some(parent.clone()), self.domain, None)
+    }
+
+    fn limit_owner(self: &Arc<Self>) -> &Arc<Self> {
+        if self.limit_bytes.is_some() {
+            self
+        } else {
+            self.parent.as_ref().expect("operator has a budget parent")
+        }
+    }
+
+    fn path(&self) -> impl Iterator<Item = &Self> {
+        std::iter::successors(Some(self), |node| node.parent.as_deref())
+    }
+
+    fn exclusive_path<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a Self> {
+        self.path()
+            .filter(move |node| !other.path().any(|n| std::ptr::eq(n, *node)))
+    }
+
+    fn counters(&self) -> impl Iterator<Item = &AllocationCounters> {
+        self.path()
+            .map(|node| &node.managed)
+            .chain([&self.engine.managed])
+    }
+
+    pub(crate) fn record_allocation(&self, bytes: usize) {
+        for stats in self.counters() {
+            stats.acquire(bytes, &stats.allocated);
+        }
+    }
+
+    pub(crate) fn record_free(&self, bytes: usize) {
+        for stats in self.counters() {
+            stats.release(bytes, &stats.freed);
+        }
+    }
+
+    pub(crate) fn transfer_allocation(&self, target: &Self, bytes: usize) {
+        for node in self.exclusive_path(target) {
+            node.managed.release(bytes, &node.managed.transferred_out);
+        }
+        for node in target.exclusive_path(self) {
+            node.managed.acquire(bytes, &node.managed.transferred_in);
+        }
+    }
+
+    // The parent has already admitted the exact reservation or slab.
+    fn add_operator_bytes(&self, bytes: usize) {
+        if self.limit_bytes.is_none() {
+            let used = self.used_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+            update_peak(&self.peak_used_bytes, used);
+        }
+    }
+
     fn new(
         engine: Arc<EngineBudgetInner>,
-        parent: Option<Arc<BudgetNode>>,
+        parent: Option<Arc<MemoryTracker>>,
         domain: BudgetDomain,
-        limit_bytes: usize,
+        limit_bytes: Option<usize>,
     ) -> Arc<Self> {
         Arc::new(Self {
             engine,
             parent,
             domain,
-            limit_bytes: AtomicUsize::new(limit_bytes),
+            limit_bytes: limit_bytes.map(AtomicUsize::new),
             used_bytes: AtomicUsize::new(0),
             peak_used_bytes: AtomicUsize::new(0),
+            managed: AllocationCounters::default(),
             spill_handles: RwLock::new(Vec::new()),
         })
     }
@@ -515,10 +635,17 @@ impl BudgetNode {
         self.domain
     }
 
-    /// Returns this node's current byte limit.
+    /// Current byte limit. Operator leaves report the parent limit.
     #[inline]
     pub fn limit_bytes(&self) -> usize {
-        self.limit_bytes.load(Ordering::Acquire)
+        match &self.limit_bytes {
+            Some(limit) => limit.load(Ordering::Acquire),
+            None => self
+                .parent
+                .as_ref()
+                .expect("operator has a budget parent")
+                .limit_bytes(),
+        }
     }
 
     /// Updates this node's byte limit (must be `> 0`).
@@ -526,7 +653,10 @@ impl BudgetNode {
         if limit_bytes == 0 {
             return Err(BrewError::invalid_input("budget limit_bytes must be > 0"));
         }
-        self.limit_bytes.store(limit_bytes, Ordering::Release);
+        let limit = self.limit_bytes.as_ref().ok_or_else(|| {
+            BrewError::invalid_input("operator trackers inherit their budget limit")
+        })?;
+        limit.store(limit_bytes, Ordering::Release);
         Ok(())
     }
 
@@ -549,13 +679,14 @@ impl BudgetNode {
             limit_bytes: self.limit_bytes(),
             used_bytes: self.used_bytes(),
             peak_used_bytes: self.peak_used_bytes(),
+            managed: self.allocation_stats(),
         }
     }
 
     /// Creates an empty [`MemoryReservation`] bound to this budget node.
     pub fn empty_reservation(self: &Arc<Self>, priority: AllocationPriority) -> MemoryReservation {
         MemoryReservation {
-            budget: Arc::clone(self),
+            tracker: Arc::clone(self),
             reserved_bytes: 0,
             priority,
         }
@@ -607,12 +738,13 @@ impl BudgetNode {
     ) -> SpillHandleGuard {
         let id = self.engine.next_hook_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self
+            .limit_owner()
             .spill_handles
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.push(SpillHandleEntry { id, handle });
         SpillHandleGuard {
-            budget: Arc::clone(self),
+            budget: Arc::clone(self.limit_owner()),
             id,
         }
     }
@@ -673,7 +805,7 @@ impl BudgetNode {
         true
     }
 
-    fn attach_error_context(&self, err: BrewError) -> BrewError {
+    pub(crate) fn attach_error_context(&self, err: BrewError) -> BrewError {
         match self.domain {
             BudgetDomain::Query(qid) => err.with_query_id(qid),
             _ => err,
@@ -831,7 +963,7 @@ impl BudgetNode {
 /// flushes deterministically on explicit [`flush_current_thread_slab`], on [`crate::WorkerLease`]
 /// exit, and automatically when the owning OS thread exits (`Drop`).
 struct ThreadLocalSlab {
-    active_budget: Option<Arc<BudgetNode>>,
+    active_budget: Option<Arc<MemoryTracker>>,
     cached_bytes: usize,
     slab_size: usize,
 }
@@ -858,7 +990,7 @@ impl ThreadLocalSlab {
         }
     }
 
-    fn try_reserve(&mut self, budget: &Arc<BudgetNode>, delta: usize) -> Result<(), BrewError> {
+    fn try_reserve(&mut self, budget: &Arc<MemoryTracker>, delta: usize) -> Result<(), BrewError> {
         let slab_size = budget.engine.slab_bytes;
         let fast_threshold = slab_size / 2;
 
@@ -899,7 +1031,7 @@ impl ThreadLocalSlab {
         Ok(())
     }
 
-    fn release(&mut self, budget: &Arc<BudgetNode>, bytes: usize) {
+    fn release(&mut self, budget: &Arc<MemoryTracker>, bytes: usize) {
         if bytes == 0 {
             return;
         }
@@ -969,19 +1101,23 @@ pub fn current_thread_slab_cached_bytes() -> usize {
         .unwrap_or(0)
 }
 
-/// RAII memory reservation handle bound to a [`BudgetNode`] (`PoolBudget` or `QueryBudget`).
+/// RAII memory reservation handle bound to a pool, query or operator [`MemoryTracker`].
 ///
 /// Guarantees 100% deterministic ledger return on [`Self::release`] or [`Drop`], lock-free
 /// small-delta growth/shrink via `ThreadLocalSlab`, and zero-spike atomic ownership transfer
 /// via [`Self::transfer_to`] / [`Self::transfer_bytes_to`].
 #[derive(Debug)]
 pub struct MemoryReservation {
-    budget: Arc<BudgetNode>,
+    tracker: Arc<MemoryTracker>,
     reserved_bytes: usize,
     priority: AllocationPriority,
 }
 
 impl MemoryReservation {
+    pub fn tracker(&self) -> &Arc<MemoryTracker> {
+        &self.tracker
+    }
+
     /// Bytes currently held by this reservation.
     #[inline]
     pub fn reserved_bytes(&self) -> usize {
@@ -991,7 +1127,7 @@ impl MemoryReservation {
     /// Owning [`BudgetDomain`].
     #[inline]
     pub fn domain(&self) -> BudgetDomain {
-        self.budget.domain
+        self.tracker.domain
     }
 
     /// Allocation priority of this reservation.
@@ -1010,14 +1146,14 @@ impl MemoryReservation {
             return Ok(());
         }
 
+        let budget = self.tracker.limit_owner();
         match self.priority {
             AllocationPriority::Normal => {
                 let res = THREAD_LOCAL_SLAB.try_with(|cell| {
                     if let Ok(mut slab) = cell.try_borrow_mut() {
-                        slab.try_reserve(&self.budget, delta)
+                        slab.try_reserve(budget, delta)
                     } else {
-                        self.budget
-                            .try_reserve_global(delta, AllocationPriority::Normal)
+                        budget.try_reserve_global(delta, AllocationPriority::Normal)
                     }
                 });
                 match res {
@@ -1026,24 +1162,23 @@ impl MemoryReservation {
                         // Flush our own thread-local slab in case this thread was holding idle
                         // slack from the same or another budget, then retry once.
                         flush_current_thread_slab();
-                        self.budget
+                        budget
                             .try_reserve_global(delta, AllocationPriority::Normal)
                             .map_err(|_| err)?;
                     }
                     Err(_) => {
-                        self.budget
-                            .try_reserve_global(delta, AllocationPriority::Normal)?;
+                        budget.try_reserve_global(delta, AllocationPriority::Normal)?;
                     }
                 }
             }
             AllocationPriority::CriticalCommit => {
-                self.budget
-                    .try_reserve_global(delta, AllocationPriority::CriticalCommit)?;
+                budget.try_reserve_global(delta, AllocationPriority::CriticalCommit)?;
             }
         }
 
+        self.tracker.add_operator_bytes(delta);
         self.reserved_bytes = self.reserved_bytes.saturating_add(delta);
-        self.budget.check_post_reserve_pressure(delta);
+        self.tracker.check_post_reserve_pressure(delta);
         Ok(())
     }
 
@@ -1067,7 +1202,8 @@ impl MemoryReservation {
         }
 
         let deadline = Instant::now() + timeout;
-        let engine = Arc::clone(&self.budget.engine);
+        let budget = self.tracker.limit_owner().clone();
+        let engine = &budget.engine;
 
         loop {
             // 1. Always attempt low-cost 3-step soft reclaim if engine is constrained.
@@ -1085,15 +1221,14 @@ impl MemoryReservation {
             // 2. Dispatch SpillHandle reclaim: local query first if per-query limit is hit,
             //    otherwise cross-query ranked by excess over fair share.
             let local_constrained =
-                self.budget.used_bytes().saturating_add(delta) > self.budget.limit_bytes();
+                budget.used_bytes().saturating_add(delta) > budget.limit_bytes();
             if local_constrained {
-                let deficit = self
-                    .budget
+                let deficit = budget
                     .used_bytes()
                     .saturating_add(delta)
-                    .saturating_sub(self.budget.limit_bytes());
+                    .saturating_sub(budget.limit_bytes());
                 engine.spill_triggers_total.fetch_add(1, Ordering::Relaxed);
-                let _ = self.budget.dispatch_local_spill(deficit, 2);
+                let _ = budget.dispatch_local_spill(deficit, 2);
             } else if engine_constrained {
                 let deficit = engine
                     .used_bytes
@@ -1116,13 +1251,13 @@ impl MemoryReservation {
                 engine
                     .hard_limit_rejects_total
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(self.budget.attach_error_context(
+                return Err(budget.attach_error_context(
                     BrewError::memory_limit_exceeded(format!(
                         "memory reclaim timed out after {}ms on {:?}: requested={delta}, budget_used={}/{}, engine_used={}/{}",
                         timeout.as_millis(),
-                        self.budget.domain,
-                        self.budget.used_bytes(),
-                        self.budget.limit_bytes(),
+                        budget.domain,
+                        budget.used_bytes(),
+                        budget.limit_bytes(),
                         engine.used_bytes.load(Ordering::Acquire),
                         engine_ceiling,
                     )),
@@ -1175,11 +1310,11 @@ impl MemoryReservation {
     /// Guarantees **strictly zero transient doubling or fluctuation** on `EngineBudget.used_bytes`:
     /// `EngineBudget.used_bytes` is never incremented or decremented during same-engine transfer.
     /// On failure (e.g. `target` budget limit exceeded), `self` remains completely unchanged.
-    pub fn transfer_to(&mut self, target: &Arc<BudgetNode>) -> Result<(), BrewError> {
-        if Arc::ptr_eq(&self.budget, target) {
+    pub fn transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError> {
+        if Arc::ptr_eq(&self.tracker, target) {
             return Ok(());
         }
-        if !Arc::ptr_eq(&self.budget.engine, &target.engine) {
+        if !Arc::ptr_eq(&self.tracker.engine, &target.engine) {
             return Err(BrewError::invalid_input(
                 "cannot transfer MemoryReservation across different MemoryManager instances",
             ));
@@ -1187,12 +1322,12 @@ impl MemoryReservation {
 
         let bytes = self.reserved_bytes;
         if bytes == 0 {
-            self.budget = Arc::clone(target);
+            self.tracker = Arc::clone(target);
             return Ok(());
         }
 
-        transfer_accounting(&self.budget, target, bytes)?;
-        self.budget = Arc::clone(target);
+        transfer_accounting(&self.tracker, target, bytes)?;
+        self.tracker = Arc::clone(target);
         Ok(())
     }
 
@@ -1201,7 +1336,7 @@ impl MemoryReservation {
     pub fn transfer_bytes_to(
         &mut self,
         bytes: usize,
-        target: &Arc<BudgetNode>,
+        target: &Arc<MemoryTracker>,
     ) -> Result<MemoryReservation, BrewError> {
         if bytes > self.reserved_bytes {
             return Err(BrewError::invalid_input(format!(
@@ -1209,7 +1344,7 @@ impl MemoryReservation {
                 self.reserved_bytes
             )));
         }
-        if !Arc::ptr_eq(&self.budget.engine, &target.engine) {
+        if !Arc::ptr_eq(&self.tracker.engine, &target.engine) {
             return Err(BrewError::invalid_input(
                 "cannot transfer MemoryReservation across different MemoryManager instances",
             ));
@@ -1218,13 +1353,13 @@ impl MemoryReservation {
             return Ok(target.empty_reservation(self.priority));
         }
 
-        if !Arc::ptr_eq(&self.budget, target) {
-            transfer_accounting(&self.budget, target, bytes)?;
+        if !Arc::ptr_eq(&self.tracker, target) {
+            transfer_accounting(&self.tracker, target, bytes)?;
         }
         self.reserved_bytes -= bytes;
 
         Ok(MemoryReservation {
-            budget: Arc::clone(target),
+            tracker: Arc::clone(target),
             reserved_bytes: bytes,
             priority: self.priority,
         })
@@ -1234,22 +1369,26 @@ impl MemoryReservation {
         if bytes == 0 {
             return;
         }
+        if self.tracker.limit_bytes.is_none() {
+            self.tracker.sub_local(bytes);
+        }
+        let budget = self.tracker.limit_owner();
         match self.priority {
             AllocationPriority::Normal => {
                 let handled = THREAD_LOCAL_SLAB.try_with(|cell| {
                     if let Ok(mut slab) = cell.try_borrow_mut() {
-                        slab.release(&self.budget, bytes);
+                        slab.release(budget, bytes);
                         true
                     } else {
                         false
                     }
                 });
                 if !matches!(handled, Ok(true)) {
-                    self.budget.release_global(bytes);
+                    budget.release_global(bytes);
                 }
             }
             AllocationPriority::CriticalCommit => {
-                self.budget.release_global(bytes);
+                budget.release_global(bytes);
             }
         }
     }
@@ -1264,34 +1403,30 @@ impl Drop for MemoryReservation {
 /// Transfers `bytes` of accounting from `source` to `target` within the SAME `EngineBudget`
 /// without ever touching `EngineBudget.used_bytes` (zero transient doubling/spike).
 fn transfer_accounting(
-    source: &Arc<BudgetNode>,
-    target: &Arc<BudgetNode>,
+    source: &Arc<MemoryTracker>,
+    target: &Arc<MemoryTracker>,
     bytes: usize,
 ) -> Result<(), BrewError> {
-    let same_parent = match (&source.parent, &target.parent) {
-        (Some(sp), Some(tp)) => Arc::ptr_eq(sp, tp),
-        (None, None) => true,
-        _ => false,
-    };
-
-    // 1. Validate & reserve on target's parent pool if switching parent pools.
-    if !same_parent && let Some(tp) = &target.parent {
-        tp.try_add_local(bytes)
-            .map_err(|e| target.attach_error_context(e))?;
-    }
-
-    // 2. Validate & reserve on target node itself; roll back target parent on failure.
-    if let Err(err) = target.try_add_local(bytes) {
-        if !same_parent && let Some(tp) = &target.parent {
-            tp.sub_local(bytes);
+    let from = source.limit_owner();
+    let to = target.limit_owner();
+    // At most two capped nodes below the engine. All common ancestors
+    // retain the same charge, even when one endpoint is the query pool.
+    let mut charged: Option<&MemoryTracker> = None;
+    for node in to.exclusive_path(from) {
+        if let Err(err) = node.try_add_local(bytes) {
+            if let Some(previous) = charged {
+                previous.sub_local(bytes);
+            }
+            return Err(target.attach_error_context(err));
         }
-        return Err(err);
+        charged = Some(node);
     }
-
-    // 3. Commit: debit source node and source parent (if different from target parent).
-    source.sub_local(bytes);
-    if !same_parent && let Some(sp) = &source.parent {
-        sp.sub_local(bytes);
+    target.add_operator_bytes(bytes);
+    if source.limit_bytes.is_none() {
+        source.sub_local(bytes);
+    }
+    for node in from.exclusive_path(to) {
+        node.sub_local(bytes);
     }
     Ok(())
 }
@@ -1302,14 +1437,19 @@ fn transfer_accounting(
 #[derive(Debug, Clone)]
 pub struct MemoryManager {
     engine: Arc<EngineBudgetInner>,
-    query_pool: Arc<BudgetNode>,
-    buffer_manager_pool: Arc<BudgetNode>,
-    meta_store_pool: Arc<BudgetNode>,
-    io_buffer_pool: Arc<BudgetNode>,
-    background_pool: Arc<BudgetNode>,
+    query_pool: Arc<MemoryTracker>,
+    buffer_manager_pool: Arc<MemoryTracker>,
+    meta_store_pool: Arc<MemoryTracker>,
+    io_buffer_pool: Arc<MemoryTracker>,
+    background_pool: Arc<MemoryTracker>,
 }
 
 impl MemoryManager {
+    /// Engine-wide managed capacities, independent of reservation slab balances.
+    pub fn allocation_stats(&self) -> AllocationStats {
+        self.engine.managed.snapshot()
+    }
+
     /// Constructs a validated [`MemoryManager`] from [`MemoryManagerConfig`].
     pub fn new(cfg: MemoryManagerConfig) -> Result<Self, BrewError> {
         cfg.validate()?;
@@ -1322,6 +1462,7 @@ impl MemoryManager {
             watermarks: RwLock::new(cfg.watermarks),
             used_bytes: AtomicUsize::new(0),
             peak_used_bytes: AtomicUsize::new(0),
+            managed: AllocationCounters::default(),
             soft_reclaim_triggers_total: AtomicU64::new(0),
             spill_triggers_total: AtomicU64::new(0),
             spilled_bytes_total: AtomicU64::new(0),
@@ -1336,19 +1477,36 @@ impl MemoryManager {
         });
 
         let limit = cfg.engine_limit_bytes;
-        let query_pool = BudgetNode::new(Arc::clone(&engine), None, BudgetDomain::QueryPool, limit);
-        let buffer_manager_pool = BudgetNode::new(
+        let query_pool = MemoryTracker::new(
+            Arc::clone(&engine),
+            None,
+            BudgetDomain::QueryPool,
+            Some(limit),
+        );
+        let buffer_manager_pool = MemoryTracker::new(
             Arc::clone(&engine),
             None,
             BudgetDomain::BufferManager,
-            limit,
+            Some(limit),
         );
-        let meta_store_pool =
-            BudgetNode::new(Arc::clone(&engine), None, BudgetDomain::MetaStore, limit);
-        let io_buffer_pool =
-            BudgetNode::new(Arc::clone(&engine), None, BudgetDomain::IoBuffer, limit);
-        let background_pool =
-            BudgetNode::new(Arc::clone(&engine), None, BudgetDomain::Background, limit);
+        let meta_store_pool = MemoryTracker::new(
+            Arc::clone(&engine),
+            None,
+            BudgetDomain::MetaStore,
+            Some(limit),
+        );
+        let io_buffer_pool = MemoryTracker::new(
+            Arc::clone(&engine),
+            None,
+            BudgetDomain::IoBuffer,
+            Some(limit),
+        );
+        let background_pool = MemoryTracker::new(
+            Arc::clone(&engine),
+            None,
+            BudgetDomain::Background,
+            Some(limit),
+        );
 
         Ok(Self {
             engine,
@@ -1365,8 +1523,8 @@ impl MemoryManager {
         Self::new(cfg.memory_manager_config(available_bytes)?)
     }
 
-    /// Returns the Level-2 [`BudgetNode`] (`PoolBudget`) for a system pool domain.
-    pub fn pool_budget(&self, domain: BudgetDomain) -> Result<Arc<BudgetNode>, BrewError> {
+    /// Returns the Level-2 [`MemoryTracker`] (`PoolBudget`) for a system pool domain.
+    pub fn pool_budget(&self, domain: BudgetDomain) -> Result<Arc<MemoryTracker>, BrewError> {
         match domain {
             BudgetDomain::QueryPool => Ok(Arc::clone(&self.query_pool)),
             BudgetDomain::BufferManager => Ok(Arc::clone(&self.buffer_manager_pool)),
@@ -1387,7 +1545,7 @@ impl MemoryManager {
     ) -> Result<(), BrewError> {
         if matches!(domain, BudgetDomain::Query(_)) {
             return Err(BrewError::invalid_input(
-                "use BudgetNode::set_limit_bytes on a QueryBudget instead of set_pool_limit",
+                "use MemoryTracker::set_limit_bytes on a QueryBudget instead of set_pool_limit",
             ));
         }
         let pool = self.pool_budget(domain)?;
@@ -1399,7 +1557,7 @@ impl MemoryManager {
         &self,
         query_id: QueryId,
         limit_bytes: Option<usize>,
-    ) -> Result<Arc<BudgetNode>, BrewError> {
+    ) -> Result<Arc<MemoryTracker>, BrewError> {
         let effective_limit = match limit_bytes {
             Some(0) => {
                 return Err(BrewError::invalid_input(
@@ -1426,18 +1584,18 @@ impl MemoryManager {
             return Ok(existing);
         }
 
-        let node = BudgetNode::new(
+        let node = MemoryTracker::new(
             Arc::clone(&self.engine),
             Some(Arc::clone(&self.query_pool)),
             BudgetDomain::Query(query_id),
-            effective_limit,
+            Some(effective_limit),
         );
         queries.insert(query_id, Arc::downgrade(&node));
         Ok(node)
     }
 
     /// Looks up a currently live `QueryBudget` by [`QueryId`].
-    pub fn query_budget(&self, query_id: QueryId) -> Option<Arc<BudgetNode>> {
+    pub fn query_budget(&self, query_id: QueryId) -> Option<Arc<MemoryTracker>> {
         let queries = self
             .engine
             .active_queries
@@ -1551,6 +1709,7 @@ impl MemoryManager {
             reserved_headroom_bytes: wm.reserved_headroom_bytes(limit),
             used_bytes: used,
             peak_used_bytes: self.peak_used_bytes(),
+            managed: self.allocation_stats(),
             headroom_used_bytes: used.saturating_sub(hard),
             pressure: wm.pressure_for(used, limit),
             active_queries: self.engine.live_query_count(),

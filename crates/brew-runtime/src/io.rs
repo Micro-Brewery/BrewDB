@@ -34,8 +34,8 @@ use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;
 use crate::memory::{
-    AllocationPriority, BudgetDomain, BudgetNode, MemoryManager, MemoryPressure, MemoryReservation,
-    SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage,
+    AllocationPriority, BudgetDomain, MemoryManager, MemoryPressure, MemoryReservation,
+    MemoryTracker, SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage,
 };
 
 /// Opaque unique token identifying a single submitted backend I/O operation.
@@ -209,7 +209,7 @@ impl AlignedIoBuffer {
     #[allow(dead_code)]
     pub(crate) fn detach_and_transfer_budget(
         &mut self,
-        target: &Arc<BudgetNode>,
+        target: &Arc<MemoryTracker>,
     ) -> Result<(), BrewError> {
         if let Some(res) = &mut self.reservation {
             res.transfer_to(target)?;
@@ -282,7 +282,7 @@ struct PoolFreeLists {
 struct AlignedBufferPoolInner {
     align_bytes: usize,
     max_cached_bytes: usize,
-    io_budget: Arc<BudgetNode>,
+    io_budget: Arc<MemoryTracker>,
     memory_manager: MemoryManager,
     free_lists: Mutex<PoolFreeLists>,
     allocations_total: AtomicU64,

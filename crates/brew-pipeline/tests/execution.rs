@@ -1056,3 +1056,42 @@ mod io {
         assert_eq!(io.metrics_snapshot().backpressure_wait_total, 0);
     }
 }
+
+#[test]
+fn managed_pin_survives_slice_and_releases_on_last_remote_drop() {
+    use brew_runtime::{Allocation, Allocator, MemoryManager};
+    use brew_vector::{Buffer, BufferPin};
+
+    #[derive(Debug)]
+    struct Pin(Allocation);
+
+    // SAFETY: The private wrapper freezes the allocation for its whole lifetime.
+    unsafe impl BufferPin for Pin {
+        fn as_bytes(&self) -> &[u8] {
+            self.0.as_slice()
+        }
+    }
+
+    let mm = MemoryManager::new(Default::default()).unwrap();
+    let query = mm.create_query_budget(QueryId::new_v7(), None).unwrap();
+    let mut block = Allocator::new(query)
+        .allocate(std::alloc::Layout::new::<[u64; 4]>())
+        .unwrap();
+    block.as_mut_slice()[8..16].copy_from_slice(&42u64.to_ne_bytes());
+    let addr = block.as_slice().as_ptr() as usize;
+    let pin = Arc::new(Pin(block));
+    assert!(Buffer::<u64>::from_pin(pin.clone(), 1, 1).is_err());
+    let values = Buffer::<u64>::from_pin(pin, 0, 4).unwrap();
+    let view = values.slice(1, 1).unwrap();
+    assert_eq!(view.as_slice().as_ptr() as usize, addr + 8);
+    let copy = view.detach_pin();
+    drop(values);
+    assert_eq!(mm.allocation_stats().live_bytes, 32);
+    std::thread::spawn(move || assert_eq!(view.as_slice(), &[42]))
+        .join()
+        .unwrap();
+    assert_eq!(mm.allocation_stats().live_bytes, 0);
+    assert_eq!(copy.as_slice(), &[42]);
+    MemoryManager::flush_current_thread_slab();
+    assert_eq!(mm.used_bytes(), 0);
+}

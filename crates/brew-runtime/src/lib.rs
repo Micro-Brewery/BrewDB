@@ -4,7 +4,7 @@
 //! primitives (Unix `libc` and Linux `io-uring`), and remains strictly
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
-//! # Scope (`M0.3` / `PR-0.3a` + `PR-0.3b`)
+//! # Scope (`M0.3` through `PR-0.3d`)
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`), [`MemoryWatermarks`],
 //!   [`WorkerPoolOptions`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
 //! - [`worker_pool`]: Synchronous OS [`WorkerPool`] with 3-level [`TaskPriority`],
@@ -16,6 +16,8 @@
 //!   [`MemoryReservation::transfer_to`], 4-stage [`MemoryPressure`] watermarks
 //!   (`75% / 85% / 92%`) protecting `8% ReservedHeadroom`, ordered [`SoftReclaimHook`],
 //!   and [`SpillHandle`] reclamation coordination.
+//! - [`allocation`]: [`Allocator`] and [`Arena`] bind backing blocks to a single [`MemoryTracker`]
+//!   through [`MemoryReservation`]. The host selects the global allocator.
 //! - [`buffer`]: 64–256 sharded S3-FIFO [`BufferManager`] (`Small 10%` / `Main 90%` / `Ghost`),
 //!   [`BlockId`], read-only zero-`brew-vector`-dependency [`CachedBlockPin`], per-`QueryId`
 //!   deduplicated pin caps, single-flight miss coalescing, and `MemoryManager` soft-reclaim linkage.
@@ -27,6 +29,7 @@
 //!   high-priority commit/flush slots, dynamic readahead shrinking, unaligned `O_DIRECT` read
 //!   expansion & tail truncation, Linux [`IoUringBackend`], and cross-platform [`PosixPoolBackend`].
 
+pub mod allocation;
 pub mod buffer;
 pub mod config;
 mod constants;
@@ -36,6 +39,7 @@ pub mod io;
 pub mod memory;
 pub mod worker_pool;
 
+pub use allocation::{Allocation, Allocator, Arena};
 pub use buffer::{BlockId, BufferManager, BufferMetricsSnapshot, CachedBlockPin};
 pub use config::{
     BufferManagerConfig, BufferOptions, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO,
@@ -66,9 +70,9 @@ pub use io::{
     IoOp, IoOutcome, IoPermit, IoPriority, IoReadSlice, IoSubmission, IoToken, PosixPoolBackend,
 };
 pub use memory::{
-    AllocationPriority, BudgetDomain, BudgetNode, BudgetSnapshot, MemoryManager,
-    MemoryMetricsSnapshot, MemoryPressure, MemoryReservation, ReclaimRequest, SoftReclaimGuard,
-    SoftReclaimHook, SoftReclaimStage, SpillHandle, SpillHandleGuard,
+    AllocationPriority, AllocationStats, BudgetDomain, BudgetSnapshot, MemoryManager,
+    MemoryMetricsSnapshot, MemoryPressure, MemoryReservation, MemoryTracker, ReclaimRequest,
+    SoftReclaimGuard, SoftReclaimHook, SoftReclaimStage, SpillHandle, SpillHandleGuard,
     current_thread_slab_cached_bytes, flush_current_thread_slab,
 };
 pub use worker_pool::{
