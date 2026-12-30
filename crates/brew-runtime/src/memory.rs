@@ -845,15 +845,15 @@ impl ThreadLocalSlab {
         Ok(())
     }
 
-    fn release(
-        &mut self,
-        tracker: &Arc<MemoryTracker>,
-        manager: &MemoryManager,
-        bytes: usize,
-    ) -> bool {
+    fn release(&mut self, tracker: &Arc<MemoryTracker>, bytes: usize) -> bool {
+        // Remote drops usually have no local credit. Only upgrade the
+        // manager here when a matching slab can actually reuse the bytes.
         if !self.matches(tracker) {
             return false;
         }
+        let Some(manager) = tracker.manager.upgrade() else {
+            return false;
+        };
         if manager.pressure() != MemoryPressure::Normal {
             self.flush();
             return false;
@@ -1134,11 +1134,10 @@ impl MemoryReservation {
             self.tracker.release_until(bytes, Some(owner));
         }
         if self.priority == AllocationPriority::Normal
-            && let Some(manager) = owner.manager.upgrade()
             && THREAD_LOCAL_SLAB
                 .try_with(|cell| {
                     cell.try_borrow_mut()
-                        .is_ok_and(|mut slab| slab.release(owner, &manager, bytes))
+                        .is_ok_and(|mut slab| slab.release(owner, bytes))
                 })
                 .unwrap_or(false)
         {
