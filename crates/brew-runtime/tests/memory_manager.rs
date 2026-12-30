@@ -9,19 +9,22 @@ use std::time::{Duration, Instant};
 use brew_common::{ErrorKind, QueryId};
 use brew_runtime::{
     AllocationPriority, Allocator, Arena, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
-    MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, MemoryWatermarks,
-    ReclaimRequest, SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolOptions,
+    MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, ReclaimRequest,
+    SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolOptions,
     current_thread_slab_cached_bytes,
 };
 
 fn test_manager(limit_bytes: usize, slab_bytes: usize) -> Arc<MemoryManager> {
-    MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: limit_bytes,
-        thread_slab_bytes: slab_bytes,
-        default_query_limit_bytes: limit_bytes,
-        watermarks: MemoryWatermarks::default(),
-        reclaim_timeout: Duration::from_millis(500),
-    })
+    MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes((limit_bytes) as u64),
+            thread_slab_bytes: brew_common::ByteSize::from_bytes((slab_bytes) as u64),
+            default_query_limit_bytes: brew_common::ByteSize::from_bytes((limit_bytes) as u64),
+            reclaim_timeout_ms: 500,
+            ..Default::default()
+        },
+        usize::MAX,
+    )
     .expect("valid test MemoryManagerConfig")
 }
 
@@ -433,7 +436,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     // hard = 9.2 MiB (92%), ReservedHeadroom = 0.8 MiB (8%).
     let limit = 10 * 1024 * 1024;
     let mm = test_manager(limit, DEFAULT_THREAD_LOCAL_SLAB_BYTES);
-    let wm = mm.watermarks();
+    let wm = mm.config();
     let soft_bytes = wm.soft_limit_bytes(limit);
     let spill_bytes = wm.spill_limit_bytes(limit);
     let hard_bytes = wm.hard_limit_bytes(limit);
@@ -500,7 +503,7 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
         let need_for_hard = spill_bytes - mm.root_tracker().reserved_bytes() + 64 * 1024;
         guard.try_grow(need_for_hard).unwrap();
     }
-    assert_eq!(mm.pressure(), MemoryPressure::Hard);
+    assert_eq!(mm.pressure(), MemoryPressure::Spill);
 
     // 3. Cross-query SpillHandle reclamation:
     //    Query B holds >85%; Query A requests +1 MiB via grow_or_reclaim (would exceed 92% hard limit).
@@ -606,8 +609,8 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
 
 #[test]
 fn per_query_budget_spill_reclaim_and_from_options() {
-    let runtime_cfg = brew_runtime::MemoryOptions::default();
-    let mm = MemoryManager::from_options(&runtime_cfg, usize::MAX).unwrap();
+    let runtime_cfg = MemoryManagerConfig::default();
+    let mm = MemoryManager::new(runtime_cfg.clone(), usize::MAX).unwrap();
     assert_eq!(
         mm.engine_limit_bytes(),
         runtime_cfg.limit_bytes.as_usize().unwrap()
@@ -1028,4 +1031,73 @@ fn callbacks_holding_tokens_do_not_form_ownership_cycles() {
     drop((guard, hook));
     assert_eq!(root.reserved_bytes(), 0);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn pressure_observes_whole_config_versions_and_exact_thresholds() {
+    use brew_common::{ByteSize, Ratio};
+    let mm = test_manager(10000, 1);
+    let mut held = mm
+        .root_tracker()
+        .empty_reservation(AllocationPriority::Normal);
+    for (size, expected) in [
+        (7499, MemoryPressure::Normal),
+        (7500, MemoryPressure::Reclaim),
+        (7501, MemoryPressure::Reclaim),
+        (8499, MemoryPressure::Reclaim),
+        (8500, MemoryPressure::Spill),
+        (8501, MemoryPressure::Spill),
+        (9199, MemoryPressure::Spill),
+        (9200, MemoryPressure::Critical),
+    ] {
+        held.try_grow(size - held.reserved_bytes()).unwrap();
+        assert_eq!(mm.pressure(), expected);
+    }
+    assert!(held.try_grow(1).is_err());
+    drop(
+        mm.root_tracker()
+            .reserve_with_priority(1, AllocationPriority::CriticalCommit)
+            .unwrap(),
+    );
+    held.shrink(1200);
+    let old = mm.config();
+    let mut next = old.clone();
+    next.soft_limit_ratio = Ratio::new(0.50).unwrap();
+    next.spill_limit_ratio = Ratio::new(0.70).unwrap();
+    next.hard_limit_ratio = Ratio::new(0.80).unwrap();
+    mm.update_config(next.clone()).unwrap();
+    assert_eq!(mm.pressure(), MemoryPressure::Critical);
+    assert!(held.try_grow(1).is_err());
+    let mut invalid = next.clone();
+    invalid.soft_limit_ratio = Ratio::new(0.75).unwrap();
+    assert!(mm.update_config(invalid).is_err());
+    let mut frozen = old.clone();
+    frozen.limit_bytes = ByteSize::from_bytes(20000);
+    assert!(mm.update_config(frozen).is_err());
+    assert_eq!(mm.metrics_snapshot().hard_limit_bytes, 8000);
+    let barrier = Barrier::new(2);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for _ in 0..10000 {
+                mm.update_config(old.clone()).unwrap();
+                mm.update_config(next.clone()).unwrap();
+            }
+        });
+        barrier.wait();
+        for _ in 0..10000 {
+            let v = mm.metrics_snapshot();
+            assert!(matches!(
+                (
+                    v.soft_limit_bytes,
+                    v.spill_limit_bytes,
+                    v.hard_limit_bytes,
+                    v.pressure,
+                    v.reserved_headroom_bytes
+                ),
+                (7500, 8500, 9200, MemoryPressure::Reclaim, 800)
+                    | (5000, 7000, 8000, MemoryPressure::Critical, 2000)
+            ));
+        }
+    });
 }

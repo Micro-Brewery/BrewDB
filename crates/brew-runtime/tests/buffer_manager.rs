@@ -14,7 +14,7 @@ use brew_common::{DatabaseId, ErrorKind, QueryId};
 use brew_runtime::{
     AllocationPriority, BlockId, BufferManager, BufferManagerConfig, FileId, FileIdentity,
     FileOpenOptions, FileSystem, IoManager, IoManagerConfig, IoPriority, MemoryManager,
-    MemoryManagerConfig, MemoryWatermarks,
+    MemoryManagerConfig,
 };
 
 fn assert_send_sync_static<T: Send + Sync + 'static>() {}
@@ -59,10 +59,13 @@ impl ReferenceLru {
 fn cached_block_pin_contract_is_send_sync_static_and_address_stable() {
     assert_send_sync_static::<brew_runtime::CachedBlockPin>();
 
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
@@ -114,10 +117,13 @@ fn s3fifo_resists_5x_cold_scan_pollution_compared_to_lru() {
     let cache_blocks = shards * 10; // 640 blocks
     let capacity_bytes = cache_blocks * block_size;
 
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
@@ -253,10 +259,13 @@ fn per_query_deduplicated_pin_cap_and_pinned_eviction_protection() {
     // - A drops 1st pin -> still 8 MiB; A drops 2nd pin -> 0; B still reads Block 1; pinned block cannot be evicted
     // - B drops pin -> reclaim evicts Block 1 -> Engine buffer pool returns to 0.
     const MIB: usize = 1024 * 1024;
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 256 * MIB,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes((256 * MIB) as u64),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
@@ -345,13 +354,16 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     // Engine limit = 10 MiB, soft = 75% (7.5 MiB), spill = 85% (8.5 MiB), hard = 92% (9.2 MiB).
     const KIB: usize = 1024;
     let engine_limit = 10 * 1024 * KIB;
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: engine_limit,
-        thread_slab_bytes: 64 * KIB,
-        default_query_limit_bytes: 8 * 1024 * KIB,
-        watermarks: MemoryWatermarks::new(0.75, 0.85, 0.92).unwrap(),
-        reclaim_timeout: Duration::from_millis(500),
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes((engine_limit) as u64),
+            thread_slab_bytes: brew_common::ByteSize::from_bytes((64 * KIB) as u64),
+            default_query_limit_bytes: brew_common::ByteSize::from_bytes((8 * 1024 * KIB) as u64),
+            reclaim_timeout_ms: 500,
+            ..Default::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
 
     let bm = BufferManager::new(
@@ -438,10 +450,13 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
 
 #[test]
 fn single_flight_coalesces_concurrent_misses_into_one_backend_load() {
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let bm = BufferManager::new(
         BufferManagerConfig {
@@ -504,10 +519,13 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
     let file_path = dir.join("blocks.bin");
     let path_str = file_path.to_str().unwrap();
 
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
     let fs = FileSystem::default();

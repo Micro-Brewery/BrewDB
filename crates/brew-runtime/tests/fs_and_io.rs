@@ -11,8 +11,8 @@ use std::time::Duration;
 use brew_common::{DatabaseId, ErrorKind};
 use brew_runtime::{
     CachePolicy, FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager,
-    IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, MemoryWatermarks, OpenPurpose,
-    PosixPoolBackend, resolve_local_path,
+    IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, OpenPurpose, PosixPoolBackend,
+    resolve_local_path,
 };
 
 struct TempDirGuard(PathBuf);
@@ -228,7 +228,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
         .open(&uri, FileOpenOptions::read_only_block(id_v2))
         .unwrap();
 
-    let mm = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
     let io = IoManager::with_backend(
         IoManagerConfig::default(),
         &mm,
@@ -250,10 +250,13 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     let base_dir = std::env::temp_dir();
     let dir = TempDirGuard::in_base(&base_dir, "brew_rt_direct");
 
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 128 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(128 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
 
     let fs = FileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
@@ -368,10 +371,13 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
 
 #[test]
 fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 64 * 1024 * 1024,
-        ..MemoryManagerConfig::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes(64 * 1024 * 1024),
+            ..MemoryManagerConfig::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
 
@@ -477,13 +483,16 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
 fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     // Configure tight IoBuffer pool (64 KiB) and 10 concurrency slots with 20% reserved (8 general + 2 reserved commit).
     const KIB: usize = 1024;
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        engine_limit_bytes: 512 * KIB,
-        thread_slab_bytes: 16 * KIB,
-        default_query_limit_bytes: 256 * KIB,
-        watermarks: MemoryWatermarks::new(0.75, 0.85, 0.92).unwrap(),
-        reclaim_timeout: Duration::from_millis(100),
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: brew_common::ByteSize::from_bytes((512 * KIB) as u64),
+            thread_slab_bytes: brew_common::ByteSize::from_bytes((16 * KIB) as u64),
+            default_query_limit_bytes: brew_common::ByteSize::from_bytes((256 * KIB) as u64),
+            reclaim_timeout_ms: 100,
+            ..Default::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
 
     let io_cfg = IoManagerConfig {
@@ -585,10 +594,13 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
 #[test]
 fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
     use brew_runtime::{AlignedBufferPool, AllocationPriority::Normal, MemoryPool};
-    let mm = MemoryManager::new(MemoryManagerConfig {
-        thread_slab_bytes: 1,
-        ..Default::default()
-    })
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            thread_slab_bytes: brew_common::ByteSize::from_bytes(1),
+            ..Default::default()
+        },
+        usize::MAX,
+    )
     .unwrap();
     let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
     let target = mm.pool_tracker(MemoryPool::BufferManager);

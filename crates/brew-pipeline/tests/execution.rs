@@ -736,7 +736,7 @@ mod io {
 
     fn delayed_io(outcome: Outcome) {
         let pool = pool(1);
-        let mm = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+        let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
         let cache = BufferManager::new(BufferManagerConfig::default(), &mm).unwrap();
         let (submitted, pending) = mpsc::channel();
         let (complete, completed) = mpsc::channel();
@@ -986,7 +986,7 @@ mod io {
     #[test]
     fn cancellation_before_token_publication_still_reaches_backend() {
         let pool = pool(1);
-        let mm = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+        let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
         let (submitted, _) = mpsc::channel();
         let (_complete, completed) = mpsc::channel();
         let (cancelled, cancels) = mpsc::channel();
@@ -1022,7 +1022,7 @@ mod io {
 
     #[test]
     fn exhausted_read_admission_fails_without_waiting() {
-        let mm = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+        let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
         let (submitted, _) = mpsc::channel();
         let (_complete, completed) = mpsc::channel();
         let (cancelled, _) = mpsc::channel();
@@ -1072,7 +1072,7 @@ fn managed_pin_survives_slice_and_releases_on_last_remote_drop() {
         }
     }
 
-    let mm = MemoryManager::new(Default::default()).unwrap();
+    let mm = MemoryManager::new(Default::default(), usize::MAX).unwrap();
     let query = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
     let mut block = Allocator::new(query)
         .allocate(std::alloc::Layout::new::<[u64; 4]>())

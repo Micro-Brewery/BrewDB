@@ -1,4 +1,4 @@
-//! Contract tests for `RuntimeConfig` (`runtime.*`) and `MemoryWatermarks`.
+//! Contract tests for `RuntimeConfig` (`runtime.*`) and `MemoryManagerConfig`.
 
 use std::time::Duration;
 
@@ -17,8 +17,8 @@ use brew_runtime::{
     DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS, DEFAULT_MEMORY_SOFT_LIMIT_RATIO,
     DEFAULT_MEMORY_SPILL_LIMIT_RATIO, DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
     DEFAULT_RESERVED_HEADROOM_RATIO, DEFAULT_THREAD_LOCAL_SLAB_BYTES, FileSystem, IoManagerConfig,
-    IoOptions, MAX_BUFFER_SHARDS, MIN_BUFFER_SHARDS, MemoryManager, MemoryOptions, MemoryPressure,
-    MemoryWatermarks, RuntimeConfig, WorkerPool, WorkerPoolOptions,
+    IoOptions, MAX_BUFFER_SHARDS, MIN_BUFFER_SHARDS, MemoryManager, MemoryManagerConfig,
+    MemoryPressure, RuntimeConfig, WorkerPool, WorkerPoolOptions,
 };
 
 #[test]
@@ -29,7 +29,7 @@ fn runtime_config_registration_defaults_and_dotted_keys() {
         .expect("default RuntimeConfig must validate and register");
 
     let worker = opts.extension::<WorkerPoolOptions>().unwrap();
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert!(worker.threads >= 1);
     assert!(!worker.pin_cpu_affinity);
     assert_eq!(
@@ -62,10 +62,7 @@ fn runtime_config_registration_defaults_and_dotted_keys() {
         memory.hard_limit_ratio.get(),
         DEFAULT_MEMORY_HARD_LIMIT_RATIO
     );
-    assert!(
-        (memory.watermarks().reserved_headroom_ratio() - DEFAULT_RESERVED_HEADROOM_RATIO).abs()
-            < 1e-12
-    );
+    assert!((memory.reserved_headroom_ratio() - DEFAULT_RESERVED_HEADROOM_RATIO).abs() < 1e-12);
     assert_eq!(memory.reclaim_timeout_ms, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS);
     assert_eq!(
         memory.reclaim_timeout(),
@@ -129,7 +126,7 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
     .expect("valid BREWDB_RUNTIME__* env vars must apply");
 
     let worker = opts.extension::<WorkerPoolOptions>().unwrap();
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert_eq!(worker.threads, 4);
     assert_eq!(memory.limit_bytes, ByteSize::from_gib(2).unwrap());
     assert_eq!(memory.soft_limit_ratio, Ratio::new(0.70).unwrap());
@@ -168,7 +165,7 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
         .unwrap();
     assert_eq!(
         updated
-            .extension::<MemoryOptions>()
+            .extension::<MemoryManagerConfig>()
             .unwrap()
             .hard_limit_ratio,
         Ratio::new(0.91).unwrap()
@@ -185,7 +182,7 @@ fn runtime_config_env_vars_precedence_and_mutability_enforcement() {
     assert_eq!(
         store
             .snapshot()
-            .extension::<MemoryOptions>()
+            .extension::<MemoryManagerConfig>()
             .unwrap()
             .soft_limit_ratio,
         Ratio::new(0.72).unwrap()
@@ -282,17 +279,26 @@ fn runtime_config_rejects_invalid_watermarks_threads_and_zero_limits() {
     };
     assert_eq!(raw.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
 
-    assert!(MemoryWatermarks::new(0.75, 0.85, 0.92).is_ok());
-    assert!(MemoryWatermarks::new(0.50, 0.70, 0.95).is_ok());
-    assert!(MemoryWatermarks::new(0.49, 0.70, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.80, 0.80, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.75, 0.92, 0.92).is_err());
-    assert!(MemoryWatermarks::new(0.75, 0.85, 0.96).is_err());
+    let validate_ratios = |soft, spill, hard| {
+        MemoryManagerConfig {
+            soft_limit_ratio: Ratio::new(soft).unwrap(),
+            spill_limit_ratio: Ratio::new(spill).unwrap(),
+            hard_limit_ratio: Ratio::new(hard).unwrap(),
+            ..Default::default()
+        }
+        .validate()
+    };
+    assert!(validate_ratios(0.75, 0.85, 0.92).is_ok());
+    assert!(validate_ratios(0.50, 0.70, 0.95).is_ok());
+    assert!(validate_ratios(0.49, 0.70, 0.92).is_err());
+    assert!(validate_ratios(0.80, 0.80, 0.92).is_err());
+    assert!(validate_ratios(0.75, 0.92, 0.92).is_err());
+    assert!(validate_ratios(0.75, 0.85, 0.96).is_err());
 }
 
 #[test]
 fn memory_watermarks_byte_thresholds_and_pressure_boundaries() {
-    let wm = MemoryWatermarks::default();
+    let wm = MemoryManagerConfig::default();
     let limit = 10_000;
     assert_eq!(wm.soft_limit_bytes(limit), 7_500);
     assert_eq!(wm.spill_limit_bytes(limit), 8_500);
@@ -301,10 +307,10 @@ fn memory_watermarks_byte_thresholds_and_pressure_boundaries() {
 
     assert_eq!(wm.pressure_for(0, limit), MemoryPressure::Normal);
     assert_eq!(wm.pressure_for(7_499, limit), MemoryPressure::Normal);
-    assert_eq!(wm.pressure_for(7_500, limit), MemoryPressure::Soft);
-    assert_eq!(wm.pressure_for(8_499, limit), MemoryPressure::Soft);
-    assert_eq!(wm.pressure_for(8_500, limit), MemoryPressure::Hard);
-    assert_eq!(wm.pressure_for(9_199, limit), MemoryPressure::Hard);
+    assert_eq!(wm.pressure_for(7_500, limit), MemoryPressure::Reclaim);
+    assert_eq!(wm.pressure_for(8_499, limit), MemoryPressure::Reclaim);
+    assert_eq!(wm.pressure_for(8_500, limit), MemoryPressure::Spill);
+    assert_eq!(wm.pressure_for(9_199, limit), MemoryPressure::Spill);
     assert_eq!(wm.pressure_for(9_200, limit), MemoryPressure::Critical);
     assert_eq!(wm.pressure_for(10_000, limit), MemoryPressure::Critical);
 }
@@ -488,20 +494,20 @@ fn runtime_options_are_consumed_without_registering_internal_policies() {
     ])
     .unwrap();
     assert!(RuntimeConfig::default().register(&mut opts).is_err());
-    let memory = opts.extension::<MemoryOptions>().unwrap();
+    let memory = opts.extension::<MemoryManagerConfig>().unwrap();
     assert_eq!(
-        MemoryManager::from_options(memory, 128 << 20)
+        MemoryManager::new(memory.clone(), 128 << 20)
             .unwrap()
             .engine_limit_bytes(),
         64 << 20
     );
     assert_eq!(
-        MemoryManager::from_options(memory, 512 << 20)
+        MemoryManager::new(memory.clone(), 512 << 20)
             .unwrap()
             .engine_limit_bytes(),
         128 << 20
     );
-    assert!(MemoryManager::from_options(memory, 1).is_err());
+    assert!(MemoryManager::new(memory.clone(), 1).is_err());
     let io = opts
         .extension::<IoOptions>()
         .unwrap()

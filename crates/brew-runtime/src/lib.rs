@@ -5,7 +5,7 @@
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` through `PR-0.3d`)
-//! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`), [`MemoryWatermarks`],
+//! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),
 //!   [`WorkerPoolOptions`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
 //! - [`worker_pool`]: Synchronous OS [`WorkerPool`] with 3-level [`TaskPriority`],
 //!   per-core Chase-Lev work-stealing deques, `25%` background concurrency quota,
@@ -55,9 +55,8 @@ pub use config::{
     DEFAULT_WORKER_THREAD_NAME_PREFIX, IoManagerConfig, IoOptions, MAX_BUFFER_S3FIFO_SMALL_RATIO,
     MAX_BUFFER_SHARDS, MAX_IO_ALIGN_BYTES, MAX_IO_RESERVED_COMMIT_RATIO,
     MAX_MEMORY_HARD_LIMIT_RATIO, MIN_BUFFER_SHARDS, MIN_IO_ALIGN_BYTES, MIN_IO_MAX_CONCURRENCY,
-    MIN_IO_RESERVED_COMMIT_SLOTS, MIN_MEMORY_SOFT_LIMIT_RATIO, MemoryManagerConfig, MemoryOptions,
-    MemoryWatermarks, RuntimeConfig, WorkerPoolOptions, default_buffer_shards,
-    default_worker_threads,
+    MIN_IO_RESERVED_COMMIT_SLOTS, MIN_MEMORY_SOFT_LIMIT_RATIO, MemoryManagerConfig, RuntimeConfig,
+    WorkerPoolOptions, default_buffer_shards, default_worker_threads,
 };
 pub use fs::{
     CachePolicy, DirectIoFallbackEvent, FileHandle, FileId, FileIdentity, FileOpenOptions,

@@ -1407,7 +1407,7 @@ mod tests {
         options
             .set("runtime.buffer.capacity_bytes", "640000")
             .unwrap();
-        let memory = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+        let memory = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
         for target in [1000, 2500] {
             if target == 2500 {
                 options

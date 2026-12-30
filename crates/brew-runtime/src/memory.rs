@@ -8,9 +8,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-use brew_common::{BrewError, QueryId};
+use brew_common::{BrewError, ConfigExtension, QueryId};
 
-use crate::config::{MemoryManagerConfig, MemoryOptions, MemoryWatermarks};
+use crate::config::MemoryManagerConfig;
 
 /// Four-stage engine memory pressure classification (`docs/zh/design/runtime.md` §4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -18,9 +18,9 @@ pub enum MemoryPressure {
     /// `< 75%` (default): normal operation with elastic thread-local slab caching.
     Normal,
     /// `75%..85%` (default): stops idle borrowing and triggers 3-step low-cost reclaim.
-    Soft,
+    Reclaim,
     /// `85%..92%` (default): triggers active cross-query `SpillHandle` reclamation.
-    Hard,
+    Spill,
     /// `>= 92%` (default): normal allocations are rejected after bounded wait;
     /// remaining `8%` `ReservedHeadroom` is exclusively reserved for `CriticalCommit`.
     Critical,
@@ -101,7 +101,7 @@ impl Drop for SoftReclaimGuard {
 pub struct ReclaimRequest {
     /// Target number of bytes to spill/free.
     pub target_bytes: usize,
-    /// Escalating urgency (`1` at `Hard` / `85%`, `2` at `Critical` / `92%` or per-query cap).
+    /// Escalating urgency (`1` at `Spill` / `85%`, `2` at `Critical` / `92%` or per-query cap).
     pub urgency: u8,
 }
 
@@ -242,9 +242,7 @@ pub struct MemoryManager {
     root: Arc<MemoryTracker>,
     pools: [Arc<MemoryTracker>; 5],
     slab_bytes: usize,
-    default_query_limit_bytes: usize,
-    reclaim_timeout: Duration,
-    watermarks: RwLock<MemoryWatermarks>,
+    config: RwLock<MemoryManagerConfig>,
     soft_reclaim_triggers_total: AtomicU64,
     spill_triggers_total: AtomicU64,
     spilled_bytes_total: AtomicU64,
@@ -274,50 +272,24 @@ impl MemoryManager {
             .expect("engine has a configured limit")
     }
 
-    #[inline]
-    pub fn watermarks(&self) -> MemoryWatermarks {
-        *self
-            .watermarks
+    /// Read one consistent version and release the lock before callbacks.
+    pub fn config(&self) -> MemoryManagerConfig {
+        self.config
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    #[inline]
-    pub fn hard_limit_bytes(&self) -> usize {
-        self.watermarks()
-            .hard_limit_bytes(self.engine_limit_bytes())
-    }
-
-    #[inline]
-    fn soft_limit_bytes(&self) -> usize {
-        self.watermarks()
-            .soft_limit_bytes(self.engine_limit_bytes())
-    }
-
-    #[inline]
-    fn spill_limit_bytes(&self) -> usize {
-        self.watermarks()
-            .spill_limit_bytes(self.engine_limit_bytes())
-    }
-
-    #[inline]
-    pub fn reserved_headroom_bytes(&self) -> usize {
-        self.watermarks()
-            .reserved_headroom_bytes(self.engine_limit_bytes())
-    }
-
-    #[inline]
     pub fn pressure(&self) -> MemoryPressure {
-        let used = self.root.reserved_bytes();
-        self.watermarks()
-            .pressure_for(used, self.engine_limit_bytes())
+        self.config()
+            .pressure_for(self.root.reserved_bytes(), self.engine_limit_bytes())
     }
 
-    #[inline]
-    fn ceiling_for(&self, priority: AllocationPriority) -> usize {
+    fn ceiling_for(&self, priority: AllocationPriority, config: &MemoryManagerConfig) -> usize {
+        let limit = self.engine_limit_bytes();
         match priority {
-            AllocationPriority::Normal => self.hard_limit_bytes(),
-            AllocationPriority::CriticalCommit => self.engine_limit_bytes(),
+            AllocationPriority::Normal => config.hard_limit_bytes(limit),
+            AllocationPriority::CriticalCommit => limit,
         }
     }
 
@@ -359,7 +331,12 @@ impl MemoryManager {
     }
 
     /// Dispatches cross-query [`ReclaimRequest`]s ranked by excess over fair share (`used / fair_share`).
-    fn trigger_cross_query_spill(&self, target_bytes: usize, urgency: u8) -> bool {
+    fn trigger_cross_query_spill(
+        &self,
+        target_bytes: usize,
+        urgency: u8,
+        hard_limit: usize,
+    ) -> bool {
         let queries: Vec<Arc<MemoryTracker>> = {
             let guard = self
                 .active_queries
@@ -372,7 +349,7 @@ impl MemoryManager {
         }
 
         let active_count = queries.len().max(1);
-        let fair_share = (self.hard_limit_bytes() / active_count).max(1);
+        let fair_share = (hard_limit / active_count).max(1);
 
         let mut candidates: Vec<(f64, usize, Arc<MemoryTracker>)> = queries
             .into_iter()
@@ -411,34 +388,24 @@ impl MemoryManager {
     }
 
     /// Runs best-effort watermark-driven maintenance after a successful reservation.
-    fn check_post_reserve_pressure(&self, delta: usize) {
-        match self.pressure() {
-            MemoryPressure::Normal => {}
-            MemoryPressure::Soft => {
-                let target = self
-                    .root
-                    .reserved_bytes()
-                    .saturating_sub(self.soft_limit_bytes())
-                    .max(delta);
-                let _ = self.run_soft_reclaim(target);
-            }
-            MemoryPressure::Hard | MemoryPressure::Critical => {
-                let target = self
-                    .root
-                    .reserved_bytes()
-                    .saturating_sub(self.spill_limit_bytes())
-                    .max(delta);
-                let freed = self.run_soft_reclaim(target);
-                let still_needed = target.saturating_sub(freed);
-                if still_needed > 0 {
-                    let urgency = if self.pressure() == MemoryPressure::Critical {
-                        2
-                    } else {
-                        1
-                    };
-                    let _ = self.trigger_cross_query_spill(still_needed, urgency);
-                }
-            }
+    fn check_post_reserve_pressure(&self, delta: usize, config: &MemoryManagerConfig) {
+        let used = self.root.reserved_bytes();
+        let limit = self.engine_limit_bytes();
+        let pressure = config.pressure_for(used, limit);
+        let threshold = match pressure {
+            MemoryPressure::Normal => return,
+            MemoryPressure::Reclaim => config.soft_limit_bytes(limit),
+            MemoryPressure::Spill | MemoryPressure::Critical => config.spill_limit_bytes(limit),
+        };
+        let target = used.saturating_sub(threshold).max(delta);
+        let freed = self.run_soft_reclaim(target);
+        if pressure >= MemoryPressure::Spill && freed < target {
+            let urgency = if pressure == MemoryPressure::Critical {
+                2
+            } else {
+                1
+            };
+            self.trigger_cross_query_spill(target - freed, urgency, config.hard_limit_bytes(limit));
         }
     }
 
@@ -464,8 +431,7 @@ fn update_peak(peak: &AtomicUsize, candidate: usize) {
 
 #[derive(Clone, Copy)]
 enum Admission<'a> {
-    Reserve(&'a MemoryManager, AllocationPriority),
-    Slab(&'a MemoryManager),
+    Reserve(&'a MemoryManager, usize),
     Transfer(&'a MemoryTracker),
 }
 
@@ -663,7 +629,7 @@ impl MemoryTracker {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<MemoryReservation, BrewError> {
-        self.reserve_or_reclaim(bytes, self.manager()?.reclaim_timeout)
+        self.reserve_or_reclaim(bytes, self.manager()?.config().reclaim_timeout())
     }
 
     /// Registers a [`SpillHandle`] on this tracker (typically a `query tracker`).
@@ -746,16 +712,11 @@ impl MemoryTracker {
         };
         for node in self.until(stop) {
             let limit = if node.parent.is_none() {
-                let manager = match admission {
-                    Admission::Reserve(m, _) | Admission::Slab(m) => m,
-                    Admission::Transfer(_) => unreachable!("common ancestor excludes root"),
+                let Admission::Reserve(manager, ceiling) = admission else {
+                    unreachable!("common ancestor excludes root")
                 };
                 manager.root_updates_total.fetch_add(1, Ordering::Relaxed);
-                match admission {
-                    Admission::Slab(_) => manager.soft_limit_bytes().saturating_sub(1),
-                    Admission::Reserve(_, priority) => manager.ceiling_for(priority),
-                    Admission::Transfer(_) => unreachable!(),
-                }
+                ceiling
             } else {
                 node.limit_bytes().unwrap_or(usize::MAX)
             };
@@ -849,6 +810,7 @@ impl ThreadLocalSlab {
         &mut self,
         tracker: &Arc<MemoryTracker>,
         manager: &MemoryManager,
+        config: &MemoryManagerConfig,
         delta: usize,
     ) -> Result<(), BrewError> {
         if !self.matches(tracker) {
@@ -858,14 +820,25 @@ impl ThreadLocalSlab {
         if self.cached_bytes >= delta {
             self.cached_bytes -= delta;
         } else if tracker
-            .charge(manager.slab_bytes, Admission::Slab(manager))
+            .charge(
+                manager.slab_bytes,
+                Admission::Reserve(
+                    manager,
+                    config
+                        .soft_limit_bytes(manager.engine_limit_bytes())
+                        .saturating_sub(1),
+                ),
+            )
             .is_ok()
         {
             self.cached_bytes += manager.slab_bytes - delta;
         } else {
             tracker.charge(
                 delta - self.cached_bytes,
-                Admission::Reserve(manager, AllocationPriority::Normal),
+                Admission::Reserve(
+                    manager,
+                    config.hard_limit_bytes(manager.engine_limit_bytes()),
+                ),
             )?;
             self.cached_bytes = 0;
         }
@@ -964,14 +937,20 @@ impl MemoryReservation {
 
         let manager = self.tracker.manager()?;
         let owner = self.tracker.slab_owner();
-        let direct = || owner.charge(delta, Admission::Reserve(&manager, self.priority));
+        let config = manager.config();
+        let direct = || {
+            owner.charge(
+                delta,
+                Admission::Reserve(&manager, manager.ceiling_for(self.priority, &config)),
+            )
+        };
         let result =
             if self.priority == AllocationPriority::Normal && delta <= manager.slab_bytes / 2 {
                 THREAD_LOCAL_SLAB
                     .try_with(|cell| {
                         cell.try_borrow_mut().map_or_else(
                             |_| direct(),
-                            |mut slab| slab.try_reserve(owner, &manager, delta),
+                            |mut slab| slab.try_reserve(owner, &manager, &config, delta),
                         )
                     })
                     .unwrap_or_else(|_| direct())
@@ -993,7 +972,7 @@ impl MemoryReservation {
             update_peak(&self.tracker.peak_reserved_bytes, prev + delta);
         }
         self.reserved_bytes += delta;
-        manager.check_post_reserve_pressure(delta);
+        manager.check_post_reserve_pressure(delta, &config);
         Ok(())
     }
 
@@ -1014,7 +993,9 @@ impl MemoryReservation {
         let tracker = self.tracker.slab_owner().clone();
         let start = Instant::now();
         loop {
-            let ceiling = manager.ceiling_for(self.priority);
+            let config = manager.config();
+            let hard = config.hard_limit_bytes(manager.engine_limit_bytes());
+            let ceiling = manager.ceiling_for(self.priority, &config);
             let deficit = manager
                 .root
                 .reserved_bytes()
@@ -1031,7 +1012,7 @@ impl MemoryReservation {
                 (short > 0).then_some((node, short))
             }) {
                 if node.scope == MemoryScope::Pool(MemoryPool::Queries) {
-                    manager.trigger_cross_query_spill(short, 2);
+                    manager.trigger_cross_query_spill(short, 2, hard);
                 } else {
                     manager.spill_triggers_total.fetch_add(1, Ordering::Relaxed);
                     node.dispatch_local_spill(short, 2);
@@ -1043,7 +1024,7 @@ impl MemoryReservation {
                     .saturating_add(delta)
                     .saturating_sub(ceiling);
                 if remaining > 0 {
-                    manager.trigger_cross_query_spill(remaining, 2);
+                    manager.trigger_cross_query_spill(remaining, 2, hard);
                 }
             }
 
@@ -1175,10 +1156,12 @@ impl Drop for MemoryReservation {
 }
 
 impl MemoryManager {
-    pub fn new(cfg: MemoryManagerConfig) -> Result<Arc<Self>, BrewError> {
-        cfg.validate()?;
+    /// The host supplies its available memory. Use usize::MAX when only
+    /// the configured byte ceiling should apply.
+    pub fn new(cfg: MemoryManagerConfig, available_bytes: usize) -> Result<Arc<Self>, BrewError> {
+        let limit = cfg.engine_limit_bytes(available_bytes)?;
+        let slab_bytes = cfg.thread_slab_bytes.as_usize()?;
         Ok(Arc::new_cyclic(|manager| {
-            let limit = cfg.engine_limit_bytes;
             let root = MemoryTracker::new(manager.clone(), None, MemoryScope::Engine, Some(limit));
             let pools = [
                 MemoryPool::Queries,
@@ -1191,10 +1174,8 @@ impl MemoryManager {
             Self {
                 root,
                 pools,
-                slab_bytes: cfg.thread_slab_bytes,
-                default_query_limit_bytes: cfg.default_query_limit_bytes,
-                reclaim_timeout: cfg.reclaim_timeout,
-                watermarks: RwLock::new(cfg.watermarks),
+                slab_bytes,
+                config: RwLock::new(cfg),
                 soft_reclaim_triggers_total: AtomicU64::new(0),
                 spill_triggers_total: AtomicU64::new(0),
                 spilled_bytes_total: AtomicU64::new(0),
@@ -1207,14 +1188,6 @@ impl MemoryManager {
                 reclaim_cvar: Condvar::new(),
             }
         }))
-    }
-
-    /// Constructs a [`MemoryManager`] directly from a [`MemoryOptions`].
-    pub fn from_options(
-        cfg: &MemoryOptions,
-        available_bytes: usize,
-    ) -> Result<Arc<Self>, BrewError> {
-        Self::new(cfg.memory_manager_config(available_bytes)?)
     }
 
     pub fn root_tracker(&self) -> &Arc<MemoryTracker> {
@@ -1242,9 +1215,13 @@ impl MemoryManager {
                 ));
             }
             Some(limit) => limit,
-            None => self
-                .default_query_limit_bytes
-                .min(self.hard_limit_bytes().max(1)),
+            None => {
+                let config = self.config();
+                config
+                    .default_query_limit_bytes
+                    .as_usize()?
+                    .min(config.hard_limit_bytes(self.engine_limit_bytes()).max(1))
+            }
         };
 
         let mut queries = self
@@ -1298,21 +1275,26 @@ impl MemoryManager {
         }
     }
 
-    /// Dynamically updates the 4-stage [`MemoryWatermarks`] after validating invariant V1.
-    pub fn update_watermarks(&self, watermarks: MemoryWatermarks) -> Result<(), BrewError> {
-        watermarks.validate()?;
-        let mut guard = self
-            .watermarks
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *guard = watermarks;
+    /// Publish a complete validated runtime.memory namespace atomically.
+    pub fn update_config(&self, config: MemoryManagerConfig) -> Result<(), BrewError> {
+        config.validate()?;
+        let mut current = self.config.write().unwrap_or_else(|e| e.into_inner());
+        if config.limit_bytes != current.limit_bytes
+            || config.limit_ratio != current.limit_ratio
+            || config.thread_slab_bytes != current.thread_slab_bytes
+        {
+            return Err(BrewError::invalid_input(
+                "memory limits and thread slab size are frozen at startup",
+            ));
+        }
+        *current = config;
         Ok(())
     }
 
     pub fn metrics_snapshot(&self) -> MemoryMetricsSnapshot {
         let root = self.root.snapshot();
         let used = root.reserved_bytes;
-        let wm = self.watermarks();
+        let wm = self.config();
         let limit = self.engine_limit_bytes();
         let hard = wm.hard_limit_bytes(limit);
         MemoryMetricsSnapshot {

@@ -265,10 +265,13 @@ mod tests {
 
     #[test]
     fn null_from_host_rolls_back_after_admission() {
-        let mm = MemoryManager::new(MemoryManagerConfig {
-            thread_slab_bytes: 1,
-            ..Default::default()
-        })
+        let mm = MemoryManager::new(
+            MemoryManagerConfig {
+                thread_slab_bytes: brew_common::ByteSize::from_bytes(1),
+                ..Default::default()
+            },
+            usize::MAX,
+        )
         .unwrap();
         let allocator = Allocator::new(mm.pool_tracker(MemoryPool::Background));
         let layout = Layout::new::<[u64; 2]>();
