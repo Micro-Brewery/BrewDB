@@ -7,11 +7,17 @@ use brew_common::{
     ErrorKind, Ratio,
 };
 use brew_runtime::{
-    DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_ENGINE_MEMORY_LIMIT_BYTES,
+    BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,
+    DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES, DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
+    DEFAULT_ENGINE_MEMORY_LIMIT_BYTES, DEFAULT_IO_ADMISSION_TIMEOUT_MS, DEFAULT_IO_ALIGN_BYTES,
+    DEFAULT_IO_BUFFER_POOL_BYTES, DEFAULT_IO_DIRECT_ENABLED, DEFAULT_IO_MAX_CONCURRENCY,
+    DEFAULT_IO_POSIX_POOL_THREADS, DEFAULT_IO_READAHEAD_WINDOW_BYTES,
+    DEFAULT_IO_RESERVED_COMMIT_RATIO, DEFAULT_IO_URING_ENABLED, DEFAULT_IO_URING_ENTRIES,
     DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS,
     DEFAULT_MEMORY_SOFT_LIMIT_RATIO, DEFAULT_MEMORY_SPILL_LIMIT_RATIO,
     DEFAULT_QUERY_MEMORY_LIMIT_BYTES, DEFAULT_RESERVED_HEADROOM_RATIO,
-    DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryPressure, MemoryWatermarks, RuntimeConfig,
+    DEFAULT_THREAD_LOCAL_SLAB_BYTES, IoManagerConfig, MAX_BUFFER_SHARDS, MIN_BUFFER_SHARDS,
+    MemoryPressure, MemoryWatermarks, RuntimeConfig,
 };
 
 #[test]
@@ -302,4 +308,162 @@ fn memory_watermarks_byte_thresholds_and_pressure_boundaries() {
     assert_eq!(wm.pressure_for(9_199, limit), MemoryPressure::Hard);
     assert_eq!(wm.pressure_for(9_200, limit), MemoryPressure::Critical);
     assert_eq!(wm.pressure_for(10_000, limit), MemoryPressure::Critical);
+}
+
+#[test]
+fn runtime_config_buffer_and_io_defaults_mutability_and_validation() {
+    let mut opts = ConfigOptions::new();
+    opts.register_extension(RuntimeConfig::default())
+        .expect("default RuntimeConfig must register cleanly");
+
+    let cfg = opts.extension::<RuntimeConfig>().unwrap();
+    assert_eq!(
+        cfg.buffer_capacity_bytes.as_u64(),
+        DEFAULT_BUFFER_CAPACITY_BYTES
+    );
+    assert!(cfg.buffer_shards.is_power_of_two());
+    assert!((MIN_BUFFER_SHARDS..=MAX_BUFFER_SHARDS).contains(&cfg.buffer_shards));
+    assert_eq!(
+        cfg.buffer_s3fifo_small_ratio.get(),
+        DEFAULT_BUFFER_S3FIFO_SMALL_RATIO
+    );
+    assert_eq!(
+        cfg.buffer_max_query_pin_bytes.as_u64(),
+        DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES
+    );
+    assert_eq!(cfg.io_direct_enabled, DEFAULT_IO_DIRECT_ENABLED);
+    assert_eq!(cfg.io_uring_enabled, DEFAULT_IO_URING_ENABLED);
+    assert_eq!(cfg.io_align_bytes, DEFAULT_IO_ALIGN_BYTES);
+    assert_eq!(
+        cfg.io_buffer_pool_bytes.as_u64(),
+        DEFAULT_IO_BUFFER_POOL_BYTES
+    );
+    assert_eq!(cfg.io_max_concurrency, DEFAULT_IO_MAX_CONCURRENCY);
+    assert_eq!(
+        cfg.io_reserved_commit_ratio.get(),
+        DEFAULT_IO_RESERVED_COMMIT_RATIO
+    );
+    assert_eq!(
+        cfg.io_readahead_window_bytes.as_u64(),
+        DEFAULT_IO_READAHEAD_WINDOW_BYTES
+    );
+    assert_eq!(cfg.io_posix_pool_threads, DEFAULT_IO_POSIX_POOL_THREADS);
+    assert_eq!(cfg.io_uring_entries, DEFAULT_IO_URING_ENTRIES);
+    assert_eq!(cfg.io_admission_timeout_ms, DEFAULT_IO_ADMISSION_TIMEOUT_MS);
+    assert!(!cfg.io_trace_enabled);
+
+    // Mutability boundaries (`runtime.md` §7.1 & `server.md` §7.1).
+    assert_eq!(
+        opts.entry("runtime.buffer_shards").unwrap().mutability,
+        ConfigMutability::StartupFrozen
+    );
+    assert_eq!(
+        opts.entry("runtime.buffer_s3fifo_small_ratio")
+            .unwrap()
+            .mutability,
+        ConfigMutability::StartupFrozen
+    );
+    assert_eq!(
+        opts.entry("runtime.buffer_max_query_pin_bytes")
+            .unwrap()
+            .mutability,
+        ConfigMutability::DynamicSystem
+    );
+    assert_eq!(
+        opts.entry("runtime.io_direct_enabled").unwrap().mutability,
+        ConfigMutability::StartupFrozen
+    );
+    assert_eq!(
+        opts.entry("runtime.io_uring_enabled").unwrap().mutability,
+        ConfigMutability::StartupFrozen
+    );
+    assert_eq!(
+        opts.entry("runtime.io_reserved_commit_ratio")
+            .unwrap()
+            .mutability,
+        ConfigMutability::DynamicSystem
+    );
+    assert_eq!(
+        opts.entry("runtime.io_trace_enabled").unwrap().mutability,
+        ConfigMutability::SessionOnly
+    );
+
+    // Derived typed configs validate and compute reserved commit slots (>= 2, ~15%).
+    let buf_cfg: BufferManagerConfig = cfg.buffer_manager_config().unwrap();
+    buf_cfg.validate().unwrap();
+    let io_cfg: IoManagerConfig = cfg.io_manager_config().unwrap();
+    io_cfg.validate().unwrap();
+    assert_eq!(io_cfg.reserved_commit_slots(), 10); // ceil(64 * 0.15) = 10
+    assert_eq!(io_cfg.general_slots(), 54);
+
+    // Invalid buffer / io configurations are deterministically rejected.
+    let invalid_cases: Vec<(&str, Vec<(&str, &str)>)> = vec![
+        (
+            "zero buffer capacity",
+            vec![("runtime.buffer_capacity_bytes", "0")],
+        ),
+        ("shards below 64", vec![("runtime.buffer_shards", "32")]),
+        ("shards above 256", vec![("runtime.buffer_shards", "512")]),
+        (
+            "non-power-of-two shards",
+            vec![("runtime.buffer_shards", "100")],
+        ),
+        (
+            "zero small ratio",
+            vec![("runtime.buffer_s3fifo_small_ratio", "0.0")],
+        ),
+        (
+            "small ratio above 0.5",
+            vec![("runtime.buffer_s3fifo_small_ratio", "0.60")],
+        ),
+        (
+            "zero query pin limit",
+            vec![("runtime.buffer_max_query_pin_bytes", "0")],
+        ),
+        ("align below 4096", vec![("runtime.io_align_bytes", "1024")]),
+        ("non-pow2 align", vec![("runtime.io_align_bytes", "6000")]),
+        (
+            "io buffer pool smaller than align",
+            vec![("runtime.io_buffer_pool_bytes", "2048")],
+        ),
+        (
+            "io concurrency too small",
+            vec![("runtime.io_max_concurrency", "2")],
+        ),
+        (
+            "zero reserved commit ratio",
+            vec![("runtime.io_reserved_commit_ratio", "0.0")],
+        ),
+        (
+            "excessive reserved commit ratio",
+            vec![("runtime.io_reserved_commit_ratio", "0.60")],
+        ),
+        (
+            "zero posix pool threads",
+            vec![("runtime.io_posix_pool_threads", "0")],
+        ),
+        (
+            "non-pow2 io_uring entries",
+            vec![("runtime.io_uring_entries", "100")],
+        ),
+        (
+            "zero admission timeout",
+            vec![("runtime.io_admission_timeout_ms", "0")],
+        ),
+    ];
+
+    for (label, updates) in invalid_cases {
+        let mut test_opts = ConfigOptions::new();
+        test_opts
+            .register_extension(RuntimeConfig::default())
+            .unwrap();
+        let err = test_opts
+            .apply_from_source(ConfigSource::Cli, &updates)
+            .expect_err(&format!("case `{label}` must be rejected"));
+        assert_eq!(
+            err.kind(),
+            ErrorKind::InvalidInput,
+            "case `{label}` returned unexpected error: {err}"
+        );
+    }
 }
