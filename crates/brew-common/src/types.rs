@@ -260,25 +260,94 @@ impl LogicalType {
     }
 
     /// Whether values of this type define a total SQL ordering for `ORDER BY` / range comparisons.
+    ///
+    /// - [`LogicalType::Interval`] is **not** totally orderable because calendar months, days,
+    ///   and elapsed microseconds lack a unique context-free total order.
+    /// - [`LogicalType::Float32`] / [`LogicalType::Float64`] are orderable under BrewDB's
+    ///   canonical SQL float order (`-0.0 == +0.0`, `NaN` sorts greater than `+inf`).
+    /// - Nested `List` and `Struct` are orderable iff all child types are orderable.
     pub fn is_orderable(&self) -> bool {
         match self {
+            Self::Interval => false,
             Self::List(elem) => elem.is_orderable(),
             Self::Struct(fields) => fields.iter().all(|f| f.data_type.is_orderable()),
-            _ => true,
+            Self::Null
+            | Self::Bool
+            | Self::Int8
+            | Self::Int16
+            | Self::Int32
+            | Self::Int64
+            | Self::Int128
+            | Self::UInt8
+            | Self::UInt16
+            | Self::UInt32
+            | Self::UInt64
+            | Self::Float32
+            | Self::Float64
+            | Self::Decimal128 { .. }
+            | Self::Date32
+            | Self::Time64(_)
+            | Self::Timestamp { .. }
+            | Self::Uuid
+            | Self::Utf8
+            | Self::Binary
+            | Self::FixedSizeBinary(_) => true,
         }
     }
 
     /// Whether values of this type support deterministic logical hashing for `GROUP BY` / `JOIN`.
+    ///
+    /// - [`LogicalType::Interval`] returns `false` because mixed calendar/elapsed components
+    ///   lack a unique representation across equivalent durations without a reference date.
+    /// - [`LogicalType::Float32`] / [`LogicalType::Float64`] are hashable under BrewDB's
+    ///   canonicalization contract (`-0.0` normalized to `+0.0` and all `NaN`s to one canonical pattern).
+    /// - Nested `List` and `Struct` are hashable iff all child types are hashable.
     pub fn is_hashable(&self) -> bool {
         match self {
+            Self::Interval => false,
             Self::List(elem) => elem.is_hashable(),
             Self::Struct(fields) => fields.iter().all(|f| f.data_type.is_hashable()),
-            _ => true,
+            Self::Null
+            | Self::Bool
+            | Self::Int8
+            | Self::Int16
+            | Self::Int32
+            | Self::Int64
+            | Self::Int128
+            | Self::UInt8
+            | Self::UInt16
+            | Self::UInt32
+            | Self::UInt64
+            | Self::Float32
+            | Self::Float64
+            | Self::Decimal128 { .. }
+            | Self::Date32
+            | Self::Time64(_)
+            | Self::Timestamp { .. }
+            | Self::Uuid
+            | Self::Utf8
+            | Self::Binary
+            | Self::FixedSizeBinary(_) => true,
+        }
+    }
+
+    /// Minimum decimal integer digits required to hold every value of an integer type losslessly.
+    const fn integer_decimal_digits(&self) -> Option<i16> {
+        match self {
+            Self::Int8 | Self::UInt8 => Some(3),
+            Self::Int16 | Self::UInt16 => Some(5),
+            Self::Int32 | Self::UInt32 => Some(10),
+            Self::Int64 => Some(19),
+            Self::UInt64 => Some(20),
+            // `i128::MAX` is 170141183460469231731687303715884105727 (39 decimal digits),
+            // which exceeds `MAX_DECIMAL128_PRECISION` (38).
+            Self::Int128 => Some(39),
+            _ => None,
         }
     }
 
     /// Returns `true` if `self` can be implicitly widened / coerced to `target`
-    /// without unexpected narrowing.
+    /// without unexpected narrowing or precision loss.
     pub fn can_implicitly_cast_to(&self, target: &Self) -> bool {
         if self == target || matches!(self, Self::Null) {
             return true;
@@ -301,21 +370,16 @@ impl LogicalType {
             (Self::UInt32, Self::Int64 | Self::Int128) => true,
             (Self::UInt64, Self::Int128) => true,
 
-            // Float widening & numeric to float
+            // Strictly lossless float widening & integer-to-float widening:
+            // - Float32 has 24-bit significand (lossless for <= 16-bit integers)
+            // - Float64 has 53-bit significand (lossless for <= 32-bit integers)
+            // - Int64, UInt64, Int128, and Decimal128 are NOT implicitly cast to Float64.
             (Self::Float32, Self::Float64) => true,
             (
                 Self::Int8 | Self::Int16 | Self::UInt8 | Self::UInt16,
                 Self::Float32 | Self::Float64,
             ) => true,
-            (
-                Self::Int32
-                | Self::Int64
-                | Self::Int128
-                | Self::UInt32
-                | Self::UInt64
-                | Self::Decimal128 { .. },
-                Self::Float64,
-            ) => true,
+            (Self::Int32 | Self::UInt32, Self::Float64) => true,
 
             // Decimal widening (both integer digits and fractional digits must fit)
             (
@@ -333,22 +397,17 @@ impl LogicalType {
                 int2 >= int1 && *s2 >= *s1
             }
 
-            // Integer to Decimal128 if decimal integer digits can hold the max width
-            (int_ty, Self::Decimal128 { precision, scale }) if int_ty.is_integer() => {
-                let needed_digits: i16 = match int_ty {
-                    Self::Int8 | Self::UInt8 => 3,
-                    Self::Int16 | Self::UInt16 => 5,
-                    Self::Int32 | Self::UInt32 => 10,
-                    Self::Int64 => 19,
-                    Self::UInt64 => 20,
-                    Self::Int128 => 38,
-                    _ => return false,
+            // Integer to Decimal128 iff decimal integer digits can hold the full range losslessly
+            (int_ty, Self::Decimal128 { precision, scale }) => {
+                let Some(needed_digits) = int_ty.integer_decimal_digits() else {
+                    return false;
                 };
                 i16::from(*precision) - i16::from(*scale) >= needed_digits
             }
 
-            // Temporal widening
-            (Self::Date32, Self::Timestamp { .. }) => true,
+            // Temporal widening:
+            // Date32 may widen to timezone-naive TIMESTAMP only (not TIMESTAMPTZ without session TZ).
+            (Self::Date32, Self::Timestamp { timezone: None, .. }) => true,
             (
                 Self::Timestamp {
                     unit: u1,
@@ -364,19 +423,27 @@ impl LogicalType {
             // Binary widening
             (Self::FixedSizeBinary(_), Self::Binary) => true,
 
-            // Recursive nested types
+            // Recursive nested types (Struct must not narrow nullable -> non-nullable)
             (Self::List(a), Self::List(b)) => a.can_implicitly_cast_to(b),
             (Self::Struct(a), Self::Struct(b)) => {
                 a.len() == b.len()
                     && a.iter().zip(b.iter()).all(|(fa, fb)| {
-                        fa.name == fb.name && fa.data_type.can_implicitly_cast_to(&fb.data_type)
+                        fa.name == fb.name
+                            && (!fa.nullable || fb.nullable)
+                            && fa.data_type.can_implicitly_cast_to(&fb.data_type)
                     })
             }
             _ => false,
         }
     }
 
-    /// Finds the deterministic least common supertype of two logical types for binary expressions / `UNION`.
+    /// Finds the deterministic, lossless least common supertype of two logical types
+    /// for binary expressions / `UNION`.
+    ///
+    /// Guarantees:
+    /// - Commutative: `a.common_supertype(b) == b.common_supertype(a)`.
+    /// - Sound: whenever `Some(c)` is returned, both `a.can_implicitly_cast_to(&c)`
+    ///   and `b.can_implicitly_cast_to(&c)` hold.
     pub fn common_supertype(&self, other: &Self) -> Option<Self> {
         if self == other {
             return Some(self.clone());
@@ -402,7 +469,7 @@ impl LogicalType {
                     .into_iter()
                     .find(|c| a.can_implicitly_cast_to(c) && b.can_implicitly_cast_to(c))
             }
-            // Mixed Decimal128 -> smallest Decimal128 containing both integer & fractional digits
+            // Mixed Decimal128 -> smallest lossless Decimal128 (no silent lossy Float64 fallback)
             (
                 Self::Decimal128 {
                     precision: p1,
@@ -423,16 +490,58 @@ impl LogicalType {
                         scale,
                     })
                 } else {
-                    Some(Self::Float64)
+                    None
                 }
             }
-            // Any other numeric mix falls back to Float64
-            (a, b) if a.is_numeric() && b.is_numeric() => Some(Self::Float64),
+            // Integer + Decimal128 -> smallest lossless Decimal128 if precision fits <= 38
+            (int_ty, Self::Decimal128 { precision, scale })
+            | (Self::Decimal128 { precision, scale }, int_ty)
+                if int_ty.is_integer() =>
+            {
+                let needed = int_ty.integer_decimal_digits()?;
+                let dec_int = i16::from(*precision) - i16::from(*scale);
+                let int_digits = needed.max(dec_int);
+                let prec = int_digits + i16::from(*scale);
+                if prec <= i16::from(MAX_DECIMAL128_PRECISION) {
+                    Some(Self::Decimal128 {
+                        precision: prec as u8,
+                        scale: *scale,
+                    })
+                } else {
+                    None
+                }
+            }
+            // Integer + Float -> Float32/Float64 only when lossless for both sides
+            (a, b) if (a.is_float() && b.is_integer()) || (a.is_integer() && b.is_float()) => {
+                let candidates = [Self::Float32, Self::Float64];
+                candidates
+                    .into_iter()
+                    .find(|c| a.can_implicitly_cast_to(c) && b.can_implicitly_cast_to(c))
+            }
             // FixedSizeBinary with differing widths -> Binary
             (Self::FixedSizeBinary(_), Self::FixedSizeBinary(_)) => Some(Self::Binary),
             // Recursive List
             (Self::List(a), Self::List(b)) => {
                 a.common_supertype(b).map(|t| Self::List(Box::new(t)))
+            }
+            // Recursive Struct: matching field names, pairwise common supertype, union nullability
+            (Self::Struct(a), Self::Struct(b)) => {
+                if a.len() != b.len() {
+                    return None;
+                }
+                let mut fields = Vec::with_capacity(a.len());
+                for (fa, fb) in a.iter().zip(b.iter()) {
+                    if fa.name != fb.name {
+                        return None;
+                    }
+                    let super_ty = fa.data_type.common_supertype(&fb.data_type)?;
+                    fields.push(StructField {
+                        name: fa.name.clone(),
+                        data_type: super_ty,
+                        nullable: fa.nullable || fb.nullable,
+                    });
+                }
+                Some(Self::Struct(fields))
             }
             _ => None,
         }

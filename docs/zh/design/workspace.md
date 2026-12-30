@@ -35,25 +35,25 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 1 | `brew-common` | `lib` | 强类型稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`WriteId`、`AttemptId`、`FileId`、`FileSeq`、`BlockId`、`TxnId`、`CommitNumber`、`SequenceNumber`、`LeaseGeneration`、`QueryId`、`UserId`）、`LogicalType` 与逻辑比较/哈希/转换规则、统一错误体系 `BrewError`（含 SQLSTATE 与 BrewTap 错误码分类映射）、极简 `RawBufferPin` 抽象、只读 `ReadView`/`Visibility` 契约、统一 `FileFormat`/`FileSource` 元信息与托管策略基础类型、配置基元 | 无 |
-| 2 | `brew-vector` | `lib` | 进程内列式内存格式：`Schema`、多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、`Chunk`、`Selection`、缓冲区所有权与 `RawBufferPin` 只读借用、规整与切片原语 | `brew-common` |
-| 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、按查询字节固定上限、安全淘汰、提供 `RawBufferPin` 实现）、`FileSystem`（路径/URI 后端选择与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口 | `brew-common` |
+| 1 | `brew-common` | `lib` | 纯 `std` 零外部依赖基座：10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）与无锁 UUIDv7 原语、`LogicalType` 与逻辑比较/哈希/转换规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许自连接/重复投影同名列）、统一错误体系 `BrewError`/`ErrorKind`（统一 `Fenced`、SQLSTATE 与 BrewTap 映射、错误链）、模块化点分配置框架 `config`（`config_namespace!` / `ConfigField` / `ConfigExtension` / `Extensions` / `ConfigOptions` / `StorageLocation` / `ByteSize` / `Ratio` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`） | 无 |
+| 2 | `brew-vector` | `lib` | 进程内列式内存格式：多形态压缩 `Vector`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、无 Schema 热路径 `Chunk`（仅持 `columns`/`row_count`/`selection`，按需 `validate_against(&brew_common::Schema)`）、`Selection`、缓冲区所有权与 `BufferPin`（`unsafe trait` / 所有权擦除只读借用）、`validate_vector_chunk_size`、规整与切片原语 | `brew-common` |
+| 3 | `brew-runtime` | `lib` | 单机共享资源底座：`WorkerPool`（工作池与 Lease）、`MemoryManager`（分层预留/记账、`MemoryWatermarks`、独占缓冲区移交、跨查询回收与 Spill Hook）、`BufferManager`（可重读块缓存、`FileId`/`BlockId`、按查询字节固定上限、安全淘汰、仅暴露 `as_bytes(&self) -> &[u8]` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy` 与能力校验）、`IoManager`（块/私有写/Spill 调度与背压）、共享指标接口 | `brew-common` |
 | 4 | `brew-pipeline` | `lib` | 独立 Morsel 驱动执行骨架：`Source`/`Operator`/`Sink` trait、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、`PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒、取消归还 Lease、末用方提前释放 Global State） | `brew-common`, `brew-vector`, `brew-runtime` |
 
 ### Layer 1 · 对象存储原生 Metastore 协议、事务协议与列式文件底座（零 SQL / Catalog / Planner 依赖）
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 5 | `brew-metastore` | `lib` | 统一对象存储原生 Metastore 底座（对齐 Cayenne `object_store_occ`）：实现 Store Contract（C1–C9）条件写抽象（`put_immutable` + `If-Match` CAS + 打开期 `probe_conditional_writes`），同一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`，staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor，进程崩溃安全）与 `mem://`；通用 Head Log（`Writer`/`Reader`/`Collector`、Protobuf `prost` 单次编码原字节拷贝、Copy Rule、`PreparedAttempt` 不确定写收敛、增量 Checkpoint Pack 容器）；JSON Lease 与 `-request.json` 礼让交接。**对记录载荷保持字节透明，零 Cellar 动作语义、零 SQL/Catalog 依赖** | `brew-common`, `brew-runtime` |
-| 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
-| 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、文件/Part 级基础统计与可合并 HLL/KMV Sketch 同步生成、物理编码到 `brew-vector` 核心压缩形态映射；实现统一 `FileFormat` 契约，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
+| 5 | `brew-metastore` | `lib` | 统一对象存储原生 Metastore 底座（对齐 Cayenne `object_store_occ`）：实现 Store Contract（C1–C9）条件写抽象（`put_immutable` + `If-Match` CAS + 打开期 `probe_conditional_writes`），同一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`，staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor，进程崩溃安全）与 `mem://`；通用 Head Log（`Writer`/`Reader`/`Collector`、Protobuf `prost` 单次编码原字节拷贝、Copy Rule、`PreparedAttempt` 不确定写收敛、增量 Checkpoint Pack 容器、`CommitNumber::format_20_digits()` 路径扩展）；JSON Lease、`LeaseGeneration` 与 `-request.json` 礼让交接。**对记录载荷保持字节透明，零 Cellar 动作语义、零 SQL/Catalog 依赖** | `brew-common`, `brew-runtime` |
+| 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
+| 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、物理文件统计（`VortexFileStats`）与可合并 HLL/KMV Sketch 同步生成、将 `brew-runtime::CachedBlockPin` 桥接至 `brew-vector::Buffer::Pinned` 并映射物理编码至核心压缩形态，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
 
 ### Layer 2 · 对象存储原生存储引擎（Cellar）与 SQL 目录层
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：基于 `brew-metastore` 构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` |
-| 9 | `brew-catalog` | `lib` | SQL 命名空间与目录层：`CatalogSet`（按 DuckDB 命名空间分组）、不可变带版本 `TableDefinition`、对象稳定 `UUIDv7` 标识与依赖跟踪、三级命名空间与会话搜索路径解析、内置函数目录签名项；通过 `CommitParticipant` 将 SQL DDL 与目录元数据变更并入 `brew-cellar` 的 `catalog/` Name Registry 及对应表 Head Log 原子提交 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` |
+| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：基于 `brew-metastore` 构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`TableReadView`/`ReadView`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` |
+| 9 | `brew-catalog` | `lib` | SQL 命名空间与目录层：`CatalogSet`（按 DuckDB 命名空间分组）、不可变带版本表级元数据 `TableDefinition` / `TableSchema`（承载表内唯一 `ColumnId`、表内唯一列名、默认值、主键与约束）、对象稳定 `UUIDv7` 标识与依赖跟踪、三级命名空间与会话搜索路径解析、内置函数目录签名项；通过 `CommitParticipant` 将 SQL DDL 与目录元数据变更并入 `brew-cellar` 的 `catalog/` Name Registry 及对应表 Head Log 原子提交 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · 表达式、函数、解析、优化、执行与文件格式互操作
 
@@ -64,7 +64,7 @@ BrewDB 重写 Workspace 由 **19 个库 Crate（`lib`）与 2 个二进制入口
 | 12 | `brew-parser` | `lib` | 独立 SQL 词法/语法解析与 AST（隔离解析器编译开销，保持优化器快速迭代） | `brew-common` |
 | 13 | `brew-planner` | `lib` | Binder、逻辑/物理计划 IR、阶段化逻辑优化器（规范化、通用关联子查询去相关/`DelimJoin`、等价类、列与谓词裁剪、基数估计、Join Ordering、受控 CTE 物化）、Physical Planner（访问路径、Runtime Filter 与动态 TopN 规划、输入布局重映射） | `brew-common`, `brew-parser`, `brew-expr`, `brew-catalog`, `brew-cellar`, `brew-txn` |
 | 14 | `brew-exec` | `lib` | 基于 `brew-pipeline` 的全量 SQL 向量化物理算子：`PhysicalTableScan`（通过 Cellar 读写事务视图、Mem-tier 与已提交文件）、Filter、Projection、Runtime Filter 构造与消费、分区并行与同构 Spill 重算子（Hash Join、Hash Aggregation/`DISTINCT`、Sort、TopN、Window、Materialized CTE）、SQL DML 与外部批次流统一写算子 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-cellar`, `brew-txn`, `brew-catalog`, `brew-expr`, `brew-functions`, `brew-planner` |
-| 15 | `brew-formats` | `lib` | 基于统一 `FileFormat` 契约聚合 Parquet / CSV / JSON / NDJSON / Arrow IPC 实现、外部裸 Vortex 文件扫描封装（复用 `brew-vortex`）、外部文件表函数（`read_parquet`、`read_csv`、`read_json`、`read_ndjson`、`read_arrow`、`read_vortex`）、`COPY TO` 文件写 Sink，以及独立标明为内存列式交换边界（非 File Source）的 `arrow` 双向转换模块 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-vortex`, `brew-catalog`, `brew-functions` |
+| 15 | `brew-formats` | `lib` | 定义并聚合统一 `FileFormat` / `FileSource` 与外部物理统计（`ExternalFileStats`）契约，覆盖 Parquet / CSV / JSON / NDJSON / Arrow IPC 实现、外部裸 Vortex 文件扫描封装（复用 `brew-vortex`）、外部文件表函数（`read_parquet`、`read_csv`、`read_json`、`read_ndjson`、`read_arrow`、`read_vortex`）、`COPY TO` 文件写 Sink，以及独立标明为内存列式交换边界（非 File Source）的 `arrow` 双向转换模块 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-vortex`, `brew-catalog`, `brew-functions` |
 
 ### Layer 4 · 单机引擎装配、协议、客户端与二进制入口
 
@@ -129,82 +129,91 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
      +------> [brew-runtime] <------+      X   [brew-vector] <------+
                     \                      ^          /
                      v                 (互不依赖)    v
-               [brew-common] (强类型 ID / LogicalType / BrewError / RawBufferPin / ReadView / FileFormat)
+               [brew-common] (10 跨层 ID / LogicalType / Schema / BrewError / 模块化点分 Config 框架)
 ```
 
 ### 3.2 关键解耦决策
 
-1. **`brew-vector` 与 `brew-runtime` 互不依赖。**
-   `brew-vector` 负责内存列式表示与压缩态数据结构，需要在扫描零拷贝路径上只读借用 `BufferManager` 固定的缓存块；但 `brew-vector` 不应感知工作池、I/O 调度或缓存淘汰策略。二者通过在 `brew-common` 中定义极简的 `RawBufferPin` 抽象彻底解耦：`brew-runtime` 的 `BufferManager` 提供 `RawBufferPin` 实现，`brew-vector` 仅持有该抽象以保障借用期固定与自动释放。由此，`brew-tap`、`brew-pgwire`、`brew-expr` 和 `brewtap` 均可依赖 `brew-vector` 而零引入 `brew-runtime`。
+1. **`brew-vector` 与 `brew-runtime` 保持双向零依赖。**
+   `brew-vector` 负责内存列式表示与压缩态数据结构，需要在扫描零拷贝路径上只读借用 `BufferManager` 固定的缓存块，但不应感知工作池、I/O 调度或缓存淘汰策略。二者保持严格双向零依赖：`brew-runtime::CachedBlockPin` 仅暴露 `as_bytes(&self) -> &[u8]`（及 `Drop` 自动解固定），`brew-vector` 自身持有 `BufferPin`（`unsafe trait` / 所有权擦除 Pin 契约）定义；由同时依赖二者的共同下游 `brew-vortex` / `brew-cellar` 以零额外堆分配的方式将 `CachedBlockPin` 桥接进 `Buffer::Pinned`。由此，`brew-tap`、`brew-pgwire`、`brew-expr` 和 `brewtap` 均可依赖 `brew-vector` 而零引入 `brew-runtime`，`brew-common` 也无需承载单生产-单消费的缓存 Pin 契约。
 2. **`brew-pipeline` 独立于 SQL 与存储。**
    L1 架构要求查询、写入和后台 Data Compaction 共用 Morsel 驱动的 Pipeline 执行骨架，但 Data Compaction 属于 `brew-cellar` 的物理维护，不应经过 SQL 规划或反向依赖 `brew-exec`。将 `Source`/`Operator`/`Sink`、`PipelineSchedule`、`Event` 与 `PipelineExecutor` 下沉到 Layer 0 的 `brew-pipeline` 后，`brew-cellar` 与 `brew-exec` 分别面向 `brew-pipeline` 编程，彻底消除 `brew-cellar ↔ brew-exec` 循环依赖，同时使任务挂起、无丢唤醒、取消归还 Lease 与末用方状态回收可在无 SQL/存储依赖的单元测试中做确定性竞态验证。
 3. **单一对象存储原生协议（移除双轨 Catalog 与本地 WAL 元数据引擎）。**
    旧架构中的独立本地 Commit WAL + 内存 BTree 元数据引擎与双轨 Catalog 已被统一取代。`brew-metastore` 提供与具体业务动作解耦的通用 Head Log（`Writer`/`Reader`/`Collector`）、Lease JSON 与 Store Contract（C1–C9）实现，同一协议透明覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`）。`brew-cellar` 直接基于 `brew-metastore` 构建状态机与 2PC，且仍完全独立于 `brew-catalog`、SQL 解析/优化/执行层及外部格式层。
 4. **彻底移除独立热写层，由 Cellar 原生 Mem-tier 与 Head Log 内联小写入统一承载热写。**
    高频小事务与热键 Upsert 不再引入独立的外部热日志与跨日志水位对齐机制。小写入先在 Cellar 原生 **Mem-tier** 内存写缓冲聚合，按确认点（Group Commit）批量提交：极小提交可直接内联载荷进 Head Log 记录，由后续 Checkpoint 统一刷成 L0 `.vortex` 文件；Mem-tier 的 Seal（inline shadow）与 Checkpoint 下沉在**同一条原子 Head 记录**中注册快照并清除 shadow（不变量 I16），从协议根部杜绝双日志脑裂。
-5. **统一 `FileFormat` 抽象 + 物理拆分 `brew-vortex` 与 `brew-formats`。**
-   - **语义统一**：在 `brew-common` 的 `FileFormat` / `FileSource` 抽象下，Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 同等作为 File Source 接入读写路径。文件读取是否经过共享 `BufferManager` 块缓存取决于**托管归属**（Cellar 托管文件经共享块缓存，外部裸文件一律绕过），而非按文件格式划分。
-   - **Arrow 边界明确**：Apache Arrow 通用互操作与 Parquet/CSV/JSON 生态集中在 `brew-formats`，绝不反向约束 `brew-vector` 的压缩内存形态，亦不污染 Layer 0 与 `brew-vortex`；`brew-cellar` 写出 `data/<table_id>/deletions/delete_<uuidv7>.arrow` 删除向量文件时采用极简自包含 IPC 编解码（不引入重型 `parquet`/`csv` 生态）。
+5. **统一 `FileFormat` 抽象归属 `brew-formats`，物理拆分 `brew-vortex` 与 `brew-formats`，缓存策略归属 `brew-runtime`。**
+   - **语义统一与零反向命名**：外部文件格式清单（`FileFormat` / `FileSource`）归属 Layer 3 `brew-formats`，不把外部格式列表下沉到 Layer 0 `brew-common`。文件读取是否经过共享 `BufferManager` 块缓存由 `brew-runtime` 的 `OpenPurpose` / `CachePolicy`（`SharedCache` vs `BypassCache`）决定，严禁在 L0 使用指向高层的反向命名（如 `CellarManaged`）。
+   - **统计职责清晰拆分与 Arrow 边界明确**：物理文件统计归 `brew-vortex` / `brew-formats`，含 DV 感知 `exact` 语义的表文件统计归 `brew-cellar`；Apache Arrow 通用互操作与 Parquet/CSV/JSON 生态集中在 `brew-formats`，绝不反向约束 `brew-vector` 的压缩内存形态，亦不污染 Layer 0 与 `brew-vortex`；`brew-cellar` 写出 `data/<table_id>/deletions/delete_<uuidv7>.arrow` 删除向量文件时采用极简自包含 IPC 编解码（不引入重型 `parquet`/`csv` 生态）。
 6. **`brew-tap` / `brew-pgwire` / `brewtap` 协议与客户端隔离。**
    `brew-tap` 与 `brew-pgwire` 均仅依赖 `brew-common` 和 `brew-vector`，相互独立，且服务端通过 `brew-server` 桥接 `brew-engine`。客户端二进制 `brewtap` 与外部 Rust 采集器只需依赖 `brew-tap`（开启 `client` feature），完全零依赖 `brew-engine`、`brew-server` 和 `brew-pgwire`；`brew-server` 仅启用 `brew-tap` 的默认编解码能力。
 
-## 4. `brew-common` 跨层基础契约约定
+## 4. `brew-common` 职责准则、跨层基础契约与类型归属
 
-`brew-common` 位于 Layer 0 最底层，所有上层 crate 通过它共享稳定语义而不互相耦合。编码落地必须遵守以下核心契约形态：
+`brew-common` 位于 Layer 0 最底层，遵守**纯 `std` 零外部依赖**与 **LCA（最小公共祖先）归属原则**：
 
-### 4.1 强类型稳定 ID 与双重编号（`commit` vs `seq`）
+- **不限制模块数量，只限制跨层语义纯度**：后续可持续扩展真正跨层的基础能力与框架（如标识符、逻辑类型、统一错误体系、模块化点分配置框架等）；
+- **LCA 归属原则**：凡所有消费方存在共同上层祖先 Crate 的专用类型，一律归属该 LCA，不得下沉到 `brew-common`；单生产-单消费接口不在 `brew-common` 搭桥；
+- **严禁反向命名**：严禁在 Layer 0 出现指向高层的反向命名或策略枚举（例如 `CellarManaged`、具体外部文件格式清单、Cellar 保留窗 `G`/`T` 或子系统调参阈值）。
 
-所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`i64`/`u128`）混用。稳定标识不携带进程内内存地址，不依赖中心自增发号器。
+### 4.1 强类型稳定 ID、双重编号（`commit` vs `seq`）与局部 ID 归属
 
-- **全局实体与不可变对象采用 `UUIDv7`**：数据库、Schema、表、账号、查询、事务、写批次（`WriteId`）、不确定写尝试（`AttemptId`）以及数据/DV/Blob 文件统一采用 128-bit `UUIDv7`（或写路径前缀唯一键），消除跨节点并发命名冲突。
-- **严格区分 Head 级稠密提交号 `CommitNumber`（`commit`）与表级稀疏序列号 `SequenceNumber`（`seq`）**：
-  - `CommitNumber`（`u64`）由 Head CAS 在每条 Head Log 上严格按 `+1` 稠密递增，唯一命名日志状态、批对象 `wal/<first_commit>`、Checkpoint `checkpoints/<commit>`、不确定写恢复目标与本地缓存释放 pin；
-  - `SequenceNumber`（`i64`）按表独立在缓冲期单调分配（崩溃丢失缓冲会留间隙，因此稀疏），专门用于行可见性、键/位置删除、Compaction/Bake Cutoff 与高水位校验；后台维护（Compaction / Bake / Cold Promotion）绝不抽取新 `seq`。严禁混用或跨域比较两者。
+所有跨模块、跨快照或持久化传递的标识必须定义为强类型封装（单字段 ID 为零开销 `#[repr(transparent)]` Newtype，复合 ID 为专用结构体），严禁跨接口传递裸整数（`u32`/`u64`/`i64`/`u128`）混用。稳定标识不携带进程内内存地址，不依赖中心自增发号器。`brew-common::id` 采用无锁原子状态 + `thread_local!` 熵源生成 RFC 9562 `UUIDv7`（并对外公开轻量生成原语供上层局部 UUIDv7 ID 复用）。
 
-| ID 类型 | 底层表示 | 作用域与不变量 |
-| --- | --- | --- |
-| `DatabaseId` | `u128`（UUIDv7） | 全局唯一稳定库标识，零中心协调；删库重建生成新 UUIDv7，不复用 |
-| `SchemaId` | `u128`（UUIDv7） | 全局唯一稳定 Schema 标识，零中心协调 |
-| `TableId` | `u128`（UUIDv7） | 全局唯一稳定表/视图标识，表目录命名 `<slug>-<uuidv7>`；删除后同名重建生成新 UUIDv7 |
-| `UserId` | `u128`（UUIDv7） | 全局唯一稳定账号标识，关联 SCRAM-SHA-256 凭据、API Token 与授权判断 |
-| `QueryId` | `u128`（UUIDv7） | 贯穿 Server、Session、Runtime、`system` 实时视图与诊断历史的全局查询标识（兼容 OpenTelemetry TraceID） |
-| `TxnId` | `u128`（UUIDv7） | 全局唯一事务身份，用于跨表 2PC 路径 `transactions/<id>/{intent,decision}` 与幂等核实；**严禁比较 `TxnId` 判定可见性** |
-| `WriteId` | `u128`（UUIDv7） | 单次数据文件写批次唯一标识，用于直接以终态键 `data/<table_id>/<write_id>_<n>.vortex` 落盘，重试生成新 `WriteId` |
-| `AttemptId` | `u128`（UUIDv7） | Head CAS 尝试唯一标识（发送前固定），用于 `records/<commit>-<attempt>` 溢出对象命名与不确定写幂等裁决 |
-| `FileId` | `u128`（UUIDv7） | 删除向量（`delete_<uuidv7>.arrow`）、主键 LSM-SST（`index/pk/<file_id>.sst`）与元数据 Blob（`blobs/<uuidv7>`）的唯一上传标识 |
-| `FileSeq` | `u64` | 文件随记录原子提交进入表状态时分配的表内紧凑文件序号，供 4 KiB 对齐主键 LSM-SST 定位值 `(FileSeq, RowIdx, seq)` 与 `TableState` 的 `FileSeq ↔ 相对路径` 映射使用 |
-| `ColumnId` | `u32` | 表内稳定列标识（对齐 Iceberg Field ID），仅在表元数据演进 Schema 时由 `next_column_id` 递增分配；改名与调序保留原 ID，删除后同名重建分配新 ID |
-| `CommitNumber` | `u64` | 单条 Head Log 内稠密单调递增的提交号（`commit`），命名日志状态、批对象、Checkpoint、Floor、不确定写解析与缓存释放 pin |
-| `SequenceNumber` | `i64` | 按表独立分配的稀疏单调序列号（`seq`），表内新记录 `seq` 必须严格高于历史已提交 `seq`，用于行可见性、删除向量与维护 Cutoff；维护任务不抽取新 `seq` |
-| `LeaseGeneration` | `u64` | 写单元/维护单元租约单调代际号，写入 Head（及状态内每单元表）作为唯一安全性 Fencing 依据 |
-| `BlockId` | `(DatabaseId, FileId, u64, u32)` 或等价复合结构 | 联合库标识、文件标识、物理版本代号与文件内块序号构成共享块缓存全局唯一身份（与 [runtime.md](runtime.md) 第 5.1 节一致） |
+- **`brew-common` 保留 10 个跨全栈/协议稳定 ID**：`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`（禁止 `Ord`）、`AttemptId`（经 `BrewError` 透传协议层）以及成对严格隔离的 `CommitNumber`（`u64`）与 `SequenceNumber`（`i64`，强制有效行 `row_seq > 0` 守卫 `is_valid_row_seq()`）。
+- **5 个局部存储/运行时 ID 归属各自 LCA**：`FileId` 与 `BlockId` → `brew-runtime`；`LeaseGeneration` 与 `CommitNumber::format_20_digits()`（经扩展 trait）→ `brew-metastore`；`WriteId` 与 `FileSeq` → `brew-cellar`。
+
+| ID 类型 | 归属 Crate | 底层表示 | 作用域与不变量 |
+| --- | --- | --- | --- |
+| `DatabaseId` | `brew-common` | `u128`（UUIDv7） | 全局唯一稳定库标识，零中心协调；删库重建生成新 UUIDv7，不复用 |
+| `SchemaId` | `brew-common` | `u128`（UUIDv7） | 全局唯一稳定 Schema 标识，零中心协调 |
+| `TableId` | `brew-common` | `u128`（UUIDv7） | 全局唯一稳定表/视图标识，表目录命名 `<slug>-<uuidv7>`；删除后同名重建生成新 UUIDv7 |
+| `UserId` | `brew-common` | `u128`（UUIDv7） | 全局唯一稳定账号标识，关联 SCRAM-SHA-256 凭据、API Token 与授权判断 |
+| `QueryId` | `brew-common` | `u128`（UUIDv7） | 贯穿 Server、Session、Runtime、`system` 实时视图与诊断历史的全局查询标识（兼容 OpenTelemetry TraceID） |
+| `TxnId` | `brew-common` | `u128`（UUIDv7） | 全局唯一事务身份，用于跨表 2PC 路径 `transactions/<id>/{intent,decision}` 与幂等核实；**严禁比较 `TxnId` 判定可见性** |
+| `AttemptId` | `brew-common` | `u128`（UUIDv7） | Head CAS 尝试唯一标识（发送前固定），经 `BrewError` 透传协议层，用于 `records/<commit>-<attempt>` 溢出对象命名与不确定写幂等裁决 |
+| `ColumnId` | `brew-common` | `u32` | 表内稳定列标识（对齐 Iceberg Field ID），仅在表元数据演进 Schema 时由 `next_column_id` 递增分配；改名与调序保留原 ID，删除后同名重建分配新 ID |
+| `CommitNumber` | `brew-common` | `u64` | 单条 Head Log 内稠密单调递增的提交号（`commit`），命名日志状态、批对象、Checkpoint、Floor、不确定写解析与缓存释放 pin（20 位路径格式化扩展归 `brew-metastore`） |
+| `SequenceNumber` | `brew-common` | `i64` | 按表独立分配的稀疏单调序列号（`seq`），有效数据行严格要求 `seq > 0`（`is_valid_row_seq()`），空表高水位为 `0`；用于行可见性、删除向量与维护 Cutoff；维护任务不抽取新 `seq` |
+| `FileId` | `brew-runtime` | `u128`（UUIDv7） | 不可变物理文件/对象标识，供 `BufferManager` 缓存键与 `FileHandle` 物理身份使用 |
+| `BlockId` | `brew-runtime` | `(DatabaseId, FileId, u64, u32)` | 联合库标识、文件标识、物理版本代号与文件内块序号构成共享块缓存全局唯一身份（与 [runtime.md](runtime.md) 第 5.1 节一致） |
+| `LeaseGeneration` | `brew-metastore` | `u64` | 写单元/维护单元租约单调代际号，写入 Head（及状态内每单元表）作为唯一安全性 Fencing 依据 |
+| `WriteId` | `brew-cellar` | `u128`（UUIDv7） | 单次数据文件写批次唯一标识，用于直接以终态键 `data/<table_id>/<write_id>_<n>.vortex` 落盘，重试生成新 `WriteId` |
+| `FileSeq` | `brew-cellar` | `u64` | 文件随记录原子提交进入表状态时分配的表内紧凑文件序号，供 4 KiB 对齐主键 LSM-SST 定位值 `(FileSeq, RowIdx, seq)` 与 `TableState` 的 `FileSeq ↔ 相对路径` 映射使用 |
 
 ### 4.2 统一错误分类（`BrewError` / `ErrorKind`）
 
-`BrewError` 由稳定的语义枚举 `ErrorKind`、诊断消息与结构化元信息构成，供引擎状态机、协议层与差分测试共用：
+`BrewError` 由稳定的语义枚举 `ErrorKind`、诊断消息、可选错误链（`source: Option<Arc<dyn Error + Send + Sync>>`）与结构化元信息构成，供引擎状态机、协议层与差分测试共用：
 
-- **语义分类（`ErrorKind`）**：按稳定故障语义归类，至少覆盖语法错误（`Syntax`）、绑定错误（`Binding`，含名称歧义与对象不存在）、类型与转换错误（`Type`）、约束冲突（`ConstraintViolation`）、写冲突/需按新快照重试（`WriteConflict`、含 `ApplyError::Lost` 与表定义版本冲突）、租约失效/已被接管（`Fenced`）、提交结果未知（`CommitOutcomeUnknown`）、查询超出保留窗口（`QueryExpired`）、被引用数据对象缺失或不可读（`DataFileMissing` / `DataFileUnreadable`）、资源/内存或 I/O 预算超限（`ResourceExhausted`）、认证与权限拒绝（`Authentication` / `PermissionDenied`）、取消与超时（`Cancelled` / `Timeout`，含 Head 确认超时 `G`）、存储损坏或校验失败/Fail-Closed（`Corruption`）、不支持的格式版本或特性/未知 Action（`Unsupported`）以及内部错误（`Internal`）。
-- **确定性协议映射**：`brew-pgwire` 与 `brew-tap` 按 `ErrorKind` 确定性映射为标准 PostgreSQL `SQLSTATE` 与 BrewTap 错误码，不依赖自由文本解析。
+- **语义分类（`ErrorKind`）**：按稳定故障语义归类，覆盖语法错误（`Syntax`）、绑定错误（`Binding`）、类型与转换错误（`Type`）、不支持特性（`Unsupported`）、非法输入（`InvalidInput`）、对象不存在（`NotFound`）、对象已存在（`AlreadyExists`）、约束冲突（`ConstraintViolation`）、写冲突（`WriteConflict`）、租约已被接管（统一命名为 **`Fenced`**，名称 `"FENCED"`，彻底消除 `LeaseFenced` / `"WRITER_FENCED"` 漂移）、提交结果未知（`CommitOutcomeUnknown`）、查询超出保留窗口（`QueryExpired`）、数据对象缺失或不可读（`DataFileMissing` / `DataFileUnreadable`）、底层存储 I/O 错误（`IoError`，保留 `std::io::ErrorKind` 与错误源链）、资源超限（`ResourceExhausted`）、认证与权限拒绝（`Authentication` / `PermissionDenied`）、取消与超时（`Cancelled` / `Timeout`）、存储损坏/Fail-Closed（`Corruption`）以及内部错误（`Internal`）。
+- **确定性协议映射与严格校验**：`ErrorKind` 确定性映射至 5 位 ASCII 字母数字 PostgreSQL `SQLSTATE`（`with_sqlstate` 强制校验格式）与唯一 BrewTap V1 错误码（与 [server.md](server.md) 第 4.3.2 节完全一致）；`Display` 完整输出 `query_id`、`txn_id`、`attempt_id`、`table_ids` 与 `object_key`。
 - **状态机与重试语义**：
-  - 区分 **Engine 接受前错误**（协议分帧、认证/权限前置拒绝，不将显式事务置为 `Failed`）与 **SQL 事务中止错误**（显式事务中触发 `InTransaction -> Failed`）。
-  - 仅可明确按新快照安全重试的冲突类错误标记为可重试；`CommitOutcomeUnknown` 恒不可盲目发起新 attempt（在 Head Log 层须先经 `PreparedAttempt` 从 Head 裁决或由后台收敛），严禁伪报已回滚。
+  - 区分 **Engine 接受前错误**（`ErrorStage::PreEngine`，不将显式事务置为 `Failed`）与 **SQL 事务中止错误**（`ErrorStage::Execution`，显式事务中触发 `InTransaction -> Failed`）。
+  - 仅可明确按新快照安全重试的冲突类错误（`WriteConflict` / `Fenced` / `QueryExpired`）标记为可重试；`CommitOutcomeUnknown` 恒不可盲目发起新 attempt（在 Head Log 层须先经 `PreparedAttempt` 从 Head 裁决或由后台收敛），严禁伪报已回滚。
 
-### 4.3 零拷贝借用契约（`RawBufferPin`）
+### 4.3 模块化点分配置框架（`brew-common::config`）
 
-`RawBufferPin` 是 `brew-vector` 零拷贝借用 `BufferManager` 缓存块的唯一跨层契约：
+`brew-common::config` 在纯 `std` 零外部依赖下提供 DataFusion 风格模块化自注册点分配置框架，不硬编码任何上层子系统业务参数，不新增第 22 个 proc-macro crate（保持 21 成员上限）：
 
-- 仅暴露只读字节切片访问（例如 `fn as_bytes(&self) -> &[u8]`）以及 `Drop` 自动解固定钩子。
-- 约束为 `Send + Sync + 'static`，允许随 `Vector`/`Chunk` 在工作线程间安全移动或按引用计数共享。
-- 不暴露任何 `BufferManager` 内部锁、LRU/S3-FIFO 状态、块句柄或内存池引用；缓存固定上限记账与解固定通知完全封装在 `brew-runtime` 实现侧。
+- **核心 Trait 与声明式宏**：提供 `ConfigField`、`ConfigExtension`（声明 `const PREFIX: &'static str` 与 `validate(&self)`）、基于 `TypeId` 的 `Extensions` TypeMap、`ConfigOptions` 容器与声明式 **`macro_rules! config_namespace!`**，自动生成 `<prefix>.<field>` 点分键读写、完整元数据表（`ConfigEntry`：`key`/`value`/`default`/`mutability`/`ceiling_key`/`sensitive`/`table_overridable`/`description`）、`RESET` / `SHOW` 遍历与敏感字段脱敏输出。
+- **通用叶子值原语**：提供规范化的 `StorageLocation`（结构化解析 `bucket`/`prefix`/`path`，校验空白/空 bucket/控制字符并规范化尾部 `/` 确保 `Eq`/`Hash` 一致）、`ByteSize`（明确 IEC/SI 单位解析语义并支持 `TiB` 展示与 `from_tib`）与 `Ratio`（归一化 `-0.0 -> 0.0`，实现 `Eq`/`Ord`/`Hash`/`Display`/`FromStr`）。
+- **6 级来源优先级、变更边界与原子事务**：`ConfigSource` 严格按 `Default < ConfigFile < Env < DynamicSystem < Cli < Session` 合并（支持 `BREWDB_*` 环境变量点分映射与 `RESET` / `ALTER SYSTEM RESET` 回退语义）；`ConfigMutability` 精确区分 `StartupFrozen`、`DynamicSystem`、`SessionOnly` 与 `DynamicSystemWithSessionOverride`（辅以 `ceiling_key` 上限封顶与 `sensitive` 脱敏标记）；变更执行 **`clone -> batch apply -> 各 Extension::validate() + 顶层 CrossValidator（覆盖 V1–V8 跨字段不变量）-> 原子发布`**，任一步失败零副作用。
+- **4 层运行期快照与表级覆盖原语**：支撑 `Static`（启动冻结）→ `Arc<ConfigOptions>`（动态系统原子替换）→ `SessionConfigOverrides`（稀疏会话覆盖，写时校验作用域与 `ceiling_key`）→ `QueryConfig`（单查询不可变 `Arc<ConfigOptions>`，热路径 O(1) 无锁 `extension::<T>()`）；同时提供 `table_overridable: bool` 与稀疏 `TableConfigOverrides`，供 Cellar `SetConfig` Action 直接复用并拒绝覆盖非表级字段。
 
-### 4.4 其余共享基础契约
+### 4.4 `LogicalType`、纯逻辑 `Schema` 与迁出契约归属总表
 
-除上述三项核心契约外，`brew-common` 同时承载以下跨层基础定义，确保上层无重复定义：
+- **`LogicalType` 与语义规则（保留于 `brew-common::types`）**：唯一权威逻辑类型定义以及统一的递归校验、真实 `is_orderable()` / `is_hashable()` 判定、无损隐式转换（禁止 `Int64`/`Int128`/`UInt64`/`Decimal128 -> Float64` 有损转换、修正 `Int128 -> Decimal128` 39 位边界、收紧 `Date32 -> TIMESTAMPTZ`、校验 `Struct` `nullable`）与包含 `Struct` 分支的 `common_supertype`。
+- **纯逻辑 `Schema` 与执行批分离（路线 B，归属 `brew-common::schema`）**：仅保留轻量逻辑元数据 `Field { name, logical_type, nullable }` 与 `Schema { fields }`，**严禁要求表级 `ColumnId` 或强制全局列名唯一**（完整支持 `SELECT e.id, m.id` 自连接同名列、`SELECT a, a` 重复投影与无 `ColumnId` 表达式派生列）；`brew-vector::Chunk` 热路径不持有 `Schema`（仅持 `columns`/`row_count`/`selection`，按需经 `validate_against(&brew_common::Schema)` 边界校验）；表级唯一 `ColumnId`、表内唯一列名、默认值、主键与约束归属 `brew-catalog` / `brew-cellar` 的 `TableDefinition` / `TableSchema`。
+- **迁出类型 LCA 归属总表**（彻底消除 `brew-common` 职责越界与反向命名）：
 
-- **`LogicalType` 与语义规则**：唯一权威逻辑类型定义以及统一的比较、哈希、隐式转换与 NULL 处理规则。
-- **只读 `ReadView` / `Visibility` 契约**：由 `brew-cellar` 构造并传给 `brew-catalog`、存储读取与扫描路径，携带每张表确认的 `(TableId, CommitNumber)` 状态视图与 `seq` 可见性规则，支持批量可见性判定而不把内部实现泄露进通用执行接口。
-- **统一 `FileFormat` / `FileSource` 元信息与托管策略**：描述文件格式种类、托管归属（Cellar 托管经共享缓存 vs 外部裸文件绕过共享缓存）以及文件级基础统计元数据结构。
-- **配置基元**：目标 `location` URI、启动冻结配置、引擎运行配置与会话配置的基础类型及校验辅助。
+| 迁出类型 / 能力 | 目标归属 Crate | 归属依据与桥接说明 |
+| --- | --- | --- |
+| `BufferPin`（`unsafe trait` / 所有权擦除 Pin）、`validate_vector_chunk_size` | `brew-vector` | 消费方自持 Pin 契约；与 `brew-vector::constants` 保持单一事实来源 |
+| `CachedBlockPin`（仅暴露 `as_bytes(&self) -> &[u8]`）、`OpenPurpose` / `CachePolicy`、`FileId`、`BlockId`、`MemoryWatermarks` | `brew-runtime` | 运行时缓存、I/O 路由与内存水位统一归口，消除 `CellarManaged` 反向命名；由共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 桥接进 `Buffer::Pinned` |
+| `LeaseGeneration`、`CommitNumber::format_20_digits()` | `brew-metastore` | 仅 Head Log 对象路径与租约 Fencing 消费 |
+| `ViewLag`（规范化 `Duration::ZERO == Linearizable`）、`DEFAULT_VIEW_LAG` | `brew-txn` | 事务读鲜度边界 `S`，供 `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` 无环共享 |
+| `TableReadView`、`ReadView`、`Visibility`、`DeleteKind`、`WriteId`、`FileSeq`、表文件精确统计（DV 感知 `exact`） | `brew-cellar` | Cellar `S`/`G`/`T` 保留窗、RAII `CommitPinGuard`、64-bit 位图可见性核与多 DV 裁剪均属 Cellar 协议 |
+| `FileFormat`、`FileSource`、外部物理文件统计（`ExternalFileStats`） | `brew-formats` | 外部格式清单与外部源描述符归属格式层；Vortex 物理统计（`VortexFileStats`）归 `brew-vortex` |
 
 ## 5. 架构依赖护栏与自动化校验（CI 强制规则）
 
@@ -213,7 +222,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 | 编号 | 护栏规则 | 允许范围 | 严禁依赖 | 违背后果与 CI 处理 |
 | --- | --- | --- | --- | --- |
 | 1 | 严格无环（DAG）且禁止下层依赖上层 | 高层级依赖低层级，以及同层内严格按拓扑序依赖上游 Crate | 任意环依赖；任意低层级 Crate 依赖高层级 Crate | 破坏分层演化与增量编译边界；CI 依赖图校验直接失败 |
-| 2 | `brew-vector` 与 `brew-runtime` 互不依赖 | 二者各自仅依赖 `brew-common`，通过 `RawBufferPin` 契约对接 | `brew-vector -> brew-runtime` 或 `brew-runtime -> brew-vector`（含传递依赖） | 协议层与客户端被迫拉入单机 Runtime；CI 依赖图校验直接失败 |
+| 2 | `brew-vector` 与 `brew-runtime` 互不依赖 | 二者各自仅依赖 `brew-common`；`brew-runtime::CachedBlockPin` 仅暴露 `as_bytes()`，由共同下游 `brew-vortex` / `brew-cellar` 桥接至 `brew-vector::BufferPin` | `brew-vector -> brew-runtime` 或 `brew-runtime -> brew-vector`（含传递依赖） | 协议层与客户端被迫拉入单机 Runtime；CI 依赖图校验直接失败 |
 | 3 | `brew-metastore` 保持载荷透明与零上层依赖 | 仅允许依赖 `brew-common`、`brew-runtime` 及条件写对象存储/Protobuf 基础 crate（`prost`、`blake3`、`object_store` 等） | 依赖 `brew-cellar`、`brew-catalog`、SQL 层、或外部元数据数据库（SQLite/RocksDB/LMDB 等） | 破坏通用 Head Log 协议纯净度与零外部 DB 原则；CI 依赖图与 `cargo-deny` 拒绝 |
 | 4 | `brew-cellar` 独立于 SQL 层与重格式生态 | 允许 Layer 0、`brew-metastore`、`brew-txn` 和 `brew-vortex` | 直接或传递依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate | 独立 Cellar 存储测试与未来工具链被迫引入 SQL 服务依赖；CI 拒绝 |
 | 5 | `brew-vortex` 与 Layer 0 全部 Crate 零重生态与零网络依赖 | 仅使用标准库及轻量无侵入基础设施 crate | `brew-common`、`brew-vector`、`brew-runtime`、`brew-pipeline`、`brew-vortex` 依赖 `arrow`、`parquet`、`csv` 或任何网络/协议库 | 污染最底层编译与运行面并引发 feature 扩散；CI 依赖图与 `cargo-deny` 直接失败 |

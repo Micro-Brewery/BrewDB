@@ -12,13 +12,13 @@ Following the 5-layer unidirectional dependency topology defined in [workspace.m
 
 | Crate | Layer | Direct Internal Dependencies | Core Responsibility Boundary | Prohibited Boundary Crossings |
 | --- | --- | --- | --- | --- |
-| `brew-vector` | Layer 0 | `brew-common` | In-process columnar batch format: `Schema`, `Vector`, 11 controlled `Form`s, `Chunk`, `Selection`, three-state `Buffer<T>` ownership and zero-copy `RawBufferPin` borrowing, `Validity`, `StringView`, `Fsst`, canonicalization and slicing primitives | **Must never depend on `brew-runtime`**, any SQL/Catalog/Planner crate, `arrow`/`parquet`, or any networking/protocol crate |
+| `brew-vector` | Layer 0 | `brew-common` | In-process columnar batch format: `Vector`, 11 controlled `Form`s, schema-free hot-path `Chunk` (holding only `columns`/`row_count`/`selection`, validated on demand via `validate_against(&brew_common::Schema)`), `Selection`, three-state `Buffer<T>` ownership and zero-copy `BufferPin` (`unsafe trait` / ownership-erased borrow), `validate_vector_chunk_size`, `Validity`, `StringView`, `Fsst`, canonicalization and slicing primitives | **Must never depend on `brew-runtime`**, any SQL/Catalog/Planner crate, `arrow`/`parquet`, or any networking/protocol crate |
 | `brew-expr` | Layer 3 | `brew-common`, `brew-vector` | Shared logical/physical expression IR (`ExprArena` and staged `ColumnRef`), `ExpressionExecutor` / `ExpressionState`, multi-predicate mask fusion, Tier-1 arithmetic `Fused` kernels, compressed-domain execution, and two-layer `Fallback` slow-path telemetry | Must never depend on `brew-runtime`, `brew-catalog`, `brew-planner`, or `brew-exec`; never schedules worker threads or performs disk I/O |
 | `brew-functions` | Layer 3 | `brew-common`, `brew-vector`, `brew-expr`, `brew-catalog` | `FunctionDescriptor` semantic metadata, deterministic overload definitions, compact in-place aggregate state contracts, and vectorized kernels for all built-in scalar, aggregate, dedicated window, and table functions; registered uniformly into the `system` Catalog at Engine startup | **No separate `FunctionRegistry`**; never rewrites relational plans directly; must never depend on `brew-pipeline`, `brew-exec`, or `brew-runtime` |
 
 This split enforces three core engineering boundaries:
 
-1. **Mutual decoupling between `brew-vector` and `brew-runtime`.** `brew-vector` borrows pinned `BufferManager` cache blocks read-only exclusively through `brew-common::RawBufferPin`, with zero knowledge of thread pools, cache eviction, or I/O scheduling. Consequently, `brew-expr`, `brew-tap`, `brew-pgwire`, and the `brewtap` CLI all reuse `brew-vector` without pulling in `brew-runtime`.
+1. **Mutual decoupling between `brew-vector` and `brew-runtime`.** `brew-vector` owns `BufferPin` (`unsafe trait` / ownership-erased read-only borrow contract) directly, while common downstream `brew-vortex` / `brew-cellar` zero-copy bridge `brew-runtime::CachedBlockPin` into `Buffer::Pinned` with zero knowledge of thread pools, cache eviction, or I/O scheduling. Consequently, `brew-expr`, `brew-tap`, `brew-pgwire`, and the `brewtap` CLI all reuse `brew-vector` without pulling in `brew-runtime`.
 2. **Pure in-memory evaluation loop in `brew-expr`.** The expression evaluator consumes only `brew-vector::Chunk` / `Vector` and pre-bound function handles without touching Catalog, storage, or Runtime schedulers, enabling isolated unit tests and microbenchmarks across all fused and compressed kernels.
 3. **Uniform registration of `brew-functions` into the `system` Catalog without a second registry.** All built-in functions are registered once at Engine startup via `brew_functions::register_builtins` into the reserved `system` database Catalog. Table functions inside `brew-functions` expose a `brew-pipeline`-agnostic batch producer contract that `brew-exec`'s `PhysicalTableScan` (or `brew-formats` external file table functions) adapts into a `brew-pipeline::Source` for Morsel scheduling.
 
@@ -29,7 +29,7 @@ The diagram below traces columnar batches from storage scans into `brew-vector`,
 ```text
 +------------------------------------------------------------------------------+
 | Scan Boundary: Vortex (brew-vortex) / Cellar (brew-cellar) / Parquet & CSV   |
-|  - Cellar-managed blocks: zero-copy borrow via BufferManager RawBufferPin    |
+|  - Cellar-managed blocks: CachedBlockPin bridged to BufferPin by vortex/cellar |
 |  - Private buffers / external raw files: direct decode into Owned / Shared   |
 +--------------------------------------+---------------------------------------+
                                        | emits Chunk (default VECTOR_SIZE = 8192)
@@ -37,7 +37,7 @@ The diagram below traces columnar batches from storage scans into `brew-vector`,
 +------------------------------------------------------------------------------+
 | brew-vector (Layer 0 · in-process columnar format; depends on brew-common)   |
 |                                                                              |
-|  Chunk { schema, row_count, columns: Vec<Vector>, selection: Option<Selection>}
+|  Chunk { row_count, columns: Vec<Vector>, selection: Option<Selection> }     |
 |    +-- Buffer<T> 3-state: Owned(Vec<T>) | Shared{Arc<Vec<T>>,from,len} | Pin |
 |    +-- Validity  3-state: AllValid | AllInvalid | Mask(Bitmap) + Live<'l>    |
 |    +-- 11 controlled #[non_exhaustive] Forms:                                |
@@ -76,7 +76,7 @@ The diagram below traces columnar batches from storage scans into `brew-vector`,
 2. **Empirical sweet spot balancing dispatch overhead and L2 cache residency:** Derived from measurements on original `main` across ClickBench and TPC-H—compared to `2048` rows, per-batch operator dispatch, expression step scheduling, cancellation checks, and state lookups drop by 4×, while fixed-width columns (`8192 × 8B = 64 KiB`), `Validity` bitmaps (`1 KiB`), and 16-byte `StringView` arrays (`8192 × 16B = 128 KiB`) still fit comfortably inside per-core L2 cache (typically 256 KiB–1 MiB) without spilling out of L2;
 3. **Clean Morsel divisibility:** Default `scan_morsel_rows = 65536` divides cleanly into `8` standard `8192`-row Chunks; individual Chunks in flight may carry `0..=vector_chunk_size` rows (e.g., file tail batches or post-compaction chunks).
 
-## 2. `Buffer<T>` Ownership, `RawBufferPin`, and Exact Accounting (`brew-vector`)
+## 2. `Buffer<T>` Ownership, `BufferPin`, and Exact Accounting (`brew-vector`)
 
 ### 2.1 Why `'static` Handles Instead of Rust Lifetimes `'a`
 
@@ -86,7 +86,7 @@ In a Morsel-driven multithreaded columnar engine, attaching a borrow lifetime `'
 - When a `PipelineTask` suspends on slow I/O or output backpressure, it must retain its in-progress input `Chunk` inside `LocalState` and resume on another worker thread; Rust's borrow checker cannot express cross-suspension slices into pinned cache blocks without unsafe self-referential structs;
 - Protocol encoders (`brew-tap`) and external batch streams must send `Chunk`s across bounded async channels.
 
-Consequently, `brew-vector` enforces a unified **`'static + Send + Sync` handle contract**: `Buffer<T>`, `Vector`, `Chunk`, `Selection`, and `RawBufferPin` are all `Send + Sync + 'static`, eliminating lifetime contagion and self-referential `unsafe`.
+Consequently, `brew-vector` enforces a unified **`'static + Send + Sync` handle contract**: `Buffer<T>`, `Vector`, `Chunk`, `Selection`, and `BufferPin` are all `Send + Sync + 'static`, eliminating lifetime contagion and self-referential `unsafe`.
 
 ### 2.2 Three-State Storage `Store<T>` and Ownership Transitions
 
@@ -94,7 +94,8 @@ Consequently, `brew-vector` enforces a unified **`'static + Send + Sync` handle 
 
 ```rust
 use std::sync::Arc;
-use brew_common::{BrewError, RawBufferPin};
+use brew_common::BrewError;
+use crate::BufferPin; // `unsafe trait BufferPin` (StableDeref soundness) or ownership-erased pin
 
 /// In-process columnar backing buffer; strictly Send + Sync + 'static with no lifetime contagion.
 #[derive(Clone)]
@@ -112,9 +113,9 @@ enum Store<T: Pod> {
         from: usize,
         len: usize,
     },
-    /// 3. Zero-copy read-only borrow of a BufferManager block: bounds- and alignment-verified.
+    /// 3. Zero-copy read-only borrow of a cache block: stability-, bounds-, and alignment-verified.
     Pinned {
-        pin: Arc<dyn RawBufferPin>,
+        pin: Arc<dyn BufferPin>,
         byte_offset: usize,
         len: usize,
     },
@@ -123,10 +124,10 @@ enum Store<T: Pod> {
 impl<T: Pod> Buffer<T> {
     pub fn from_vec(vec: Vec<T>) -> Self;
 
-    /// Constructs a zero-copy read-only buffer over a BufferManager RawBufferPin;
+    /// Constructs a zero-copy read-only buffer over a BufferPin;
     /// strictly validates byte_offset + len * size_of::<T>() bounds and align_of::<T>(), failing on mismatch.
     pub fn from_pin(
-        pin: Arc<dyn RawBufferPin>,
+        pin: Arc<dyn BufferPin>,
         byte_offset: usize,
         len: usize,
     ) -> Result<Self, BrewError>;
@@ -144,14 +145,14 @@ impl<T: Pod> Buffer<T> {
     /// Copy-on-write mutable access:
     /// - Owned: returns &mut Vec<T> in place;
     /// - Shared: reclaims the Vec<T> in place with zero copy if Arc is unique; otherwise COW copies to Owned;
-    /// - Pinned: must copy into a managed Owned buffer and release the RawBufferPin immediately.
+    /// - Pinned: must copy into a managed Owned buffer and release the BufferPin immediately.
     pub fn to_mut(&mut self) -> &mut Vec<T>;
 
     /// Returns true if holding a shared cache block pin; must detach before Hash Table / Sort / CTE / Spill.
     #[inline]
     pub fn is_pinned(&self) -> bool;
 
-    /// Detaches from a Pinned cache block by copying into a managed Owned buffer and dropping RawBufferPin.
+    /// Detaches from a Pinned cache block by copying into a managed Owned buffer and dropping BufferPin.
     pub fn detach_pin(&mut self);
 }
 ```
@@ -802,7 +803,7 @@ The 7 executable unit, differential equivalence, and microbenchmark acceptance t
 | # | Acceptance Item | Test Setup & Verification Method | Pass Criteria |
 | --- | --- | --- | --- |
 | 1 | **Full 11-`Form` × `Selection` × `Validity` matrix differential equivalence against forced `Flat`** | Generate random and edge-case batches covering all 11 `Form`s (`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`) × 4 `Selection` states (`None`, full, sparse `< 1/64`, empty `kept = 0`) × 3 `Validity` states (`AllValid`, `AllInvalid`, `Mask` with boundary bit positions `0/63/64/len-1`); compare outputs of comparison, arithmetic, logic, string, aggregate, and slice kernels row-by-row against a forced `canonicalize_to_flat()` reference path | Output values, NULL positions, row counts, and error `ErrorKind`s match the forced-`Flat` reference path **100% row-for-row** across every cell; additionally verify `Gathered` (`fold_over_source = false`) evaluates only referenced rows on large sources without folding the entire source table |
-| 2 | **`Buffer::Pinned` zero-copy borrow, `to_mut()` detachment, and single-charge accounting** | Construct `Buffer::Pinned` and `StringView` over a mock `RawBufferPin` tracking atomic `pin_count` with controlled offsets/alignments; test unaligned offset rejection, repeated zero-copy `slice()` without inflating charges, `to_mut()` and `detach_pin()` copying into `Owned` and releasing `pin_count`; also verify `Owned::into_page()` zero-copy freeze to `Shared` and unique-`Arc` in-place reclaim in `to_mut()` | Unaligned `from_pin` deterministically returns an error with zero UB; `to_mut()`/`detach_pin()` immediately drops original `RawBufferPin` count to zero; multi-reference `Shared` pages bill exactly once and return to zero drift on release |
+| 2 | **`Buffer::Pinned` zero-copy borrow, `to_mut()` detachment, and single-charge accounting** | Construct `Buffer::Pinned` and `StringView` over a mock `BufferPin` tracking atomic `pin_count` with controlled offsets/alignments; test unaligned offset rejection, repeated zero-copy `slice()` without inflating charges, `to_mut()` and `detach_pin()` copying into `Owned` and releasing `pin_count`; also verify `Owned::into_page()` zero-copy freeze to `Shared` and unique-`Arc` in-place reclaim in `to_mut()` | Unaligned `from_pin` deterministically returns an error with zero UB; `to_mut()`/`detach_pin()` immediately drops original `BufferPin` count to zero; multi-reference `Shared` pages bill exactly once and return to zero drift on release |
 | 3 | **Lazy `Selection` zero-allocation expansion & `Validity` collapsing** | Run multi-predicate `WHERE p1 AND p2` chains over `VECTOR_SIZE = 8192`-row Chunks feeding `COUNT(*)` and column-less aggregates, inspecting `Selection.indices: OnceLock<Vec<u32>>`; run `Validity::normalize(len)` on all-1 and all-0 bitmaps; compare empty selection (`kept = 0`) against `None` | `COUNT(*)` and mask-only pipelines strictly satisfy **`indices.get().is_none()` (zero index-vector allocation)**; `normalize(len)` deterministically collapses to `AllValid`/`AllInvalid`; zero confusion between `None` and empty `Selection`, and `Live<'l>` matches across all three states |
 | 4 | **`StringView` `inline_key` / `prefix` boundaries including embedded `\0` and non-UTF-8 `BLOB`** | Exhaustively test lengths `0, 1, 3, 4, 5, 11, 12, 13, 16, 4096`, specifically injecting embedded-`\0` strings (`""`, `"\0"`, `"a"`, `"a\0"`, `"a\0\0"`, `"a\0b"`, `"a\0\x01"`) and arbitrary high-byte non-UTF-8 `BLOB`s (`0x80..=0xFF`); cross-check `inline_key()` and `known_order()` against standard `&[u8]` `Ord`/`Eq`; verify single-arena `u64` offset representation handles logical offsets `> 4 GiB` | `inline_key()` and `known_order()` agree **100%** with standard byte-slice comparison across all lengths, embedded `\0` inputs, and binary `BLOB`s; mismatched-prefix comparisons on `> 12B` strings verify zero arena dereferences |
 | 5 | **`Fused` interval-arithmetic overflow fallback & 100% error/NULL equivalence** | Run TPC-H-style chains `l_extendedprice * (1 - l_discount) * (1 + l_tax)` and signed integer / `DECIMAL` boundary datasets: (1) safe-range chunks execute the `BLOCK = 256` fused path (asserting zero intermediate `Vector` slot allocations); (2) inject overflow boundaries, `NULL` rows, and unsupported `Form`s to trigger fallback; (3) diff row-by-row against `fused_arithmetic_enabled = false` | Safe chunks consistently hit `Fused` with zero intermediate `Vector` allocations; boundary overflow chunks seamlessly fall back, matching non-fused execution **100%** in `ErrorKind::Type`, overflow detection, and NULL propagation |

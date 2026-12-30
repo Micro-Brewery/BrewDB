@@ -5,6 +5,7 @@
 //! and `docs/zh/design/workspace.md` §4.2).
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::id::{AttemptId, QueryId, TableId, TxnId};
 
@@ -38,7 +39,7 @@ pub enum ErrorKind {
     Unsupported,
     /// Invalid API argument, configuration value, or parameter (`22023` / `1005`).
     InvalidInput,
-    /// Target object, catalog entry, or resource does not exist (`42P01` / `1006`).
+    /// Target object, config key, or resource does not exist (`42704` / `1006`).
     NotFound,
     /// Target object or catalog entry already exists (`42P07` / `1007`).
     AlreadyExists,
@@ -47,7 +48,7 @@ pub enum ErrorKind {
     /// Serializable write conflict (I12), `ApplyError::Lost`, or table version conflict (`40001` / `2002`, retryable).
     WriteConflict,
     /// Write-unit or maintenance-unit lease generation was fenced by a newer holder (`40001` / `2003`, retryable).
-    LeaseFenced,
+    Fenced,
     /// Uncertain commit outcome (unresolved Head CAS or missing 2PC intent).
     /// **Never blindly retryable** (`retryable == false`); caller must verify state before retrying (`40000` / `2004`).
     CommitOutcomeUnknown,
@@ -87,7 +88,7 @@ impl ErrorKind {
         Self::AlreadyExists,
         Self::ConstraintViolation,
         Self::WriteConflict,
-        Self::LeaseFenced,
+        Self::Fenced,
         Self::CommitOutcomeUnknown,
         Self::QueryExpired,
         Self::DataFileMissing,
@@ -110,11 +111,11 @@ impl ErrorKind {
             Self::Type => "42804",
             Self::Unsupported => "0A000",
             Self::InvalidInput => "22023",
-            Self::NotFound => "42P01",
+            Self::NotFound => "42704",
             Self::AlreadyExists => "42P07",
             Self::ConstraintViolation => "23505",
             Self::WriteConflict => "40001",
-            Self::LeaseFenced => "40001",
+            Self::Fenced => "40001",
             Self::CommitOutcomeUnknown => "40000",
             Self::QueryExpired => "40001",
             Self::DataFileMissing => "58P01",
@@ -130,7 +131,7 @@ impl ErrorKind {
         }
     }
 
-    /// Deterministic unique BrewTap V1 numeric error code.
+    /// Deterministic unique BrewTap V1 numeric error code (aligned with `server.md` §4.3.2).
     pub const fn brewtap_code(self) -> u32 {
         match self {
             Self::Syntax => 1001,
@@ -142,7 +143,7 @@ impl ErrorKind {
             Self::AlreadyExists => 1007,
             Self::ConstraintViolation => 2001,
             Self::WriteConflict => 2002,
-            Self::LeaseFenced => 2003,
+            Self::Fenced => 2003,
             Self::CommitOutcomeUnknown => 2004,
             Self::QueryExpired => 3001,
             Self::DataFileMissing => 3002,
@@ -158,7 +159,7 @@ impl ErrorKind {
         }
     }
 
-    /// Stable machine-readable uppercase name matching BrewTap protocol tables.
+    /// Stable machine-readable uppercase name matching BrewTap protocol tables (`server.md` §4.3.2).
     pub const fn name(self) -> &'static str {
         match self {
             Self::Syntax => "SYNTAX_ERROR",
@@ -170,7 +171,7 @@ impl ErrorKind {
             Self::AlreadyExists => "ALREADY_EXISTS",
             Self::ConstraintViolation => "CONSTRAINT_VIOLATION",
             Self::WriteConflict => "WRITE_CONFLICT",
-            Self::LeaseFenced => "WRITER_FENCED",
+            Self::Fenced => "FENCED",
             Self::CommitOutcomeUnknown => "COMMIT_OUTCOME_UNKNOWN",
             Self::QueryExpired => "QUERY_EXPIRED",
             Self::DataFileMissing => "DATA_FILE_MISSING",
@@ -193,7 +194,7 @@ impl ErrorKind {
     pub const fn is_retryable(self) -> bool {
         matches!(
             self,
-            Self::WriteConflict | Self::LeaseFenced | Self::QueryExpired
+            Self::WriteConflict | Self::Fenced | Self::QueryExpired
         )
     }
 }
@@ -202,6 +203,23 @@ impl fmt::Display for ErrorKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// Validates that `sqlstate` is strictly a 5-character ASCII alphanumeric PostgreSQL SQLSTATE.
+#[inline]
+pub const fn is_valid_sqlstate(sqlstate: &str) -> bool {
+    let bytes = sqlstate.as_bytes();
+    if bytes.len() != 5 {
+        return false;
+    }
+    let mut i = 0;
+    while i < 5 {
+        if !bytes[i].is_ascii_alphanumeric() {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Structured diagnostic metadata attached to a [`BrewError`].
@@ -222,11 +240,13 @@ struct BrewErrorInner {
     stage: ErrorStage,
     sqlstate_override: Option<&'static str>,
     metadata: ErrorMetadata,
+    io_error_kind: Option<std::io::ErrorKind>,
+    source: Option<Arc<dyn std::error::Error + Send + Sync>>,
 }
 
 /// Unified BrewDB error type.
 ///
-/// Heap-boxes its inner details so `Result<T, BrewError>` keeps a small stack footprint.
+/// Heap-boxes its inner details so `Result<T, BrewError>` keeps a single-pointer stack footprint.
 #[derive(Debug, Clone)]
 pub struct BrewError(Box<BrewErrorInner>);
 
@@ -243,6 +263,8 @@ impl BrewError {
             stage,
             sqlstate_override: None,
             metadata: ErrorMetadata::default(),
+            io_error_kind: None,
+            source: None,
         }))
     }
 
@@ -282,8 +304,8 @@ impl BrewError {
         Self::new(ErrorKind::WriteConflict, msg)
     }
 
-    pub fn lease_fenced(msg: impl Into<String>) -> Self {
-        Self::new(ErrorKind::LeaseFenced, msg)
+    pub fn fenced(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Fenced, msg)
     }
 
     pub fn commit_outcome_unknown(
@@ -320,7 +342,9 @@ impl BrewError {
 
     /// Convenience constructor for memory-budget exhaustion (`SQLSTATE 53200`).
     pub fn memory_limit_exceeded(msg: impl Into<String>) -> Self {
-        Self::new(ErrorKind::ResourceExhausted, msg).with_sqlstate("53200")
+        let mut err = Self::new(ErrorKind::ResourceExhausted, msg);
+        err.0.sqlstate_override = Some("53200");
+        err
     }
 
     pub fn cancelled(msg: impl Into<String>) -> Self {
@@ -362,6 +386,18 @@ impl BrewError {
         self.0.stage
     }
 
+    /// Returns the preserved [`std::io::ErrorKind`] if this error originated from an I/O error.
+    #[inline]
+    pub fn io_error_kind(&self) -> Option<std::io::ErrorKind> {
+        self.0.io_error_kind
+    }
+
+    /// Returns the underlying cause error if attached.
+    #[inline]
+    pub fn source_arc(&self) -> Option<&Arc<dyn std::error::Error + Send + Sync>> {
+        self.0.source.as_ref()
+    }
+
     /// Returns `true` if encountering this error inside an explicit SQL transaction
     /// must transition the session transaction state to `Failed`.
     #[inline]
@@ -399,6 +435,12 @@ impl BrewError {
         self
     }
 
+    /// Attaches an underlying source error preserved through [`std::error::Error::source`].
+    pub fn with_source(mut self, source: impl std::error::Error + Send + Sync + 'static) -> Self {
+        self.0.source = Some(Arc::new(source));
+        self
+    }
+
     /// Overrides the error lifecycle stage (e.g. `PreEngine` for wire/admission rejections).
     pub fn with_stage(mut self, stage: ErrorStage) -> Self {
         self.0.stage = stage;
@@ -407,9 +449,17 @@ impl BrewError {
 
     /// Overrides the default `SQLSTATE` with a more specific standard PostgreSQL code
     /// (e.g. `42703` undefined column or `23502` not-null violation).
-    pub fn with_sqlstate(mut self, sqlstate: &'static str) -> Self {
+    ///
+    /// Strictly validates that `sqlstate` is 5 ASCII alphanumeric characters; rejects
+    /// malformed codes with [`ErrorKind::InvalidInput`].
+    pub fn with_sqlstate(mut self, sqlstate: &'static str) -> Result<Self, Self> {
+        if !is_valid_sqlstate(sqlstate) {
+            return Err(Self::invalid_input(format!(
+                "invalid SQLSTATE `{sqlstate}`: must be exactly 5 ASCII alphanumeric characters"
+            )));
+        }
         self.0.sqlstate_override = Some(sqlstate);
-        self
+        Ok(self)
     }
 
     pub fn with_txn_id(mut self, txn_id: TxnId) -> Self {
@@ -450,11 +500,24 @@ impl fmt::Display for BrewError {
         for ctx in &self.0.metadata.context {
             write!(f, "; context: {ctx}")?;
         }
+        if let Some(query_id) = self.0.metadata.query_id {
+            write!(f, " (query_id={query_id})")?;
+        }
         if let Some(txn_id) = self.0.metadata.txn_id {
             write!(f, " (txn_id={txn_id})")?;
         }
         if let Some(attempt_id) = self.0.metadata.attempt_id {
             write!(f, " (attempt_id={attempt_id})")?;
+        }
+        if !self.0.metadata.table_ids.is_empty() {
+            write!(f, " (tables=")?;
+            for (i, table_id) in self.0.metadata.table_ids.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                write!(f, "{table_id}")?;
+            }
+            write!(f, ")")?;
         }
         if let Some(key) = &self.0.metadata.object_key {
             write!(f, " (object={key})")?;
@@ -463,10 +526,30 @@ impl fmt::Display for BrewError {
     }
 }
 
-impl std::error::Error for BrewError {}
+impl std::error::Error for BrewError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0
+            .source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<std::io::Error> for BrewError {
     fn from(err: std::io::Error) -> Self {
-        Self::io_error(err.to_string())
+        let io_kind = err.kind();
+        let kind = match io_kind {
+            std::io::ErrorKind::TimedOut => ErrorKind::Timeout,
+            std::io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+            std::io::ErrorKind::Interrupted => ErrorKind::Cancelled,
+            std::io::ErrorKind::OutOfMemory => ErrorKind::ResourceExhausted,
+            std::io::ErrorKind::InvalidData => ErrorKind::Corruption,
+            std::io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+            _ => ErrorKind::IoError,
+        };
+        let mut brew_err = Self::new(kind, err.to_string());
+        brew_err.0.io_error_kind = Some(io_kind);
+        brew_err.0.source = Some(Arc::new(err));
+        brew_err
     }
 }

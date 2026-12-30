@@ -1,44 +1,39 @@
-//! Shared cross-layer contracts for BrewDB (Layer 0).
+//! Shared cross-layer contracts and modular configuration framework for BrewDB (Layer 0).
 //!
-//! `brew-common` sits at the bottom of the 5-layer workspace DAG with zero
-//! external dependencies. It freezes the shared semantic vocabulary used across
-//! storage, execution, catalog, planner, and wire protocols:
+//! `brew-common` sits at the bottom of the 5-layer workspace DAG with **zero
+//! external dependencies** (pure `std`). It follows the LCA (Lowest Common
+//! Ancestor) ownership principle: genuinely cross-layer primitives and frameworks
+//! live here, while specialized types whose consumers share a higher-layer
+//! ancestor live in that LCA crate.
 //!
-//! - [`id`]: 15 strongly-typed stable IDs (UUIDv7 entity IDs, dual numbering
-//!   `CommitNumber` vs `SequenceNumber`, `LeaseGeneration`, `FileSeq`,
-//!   `ColumnId`, and composite `BlockId`).
-//! - [`types`]: Canonical [`LogicalType`] definitions and implicit coercion rules.
-//! - [`error`]: Unified [`BrewError`] / [`ErrorKind`] with deterministic
-//!   PostgreSQL `SQLSTATE` and BrewTap V1 error-code mappings.
-//! - [`buffer_pin`]: Zero-copy read-only cache pin trait [`RawBufferPin`]
-//!   decoupling `brew-vector` from `brew-runtime`.
-//! - [`read_view`]: Per-table [`TableReadView`], [`ReadView`], [`ViewLag`],
-//!   and [`Visibility`] primitives aligned with Cellar `S`/`G`/`T` semantics.
-//! - [`mod@format`]: Unified [`FileFormat`], [`StorageOwnership`], [`FileSource`],
-//!   and [`FileBasicStats`] metadata.
-//! - [`config`]: Configuration primitives ([`StorageLocation`], [`ByteSize`],
-//!   [`Ratio`], [`MemoryWatermarks`], [`ConfigScope`]).
+//! - [`id`]: 10 cross-layer strongly-typed stable IDs (lock-free UUIDv7 entity IDs,
+//!   `ColumnId`, and strictly isolated dual numbering `CommitNumber` vs `SequenceNumber`).
+//! - [`types`]: Canonical [`LogicalType`] definitions and lossless implicit coercion rules.
+//! - [`schema`]: Pure logical [`Field`] and [`Schema`] metadata (no mandatory `ColumnId`,
+//!   permits duplicate/derived column names; separated from hot-path `brew-vector::Chunk`).
+//! - [`error`]: Unified [`BrewError`] / [`ErrorKind`] (unified `Fenced`) with deterministic
+//!   PostgreSQL `SQLSTATE` / BrewTap V1 error-code mappings and preserved `source()` chains.
+//! - [`config`]: Modular dotted configuration framework (`config_namespace!`,
+//!   [`ConfigField`], [`ConfigExtension`], [`Extensions`], [`ConfigOptions`],
+//!   6-level [`ConfigSource`] precedence, atomic validation, 4-layer runtime snapshots,
+//!   [`TableConfigOverrides`], and canonical [`StorageLocation`], [`ByteSize`], [`Ratio`]).
 
-pub mod buffer_pin;
 pub mod config;
 pub mod error;
-pub mod format;
 pub mod id;
-pub mod read_view;
+pub mod schema;
 pub mod types;
 
-pub use buffer_pin::{AlignedBytesPin, ArcBytesPin, RawBufferPin};
 pub use config::{
-    ByteSize, ConfigScope, MemoryWatermarks, Ratio, StorageLocation, validate_vector_chunk_size,
+    ByteSize, ConfigEntry, ConfigExtension, ConfigExtensionDyn, ConfigField, ConfigMutability,
+    ConfigOptions, ConfigSource, ConfigStore, CrossValidatorFn, ENV_VAR_PREFIX, Extensions,
+    QueryConfig, Ratio, SessionConfigOverrides, StorageLocation, TableConfigOverrides,
+    dotted_key_to_env_var, env_var_to_dotted_key,
 };
-pub use error::{BrewError, BrewResult, ErrorKind, ErrorMetadata, ErrorStage};
-pub use format::{FileBasicStats, FileFormat, FileSource, StorageOwnership};
+pub use error::{BrewError, BrewResult, ErrorKind, ErrorMetadata, ErrorStage, is_valid_sqlstate};
 pub use id::{
-    AttemptId, BlockId, ColumnId, CommitNumber, DatabaseId, FileId, FileSeq, LeaseGeneration,
-    QueryId, SchemaId, SequenceNumber, TableId, TxnId, UserId, WriteId,
+    AttemptId, ColumnId, CommitNumber, DatabaseId, QueryId, SchemaId, SequenceNumber, TableId,
+    TxnId, UserId,
 };
-pub use read_view::{
-    DEFAULT_HEAD_CONFIRM_TIMEOUT, DEFAULT_RETENTION_WINDOW, DEFAULT_VIEW_LAG, DeleteKind, ReadView,
-    TableReadView, ViewLag, Visibility,
-};
+pub use schema::{Field, Schema};
 pub use types::{LogicalType, MAX_DECIMAL128_PRECISION, StructField, TimeUnit};

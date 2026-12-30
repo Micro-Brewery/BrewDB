@@ -12,13 +12,13 @@
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
-| `brew-vector` | Layer 0 | `brew-common` | 进程内列式批格式：`Schema`、`Vector`、11 种受控 `Form`、`Chunk`、`Selection`、`Buffer<T>` 三态所有权与 `RawBufferPin` 零拷贝借用、`Validity`、`StringView`、`Fsst`、规范化与切片原语 | **绝不依赖 `brew-runtime`**、任何 SQL/Catalog/Planner Crate、`arrow`/`parquet` 或网络协议库 |
+| `brew-vector` | Layer 0 | `brew-common` | 进程内列式批格式：`Vector`、11 种受控 `Form`、无 Schema 热路径 `Chunk`（仅持 `columns`/`row_count`/`selection`，按需 `validate_against(&brew_common::Schema)`）、`Selection`、`Buffer<T>` 三态所有权与 `BufferPin`（`unsafe trait` / 所有权擦除零拷贝借用）、`validate_vector_chunk_size`、`Validity`、`StringView`、`Fsst`、规范化与切片原语 | **绝不依赖 `brew-runtime`**、任何 SQL/Catalog/Planner Crate、`arrow`/`parquet` 或网络协议库 |
 | `brew-expr` | Layer 3 | `brew-common`, `brew-vector` | 逻辑与物理共用的表达式 IR（`ExprArena` 与分阶段 `ColumnRef`）、`ExpressionExecutor` / `ExpressionState`、多条件掩码融合、Tier-1 算术 `Fused` 融合内核、压缩态穿透求值与双层 `Fallback` 慢路径观测 | 严禁依赖 `brew-runtime`、`brew-catalog`、`brew-planner` 或 `brew-exec`；不直接调度线程池或执行磁盘 I/O |
 | `brew-functions` | Layer 3 | `brew-common`, `brew-vector`, `brew-expr`, `brew-catalog` | 全部内置标量、聚合、专用窗口与表函数的 `FunctionDescriptor` 语义描述符、确定性重载元数据、In-Place 紧凑布局聚合态契约与向量化内核；Engine 启动时统一注册进 `system` Catalog | **不另设 `FunctionRegistry`**；不直接改写关系计划；严禁依赖 `brew-pipeline`、`brew-exec` 或 `brew-runtime` |
 
 上述拆分守住三条核心工程边界：
 
-1. **`brew-vector` 与 `brew-runtime` 彻底双向解耦。** `brew-vector` 仅通过 `brew-common::RawBufferPin` 只读借用 `BufferManager` 固定缓存块，无需感知线程池、缓存淘汰或 I/O 调度，因此 `brew-expr`、`brew-tap`、`brew-pgwire` 与 `brewtap` CLI 均可零成本复用 `brew-vector`。
+1. **`brew-vector` 与 `brew-runtime` 保持双向零依赖。** `brew-vector` 自身持有 `BufferPin`（`unsafe trait` / 所有权擦除只读借用契约），由共同下游 `brew-vortex` / `brew-cellar` 将 `brew-runtime::CachedBlockPin` 零拷贝桥接进 `Buffer::Pinned`，无需感知线程池、缓存淘汰或 I/O 调度，因此 `brew-expr`、`brew-tap`、`brew-pgwire` 与 `brewtap` CLI 均可零成本复用 `brew-vector`。
 2. **`brew-expr` 保持纯内存计算闭环。** 表达式执行器仅消费 `brew-vector::Chunk` / `Vector` 与预绑定函数句柄，不触碰 Catalog、存储或 Runtime 调度器，可在独立单测与微基准中直接压测全部融合内核与压缩态路径。
 3. **`brew-functions` 统一注册进 `system` Catalog，不维护第二份注册表。** 所有内置函数在 Engine 启动时由 `brew_functions::register_builtins` 一次性注册到保留 `system` 库的 Catalog；表函数在 `brew-functions` 内仅产出与 `brew-pipeline` 无关的批次生产者契约，再由 `brew-exec` 的 `PhysicalTableScan`（或 `brew-formats` 外部文件表函数）适配为 `brew-pipeline::Source` 接入 Morsel 调度。
 
@@ -29,7 +29,7 @@
 ```text
 +------------------------------------------------------------------------------+
 | 扫描边界：Vortex (brew-vortex) / Cellar (brew-cellar) / Parquet & CSV        |
-|  - Cellar 托管块：经 BufferManager 零拷贝借用 RawBufferPin                   |
+|  - Cellar 托管块：由 brew-vortex/brew-cellar 将 CachedBlockPin 桥接为 BufferPin |
 |  - 私有缓冲 / 外部裸文件：经受控内存 Owned / Shared 缓冲直接解码             |
 +--------------------------------------+---------------------------------------+
                                        | 产出 Chunk（默认 VECTOR_SIZE = 8192 行）
@@ -37,7 +37,7 @@
 +------------------------------------------------------------------------------+
 | brew-vector (Layer 0 · 进程内列式批格式，仅依赖 brew-common)                  |
 |                                                                              |
-|  Chunk { schema, row_count, columns: Vec<Vector>, selection: Option<Selection>}
+|  Chunk { row_count, columns: Vec<Vector>, selection: Option<Selection> }     |
 |    +-- Buffer<T> 三态：Owned(Vec<T>) | Shared{Arc<Vec<T>>,from,len} | Pinned |
 |    +-- Validity  三态：AllValid | AllInvalid | Mask(Bitmap) + Live<'l> Copy  |
 |    +-- 11 种受控 #[non_exhaustive] Form：                                     |
@@ -76,7 +76,7 @@
 2. **实测甜点平衡批开销与 L2 Cache**：源自原 `main` 分支在 ClickBench 与 TPC-H 上的实测甜点——相比 `2048` 行，批级算子调度、表达式步骤分派、取消检查与状态表查找开销摊薄至 1/4；同时单列定宽向量（`8192 × 8B = 64 KiB`）、`Validity` 位图（`1 KiB`）与 16B `StringView` 视图数组（`8192 × 16B = 128 KiB`）仍稳稳驻留在单核 L2 Cache（典型 256 KiB–1 MiB）内，避免长串与多列工作集溢出 L2；
 3. **与 Morsel 整除契合**：默认 `scan_morsel_rows = 65536` 行恰好切分为 `8` 个标准 `8192` 行 Chunk；实际流转的单个 `Chunk` 允许携带 `0..=vector_chunk_size` 行（例如文件尾块或紧缩后批次）。
 
-## 2. `Buffer<T>` 所有权、`RawBufferPin` 与精确记账（`brew-vector`）
+## 2. `Buffer<T>` 所有权、`BufferPin` 与精确记账（`brew-vector`）
 
 ### 2.1 为什么用 `'static` 句柄而非 Rust 生命周期 `'a`
 
@@ -86,7 +86,7 @@
 - `PipelineTask` 在遭遇慢 I/O 或输出背压挂起期间必须把当前输入 `Chunk` 保存在 `LocalState` 中跨越线程边界恢复，Rust 借用检查器无法安全表达“跨挂起点借用缓存块切片”而不引入自引用 `unsafe` 结构体；
 - 协议层（`brew-tap`）与外部批次流需要跨异步通道投递 `Chunk`。
 
-因此，`brew-vector` 全链路采用 **`'static + Send + Sync` 句柄契约**：所有 `Buffer<T>`、`Vector`、`Chunk`、`Selection` 与 `RawBufferPin` 均满足 `Send + Sync + 'static`，彻底杜绝生命周期传染与自引用 `unsafe`。
+因此，`brew-vector` 全链路采用 **`'static + Send + Sync` 句柄契约**：所有 `Buffer<T>`、`Vector`、`Chunk`、`Selection` 与 `BufferPin` 均满足 `Send + Sync + 'static`，彻底杜绝生命周期传染与自引用 `unsafe`。
 
 ### 2.2 三态存储 `Store<T>` 与所有权流转
 
@@ -94,7 +94,8 @@
 
 ```rust
 use std::sync::Arc;
-use brew_common::{BrewError, RawBufferPin};
+use brew_common::BrewError;
+use crate::BufferPin; // `unsafe trait BufferPin`（保证 StableDeref 稳定性）或所有权擦除 Pin
 
 /// 进程内列式底层缓冲，满足 Send + Sync + 'static，零生命周期传染。
 #[derive(Clone)]
@@ -112,9 +113,9 @@ enum Store<T: Pod> {
         from: usize,
         len: usize,
     },
-    /// 3. 零拷贝只读借用 BufferManager 缓存块：满足字节边界与 align_of::<T>() 对齐校验。
+    /// 3. 零拷贝只读借用缓存块：经 unsafe trait BufferPin 或所有权擦除 Pin 满足稳定性、边界与对齐校验。
     Pinned {
-        pin: Arc<dyn RawBufferPin>,
+        pin: Arc<dyn BufferPin>,
         byte_offset: usize,
         len: usize,
     },
@@ -123,10 +124,10 @@ enum Store<T: Pod> {
 impl<T: Pod> Buffer<T> {
     pub fn from_vec(vec: Vec<T>) -> Self;
 
-    /// 从 BufferManager 的 RawBufferPin 零拷贝构造只读缓冲；
+    /// 从 BufferPin 零拷贝构造只读缓冲；
     /// 强制校验 byte_offset + len * size_of::<T>() 边界及对齐约束，不满足即报错。
     pub fn from_pin(
-        pin: Arc<dyn RawBufferPin>,
+        pin: Arc<dyn BufferPin>,
         byte_offset: usize,
         len: usize,
     ) -> Result<Self, BrewError>;
@@ -144,14 +145,14 @@ impl<T: Pod> Buffer<T> {
     /// 写时复制获取可写切片：
     /// - Owned：直接原地返回 &mut Vec<T>；
     /// - Shared：若 Arc 独占且覆盖全页，零拷贝原地收回为 Owned；否则拷贝为新 Owned；
-    /// - Pinned：必须拷贝到受控 Owned 缓冲并立刻释放 RawBufferPin 借用。
+    /// - Pinned：必须拷贝到受控 Owned 缓冲并立刻释放 BufferPin 借用。
     pub fn to_mut(&mut self) -> &mut Vec<T>;
 
     /// 判断是否持有共享缓存块 Pin；进入 Hash Table / Sort / CTE / Spill 前必须脱钩。
     #[inline]
     pub fn is_pinned(&self) -> bool;
 
-    /// 强制脱离 Pinned 借用，将只读视图转为受控 Owned 缓冲并解除 RawBufferPin。
+    /// 强制脱离 Pinned 借用，将只读视图转为受控 Owned 缓冲并解除 BufferPin。
     pub fn detach_pin(&mut self);
 }
 ```
@@ -802,7 +803,7 @@ pub trait TableFunction: Send + Sync {
 | 编号 | 验收项 | 测试构造与校验方法 | 通过判定标准 |
 | --- | --- | --- | --- |
 | 1 | **全部 11 种 `Form` × `Selection` × `Validity` 边界与强制 `Flat` 逐行等价性交叉校验** | 构造覆盖全部 11 种 `Form`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）× 4 种 `Selection`（`None`、全满、稀疏 `< 1/64`、空 `kept = 0`）× 3 种 `Validity`（`AllValid`、`AllInvalid`、`Mask` 含 `0/63/64/len-1` 边界位）的随机与边界输入，对比较、算术、逻辑、字符串、聚合与切片内核做输出比对，并与强制先调用 `canonicalize_to_flat()` 的基准路径逐行差分 | 所有组合下的输出逻辑值、NULL 位置、行数与错误 `ErrorKind` 与强制 `Flat` 基准路径 **100% 逐行一致**；额外验证 `Gathered`（`fold_over_source = false`）大源表场景下仅求值引用行，不触发源表全量求值 |
-| 2 | **`Buffer::Pinned` 借用、`to_mut()` 脱钩与单次记账校验** | 使用模拟 `RawBufferPin`（带原子 `pin_count` 与精确偏移/对齐注入）构造 `Buffer::Pinned` 与 `StringView`；校验非对齐偏移拒绝报错、多次 `slice()` 不增加记账且保持 `pin_count`、调用 `to_mut()` 与 `detach_pin()` 拷贝为 `Owned` 并归零 `pin_count`；同步校验 `Owned::into_page()` 零拷贝冻结为 `Shared` 以及 `Arc` 独占时 `to_mut()` 零拷贝原地收回 | 非对齐 `from_pin` 确定性返回错误且无 UB；`to_mut()`/`detach_pin()` 后原 `RawBufferPin` 计数立即归零；多引用 `Shared` 底层页仅单次记账，所有缓冲释放后账目零漂移 |
+| 2 | **`Buffer::Pinned` 借用、`to_mut()` 脱钩与单次记账校验** | 使用模拟 `BufferPin`（带原子 `pin_count` 与精确偏移/对齐注入）构造 `Buffer::Pinned` 与 `StringView`；校验非对齐偏移拒绝报错、多次 `slice()` 不增加记账且保持 `pin_count`、调用 `to_mut()` 与 `detach_pin()` 拷贝为 `Owned` 并归零 `pin_count`；同步校验 `Owned::into_page()` 零拷贝冻结为 `Shared` 以及 `Arc` 独占时 `to_mut()` 零拷贝原地收回 | 非对齐 `from_pin` 确定性返回错误且无 UB；`to_mut()`/`detach_pin()` 后原 `BufferPin` 计数立即归零；多引用 `Shared` 底层页仅单次记账，所有缓冲释放后账目零漂移 |
 | 3 | **`Selection` 延迟展开零分配与 `Validity` 坍缩测试** | 对 `VECTOR_SIZE = 8192` 行批次执行多条件 `WHERE p1 AND p2` 过滤并衔接 `COUNT(*)` 及无列读取聚合，检测 `Selection.indices: OnceLock<Vec<u32>>` 状态；构造“全 1 位图”与“全 0 位图”调用 `Validity::normalize(len)`；构造空选择（`kept = 0`）与 `None` 对照 | `COUNT(*)` 与纯掩码链全程 **`indices.get().is_none()`（零索引数组分配）**；`normalize(len)` 精确坍缩回 `AllValid`/`AllInvalid`；`None` 与空 `Selection` 语义零混淆，`Live<'l>` 三态结果完全正确 |
 | 4 | **`StringView` `inline_key` / `prefix` 边界（含嵌入 `\0` 与非 UTF-8 `BLOB`）正确性** | 覆盖长度 `0, 1, 3, 4, 5, 11, 12, 13, 16, 4096` 的穷举边界用例，专门注入含嵌入 `\0` 串（`""`、`"\0"`、`"a"`、`"a\0"`、`"a\0\0"`、`"a\0b"`、`"a\0\x01"`）与任意高字节非 UTF-8 `BLOB`（`0x80..=0xFF`），交叉校验 `inline_key()`、`known_order()` 与标准字节切片 `Ord`/`Eq`；同时验证单 arena `u64` 偏移布局可安全表达 `> 4 GiB` 偏移值 | `inline_key()` 与 `known_order()` 在全部边界、嵌入 `\0` 与二进制 `BLOB` 用例上与标准 `&[u8]` 比较 **100% 一致**；长度 `> 12` 且前 4 字节不同的对比用例验证零 arena 内存访问 |
 | 5 | **`Fused` 区间算术溢出回退与非融合路径报错/NULL 100% 等价** | 构造 TPC-H 风格算术链 `l_extendedprice * (1 - l_discount) * (1 + l_tax)` 与多种有符号整数/`DECIMAL` 边界数据：① 安全区间批次走 `BLOCK = 256` 融合快路径（断言零中间 `Vector` 槽位分配）；② 注入临界溢出值、含 `NULL` 行以及不支持的 `Form` 强制触发回退；③ 与关闭 `fused_arithmetic_enabled = false` 的非融合执行结果逐行对比 | 安全批次稳定命中 `Fused` 快路径且零中间 `Vector` 分配；临界溢出批次准确触发回退，与非融合路径在报错类型 `ErrorKind::Type`、溢出判定与 NULL 传播上 **100% 等价** |
