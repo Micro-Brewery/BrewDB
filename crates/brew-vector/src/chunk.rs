@@ -10,7 +10,7 @@
 
 use brew_common::{BrewError, LogicalType, Schema};
 
-use crate::constants::MAX_VECTOR_CHUNK_SIZE;
+use crate::MAX_VECTOR_CHUNK_SIZE;
 use crate::selection::Selection;
 use crate::vector::Vector;
 

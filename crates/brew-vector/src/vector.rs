@@ -6,12 +6,11 @@ use std::sync::Arc;
 
 use brew_common::{BrewError, LogicalType};
 
+use crate::MAX_VECTOR_CHUNK_SIZE;
 use crate::buffer::Buffer;
-use crate::constants::MAX_VECTOR_CHUNK_SIZE;
 use crate::data::{Data, ListOffsets};
 use crate::dict::{DictCodes, DictIdentity};
-use crate::form::{BitPackLayout, Form, FormKind, SequenceValue};
-use crate::fsst::FsstSymbolTable;
+use crate::form::{BitPackLayout, Form, FormKind, FsstSymbolTable, SequenceValue};
 use crate::scalar::ScalarValue;
 use crate::string_view::StringView;
 use crate::validity::{Live, Validity};
