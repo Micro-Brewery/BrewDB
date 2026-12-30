@@ -224,7 +224,7 @@ unsafe fn release_ranges((ranges, count): Out) -> usize {
     let mut released = 0;
     for &(start, len) in &ranges[..count] {
         // SAFETY: no allocator lock is held and no other caller owns these pages.
-        if unsafe { system::unmap(start as *mut u8, len) } {
+        if unsafe { mmap::unmap(start as *mut u8, len) } {
             released += len;
         } else {
             // Never expose a failed range for reuse or claim it as released.
@@ -259,14 +259,14 @@ fn mapping(size: usize) -> (*mut u8, usize) {
     if let Some((start, have)) = longest {
         let block = start as *mut u8;
         // SAFETY: `block` is `have` bytes of mapping that nothing holds any more.
-        let grown = unsafe { system::remap(block, have, len) };
+        let grown = unsafe { mmap::remap(block, have, len) };
         if !grown.is_null() {
             return (grown, have);
         }
         // SAFETY: as above, and the failed resize left it as it was.
         unsafe { keep(start, have) };
     }
-    (system::map(size), 0)
+    (mmap::map(size), 0)
 }
 
 /// A mapped block of `old` bytes made `new` bytes long, keeping its first `old.min(new)` bytes, or
@@ -308,13 +308,13 @@ unsafe fn remapping(block: *mut u8, old: usize, new: usize) -> *mut u8 {
         return moved;
     }
     // SAFETY: the caller's.
-    let grown = unsafe { system::remap(block, old, new) };
+    let grown = unsafe { mmap::remap(block, old, new) };
     if !grown.is_null() {
         return grown;
     }
     // A block put together out of two kept ranges can span two of the kernel's mappings, which
     // `mremap` refuses, so the last way is a fresh mapping and a copy.
-    let fresh = system::map(new);
+    let fresh = mmap::map(new);
     if !fresh.is_null() {
         // SAFETY: as for a kept range above.
         unsafe {
@@ -337,18 +337,18 @@ const fn mapped(size: usize, align: usize) -> bool {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-mod system {
+mod mmap {
 
     use libc::{
-        MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, MREMAP_MAYMOVE, PROT_READ, PROT_WRITE, mmap,
-        mremap, munmap,
+        MAP_ANONYMOUS, MAP_FAILED, MAP_PRIVATE, MREMAP_MAYMOVE, PROT_READ, PROT_WRITE, mremap,
+        munmap,
     };
     /// A fresh zeroed mapping of at least `size` bytes, or null.
     pub(super) fn map(size: usize) -> *mut u8 {
         // SAFETY: an anonymous private mapping at an address of the kernel's choosing touches no
         // memory the program holds.
         let block = unsafe {
-            mmap(
+            libc::mmap(
                 std::ptr::null_mut(),
                 size,
                 PROT_READ | PROT_WRITE,
@@ -405,7 +405,7 @@ mod system {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
-mod system {
+mod mmap {
     pub(super) fn map(_size: usize) -> *mut u8 {
         std::ptr::null_mut()
     }
@@ -754,17 +754,17 @@ mod tests {
     #[test]
     fn failed_unmap_counts_one_failure_and_no_released_bytes() {
         let len = super::paged(1);
-        let ptr = super::system::map(len);
+        let ptr = super::mmap::map(len);
         assert!(!ptr.is_null());
         let mut batch = ([(0, 0); KEPT_BLOCKS + 1], 1);
         batch.0[0] = (ptr as usize, len);
         let before = KegAllocator::snapshot().unmap_failures_total;
-        super::system::FAIL_UNMAP.set(true);
+        super::mmap::FAIL_UNMAP.set(true);
         // SAFETY: the batch owns one private page. The injected failure leaves
         // it intact for the real unmap below.
         unsafe {
             assert_eq!(super::release_ranges(batch), 0);
-            assert!(super::system::unmap(ptr, len));
+            assert!(super::mmap::unmap(ptr, len));
         }
         assert_eq!(KegAllocator::snapshot().unmap_failures_total, before + 1);
     }
