@@ -120,6 +120,7 @@ impl Filter {
         })
     }
 
+    #[inline]
     pub(super) fn allows(&self, level: Level, target: &str) -> bool {
         let limit = self
             .modules
