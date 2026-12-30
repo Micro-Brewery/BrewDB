@@ -588,6 +588,7 @@ impl WorkerLease {
     }
 
     /// Release all slice resources once, including during unwinding.
+    #[inline(always)]
     fn release(&mut self) -> Option<Arc<WorkerPoolInner>> {
         let pool = self.pool.take()?;
         // Deterministically return ThreadLocalSlab balances on task slice completion (`runtime.md` §4.2).
