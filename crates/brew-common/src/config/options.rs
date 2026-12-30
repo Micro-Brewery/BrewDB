@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 
 use crate::config::model::{
-    ConfigEntry, ConfigExtension, ConfigSource, Extensions, env_var_to_dotted_key,
+    ConfigEntry, ConfigExtension, ConfigSource, Extensions, env_var_to_dotted_key, valid_segment,
 };
 use crate::error::BrewError;
 
@@ -336,14 +336,14 @@ impl ConfigOptions {
 }
 
 fn split_dotted_key(key: &str) -> Result<(&str, &str), BrewError> {
-    let Some((prefix, field)) = key.split_once('.') else {
+    let Some((prefix, field)) = key.rsplit_once('.') else {
         return Err(BrewError::invalid_input(format!(
             "configuration key `{key}` must use dotted `<prefix>.<field>` format"
         )));
     };
-    if prefix.is_empty() || field.is_empty() {
+    if !prefix.split('.').all(valid_segment) || !valid_segment(field) {
         return Err(BrewError::invalid_input(format!(
-            "configuration key `{key}` must have non-empty prefix and field"
+            "configuration key `{key}` must have dot-separated snake_case segments"
         )));
     }
     Ok((prefix, field))
@@ -361,6 +361,7 @@ fn set_field_on_extensions(
         ))
     })?;
     ext.set_dyn(field, value)
+        .map_err(|error| error.with_context(format!("setting {key}")))
 }
 
 /// Layer 2 runtime holder publishing immutable `Arc<ConfigOptions>` snapshots atomically

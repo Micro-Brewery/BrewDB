@@ -70,7 +70,7 @@
 
 ### 1.3 默认执行批大小 `VECTOR_SIZE = 8192`
 
-`brew-vector` 定义编译期默认执行批大小常量 **`pub const VECTOR_SIZE: usize = 8192;`**，并与 [runtime.md](runtime.md) 中的启动冻结配置项 `vector_chunk_size = 8192` 保持一致（支持通过配置调整，要求为 `1024` 的正整数倍且上限不超过 `65536`）：
+`brew-vector` 定义编译期默认批大小 `VECTOR_SIZE = 8192`。`validate_vector_chunk_size` 接受 1024 到 65536 之间的 1024 整数倍。M0 尚未注册 `vector.chunk_size`。批大小与 [Pipeline 的单次执行预算](runtime.md) 各自独立。
 
 1. **FastLanes 1024 整数倍对齐**：`8192 = 8 × 1024`，天然契合 `BitPacked` 与 Vortex 的 FastLanes 1024 行 SIMD Lane 块结构，零跨块碎片拼接；
 2. **实测甜点平衡批开销与 L2 Cache**：源自原 `main` 分支在 ClickBench 与 TPC-H 上的实测甜点——相比 `2048` 行，批级算子调度、表达式步骤分派、取消检查与状态表查找开销摊薄至 1/4；同时单列定宽向量（`8192 × 8B = 64 KiB`）、`Validity` 位图（`1 KiB`）与 16B `StringView` 视图数组（`8192 × 16B = 128 KiB`）仍稳稳驻留在单核 L2 Cache（典型 256 KiB–1 MiB）内，避免长串与多列工作集溢出 L2；
@@ -784,11 +784,11 @@ pub trait TableFunction: Send + Sync {
 
 ## 7. 核心可配置参数与默认阈值
 
-下表汇总 `brew-vector`、`brew-expr` 与 `brew-functions` 的 7 项核心可配置参数与默认阈值（其中 `vector_chunk_size` 与 [runtime.md](runtime.md) 保持单一配置来源）：
+下表汇总 `brew-vector`、`brew-expr` 与 `brew-functions` 的设计参数和默认阈值，包含后续阶段的规划项。
 
 | 序号 | 参数名 | 默认值 | 生效级别 | 作用与工程调优边界 |
 | --- | --- | --- | --- | --- |
-| 1 | `vector_chunk_size` | `8192` 行 | 启动冻结 | 全局默认执行批大小（对齐 `brew-vector::VECTOR_SIZE = 8192`，须为 FastLanes `1024` 整数倍，允许范围 `1024..=65536`）；摊薄批分派开销同时避免 `StringView` 与多列工作集溢出 L2 Cache |
+| 1 | `vector.chunk_size` | `8192` 行 | 规划为启动冻结 | 全局默认执行批大小（对齐 `brew-vector::VECTOR_SIZE = 8192`，须为 FastLanes `1024` 整数倍，允许范围 `1024..=65536`）；摊薄批分派开销同时避免 `StringView` 与多列工作集溢出 L2 Cache |
 | 2 | `fused_arithmetic_enabled` | `true` | 运行可调 | 是否启用 `brew-expr` Tier-1 定点/整数算术链融合；关闭时强制走非融合 `EvalStep`，便于差分验证与性能归因 |
 | 3 | `fused_block_rows` | `256` 行 | 启动冻结 | Tier-1 `Fused` 算术融合内核的 L1 驻留分块行数（单中间列 `256 × 8B = 2 KiB`）；过小损失循环展开效率，过大易挤出 L1 Data Cache |
 | 4 | `mask_selectivity_floor` | `64` | 运行可调 | 多条件掩码融合的稀疏切换阈值分母（`MASK_FLOOR = 64`）：当存活率 `< 1 / mask_selectivity_floor` 时，后续重谓词从 64 行字级掩码切换为稀疏行号表求值 |

@@ -13,25 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use brew_common::{BrewError, QueryId, Ratio};
+use brew_common::{BrewError, ConfigExtension, QueryId, Ratio};
 
-use crate::config::{RuntimeConfig, WorkerPoolConfig, compute_background_quota};
+use crate::config::{
+    DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolOptions, compute_background_quota,
+};
 use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
 
-// Eight full steal batches per worker. Excess analytical work stays runnable
-// in the global FIFO without charging the submission counters a second time.
-const LOCAL_CAPACITY: usize = 256;
-// Bound the work inside the injection lock, leaving most tasks local.
-const OVERFLOW_BATCH: usize = 32;
-const MAX_STEAL_BATCH: usize = 32;
-
-/// Maximum consecutive local Chase-Lev deque pops before forcibly polling `Interactive`
-/// global work (`docs/zh/design/runtime.md` §2.2).
-const LOCAL_POLL_STREAK_LIMIT: u32 = 16;
-
-/// Short spin-backoff iterations before parking an idle worker thread.
-const PARK_SPIN_ITERS: u32 = 32;
+use crate::constants::worker_pool::{
+    LOCAL_CAPACITY, LOCAL_POLL_STREAK_LIMIT, MAX_STEAL_BATCH, OVERFLOW_BATCH, PARK_SPIN_ITERS,
+};
 
 /// High bit of `submit_gate` indicating the pool is shutting down and rejecting new work.
 const SUBMIT_SHUTDOWN_BIT: usize = 1 << (usize::BITS - 1);
@@ -77,6 +69,10 @@ pub trait RunnableTask: Send + Sync + 'static {
 
     /// Executes a single work slice while holding `lease`; lease is returned on exit.
     fn run_slice(&self, lease: &WorkerLease);
+
+    /// Publish a suspension or continuation only after returning the worker lease.
+    /// Called after a successful slice, before this worker polls again.
+    fn after_slice(self: Arc<Self>) {}
 }
 
 struct FnTask<F> {
@@ -625,6 +621,27 @@ impl Drop for WorkerLease {
     }
 }
 
+/// Submission capability without ownership of the joining worker handles.
+/// A task can safely drop this on a worker or completion thread.
+#[derive(Clone, Debug)]
+pub struct WorkerSubmitter(std::sync::Weak<WorkerPoolInner>);
+
+impl WorkerSubmitter {
+    /// Queue work, or reject it if the owning pool has shut down.
+    pub fn submit(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError> {
+        self.0
+            .upgrade()
+            .ok_or_else(|| BrewError::cancelled("worker pool dropped"))?
+            .enqueue_scheduled(
+                ScheduledTask {
+                    task,
+                    concurrency_slot: None,
+                },
+                false,
+            )
+    }
+}
+
 /// Fixed-size synchronous OS compute thread pool (`docs/zh/design/runtime.md` §2).
 ///
 /// Dropping a `WorkerPool` invokes [`WorkerPool::shutdown`] automatically so no OS worker
@@ -635,12 +652,68 @@ pub struct WorkerPool {
     handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
+// Respect the caller's cpuset (including sparse CPU numbers in containers).
+// The pool is not published until every worker has been bound successfully.
+#[cfg(target_os = "linux")]
+fn allowed_cpus() -> Result<Vec<usize>, BrewError> {
+    let mut mask = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+    // SAFETY: mask is writable for exactly the size passed to sched_getaffinity.
+    let result = unsafe { libc::sched_getaffinity(0, size_of_val(&mask), mask.as_mut_ptr()) };
+    if result != 0 {
+        return Err(BrewError::io_error(format!(
+            "runtime.worker.pin_cpu_affinity: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: the zeroed mask was populated successfully. Indices stay within CPU_SETSIZE.
+    let mask = unsafe { mask.assume_init() };
+    let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+        .filter(|&i| unsafe { libc::CPU_ISSET(i, &mask) })
+        .collect();
+    if cpus.is_empty() {
+        return Err(BrewError::invalid_input(
+            "runtime.worker.pin_cpu_affinity: empty CPU mask",
+        ));
+    }
+    Ok(cpus)
+}
+
+#[cfg(target_os = "linux")]
+fn pin_worker(handle: &JoinHandle<()>, cpu: usize) -> std::io::Result<()> {
+    use std::os::unix::thread::JoinHandleExt;
+    // SAFETY: the worker remains joinable and idle during startup. The index
+    // came from allowed_cpus and the zeroed mask holds one valid CPU bit.
+    let result = unsafe {
+        let mut mask: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut mask);
+        libc::pthread_setaffinity_np(handle.as_pthread_t(), size_of_val(&mask), &mask)
+    };
+    if result != 0 {
+        return Err(std::io::Error::from_raw_os_error(result));
+    }
+    Ok(())
+}
+
 impl WorkerPool {
     /// Creates and starts a new [`WorkerPool`] with validated `cfg`.
-    pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError> {
-        cfg.validate()?;
+    pub fn new(cfg: WorkerPoolOptions) -> Result<Self, BrewError> {
+        Self::with_thread_name_prefix(cfg, DEFAULT_WORKER_THREAD_NAME_PREFIX)
+    }
 
-        let worker_threads = cfg.worker_threads;
+    /// Specify the OS thread name prefix independently of the scheduling policy.
+    pub fn with_thread_name_prefix(
+        cfg: WorkerPoolOptions,
+        prefix: &str,
+    ) -> Result<Self, BrewError> {
+        cfg.validate()?;
+        if prefix.trim().is_empty() || prefix.contains('\0') {
+            return Err(BrewError::invalid_input(
+                "worker thread name prefix must be nonempty and contain no NUL",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        let cpus = cfg.pin_cpu_affinity.then(allowed_cpus).transpose()?;
+        let worker_threads = cfg.threads;
         let bg_quota = cfg.background_quota();
 
         let mut local_workers = Vec::with_capacity(worker_threads);
@@ -680,11 +753,19 @@ impl WorkerPool {
 
         let mut handles = Vec::with_capacity(worker_threads);
         for (worker_id, local_deque) in local_workers.into_iter().enumerate() {
-            let thread_name = format!("{}-{worker_id}", cfg.thread_name_prefix);
+            let thread_name = format!("{prefix}-{worker_id}");
             let pool_ref = Arc::clone(&inner);
-            let handle = thread::Builder::new()
+            let started = thread::Builder::new()
                 .name(thread_name)
                 .spawn(move || worker_loop(pool_ref, worker_id, local_deque))
+                .and_then(|handle| {
+                    handles.push(handle);
+                    #[cfg(target_os = "linux")]
+                    if let Some(cpus) = &cpus {
+                        pin_worker(&handles[worker_id], cpus[worker_id % cpus.len()])?;
+                    }
+                    Ok(())
+                })
                 .map_err(|err| {
                     // Shut down already-spawned threads cleanly if spawning fails mid-way.
                     inner
@@ -698,17 +779,14 @@ impl WorkerPool {
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         inner.park_cvar.notify_all();
                     }
-                    BrewError::io_error(format!("failed to spawn worker thread {worker_id}: {err}"))
+                    BrewError::io_error(format!("failed to start worker thread {worker_id}: {err}"))
                 });
 
-            match handle {
-                Ok(h) => handles.push(h),
-                Err(err) => {
-                    for spawned in handles {
-                        let _ = spawned.join();
-                    }
-                    return Err(err);
+            if let Err(err) = started {
+                for spawned in handles {
+                    let _ = spawned.join();
                 }
+                return Err(err);
             }
         }
 
@@ -718,9 +796,9 @@ impl WorkerPool {
         })
     }
 
-    /// Creates a [`WorkerPool`] directly from a [`RuntimeConfig`].
-    pub fn from_runtime_config(cfg: &RuntimeConfig) -> Result<Self, BrewError> {
-        Self::new(cfg.worker_pool_config())
+    /// Share submission rights with resumable tasks without extending the pool lifetime.
+    pub fn submitter(&self) -> WorkerSubmitter {
+        WorkerSubmitter(Arc::downgrade(&self.inner))
     }
 
     /// Submits a [`RunnableTask`] to the pool according to its [`TaskPriority`].
@@ -781,11 +859,11 @@ impl WorkerPool {
         self.inner.bg_quota()
     }
 
-    /// Dynamically updates the `Background` concurrency ratio (`runtime.background_max_workers_ratio`).
+    /// Dynamically updates the `Background` concurrency ratio (`runtime.worker.background_max_workers_ratio`).
     pub fn set_background_max_workers_ratio(&self, ratio: Ratio) -> Result<(), BrewError> {
         if ratio.get() <= 0.0 {
             return Err(BrewError::invalid_input(format!(
-                "background_max_workers_ratio must be in (0.0, 1.0], got {ratio}"
+                "runtime.worker.background_max_workers_ratio must be in (0.0, 1.0], got {ratio}"
             )));
         }
         let new_quota = compute_background_quota(self.inner.worker_threads, ratio.get());
@@ -907,11 +985,13 @@ fn worker_loop(
             let run_result = catch_unwind(AssertUnwindSafe(|| {
                 polled.scheduled.task.run_slice(&lease);
             }));
-            if run_result.is_err() {
-                lease.pool().panics_total.fetch_add(1, Ordering::Relaxed);
-            }
             pool = lease.release().expect("active worker lease");
             drop(lease);
+            if run_result.is_err()
+                || catch_unwind(AssertUnwindSafe(|| polled.scheduled.task.after_slice())).is_err()
+            {
+                pool.panics_total.fetch_add(1, Ordering::Relaxed);
+            }
             pool.completed_total.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -1113,10 +1193,44 @@ mod tests {
 
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinning_respects_parent_cpuset_before_first_task() {
+        let allowed = allowed_cpus().unwrap();
+        let mut options = brew_common::ConfigOptions::new();
+        crate::RuntimeConfig::default()
+            .register(&mut options)
+            .unwrap();
+        options
+            .apply_env_vars([
+                ("BREWDB_RUNTIME__WORKER__PIN_CPU_AFFINITY", "true"),
+                ("BREWDB_RUNTIME__WORKER__THREADS", "2"),
+            ])
+            .unwrap();
+        let pool =
+            WorkerPool::new(options.extension::<WorkerPoolOptions>().unwrap().clone()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let both = Arc::new(Barrier::new(2));
+        for _ in 0..2 {
+            let tx = tx.clone();
+            let both = both.clone();
+            pool.submit_fn(QueryId::new_v7(), TaskPriority::Interactive, move |lease| {
+                both.wait();
+                tx.send((lease.worker_id(), allowed_cpus())).unwrap();
+            })
+            .unwrap();
+        }
+        for _ in 0..2 {
+            let (id, mask) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(mask.unwrap(), [allowed[id % allowed.len()]]);
+        }
+        pool.shutdown();
+    }
+
     #[test]
     fn local_overflow_preserves_priority_streak_and_accounting() {
-        let pool = WorkerPool::new(WorkerPoolConfig {
-            worker_threads: 1,
+        let pool = WorkerPool::new(WorkerPoolOptions {
+            threads: 1,
             ..Default::default()
         })
         .unwrap();
@@ -1172,8 +1286,8 @@ mod tests {
 
     #[test]
     fn worker_reuses_pool_and_releases_slots_once_across_panics() {
-        let pool = WorkerPool::new(WorkerPoolConfig {
-            worker_threads: 1,
+        let pool = WorkerPool::new(WorkerPoolOptions {
+            threads: 1,
             ..Default::default()
         })
         .unwrap();
@@ -1208,8 +1322,8 @@ mod tests {
         const WORKERS: usize = 4;
         const PREFIX: usize = LOCAL_CAPACITY * 2;
         for _ in 0..12 {
-            let pool = WorkerPool::new(WorkerPoolConfig {
-                worker_threads: WORKERS,
+            let pool = WorkerPool::new(WorkerPoolOptions {
+                threads: WORKERS,
                 ..Default::default()
             })
             .unwrap();
@@ -1261,8 +1375,8 @@ mod tests {
 
     #[test]
     fn overflow_visible_before_parent_returns() {
-        let pool = WorkerPool::new(WorkerPoolConfig {
-            worker_threads: 2,
+        let pool = WorkerPool::new(WorkerPoolOptions {
+            threads: 2,
             ..Default::default()
         })
         .unwrap();

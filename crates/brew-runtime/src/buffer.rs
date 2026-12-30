@@ -39,6 +39,7 @@ use crate::memory::{
     SoftReclaimStage,
 };
 
+// S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
 const MAX_S3FIFO_FREQ: u8 = 3;
 const QUEUE_SMALL: u8 = 0;
 const QUEUE_MAIN: u8 = 1;
@@ -1390,4 +1391,38 @@ fn hash_block_id(id: BlockId) -> u64 {
     h ^= mix64(id.file_version.wrapping_add(0x9E37_79B9_7F4A_7C15));
     h ^= mix64((id.block_index as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
     mix64(h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{BufferOptions, MemoryManagerConfig, RuntimeConfig};
+    use brew_common::ConfigOptions;
+
+    #[test]
+    fn small_queue_target_uses_the_configured_fraction_in_every_shard() {
+        let mut options = ConfigOptions::new();
+        RuntimeConfig::default().register(&mut options).unwrap();
+        options.set("runtime.buffer.shards", "64").unwrap();
+        options
+            .set("runtime.buffer.capacity_bytes", "640000")
+            .unwrap();
+        let memory = MemoryManager::new(MemoryManagerConfig::default()).unwrap();
+        for target in [1000, 2500] {
+            if target == 2500 {
+                options
+                    .set("runtime.buffer.s3fifo_small_ratio", "0.25")
+                    .unwrap();
+            }
+            let cfg = options
+                .extension::<BufferOptions>()
+                .unwrap()
+                .buffer_manager_config()
+                .unwrap();
+            let manager = BufferManager::new(cfg, &memory).unwrap();
+            for shard in &manager.handle.inner.shards {
+                assert_eq!(shard.read().unwrap().small_capacity_bytes, target);
+            }
+        }
+    }
 }

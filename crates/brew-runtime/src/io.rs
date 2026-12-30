@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 use brew_common::{BrewError, ErrorKind};
 
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
+use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
 use crate::fs::FileHandle;
 use crate::memory::{
     AllocationPriority, BudgetDomain, BudgetNode, MemoryManager, MemoryPressure, MemoryReservation,
@@ -844,7 +845,15 @@ impl IoBackend for PosixPoolBackend {
     fn cancel(&self, token: IoToken) -> Result<(), BrewError> {
         let (lock, _) = &*self.state;
         let mut st = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        st.cancelled.insert(token);
+        // The worker checks cancellation only at dequeue. A late request
+        // for an already claimed operation would otherwise leak its token.
+        if st
+            .submissions
+            .iter()
+            .any(|submission| submission.token == token)
+        {
+            st.cancelled.insert(token);
+        }
         Ok(())
     }
 }
@@ -1053,6 +1062,7 @@ mod linux_uring {
     use super::{IoBackend, IoCompletion, IoOp, IoOutcome, IoSubmission, IoToken};
     use crate::fs::FileHandle;
 
+    // Reserved completion tags keep control CQEs distinct from request tokens.
     const WAKE_USER_DATA: u64 = u64::MAX - 1;
     const CANCEL_USER_DATA: u64 = u64::MAX;
 
@@ -2253,7 +2263,7 @@ impl IoManager {
 
                     let wait_slice = deadline
                         .saturating_duration_since(now)
-                        .min(Duration::from_millis(5));
+                        .min(ADMISSION_WAIT_STEP);
                     let guard = self
                         .handle
                         .inner
@@ -2302,7 +2312,7 @@ impl IoManager {
             }
             let wait_slice = deadline
                 .saturating_duration_since(now)
-                .min(Duration::from_millis(5));
+                .min(ADMISSION_WAIT_STEP);
             let guard = self
                 .handle
                 .inner
@@ -2455,6 +2465,37 @@ impl IoManager {
     where
         F: FnOnce(Result<IoReadSlice, BrewError>) + Send + 'static,
     {
+        self.submit_read_impl(handle, offset, len, priority, on_complete, true)
+    }
+
+    /// Asynchronous read with immediate admission failure instead of waiting
+    /// for permits or buffer space on a compute worker.
+    pub fn try_submit_read_async<F>(
+        &self,
+        handle: &Arc<FileHandle>,
+        offset: u64,
+        len: usize,
+        priority: IoPriority,
+        on_complete: F,
+    ) -> Result<IoToken, BrewError>
+    where
+        F: FnOnce(Result<IoReadSlice, BrewError>) + Send + 'static,
+    {
+        self.submit_read_impl(handle, offset, len, priority, on_complete, false)
+    }
+
+    fn submit_read_impl<F>(
+        &self,
+        handle: &Arc<FileHandle>,
+        offset: u64,
+        len: usize,
+        priority: IoPriority,
+        on_complete: F,
+        wait_for_admission: bool,
+    ) -> Result<IoToken, BrewError>
+    where
+        F: FnOnce(Result<IoReadSlice, BrewError>) + Send + 'static,
+    {
         if !handle.can_read() {
             return Err(BrewError::permission_denied(format!(
                 "cannot read from write-only FileHandle `{}`",
@@ -2482,7 +2523,11 @@ impl IoManager {
             (offset, len, 0usize)
         };
 
-        let (permit, buf) = self.acquire_admission(read_len, align, priority)?;
+        let (permit, buf) = if wait_for_admission {
+            self.acquire_admission(read_len, align, priority)?
+        } else {
+            self.try_acquire_admission(read_len, align, priority)?
+        };
         let inner = Arc::clone(&self.handle.inner);
         let handle_cb = Arc::clone(handle);
 
@@ -2925,10 +2970,14 @@ impl IoManager {
 }
 
 fn io_dispatch_loop(inner: Arc<IoManagerInner>) {
-    let mut batch = Vec::with_capacity(64);
+    // Reserve one default queue depth as a growth hint, never a completion limit.
+    let mut batch = Vec::with_capacity(crate::config::DEFAULT_IO_MAX_CONCURRENCY);
     while !inner.shutdown.load(Ordering::Acquire) {
         batch.clear();
-        match inner.backend.poll_completions(&mut batch, 5_000) {
+        match inner
+            .backend
+            .poll_completions(&mut batch, COMPLETION_POLL_TIMEOUT_US)
+        {
             Ok(0) => continue,
             Ok(_) => {
                 for comp in batch.drain(..) {
@@ -2948,7 +2997,7 @@ fn io_dispatch_loop(inner: Arc<IoManagerInner>) {
                 if inner.shutdown.load(Ordering::Acquire) || err.kind() == ErrorKind::Cancelled {
                     break;
                 }
-                thread::sleep(Duration::from_millis(1));
+                thread::sleep(POLL_ERROR_BACKOFF);
             }
         }
     }
@@ -2987,4 +3036,16 @@ fn align_up_usize(val: usize, align: usize) -> Result<usize, BrewError> {
     val.checked_add(mask)
         .map(|v| v & !mask)
         .ok_or_else(|| BrewError::invalid_input(format!("alignment overflow for {val}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn posix_late_cancel_does_not_retain_tokens() {
+        let backend = PosixPoolBackend::new(1).unwrap();
+        backend.cancel(IoToken::new(7)).unwrap();
+        assert!(backend.state.0.lock().unwrap().cancelled.is_empty());
+    }
 }

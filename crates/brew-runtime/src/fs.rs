@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 use brew_common::{BrewError, DatabaseId};
 
 use crate::config::{DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_DIRECT_ENABLED, MIN_IO_ALIGN_BYTES};
+use crate::constants::io::MAX_RECENT_FALLBACK_EVENTS;
 
 brew_common::define_uuid_v7_id!(
     /// Globally unique immutable physical file identifier (RFC 9562 UUIDv7).
@@ -360,8 +361,6 @@ pub struct FsMetricsSnapshot {
     pub recent_fallback_events: Vec<DirectIoFallbackEvent>,
 }
 
-const MAX_RECENT_FALLBACK_EVENTS: usize = 64;
-
 struct FsInner {
     capabilities: FsCapabilities,
     default_direct_io: bool,
@@ -465,6 +464,12 @@ impl FileSystem {
             default_direct_io,
             align_bytes,
         )
+    }
+
+    /// Share the validated direct-I/O policy and alignment with the I/O manager.
+    pub fn from_io_config(cfg: &crate::IoManagerConfig) -> Result<Self, BrewError> {
+        cfg.validate()?;
+        Self::local(cfg.direct_io_enabled, cfg.align_bytes)
     }
 
     /// Returns this filesystem's declared [`FsCapabilities`].
@@ -1008,7 +1013,9 @@ fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
         use std::os::linux::fs::MetadataExt;
         if let Ok(meta) = file.metadata() {
             let blk = meta.st_blksize() as usize;
-            if blk.is_power_of_two() && (MIN_IO_ALIGN_BYTES..=65_536).contains(&blk) {
+            if blk.is_power_of_two()
+                && (MIN_IO_ALIGN_BYTES..=crate::config::MAX_IO_ALIGN_BYTES).contains(&blk)
+            {
                 return base.max(blk);
             }
         }

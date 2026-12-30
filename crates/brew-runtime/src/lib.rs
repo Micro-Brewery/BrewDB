@@ -6,7 +6,7 @@
 //!
 //! # Scope (`M0.3` / `PR-0.3a` + `PR-0.3b`)
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`), [`MemoryWatermarks`],
-//!   [`WorkerPoolConfig`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
+//!   [`WorkerPoolOptions`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
 //! - [`worker_pool`]: Synchronous OS [`WorkerPool`] with 3-level [`TaskPriority`],
 //!   per-core Chase-Lev work-stealing deques, `25%` background concurrency quota,
 //!   idle-only elastic borrowing, cooperative [`WorkerLease::should_yield`], live
@@ -29,6 +29,7 @@
 
 pub mod buffer;
 pub mod config;
+mod constants;
 mod deque;
 pub mod fs;
 pub mod io;
@@ -37,21 +38,22 @@ pub mod worker_pool;
 
 pub use buffer::{BlockId, BufferManager, BufferMetricsSnapshot, CachedBlockPin};
 pub use config::{
-    BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,
-    DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES, DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
-    DEFAULT_ENGINE_MEMORY_LIMIT_BYTES, DEFAULT_IO_ADMISSION_TIMEOUT_MS, DEFAULT_IO_ALIGN_BYTES,
-    DEFAULT_IO_BUFFER_POOL_BYTES, DEFAULT_IO_DIRECT_ENABLED, DEFAULT_IO_MAX_CONCURRENCY,
-    DEFAULT_IO_POSIX_POOL_THREADS, DEFAULT_IO_READAHEAD_WINDOW_BYTES,
-    DEFAULT_IO_RESERVED_COMMIT_RATIO, DEFAULT_IO_URING_ENABLED, DEFAULT_IO_URING_ENTRIES,
-    DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS,
-    DEFAULT_MEMORY_SOFT_LIMIT_RATIO, DEFAULT_MEMORY_SPILL_LIMIT_RATIO,
-    DEFAULT_QUERY_MEMORY_LIMIT_BYTES, DEFAULT_RESERVED_HEADROOM_RATIO,
-    DEFAULT_THREAD_LOCAL_SLAB_BYTES, DEFAULT_WORKER_THREAD_NAME_PREFIX, IoManagerConfig,
-    MAX_BUFFER_S3FIFO_SMALL_RATIO, MAX_BUFFER_SHARDS, MAX_IO_ALIGN_BYTES,
-    MAX_IO_RESERVED_COMMIT_RATIO, MAX_MEMORY_HARD_LIMIT_RATIO, MIN_BUFFER_SHARDS,
-    MIN_IO_ALIGN_BYTES, MIN_IO_MAX_CONCURRENCY, MIN_IO_RESERVED_COMMIT_SLOTS,
-    MIN_MEMORY_SOFT_LIMIT_RATIO, MemoryManagerConfig, MemoryWatermarks, RuntimeConfig,
-    WorkerPoolConfig, default_buffer_shards, default_worker_threads,
+    BufferManagerConfig, BufferOptions, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO,
+    DEFAULT_BUFFER_CAPACITY_BYTES, DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES,
+    DEFAULT_BUFFER_S3FIFO_SMALL_RATIO, DEFAULT_ENGINE_MEMORY_LIMIT_BYTES,
+    DEFAULT_IO_ADMISSION_TIMEOUT_MS, DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_BUFFER_POOL_BYTES,
+    DEFAULT_IO_DIRECT_ENABLED, DEFAULT_IO_MAX_CONCURRENCY, DEFAULT_IO_POSIX_POOL_THREADS,
+    DEFAULT_IO_READAHEAD_WINDOW_BYTES, DEFAULT_IO_RESERVED_COMMIT_RATIO, DEFAULT_IO_URING_ENABLED,
+    DEFAULT_IO_URING_ENTRIES, DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO,
+    DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS, DEFAULT_MEMORY_SOFT_LIMIT_RATIO,
+    DEFAULT_MEMORY_SPILL_LIMIT_RATIO, DEFAULT_QUERY_MEMORY_LIMIT_BYTES,
+    DEFAULT_RESERVED_HEADROOM_RATIO, DEFAULT_THREAD_LOCAL_SLAB_BYTES,
+    DEFAULT_WORKER_THREAD_NAME_PREFIX, IoManagerConfig, IoOptions, MAX_BUFFER_S3FIFO_SMALL_RATIO,
+    MAX_BUFFER_SHARDS, MAX_IO_ALIGN_BYTES, MAX_IO_RESERVED_COMMIT_RATIO,
+    MAX_MEMORY_HARD_LIMIT_RATIO, MIN_BUFFER_SHARDS, MIN_IO_ALIGN_BYTES, MIN_IO_MAX_CONCURRENCY,
+    MIN_IO_RESERVED_COMMIT_SLOTS, MIN_MEMORY_SOFT_LIMIT_RATIO, MemoryManagerConfig, MemoryOptions,
+    MemoryWatermarks, RuntimeConfig, WorkerPoolOptions, default_buffer_shards,
+    default_worker_threads,
 };
 pub use fs::{
     CachePolicy, DirectIoFallbackEvent, FileHandle, FileId, FileIdentity, FileOpenOptions,
@@ -70,5 +72,5 @@ pub use memory::{
     current_thread_slab_cached_bytes, flush_current_thread_slab,
 };
 pub use worker_pool::{
-    RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolMetricsSnapshot,
+    RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolMetricsSnapshot, WorkerSubmitter,
 };

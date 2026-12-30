@@ -51,21 +51,34 @@ impl fmt::Display for ConfigSource {
     }
 }
 
+// Single underscores are data. Empty, leading/trailing or doubled underscores
+// would make the environment spelling ambiguous at a namespace boundary.
+pub(super) fn valid_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && !segment.starts_with('_')
+        && !segment.ends_with('_')
+        && !segment.contains("__")
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 /// Converts a `BREWDB_<PREFIX>__<FIELD>` environment variable into its canonical dotted key
 /// `<prefix>.<field>`.
 ///
 /// Double underscore (`__`) separates namespace segments; single underscores remain part of
-/// field names (e.g. `BREWDB_RUNTIME__MEMORY_SOFT_LIMIT_RATIO` → `"runtime.memory_soft_limit_ratio"`).
+/// field names (e.g. `BREWDB_RUNTIME__MEMORY__SOFT_LIMIT_RATIO` → `"runtime.memory.soft_limit_ratio"`).
 pub fn env_var_to_dotted_key(var_name: &str) -> Option<String> {
     let rest = var_name.strip_prefix(ENV_VAR_PREFIX)?;
     if rest.is_empty() || !rest.contains("__") {
         return None;
     }
-    let segments: Vec<&str> = rest.split("__").collect();
-    if segments.iter().any(|s| s.is_empty()) {
+    let lower = rest.to_ascii_lowercase();
+    let segments: Vec<&str> = lower.split("__").collect();
+    if segments.iter().any(|s| !valid_segment(s)) {
         return None;
     }
-    Some(segments.join(".").to_ascii_lowercase())
+    Some(segments.join("."))
 }
 
 /// Converts a dotted configuration key `<prefix>.<field>` into its `BREWDB_<PREFIX>__<FIELD>`
@@ -450,7 +463,7 @@ impl ConfigField for Vec<String> {
 ///
 /// Typically derived via [`crate::config_namespace!`].
 pub trait ConfigExtension: Any + Send + Sync + fmt::Debug {
-    /// Lowercase namespace prefix (e.g. `"runtime"`, `"vector"`, `"cellar"`, `"server"`).
+    /// One or more dot-separated namespace segments (e.g. `"runtime.memory"`, `"vector"`, `"cellar"`, `"server"`).
     const PREFIX: &'static str;
 
     /// Sets a field within this namespace (`field` has `<prefix>.` stripped).
@@ -556,15 +569,19 @@ impl Extensions {
         ext: T,
     ) -> Result<(), BrewError> {
         let prefix = T::PREFIX;
-        if prefix.is_empty()
-            || prefix.contains('.')
-            || !prefix
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        {
+        if !prefix.split('.').all(valid_segment) {
             return Err(BrewError::invalid_input(format!(
-                "invalid config namespace prefix `{prefix}`: must be non-empty lowercase ASCII/digits/underscores"
+                "invalid config namespace prefix `{prefix}`: expected dot-separated snake_case segments"
             )));
+        }
+        for entry in ext.entries() {
+            if !matches!(entry.key.rsplit_once('.'), Some((owner, field)) if owner == prefix && valid_segment(field))
+            {
+                return Err(BrewError::invalid_input(format!(
+                    "invalid configuration field in namespace {prefix}: {}",
+                    entry.key
+                )));
+            }
         }
         let type_id = TypeId::of::<T>();
         if let Some(&existing_type) = self.by_prefix.get(prefix)
