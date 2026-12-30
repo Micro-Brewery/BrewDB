@@ -222,10 +222,10 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
    - **覆盖历史已裁剪边界（Pruned Floor）**：后续 Bake/合并的 Cutoff 起点不得低于此前已从内存索引裁剪出的最新删除 `seq`，防止重开后旧删除向量反杀已重新 Upsert 的新键；
    - **覆盖冷层文件**：所有可能包含被隐藏旧行的冷层文件均已应用该 Cutoff 以下的删除；
    - **受未决 `Prepare` 封顶（Cutoff Cap）**：只要该表存在未决跨表 2PC `Prepare`，所有维护清理的 Cutoff 必须严格低于该 `Prepare` 中动作的最小 `seq`。
-5. **多 DV 快照裁剪与统一行可见性语义（`brew-cellar` 归属）**：
-   - 有效数据行序号严格要求 `row_seq > 0`（`SequenceNumber::is_valid_row_seq()`），空表快照 `seq_high_water == 0` 下零值或负数哨兵恒不可见；
-   - 多 Deletion Vector 叠加时，必须先按当前快照 `0 < del_seq <= seq_high_water` 裁剪出本快照内有效的最大 `del_seq`，严禁让快照外的更新墓碑（`del_seq > seq_high_water`）掩盖快照内更早的删除而导致已删行复活；
-   - `DeleteKind::Key` 与 `DeleteKind::Position` 在相等边界 `row_seq == del_seq` 处语义统一与 [query-engine.md](query-engine.md) 第 4.3 节一致：均隐藏所有 `row_seq <= effective_del_seq` 的失效行（后续 Upsert 重插获得严格更高的 `row_seq > effective_del_seq` 而保持可见）。
+5. **多 DV 快照裁剪、快速路径与 `ReadView` 保留期不变量（`brew-cellar` 归属）**：
+   - **行序与多 DV 可见性**：有效数据行序号严格要求 `row_seq > 0`（`SequenceNumber::is_valid_row_seq()`），空表快照 `seq_high_water == 0` 下零值或负数哨兵恒不可见；多 Deletion Vector 叠加时，必须先按当前快照 `0 < del_seq <= seq_high_water` 裁剪出本快照内有效的最大 `del_seq`，严禁让快照外的更新墓碑（`del_seq > seq_high_water`）掩盖快照内更早的删除而导致已删行复活；`DeleteKind::Key` 与 `DeleteKind::Position` 在相等边界 `row_seq == del_seq` 处语义统一与 [query-engine.md](query-engine.md) 第 4.3 节一致：均隐藏所有 `row_seq <= effective_del_seq` 的失效行（后续 Upsert 重插获得严格更高的 `row_seq > effective_del_seq` 而保持可见）；
+   - **`RangeVisibility` 文件/Part 快速路径与事务 Overlay**：扫描层先基于文件/Part `[min_seq, max_seq]` 元数据执行 `RangeVisibility`（`AllVisible` / `NoneVisible` / `Mixed`）快速分类跳过整文件或整 Part 逐行判定；混合区间先评估当前事务私有写缓冲（RYOW）与未决跨表 2PC `Prepare` 的叠加可见性钩子（`OverlayVisibility`），再在热路径以 64-bit 字位图过滤核与 DV 掩码合成存活 `Selection`；
+   - **`TableReadView` 与 `ReadView` 保留期及 `pin_once` + `CommitPinGuard` 契约**：`TableReadView` 隐藏内部字段并强制校验非空 `TableId`、`seq_high_water >= 0`、`T > max(S, G)` 以及 RAII `CommitPinGuard` 与 `(table_id, commit)` 严格匹配；基于可注入的休眠持续计时单调时钟（生产 `CLOCK_BOOTTIME`、测试虚拟时钟）使用 `checked_add` 预计算 `deadline = confirmed_at + (T - max(S, G))`（溢出即拒收、绝不 panic），并在 `now >= deadline` 时确定性过期返回 `ErrorKind::QueryExpired`；多表 `ReadView` 对每张表强制执行 **`pin_once`**（拒绝静默覆盖同一 `TableId` 的已有快照，保障自连接与事务内可重复读），持有 RAII **`CommitPinGuard`**（作用域结束自动释放本地 `commit` Pin），并缓存全部已固定表的 **`earliest_deadline`** 实现每 Morsel O(1) 过期核验（明确不承诺跨表原子快照隔离）。
 
 ## 5. 自研全表主键 LSM-SST（`primary_key_lsm_v1`）、Schema/Partition/Sort 演进与显式时间列 TTL
 
