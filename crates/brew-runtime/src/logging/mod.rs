@@ -18,7 +18,7 @@ mod config;
 
 mod record;
 
-use brew_common::logging::{Level, LogRecord, Logger, LoggerRegistration};
+use brew_common::logging::{Level, LogRecord, LogSite, Logger, LoggerRegistration};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -180,13 +180,18 @@ impl Drop for LoggerGuard {
 }
 
 impl Logger for RuntimeLogger {
-    fn enabled(&self, level: Level, target: &str) -> bool {
-        let allowed = if self.accepting.load(Ordering::Acquire) {
-            self.filter.allows(level, target)
-        } else {
-            level <= Level::Warn
-        };
-        allowed && thread::current().id() != self.writer_id
+    fn enabled(&self, site: &LogSite) -> bool {
+        if !self.accepting.load(Ordering::Acquire) {
+            return site.level <= Level::Warn && thread::current().id() != self.writer_id;
+        }
+        if !self.filter.allows(site.level, site.target) {
+            // A frozen rejection is permanent except for emergency output.
+            if site.level > Level::Warn {
+                site.disable();
+            }
+            return false;
+        }
+        thread::current().id() != self.writer_id
     }
 
     fn log(&self, event: LogRecord) {

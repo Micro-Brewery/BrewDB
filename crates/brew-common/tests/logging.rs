@@ -6,7 +6,7 @@ use std::sync::{
 
 use brew_common::{
     debug, info,
-    logging::{self, Level, LogRecord, LogValue, Logger, LoggerRegistration},
+    logging::{self, Level, LogRecord, LogSite, LogValue, Logger, LoggerRegistration},
     trace,
 };
 
@@ -18,9 +18,9 @@ struct Probe {
 }
 
 impl Logger for Probe {
-    fn enabled(&self, level: Level, target: &str) -> bool {
+    fn enabled(&self, site: &LogSite) -> bool {
         self.checks.fetch_add(1, Relaxed);
-        level <= Level::Info || target == "detail"
+        site.level <= Level::Info || site.target == "detail"
     }
     fn log(&self, record: LogRecord) {
         self.records.lock().unwrap().push(record);

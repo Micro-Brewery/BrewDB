@@ -7,6 +7,7 @@
 mod macros;
 use crate::{BrewError, BrewResult};
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,10 +75,34 @@ pub struct LogRecord {
     pub fields: Vec<LogField>,
 }
 
+/// Static metadata for one macro expansion. A logger may permanently
+/// reject a site only when no future call on any thread can be enabled.
+#[derive(Debug)]
+pub struct LogSite {
+    pub level: Level,
+    pub target: &'static str,
+    disabled: AtomicBool,
+}
+
+impl LogSite {
+    #[doc(hidden)]
+    pub const fn new(level: Level, target: &'static str) -> Self {
+        Self {
+            level,
+            target,
+            disabled: AtomicBool::new(false),
+        }
+    }
+
+    pub fn disable(&self) {
+        self.disabled.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Macros call `enabled` once before constructing a record. The selected
 /// logger takes ownership of accepted records without a second filter.
 pub trait Logger: Send + Sync {
-    fn enabled(&self, level: Level, target: &str) -> bool;
+    fn enabled(&self, site: &LogSite) -> bool;
     fn log(&self, record: LogRecord);
     fn flush(&self) -> io::Result<()>;
 }
@@ -124,17 +149,20 @@ pub struct Enabled(Option<&'static dyn Logger>);
 
 #[doc(hidden)]
 #[inline]
-pub fn enabled(level: Level, target: &str) -> Option<Enabled> {
+pub fn enabled(site: &LogSite) -> Option<Enabled> {
+    if site.disabled.load(Ordering::Relaxed) {
+        return None;
+    }
+    let level = site.level;
     let Some(g) = GLOBAL.get() else {
         return (level <= Level::Warn).then_some(Enabled(None));
     };
     if level > g.max_level {
+        site.disable();
         return None;
     }
     let logger = g.logger.as_ref();
-    logger
-        .enabled(level, target)
-        .then_some(Enabled(Some(logger)))
+    logger.enabled(site).then_some(Enabled(Some(logger)))
 }
 
 impl std::fmt::Debug for Enabled {

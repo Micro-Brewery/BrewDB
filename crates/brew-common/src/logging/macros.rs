@@ -5,11 +5,11 @@
 macro_rules! __brew_log {
     ($level:ident, $(target: $target:literal,)? $(event_code: $code:literal,)?
         $({ $($key:ident: $value:expr),* $(,)? },)? $fmt:literal $($rest:tt)*) => {{
-        let target: &str = $crate::__brew_log!(@target $($target)?);
-        let level: $crate::logging::Level = $crate::logging::Level::$level;
-        if let ::std::option::Option::Some(logger) = $crate::logging::enabled(level, target) {
+        static SITE: $crate::logging::LogSite = $crate::logging::LogSite::new(
+            $crate::logging::Level::$level, $crate::__brew_log!(@target $($target)?));
+        if let ::std::option::Option::Some(logger) = $crate::logging::enabled(&SITE) {
             logger.log($crate::logging::LogRecord {
-                level, target, event_code: $crate::__brew_log!(@code $($code)?),
+                level: SITE.level, target: SITE.target, event_code: $crate::__brew_log!(@code $($code)?),
                 fields: ::std::vec![$($($crate::logging::LogField(::std::stringify!($key), ::std::convert::Into::into($value))),*)?],
                 message: ::std::format!($fmt $($rest)*),
             });
