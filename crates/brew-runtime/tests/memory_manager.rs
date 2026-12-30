@@ -9,7 +9,7 @@ use brew_common::{ErrorKind, QueryId};
 use brew_runtime::{
     AllocationPriority, BudgetDomain, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
     MemoryManagerConfig, MemoryPressure, MemoryReservation, MemoryWatermarks, ReclaimRequest,
-    SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolConfig,
+    SoftReclaimHook, SoftReclaimStage, SpillHandle, WorkerPool, WorkerPoolOptions,
     current_thread_slab_cached_bytes,
 };
 
@@ -161,9 +161,9 @@ fn thread_local_slab_avoids_global_cas_and_flushes_cleanly_across_threads() {
 
     // 3. WorkerPool integration: WorkerLease::drop flushes ThreadLocalSlab deterministically
     //    without waiting for OS worker threads to exit.
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 4,
-        ..WorkerPoolConfig::default()
+    let pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 4,
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
     let done = Arc::new(AtomicUsize::new(0));
@@ -584,12 +584,12 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
 }
 
 #[test]
-fn per_query_budget_spill_reclaim_and_from_runtime_config() {
-    let runtime_cfg = brew_runtime::RuntimeConfig::default();
-    let mm = MemoryManager::from_runtime_config(&runtime_cfg).unwrap();
+fn per_query_budget_spill_reclaim_and_from_options() {
+    let runtime_cfg = brew_runtime::MemoryOptions::default();
+    let mm = MemoryManager::from_options(&runtime_cfg, usize::MAX).unwrap();
     assert_eq!(
         mm.limit_bytes(),
-        runtime_cfg.memory_limit_bytes.as_usize().unwrap()
+        runtime_cfg.limit_bytes.as_usize().unwrap()
     );
 
     // Engine has 4 GiB, while this single QueryBudget has a tight 1 MiB ceiling.

@@ -466,6 +466,12 @@ impl FileSystem {
         )
     }
 
+    /// Share the validated direct-I/O policy and alignment with the I/O manager.
+    pub fn from_io_config(cfg: &crate::IoManagerConfig) -> Result<Self, BrewError> {
+        cfg.validate()?;
+        Self::local(cfg.direct_io_enabled, cfg.align_bytes)
+    }
+
     /// Returns this filesystem's declared [`FsCapabilities`].
     #[inline]
     pub fn capabilities(&self) -> FsCapabilities {

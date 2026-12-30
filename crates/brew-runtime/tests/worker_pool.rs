@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brew_common::{ErrorKind, QueryId, Ratio};
-use brew_runtime::{RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolConfig};
+use brew_runtime::{RunnableTask, TaskPriority, WorkerLease, WorkerPool, WorkerPoolOptions};
 
 fn update_max(target: &AtomicUsize, val: usize) {
     let mut prev = target.load(Ordering::Relaxed);
@@ -20,11 +20,13 @@ fn update_max(target: &AtomicUsize, val: usize) {
 
 #[test]
 fn thread_naming_panic_isolation_and_graceful_shutdown() {
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 4,
-        thread_name_prefix: "brew-test-worker".to_owned(),
-        ..WorkerPoolConfig::default()
-    })
+    let pool = WorkerPool::with_thread_name_prefix(
+        WorkerPoolOptions {
+            threads: 4,
+            ..WorkerPoolOptions::default()
+        },
+        "brew-test-worker",
+    )
     .unwrap();
     assert_eq!(pool.worker_count(), 4);
     assert_eq!(pool.background_quota(), 1);
@@ -91,9 +93,9 @@ fn thread_naming_panic_isolation_and_graceful_shutdown() {
 #[test]
 fn three_level_priority_scheduling_order() {
     // Use a single worker thread so dequeue order is 100% deterministic once the gate opens.
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 1,
-        ..WorkerPoolConfig::default()
+    let pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 1,
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
 
@@ -143,9 +145,9 @@ fn three_level_priority_scheduling_order() {
 
 #[test]
 fn chase_lev_local_spawn_and_work_stealing_across_workers() {
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 4,
-        ..WorkerPoolConfig::default()
+    let pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 4,
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
 
@@ -214,11 +216,11 @@ fn chase_lev_local_spawn_and_work_stealing_across_workers() {
 #[test]
 fn background_quota_hard_capped_at_25_percent_under_foreground_load() {
     // 8 workers => 25% background quota = 2 slots.
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 8,
-        background_max_workers_ratio: 0.25,
+    let pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 8,
+        background_max_workers_ratio: Ratio::new(0.25).unwrap(),
         allow_background_elastic_borrow: true,
-        ..WorkerPoolConfig::default()
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
     assert_eq!(pool.background_quota(), 2);
@@ -284,11 +286,11 @@ fn background_quota_hard_capped_at_25_percent_under_foreground_load() {
 #[test]
 fn background_elastic_borrow_when_foreground_idle_and_disabled_mode() {
     // 1. Elastic borrow enabled: 4-worker pool (bg_quota = 1) runs all 4 Background tasks concurrently!
-    let pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 4,
-        background_max_workers_ratio: 0.25,
+    let pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 4,
+        background_max_workers_ratio: Ratio::new(0.25).unwrap(),
         allow_background_elastic_borrow: true,
-        ..WorkerPoolConfig::default()
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
     assert_eq!(pool.background_quota(), 1);
@@ -315,11 +317,11 @@ fn background_elastic_borrow_when_foreground_idle_and_disabled_mode() {
     );
 
     // 2. Elastic borrow disabled: even when foreground is idle, concurrency stays <= 1 (25% of 4).
-    let strict_pool = WorkerPool::new(WorkerPoolConfig {
-        worker_threads: 4,
-        background_max_workers_ratio: 0.25,
+    let strict_pool = WorkerPool::new(WorkerPoolOptions {
+        threads: 4,
+        background_max_workers_ratio: Ratio::new(0.25).unwrap(),
         allow_background_elastic_borrow: false,
-        ..WorkerPoolConfig::default()
+        ..WorkerPoolOptions::default()
     })
     .unwrap();
     let cur = Arc::new(AtomicUsize::new(0));
@@ -347,11 +349,11 @@ fn background_fast_yield_at_chunk_boundary_on_interactive_burst() {
     // 8 workers (bg_quota = 2): saturate 100% of cores via Background elastic borrowing,
     // then burst-inject Interactive queries and verify fast yield at chunk boundary & drop to <= 25%.
     let pool = Arc::new(
-        WorkerPool::new(WorkerPoolConfig {
-            worker_threads: 8,
-            background_max_workers_ratio: 0.25,
+        WorkerPool::new(WorkerPoolOptions {
+            threads: 8,
+            background_max_workers_ratio: Ratio::new(0.25).unwrap(),
             allow_background_elastic_borrow: true,
-            ..WorkerPoolConfig::default()
+            ..WorkerPoolOptions::default()
         })
         .unwrap(),
     );

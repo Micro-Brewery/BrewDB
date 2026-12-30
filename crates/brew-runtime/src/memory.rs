@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use brew_common::{BrewError, QueryId};
 
-use crate::config::{MemoryManagerConfig, MemoryWatermarks, RuntimeConfig};
+use crate::config::{MemoryManagerConfig, MemoryOptions, MemoryWatermarks};
 
 /// Four-stage engine memory pressure classification (`docs/zh/design/runtime.md` §4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1360,9 +1360,9 @@ impl MemoryManager {
         })
     }
 
-    /// Constructs a [`MemoryManager`] directly from a [`RuntimeConfig`].
-    pub fn from_runtime_config(cfg: &RuntimeConfig) -> Result<Self, BrewError> {
-        Self::new(cfg.memory_manager_config()?)
+    /// Constructs a [`MemoryManager`] directly from a [`MemoryOptions`].
+    pub fn from_options(cfg: &MemoryOptions, available_bytes: usize) -> Result<Self, BrewError> {
+        Self::new(cfg.memory_manager_config(available_bytes)?)
     }
 
     /// Returns the Level-2 [`BudgetNode`] (`PoolBudget`) for a system pool domain.

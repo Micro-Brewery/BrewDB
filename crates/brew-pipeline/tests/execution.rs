@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use brew_common::{BrewError, BrewResult, ErrorKind, QueryId};
 use brew_pipeline::*;
-use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
+use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolOptions};
 use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn pool(worker_threads: usize) -> WorkerPool {
-    WorkerPool::new(WorkerPoolConfig {
-        worker_threads,
+    WorkerPool::new(WorkerPoolOptions {
+        threads: worker_threads,
         ..Default::default()
     })
     .unwrap()
