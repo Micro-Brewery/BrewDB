@@ -581,3 +581,43 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     );
     assert!(io.metrics_snapshot().readahead_shrink_total >= 1);
 }
+
+#[test]
+fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
+    use brew_runtime::{AlignedBufferPool, AllocationPriority::Normal, BudgetDomain};
+    let mm = MemoryManager::new(MemoryManagerConfig {
+        thread_slab_bytes: 1,
+        ..Default::default()
+    })
+    .unwrap();
+    let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
+    let target = mm.pool_budget(BudgetDomain::BufferManager).unwrap();
+    let io = mm.pool_budget(BudgetDomain::IoBuffer).unwrap();
+    target.set_limit_bytes(1).unwrap();
+    assert!(pool.try_acquire(usize::MAX, 4096, Normal).is_err());
+    assert!(pool.try_acquire(1, 3, Normal).is_err());
+    let mut buf = pool.try_acquire(2, 4096, Normal).unwrap();
+    let addr = buf.addr();
+    let before = mm.allocation_stats();
+    assert_eq!(before.live_bytes, 4096);
+    assert!(buf.detach_and_transfer_budget(&target).is_err());
+    drop(buf);
+    assert_eq!(pool.cached_bytes(), 4096);
+    assert_eq!(io.allocation_stats(), before);
+    let mut reused = pool.try_acquire(1, 4096, Normal).unwrap();
+    assert_eq!(reused.addr(), addr);
+    assert_eq!(mm.used_bytes(), 4096);
+    assert_eq!(mm.allocation_stats(), before);
+    target.set_limit_bytes(4096).unwrap();
+    reused.detach_and_transfer_budget(&target).unwrap();
+    assert_eq!(mm.allocation_stats(), before);
+    assert_eq!(io.allocation_stats().live_bytes, 0);
+    assert_eq!(target.allocation_stats().live_bytes, 4096);
+    drop(reused);
+    assert_eq!(pool.cached_bytes(), 0);
+    assert_eq!(mm.used_bytes(), 0);
+    drop(pool.try_acquire(1, 4096, Normal).unwrap());
+    assert_eq!(pool.drain_cached(), 4096);
+    assert_eq!(mm.used_bytes(), 0);
+    assert_eq!(mm.allocation_stats().freed_bytes, 8192);
+}

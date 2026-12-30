@@ -267,7 +267,7 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MemoryManager, MemoryManagerConfig};
+    use crate::{AlignedBufferPool, MemoryManager, MemoryManagerConfig};
 
     #[test]
     fn null_from_host_rolls_back_after_admission() {
@@ -302,6 +302,13 @@ mod tests {
         assert!(arena.allocate(16, 8).is_err());
         arena.allocate(4, 4).unwrap()[0] = 2;
         assert_eq!(first[0], 1);
+        assert_eq!(mm.used_bytes(), 80);
+        let pool = AlignedBufferPool::new(4096, 65536, &mm).unwrap();
+        FAIL_NEXT.set(true);
+        assert!(
+            pool.try_acquire(1, 4096, AllocationPriority::Normal)
+                .is_err()
+        );
         assert_eq!(mm.used_bytes(), 80);
         drop((arena, bytes));
         assert_eq!(mm.used_bytes(), 0);
