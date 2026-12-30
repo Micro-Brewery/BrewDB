@@ -433,16 +433,17 @@ EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配�
  ├── PoolBudget::MetaStore          (Cellar Head Log 状态、增量 Checkpoint Pack 编码与 Mem-tier 缓冲)
  ├── PoolBudget::IoBuffer           (IoManager 4 KiB 对齐页缓冲池与通道有界缓冲)
  ├── PoolBudget::Background         (Compaction / TTL / GC / System Log 缓冲)
- └── QueryBudget[QueryId]           (每查询独立预算节点，含每查询固定上限与 Spill Hook 注册表)
-      └── MemoryReservation         (算子/数据结构持有的 RAII 预留凭证)
+ └── PoolBudget::QueryPool
+      └── QueryBudget[QueryId]
+           └── MemoryTracker (按需启用的算子统计)
 ```
 
-所有受控分配遵循四条记账不变量：
+池和查询各自对应一个 `MemoryTracker`。可选的算子叶节点只增加统计，继承父级准入限制并共享其 Spill 注册表。`MemoryManager` 协调引擎限额、水位、活跃查询与回收。同一棵树负责预留准入和受管容量归属。
 
-1. **先预留后分配**：申请 `MemoryReservation` 立即扣减可用预算；实际向系统分配器分配内存时将预留额度转为已用额度，不重复计费；
-2. **先获批后扩容**：缓冲区/哈希表扩容前必须调用 `reservation.try_grow(delta)` 获批差额，拒绝时原数据保持不变；
-3. **未用及时归还与 `Drop` 兜底**：算子收缩缓冲或释放空间时调用 `shrink(bytes)` 立即返还，`MemoryReservation::drop` 保证释放全部剩余额度；
-4. **共享缓冲单次计费**：多个只读引用共享同一底层缓冲区（如共享缓存块或只读广播字典）时，底层分配仅计一次，直至最后一个引用释放并真正回收内存后才归还额度。
+1. 先预留再申请存储。`MemoryReservation` 只持有归属 Tracker、字节数和优先级。
+2. 预留可按差额增长。替换内存块时，旧块仍有效，新块必须按完整容量获批。
+3. 先释放物理存储再归还额度。普通归还可以补充当前线程的 slab。
+4. 共享 `Arc<Allocation>` 仅计费一次，最后一个引用可在任意线程释放。
 
 ### 4.2 Thread-Local Slab 无锁热路径
 
@@ -460,10 +461,8 @@ EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配�
 当算子间或组件间移交独占缓冲区所有权（例如 `IoManager` 将读入的独占块交接给 `BufferManager`，或扫描侧将独占物化缓冲转交上游汇聚算子）时，必须通过 `MemoryReservation::transfer_to(&target_budget)` 完成原子计费切换：
 
 1. **同引擎零增量校验**：源预算 `source` 与接收方预算 `target` 隶属同一 `EngineBudget`，移交前后 `EngineBudget.used` **严格零变化**；
-2. **接收方额度前置校验**：先对 `target` 执行原子 `try_accept_transfer(bytes)` 校验是否超过 `target` 自身额度上限（不增加 `EngineBudget.used`）；
-3. **原子提交或回滚**：
-   - 校验成功：`source` 原子减记 `bytes`，`MemoryReservation` 内部指针切换至 `target`，所有权与计费同步完成移交；
-   - 校验失败：返回 `ErrorKind::ResourceExhausted`，原持有方 `source` 继续保有缓冲区所有权与计费，无任何半状态。
+2. 检查接收方路径，跳过共同祖先。限额检查失败会回滚临时扣款，保留原归属。跨引擎移交返回输入错误。
+3. 成功后只减记源路径上共同祖先以下的节点并重新绑定凭证。`Allocation::transfer_to` 同步迁移容量归属。共同祖先的预留、持有容量和峰值保持不变。并发读取不同节点时可能观察到移交的不同阶段。
 
 ### 4.4 四段水位与跨查询回收
 
@@ -510,7 +509,7 @@ pub trait SpillHandle: Send + Sync {
 }
 
 pub struct MemoryReservation {
-    budget: Arc<BudgetNode>,
+    tracker: Arc<MemoryTracker>,
     reserved_bytes: usize,
     priority: AllocationPriority,
 }
@@ -520,13 +519,32 @@ impl MemoryReservation {
     pub fn grow_or_reclaim(&mut self, delta: usize, timeout: Duration) -> Result<(), BrewError>;
     pub fn shrink(&mut self, bytes: usize);
     /// 原子移交独占缓冲区所有权与计费；失败时原持有方保持不变。
-    pub fn transfer_to(&mut self, target: &Arc<BudgetNode>) -> Result<(), BrewError>;
+    pub fn transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError>;
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) { /* 经 Thread-Local Slab 或直接归还剩余 reserved_bytes */ }
 }
 ```
+
+### 4.5 受管分配（M0.3d）
+
+`MemoryManager::pool_budget` 与 `create_query_budget` 返回 `Arc<MemoryTracker>`。将其交给 `Allocator::new`（普通优先级）或 `with_priority`。每个需统计的算子调用一次 `for_operator()`，跨任务克隆该分配器。叶节点只记录实际凭证字节数，拒绝设置本地限额，与父节点共享 slab。任务迁移无需在线程上绑定归属。
+
+| 指标 | 含义 |
+| --- | --- |
+| `used_bytes`、`peak_used_bytes` | 已占预算，查询、池与引擎层包含 slab 未用余额。即使后续准入失败，临时预留也可能抬高峰值。 |
+| `allocation_stats()` 或快照中的 `managed` | 分配成功的 Layout 容量和峰值，包含空闲池缓冲及 Arena 底层块，排除元数据、分配器内部余量和非受管内存。 |
+| 累计字节数 | 静止时持有量 = 分配 + 转入 − 释放 − 转出。并发更新期间独立采样的原子字段可能存在时间差。移交不增加物理分配或释放总量。 |
+| 进程 RSS | 操作系统独立观测的驻留量，含其他内存。释放底层块不保证 RSS 随之下降。 |
+
+`allocate(layout)` 自动预留。显式准入后，`allocate_reserved(layout, reservation)` 按值消费凭证，即使预算恰好用满也无需再扣款。归属节点身份与优先级必须完全一致。不匹配或空布局返回输入错误，额度不足或宿主返回空指针则返回资源不足。多余额度经 `shrink` 归还。所有错误均按 slab 策略归还整张凭证。调用者可提前拆分凭证以保留备用额度。
+
+`Allocation` 持有对齐且初始清零的存储和凭证，仅通过凭证获取归属。`resize(bytes)` 检查布局溢出，缩小时也预留第二块完整容量，复制共同前缀，扩容尾部清零。失败保留原地址、内容和归属。全局分配器由宿主选择。宿主或操作系统直接终止进程不在可恢复范围内。
+
+`Arena::allocate(bytes, align)` 借出互不重叠的对齐字节切片，在地址稳定的底层块内检查并推进游标。只按底层块计费，超大请求单独分配足够大的块。独占 `reset` 至多保留首个常规块，复用时可能读到旧内容。独占 `clear` 或析构释放全部块。Rust 借用规则防止切片仍在使用时重置或释放。
+
+对齐 I/O 池只消费一次准入凭证，空闲链表保留原分配对象供复用。回收、销毁池中空闲项或非缓存对象最后释放时才归还。独占移交成功后脱离回收池。下游可用地址稳定、只读的 `BufferPin` 封装分配对象。Pipeline 集成测试验证零拷贝切片、错位拒绝、解除 Pin 与跨线程最后释放，保持 Runtime 与 Vector 无依赖。
 
 ## 5. `BufferManager` 抗扫描块缓存与 `CachedBlockPin` 契约
 
@@ -771,7 +789,7 @@ pub trait IoBackend: Send + Sync {
 
 ## 8. 模块级验收与故障注入清单
 
-以下 8 项模块级验收测试直接落地在 `brew-runtime` 与 `brew-pipeline` 的单元、并发压测与故障注入测试套件中（零 SQL 与存储引擎依赖即可确定性运行）：
+以下 9 项模块级验收测试直接落地在 `brew-runtime` 与 `brew-pipeline` 的单元、并发压测与故障注入测试套件中（零 SQL 与存储引擎依赖即可确定性运行）：
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
@@ -783,3 +801,4 @@ pub trait IoBackend: Send + Sync {
 | 6 | **按 Query 去重 Pin 上限验证** | 设定单查询固定上限为 12 MiB；让 Query A 对同一个 8 MiB 缓存块固定两次、Query B 固定一次；随后 A 尝试额外固定另一个 8 MiB 块；接着 A 依次解除两次固定，最后 B 解除固定并触发淘汰 | 两次固定后 Engine 总缓存仅占 8 MiB，A 与 B 的 `pinned_bytes` 均为 8 MiB；A 申请第二个 8 MiB 块超过 12 MiB 上限被拒绝（`ErrorKind::ResourceExhausted`）；A 第一次解固定后仍计 8 MiB，第二次解固定后归零而 B 仍可读；B 解固定且块淘汰释放后 Engine 归还 8 MiB |
 | 7 | **`O_DIRECT` 4 KiB 非对齐读/尾块截断精确性及 `tmpfs` 降级测试** | 在支持 `O_DIRECT` 的 Linux 本地文件系统上，对随机非对齐偏移与长度（如 `offset = 13, len = 5000`、`offset = 4095, len = 2`）执行读校验；执行结尾不足 4 KiB（如 `8192 + 37` B）的顺序写与最终 Flush/重开校验；再将目标路径指向 `tmpfs`（或关闭 `runtime.io.direct_enabled`）重复读写 | 非对齐读返回字节与源数据逐字节一致且准确上报 `backend_read_bytes >= logical_read_bytes`；尾块写入后磁盘精确文件长度为 `8229` B 且重开校验和通过；`tmpfs` 环境记录清晰降级告警并经 Buffered I/O + `posix_fadvise` 无报错通过 |
 | 8 | **后台 Compaction 遇高优交互查询在 Morsel 边界快速让出测试** | 先仅运行后台 `Background` Compaction Pipeline 使其通过弹性借用占满 100% 计算核；稳定后突发注入一批 `Interactive` 点查任务，测量交互任务从提交到获取 `WorkerLease` 的排队尾延迟与后台活跃核数变化 | 后台任务在当前 Morsel/Chunk（默认 `8192` 行）边界立即检测到前台压力信号并归还借用的 `WorkerLease`，后台并发快速回落至 `<= 25%` 配额，`Interactive` 任务 P99 调度排队延迟受单 Chunk 计算耗时严格封顶 |
+| 9 | 受管分配 | 准入后注入空指针，父级限额拒绝移交，临近限额扩缩，复用 I/O 缓冲，重置 Arena 并跨线程释放共享 Pin | 无重复计费，冲刷 slab 后无泄漏。失败保留原数据，仅统计底层块，移交全程引擎总量不变。 |

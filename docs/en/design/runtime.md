@@ -433,16 +433,17 @@ EngineBudget (total managed cap: default 75%–80% of available RAM, configurabl
  ├── PoolBudget::MetaStore          (Cellar Head Log state, incremental Checkpoint Pack encoding, and Mem-tier buffers)
  ├── PoolBudget::IoBuffer           (IoManager 4 KiB aligned page pool and bounded channel buffers)
  ├── PoolBudget::Background         (Compaction / TTL / GC / System Log buffers)
- └── QueryBudget[QueryId]           (per-query budget node with per-query pin cap & Spill hook registry)
-      └── MemoryReservation         (RAII reservation token held by operators/structures)
+ └── PoolBudget::QueryPool
+      └── QueryBudget[QueryId]
+           └── MemoryTracker (optional operator statistics)
 ```
 
-All managed allocations obey four accounting invariants:
+Each pool and query is a `MemoryTracker`. The optional operator leaf adds statistics and inherits admission and the spill registry from its parent. `MemoryManager` coordinates engine limits, watermarks, active queries and reclamation. The same tree admits reservations and attributes managed backing capacity.
 
-1. **Reserve before allocate:** Acquiring a `MemoryReservation` immediately reduces available capacity; allocating from the system allocator converts reservation into actual usage without double counting;
-2. **Approve delta before growth:** Growing a buffer or hash table must first call `reservation.try_grow(delta)` to secure the delta; on rejection, existing allocations stay intact;
-3. **Prompt return and `Drop` safety:** Shrinking buffers returns capacity immediately via `shrink(bytes)`, and `MemoryReservation::drop` deterministically releases any remaining bytes;
-4. **Single accounting for shared buffers:** Multiple read-only references sharing one underlying buffer (e.g., a cached block or shared dictionary) charge `EngineBudget` once and return capacity only when the underlying allocation is actually freed.
+1. Reserve before requesting storage. A `MemoryReservation` owns only a tracker, byte count and priority.
+2. A reservation can grow by a delta. A replacement block needs its entire capacity admitted while the original remains live.
+3. Free physical storage before returning the charge. A normal return can replenish the current slab.
+4. Share an `Arc<Allocation>` with a single charge until its last reference drops on any thread.
 
 ### 4.2 Thread-Local Slab Lock-Free Hot Path
 
@@ -460,10 +461,8 @@ On 64–128 core servers running vectorized workloads, performing a global atomi
 When exclusive ownership of a buffer moves between operators or subsystems (e.g., `IoManager` handing a freshly loaded exclusive block to `BufferManager`, or a scan passing an owned materialization buffer to a Sink), accounting transfers atomically via `MemoryReservation::transfer_to(&target_budget)`:
 
 1. **Zero net Engine delta:** Both `source` and `target` belong to the same `EngineBudget`, so `EngineBudget.used` remains **strictly unchanged** throughout the handoff;
-2. **Pre-flight recipient validation:** First execute `target.try_accept_transfer(bytes)` atomically to verify `target`'s own quota cap (without incrementing `EngineBudget.used`);
-3. **Atomic commit or rollback:**
-   - On approval: atomically decrement `source`'s usage by `bytes` and rebind `MemoryReservation` to `target`, transferring ownership and billing together;
-   - On rejection: return `ErrorKind::ResourceExhausted`; `source` retains both buffer ownership and billing with no partial state.
+2. Check the target path up to the first shared ancestor. A failed cap check rolls back provisional charges and leaves the source owner intact. Cross-engine transfer fails with invalid input.
+3. On success debit only the source path below that ancestor and rebind the token. `Allocation::transfer_to` also moves attribution. Shared ancestors see no change to reservations, live capacity or peaks. Concurrent readers can observe different stages on distinct nodes.
 
 ### 4.4 Four-Tier Watermarks and Cross-Query Reclamation
 
@@ -510,7 +509,7 @@ pub trait SpillHandle: Send + Sync {
 }
 
 pub struct MemoryReservation {
-    budget: Arc<BudgetNode>,
+    tracker: Arc<MemoryTracker>,
     reserved_bytes: usize,
     priority: AllocationPriority,
 }
@@ -520,13 +519,32 @@ impl MemoryReservation {
     pub fn grow_or_reclaim(&mut self, delta: usize, timeout: Duration) -> Result<(), BrewError>;
     pub fn shrink(&mut self, bytes: usize);
     /// Atomically transfers exclusive buffer ownership and billing; leaves source intact on failure.
-    pub fn transfer_to(&mut self, target: &Arc<BudgetNode>) -> Result<(), BrewError>;
+    pub fn transfer_to(&mut self, target: &Arc<MemoryTracker>) -> Result<(), BrewError>;
 }
 
 impl Drop for MemoryReservation {
     fn drop(&mut self) { /* Returns remaining reserved_bytes via Thread-Local Slab or directly */ }
 }
 ```
+
+### 4.5 Managed allocation (M0.3d)
+
+`MemoryManager::pool_budget` and `create_query_budget` return `Arc<MemoryTracker>`. Pass one to `Allocator::new` (normal) or `with_priority`. Use `for_operator()` once per instrumented operator and clone the resulting allocator across tasks. Its leaf reports exact token bytes, rejects local limits and shares the parent's slab. Task migration needs no thread-local owner.
+
+| Measurement | Meaning |
+| --- | --- |
+| `used_bytes`, `peak_used_bytes` | Budget occupied by reservations, including unused slab credit at query, pool and engine levels. A provisional charge can raise the peak even if admission later fails. |
+| `allocation_stats()` or snapshot `managed` | Live and peak successful layout sizes. Includes idle pooled buffers and arena blocks. Excludes metadata, allocator slack and unmanaged storage. |
+| Cumulative bytes | At rest, live = allocated + transferred in − freed − transferred out. Sampled atomics can differ during concurrent updates. Transfers never simulate physical allocation or free. |
+| Process RSS | Independently observed OS residency, including unrelated memory. Releasing a block does not promise an RSS drop. |
+
+`allocate(layout)` reserves automatically. After explicit admission, `allocate_reserved(layout, reservation)` consumes the token by value even at a full budget. Identity and priority must match exactly. A mismatch or empty layout is invalid input. A short token or host null result is resource exhaustion. Surplus goes back through `shrink`. Every error returns the whole charge under the slab policy. Callers can split tokens before consumption to retain spare credit.
+
+`Allocation` owns the zeroed aligned storage and its token. The token alone identifies the owner. `resize(bytes)` checks layout overflow, charges a second block even for shrink, copies the common prefix and leaves a zero-filled growth tail. A failed attempt preserves address, data and owner. The host controls the global allocator. Process termination by the host or OS is outside this recovery contract.
+
+`Arena::allocate(bytes, align)` lends disjoint, aligned byte ranges. A checked bump cursor advances within stable blocks. Only backing blocks are charged. Oversized requests get a block large enough for the request. Exclusive `reset` keeps at most the first regular block and can expose previously written bytes. Exclusive `clear` or drop frees every block. Rust borrows prevent either operation with outstanding views.
+
+The aligned I/O pool consumes its admission token once. Free lists retain the allocation through reuse. Reclaim, pool destruction or final uncached drop frees it. A successful exclusive transfer detaches it from recycling. Downstream code can freeze an allocation behind a stable immutable `BufferPin`. The pipeline integration test checks zero-copy slicing, misalignment rejection, detach and remote final drop without adding a runtime/vector dependency.
 
 ## 5. `BufferManager` Scan-Resistant Block Cache and `CachedBlockPin` Contract
 
@@ -771,7 +789,7 @@ Three deterministic mechanisms handle alignment and edge cases cleanly:
 
 ## 8. Module-Level Acceptance and Fault-Injection Checklist
 
-The 8 acceptance and fault-injection tests below map directly to deterministic unit and stress suites inside `brew-runtime` and `brew-pipeline` (runnable with zero SQL or storage-engine dependencies):
+The 9 acceptance and fault-injection tests below map directly to deterministic unit and stress suites inside `brew-runtime` and `brew-pipeline` (runnable with zero SQL or storage-engine dependencies):
 
 | # | Acceptance Item | Test Setup & Fault Injection | Pass Criteria |
 | --- | --- | --- | --- |
@@ -783,3 +801,4 @@ The 8 acceptance and fault-injection tests below map directly to deterministic u
 | 6 | **Per-query deduplicated Pin cap verification** | Set per-query pin cap to 12 MiB; have Query A pin the same 8 MiB block twice and Query B pin it once; have A attempt to pin a second distinct 8 MiB block; then drop A's pins one by one, drop B's pin, and trigger eviction | Engine cache charges 8 MiB once, and both A and B record 8 MiB in `pinned_bytes`; A's second distinct 8 MiB block is rejected (`ErrorKind::ResourceExhausted`); dropping A's first pin leaves 8 MiB, dropping the second drops A to 0 while B still reads; after B unpins and eviction frees the buffer, 8 MiB returns to `MemoryManager` |
 | 7 | **`O_DIRECT` 4 KiB unaligned read, exact tail truncation, and `tmpfs` degradation** | On an `O_DIRECT`-capable Linux filesystem, verify random unaligned reads (e.g., `offset = 13, len = 5000`; `offset = 4095, len = 2`); run sequential writes ending with a sub-4 KiB tail (e.g., `8192 + 37` B) followed by close/reopen verification; repeat on `tmpfs` (or with `runtime.io.direct_enabled = false`) | Unaligned reads match source bytes exactly and report accurate `backend_read_bytes >= logical_read_bytes`; tail-block writes produce exact on-disk size `8229` B passing checksum after reopen; `tmpfs` logs a clear degradation warning and passes via Buffered I/O + `posix_fadvise` |
 | 8 | **Background Compaction fast yield at Morsel boundaries on interactive arrival** | Saturate 100% of compute cores with `Background` Compaction Pipelines via elastic borrowing; inject a burst of `Interactive` point-lookup tasks and measure interactive queue wait P99 latency and active background core count | Borrowed background workers detect the foreground signal at the next Morsel/Chunk (default `8192`-row) boundary and immediately drop their `WorkerLease`, converging background concurrency to `<= 25%` quota while bounding `Interactive` P99 scheduling latency to at most one Chunk execution slice |
+| 9 | Managed allocation | Inject null after admission, deny a parent transfer, resize near quota, recycle I/O buffers, reset arenas and drop shared pins on another thread | No duplicate charges or leaks after slab flush. Failure preserves old data. Only backing allocations count. Engine totals remain constant throughout transfers. |
