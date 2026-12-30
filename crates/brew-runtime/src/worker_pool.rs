@@ -3,8 +3,6 @@
 //!
 //! Aligned with `docs/zh/design/runtime.md` §2 and §8 (#8).
 
-mod deque;
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -15,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use self::deque::{Stealer, Worker};
 use brew_common::{BrewError, QueryId, Ratio};
 
 use crate::config::{RuntimeConfig, WorkerPoolConfig, compute_background_quota};
+use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
 
 // Eight full steal batches per worker. Excess analytical work stays runnable

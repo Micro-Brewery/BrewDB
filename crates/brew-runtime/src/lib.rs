@@ -29,6 +29,7 @@
 
 pub mod buffer;
 pub mod config;
+mod deque;
 pub mod fs;
 pub mod io;
 pub mod memory;

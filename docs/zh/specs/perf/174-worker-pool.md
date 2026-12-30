@@ -4,6 +4,8 @@
 
 ## 复现
 
+下文数据均采自模块迁移前。[PR #6](https://github.com/Micro-Brewery/BrewDB/pull/6) 单列迁移后与 Crossbeam（`3e4f424c`）、迁移前批量版（`e660b7d8`）的复测结果。在 `target/querybrew/compare.rs` 中通过 `#[path = "../../crates/brew-runtime/src/deque.rs"]` 加载私有模块。复现历史有界队列版本时，按对应提交解析路径。工作池驱动使用公开的 `WorkerPool` 接口。
+
 在同一台 Xeon Platinum 8168 虚拟机上，用 [PR #6 的驱动](https://github.com/Micro-Brewery/BrewDB/pull/6) 和 Rust 1.98.1 release 构建，限制进程使用 CPU 12–16。每轮交替先后顺序，两个版本串行执行，各预热 3 轮、采样 15 轮，每轮启动新进程。没有单独绑核。pool 场景中，主线程连续提交分析任务，每个父任务用 `spawn_local` 派生一批近乎空载的子任务，共 131,072 项。计时包含父任务、通知和停机排空。后缀为工作线程数 × 每批子任务数，0 表示直接向全局队列提交。
 
 相对于合并基线 `3e4f424c`，`23ef0218` 的 1×128、1×1024、4×128 分别慢 26.2%、12.4%、18.8%。原二进制复测分别慢 29.1%、21.5%、19.0%。

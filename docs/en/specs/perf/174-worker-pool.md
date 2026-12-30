@@ -4,6 +4,8 @@
 
 ## Reproduction
 
+The measurements below predate the module move. [PR #6](https://github.com/Micro-Brewery/BrewDB/pull/6) reports the rerun separately against Crossbeam (`3e4f424c`) and the previous batch implementation (`e660b7d8`). From `target/querybrew/compare.rs`, load the private module with `#[path = "../../crates/brew-runtime/src/deque.rs"]`. For older bounded builds, resolve the path in that checkout. The pool driver uses the public `WorkerPool` API.
+
 Use the [PR #6 driver](https://github.com/Micro-Brewery/BrewDB/pull/6) with Rust 1.98.1 release builds on the same Xeon Platinum 8168 VM. Restrict the process to CPUs 12–16 without pinning individual threads. Run the two versions sequentially, alternating their order, with three warmups and 15 samples each in fresh processes. In the pool tests the main thread continuously submits analytical parents. Each parent uses `spawn_local` to create a burst of nearly empty children, totaling 131,072 children. Timing includes parent work, notifications and shutdown. The suffix gives worker count × children per parent. Zero means direct global submission.
 
 Relative to merge base `3e4f424c`, revision `23ef0218` took 26.2%, 12.4% and 18.8% longer for 1×128, 1×1024 and 4×128. A rerun of the same binaries measured 29.1%, 21.5% and 19.0% regressions.

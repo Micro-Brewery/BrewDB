@@ -103,6 +103,7 @@ BrewDB separates the standalone service into three isolated execution domains so
 The scheduling queues combine **per-core local Chase-Lev Work-Stealing Deques** with **priority-partitioned Global Injection Queues**:
 
 - **Lock-free local fast path:** Each worker thread `i` owns a `LocalDeque[i]` (single-producer, multi-consumer Chase-Lev deque). Follow-up work produced by the same Pipeline pushes locally and pops LIFO to maximize L1/L2 cache locality.
+  - The private [`crate::deque`](../../../crates/brew-runtime/src/deque.rs) module contains the generic deque and its concurrency tests. [`WorkerPool`](../../../crates/brew-runtime/src/worker_pool.rs) chooses 256 slots per worker and manages scheduling, global queues and overflow. On a full ring it tries to transfer the oldest 32 tasks to the global Analytical queue under one lock and keep the new task local. If it cannot claim the batch, it submits the new task globally.
 - **Priority-partitioned global injection queues:** Cross-thread submissions (new requests from the network pool, I/O completion wakeups, downstream Pipelines unlocked by an `Event`) push into `GlobalQueues[Interactive | Analytical | Background]`.
 - **Deterministic task polling order (`poll_next_task`):**
   1. If the `Interactive` global queue is non-empty (or every `K = 16` consecutive local slices as a fairness check), pop from `Interactive` first so analytical local loops never starve interactive requests;

@@ -52,15 +52,15 @@ impl<T> Ring<T> {
 }
 
 /// Movable into a worker thread, but neither Clone nor Sync.
-pub(super) struct Worker<T> {
+pub(crate) struct Worker<T> {
     ring: Arc<Ring<T>>,
     _single_owner: PhantomData<Cell<()>>,
 }
 
-pub(super) struct Stealer<T>(Arc<Ring<T>>);
+pub(crate) struct Stealer<T>(Arc<Ring<T>>);
 
 impl<T> Worker<T> {
-    pub(super) fn new(capacity: usize) -> Self {
+    pub(crate) fn new(capacity: usize) -> Self {
         assert!(capacity.is_power_of_two());
         let slots = (0..capacity)
             .map(|_| Slot {
@@ -78,13 +78,13 @@ impl<T> Worker<T> {
         }
     }
 
-    pub(super) fn stealer(&self) -> Stealer<T> {
+    pub(crate) fn stealer(&self) -> Stealer<T> {
         Stealer(Arc::clone(&self.ring))
     }
 
     /// Consecutive reusable slots, capped at the requested batch size.
     /// Only the owner can reduce this count.
-    pub(super) fn spare_capacity(&self, limit: usize) -> usize {
+    pub(crate) fn spare_capacity(&self, limit: usize) -> usize {
         let bottom = self.ring.bottom.0.load(Ordering::Relaxed);
         (bottom..u64::MAX)
             .take(limit.min(self.ring.slots.len()))
@@ -92,7 +92,7 @@ impl<T> Worker<T> {
             .count()
     }
 
-    pub(super) fn push(&self, value: T) -> Result<(), T> {
+    pub(crate) fn push(&self, value: T) -> Result<(), T> {
         let bottom = self.ring.bottom.0.load(Ordering::Relaxed);
         let slot = self.ring.slot(bottom);
         // When full, bottom aliases the oldest occupied slot. This also
@@ -112,7 +112,7 @@ impl<T> Worker<T> {
     /// Only the owner can claim a range because its bottom is stable.
     /// Any thief winning a concurrent CAS invalidates the whole claim.
     /// A delayed thief may pin a slot without the deque actually being full.
-    pub(super) fn drain_oldest_if_full(&self, dest: &mut VecDeque<T>, limit: usize) -> bool {
+    pub(crate) fn drain_oldest_if_full(&self, dest: &mut VecDeque<T>, limit: usize) -> bool {
         let ring = &self.ring;
         let capacity = ring.slots.len();
         let count = limit.min(capacity);
@@ -141,7 +141,7 @@ impl<T> Worker<T> {
         true
     }
 
-    pub(super) fn pop(&self) -> Option<T> {
+    pub(crate) fn pop(&self) -> Option<T> {
         let ring = &self.ring;
         let bottom = ring.bottom.0.load(Ordering::Relaxed);
         if bottom == ring.top.0.load(Ordering::Acquire) {
@@ -178,7 +178,7 @@ impl<T> Worker<T> {
 
 impl<T> Stealer<T> {
     /// Snapshot for sizing a batch only. Each item needs its own claim.
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         let top = self.0.top.0.load(Ordering::Acquire);
         self.0
             .bottom
@@ -188,7 +188,7 @@ impl<T> Stealer<T> {
             .min(self.0.slots.len() as u64) as usize
     }
 
-    pub(super) fn steal(&self) -> Option<T> {
+    pub(crate) fn steal(&self) -> Option<T> {
         let ring = &self.0;
         loop {
             let top = ring.top.0.load(Ordering::SeqCst);
