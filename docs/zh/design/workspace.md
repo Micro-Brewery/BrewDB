@@ -218,7 +218,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 
 ### 4.5 共享指标
 
-[`brew-common::metrics`](../../../crates/brew-common/src/metrics/mod.rs) 是跨层共享的纯 `std` 契约。每个 Engine 创建自己的 `MetricsRegistry`。组件初始化时通过 `&mut self` 注册已有句柄、按需读取函数，或一组描述符和一个快照函数。无需全局单例、后台采集线程或对 Runtime 的依赖。更新直接使用克隆句柄。枚举描述符与采集只需 `&self`。
+[`brew-common::metrics`](../../../crates/brew-common/src/metrics/mod.rs) 是跨层共享的纯 `std` 契约。每个服务进程为唯一的 Engine 和共享 Runtime 创建一个 `MetricsRegistry`，所有会话和挂载库共用。`system.metrics` 和运维 HTTP `/metrics` 将读取同一实例。组件初始化时通过 `&mut self` 注册已有句柄、按需读取函数，或一组描述符和一个快照函数。注册表仍可独立构造，无需全局静态单例、后台采集线程或对 Runtime 的依赖。更新直接使用克隆句柄。枚举描述符与采集只需 `&self`。
 
 `MetricDescriptor` 包含点分名称、描述、类型、单位和最多八对静态标签。名称至少两段，每段及标签键以小写 ASCII 字母开头，后续只允许小写字母、数字和下划线。标签按键规范排序。同名指标的类型、直方图上限、单位、描述和标签键必须一致。重复序列、重复键、空值、`query_id` 等身份标签以及非法名称都会导致整批拒绝。组件应在初始化时选用有限的标签取值，注册表无法自行判断任意值的基数。
 

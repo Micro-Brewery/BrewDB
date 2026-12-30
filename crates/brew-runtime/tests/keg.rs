@@ -21,7 +21,7 @@ use brew_runtime::{
 static SERIAL: Mutex<()> = Mutex::new(());
 const MIB: usize = 1 << 20;
 
-fn engine() -> Arc<MemoryManager> {
+fn memory_manager() -> Arc<MemoryManager> {
     MemoryManager::new(
         MemoryManagerConfig {
             limit_bytes: ByteSize::from_bytes(100 * MIB as u64),
@@ -33,8 +33,8 @@ fn engine() -> Arc<MemoryManager> {
     .unwrap()
 }
 
-fn block(engine: &MemoryManager, size: usize) -> Allocation {
-    Allocator::new(engine.root_tracker().clone())
+fn block(manager: &MemoryManager, size: usize) -> Allocation {
+    Allocator::new(manager.root_tracker().clone())
         .allocate(Layout::from_size_align(size, 4096).unwrap())
         .unwrap()
 }
@@ -43,7 +43,7 @@ fn block(engine: &MemoryManager, size: usize) -> Allocation {
 fn trim_counts_only_free_pages_and_preserves_live_neighbors() {
     let _guard = SERIAL.lock().unwrap();
     KegAllocator::purge();
-    let mm = engine();
+    let mm = memory_manager();
     let before = KegAllocator::snapshot();
     drop(block(&mm, 4 * MIB));
     let mut live = block(&mm, MIB);
@@ -85,34 +85,39 @@ impl SpillHandle for Spill {
 }
 
 #[test]
-fn one_engine_can_trim_shared_pages_without_releasing_another_engines_budget() {
+fn pressure_trims_process_cache_and_preserves_live_bytes_across_queries() {
     let _guard = SERIAL.lock().unwrap();
     KegAllocator::purge();
-    let a = engine();
-    let b = engine();
-    let live = block(&b, MIB);
-    drop(block(&b, 16 * MIB));
-    let other = b.metrics_snapshot();
-    let q = a.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let mm = memory_manager();
+    let owner = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
+    let live = Allocator::new(owner.clone())
+        .allocate(Layout::from_size_align(MIB, 4096).unwrap())
+        .unwrap();
+    drop(block(&mm, 16 * MIB));
+    let other = owner.allocation_stats();
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
     let spill = Arc::new(Spill::default());
     let _registration = q.register_spill_handle(spill.clone());
-    let mut credit = q.reserve(74 * MIB).unwrap();
+    // The other query already holds 1 MiB against the same 100 MiB budget.
+    let mut credit = q.reserve(73 * MIB).unwrap();
     assert_eq!(KegAllocator::cached_bytes(), 16 * MIB);
     credit.try_grow(MIB).unwrap();
-    assert_eq!(a.pressure(), MemoryPressure::Reclaim);
+    assert_eq!(mm.pressure(), MemoryPressure::Reclaim);
     assert_eq!(KegAllocator::cached_bytes(), 15 * MIB);
     credit.try_grow(10 * MIB).unwrap();
-    assert_eq!(a.pressure(), MemoryPressure::Spill);
+    assert_eq!(mm.pressure(), MemoryPressure::Spill);
     assert_eq!(KegAllocator::cached_bytes(), 0);
     assert_eq!(spill.0.load(Ordering::Relaxed), 10 * MIB);
-    assert_eq!(a.metrics_snapshot().reclaimed_bytes_total, 0);
-    assert_eq!(b.metrics_snapshot(), other);
-    drop(block(&b, MIB));
+    assert_eq!(mm.metrics_snapshot().reclaimed_bytes_total, 0);
+    assert_eq!(owner.allocation_stats(), other);
+    drop(block(&mm, MIB));
+    assert_eq!(KegAllocator::cached_bytes(), MIB);
     credit.try_grow(7 * MIB).unwrap();
-    assert_eq!(a.pressure(), MemoryPressure::Critical);
+    assert_eq!(mm.pressure(), MemoryPressure::Critical);
     assert_eq!(KegAllocator::cached_bytes(), 0);
-    assert_eq!(a.root_tracker().reserved_bytes(), 92 * MIB);
-    assert_eq!(b.root_tracker().reserved_bytes(), MIB);
+    assert_eq!(mm.root_tracker().reserved_bytes(), 92 * MIB);
+    assert_eq!(owner.reserved_bytes(), MIB);
+    assert_eq!(owner.allocation_stats(), other);
     assert!(live.as_slice().iter().all(|&x| x == 0));
     drop(live);
     KegAllocator::purge();
@@ -132,7 +137,7 @@ impl SoftReclaimHook for FreeOnReclaim {
 fn root_denial_and_synchronous_reclaim_clear_both_batches() {
     let _guard = SERIAL.lock().unwrap();
     KegAllocator::purge();
-    let mm = engine();
+    let mm = memory_manager();
     let buffer = block(&mm, 4 * MIB);
     drop(block(&mm, 2 * MIB));
     let credit = mm.root_tracker().reserve(70 * MIB).unwrap();
@@ -164,7 +169,7 @@ fn root_denial_and_synchronous_reclaim_clear_both_batches() {
 fn concurrent_allocation_resize_trim_and_purge_never_touch_live_blocks() {
     let _guard = SERIAL.lock().unwrap();
     KegAllocator::purge();
-    let mm = engine();
+    let mm = memory_manager();
     let before = KegAllocator::snapshot();
     let barrier = Barrier::new(5);
     thread::scope(|scope| {
@@ -235,7 +240,7 @@ fn speculative_slab_refill_is_not_a_hard_denial() {
 }
 
 #[test]
-fn process_metrics_match_one_cache_snapshot_without_engine_registration() {
+fn process_metrics_match_one_cache_snapshot_and_outlive_the_manager() {
     use brew_common::{
         MetricValue::{Counter, Gauge},
         MetricsRegistry,
@@ -243,15 +248,26 @@ fn process_metrics_match_one_cache_snapshot_without_engine_registration() {
     let _guard = SERIAL.lock().unwrap();
     KegAllocator::purge();
     let mut registry = MetricsRegistry::new();
+    let mm = memory_manager();
+    mm.register_metrics(&mut registry).unwrap();
     KegAllocator::register_metrics(&mut registry).unwrap();
     assert!(KegAllocator::register_metrics(&mut registry).is_err());
-    let mm = engine();
     drop(block(&mm, 2 * MIB));
     drop(block(&mm, MIB));
     KegAllocator::trim(MIB);
-    drop(mm);
     let s = KegAllocator::snapshot();
+    let live = registry.collect().unwrap().samples;
+    assert!(
+        live.iter()
+            .any(|s| s.descriptor.name == "memory.used_bytes")
+    );
+    drop(mm);
     let samples = registry.collect().unwrap().samples;
+    assert!(
+        samples.iter().eq(live
+            .iter()
+            .filter(|s| s.descriptor.name.starts_with("keg.")))
+    );
     let expected = [
         ("keg.cached_bytes", Gauge(s.cached_bytes as i128)),
         ("keg.cached_ranges", Gauge(s.cached_ranges as i128)),
