@@ -2,7 +2,7 @@
 
 中文 · [English](../en/roadmap.md)
 
-> **架构基线**　本路线图严格承接已定稿的 L0/L1 架构与全部 7 篇 L2 子系统详细设计，基于统一对象存储原生（Object-Native）Cellar 协议（单协议覆盖 S3/GCS/Azure、`file://` 与 `mem://`，零外部元数据数据库与外部协调服务），以 **21 个已定稿 Workspace 成员（19 个库 Crate + 2 个二进制入口）** 为代码边界，按 **6 个里程碑阶段（M0–M5） / 26 个可独立 PR 验收的细粒度 Slice（外加 1 个可选延后演进 Slice `M5.5`）** 推进单机独立数据库服务重写。单表事务经单次 Head CAS 保证可串行化（不变量 I12）；跨表事务经 2PC 保证**写侧原子提交（全有或全无，不变量 I6）**，**不提供跨表原子快照隔离**。
+> **架构基线**　本路线图严格承接已定稿的 L0/L1 架构与全部 7 篇 L2 子系统详细设计，基于统一对象存储原生（Object-Native）Cellar 协议（单协议覆盖 S3/GCS/Azure、`file://` 与 `mem://`，零外部元数据数据库与外部协调服务），以 **21 个已定稿 Workspace 成员（19 个库 Crate + 2 个二进制入口）** 为代码边界，按 **6 个里程碑阶段（M0–M5） / 27 个可独立 PR 验收的细粒度 Slice（外加 1 个可选延后演进 Slice `M5.5`）** 推进单机独立数据库服务重写。单表事务经单次 Head CAS 保证可串行化（不变量 I12）；跨表事务经 2PC 保证**写侧原子提交（全有或全无，不变量 I6）**，**不提供跨表原子快照隔离**。
 
 ## 1. 文档定位与推进原则
 
@@ -16,39 +16,40 @@
 ### 1.2 四条工程推进硬准则
 
 1. **体积可控（1–2 PR 闭环）**：每个 Slice 的代码改动与测试闭环严格控制在 1–2 个可独立审查、独立合入 `main` / 主开发分支的 PR 规模内，禁止跨数周堆积不可审查的巨型分支。
-2. **依赖显式（DAG + 并行通道）**：所有 Slice 严格遵循 [workspace.md](design/workspace.md) 的 5 层单向依赖 DAG；`M0.1` 冻结公共契约与 CI 护栏后即刻开启 4 条独立并行工作流，避免团队在单一关键路径上空转等待。
+2. **依赖显式（DAG + 并行通道）**：所有 Slice 严格遵循 [workspace.md](design/workspace.md) 的 5 层单向依赖 DAG；`M0.1`–`M0.2` 冻结 `brew-common` 与 `brew-vector` 公共数据面契约及 CI 护栏后即刻开启 4 条独立并行工作流，避免团队在单一关键路径上空转等待。
 3. **门禁先行（正/负例自动化验收）**：每个 Slice 必须自带可执行自动化测试与确定性门禁（含存储契约 C1–C9 正/负例、协议不变量 I1–I16 模型检验、压缩态 vs 强制 `Flat` 差分对照、紧缩 `QueryBudget` 强制 Spill 零 OOM 等价验证），未达门禁不得合入。
-4. **契约优先（Trait / Schema / Guardrail 先行）**：先冻结 `brew-common` 强类型 ID / `BrewError` / `RawBufferPin`、Protobuf Wire Schema、Store Contract C1–C9 抽象与 CI 依赖图护栏，再展开上层业务实现，杜绝返工与跨层耦合。
+4. **契约优先（Trait / Schema / Guardrail 先行）**：在 M0 一次性冻结 `brew-common` 基础契约、`brew-vector` 核心数据面（`Schema`/`Vector` 11 种 `Form`/`Chunk`/`Selection`/`RawBufferPin` 借用/`DictIdentity`）、共享 Runtime/Pipeline 底座、Store Contract C1–C9 抽象与 CI 依赖图护栏，并在 M1–M5 各入口 Slice 落实「契约 PR 先行」，彻底杜绝临时占位与跨层返工。
 
 ## 2. 宏观阶段总览（M0–M5）
 
 | 阶段 | 阶段名称与核心目标 | 核心 Slice 集合 | 阶段端到端能力 | 阶段出口门禁（Exit Gate） |
 | --- | --- | --- | --- | --- |
-| **M0** | **工程底座与存储契约**：建立 21 成员 Workspace、共享 Runtime / Pipeline 骨架与条件写存储底座 | `M0.1`–`M0.3`（3 个） | 可编译的 5 层 Workspace、无丢唤醒 Morsel 执行引擎、分层内存与 S3-FIFO 块缓存、跨 S3/`file://`/`mem://` 的条件写存储层 | 8 条架构依赖护栏 0 违例；10 万次挂起/唤醒竞态 0 丢唤醒；Store Contract **C1–C9** 正/负例全过；`file://` 随机 `SIGKILL` 恢复 100% 通过 |
+| **M0** | **工程底座、数据面与存储契约**：建立 21 成员 Workspace、`brew-vector` 核心数据面、共享 Runtime / Pipeline 骨架与条件写存储底座 | `M0.1`–`M0.4`（4 个） | 可编译的 5 层 Workspace、冻结的 `brew-vector` 11 种 `Form` 数据面与 `DictIdentity` 契约、面向真实 `Chunk` 的无丢唤醒 Morsel 引擎、分层内存与 S3-FIFO 块缓存、跨 S3/`file://`/`mem://` 的条件写存储层 | 8 条架构依赖护栏 0 违例（含 `brew-vector` 零 `brew-runtime` 依赖）；`Buffer::Pinned` 对齐与 `DictIdentity` 门禁通过；10 万次挂起/唤醒竞态 0 丢唤醒；Store Contract **C1–C9** 正/负例全过；`file://` 随机 `SIGKILL` 恢复 100% 通过 |
 | **M1** | **Cellar Object-Native Metastore 内核**：完成 Head Log、租约 Fencing、增量 Checkpoint Pack、2PC 与三段式 GC | `M1.1`–`M1.5`（5 个） | 载荷透明的 Head Log + 确定性 `TableState` + `catalog/` Name Registry + 跨表 2PC 写原子性 + 无读侧写入三段式 GC | Stateright 风格模型检验覆盖全部 **I1–I16** 正例 `holds` 与负例 `rule-required` 必现反例；Trace 回放 100% 通过；冷开 2 RTT 与 `READ_BACK_WAIT` 收敛通过 |
 | **M2** | **Vortex、主键索引与表存储闭环**：完成自研列式文件、4 KiB 主键 LSM-SST、Mem-tier、DV、统计、TTL 与 Compaction | `M2.1`–`M2.5`（5 个） | 不依赖 SQL 层即可独立读/写/点查/更新/压缩/清理的完整对象原生 Cellar 表存储引擎 | `brew-vortex` 纯标准模式与官方参考双向交叉读写 100% 一致；13 编码压缩率零回归；PK Bloom 缺失键过滤 >99%；**I16** 原子清 Shadow 与手动 `REWRITE` / 独立 Index Compaction 全通过 |
-| **M3** | **向量引擎与最小 SQL 闭环（Walking Skeleton）**：打通 `brew-vector`、`brew-expr`、`brew-functions`、SQL 前端与基础执行 | `M3.1`–`M3.4`（4 个） | 进程内可通过 `brew-engine` 在 `file://` 与 S3 兼容存储双路径端到端执行基础建表、写入、扫描、主键点查与简单分析 SQL | 11 种 `Form` × `Selection` × `Validity` 与强制 `Flat` 100% 等价；零独立 `FunctionRegistry`；Cellar Scan `S`/`G`/`T` 与 `QueryExpired` 故障注入通过；双存储路径端到端 SQL 用例全绿 |
+| **M3** | **向量引擎内核与最小 SQL 闭环（Walking Skeleton）**：补齐 `brew-vector` 完整算子原语、`brew-expr`、`brew-functions`、SQL 前端与基础执行 | `M3.1`–`M3.4`（4 个） | 进程内可通过 `brew-engine` 在 `file://` 与 S3 兼容存储双路径端到端执行基础建表、写入、扫描、主键点查与简单分析 SQL | 11 种 `Form` × `Selection` × `Validity` 与强制 `Flat` 100% 等价；零独立 `FunctionRegistry`；Cellar Scan `S`/`G`/`T` 与 `QueryExpired` 故障注入通过；双存储路径端到端 SQL 用例全绿 |
 | **M4** | **完整优化器、可控 Spill 重算子与外部格式**：补齐去相关、DPccp、全套 Spill 重算子、I12 DML 与 `brew-formats` | `M4.1`–`M4.5`（5 个） | 具备完整分析 SQL 能力（TPC-H / ClickBench / 关联子查询 / 窗口）、紧缩内存稳定落盘、I12 可串行化 DML 与 5 类外部格式互操作 | DuckDB 差分测试核心分析集 100% 等价；DPccp 20 次重复规划字节一致；5%–15% `QueryBudget` 强制 Spill 零 OOM 等价；异构字典混合分组 0 错并；`brew-cellar` 静态依赖零重格式污染 |
 | **M5** | **服务层、双协议与可观测性交付**：交付独立 `brewdb` 服务、BrewTap V1、`brewtap` CLI、PG Wire v3、安全治理与整机验收 | `M5.1`–`M5.4`（4 个）+ 可选 `M5.5` | 可独立部署的单机数据库服务，支持双协议接入、TLS/SCRAM/Token、两级授权、18 张 `system.*` 视图、Ops HTTP 与完整整机/基准验证 | BrewTap 单在途/TCP 背压/`< 100 ms` 取消释放达标；`psql`/`tokio-postgres`/`psycopg`/JDBC 全绿；冷启 Fail-Closed 与优雅停机 0 泄露；启动 L0/L1 DuckDB ≥10× 与 `main` 零回归基准实测验收 |
 
 ## 3. 并行开发拓扑（DAG 与汇合点）
 
-`M0.1` 冻结公共类型、错误分类、目录骨架与 CI 依赖图护栏后，工程团队可立即展开 **4 条解耦并行工作流**（① 底座与 Metastore 线、② 列式文件与主键格式线、③ 向量引擎与 SQL 前端线、④ 验证与模型检验基建线），并在 **M2 存储闭环 → M3 Walking Skeleton → M4 分析引擎 → M5 服务整机** 四个关键里程碑汇合：
+`M0.1` 冻结公共类型、错误分类、目录骨架与 CI 依赖图护栏后，`M0.2` 随即冻结 `brew-vector` 核心数据面契约（同步开启验证基建线 `H1`）；此后工程团队即可面向真实 `Chunk` 与 11 种 `Form` 类型展开 **4 条解耦并行工作流**（① 底座与 Metastore 线、② 列式文件与主键格式线、③ 向量执行内核与 SQL 前端线、④ 验证与模型检验基建线），并在 **M2 存储闭环 → M3 Walking Skeleton → M4 分析引擎 → M5 服务整机** 四个关键里程碑汇合：
 
 ```mermaid
 flowchart LR
     M01["M0.1 Workspace 骨架与依赖门禁"]
+    M02["M0.2 brew-vector 核心数据面契约"]
 
     subgraph T1["工作流 1 · Runtime 与 Object-Native Metastore 底座线"]
         direction LR
-        M02["M0.2 Runtime 与 Pipeline 骨架"]
-        M03["M0.3 条件写原语与 Store C1–C9"]
+        M03["M0.3 Runtime 与 Pipeline 骨架"]
+        M04["M0.4 条件写原语与 Store C1–C9"]
         M11["M1.1 Head Log 与写入协议"]
         M12["M1.2 不确定写与租约 Fencing"]
         M13["M1.3 状态机 / Checkpoint Pack / 读路径"]
         M14["M1.4 catalog 注册表与跨表 2PC"]
         M15["M1.5 三段式 GC 与 I1–I16 模型检验"]
-        M02 --> M03 --> M11 --> M12 --> M13 --> M14 --> M15
+        M03 --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
     end
 
     subgraph T2["工作流 2 · 列式文件与表存储线"]
@@ -63,9 +64,9 @@ flowchart LR
         M23 --> M24 --> M25
     end
 
-    subgraph T3["工作流 3 · 向量执行与 SQL 前端线"]
+    subgraph T3["工作流 3 · 向量执行内核与 SQL 前端线"]
         direction LR
-        M31["M3.1 brew-vector / brew-expr / DictIdentity"]
+        M31["M3.1 brew-vector 算子原语与 brew-expr 融合内核"]
         M32["M3.2 Parser / Binder / system 函数注册"]
         M31 --> M32
     end
@@ -78,13 +79,14 @@ flowchart LR
     end
 
     M01 --> M02
-    M01 --> M21
-    M01 --> M31
+    M02 --> M03
+    M02 --> M21
+    M03 --> M21
+    M02 --> M31
     M01 --> H1
 
-    H1 -.->|"驱动验收"| M03
+    H1 -.->|"驱动验收"| M04
     H2 -.->|"驱动验收"| M15
-    M31 -.->|"压缩 Form 映射"| M21
     M13 --> M22
     M15 --> M23
 
@@ -141,13 +143,55 @@ flowchart LR
     G_M4 --> M51
 ```
 
-## 4. 细粒度 Slice 清单（M0–M5，26 个核心 Slice + 1 个可选演进 Slice）
+## 4. 各模块核心接口冻结阶段与契约先行规范
+
+为在并行开发中同时避免“因底层缺失被迫写临时占位类型导致大面积返工”和“在未触及真实约束前过早锁死高层签名导致僵化”，全仓 21 个成员实行**三层分阶段接口冻结策略**。
+
+### 4.1 三层接口冻结策略
+
+1. **文档级契约（已完成）**：L0/L1 架构与全部 7 篇 L2 子系统详细设计已固化 21 个成员的职责边界、5 层单向依赖 DAG、15 类强类型 ID 与 `commit`/`seq` 双重编号语义、Store Contract（C1–C9）、协议不变量（I1–I16）以及 BrewTap V1 / PG Wire 线协议规范，构成全仓开发的唯一语义基线。
+2. **Layer 0/1 跨并行流共享代码接口（M0 冻结）**：凡被多条并行工作流直接引用的公共类型、数据面与底层 Trait，均在 M0 一次性冻结为真实可编译 Rust 代码，零临时占位：
+   - **`M0.1`（`brew-common`）**：冻结 15 种强类型 ID、`LogicalType`、`BrewError`/`ErrorKind`、`RawBufferPin`、`ReadView`/`Visibility`、`FileFormat`/`FileSource`、配置基元与 8 条 CI 依赖护栏；
+   - **`M0.2`（`brew-vector` 数据面）**：冻结 `Schema`、`VECTOR_SIZE = 8192`、三态 `Buffer<T>` 与 `RawBufferPin` 借用、`Validity`/`Live<'l>`、`Selection`、16B `StringView`、11 种 `#[non_exhaustive] Form`、物理 `Data`、`Chunk`、`DictIdentity` 与最小构造，使 `brew-pipeline` 与 `brew-vortex` 自首日起直接面向真实类型编译；
+   - **`M0.3`（`brew-runtime` / `brew-pipeline`）**：冻结 `WorkerPool`/`MemoryManager`/`BufferManager`/`FileSystem`/`IoManager` 资源底座 Trait 及 `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` 执行骨架；
+   - **`M0.4`（`brew-metastore` Store C1–C9）**：冻结条件写存储原语 Trait（`put_immutable`/`If-Match` CAS/`probe_conditional_writes`）及 Store Contract（C1–C9）正/负例合规接口。
+3. **子系统对外边界接口（按阶段入口 Slice「契约 PR 先行」冻结）**：M1–M5 的中高层子系统不在 M0 过早锁死签名，而是在进入对应阶段入口 Slice 时强制以**「契约 PR 先行」**方式分两步推进：
+   - **第一步（契约 PR）**：首个小 PR 仅提交该子系统对外公开的 Rust Trait、核心结构体/枚举签名、`prost` Protobuf Schema、Wire 帧结构与错误码映射，附最小编译桩与注释，经跨模块评审合入后即成为下游并行流的稳定编译基线；
+   - **第二步（实现与门禁 PR）**：在冻结签名之上填充内部算法实现、故障注入与自动化验收门禁；若后续确需调整跨 Crate 公开签名，必须以显式变更 PR 同步更新全部受影响调用方与对应 L2 设计文档。
+
+### 4.2 全仓 21 成员核心 Rust 接口冻结阶段对照表
+
+| 序号 | 成员 | 层级/类型 | 冻结机制 | 冻结入口 Slice | 冻结的核心对外接口（Trait / 类型 / Schema / 协议） |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `brew-common` | Layer 0 · `lib` | M0 冻结 | `M0.1` | 15 种强类型 ID（含 `CommitNumber`/`SequenceNumber`/`BlockId`）、`LogicalType`、`BrewError`/`ErrorKind`、`RawBufferPin`、`ReadView`/`Visibility`、`FileFormat`/`FileSource`、配置基元 |
+| 2 | `brew-vector` | Layer 0 · `lib` | M0 冻结 + 契约扩展 | `M0.2`（数据面）、`M3.1`（原语内核） | `M0.2` 冻结 `Schema`、`Vector`、11 种 `Form`、`Data`、`Chunk`、`Buffer<T>`、`Validity`/`Live<'l>`、`Selection`、`StringView`、`DictIdentity`；`M3.1` 冻结 `for_each_layout!` 算子原语与字典校验内核 |
+| 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`BudgetDomain`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`CachedBlockPin`、`FileSystem`/`IoManager`/`IoBackend` |
+| 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
+| 5 | `brew-metastore` | Layer 1 · `lib` | M0 冻结 + 契约 PR 先行 | `M0.4`（Store）、`M1.1`（Head Log） | `M0.4` 冻结条件写 Store 原语与 C1–C9 套件接口；`M1.1`–`M1.5` 按入口契约 PR 冻结 `head`/Record/`wal/` Protobuf Schema、`Writer`/`Reader`/`PreparedAttempt`、Lease JSON、Checkpoint Pack 与 `Collector` |
+| 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
+| 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.1` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
+| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M1.3`（增量扩展至 `M2.2`–`M2.5`） | `M1.3` 冻结 `TableState`、Protobuf Action、`apply(state, record)` 与读视图；`M1.4` 冻结 `catalog/` 与 2PC Schema；`M2.2`–`M2.5` 冻结 `TableStorage`（`batch_lookup`/`batch_fetch`/Mem-tier/DV/`TtlSpec`/`ReplaceFiles`） |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M1.4`（持久桥接）、`M3.2`（SQL 目录） | `M1.4` 冻结 `CatalogCommitParticipant` 与 `catalog/` Name Registry 持久化契约；`M3.2` 冻结 `CatalogSet`、不可变 `TableDefinition`、`ResolutionFingerprint` 与系统内置函数目录项契约 |
+| 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
+| 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
+| 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
+| 13 | `brew-planner` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2`（逻辑）、`M3.3`/`M4.2`（物理/代价） | `M3.2` 冻结 `Binder` 与强类型 `LogicalPlan` IR；`M3.3` 冻结 `PhysicalPlan` 与物理列位重映射接口；`M4.2` 冻结 `JoinOrderSolver` Trait 与确定性 `JoinOrderBudget` |
+| 14 | `brew-exec` | Layer 3 · `lib` | 契约 PR 先行 | `M3.3`（扫描）、`M4.3`/`M4.5`（Spill/DML） | `M3.3` 冻结 `ExecutionContext`、三类扫描算子与 Runtime Filter 接口；`M4.3` 冻结 `SpillManager` 接口；`M4.4` 冻结 `ExplainAnalyzeReport`；`M4.5` 冻结 DML Read/Write Footprint 契约 |
+| 15 | `brew-formats` | Layer 3 · `lib` | 契约 PR 先行 | `M4.5` | 基于 `FileFormat` 的 5 类外部格式表函数（`read_parquet`/`read_csv`/`read_json`/`read_ndjson`/`read_arrow`/`read_vortex`）、`COPY FROM/TO` 流式 Sink 与独立 `arrow` 内存双向转换接口 |
+| 16 | `brew-engine` | Layer 4 · `lib` | 契约 PR 先行 | `M3.4`（引擎）、`M5.1`/`M5.4`（服务/鉴权） | `M3.4` 冻结 `Engine`/`DatabaseManager`/`Session` 与结果流接口；`M5.1` 冻结启停/配置/取消接口；`M5.4` 冻结 `Authenticator`、`Authorizer`（`AuthzObject`/`PrivilegeAction`）与 `system.*` 虚拟表接口 |
+| 17 | `brew-tap` | Layer 4 · `lib` | 契约 PR 先行 | `M5.2` | `"BTAP"` 16B 帧头与 `Version = 1` Wire Schema、`brew_vec_v1`/`arrow_ipc_v1` 列式载荷编解码契约，以及默认编解码与 `client` feature（`Client`/`IngestWriter`）隔离边界 |
+| 18 | `brew-pgwire` | Layer 4 · `lib` | 契约 PR 先行 | `M5.3` | PG Wire v3 帧编解码、Simple/Extended/Pipelining/`CancelRequest` 状态机、`BrewError::ErrorKind -> SQLSTATE` 确定性映射与类型 OID 编解码契约 |
+| 19 | `brew-server` | Layer 4 · `lib` | 契约 PR 先行 | `M5.1` | `Server` 监听与优雅启停控制、`SessionRegistry`/`SessionState`、`CancelRegistry`、连接准入护栏与严格只读 Ops HTTP（`/healthz`/`/readyz`/`/metrics`）接口 |
+| 20 | `brewdb` | Layer 4 · `bin` | 契约 PR 先行 | `M5.1` | 服务端 CLI 参数、4 层优先级配置加载、`SIGTERM`/`SIGINT` 优雅停机信号契约与退出码约定 |
+| 21 | `brewtap` | Layer 4 · `bin` | 契约 PR 先行 | `M5.2` | 客户端 CLI 参数、REPL/脚本执行契约、`Ctrl-C` 跨连接 `Cancel` 语义、流式导入命令参数与 `EXPLAIN ANALYZE` 渲染约定 |
+
+## 5. 细粒度 Slice 清单（M0–M5，27 个核心 Slice + 1 个可选演进 Slice）
 
 > 所有 Slice 引用的 Crate 名称 100% 对齐 [workspace.md](design/workspace.md) 定稿的 **21 个 Workspace 成员（19 库 + 2 二进制）**，不含任何自创或废弃名称。
 
 ---
 
-### 阶段 M0 · 工程底座与存储契约（3 个 Slice）
+### 阶段 M0 · 工程底座、数据面与存储契约（4 个 Slice）
 
 #### `M0.1` · Workspace 骨架、`brew-common` 基础契约与 CI 依赖门禁
 
@@ -161,10 +205,22 @@ flowchart LR
   - `cargo check --workspace --all-targets` 零警告通过；
   - 全部 6 项静态校验清单通过（[workspace.md](design/workspace.md) 第 6.2 节）：全图严格 DAG、`brew-vector` 与 `brew-runtime` 零互依赖、`brew-metastore` 零上层/外部 DB 依赖、`brew-cellar` 零 SQL/重格式依赖、`brewtap` 零服务端依赖、`brew-server` 禁用 `brew-tap/client`。
 
-#### `M0.2` · 单机共享 Runtime 底座与无丢唤醒 Pipeline 执行骨架
+#### `M0.2` · `brew-vector` 核心数据面契约
+
+- **涉及 Crate**：`brew-vector`（Layer 0，仅依赖 `brew-common`）。
+- **前置依赖**：`M0.1`。
+- **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 2–4 节与 [query-engine.md](design/query-engine.md) 第 4.4 节）：
+  - 冻结 `Schema`、`VECTOR_SIZE = 8192`、`'static + Send + Sync` 三态 `Buffer<T>`（`Owned`/`Shared`/`Pinned` + 对齐安全校验 + `detach_pin()` + `RawBufferPin` 只读借用与精确单次记账辅助）；
+  - 冻结三态 `Validity` + `Copy` 视图 `Live<'l>` + `normalize(len)`、双态延迟 `Selection`（64 行字位图 + `OnceLock<Vec<u32>>`）、统一 16B `StringView`（单 arena `u64` 偏移布局）、11 种 `#[non_exhaustive] Form`（`Flat`/`Constant`/`Sequence`/`Dictionary`/`Gathered` 含 `fold_over_source = false`/`BitPacked`/`Rle`/`StringView`/`Fsst`/`List`/`Struct`）、物理存储 `Data` 与 `Chunk`；
+  - 冻结 `DictIdentity` 码空间身份枚举（`Local`/`SharedValuesArc`/`CellarGlobal` 与 `is_code_space_compatible`）及最小安全构造/切片/元数据访问方法；**严格不含复杂表达式求值器、压缩态融合内核与重算子原语**（归属 `M3.1`），让 `brew-pipeline` 与 `brew-vortex` 从第一天起零占位直连真实数据面。
+- **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 1.1、2、3 节与 [workspace.md](design/workspace.md) 第 5 节）：
+  - `cargo tree -p brew-vector --edges normal` 严格校验 `brew-vector` 零 `brew-runtime`/`arrow`/`parquet`/网络库依赖；
+  - 单元测试全覆盖 11 种 `Form` 与 `Chunk` 构造、`Buffer::Pinned` 非对齐拒收与 `detach_pin()` 归零、`Validity::normalize(len)` 自动坍缩、`Selection` 位图态零索引分配及 `DictIdentity::is_code_space_compatible` 正/负例边界。
+
+#### `M0.3` · 单机共享 Runtime 底座与无丢唤醒 Pipeline 执行骨架
 
 - **涉及 Crate**：`brew-runtime`、`brew-pipeline`。
-- **前置依赖**：`M0.1`（`brew-pipeline` 依赖最小 `brew-vector::Chunk` 占位契约，可与 `M3.1` 同步演进）。
+- **前置依赖**：`M0.1`、`M0.2`（`brew-pipeline` 直接面向 `M0.2` 真实 `brew-vector::Chunk` 编译，零临时占位；`brew-runtime` 部分可在 `M0.1` 后同步启动）。
 - **核心交付内容**（依据 [runtime.md](design/runtime.md) 第 2–7 节）：
   - `brew-runtime`：`WorkerPool`（同步 OS 线程池、3 级优先级 `Interactive`/`Analytical`/`Background`、Chase-Lev Work-Stealing、后台 `25%` 配额与弹性借用、`WorkerLease` Morsel/Chunk 边界让出）；`MemoryManager`（`EngineBudget`、`PoolBudget`、`QueryBudget`、`MemoryReservation`、`ThreadLocalSlab = 512 KiB`、`transfer_to` 原子移交、4 段水位 `75%/85%/92%` + `8% ReservedHeadroom` + `SpillHandle`）；分片 S3-FIFO `BufferManager`（64–256 分片、`Small 10%`/`Main 90%`/`Ghost`、按 `QueryId` 去重 Pin 上限、`CachedBlockPin` 实现 `RawBufferPin`）；`FileSystem` 与 `IoManager`（`IoUringBackend` 默认 `O_DIRECT` + 4 KiB 对齐缓冲池 + 非对齐切片/尾块截断、`tmpfs` 自动降级、`PosixPoolBackend` 回退、双资源原子准入与 15% 提交保留槽位）；
   - `brew-pipeline`：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进、7 态 `TaskState` 无丢唤醒原子状态机、`CancelToken` 与 `inflight_io == 0` 清理屏障。
@@ -172,10 +228,10 @@ flowchart LR
   - 单核慢读不阻塞热读 + 10 万次同纳秒 `commit_suspend`/`wake` 竞态压测：**0 丢唤醒、0 双唤醒、0 重复消费**；
   - 取消与迟到 I/O 清理后预留/Pin/临时文件归零；Thread-Local Slab 与 `transfer_to` 零波动；4 段水位与 `8% ReservedHeadroom` 不可透支验证；S3-FIFO 抗 5× 冷扫污染对照 LRU；按 Query 去重 Pin 上限；`O_DIRECT` 非对齐读/尾块精确截断及 `tmpfs` 降级；后台任务在 Chunk 边界快速让出。
 
-#### `M0.3` · 条件写存储原语与 Store Contract（C1–C9）合规套件
+#### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
 - **涉及 Crate**：`brew-metastore`（存储原语层）、`xtask`（故障注入/合规测试驱动）。
-- **前置依赖**：`M0.1`、`M0.2`。
+- **前置依赖**：`M0.1`、`M0.3`。
 - **核心交付内容**（依据 [metastore-txn.md](design/metastore-txn.md) 第 2 节）：
   - 抽象统一条件写对象存储接口：`put_immutable`（Create-if-absent：S3 `If-None-Match: *`、GCS `ifGenerationMatch=0`、本地 `file://` staged file + `sync_all` + `link` + 目录 sync）与 `If-Match` ETag CAS；打开期强制执行 `probe_conditional_writes`；
   - 实现三大后端：S3 兼容对象存储后端（覆盖 S3/GCS/Azure 接口契约）、耐久本地目录 `file://`（含时间戳 floor 防 ETag 复用与不确定写读回 fd/目录 sync 屏障，**明确仅进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全**）及内存 `mem://`；
@@ -192,7 +248,7 @@ flowchart LR
 #### `M1.1` · Head Log 结构、写入路径、Copy Rule 与 Group Commit
 
 - **涉及 Crate**：`brew-metastore`。
-- **前置依赖**：`M0.3`。
+- **前置依赖**：`M0.4`。
 - **核心交付内容**（依据 [metastore-txn.md](design/metastore-txn.md) 第 3–4.4 节）：
   - 定义 `head`、Record、`wal/` Batch 的 `prost` Protobuf Schema（禁 `map`、禁浮点、单次编码原字节拷贝、20 位零填充提交号、表级 `format` + `features` 含 `newest-payload`）；
   - 实现协议常量校验与预算约束：`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB`（`> 16 KiB` 溢出至 `records/<commit>-<attempt>` + BLAKE3）、`newest_payload <= 4 MiB`、批索引上限 `1,024`、`R <= B` 且 `H >= B + R + M`；
@@ -253,7 +309,7 @@ flowchart LR
 #### `M2.1` · 自研 `brew-vortex`、13 种主线对等编码与官方互操作
 
 - **涉及 Crate**：`brew-vortex`（Layer 1，零 `arrow`/`parquet`/`csv` 依赖）。
-- **前置依赖**：`M0.1`、`M0.2`（与 `M3.1` 对齐 11 种 `Form` 映射契约，可与 M1 并行开发）。
+- **前置依赖**：`M0.2`、`M0.3`（直接消费 `M0.2` 冻结的真实 `brew-vector` 11 种 `Form` 类型与 `M0.3` `brew-runtime`，可与 M1 并行开发）。
 - **核心交付内容**（依据 [cellar.md](design/cellar.md) 第 2 节）：
   - 实现 `.vortex` 4 KiB 块友好物理布局（Row Group `122,880` 行 = `15 × 8192`、Part `8,192` 行、`"VTXF"` 魔数与 CRC32C Postscript）；
   - 实现 13 种 `main`-parity 编码：7 种整数（`Constant`、`BitPacked` FastLanes 1024、`Delta`、`Rle`、`Dict`、`Sparse`、`Strided`，`MAX_DEPTH = 3`）+ 6 种字符串（`Constant`、`Plain`、`Fsst`、`Dict`、`Front`、`Lz`，`MAX_DEPTH = 2`）+ 跨列 `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`；
@@ -316,16 +372,16 @@ flowchart LR
 
 ### 阶段 M3 · 向量引擎与最小 SQL 闭环（4 个 Slice）
 
-#### `M3.1` · `brew-vector` 列式执行引擎、`brew-expr` 与 `DictIdentity` 安全契约
+#### `M3.1` · `brew-vector` 完整算子原语、`brew-expr` 压缩态融合求值与跨文件字典身份校验内核
 
 - **涉及 Crate**：`brew-vector`、`brew-expr`。
-- **前置依赖**：`M0.1`（可与 M1/M2 并行开发，需确保 `brew-vector` 零依赖 `brew-runtime`）。
-- **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 2–5 节与 [query-engine.md](design/query-engine.md) 第 4.4 节）：
-  - `brew-vector`：`VECTOR_SIZE = 8192`、`'static + Send + Sync` 三态 `Buffer<T>`（`Owned`/`Shared`/`Pinned` + 对齐安全校验 + `detach_pin()` + 精确单次记账辅助）、三态 `Validity` + `Live<'l>` + `normalize(len)`、双态延迟 `Selection`（64 行字位图 + `OnceLock<Vec<u32>>`）、统一 16B `StringView`（单 arena `u64` 偏移、`inline_key() -> Option<u128>` 含嵌入 `\0`/BLOB、`prefix_be()`/`known_order()`）、11 种 `#[non_exhaustive] Form`（含 `Gathered` `fold_over_source = false`）、物理 `Data` 与 `for_each_layout!` 宏，以及 `DictIdentity` 码空间身份契约；
+- **前置依赖**：`M0.2`（在 `M0.2` 冻结的数据面契约之上补齐完整算子原语与求值内核，可与 M1/M2 并行开发，持续保持 `brew-vector` 零依赖 `brew-runtime`）。
+- **核心交付内容**（依据 [vector-engine.md](design/vector-engine.md) 第 3–5 节与 [query-engine.md](design/query-engine.md) 第 4.4 节）：
+  - `brew-vector` 完整算子原语：基于 `M0.2` 数据面实现 `for_each_layout!` / `for_each_data!` 全量 `slice`/`take`/`compact`/`copy_rows`/`hash_batch`/`eq_batch` 原语、`StringView` `inline_key() -> Option<u128>`（含嵌入 `\0`/BLOB）与 `prefix_be()`/`known_order()` 加速内核、11 种 `Form` 规整回退及跨文件 `DictIdentity` 码空间安全校验内核（四条守卫规则与异构字典降级辅助）；
   - `brew-expr`：共享 `ExprArena` + 分阶段 `ColumnRef::{Bound,Input}` 与 `validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` + `last_use` 即时释放、多条件掩码融合（`MASK_FLOOR = 64`）、Tier-1 区间算术无溢出证明 `Fused` 融合内核（`BLOCK = 256`）、压缩穿透内核（`BitPacked`/`Dictionary`/`Rle`/`Fsst`/`Constant`）与双层 `Fallback` 慢路径观测。
 - **强制自动化验收门禁**（[vector-engine.md](design/vector-engine.md) 第 8 节第 1–6 项）：
   - 全部 11 种 `Form` × 4 种 `Selection` × 3 种 `Validity` 矩阵与强制 `Flat` 100% 逐行等价；
-  - `Buffer::Pinned` 非对齐拒收与 `detach_pin()` 归零；`COUNT(*)` 下 `Selection.indices` 零分配；`StringView` 含嵌入 `\0` 与非 UTF-8 BLOB 100% 等价；`Fused` 溢出回退与非融合报错/NULL 100% 等价；快路径双层 `Fallback` 计数严格为 `0`。
+  - 跨文件异构局部 `Dict`/`SHARED_DICT` 与同代 `CellarGlobal` 字典校验内核 100% 拦截非法码值直通；`COUNT(*)` 下 `Selection.indices` 零分配；`StringView` 含嵌入 `\0` 与非 UTF-8 BLOB 100% 等价；`Fused` 溢出回退与非融合报错/NULL 100% 等价；快路径双层 `Fallback` 计数严格为 `0`。
 
 #### `M3.2` · SQL Parser、Binder、逻辑计划 IR 与 `system` Catalog 统一函数注册
 
@@ -495,23 +551,25 @@ flowchart LR
 - **强制自动化验收门禁**（[server.md](design/server.md) 第 8 节第 3 项 RBAC 矩阵）：
   - 验证 User 直授 + 4 层 Role 继承有效权限并集、自环/间接环/并发交叉 `GRANT ROLE` 100% 拒绝、`catalog/` 持久化跨重启一致、`REVOKE` 对跨会话下一条语句零延迟生效及审计日志完整覆盖。
 
-## 5. M0 首期开工检查清单与风险控制
+## 6. M0 首期开工检查清单与风险控制
 
-### 5.1 M0 可直接派工的 PR 级子项清单
+### 6.1 M0 可直接派工的 PR 级子项清单
 
 | Slice | PR 子项 | 交付范围与目标文件 | 对应设计章节 |
 | --- | --- | --- | --- |
 | `M0.1` | `PR-0.1a` Workspace 与依赖图门禁 | 根 `Cargo.toml`、`deny.toml`、21 个成员骨架目录（`crates/*` + `bins/*`）、`xtask` 依赖图与 feature 校验命令 | [workspace.md](design/workspace.md) 第 2、5、6 节 |
 | `M0.1` | `PR-0.1b` `brew-common` 核心契约 | 15 种强类型 ID（含 `CommitNumber`/`SequenceNumber`/`BlockId`）、`LogicalType`、`BrewError`/`ErrorKind`、`RawBufferPin`、`ReadView`/`FileFormat` | [workspace.md](design/workspace.md) 第 4 节 |
-| `M0.2` | `PR-0.2a` `WorkerPool` 与 `MemoryManager` | 同步 OS 线程池、3 级优先级与 Chase-Lev Deque、后台 25% 配额/让出；3 级预算树、`ThreadLocalSlab`、`transfer_to`、4 段水位 + 8% `ReservedHeadroom` | [runtime.md](design/runtime.md) 第 2、4 节 |
-| `M0.2` | `PR-0.2b` `BufferManager`、`FileSystem` 与 `IoManager` | 分片 S3-FIFO、`CachedBlockPin`、按 Query 去重 Pin 上限；`IoUringBackend`（`O_DIRECT` + 4 KiB 池 + 尾块截断 + `tmpfs` 降级）、`PosixPoolBackend` 与双资源准入 | [runtime.md](design/runtime.md) 第 5、6 节 |
-| `M0.2` | `PR-0.2c` `brew-pipeline` 执行骨架 | `Source`/`Operator`/`Sink`、`PipelineSchedule`/`Event`、7 态 `TaskState` 无丢唤醒状态机、`CancelToken`、`inflight_io` 屏障与 10 万次竞态测试 | [runtime.md](design/runtime.md) 第 3、8 节 |
-| `M0.3` | `PR-0.3a` 条件写抽象与三后端实现 | `brew-metastore` 条件写 Trait、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
-| `M0.3` | `PR-0.3b` C1–C9 正/负例与 `SIGKILL` 套件 | 故障注入代理包装存储（丢条件/复发 ETag/丢同步/延迟）、Store Contract **C1–C9** 自动化套件与 `file://` 进程强杀恢复压测 | [metastore-txn.md](design/metastore-txn.md) 第 2.3 节、第 10.2 节 |
+| `M0.2` | `PR-0.2a` `brew-vector` 缓冲区与基础布局 | `Schema`、`VECTOR_SIZE = 8192`、三态 `Buffer<T>`（对齐校验 + `detach_pin()` + `RawBufferPin` 借用）、三态 `Validity`/`Live<'l>`、`Selection` 与统一 16B `StringView` | [vector-engine.md](design/vector-engine.md) 第 2–4.1 节 |
+| `M0.2` | `PR-0.2b` 11 种 `Form`、`Chunk` 与 `DictIdentity` | 11 种 `#[non_exhaustive] Form`、物理 `Data`、`Vector`/`Chunk` 最小构造、`DictIdentity` 码空间契约及零 `brew-runtime` 依赖与单元门禁 | [vector-engine.md](design/vector-engine.md) 第 4.2–4.3 节、[query-engine.md](design/query-engine.md) 第 4.4 节 |
+| `M0.3` | `PR-0.3a` `WorkerPool` 与 `MemoryManager` | 同步 OS 线程池、3 级优先级与 Chase-Lev Deque、后台 25% 配额/让出；3 级预算树、`ThreadLocalSlab`、`transfer_to`、4 段水位 + 8% `ReservedHeadroom` | [runtime.md](design/runtime.md) 第 2、4 节 |
+| `M0.3` | `PR-0.3b` `BufferManager`、`FileSystem` 与 `IoManager` | 分片 S3-FIFO、`CachedBlockPin`、按 Query 去重 Pin 上限；`IoUringBackend`（`O_DIRECT` + 4 KiB 池 + 尾块截断 + `tmpfs` 降级）、`PosixPoolBackend` 与双资源准入 | [runtime.md](design/runtime.md) 第 5、6 节 |
+| `M0.3` | `PR-0.3c` `brew-pipeline` 执行骨架 | `Source`/`Operator`/`Sink`（直连 `M0.2` 真实 `brew-vector::Chunk`）、`PipelineSchedule`/`Event`、7 态 `TaskState` 无丢唤醒状态机、`CancelToken`、`inflight_io` 屏障与 10 万次竞态测试 | [runtime.md](design/runtime.md) 第 3、8 节 |
+| `M0.4` | `PR-0.4a` 条件写抽象与三后端实现 | `brew-metastore` 条件写 Trait、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
+| `M0.4` | `PR-0.4b` C1–C9 正/负例与 `SIGKILL` 套件 | 故障注入代理包装存储（丢条件/复发 ETag/丢同步/延迟）、Store Contract **C1–C9** 自动化套件与 `file://` 进程强杀恢复压测 | [metastore-txn.md](design/metastore-txn.md) 第 2.3 节、第 10.2 节 |
 
-### 5.2 M0 阶段 CI 强制门禁命令
+### 6.2 M0 阶段 CI 强制门禁命令
 
-以下门禁命令自 `M0.1` 起即接入仓库 CI，并在 `M0.2`、`M0.3` 逐项累加，任一项失败直接阻断合并：
+以下门禁命令自 `M0.1` 起即接入仓库 CI，并在 `M0.2`、`M0.3`、`M0.4` 逐项累加，任一项失败直接阻断合并：
 
 ```sh
 # 1. 全 Workspace 编译与零告警检查（M0.1 起强制）
@@ -527,21 +585,24 @@ cargo tree -p brewtap --edges normal,features                 # 断言启用 bre
 cargo tree -p brew-server --edges normal,features             # 断言严禁启用 brew-tap/client
 cargo tree -p brew-vector --edges normal                      # 断言零 brew-runtime / arrow / parquet / 网络库
 
-# 3. Runtime & Pipeline 并发竞态、内存水位与 O_DIRECT 测试（M0.2 起强制）
+# 3. brew-vector 核心数据面契约、Pinned 对齐与 DictIdentity 单元测试（M0.2 起强制）
+cargo test -p brew-vector -- --nocapture                      # 覆盖 11 种 Form、Pinned 对齐/detach_pin、Validity 坍缩、Selection 位图与 DictIdentity
+
+# 4. Runtime & Pipeline 并发竞态、内存水位与 O_DIRECT 测试（M0.3 起强制）
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # 含 10 万次无丢唤醒压测、S3-FIFO、4 段水位、O_DIRECT 对齐与 tmpfs 降级
 
-# 4. Store Contract C1–C9 正/负例合规与 file:// SIGKILL 恢复测试（M0.3 起强制）
+# 5. Store Contract C1–C9 正/负例合规与 file:// SIGKILL 恢复测试（M0.4 起强制）
 cargo test -p brew-metastore --test store_contract_c1_c9      # 覆盖 mem://、file://、S3 兼容后端及全部负例包装存储
 cargo test -p brew-metastore --test local_sigkill_recovery    # 随机进程 SIGKILL 强杀重开恢复（C9）
 ```
 
-### 5.3 核心架构风险与工程防控矩阵
+### 6.3 核心架构风险与工程防控矩阵
 
 | 风险类别 | 具体风险描述 | 工程防控策略与触发红线 |
 | --- | --- | --- |
-| **关键路径误排风险** | 过早投入 SQL 语法糖或协议外壳，导致底层条件写、Head Log 并发协议或 Vortex 编码返工 | **严格执行 M0–M2 优先策略**：先在无 SQL 依赖的纯存储层用 C1–C9 与 I1–I16 模型检验锁死正确性；`M2.1`/`M3.1` 仅围绕已冻结的 `brew-common` 契约并行，绝不绕开底层契约提前硬编码 |
+| **关键路径误排风险** | 过早投入 SQL 语法糖或协议外壳，导致底层条件写、Head Log 并发协议或 Vortex 编码返工 | **严格执行 M0–M2 优先策略**：先在无 SQL 依赖的纯存储层用 C1–C9 与 I1–I16 模型检验锁死正确性；`M2.1`/`M3.1` 仅围绕已冻结的 `brew-common` 与 `M0.2` `brew-vector` 契约并行，绝不绕开底层契约提前硬编码 |
 | **跨层耦合与依赖漂移风险** | 开发中随手在 `brew-cellar` 引入 `arrow`/`parquet`，或在 `brew-vector` 引入 `brew-runtime` 导致客户端膨胀 | `M0.1` 首日落地 `cargo xtask check-deps` 与 `cargo-deny` 硬门禁，PR 级阻断任何越界依赖或 feature 污染 |
 | **协议双写脑裂与幽灵状态风险** | 试图绕过 Head CAS 走本地侧信道提交，或拆分 Mem-tier Shadow 清除与 Checkpoint 注册导致重复键/丢数 | 严格落实 **I1–I16** 正/负例模型检验与 Trace 回放；严禁任何提交横跨本地盘与远端对象存储；所有修改 `apply` 与 Head Log 协议的 PR 必须重跑全套模型检验 |
-| **跨文件字典静默错并风险** | 分组/连接算子误将单文件 Vortex `Dict`/`SHARED_DICT` 的 `is_stable == true` 当作全局字典直通合并 | `M3.1` 冻结 `DictIdentity` 契约并在 `M4.3` 强制执行双条件检验与异构字典混读回归测试，任何绕过 `DictIdentity` 的码值直通代码一律禁止合入 |
-| **大查询 OOM 与 Spill 性能回退风险** | 重算子未脱钩 `RawBufferPin` 钉死缓存，或新算子漏接 `QueryBudget`/`SpillManager` 触发 OOM Killer | 强制所有重算子在 `5%–15%` 紧缩 `QueryBudget` 下通过强制 Spill 等价验收，并在 `M0.2` 验证 `8% ReservedHeadroom` 不可被普通查询透支 |
+| **跨文件字典静默错并风险** | 分组/连接算子误将单文件 Vortex `Dict`/`SHARED_DICT` 的 `is_stable == true` 当作全局字典直通合并 | `M0.2` 冻结 `DictIdentity` 契约、`M3.1` 落地校验内核并在 `M4.3` 强制执行双条件检验与异构字典混读回归测试，任何绕过 `DictIdentity` 的码值直通代码一律禁止合入 |
+| **大查询 OOM 与 Spill 性能回退风险** | 重算子未脱钩 `RawBufferPin` 钉死缓存，或新算子漏接 `QueryBudget`/`SpillManager` 触发 OOM Killer | 强制所有重算子在 `5%–15%` 紧缩 `QueryBudget` 下通过强制 Spill 等价验收，并在 `M0.3` 验证 `8% ReservedHeadroom` 不可被普通查询透支 |
 | **性能目标脱离实测风险** | 直到项目末期才首次评测 TPC-H / ClickBench，发现压缩态回退率过高或单题回归 | 从 `M2.1`/`M3.1` 起即接入 `tally` 编码门禁与双层 `Fallback` 慢路径观测矩阵；`M4.4` 达成 SQL 正确性基线后即启用 `querybrew` 持续追踪 TPC-H / ClickBench 中位数与单题零回归 |

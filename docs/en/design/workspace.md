@@ -12,7 +12,7 @@ This is the first subsystem detailed design document for the BrewDB rewrite. It 
 
 - **`docs/en/arch/`** defines product positioning and design goals (L0) plus component responsibilities, execution paths, consistency semantics, and acceptance criteria (L1). It remains stable over time and stays decoupled from Rust crate details.
 - **`docs/en/design/`** specifies implementation-ready subsystem designs covering crate boundaries, core traits and data structures, physical formats, algorithms and thresholds, and module-level acceptance criteria.
-- **[`docs/en/roadmap.md`](../roadmap.md)** defines the Phase 1 6-phase (M0–M5) / 26 core Slice (+ optional evolution Slice `M5.5`) parallel DAG, automated verification gates, and M0 kickoff checklist.
+- **[`docs/en/roadmap.md`](../roadmap.md)** defines the Phase 1 6-phase (M0–M5) / 27 core Slice (+ optional evolution Slice `M5.5`) parallel DAG, core interface freeze rules, automated verification gates, and M0 kickoff checklist.
 
 Phase 1 maintains the following 7 subsystem detailed design documents and 1 engineering roadmap (all finalized):
 
@@ -25,7 +25,7 @@ Phase 1 maintains the following 7 subsystem detailed design documents and 1 engi
 | 5 | [cellar.md](cellar.md) | Finalized | Cellar `cellar/v1/` layout, in-house `brew-vortex`, state machine & incremental Checkpoint Packs, Mem-tier, Deletion Vectors, stats, TTL, compaction, and 3-part GC |
 | 6 | [query-engine.md](query-engine.md) | Finalized | SQL frontend, logical optimizer & budgeted DPccp, deep Cellar scan & dictionary safety, spillable heavy operators, DML/2PC, and external formats (`brew-formats`) |
 | 7 | [server.md](server.md) | Finalized | Server layer, BrewTap V1 / PG Wire, authentication & authorization (two-tier & RBAC Plan B), and `system` observability |
-| 8 | [roadmap.md](../roadmap.md) | Finalized | Phase 1 M0–M5 engineering implementation roadmap, 26 core Slices (+ optional `M5.5`), parallel DAG, and M0 kickoff gates |
+| 8 | [roadmap.md](../roadmap.md) | Finalized | Phase 1 M0–M5 engineering implementation roadmap, 27 core Slices (+ optional `M5.5`), parallel DAG, interface freeze matrix, and M0 kickoff gates |
 
 ## 2. Cargo Workspace directory and complete crate roster
 
