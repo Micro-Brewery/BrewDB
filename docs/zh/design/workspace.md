@@ -208,7 +208,7 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 
 | 迁出类型 / 能力 | 目标归属 Crate | 归属依据与桥接说明 |
 | --- | --- | --- |
-| `BufferPin`（`unsafe trait` / 所有权擦除 Pin）、`validate_vector_chunk_size` | `brew-vector` | 消费方自持 Pin 契约；与 `brew-vector::constants` 保持单一事实来源 |
+| `BufferPin`（`unsafe trait` / 所有权擦除 Pin）、`validate_vector_chunk_size` | `brew-vector` | 消费方自持 Pin 契约（合入 `brew-vector::buffer`）；批大小校验与 `brew-vector` 根常量保持单一事实来源 |
 | `CachedBlockPin`（仅暴露 `as_bytes(&self) -> &[u8]`）、`OpenPurpose` / `CachePolicy`、`FileId`、`BlockId`、`MemoryWatermarks` | `brew-runtime` | 运行时缓存、I/O 路由与内存水位统一归口，消除 `CellarManaged` 反向命名；由共同下游 `brew-vortex` / `brew-cellar` 将 `CachedBlockPin` 桥接进 `Buffer::Pinned` |
 | `LeaseGeneration`、`CommitNumber::format_20_digits()` | `brew-metastore` | 仅 Head Log 对象路径与租约 Fencing 消费 |
 | `ViewLag`（规范化 `Duration::ZERO == Linearizable`）、`DEFAULT_VIEW_LAG` | `brew-txn` | 事务读鲜度边界 `S`，供 `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` 无环共享 |

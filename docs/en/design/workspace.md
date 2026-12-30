@@ -208,7 +208,7 @@ All identifiers passed across modules, snapshots, or persistence boundaries must
 
 | Relocated type / capability | Target owner crate | Ownership rationale & bridging |
 | --- | --- | --- |
-| `BufferPin` (`unsafe trait` / ownership-erased pin), `validate_vector_chunk_size` | `brew-vector` | Consumer owns pin contract; single source of truth alongside `brew-vector::constants` |
+| `BufferPin` (`unsafe trait` / ownership-erased pin), `validate_vector_chunk_size` | `brew-vector` | Consumer owns pin contract (consolidated in `brew-vector::buffer`); single source of truth alongside `brew-vector` root constants |
 | `CachedBlockPin` (exposes `as_bytes(&self) -> &[u8]` only), `OpenPurpose` / `CachePolicy`, `FileId`, `BlockId`, `MemoryWatermarks` | `brew-runtime` | Runtime cache, I/O routing, and memory watermarks live in runtime, removing `CellarManaged` reverse naming; common downstream `brew-vortex` / `brew-cellar` bridges `CachedBlockPin` into `Buffer::Pinned` |
 | `LeaseGeneration`, `CommitNumber::format_20_digits()` | `brew-metastore` | Consumed exclusively by Head Log object keys and lease fencing |
 | `ViewLag` (canonicalizing `Duration::ZERO == Linearizable`), `DEFAULT_VIEW_LAG` | `brew-txn` | Transaction read-freshness bound `S`, shared acyclically by `brew-txn` / `brew-cellar` / `brew-planner` / `brew-exec` / `brew-engine` |
