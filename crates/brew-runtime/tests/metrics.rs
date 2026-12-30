@@ -2,7 +2,12 @@
 use std::alloc::Layout;
 use std::sync::Arc;
 
-use brew_common::{DatabaseId, MetricValue, MetricsRegistry, MetricsSnapshot, QueryId};
+use brew_common::{
+    Counter, DatabaseId, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
+    MetricsSnapshot, QueryId,
+};
+#[cfg(feature = "keg")]
+use brew_runtime::KegAllocator;
 use brew_runtime::{
     Allocator, BlockId, BufferManager, FileId, FileIdentity, FileOpenOptions, FileSystem,
     IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryPool, TaskPriority, WorkerPool,
@@ -23,7 +28,7 @@ fn value<'a>(
 }
 
 #[test]
-fn managers_share_one_sampling_pass_without_extending_worker_lifetimes() {
+fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
     let mut registry = MetricsRegistry::new();
     let mm = MemoryManager::new(Default::default(), usize::MAX).unwrap();
     let weak = Arc::downgrade(&mm);
@@ -48,16 +53,32 @@ fn managers_share_one_sampling_pass_without_extending_worker_lifetimes() {
     fs.register_metrics(&mut registry).unwrap();
     io.register_metrics(&mut registry).unwrap();
     cache.register_metrics(&mut registry).unwrap();
-    let count = registry.descriptors().count();
+    #[cfg(feature = "keg")]
+    KegAllocator::register_metrics(&mut registry).unwrap();
+
+    let descriptors: Vec<_> = registry.descriptors().cloned().collect();
+    assert!(pool.register_metrics(&mut registry).is_err());
     assert!(mm.register_metrics(&mut registry).is_err());
-    assert_eq!(registry.descriptors().count(), count);
+    assert!(cache.register_metrics(&mut registry).is_err());
+    assert!(fs.register_metrics(&mut registry).is_err());
+    assert!(io.register_metrics(&mut registry).is_err());
+    #[cfg(feature = "keg")]
+    assert!(KegAllocator::register_metrics(&mut registry).is_err());
+    assert!(registry.descriptors().eq(&descriptors));
     let before = registry.collect().unwrap();
-    assert_eq!(before.samples.len(), count);
     assert!(
-        !before
+        before
             .samples
             .iter()
-            .any(|s| s.descriptor.name.starts_with("keg."))
+            .map(|s| &s.descriptor)
+            .eq(&descriptors)
+    );
+    assert_eq!(
+        descriptors
+            .iter()
+            .filter(|d| d.name.starts_with("keg."))
+            .count(),
+        if cfg!(feature = "keg") { 6 } else { 0 }
     );
     let query = QueryId::new_v7();
     pool.submit_fn(query, TaskPriority::Interactive, |_| {})
@@ -81,7 +102,30 @@ fn managers_share_one_sampling_pass_without_extending_worker_lifetimes() {
     assert_eq!(slice.as_bytes(), &[7; 200]);
     drop((slice, handle));
     std::fs::remove_file(path).unwrap();
+    // Return a large managed allocation to the mapping cache where supported.
+    let layout = Layout::from_size_align(1 << 20, 4096).unwrap();
+    drop(
+        Allocator::new(mm.root_tracker().clone())
+            .allocate(layout)
+            .unwrap(),
+    );
     let snap = registry.collect().unwrap();
+    assert_eq!(
+        value(&snap, "memory.used_bytes", &[("domain", "engine")]),
+        &MetricValue::Gauge(mm.metrics_snapshot().root.managed.live_bytes as i128)
+    );
+    #[cfg(feature = "keg")]
+    {
+        let keg = KegAllocator::snapshot();
+        assert_eq!(
+            value(&snap, "keg.cached_bytes", &[]),
+            &MetricValue::Gauge(keg.cached_bytes as i128)
+        );
+        assert_eq!(
+            value(&snap, "keg.misses_total", &[]),
+            &MetricValue::Counter(keg.misses_total)
+        );
+    }
     let worker = pool.metrics_snapshot();
     let io_snap = io.metrics_snapshot();
     let buffer = cache.metrics_snapshot();
@@ -116,27 +160,51 @@ fn managers_share_one_sampling_pass_without_extending_worker_lifetimes() {
     );
     drop((pin, second, pool, fs, io, cache, mm));
     assert!(weak.upgrade().is_none());
-    assert!(registry.collect().unwrap().samples.is_empty());
-    assert_eq!(registry.descriptors().count(), count);
+    let remaining = registry.collect().unwrap();
+    assert!(
+        remaining
+            .samples
+            .iter()
+            .map(|s| &s.descriptor)
+            .eq(descriptors.iter().filter(|d| d.name.starts_with("keg.")))
+    );
+    assert!(registry.descriptors().eq(&descriptors));
 }
 
 #[test]
-fn separate_engines_preserve_slabs_managed_capacity_and_transfer_attribution() {
-    let a = MemoryManager::new(Default::default(), usize::MAX).unwrap();
-    let b = MemoryManager::new(Default::default(), usize::MAX).unwrap();
-    let mut left = MetricsRegistry::new();
-    let mut right = MetricsRegistry::new();
-    a.register_metrics(&mut left).unwrap();
-    b.register_metrics(&mut right).unwrap();
-    let q = a.create_query_tracker(QueryId::new_v7(), None).unwrap();
+fn late_component_conflict_rejects_the_whole_batch() {
+    let mut registry = MetricsRegistry::new();
+    let counter = Counter::default();
+    let last = MetricDescriptor::new(
+        "fs.fadvise_dontneed_total",
+        "DONTNEED hints",
+        MetricKind::Counter,
+        MetricUnit::Count,
+    );
+    registry.register_counter(last.clone(), &counter).unwrap();
+    let fs = FileSystem::local(false, 4096).unwrap();
+    assert!(fs.register_metrics(&mut registry).is_err());
+    assert!(registry.descriptors().eq([&last]));
+    counter.add(7);
+    let snapshot = registry.collect().unwrap();
+    assert_eq!(snapshot.samples.len(), 1);
+    assert_eq!(value(&snapshot, last.name, &[]), &MetricValue::Counter(7));
+}
+
+#[test]
+fn memory_metrics_preserve_slabs_managed_capacity_and_transfer_attribution() {
+    let mm = MemoryManager::new(Default::default(), usize::MAX).unwrap();
+    let mut registry = MetricsRegistry::new();
+    mm.register_metrics(&mut registry).unwrap();
+    let q = mm.create_query_tracker(QueryId::new_v7(), None).unwrap();
     let mut block = Allocator::new(q)
         .for_operator()
         .allocate(Layout::new::<[u8; 64]>())
         .unwrap();
-    let s = left.collect().unwrap();
+    let s = registry.collect().unwrap();
     let engine = [("domain", "engine")];
     let queries = [("domain", "queries")];
-    let managed = a.metrics_snapshot().root;
+    let managed = mm.metrics_snapshot().root;
     assert!(managed.reserved_bytes > managed.managed.live_bytes);
     assert_eq!(
         value(&s, "memory.reserved_bytes", &engine),
@@ -147,9 +215,9 @@ fn separate_engines_preserve_slabs_managed_capacity_and_transfer_attribution() {
         &MetricValue::Gauge(64)
     );
     block
-        .transfer_to(&a.pool_tracker(MemoryPool::IoBuffer))
+        .transfer_to(&mm.pool_tracker(MemoryPool::IoBuffer))
         .unwrap();
-    let moved = left.collect().unwrap();
+    let moved = registry.collect().unwrap();
     assert_eq!(
         value(&moved, "memory.used_bytes", &queries),
         &MetricValue::Gauge(0)
@@ -166,13 +234,9 @@ fn separate_engines_preserve_slabs_managed_capacity_and_transfer_attribution() {
         value(&moved, "memory.used_bytes", &engine),
         &MetricValue::Gauge(64)
     );
-    assert_eq!(
-        value(&right.collect().unwrap(), "memory.used_bytes", &engine),
-        &MetricValue::Gauge(0)
-    );
     drop(block);
     brew_runtime::flush_current_thread_slab();
-    let after = left.collect().unwrap();
+    let after = registry.collect().unwrap();
     assert_eq!(
         value(&after, "memory.reserved_bytes", &engine),
         &MetricValue::Gauge(0)

@@ -1,4 +1,4 @@
-//! Explicitly scoped, shared metrics with no process singleton.
+//! Shared metrics for the service process.
 //!
 //! Bind static series at startup. Cloned handles share storage,
 //! while every collection produces independent values.
@@ -209,8 +209,9 @@ struct Batch {
     read: Box<dyn Fn() -> Option<Vec<MetricValue>> + Send + Sync>,
 }
 
-/// Register once during engine setup, then share for concurrent collection.
-/// There is no process singleton and no lookup or registry lock on updates.
+/// Service startup builds one registry for the shared Runtime and all attached
+/// databases, then shares it for concurrent collection. Registries are ordinary
+/// values. Updates need no lookup or registry lock.
 #[derive(Default)]
 pub struct MetricsRegistry {
     batches: Vec<Batch>,

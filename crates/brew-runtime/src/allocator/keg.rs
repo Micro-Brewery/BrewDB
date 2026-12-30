@@ -442,7 +442,8 @@ pub struct KegCacheSnapshot {
 }
 
 impl KegAllocator {
-    /// Register the six process-wide mapping metrics once, separately from engine registries.
+    /// Register the six process-wide mapping metrics once alongside the Runtime
+    /// managers. The mapping cache remains observable after those managers drop.
     pub fn register_metrics(
         registry: &mut brew_common::MetricsRegistry,
     ) -> brew_common::BrewResult<()> {
@@ -492,7 +493,7 @@ impl KegAllocator {
         )
     }
 
-    /// Free cached mappings across all engines. This is neither RSS nor a reservation.
+    /// Free mapped bytes in the process cache. This is neither RSS nor a reservation.
     pub fn cached_bytes() -> usize {
         kept().bytes
     }

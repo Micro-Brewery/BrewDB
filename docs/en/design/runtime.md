@@ -539,7 +539,7 @@ The aligned I/O pool consumes its admission token once. Free lists retain the al
 
 `brewdb` leaves the process allocator untouched and depends directly only on `brew-server`. It has no heap feature and does not enable `brew-runtime/keg`. A later startup design will select the managed allocator through configuration. M0.3d introduces no allocator key or runtime switch. `brewtap` has no Runtime dependency.
 
-Keg uses mimalloc 2 (`v2`, `no_thp`) and OS primitives. An embedding application that also registers Keg for process allocations shares one mapping cache with the managed path. Test the host and Keg paths in separate Cargo invocations because workspace features can unify.
+Keg uses mimalloc 2 (`v2`, `no_thp`) and OS primitives. Test the host and Keg paths in separate Cargo invocations because workspace features can unify.
 
 The policy follows `brew-cli` at `63db6a1a` without its exit-time purge override. Sizes 1,025 through 131,072 bytes round to powers of two. Over-aligned requests use aligned APIs. On Linux x86_64 and AArch64, requests of at least 256 KiB with alignment at most 4 KiB use anonymous mappings. The cache keeps at most 256 ranges and 256 MiB, splits at kernel page boundaries, and clears reused bytes for zeroed requests. Growth can extend into adjacent free space, reuse another range, `mremap`, or copy. Crossing the threshold copies the prefix and frees the old block only on success. See the [measurements](../../perf/1-managed-allocation.md).
 
@@ -547,7 +547,7 @@ The cache is process-wide. `KegAllocator::cached_bytes()` reports only free mapp
 
 `snapshot()` reports `cached_bytes`, `cached_ranges` and saturating totals. A hit serves a new mapped block from a full fit. Misses include growing a shorter range. Neither counter covers mimalloc or mapped-to-mapped resizes. `trimmed_bytes_total` counts successful explicit and pressure cleanup only. `unmap_failures_total` includes automatic capacity evictions too. Detached pages awaiting completion are outside both gauges and completed totals. These numbers describe mappings. They cannot establish an RSS change or identify allocation stacks.
 
-With `keg`, each `MemoryManager` can request cleanup after synchronous reclaim and Spill callbacks. Reclaim uses the maintenance target, Spill and Critical purge, and a rejected root admission can purge even if it skipped a threshold. A speculative slab refill miss alone does nothing. One engine coalesces repeated requests of equal or lower severity for one reclaim wait step (10 ms), except when the cache grows across callbacks. Higher pressure bypasses the delay. This is best effort. Other engines can clean the same cache and later frees can repopulate it. No background task or reverse call into Runtime is involved. Physical cleanup never changes tracker charges, logical reclaimed bytes, admission or Spill targets.
+With `keg`, the shared `MemoryManager` can request cleanup after synchronous reclaim and Spill callbacks. Reclaim uses the maintenance target, Spill and Critical purge, and a rejected root admission can purge even if it skipped a threshold. A speculative slab refill miss alone does nothing. The manager coalesces repeated requests of equal or lower severity for one reclaim wait step (10 ms), except when the cache grows across callbacks. Higher pressure bypasses the delay. This is best effort. Later frees can repopulate the cache. No background task or reverse call into Runtime is involved. Physical cleanup never changes tracker charges, logical reclaimed bytes, admission or Spill targets.
 
 ## 5. `BufferManager` Scan-Resistant Block Cache and `CachedBlockPin` Contract
 
@@ -778,7 +778,23 @@ Three deterministic mechanisms handle alignment and edge cases cleanly:
 
 ### 7.2 Runtime metrics
 
-Each owner exposes `register_metrics(&mut MetricsRegistry)` using the [common contract](workspace.md#45-shared-metrics). The caller chooses the registry. Engine components capture weak references to the state they already sample. No extra writes, string construction or registry lookup are added to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
+The standalone service has one Engine. All sessions and attached databases share its Runtime and one [metrics registry](workspace.md#45-shared-metrics). Register each component once at startup. Opening a session or attaching a database adds no registrations. The [Runtime integration test](../../../crates/brew-runtime/tests/metrics.rs) exercises this assembly with real components in both builds. Service bootstrap, `system.metrics` and HTTP `/metrics` remain unwired.
+
+```rust
+let mut registry = MetricsRegistry::new();
+mm.register_metrics(&mut registry)?;
+pool.register_metrics(&mut registry)?;
+fs.register_metrics(&mut registry)?;
+io.register_metrics(&mut registry)?;
+cache.register_metrics(&mut registry)?;
+#[cfg(feature = "keg")]
+KegAllocator::register_metrics(&mut registry)?;
+let snapshot = registry.collect()?;
+```
+
+Each registration validates a whole batch before publishing it. A conflict preserves earlier batches. Startup must discard the unpublished registry on failure. The five managers use weak references. After a manager's state expires, collection skips its samples and retains its descriptors. With `keg`, the process cache remains observable after all five managers drop. Without it there are no `keg.*` descriptors or samples.
+
+No extra writes, string construction or registry lookup are added to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
 
 | Owner | M0.3e inventory and dimensions |
 | --- | --- |
@@ -787,7 +803,7 @@ Each owner exposes `register_metrics(&mut MetricsRegistry)` using the [common co
 | BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |
 | FileSystem | `fs.*` counts opens, direct and buffered operation, fallbacks, capability rejections and cache hints. No paths or event strings. |
 | IoManager | `io.*` reports alignment, concurrency, slots and use by `lane`, ring activation, read-ahead, backpressure, sync, pool capacity and logical and backend totals by `operation`. Derive ratios from the corresponding totals. |
-| KegAllocator | With `keg`, explicitly call `KegAllocator::register_metrics` on a separate process registry. One snapshot supplies `keg.cached_bytes`, `cached_ranges`, `hits_total`, `misses_total`, `trimmed_bytes_total` and `unmap_failures_total` under the same prefix. Never sum these across Engines. |
+| KegAllocator | With `keg`, one process cache snapshot supplies `keg.cached_bytes`, `cached_ranges`, `hits_total`, `misses_total`, `trimmed_bytes_total` and `unmap_failures_total` under the same prefix. Free mappings are outside `memory.used_bytes` and `memory.reserved_bytes`. Keep these measurements separate. |
 
 The inventory below describes later consumers and additional measurements. Database and purpose breakdowns, I/O timing, task tracing, query Profiles, persistent history, system tables and HTTP export remain with their owning milestones. The [histogram comparison](../../perf/2-histogram.md) measures instrument costs only.
 
@@ -815,4 +831,4 @@ The 10 acceptance and fault-injection tests below map directly to deterministic 
 | 7 | **`O_DIRECT` 4 KiB unaligned read, exact tail truncation, and `tmpfs` degradation** | On an `O_DIRECT`-capable Linux filesystem, verify random unaligned reads (e.g., `offset = 13, len = 5000`; `offset = 4095, len = 2`); run sequential writes ending with a sub-4 KiB tail (e.g., `8192 + 37` B) followed by close/reopen verification; repeat on `tmpfs` (or with `runtime.io.direct_enabled = false`) | Unaligned reads match source bytes exactly and report accurate `backend_read_bytes >= logical_read_bytes`; tail-block writes produce exact on-disk size `8229` B passing checksum after reopen; `tmpfs` logs a clear degradation warning and passes via Buffered I/O + `posix_fadvise` |
 | 8 | **Background Compaction fast yield at Morsel boundaries on interactive arrival** | Saturate 100% of compute cores with `Background` Compaction Pipelines via elastic borrowing; inject a burst of `Interactive` point-lookup tasks and measure interactive queue wait P99 latency and active background core count | Borrowed background workers detect the foreground signal at the next Morsel/Chunk (default `8192`-row) boundary and immediately drop their `WorkerLease`, converging background concurrency to `<= 25%` quota while bounding `Interactive` P99 scheduling latency to at most one Chunk execution slice |
 | 9 | Managed allocation | Inject null after admission, deny a parent transfer, resize near quota, recycle I/O buffers, reset arenas and drop shared pins on another thread | No duplicate charges or leaks after slab flush. Failure preserves old data. Only backing allocations count. Engine totals remain constant throughout transfers. |
-| 10 | Metrics | Register duplicate series and incompatible batches, collect during updates, transfer live memory and drop owners | Atomic registration, no duplicate charges, isolated Engines and exact totals after writers join. Compare six Keg process values separately. |
+| 10 | Metrics | Register duplicate series and incompatible batches, collect during updates, transfer live memory and drop owners | Failed batches leave existing readers intact. Reconcile all five managers and, when enabled, six process cache values in one registry. Verify exact totals after writers join and no duplicate charges. |

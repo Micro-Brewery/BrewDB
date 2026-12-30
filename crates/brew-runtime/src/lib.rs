@@ -5,8 +5,8 @@
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` through `PR-0.3e`)
-//! - Managers register live component snapshots with [`brew_common::MetricsRegistry`].
-//!   Process-level Keg metrics are opt-in and registered separately.
+//! - Register each manager once with the service's [`brew_common::MetricsRegistry`].
+//!   With `keg`, call `KegAllocator::register_metrics` once on that same registry.
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),
 //!   [`WorkerPoolConfig`], [`MemoryManagerConfig`], [`BufferManagerConfig`], and [`IoManagerConfig`].
 //! - [`worker_pool`]: Synchronous OS [`WorkerPool`] with 3-level [`TaskPriority`],
