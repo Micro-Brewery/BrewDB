@@ -14,7 +14,7 @@
 | [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) 的 M0.3f，固定在 `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) 把调度已有的 `Arc` 移入 `CURRENT_WORKER` 的活动任务槽，两个回调借用任务。线程启动时安装 `TASK_READER` 函数指针，退出时移除。 | [日志模块](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) 只在事件通过过滤后回调任务读取查询和可选任务号，临时取走回调以防递归，并捕获 panic。派发时不复制身份，也不额外克隆任务。 |
 | M0.3f 的 CurrentThread 实现 | 每次派发写入独立的 `ThreadStatus`。所有读者只复制值。 | 静默时间片也要取身份和恢复 TLS。每条启用的日志省去任务回调与借用，见[分项对照](../../perf/4-logging.md)与[归还租约的内联测量](../../perf/5-worker-lease-inlining.md)。 |
 
-[PR #12 的性能报告](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) 比较 `1e6d746f`、`04ba1153` 和 `b3dd7fe3`。本次分别重测原始基线、合并基线 `931db0ba`、回调版 `362f6249` 和作用域实现。
+[PR #12 的性能报告](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) 比较 `1e6d746f`、`04ba1153` 和 `b3dd7fe3`。最新[实测](../../perf/4-logging.md)对照合并基线、`11b0d1d3` 与分层后的实现，覆盖定速和饱和生产者。
 
 ## 2. 借鉴 ClickHouse 的范围
 
@@ -30,12 +30,12 @@ DuckDB 的 `parallel/thread_context.hpp` 将线程级分析器与 Logger 放在�
 
 ## 3. 值与词法作用域
 
-按[工作区约束](workspace.md)，`brew-common::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例概括[现有实现](../../../crates/brew-common/src/current_thread.rs)。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。两者定义在 `current_thread.rs`，跨层稳定的 `QueryId` 来自[稳定标识模块](../../../crates/brew-common/src/id.rs)。
+按[工作区约束](workspace.md)，`brew-runtime::current_thread` 仅依赖 `std` 和现有 `QueryId`。下例概括[现有实现](../../../crates/brew-runtime/src/current_thread.rs)。`TaskId`、`WorkerId` 只是封装现有 `usize` 编号的局部值类型，分别在一次执行和一个池内有效，不进入持久化或协议 ID 集合。两者定义在 `current_thread.rs`，跨层稳定的 `QueryId` 来自[稳定标识模块](../../../crates/brew-common/src/id.rs)。
 
 例如，任务 7 在工作线程 0 上运行，随后由工作线程 2 恢复。两条记录的 `task_id` 都是 7，`worker_id` 从 0 变为 2。工作线程索引独立于操作系统线程 ID。类型封装能防止混用两个编号，无需生成新标识。
 
 ```rust
-use crate::QueryId;
+use brew_common::QueryId;
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 #[derive(Clone, Copy)]
@@ -86,7 +86,7 @@ sequenceDiagram
     participant W as WorkerPool
     participant C as CurrentThread
     participant T as RunnableTask
-    participant L as Logger
+    participant L as RuntimeLogger
     W->>T: claim, read IDs once
     W->>C: scope(query, task, actual worker)
     W->>T: catch run_slice(&lease)
@@ -121,11 +121,11 @@ sequenceDiagram
 
 ### 日志记录
 
-沿用[服务设计](server.md)的进程日志初始化边界。Logger 在工作线程前启动，停止接收并排空队列在工作线程退出之后。进程日志与 `system.query_history`、Profile 的后台持久化各自独立。
+沿用[服务设计](server.md)的进程日志初始化边界。服务在工作线程前安装 `RuntimeLogger`，执行作用域只由 Runtime 管理。停止接收并排空队列在工作线程退出之后。进程日志与 `system.query_history`、Profile 的后台持久化各自独立。
 
 - 宏先按级别和 target 过滤并防止写线程递归。禁用时不计算字段或格式化参数，不读 `CurrentThread`，不为事件分配内存。每片绑定成本仍存在。
 - 启用时，生产者在入队前调用一次 `CurrentThread::status()`，`Record` 按值持有身份。文本、JSON 和回退输出只消费记录。省略缺失字段，保留 `query_id`、`task_id`、`worker_id` 给自动归属，移除重复的手写字段。写线程不读生产者 TLS，也不持有任务。
-- 保留有界非阻塞准入、丢弃统计、脱敏和输出失败处理。禁止在分配器、组件锁内或日志输出实现中记录。Logger 无需回调 Runtime，不引入 `LogContext` 或 Pipeline 显式绑定。
+- 保留有界非阻塞准入、丢弃统计、脱敏和输出失败处理。禁止在分配器、组件锁内或日志输出实现中记录。common 宏直接调用已注册的 `Logger` 接口。Runtime 无需身份回调，不引入 `LogContext` 或 Pipeline 显式绑定。
 
 ## 6. 迁移与后续范围
 
@@ -135,7 +135,7 @@ M0.3f 保留可选的 `RunnableTask::task_id()` 和借用式 `after_slice(&self)
 
 ## 7. 实现验收矩阵
 
-运行 `cargo test -p brew-common -p brew-runtime -p brew-pipeline` 和 `cargo test -p brew-runtime --features keg`。[作用域探针](../../../crates/brew-common/src/current_thread.rs)单独统计状态读取次数，[派发与迁移测试](../../../crates/brew-runtime/tests/logging.rs)用通道控制窃取、续调重叠与写线程暂停。各[输出场景](../../../crates/brew-common/tests/logging.rs)隔离进程级 Logger。[Pipeline 唤醒竞争](../../../crates/brew-pipeline/src/task.rs)、[取消与让出](../../../crates/brew-pipeline/tests/execution.rs)、[内存结算](../../../crates/brew-runtime/tests/memory_manager.rs)均覆盖真实实现。
+运行 `cargo test -p brew-common -p brew-runtime -p brew-pipeline` 和 `cargo test -p brew-runtime --features keg`。[作用域探针](../../../crates/brew-runtime/src/current_thread.rs)单独统计状态读取次数，[派发与迁移测试](../../../crates/brew-runtime/tests/logging.rs)用通道控制窃取、续调重叠与写线程暂停。各[输出场景](../../../crates/brew-runtime/tests/process_logging.rs)隔离进程级 Logger。[Pipeline 唤醒竞争](../../../crates/brew-pipeline/src/task.rs)、[取消与让出](../../../crates/brew-pipeline/tests/execution.rs)、[内存结算](../../../crates/brew-runtime/tests/memory_manager.rs)均覆盖真实实现。
 
 | 用例 | 操作 | 必须观察到 |
 | --- | --- | --- |
@@ -148,12 +148,13 @@ M0.3f 保留可选的 `RunnableTask::task_id()` 和借用式 `after_slice(&self)
 
 ### 性能对照
 
-复用第 1 节报告的驱动并更新提交号、接口与计数探针。固定同一主机、CPU 集合、编译器、release 特性、队列和输入。顺序运行重写基线、`362f6249` 回调版与实现候选，再逆序、正序各一轮。每进程每项 10 批，丢弃第一批预热。若合并基线已变化，另测实际 merge base。
+复用第 1 节报告的驱动并更新提交号、接口与计数探针。固定同一主机、CPU 集合、编译器、release 特性、队列和输入。正序、逆序交替运行重写基线、上一版日志实现和候选。首次绑定以 `362f6249` 回调版对照，拆分 Runtime 时以已内联租约释放的 `11b0d1d3` 对照。每进程每项 10 批，丢弃第一批预热。若合并基线已变化，另测实际 merge base。
 
 | 负载 | 每批工作与判定 |
 | --- | --- |
-| 最短时间片 | Logger 启动前，单 worker 空任务本地自续调 500,000 次。核对完成数，比较三版 ns/片、分配与指令数，单列相对回调版的绑定开销。 |
-| 禁用开销 | 同一片内按模块过滤 5,000,000 次 DEBUG，另跑等量空循环。比较两种日志实现的原始耗时与相对空循环的差值。禁用路径必须零事件分配、零额外身份读取。无 Logger 的基线标为不适用。 |
+| 最短时间片 | Logger 启动前，单 worker 空任务本地自续调 500,000 次。核对完成数，比较三版 ns/片、分配与指令数，分别对照回调版的绑定开销和内联版的拆分开销。 |
+| 禁用开销 | 同一片内分别用全局级别和模块规则过滤 5,000,000 次 DEBUG，另跑等量空循环。比较两种日志实现的原始耗时与相对空循环的差值。禁用路径必须零事件分配、零额外身份读取。无 Logger 的基线标为不适用。 |
 | 启用开销 | 单片 4,000 次双字段 INFO，JSON 输出到 `io::sink()`，容量 4,096。比较两种日志实现的 ns/条、分配和写入数。排空后要求无丢弃、无错误。 |
+| 并发生产者 | 对照四个生产者定速和全速发送，报告尝试吞吐、实际排空吞吐、p50 和 p99 延迟、分配及丢弃。每批核对 40,000 条。 |
 
 在 `target/` 留存提交、二进制摘要、配置、原始结果与失败。分别报告中位数、四分位距、相对变化及不可用的计数器。任何可复现退化都需单独分析后再决定是否采用，不能用启用路径的收益抵消静默片退化。

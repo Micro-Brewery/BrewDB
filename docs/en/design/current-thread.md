@@ -14,7 +14,7 @@ The [WorkerPool](runtime.md) binds a copyable identity for one synchronous slice
 | M0.3f in [PR #12](https://github.com/Micro-Brewery/BrewDB/pull/12) at `362f6249` | [worker_loop](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-runtime/src/worker_pool.rs) moves the scheduled `Arc` into an active task slot in `CURRENT_WORKER`. Both callbacks borrow the task. The worker installs a `TASK_READER` function pointer at startup and removes it at exit. | The [logging module](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/crates/brew-common/src/logging/mod.rs) calls back for query and optional task IDs only after filtering, temporarily takes the callback to prevent recursion and catches panics. Dispatch neither copies IDs nor clones the task. |
 | M0.3f with CurrentThread | Each dispatch installs a separate `ThreadStatus`. Readers copy values only. | Silent slices also pay for identity extraction and TLS restoration. Enabled events avoid task callbacks and borrows. See the [controlled comparison](../../perf/4-logging.md) and [lease release measurements](../../perf/5-worker-lease-inlining.md). |
 
-[PR #12’s performance report](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) compares `1e6d746f`, `04ba1153` and `b3dd7fe3`. The new run compares the original base, merge base `931db0ba`, callback build `362f6249` and the scoped implementation separately.
+[PR #12’s performance report](https://github.com/Micro-Brewery/BrewDB/blob/362f624972cb24fab87ee71a5c2a3e013a538c1e/docs/perf/4-logging.md) compares `1e6d746f`, `04ba1153` and `b3dd7fe3`. The latest [measurements](../../perf/4-logging.md) compare the merge base, `11b0d1d3` and the split implementation, including fixed-rate and saturated producers.
 
 ## 2. What to borrow from ClickHouse
 
@@ -30,12 +30,12 @@ DuckDB’s `parallel/thread_context.hpp` groups a per-thread profiler and logger
 
 ## 3. Values and lexical scope
 
-Following the [workspace rules](workspace.md), `brew-common::current_thread` uses only `std` and the existing `QueryId`. This sketch summarizes the [implementation](../../../crates/brew-common/src/current_thread.rs). `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. They stay in `current_thread.rs` and have no persistent or protocol identity. The [stable ID module](../../../crates/brew-common/src/id.rs) supplies the cross-layer `QueryId`.
+Following the [workspace rules](workspace.md), `brew-runtime::current_thread` uses only `std` and the existing `QueryId`. This sketch summarizes the [implementation](../../../crates/brew-runtime/src/current_thread.rs). `TaskId` and `WorkerId` wrap existing `usize` indices local to an execution and a pool respectively. They stay in `current_thread.rs` and have no persistent or protocol identity. The [stable ID module](../../../crates/brew-common/src/id.rs) supplies the cross-layer `QueryId`.
 
 If task 7 resumes on worker 2 after running on worker 0, the two records keep `task_id=7` while `worker_id` changes from 0 to 2. The worker index is local to the pool and independent of the OS thread ID. The distinct types prevent accidentally swapping the two existing numbers.
 
 ```rust
-use crate::QueryId;
+use brew_common::QueryId;
 use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 #[derive(Clone, Copy)]
@@ -86,7 +86,7 @@ sequenceDiagram
     participant W as WorkerPool
     participant C as CurrentThread
     participant T as RunnableTask
-    participant L as Logger
+    participant L as RuntimeLogger
     W->>T: claim, read IDs once
     W->>C: scope(query, task, actual worker)
     W->>T: catch run_slice(&lease)
@@ -121,11 +121,11 @@ sequenceDiagram
 
 ### Log records
 
-Keep process logger initialization at the [service boundary](server.md). Start the Logger before workers. Stop admission and drain after workers exit. Process logs remain separate from background persistence of `system.query_history` and Profiles.
+Keep process logger initialization at the [service boundary](server.md). The service installs `RuntimeLogger` before starting workers. Only Runtime has access to the execution scope. Stop admission and drain after workers exit. Process logs remain separate from background persistence of `system.query_history` and Profiles.
 
 - Macros filter by level and target and guard against writer recursion first. Disabled calls evaluate no fields or formatting arguments, read no `CurrentThread` and allocate nothing for the event. Slice binding still costs work.
 - For enabled events the producer calls `CurrentThread::status()` once before enqueue. The `Record` owns the copy. Text, JSON and fallback output use only the record. Omit missing fields, reserve `query_id`, `task_id` and `worker_id` for automatic attribution and remove duplicate manual fields. The writer never reads producer TLS or retains tasks.
-- Keep bounded nonblocking admission, drop counters, redaction and output error handling. Never log in allocators, under component locks or in output implementations. The Logger needs no callback into Runtime, `LogContext` or explicit Pipeline binding.
+- Keep bounded nonblocking admission, drop counters, redaction and output error handling. Never log in allocators, under component locks or in output implementations. The common macros call the registered `Logger` interface directly. Runtime needs no identity callback, `LogContext` or explicit Pipeline binding.
 
 ## 6. Migration and future scope
 
@@ -135,7 +135,7 @@ Per-poll scopes, shared `ThreadGroup` state and resource aggregation would need 
 
 ## 7. Acceptance matrix
 
-Run `cargo test -p brew-common -p brew-runtime -p brew-pipeline` and `cargo test -p brew-runtime --features keg`. The [scope probes](../../../crates/brew-common/src/current_thread.rs) count status reads separately from [dispatch and migration tests](../../../crates/brew-runtime/tests/logging.rs). Channels control steals, overlapping continuations and the delayed writer. Each [output scenario](../../../crates/brew-common/tests/logging.rs) uses an isolated logger process. [Pipeline races](../../../crates/brew-pipeline/src/task.rs), [cancellation and yields](../../../crates/brew-pipeline/tests/execution.rs) and [memory accounting](../../../crates/brew-runtime/tests/memory_manager.rs) exercise real owners.
+Run `cargo test -p brew-common -p brew-runtime -p brew-pipeline` and `cargo test -p brew-runtime --features keg`. The [scope probes](../../../crates/brew-runtime/src/current_thread.rs) count status reads separately from [dispatch and migration tests](../../../crates/brew-runtime/tests/logging.rs). Channels control steals, overlapping continuations and the delayed writer. Each [output scenario](../../../crates/brew-runtime/tests/process_logging.rs) uses an isolated logger process. [Pipeline races](../../../crates/brew-pipeline/src/task.rs), [cancellation and yields](../../../crates/brew-pipeline/tests/execution.rs) and [memory accounting](../../../crates/brew-runtime/tests/memory_manager.rs) exercise real owners.
 
 | Case | Exercise | Required observation |
 | --- | --- | --- |
@@ -148,12 +148,13 @@ Run `cargo test -p brew-common -p brew-runtime -p brew-pipeline` and `cargo test
 
 ### Performance controls
 
-Adapt the driver in the section 1 report for the revisions, interfaces and counting probes. Fix the host, CPU set, compiler, release features, queue and inputs. Run the rewrite base, `362f6249` callback version and implementation candidate sequentially, then in reverse and forward order. Run 10 batches per workload per process, discarding the first as warmup. If the merge base has moved, measure it separately too.
+Adapt the driver in the section 1 report for the revisions, interfaces and counting probes. Fix the host, CPU set, compiler, release features, queue and inputs. Alternate forward and reverse process order. Use the rewrite base and the preceding logging implementation as controls. The initial binding experiment uses callback version `362f6249`. The Runtime split uses `11b0d1d3` with lease release inlining. Run 10 batches per workload per process, discarding the first as warmup. If the merge base has moved, measure it separately too.
 
 | Workload | Work per batch and checks |
 | --- | --- |
-| Shortest slice | Before Logger startup, run 500,000 empty local continuations on one worker. Verify completions and compare ns/slice, allocations and instructions across all three versions. Isolate the binding delta against callbacks. |
-| Disabled cost | Filter 5,000,000 DEBUG calls by module inside one slice and run a matching empty loop. Compare raw times and differences from the empty loop for both logging versions. Require zero event allocations and zero additional identity reads. Mark the base without logging as inapplicable. |
+| Shortest slice | Before Logger startup, run 500,000 empty local continuations on one worker. Verify completions and compare ns/slice, allocations and instructions across all three versions. Isolate binding against callbacks and the split against the inlined version. |
+| Disabled cost | Filter 5,000,000 DEBUG calls by global level and separately by module inside one slice and run a matching empty loop. Compare raw times and differences from the empty loop for both logging versions. Require zero event allocations and zero additional identity reads. Mark the base without logging as inapplicable. |
 | Enabled cost | In one slice emit 4,000 two-field INFO messages as JSON to `io::sink()` with capacity 4,096. Compare ns/event, allocations and writes for both logging versions. Require no drops or errors after draining. |
+| Concurrent producers | Compare four producers at a fixed rate and without pacing. Report attempted and drained throughput, p50 and p99 latency, allocations and drops. Reconcile 40,000 events per batch. |
 
 Retain revisions, binary digests, configuration, raw results and failures under `target/`. Report medians, interquartile ranges, relative changes and unavailable counters separately. Investigate each reproducible regression before adoption. Enabled-event gains cannot offset silent-slice regressions.

@@ -127,7 +127,7 @@ Background maintenance shares the same `WorkerPool` as foreground queries and en
 
 ### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
 
-In M0.3f only `worker_loop` binds [CurrentThread](current-thread.md), after a successful claim and lease creation. Each slice reads its query and optional task number at most once and uses the executing worker index. This covers steals and resumption. The scheduler keeps its task `Arc` on the stack. `CURRENT_WORKER` only routes local queues. PipelineTask reuses its number and upgrades its existing weak reference for resubmission.
+Runtime owns `current_thread` and the [process logger](../../../crates/brew-runtime/src/logging/mod.rs). In M0.3f only `worker_loop` binds [CurrentThread](current-thread.md), after a successful claim and lease creation. Each slice reads its query and optional task number at most once and uses the executing worker index. This covers steals and resumption. The scheduler keeps its task `Arc` on the stack. `CURRENT_WORKER` only routes local queues. PipelineTask reuses its number and upgrades its existing weak reference for resubmission.
 
 The scope covers `run_slice`, lease return, `after_slice` on normal return and any caught callback panic report. It restores the previous identity before task drop and the next poll. [Process logging](workspace.md#46-process-logging) copies values only after filtering. Memory ownership continues to follow reservation tokens.
 
@@ -772,7 +772,7 @@ The standalone service has one Engine. All sessions and attached databases share
 
 ```rust
 let mut registry = MetricsRegistry::new();
-let logger = Logger::start(&options, &mut registry, std::io::stderr())?;
+let logger = RuntimeLogger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -789,7 +789,7 @@ Metric collection adds no writes, string construction or registry lookup to task
 
 | Owner | M0.3e–f inventory and dimensions |
 | --- | --- |
-| Logger | One process batch covers writes, rejected records, output failures and queue depth and capacity. See [§4.6](workspace.md#46-process-logging). |
+| RuntimeLogger | One process batch covers writes, rejected records, output failures and queue depth and capacity. See [§4.6](workspace.md#46-process-logging). |
 | WorkerPool | `worker.*` includes occupancy, quota, queue depth by `priority`, submissions, completions, steals, yields, panics and shutdown. |
 | MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved bytes, peak reserved bytes, live managed bytes and cumulative allocation, release and transfer totals. Engine totals already include children. |
 | BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |

@@ -477,9 +477,9 @@ pub trait Authorizer: Send + Sync {
 
 M0.3f 实现[进程日志](workspace.md#46-进程日志)。每行 JSON 或文本均含 Unix 毫秒时间戳、级别、目标和消息。在有来源时附带稳定的 `event_code`、`query_id`、执行内的 `task_id` 和池内的 `worker_id`。JSON 的 `fields` 独立存放业务字段，保留布尔与数字类型，非有限浮点数记为 null。两种格式都对字符串换行和控制字符转义。
 
-请求启用 io_uring 后启动降级到 POSIX 时记录 WARN `IO_URING_FALLBACK`，每个 FileSystem 首次直接 I/O 降级记录 WARN `DIRECT_IO_FALLBACK`。ERROR `WORKER_TASK_PANIC` 和 `PIPELINE_CALLBACK_PANIC` 标识已捕获异常。日志通过过滤后，生产者自动复制 [CurrentThread](current-thread.md)。片外省略全部三个 ID。查询 ID 为零或读取失败时只保留工作线程编号。有效查询下的无编号任务只省略任务编号。仅析构 panic 时，可在身份恢复后用 `failed_worker_id` 标明来源。释放组件锁后再记录，分配器内部禁止记日志。消息、目标、事件码与字段都应避免原始路径、SQL、凭据、错误文本和 panic 载荷。[字段脱敏](../../../crates/brew-common/src/logging/record.rs)在入队前替换匹配密码、令牌、SQL、密钥、路径等名称的敏感值。自由文本和任意字段名仍须调用方审查。Rust 的 panic hook 独立于该写线程。
+请求启用 io_uring 后启动降级到 POSIX 时记录 WARN `IO_URING_FALLBACK`，每个 FileSystem 首次直接 I/O 降级记录 WARN `DIRECT_IO_FALLBACK`。ERROR `WORKER_TASK_PANIC` 和 `PIPELINE_CALLBACK_PANIC` 标识已捕获异常。日志通过过滤后，生产者自动复制 [CurrentThread](current-thread.md)。片外省略全部三个 ID。查询 ID 为零或读取失败时只保留工作线程编号。有效查询下的无编号任务只省略任务编号。仅析构 panic 时，可在身份恢复后用 `failed_worker_id` 标明来源。释放组件锁后再记录，分配器内部禁止记日志。消息、目标、事件码与字段都应避免原始路径、SQL、凭据、错误文本和 panic 载荷。[字段脱敏](../../../crates/brew-runtime/src/logging/record.rs)在入队前替换匹配密码、令牌、SQL、密钥、路径等名称的敏感值。自由文本和任意字段名仍须调用方审查。Rust 的 panic hook 独立于该写线程。
 
-启动前、关闭后或主输出写失败时，WARN 和 ERROR 同步尽力写标准错误。写线程内禁用日志宏。刷新失败由关闭调用返回，不重放记录。进程日志不提供轮转、审计或历史表保证。
+服务通过 common 门面安装唯一的 `RuntimeLogger`。注册前 WARN 和 ERROR 只向标准错误输出转义后的简短消息，省略字段与身份。关闭后或主输出写失败时，Runtime 对这两个级别同步尽力向标准错误输出已脱敏的记录及其身份快照。写线程内禁用日志宏。刷新失败由关闭调用返回，不重放记录。进程日志不提供轮转、审计或历史表保证。
 
 后续模块在任务具备真实绑定后补充 `session_id`、`txn_id`、`database_id` 和 `table_id`。下列慢查询与内核事件属于后续契约。
 

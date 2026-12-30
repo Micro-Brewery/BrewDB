@@ -580,7 +580,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | `M0.3` | `PR-0.3c` `brew-pipeline` Execution Skeleton | `Source`/`Operator`/`Sink` (directly on real `M0.2` `brew-vector::Chunk`), `PipelineSchedule`/`Event`, 7-state `TaskState` lost-wakeup-free state machine, `CancelToken`, `inflight_io` barrier & 100k race stress test | [runtime.md](design/runtime.md) Sections 3, 8 |
 | `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
 | `M0.3` | `PR-0.3e` Metrics | `brew-common::metrics`, Runtime registration, snapshot reconciliation and concurrent histogram comparison | [workspace.md](design/workspace.md) §4.5, [runtime.md](design/runtime.md) §7.2 |
-| `M0.3` | `PR-0.3f` Process logging | `brew-common::logging`, Runtime events, automatic task attribution and queue metrics | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
+| `M0.3` | `PR-0.3f` Process logging | `brew-common::logging` facade, `brew-runtime::logging` backend, Runtime-owned CurrentThread and queue metrics | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
 | `M0.4` | `PR-0.4a` Conditional-Write Abstraction & 3 Backends | `brew-metastore` store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
@@ -611,6 +611,7 @@ cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # Includes 100k lo
 cargo test -p brew-common --lib metrics
 cargo test -p brew-common --test metrics
 cargo test -p brew-common --test logging
+cargo test -p brew-runtime --test process_logging
 cargo test -p brew-common -p brew-runtime -p brew-pipeline
 cargo test -p brew-runtime --test logging
 cargo test -p brew-runtime --features keg --test logging

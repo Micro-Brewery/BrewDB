@@ -127,7 +127,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
-M0.3f 只在 `worker_loop` 成功领取任务、建立租约后绑定 [CurrentThread](current-thread.md)。每个时间片至多读取一次查询和可选任务编号，使用实际执行线程的索引，覆盖窃取与恢复。调度器将任务 `Arc` 留在栈上，`CURRENT_WORKER` 只路由本地队列。PipelineTask 复用原有编号，重新入队时升级已有的自身弱引用。
+Runtime 持有 `current_thread` 与[进程日志后端](../../../crates/brew-runtime/src/logging/mod.rs)。M0.3f 只在 `worker_loop` 成功领取任务、建立租约后绑定 [CurrentThread](current-thread.md)。每个时间片至多读取一次查询和可选任务编号，使用实际执行线程的索引，覆盖窃取与恢复。调度器将任务 `Arc` 留在栈上，`CURRENT_WORKER` 只路由本地队列。PipelineTask 复用原有编号，重新入队时升级已有的自身弱引用。
 
 作用域覆盖 `run_slice`、归还租约、正常返回后的 `after_slice` 和捕获回调 panic 后的报告。在释放调度引用和下次轮询前恢复原身份。[进程日志](workspace.md#46-进程日志)只在过滤通过后复制身份值。内存仍按预留令牌归属结算。
 
@@ -772,7 +772,7 @@ pub trait IoBackend: Send + Sync {
 
 ```rust
 let mut registry = MetricsRegistry::new();
-let logger = Logger::start(&options, &mut registry, std::io::stderr())?;
+let logger = RuntimeLogger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -789,7 +789,7 @@ let snapshot = registry.collect()?;
 
 | 归属 | M0.3e–f 指标和维度 |
 | --- | --- |
-| Logger | 单批进程指标覆盖写入、丢弃、输出失败、队列深度和容量，见 [§4.6](workspace.md#46-进程日志)。 |
+| RuntimeLogger | 单批进程指标覆盖写入、丢弃、输出失败、队列深度和容量，见 [§4.6](workspace.md#46-进程日志)。 |
 | WorkerPool | `worker.*` 覆盖工作线程占用、配额、按 `priority` 分组的排队量、提交、完成、窃取、让出、异常与关闭状态。 |
 | MemoryManager | `memory.*` 覆盖各水位、保留空间、压力等级（0 至 3）、活跃查询、回收、Spill 和拒绝次数。按 `domain` 列出 Engine 与五个池的限额、预留、预留峰值、受管容量、累计分配、释放和移交。根统计已包含子节点。 |
 | BufferManager | `buffer.*` 覆盖缓存和队列占用、固定量、命中、未命中、S3-FIFO 变化、并发请求合并、压力回收和固定拒绝次数。 |
