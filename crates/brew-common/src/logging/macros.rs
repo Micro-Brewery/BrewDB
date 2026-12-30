@@ -5,17 +5,21 @@
 macro_rules! __brew_log {
     ($level:ident, $(target: $target:literal,)? $(event_code: $code:literal,)?
         $({ $($key:ident: $value:expr),* $(,)? },)? $fmt:literal $($rest:tt)*) => {{
-        static SITE: $crate::logging::LogSite = $crate::logging::LogSite::new(
-            $crate::logging::Level::$level, $crate::__brew_log!(@target $($target)?));
-        if let ::std::option::Option::Some(logger) = $crate::logging::enabled(&SITE) {
+        // Keep the static out of the caller's field and message expressions.
+        let __brew_site = {
+            static SITE: $crate::logging::LogSite = $crate::logging::LogSite::new(
+                $crate::logging::Level::$level, $crate::__brew_log!(@target $($target)?));
+            &SITE
+        };
+        if let ::std::option::Option::Some(logger) = $crate::logging::enabled(__brew_site) {
             logger.log($crate::logging::LogRecord {
-                level: SITE.level, target: SITE.target, event_code: $crate::__brew_log!(@code $($code)?),
+                level: __brew_site.level, target: __brew_site.target, event_code: $crate::__brew_log!(@code $($code)?),
                 fields: ::std::vec![$($($crate::logging::LogField(::std::stringify!($key), ::std::convert::Into::into($value))),*)?],
                 message: $crate::logging::LogRecord::message(::std::format_args!($fmt $($rest)*)),
             });
         }
     }};
-    (@target) => { module_path!() };
+    (@target) => { ::std::module_path!() };
     (@target $target:literal) => { $target };
     (@code) => { ::std::option::Option::None };
     (@code $code:literal) => { ::std::option::Option::Some($code) };

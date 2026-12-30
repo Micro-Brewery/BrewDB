@@ -52,7 +52,8 @@ fn single_publication_lazy_arguments_and_typed_records() {
     trace!(target:"detail", {n:arg()}, "{}",arg());
     assert_eq!(logger.checks.load(Relaxed), 0);
     debug!("{:?}", arg());
-    debug!(target:"detail",event_code:"READ",{n:3_u32,cached:true},"read {}",3);
+    const SITE: u32 = 3;
+    debug!(target: "detail", event_code: "READ", { n: SITE, cached: true }, "read {SITE}");
     info!("ready");
     logging::flush().unwrap();
     assert_eq!(logger.checks.load(Relaxed), 3);
