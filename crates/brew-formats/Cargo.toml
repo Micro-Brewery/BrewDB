@@ -1,0 +1,20 @@
+[package]
+name = "brew-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "External file formats (Parquet, CSV, JSON/NDJSON, Arrow IPC, raw Vortex), COPY TO sinks, and Arrow memory exchange"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-common.workspace = true
+brew-functions.workspace = true
+brew-pipeline.workspace = true
+brew-runtime.workspace = true
+brew-vector.workspace = true
+brew-vortex.workspace = true

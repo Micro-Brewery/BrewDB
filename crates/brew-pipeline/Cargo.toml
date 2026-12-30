@@ -1,0 +1,16 @@
+[package]
+name = "brew-pipeline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Morsel-driven pipeline execution skeleton and lossless-wakeup task state machine for BrewDB"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-runtime.workspace = true
+brew-vector.workspace = true

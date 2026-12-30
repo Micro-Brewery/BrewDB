@@ -1,0 +1,17 @@
+[package]
+name = "brew-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BrewDB network listeners (BrewTap V1, PG Wire v3, read-only Ops HTTP), TLS, backpressure, and graceful shutdown"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-engine.workspace = true
+brew-pgwire.workspace = true
+brew-tap = { workspace = true, default-features = false }

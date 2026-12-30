@@ -1,0 +1,23 @@
+[package]
+name = "brew-exec"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vectorized SQL physical operators, Cellar scan integration, spillable heavy operators, and DML write sinks"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-cellar.workspace = true
+brew-common.workspace = true
+brew-expr.workspace = true
+brew-functions.workspace = true
+brew-pipeline.workspace = true
+brew-planner.workspace = true
+brew-runtime.workspace = true
+brew-txn.workspace = true
+brew-vector.workspace = true

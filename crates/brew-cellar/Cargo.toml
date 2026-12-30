@@ -1,0 +1,20 @@
+[package]
+name = "brew-cellar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Object-native Cellar storage engine: TableState, Mem-tier, Deletion Vectors, 4 KiB PK LSM-SST, Compaction, 2PC, and 3-Part GC"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-metastore.workspace = true
+brew-pipeline.workspace = true
+brew-runtime.workspace = true
+brew-txn.workspace = true
+brew-vector.workspace = true
+brew-vortex.workspace = true

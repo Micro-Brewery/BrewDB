@@ -1,0 +1,60 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/*",
+  "bins/*",
+  "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+repository = "https://github.com/Micro-Brewery/BrewDB"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[workspace.dependencies]
+# Layer 0
+brew-common = { path = "crates/brew-common" }
+brew-vector = { path = "crates/brew-vector" }
+brew-runtime = { path = "crates/brew-runtime" }
+brew-pipeline = { path = "crates/brew-pipeline" }
+
+# Layer 1
+brew-metastore = { path = "crates/brew-metastore" }
+brew-txn = { path = "crates/brew-txn" }
+brew-vortex = { path = "crates/brew-vortex" }
+
+# Layer 2
+brew-cellar = { path = "crates/brew-cellar" }
+brew-catalog = { path = "crates/brew-catalog" }
+
+# Layer 3
+brew-expr = { path = "crates/brew-expr" }
+brew-functions = { path = "crates/brew-functions" }
+brew-parser = { path = "crates/brew-parser" }
+brew-planner = { path = "crates/brew-planner" }
+brew-exec = { path = "crates/brew-exec" }
+brew-formats = { path = "crates/brew-formats" }
+
+# Layer 4
+brew-engine = { path = "crates/brew-engine" }
+brew-tap = { path = "crates/brew-tap", default-features = false }
+brew-pgwire = { path = "crates/brew-pgwire" }
+brew-server = { path = "crates/brew-server" }
+
+# Build / CI tooling (xtask)
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

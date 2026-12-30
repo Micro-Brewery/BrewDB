@@ -1,0 +1,20 @@
+[package]
+name = "brewtap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BrewTap native CLI client binary"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "brewtap"
+path = "src/main.rs"
+
+[dependencies]
+brew-common.workspace = true
+brew-tap = { workspace = true, features = ["client"] }
+brew-vector.workspace = true

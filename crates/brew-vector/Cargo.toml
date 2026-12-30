@@ -1,0 +1,14 @@
+[package]
+name = "brew-vector"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "In-memory columnar vector data plane and compressed execution forms for BrewDB"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true

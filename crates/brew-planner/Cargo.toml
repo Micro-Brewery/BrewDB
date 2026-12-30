@@ -1,0 +1,19 @@
+[package]
+name = "brew-planner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQL binder, logical/physical plan IR, decorrelation, budgeted DPccp optimizer, and physical planner"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-cellar.workspace = true
+brew-common.workspace = true
+brew-expr.workspace = true
+brew-parser.workspace = true
+brew-txn.workspace = true

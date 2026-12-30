@@ -1,0 +1,17 @@
+[package]
+name = "brew-functions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Built-in scalar, aggregate, window, and table functions registered into the system catalog"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-common.workspace = true
+brew-expr.workspace = true
+brew-vector.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "brew-tap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "BrewTap V1 wire framing/codec and feature-gated Rust client SDK"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+client = []
+
+[dependencies]
+brew-common.workspace = true
+brew-vector.workspace = true

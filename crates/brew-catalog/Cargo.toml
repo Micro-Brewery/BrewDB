@@ -1,0 +1,17 @@
+[package]
+name = "brew-catalog"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SQL namespaces, CatalogSet, versioned TableDefinition, dependency tracking, and DDL commit participant"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-cellar.workspace = true
+brew-common.workspace = true
+brew-metastore.workspace = true
+brew-txn.workspace = true

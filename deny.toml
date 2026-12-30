@@ -1,0 +1,75 @@
+# cargo-deny configuration enforcing BrewDB workspace dependency guardrails
+# See docs/zh/design/workspace.md Section 5.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+allow = [
+  "Apache-2.0",
+  "MIT",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "BSL-1.0",
+  "MPL-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Guardrails #3, #5, #8:
+# - Strictly forbid external embedded/local metadata databases everywhere in BrewDB.
+# - Restrict heavy external format ecosystems (parquet / csv / arrow) exclusively to `brew-formats`.
+deny = [
+  # External metadata databases (strictly forbidden by Object-Native Metastore architecture)
+  { crate = "rusqlite", reason = "BrewDB uses Object-Native Cellar Metastore; external metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "libsqlite3-sys", reason = "BrewDB uses Object-Native Cellar Metastore; external metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "sqlite", reason = "BrewDB uses Object-Native Cellar Metastore; external metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "rocksdb", reason = "BrewDB uses self-developed 4 KiB PK LSM-SST and Object-Native Metastore; RocksDB is forbidden (Guardrail #3/#8)" },
+  { crate = "librocksdb-sys", reason = "BrewDB uses self-developed 4 KiB PK LSM-SST and Object-Native Metastore; RocksDB is forbidden (Guardrail #3/#8)" },
+  { crate = "sled", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "redb", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "heed", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "lmdb", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "lmdb-sys", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "libmdbx", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "mdbx-sys", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "duckdb", reason = "External embedded DBs are forbidden as normal dependencies (Guardrail #3/#8)" },
+  { crate = "libduckdb-sys", reason = "External embedded DBs are forbidden as normal dependencies (Guardrail #3/#8)" },
+  { crate = "fjall", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+  { crate = "lsm-tree", reason = "External embedded KV/metadata DBs are forbidden (Guardrail #3/#8)" },
+
+  # Heavy external format ecosystems: permitted ONLY via `brew-formats` (Guardrail #4/#5/#8)
+  { crate = "parquet", wrappers = ["brew-formats"], reason = "Parquet ecosystem is isolated to brew-formats (Guardrail #8)" },
+  { crate = "csv", wrappers = ["brew-formats"], reason = "CSV ecosystem is isolated to brew-formats (Guardrail #8)" },
+  { crate = "arrow", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-array", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-schema", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-ipc", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-buffer", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-data", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-cast", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-select", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-arith", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-ord", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-row", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-json", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+  { crate = "arrow-csv", wrappers = ["brew-formats"], reason = "Arrow ecosystem is isolated to brew-formats (Guardrail #5/#8)" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -1,0 +1,15 @@
+[package]
+name = "brew-pgwire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL Wire Protocol v3 codec and state machine for BrewDB server"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-vector.workspace = true

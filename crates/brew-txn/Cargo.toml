@@ -1,0 +1,15 @@
+[package]
+name = "brew-txn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Database transaction traits, cross-database coordinator, and dual-layer session transaction state machine"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-common.workspace = true
+brew-runtime.workspace = true

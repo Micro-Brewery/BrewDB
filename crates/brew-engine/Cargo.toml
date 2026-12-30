@@ -1,0 +1,28 @@
+[package]
+name = "brew-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-node BrewDB engine assembly, DatabaseManager, Session, authn/authz, and system observability"
+
+[lints]
+workspace = true
+
+[dependencies]
+brew-catalog.workspace = true
+brew-cellar.workspace = true
+brew-common.workspace = true
+brew-exec.workspace = true
+brew-expr.workspace = true
+brew-formats.workspace = true
+brew-functions.workspace = true
+brew-metastore.workspace = true
+brew-parser.workspace = true
+brew-pipeline.workspace = true
+brew-planner.workspace = true
+brew-runtime.workspace = true
+brew-txn.workspace = true
+brew-vector.workspace = true
+brew-vortex.workspace = true
