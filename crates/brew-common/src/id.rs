@@ -1,34 +1,43 @@
-//! Strongly-typed stable identifiers for BrewDB (15 types total).
+//! Strongly-typed cross-layer stable identifiers for BrewDB (10 types in `brew-common`).
 //!
 //! Design invariants (from `docs/zh/design/workspace.md` Section 4.1):
-//! - Global entities and immutable objects use 128-bit RFC 9562 UUIDv7
-//!   `#[repr(transparent)]` newtypes requiring zero central ID coordination.
+//! - Global entities and cross-layer objects use 128-bit RFC 9562 UUIDv7
+//!   `#[repr(transparent)]` newtypes requiring zero central ID coordination,
+//!   generated via lock-free atomic timestamp/counter state and `thread_local!` entropy.
 //! - **`TxnId` intentionally does NOT implement `PartialOrd` or `Ord`** so it
 //!   can never be mistakenly compared for MVCC / row visibility ordering.
 //! - **`CommitNumber` (`u64`, dense per-Head-Log) and `SequenceNumber` (`i64`,
 //!   sparse per-table) are strictly isolated types** with no implicit
 //!   conversions or cross-type comparisons.
+//! - Local storage/runtime IDs live in their respective LCA crates:
+//!   `FileId`/`BlockId` (`brew-runtime`), `LeaseGeneration` (`brew-metastore`),
+//!   and `WriteId`/`FileSeq` (`brew-cellar`).
 
+use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::fmt;
-use std::hash::{BuildHasher, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::BrewError;
 
-/// Internal monotonic generator state for RFC 9562 UUIDv7.
-struct UuidV7Generator {
-    last_ms: u64,
-    /// 12-bit monotonic sub-millisecond counter (`rand_a` field, 0..=4095).
-    seq: u16,
-    rng_state: u64,
+/// Lock-free monotonic `(unix_ts_ms: 48 bits, seq: 12 bits)` state packed into a single `u64`.
+///
+/// Layout:
+/// - bits `59..12`: 48-bit Unix timestamp in milliseconds
+/// - bits `11..0`:  12-bit monotonic sub-millisecond counter (`0..=4095`)
+static UUID_V7_TS_SEQ: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    static THREAD_RNG_STATE: Cell<u64> = const { Cell::new(0) };
 }
 
-impl UuidV7Generator {
-    fn seed_if_needed(&mut self) {
-        if self.rng_state == 0 {
+fn next_thread_rand_u64() -> u64 {
+    THREAD_RNG_STATE.with(|cell| {
+        let mut state = cell.get();
+        if state == 0 {
             let mut h = RandomState::new().build_hasher();
             h.write_u64(
                 SystemTime::now()
@@ -36,81 +45,74 @@ impl UuidV7Generator {
                     .map_or(0, |d| d.as_nanos() as u64),
             );
             h.write_u32(std::process::id());
-            let mut seed = h.finish();
-            if seed == 0 {
-                seed = 0x9E37_79B9_7F4A_7C15;
+            std::thread::current().id().hash(&mut h);
+            state = h.finish();
+            if state == 0 {
+                state = 0x9E37_79B9_7F4A_7C15;
             }
-            self.rng_state = seed;
         }
-    }
-
-    fn next_rand_u64(&mut self) -> u64 {
-        // SplitMix64 mixing + fresh OS RandomState entropy perturbation.
-        let extra = RandomState::new().build_hasher().finish();
-        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15) ^ extra;
-        let mut z = self.rng_state;
+        // SplitMix64 step (fast, lock-free, thread-local entropy stream).
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        cell.set(state);
+        let mut z = state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^ (z >> 31)
-    }
+    })
+}
 
-    fn generate(&mut self) -> u128 {
-        self.seed_if_needed();
+/// Generates a globally unique, monotonic 128-bit RFC 9562 UUIDv7 value without global locks.
+///
+/// Exposed publicly so upper-layer crates defining local UUIDv7 IDs (such as
+/// `brew_runtime::FileId` and `brew_cellar::WriteId`) share the same generator.
+pub fn generate_uuid_v7_u128() -> u128 {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+        & 0x0000_FFFF_FFFF_FFFF;
 
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_millis() as u64)
-            & 0x0000_FFFF_FFFF_FFFF;
+    let initial_seq_hint = next_thread_rand_u64() & 0x07FF;
 
-        let rand_bits = self.next_rand_u64();
+    let (ts_ms, seq) = loop {
+        let prev = UUID_V7_TS_SEQ.load(Ordering::Relaxed);
+        let prev_ms = prev >> 12;
+        let prev_seq = prev & 0x0FFF;
 
-        let (ts_ms, seq) = if now_ms > self.last_ms {
-            // Start sub-millisecond counter in lower half to leave headroom for bursts.
-            let initial_seq = (rand_bits as u16) & 0x07FF;
-            self.last_ms = now_ms;
-            self.seq = initial_seq;
-            (now_ms, initial_seq)
+        let next = if now_ms > prev_ms {
+            // Start sub-millisecond counter in lower half to leave burst headroom.
+            (now_ms << 12) | initial_seq_hint
+        } else if prev_seq < 0x0FFF {
+            prev + 1
         } else {
-            // Same millisecond or backward clock drift: advance monotonically.
-            if self.seq < 0x0FFF {
-                self.seq += 1;
-            } else {
-                self.last_ms = self.last_ms.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
-                self.seq = 0;
-            }
-            (self.last_ms, self.seq)
+            let next_ms = prev_ms.wrapping_add(1) & 0x0000_FFFF_FFFF_FFFF;
+            next_ms << 12
         };
 
-        let rand_b = self.next_rand_u64() & 0x3FFF_FFFF_FFFF_FFFF; // 62 bits
+        if UUID_V7_TS_SEQ
+            .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break (next >> 12, next & 0x0FFF);
+        }
+    };
 
-        // RFC 9562 UUIDv7 bit layout:
-        // bits 127..80 (48 bits): unix_ts_ms
-        // bits  79..76 ( 4 bits): version = 0b0111 (7)
-        // bits  75..64 (12 bits): rand_a (monotonic counter)
-        // bits  63..62 ( 2 bits): variant = 0b10
-        // bits  61..0  (62 bits): rand_b
-        ((ts_ms as u128) << 80)
-            | (0x7u128 << 76)
-            | ((seq as u128) << 64)
-            | (0b10u128 << 62)
-            | (rand_b as u128)
-    }
+    let rand_b = next_thread_rand_u64() & 0x3FFF_FFFF_FFFF_FFFF; // 62 bits
+
+    // RFC 9562 UUIDv7 bit layout:
+    // bits 127..80 (48 bits): unix_ts_ms
+    // bits  79..76 ( 4 bits): version = 0b0111 (7)
+    // bits  75..64 (12 bits): rand_a (monotonic counter)
+    // bits  63..62 ( 2 bits): variant = 0b10
+    // bits  61..0  (62 bits): rand_b
+    ((ts_ms as u128) << 80)
+        | (0x7u128 << 76)
+        | ((seq as u128) << 64)
+        | (0b10u128 << 62)
+        | (rand_b as u128)
 }
 
-static UUID_V7_GEN: Mutex<UuidV7Generator> = Mutex::new(UuidV7Generator {
-    last_ms: 0,
-    seq: 0,
-    rng_state: 0,
-});
-
-fn generate_uuid_v7_u128() -> u128 {
-    let mut guard = UUID_V7_GEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.generate()
-}
-
-fn format_uuid(value: u128, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Formats a 128-bit UUID in canonical lowercase hyphenated form (`8-4-4-4-12`).
+pub fn format_uuid(value: u128, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     let bytes = value.to_be_bytes();
     write!(
         f,
@@ -134,7 +136,12 @@ fn format_uuid(value: u128, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     )
 }
 
-fn parse_uuid(s: &str, type_name: &str) -> Result<u128, BrewError> {
+/// Parses a 128-bit hexadecimal UUID string in canonical 36-char hyphenated form
+/// or compact 32-char form.
+///
+/// Note: accepts any valid 128-bit UUID (including nil and historical/imported non-v7 UUIDs)
+/// to remain forward- and interop-compatible during deserialization.
+pub fn parse_uuid(s: &str, type_name: &str) -> Result<u128, BrewError> {
     let bytes = s.as_bytes();
     let hex_only = match bytes.len() {
         36 => {
@@ -180,6 +187,8 @@ fn parse_uuid(s: &str, type_name: &str) -> Result<u128, BrewError> {
     Ok(out)
 }
 
+/// Defines a strongly-typed 128-bit UUIDv7 newtype backed by `brew_common::id`.
+#[macro_export]
 macro_rules! define_uuid_v7_id {
     ($(#[$meta:meta])* $name:ident, ordered = true) => {
         $(#[$meta])*
@@ -187,7 +196,7 @@ macro_rules! define_uuid_v7_id {
         #[repr(transparent)]
         pub struct $name(u128);
 
-        define_uuid_v7_id!(@impl_common $name);
+        $crate::define_uuid_v7_id!(@impl_common $name);
     };
     ($(#[$meta:meta])* $name:ident, ordered = false) => {
         $(#[$meta])*
@@ -195,14 +204,14 @@ macro_rules! define_uuid_v7_id {
         #[repr(transparent)]
         pub struct $name(u128);
 
-        define_uuid_v7_id!(@impl_common $name);
+        $crate::define_uuid_v7_id!(@impl_common $name);
     };
     (@impl_common $name:ident) => {
         impl $name {
             /// Generates a new globally unique RFC 9562 UUIDv7 identifier.
             #[inline]
             pub fn new_v7() -> Self {
-                Self(generate_uuid_v7_u128())
+                Self($crate::id::generate_uuid_v7_u128())
             }
 
             /// Returns the all-zero nil sentinel identifier.
@@ -260,25 +269,25 @@ macro_rules! define_uuid_v7_id {
             }
         }
 
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                format_uuid(self.0, f)
+        impl ::std::fmt::Display for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                $crate::id::format_uuid(self.0, f)
             }
         }
 
-        impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        impl ::std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
                 write!(f, "{}(", stringify!($name))?;
-                format_uuid(self.0, f)?;
+                $crate::id::format_uuid(self.0, f)?;
                 write!(f, ")")
             }
         }
 
-        impl FromStr for $name {
-            type Err = BrewError;
+        impl ::std::str::FromStr for $name {
+            type Err = $crate::error::BrewError;
 
             fn from_str(s: &str) -> Result<Self, Self::Err> {
-                parse_uuid(s, stringify!($name)).map(Self)
+                $crate::id::parse_uuid(s, stringify!($name)).map(Self)
             }
         }
     };
@@ -332,68 +341,10 @@ define_uuid_v7_id!(
 );
 
 define_uuid_v7_id!(
-    /// Globally unique write batch identifier naming terminal `.vortex` keys (UUIDv7).
-    WriteId,
-    ordered = true
-);
-
-define_uuid_v7_id!(
     /// Globally unique Head CAS attempt identifier for overflow keys and uncertain-write resolution (UUIDv7).
     AttemptId,
     ordered = true
 );
-
-define_uuid_v7_id!(
-    /// Globally unique immutable file/object identifier for DVs, PK LSM-SSTs, and Blobs (UUIDv7).
-    FileId,
-    ordered = true
-);
-
-/// Compact per-table file sequence number assigned when a file enters committed `TableState`.
-///
-/// Used by 4 KiB PK LSM-SST locators `(FileSeq, RowIdx, seq)` and `FileSeq <-> relative_path` maps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct FileSeq(u64);
-
-impl FileSeq {
-    /// Zero sentinel file sequence.
-    pub const ZERO: Self = Self(0);
-
-    #[inline]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn next_checked(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for FileSeq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for FileSeq {
-    type Err = BrewError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<u64>()
-            .map(Self)
-            .map_err(|e| BrewError::invalid_input(format!("invalid FileSeq `{s}`: {e}")))
-    }
-}
 
 /// Stable per-table column identifier (aligned with Iceberg Field ID).
 ///
@@ -405,6 +356,8 @@ pub struct ColumnId(u32);
 impl ColumnId {
     /// Zero sentinel column identifier.
     pub const ZERO: Self = Self(0);
+    /// Maximum representable column identifier.
+    pub const MAX: Self = Self(u32::MAX);
 
     #[inline]
     pub const fn new(value: u32) -> Self {
@@ -418,7 +371,20 @@ impl ColumnId {
 
     #[inline]
     pub const fn next_checked(self) -> Option<Self> {
-        match self.0.checked_add(1) {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    pub const fn checked_add(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_add(rhs) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn checked_sub(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_sub(rhs) {
             Some(v) => Some(Self(v)),
             None => None,
         }
@@ -466,6 +432,8 @@ pub struct CommitNumber(u64);
 impl CommitNumber {
     /// Initial commit number before any record is committed.
     pub const ZERO: Self = Self(0);
+    /// Maximum representable commit number.
+    pub const MAX: Self = Self(u64::MAX);
 
     #[inline]
     pub const fn new(value: u64) -> Self {
@@ -479,7 +447,12 @@ impl CommitNumber {
 
     #[inline]
     pub const fn next_checked(self) -> Option<Self> {
-        match self.0.checked_add(1) {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    pub const fn checked_add(self, rhs: u64) -> Option<Self> {
+        match self.0.checked_add(rhs) {
             Some(v) => Some(Self(v)),
             None => None,
         }
@@ -491,13 +464,6 @@ impl CommitNumber {
             Some(v) => Some(Self(v)),
             None => None,
         }
-    }
-
-    /// Formats the commit number as a 20-digit zero-padded decimal string for
-    /// lexicographically ordered object keys (`wal/<first_commit>`, `checkpoints/<commit>`).
-    #[inline]
-    pub fn format_20_digits(self) -> String {
-        format!("{:020}", self.0)
     }
 }
 
@@ -521,16 +487,20 @@ impl FromStr for CommitNumber {
 ///
 /// Allocated during write buffering for row visibility, deletion vectors, and
 /// compaction/bake cutoffs; background maintenance never allocates a new `seq`.
+/// Valid committed data rows strictly satisfy `seq > 0` ([`Self::is_valid_row_seq`]);
+/// an empty table has high-water mark `SequenceNumber::ZERO` (`0`).
 /// Strictly isolated from [`CommitNumber`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(transparent)]
 pub struct SequenceNumber(i64);
 
 impl SequenceNumber {
-    /// Zero sequence number (initial empty table high-water mark).
+    /// Zero sequence number (initial empty table high-water mark; NOT a valid data row `seq`).
     pub const ZERO: Self = Self(0);
     /// Minimum representable sequence number.
     pub const MIN: Self = Self(i64::MIN);
+    /// Maximum representable sequence number.
+    pub const MAX: Self = Self(i64::MAX);
 
     #[inline]
     pub const fn new(value: i64) -> Self {
@@ -542,9 +512,26 @@ impl SequenceNumber {
         self.0
     }
 
+    /// Returns `true` iff this sequence number is a valid positive row/delete sequence (`> 0`).
+    #[inline]
+    pub const fn is_valid_row_seq(self) -> bool {
+        self.0 > 0
+    }
+
+    /// Returns `true` iff this sequence number is a valid snapshot high-water mark (`>= 0`).
+    #[inline]
+    pub const fn is_valid_high_water(self) -> bool {
+        self.0 >= 0
+    }
+
     #[inline]
     pub const fn next_checked(self) -> Option<Self> {
-        match self.0.checked_add(1) {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    pub const fn checked_add(self, rhs: i64) -> Option<Self> {
+        match self.0.checked_add(rhs) {
             Some(v) => Some(Self(v)),
             None => None,
         }
@@ -572,91 +559,5 @@ impl FromStr for SequenceNumber {
         s.parse::<i64>()
             .map(Self)
             .map_err(|e| BrewError::invalid_input(format!("invalid SequenceNumber `{s}`: {e}")))
-    }
-}
-
-/// Monotonic fencing generation for write-unit and maintenance-unit leases.
-///
-/// Persisted in `head.lease` (and per-unit tables inside `TableState`) as the
-/// sole safety fencing authority (Protocol Invariant I3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-#[repr(transparent)]
-pub struct LeaseGeneration(u64);
-
-impl LeaseGeneration {
-    /// Initial generation before any lease is acquired.
-    pub const ZERO: Self = Self(0);
-
-    #[inline]
-    pub const fn new(value: u64) -> Self {
-        Self(value)
-    }
-
-    #[inline]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    pub const fn next_checked(self) -> Option<Self> {
-        match self.0.checked_add(1) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
-    }
-}
-
-impl fmt::Display for LeaseGeneration {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-impl FromStr for LeaseGeneration {
-    type Err = BrewError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        s.parse::<u64>()
-            .map(Self)
-            .map_err(|e| BrewError::invalid_input(format!("invalid LeaseGeneration `{s}`: {e}")))
-    }
-}
-
-/// Globally unique shared block-cache key (aligned with `workspace.md` §4.1 and `runtime.md` §5.1).
-///
-/// Combines database identity, file identity, physical version tag (guarding against
-/// path reuse), and intra-file block index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockId {
-    pub database_id: DatabaseId,
-    pub file_id: FileId,
-    pub version_tag: u64,
-    pub block_index: u32,
-}
-
-impl BlockId {
-    #[inline]
-    pub const fn new(
-        database_id: DatabaseId,
-        file_id: FileId,
-        version_tag: u64,
-        block_index: u32,
-    ) -> Self {
-        Self {
-            database_id,
-            file_id,
-            version_tag,
-            block_index,
-        }
-    }
-}
-
-impl fmt::Display for BlockId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{}:{}:v{}#{}",
-            self.database_id, self.file_id, self.version_tag, self.block_index
-        )
     }
 }

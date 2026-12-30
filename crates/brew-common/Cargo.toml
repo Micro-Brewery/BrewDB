@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Shared cross-layer contracts, strongly-typed IDs, logical types, errors, and buffer pin traits for BrewDB"
+description = "Shared cross-layer contracts, strongly-typed IDs, logical types, unified errors, and modular dotted configuration framework for BrewDB"
 
 [lints]
 workspace = true
