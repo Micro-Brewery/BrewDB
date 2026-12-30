@@ -89,7 +89,7 @@ Although Phase 1 focuses on a single-node standalone service, both the control p
 
 | Step | Action | Failure Policy (Fail-Closed / Degraded Boundary) |
 | --- | --- | --- |
-| **1. Config load & static validation** | Resolve built-in defaults → TOML file → environment variables → CLI flags; validate tiered constraints (`soft < spill < hard <= 0.95`, `vector_chunk_size` multiple of `1024`, non-loopback/token TLS policy, port conflicts, path validity) | Refuse startup on any validation failure with explicit field-level diagnostics |
+| **1. Config load & static validation** | Resolve built-in defaults → TOML file → environment variables → CLI flags; validate tiered constraints (`soft < spill < hard <= 0.95`, `vector.chunk_size` multiple of `1024`, non-loopback/token TLS policy, port conflicts, path validity) | Refuse startup on any validation failure with explicit field-level diagnostics |
 | **2. Initialize `brew-runtime`** | Instantiate `WorkerPool` (physical cores + 25% background quota), `MemoryManager` (`EngineBudget` 75%–80% RAM + 8% `ReservedHeadroom`), sharded S3-FIFO `BufferManager`, `FileSystem`, `IoManager` (probe `O_DIRECT` & `io_uring`, warn and fall back on restricted filesystems), and `MetricsRegistry` | Refuse startup if core pools cannot allocate or data/Spill directory capability checks fail |
 | **3. Initialize store backend & `probe_conditional_writes`** | Construct the unified conditional-write store backend for target `location` (`s3://`/`gs://`/`az://`/`file://`/`mem://`) and run **`probe_conditional_writes`** to enforce Store Contract C1–C3 (rejecting pseudo-compatible backends that silently ignore `If-None-Match` / `If-Match`) | Refuse startup immediately if probe fails or store is unreachable; never bypass conditional-write guards |
 | **4. Open `catalog/` Name Registry Head Log** | Cold-open `<location>/cellar/v1/catalog/` (or initialize if configured on an empty location), verify `head.format`/`head.features`, Checkpoint Pack BLAKE3 checksums, and log integrity, and rebuild database registrations, object dependencies, and auth/authz metadata | **Strict Fail-Closed startup refusal on `catalog/` corruption or unknown `format`/`features`/Action (I11)** |
@@ -505,11 +505,11 @@ Process runtime logs support `json` (production default) and `text` (local devel
 
 ### 7.1 Six-Level Source Precedence, Mutability Scopes, and `SHOW`/`RESET` Semantics
 
-All configuration runs on `brew-common::config`'s modular dotted framework (`<prefix>.<field>`, e.g., `server.location`, `runtime.memory_soft_limit_ratio`, `vector.chunk_size`, `cellar.compaction_interval_ms`, `session.view_lag_ms`), resolving across restarts and runtime strictly in **six source precedence levels (low → high)**:
+All configuration runs on `brew-common::config`'s modular dotted framework (`<prefix>.<field>`, e.g., `server.location`, `runtime.memory.soft_limit_ratio`, `vector.chunk_size`, `cellar.compaction_interval_ms`, `session.view_lag_ms`), resolving across restarts and runtime strictly in **six source precedence levels (low → high)**:
 
 `Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (catalog/ ALTER SYSTEM) < Cli < Session`
 
-- **Dotted environment mapping:** `BREWDB_<PREFIX>__<FIELD>` (double underscore separates namespace prefix and field, mapping to lowercase `<prefix>.<field>`); CLI flags outrank persisted `DynamicSystem` overrides so operators can apply emergency boot-time overrides cleanly.
+- **Dotted environment mapping:** `BREWDB_<PREFIX>__<FIELD>` (double underscores separate all path segments and single underscores are preserved, e.g. `BREWDB_RUNTIME__WORKER__THREADS` selects `runtime.worker.threads`); CLI flags outrank persisted `DynamicSystem` overrides so operators can apply emergency boot-time overrides cleanly.
 - **Four-layer runtime snapshots:** (i) `Static` (startup-frozen); (ii) `Arc<ConfigOptions>` (dynamic system config atomically replaced via `clone -> batch apply -> Extension::validate() + CrossValidator -> atomic publish`); (iii) `SessionConfigOverrides` (sparse session overrides validating scope and `ceiling_key` on write); (iv) `QueryConfig` (immutable per-query `Arc<ConfigOptions>` providing O(1) lock-free `extension::<T>()` on hot paths).
 - **`SHOW` / `RESET` / `ALTER SYSTEM RESET` semantics:**
   - `SHOW <prefix>.<field>` / `SHOW ALL` enumerates registered entries with redaction (`sensitive = true` secrets/credentials always masked, sharing a single source with `system.settings` and `pg_catalog.pg_settings`);
@@ -518,20 +518,20 @@ All configuration runs on `brew-common::config`'s modular dotted framework (`<pr
 
 | Mutability Scope (`ConfigMutability`) | Mutation Path | Effective Scope & Durability | Representative Dotted Keys |
 | --- | --- | --- | --- |
-| **Startup-Frozen (`StartupFrozen`)** | Boot-time Default/TOML/Env/CLI only; `ALTER SYSTEM` and `SET` both rejected | Immutable for the entire Engine lifetime | `server.location`, `server.brewtap_listen_addr`, `runtime.worker_threads`, `runtime.memory_limit_ratio`, `vector.chunk_size`, `runtime.io_direct_enabled`, `server.authz_mode` |
-| **Dynamic System (`DynamicSystem`)** | Administrator via `ALTER SYSTEM SET / RESET`, atomically committed to `catalog/` Head Log | Persists across restarts; applies immediately to new queries and background tasks (replicated via `catalog/` Head) | `runtime.memory_soft_limit_ratio`, `runtime.memory_spill_limit_ratio`, `runtime.memory_hard_limit_ratio`, `server.slow_query_threshold_ms`, `server.max_concurrent_queries`, `cellar.compaction_interval_ms` |
-| **Session-Only (`SessionOnly`)** | Any session via `SET` / `RESET` or protocol startup params | Scoped to current `Session` only; non-persistent | `session.search_path`, `session.profile_mode`, `runtime.io_trace_enabled` |
+| **Startup-Frozen (`StartupFrozen`)** | Boot-time Default/TOML/Env/CLI only; `ALTER SYSTEM` and `SET` both rejected | Immutable for the entire Engine lifetime | `server.location`, `server.brewtap_listen_addr`, `runtime.worker.threads`, `runtime.memory.limit_ratio`, `vector.chunk_size`, `runtime.io.direct_enabled`, `server.authz_mode` |
+| **Dynamic System (`DynamicSystem`)** | Administrator via `ALTER SYSTEM SET / RESET`, atomically committed to `catalog/` Head Log | Persists across restarts; applies immediately to new queries and background tasks (replicated via `catalog/` Head) | `pipeline.chunks_per_slice`, `runtime.memory.soft_limit_ratio`, `runtime.memory.spill_limit_ratio`, `runtime.memory.hard_limit_ratio`, `server.slow_query_threshold_ms`, `server.max_concurrent_queries`, `cellar.compaction_interval_ms` |
+| **Session-Only (`SessionOnly`)** | Any session via `SET` / `RESET` or protocol startup params | Scoped to current `Session` only; non-persistent | `session.search_path`, `session.profile_mode` |
 | **Dynamic Default + Session Override (`DynamicSystemWithSessionOverride`)** | System default mutated via `ALTER SYSTEM`; session overrides via `SET` bounded by `ceiling_key` | System default persists; session override is non-persistent | `session.view_lag_ms` (`S < T`), `session.query_timeout_ms` (capped by `server.max_query_timeout_ms`), `session.query_memory_limit_bytes` (capped by `server.max_query_memory_limit_bytes`) |
 
 Mandatory validation rules (enforced atomically at boot, `ALTER SYSTEM`, and `SET`, covering cross-field invariants V1–V8):
-- Memory watermarks must satisfy `0.50 <= runtime.memory_soft_limit_ratio < runtime.memory_spill_limit_ratio < runtime.memory_hard_limit_ratio <= 0.95` (V1, protecting at least 5%–8% `ReservedHeadroom`);
+- Memory watermarks must satisfy `0.50 <= runtime.memory.soft_limit_ratio < runtime.memory.spill_limit_ratio < runtime.memory.hard_limit_ratio <= 0.95` (V1, protecting at least 5%–8% `ReservedHeadroom`);
 - `vector.chunk_size` must be a multiple of `1024` within `1024..=65536` and align with `cellar.vortex_part_rows` / `cellar.vortex_row_group_rows` (V3);
 - Any non-loopback listener with `server.require_tls_non_loopback == true` must supply a valid, parseable TLS certificate and private key with zero port conflicts (V4);
 - Session `session.query_memory_limit_bytes` and `session.query_timeout_ms` cannot exceed `server.max_query_memory_limit_bytes` / `server.max_query_timeout_ms` (V5), and `session.view_lag_ms < T` (V2).
 
 ### 7.2 Core Server-Layer Dotted Configuration Reference
 
-(Kernel `runtime.*`, `vector.*`, `cellar.*`, and `exec.*` parameters reside in their respective subsystem design documents; the table below summarizes `server.*` and `session.*` keys):
+(Kernel `runtime.*`, `pipeline.*`, `vector.*`, `cellar.*`, and `exec.*` parameters reside in their respective subsystem design documents; the table below summarizes `server.*` and `session.*` keys):
 
 | # | Dotted Key (`<prefix>.<field>`) | Default | Scope | Purpose & Safety Bound |
 | --- | --- | --- | --- | --- |
@@ -544,7 +544,7 @@ Mandatory validation rules (enforced atomically at boot, `ALTER SYSTEM`, and `SE
 | 7 | `server.require_tls_non_loopback` | `true` | `StartupFrozen` | Enforces TLS 1.3 for non-loopback access and API Token authentication |
 | 8 | `server.authz_mode` | `two_tier` (or `rbac_b`) | `StartupFrozen` | Authorization engine mode: Phase 1 fixed two-tier policy or target RBAC Plan B |
 | 9 | `server.max_sessions` | `1024` | `DynamicSystem` | Maximum concurrent authenticated sessions (separate `128` cap for unauthenticated sockets) |
-| 10 | `server.max_concurrent_queries` | `max(16, worker_threads * 2)` | `DynamicSystem` | Global concurrent query admission cap |
+| 10 | `server.max_concurrent_queries` | `max(16, runtime.worker.threads * 2)` | `DynamicSystem` | Global concurrent query admission cap |
 | 11 | `server.brewtap_max_frame_bytes` | `16777216` (`16 MiB`) | `StartupFrozen` | Hard maximum payload size per BrewTap V1 frame |
 | 12 | `server.brewtap_outbound_max_bytes` | `33554432` (`32 MiB`) | `DynamicSystem` | Bounded outbound channel byte cap per connection (counted in managed memory, driving TCP backpressure) |
 | 13 | `server.brewtap_drain_max_bytes` / `server.brewtap_drain_timeout_ms` | `8 MiB` / `2000 ms` | `DynamicSystem` | Byte and time caps for draining mid-upload input to cleanly reuse a session |

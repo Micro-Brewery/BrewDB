@@ -70,7 +70,7 @@ The diagram below traces columnar batches from storage scans into `brew-vector`,
 
 ### 1.3 Default Execution Batch Size `VECTOR_SIZE = 8192`
 
-`brew-vector` defines the compile-time default execution batch size constant **`pub const VECTOR_SIZE: usize = 8192;`**, aligned with the startup-frozen `vector_chunk_size = 8192` parameter in [runtime.md](runtime.md) (configurable as any positive integer multiple of `1024` up to `65536`):
+`brew-vector` defines the compile-time batch size `VECTOR_SIZE = 8192`. `validate_vector_chunk_size` accepts multiples of 1024 from 1024 through 65536. M0 does not register `vector.chunk_size`. Batch size is independent of the [Pipeline work budget](runtime.md).
 
 1. **Exact multiple of FastLanes 1024-row SIMD width:** `8192 = 8 × 1024`, aligning cleanly with `BitPacked` and Vortex FastLanes 1024-row SIMD lane blocks without cross-block stitching;
 2. **Empirical sweet spot balancing dispatch overhead and L2 cache residency:** Derived from measurements on original `main` across ClickBench and TPC-H—compared to `2048` rows, per-batch operator dispatch, expression step scheduling, cancellation checks, and state lookups drop by 4×, while fixed-width columns (`8192 × 8B = 64 KiB`), `Validity` bitmaps (`1 KiB`), and 16-byte `StringView` arrays (`8192 × 16B = 128 KiB`) still fit comfortably inside per-core L2 cache (typically 256 KiB–1 MiB) without spilling out of L2;
@@ -784,11 +784,11 @@ Note: In-memory generator table functions (`range`, `generate_series`) supply `T
 
 ## 7. Core Configurable Parameters and Default Thresholds
 
-The table below summarizes the 7 core configurable parameters and default thresholds across `brew-vector`, `brew-expr`, and `brew-functions` (`vector_chunk_size` shares a single configuration source with [runtime.md](runtime.md)):
+The table summarizes design parameters and thresholds for `brew-vector`, `brew-expr` and `brew-functions`, including planned settings.
 
 | # | Parameter Name | Default Value | Scope | Purpose and Tuning Bounds |
 | --- | --- | --- | --- | --- |
-| 1 | `vector_chunk_size` | `8192` rows | Startup-frozen | Global default execution batch size (aligned with `brew-vector::VECTOR_SIZE = 8192`; must be a multiple of FastLanes `1024`, valid range `1024..=65536`); amortizes batch dispatch while keeping `StringView` and multi-column working sets inside L2 cache |
+| 1 | `vector.chunk_size` | `8192` rows | Planned startup setting | Global default execution batch size (aligned with `brew-vector::VECTOR_SIZE = 8192`; must be a multiple of FastLanes `1024`, valid range `1024..=65536`); amortizes batch dispatch while keeping `StringView` and multi-column working sets inside L2 cache |
 | 2 | `fused_arithmetic_enabled` | `true` | Runtime-tunable | Enables `brew-expr` Tier-1 fixed-point/integer arithmetic fusion; disabling forces non-fused `EvalStep` execution for differential verification and profiling |
 | 3 | `fused_block_rows` | `256` rows | Startup-frozen | L1-resident block row count for Tier-1 `Fused` arithmetic loops (`256 × 8B = 2 KiB` per intermediate column); too small hurts loop unrolling, too large evicts L1 Data Cache |
 | 4 | `mask_selectivity_floor` | `64` | Runtime-tunable | Denominator threshold (`MASK_FLOOR = 64`) for multi-predicate mask fusion: switches expensive subsequent predicates from 64-row word masks to sparse row indices once selectivity drops below `1 / mask_selectivity_floor` |

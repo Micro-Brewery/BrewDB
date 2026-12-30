@@ -87,7 +87,7 @@
 BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖动跨界放大：
 
 1. **网络域（`brew-server` 独立轻量 Tokio Runtime）**：专责 TCP 监听、TLS 握手与加解密、BrewTap / PG Wire / Ops HTTP 协议分帧、连接超时、取消消息转发与流控背压。网络池默认仅配置少量异步工作线程（例如 2–4 线程），绝不直接执行 SQL 规划、向量化计算或阻塞磁盘 I/O；其与 `brew-engine` 之间通过**有界通道**传递请求与列式批次流（通道内缓冲计入全局内存预算），确保长耗时分析算子不会阻塞网络 reactor 或心跳/取消指令响应。
-2. **计算域（`brew-runtime::WorkerPool` 专用同步 OS 线程池）**：维护固定数量的专用同步操作系统线程（默认 `worker_threads` 等于物理 CPU 核心数，避免超线程伪并行放大 L1/L2 Cache 抖动；支持按配置开启 CPU 亲和性绑定）。计算线程运行全同步的向量化算子热路径，无 `async`/`Future` 状态机轮询、无 `Pin`/堆分配切换开销。
+2. **计算域（`brew-runtime::WorkerPool` 专用同步 OS 线程池）**：维护固定数量的专用同步操作系统线程（默认 `runtime.worker.threads` 取可用并行度，Linux 支持按配置开启 CPU 亲和性绑定）。计算线程运行全同步的向量化算子热路径，无 `async`/`Future` 状态机轮询、无 `Pin`/堆分配切换开销。
 3. **I/O 域（`brew-runtime::IoManager`）**：Linux 下通过 `io_uring` 异步批量提交与完成收割（低 CPU 占用的专用收割线程或事件循环），跨平台回退下由独立的小型 `PosixPoolBackend` 阻塞线程池执行 `pread`/`pwrite`/`fdatasync`。任何慢磁盘读写均通过 `PipelineTask` 挂起立刻归还计算核，计算线程永不原地阻塞等待磁盘。
 
 ### 2.2 三级优先级与每核 Work-Stealing
@@ -98,7 +98,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 | --- | --- | --- | --- |
 | 高 | `TaskPriority::Interactive` | 主键点查、短耗时交互式查询、显式事务提交收尾、MetaStore 关键元数据读 | 最高出队权；入队即置位前台压力信号并唤醒空闲核，压制后台任务借用 |
 | 中 | `TaskPriority::Analytical` | 大规模列式扫描、多表 Hash Join、高基数分组聚合、全局 Sort/Window 与长报表 | 优先于 `Background`，在 `Interactive` 队列空时全速利用计算核；受活跃并行度上限约束 |
-| 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与增量 Checkpoint Pack、System Log Writer | 默认并发受 `background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
+| 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与增量 Checkpoint Pack、System Log Writer | 默认并发受 `runtime.worker.background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
 
 调度队列采用**每核本地 Chase-Lev Work-Stealing Deque + 按优先级分桶的全局注入队列（Global Injection Queues）**混合结构：
 
@@ -116,16 +116,16 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 后台维护任务与前台查询共享同一 `WorkerPool`，通过以下双层原子计数实现**空闲吃满吞吐、繁忙零抖动让出**：
 
-- **静态配额**：`bg_quota = max(1, floor(worker_threads * background_max_workers_ratio))`（默认 `25%` 物理核，最少保留 1 核以防 Compaction/GC 彻底饿死）。
+- **静态配额**：`bg_quota = max(1, floor(runtime.worker.threads * runtime.worker.background_max_workers_ratio))`（默认取工作线程数的 `25%`，最少保留 1 核以防 Compaction/GC 彻底饿死）。
 - **弹性借用（Elastic Borrowing）**：当 `fg_pending == 0` 且当前有未使用的前台空闲核时，允许后台任务以 `LeaseKind::BackgroundBorrowed` 借用超出 `bg_quota` 的核心，加速静默期 Compaction 与 Checkpoint。
 - **Morsel/Chunk 边界快速让出**：
-  - `WorkerPool` 维护 `fg_waiting_tasks: AtomicU32`（`Interactive` + `Analytical` 全局队列及活跃待调度计数）与 `active_bg_workers: AtomicU32`；
+  - `WorkerPool` 维护 `fg_waiting_tasks: AtomicUsize`（`Interactive` + `Analytical` 全局队列及活跃待调度计数）与 `active_bg_workers: AtomicUsize`；
   - 任意高优先级任务入队时递增 `fg_waiting_tasks`；
   - 后台 `PipelineTask` 在每处理完一个 `Chunk`（默认 `8192` 行，对齐 `brew-vector` 的 `VECTOR_SIZE = 8192`）或领取下一个 Morsel 前调用 `lease.should_yield()`：若 `fg_waiting_tasks > 0` 且当前 `active_bg_workers > bg_quota`（或处于 `BackgroundBorrowed` 租约且存在 `Interactive` 等待任务），后台任务立即保留 `LocalState` 进度、将自身重新投入 `Background` 队列并销毁 `WorkerLease` 归还计算核。
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
-每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按 1 个 Morsel 或若干 Chunk 切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
+每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
 
 ```rust
 use std::sync::Arc;
@@ -141,10 +141,10 @@ pub enum TaskPriority {
 }
 
 #[derive(Debug, Clone)]
-pub struct WorkerPoolConfig {
-    pub worker_threads: usize,                 // 默认：物理 CPU 核数
+pub struct WorkerPoolOptions {
+    pub threads: usize,                       // 默认取可用并行度
     pub pin_cpu_affinity: bool,                // 默认：false（生产可开启亲和绑定）
-    pub background_max_workers_ratio: f64,     // 默认：0.25
+    pub background_max_workers_ratio: Ratio,  // 默认：0.25
     pub allow_background_elastic_borrow: bool, // 默认：true
 }
 
@@ -200,7 +200,7 @@ pub struct WorkerPool {
 }
 
 impl WorkerPool {
-    pub fn new(cfg: WorkerPoolConfig) -> Result<Self, BrewError>;
+    pub fn new(cfg: WorkerPoolOptions) -> Result<Self, BrewError>;
     pub fn submit(&self, task: Arc<dyn RunnableTask>) -> Result<(), BrewError>;
     pub fn submitter(&self) -> WorkerSubmitter;
     pub fn worker_count(&self) -> usize;
@@ -326,6 +326,8 @@ pub trait Sink: Send + Sync {
 
 `PipelineBuilder::add_stage` 将各分支绑定到阶段共享的 Sink，只接受已声明且互异的上游阶段 ID。`PipelineSchedule::execute` 每次创建独立的计数器与状态，每个分支最多派生 `min(max_active_tasks, worker_count)` 个任务。Source 分配 Morsel，执行器保留尚有输出的算子输入，优先排空最下游的输入。`NeedMoreInput` 与 `Finished` 可携带最后一批非空输出。返回阻塞时须保留尚未消费的输入。每个成功任务执行一次 Combine，最后一个分支触发 Finalize，Finalize 完成后才释放下游依赖。
 
+`PipelineSchedule::execute_with_config` 提交任务前从 `QueryConfig` 读取一次 `PipelineConfig`，将 `pipeline.chunks_per_slice` 固定到本次执行，挂起、迁移、续算均沿用原值。`execute` 使用默认值 8。每个时间片开始时分别清零拉取和排空计数。Source 每次返回 `HaveMore`（含空批）计一次拉取，Sink 返回 `NeedMoreInput` 或算子产生空输出计一次排空。任一计数达到预算就让出，第 8 批可在送入 Sink 之前就触发让出。后台任务仍可因前台压力更早让出。预算独立于批大小和扫描单元行数，不计时也不自适应。向量批大小和扫描单元行数由各自模块负责，当前未注册相应的 Runtime 键。
+
 `WorkerSubmitter` 仅弱引用线程池。Engine 持有线程池与 I/O 管理器直至执行结束。`RunnableTask::after_slice` 在归还租约后提交挂起或续算。每次等待通过 `prepare_suspend` 创建独立的一次性唤醒器，Finalize 也可使用。即使同步收到通知，也须通过 `Blocked` 返回本次令牌。旧唤醒器无法影响下一次等待。
 
 `submit_io` 在提交前登记守卫。将守卫移入完成回调，发布结果后释放守卫，出错时调用 `fail`。可取消读传入管理器并使用 `IoManager::try_submit_read_async`，准入不足时立即返回错误。必须完成的独立操作使用 `track_io`，每个回调都需持有其访问的共享资源。`Execution::wait` 在计算线程池外调用，任务和 I/O 登记表均清空后才返回。丢弃执行句柄会请求取消。
@@ -446,7 +448,7 @@ EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配�
 
 在 64–128 核高并发向量化执行下，每分配一个 `Chunk` 缓冲或哈希桶都对全局 `EngineBudget` 执行原子 CAS 会引发严重的缓存行乒乓（Cache-Line Bouncing）。`MemoryManager` 引入 **Thread-Local Slab** 消除热路径争抢：
 
-- **默认桶大小**：每工作线程维护 `ThreadLocalSlab`，默认容量 `memory_thread_slab_bytes = 512 KiB`（上限可按核数微调，且总预借量受 `EngineBudget` 约束）。
+- **默认桶大小**：每工作线程维护 `ThreadLocalSlab`，默认容量 `runtime.memory.thread_slab_bytes = 512 KiB`（上限可按核数微调，且总预借量受 `EngineBudget` 约束）。
 - **无锁快路径**：当任务在同一 `QueryBudget` 下进行小额预留/释放（例如 `< 256 KiB`）时，仅更新当前线程局部的 `slab_cached_bytes` 普通整数，**零全局原子操作**。
 - **批量 CAS 借还**：
   - 桶空（本地余额不足）时，一次性向当前 `QueryBudget` 与 `EngineBudget` 批量 CAS 借入 `max(request_bytes, slab_size)`；
@@ -469,10 +471,10 @@ EngineBudget (总受控预算：默认系统可用内存的 75%–80%，可配�
 
 | 水位区间 | 阈值参数与默认值 | 触发行为与回收动作 | 保护不变量 |
 | --- | --- | --- | --- |
-| **正常区** `0%–75%` | `< memory_soft_limit_ratio` | 允许无竞争查询弹性借用空闲额度，最大化吞吐与缓存命中 | `EngineBudget.used < 0.75 * L` |
-| **软限区** `75%–85%` | `memory_soft_limit_ratio = 0.75` | 立即停止空闲额度借用；按严格顺序触发三步低代价回收：**① 收缩 `IoManager` 预读窗口 → ② 淘汰 `BufferManager` S3-FIFO 中 `pin_count == 0` 且安全的缓存块 → ③ 触发 Cellar 可回收写缓冲 Flush** | 优先回收可重读与已就绪写缓冲，暂不打扰前台计算算子 |
-| **溢出区** `85%–92%` | `memory_spill_limit_ratio = 0.85` | 启动跨查询主动回收：按 `(使用量 / 公平份额)` 超额比例与可 Spill 优先级排序，向目标查询注册的 `SpillHandle` 发送异步 `ReclaimRequest`；目标算子（Hash Join、Hash Aggregation、Sort、Materialized CTE）在安全点按分区 Spill 并实际释放内存 | **等待方仅在目标实际归还足够额度后才获批**，绝不透支预支 |
-| **硬限区与预留底线** `92%–100%` | `memory_hard_limit_ratio = 0.92`（余 **8% `ReservedHeadroom`**） | 普通查询/分析/后台扩容不得突破 92%，进入有限等待队列（最长等待 `memory_reclaim_timeout_ms = 5000 ms`），超时仍不足则立即返回 `ErrorKind::ResourceExhausted`；余下 **8% `ReservedHeadroom`** 仅对带 `AllocationPriority::CriticalCommit` 凭证的事务提交、Flush、MetaStore 同步与必要恢复操作开放 | 绝不无限等待；**严禁任何普通查询透支 `ReservedHeadroom`**，保证写提交与崩溃恢复始终有工作内存 |
+| **正常区** `0%–75%` | `< runtime.memory.soft_limit_ratio` | 允许无竞争查询弹性借用空闲额度，最大化吞吐与缓存命中 | `EngineBudget.used < 0.75 * L` |
+| **软限区** `75%–85%` | `runtime.memory.soft_limit_ratio = 0.75` | 立即停止空闲额度借用；按严格顺序触发三步低代价回收：**① 收缩 `IoManager` 预读窗口 → ② 淘汰 `BufferManager` S3-FIFO 中 `pin_count == 0` 且安全的缓存块 → ③ 触发 Cellar 可回收写缓冲 Flush** | 优先回收可重读与已就绪写缓冲，暂不打扰前台计算算子 |
+| **溢出区** `85%–92%` | `runtime.memory.spill_limit_ratio = 0.85` | 启动跨查询主动回收：按 `(使用量 / 公平份额)` 超额比例与可 Spill 优先级排序，向目标查询注册的 `SpillHandle` 发送异步 `ReclaimRequest`；目标算子（Hash Join、Hash Aggregation、Sort、Materialized CTE）在安全点按分区 Spill 并实际释放内存 | **等待方仅在目标实际归还足够额度后才获批**，绝不透支预支 |
+| **硬限区与预留底线** `92%–100%` | `runtime.memory.hard_limit_ratio = 0.92`（余 **8% `ReservedHeadroom`**） | 普通查询/分析/后台扩容不得突破 92%，进入有限等待队列（最长等待 `runtime.memory.reclaim_timeout_ms = 5000 ms`），超时仍不足则立即返回 `ErrorKind::ResourceExhausted`；余下 **8% `ReservedHeadroom`** 仅对带 `AllocationPriority::CriticalCommit` 凭证的事务提交、Flush、MetaStore 同步与必要恢复操作开放 | 绝不无限等待；**严禁任何普通查询透支 `ReservedHeadroom`**，保证写提交与崩溃恢复始终有工作内存 |
 
 #### 核心 Rust 轮廓
 
@@ -542,7 +544,7 @@ impl Drop for MemoryReservation {
       pub block_index: u32,     // 文件内逻辑块序号
   }
   ```
-- **分片并发哈希表**：将索引与淘汰状态水平切分为 `buffer_shards` 个独立分片（默认 `64–256` 的 2 次幂，按 `next_pow2(worker_threads * 4).clamp(64, 256)` 自动配置），由 `mix64(hash(BlockId)) & (shards - 1)` 路由到目标分片。每个分片拥有独立的轻量 `RwLock`/`Mutex` 与独立 S3-FIFO 队列，将高核并发冲突降低两个数量级。
+- **分片并发哈希表**：将索引与淘汰状态水平切分为 `runtime.buffer.shards` 个独立分片（默认 `64–256` 的 2 次幂，按 `next_pow2(runtime.worker.threads * 4).clamp(64, 256)` 自动配置），由 `mix64(hash(BlockId)) & (shards - 1)` 路由到目标分片。每个分片拥有独立的轻量 `RwLock`/`Mutex` 与独立 S3-FIFO 队列，将高核并发冲突降低两个数量级。
 - **单飞加载合并（Single-Flight Coalescing）**：分片内每个槽位维护 `Loading` / `Resident` / `Evicting` 状态。多个并发扫描同时未命中同一 `BlockId` 时，仅首个未命中发起一次经 `IoManager` 的后端读取，其余请求挂起在同槽位等待列表中复用同一次加载结果，杜绝缓存击穿导致的重复 I/O 放大。
 
 ### 5.2 S3-FIFO 抗扫描污染淘汰策略
@@ -571,7 +573,7 @@ BrewDB 同时服务于“高频主键点查 / 热时间窗口指标”与“大�
 核心算法规则如下：
 
 1. **三队列比例与无锁命中更新**：
-   - **`Small Queue`**：占分片字节容量约 **10%**（`buffer_s3fifo_small_ratio = 0.10`）。所有常规未命中块以 `freq: AtomicU8 = 0` 进入 `Small` 队尾；
+   - **`Small Queue`**：占分片字节容量约 **10%**（`runtime.buffer.s3fifo_small_ratio = 0.10`）。所有常规未命中块以 `freq: AtomicU8 = 0` 进入 `Small` 队尾；
    - **`Main Queue`**：占分片字节容量约 **90%**。存放经验证的二次访问热点块；
    - **`Ghost Queue`**：纯元数据 FIFO 队列（不占用数据载荷内存，记录槽位数与 `Main` 容量相当），仅存储从 `Small` 无命中淘汰出来的 `BlockId` 指纹；
    - **命中快路径零链表移动**：缓存命中时无需获取分片写锁或挪动链表节点，仅对目标块的 `freq` 执行饱和原子加一（`min(freq + 1, 3)`，`Relaxed` 即可），极大提升多核只读吞吐。
@@ -676,12 +678,12 @@ pub trait IoBackend: Send + Sync {
 
 #### 2. Linux 默认 `O_DIRECT` 与 4 KiB 对齐缓冲池
 
-尽管逻辑上绕过共享 `BufferManager` 并不强制要求操作系统 Direct I/O，但在 Linux 生产环境下，`IoUringBackend` **默认开启 `O_DIRECT`（`io_direct_enabled = true`）**，以实现三大工程目标：① 彻底消除 `BufferManager` 与 Linux OS Page Cache 之间的双重缓存浪费；② 使进程 RSS 紧密贴合 `MemoryManager` 受控预算，杜绝 OOM Killer 突袭；③ 释放 NVMe 直通 DMA 吞吐与可预测尾延迟。
+尽管逻辑上绕过共享 `BufferManager` 并不强制要求操作系统 Direct I/O，但在 Linux 生产环境下，`IoUringBackend` **默认开启 `O_DIRECT`（`runtime.io.direct_enabled = true`）**，以实现三大工程目标：① 彻底消除 `BufferManager` 与 Linux OS Page Cache 之间的双重缓存浪费；② 使进程 RSS 紧密贴合 `MemoryManager` 受控预算，杜绝 OOM Killer 突袭；③ 释放 NVMe 直通 DMA 吞吐与可预测尾延迟。
 
 配套的底层工程处理细化为三项确定性机制：
 
 - **4 KiB 对齐页缓冲池（`AlignedBufferPool`）**：
-  - `IoManager` 启动时探测数据目录所在文件系统的逻辑块/扇区对齐要求（优先 `STATX_DIOALIGN` / `BLKSSZGET` / `fstat`，取与默认 `io_align_bytes = 4096` 的较大 2 次幂值 `A`）；
+  - `IoManager` 启动时探测数据目录所在文件系统的逻辑块/扇区对齐要求（优先 `STATX_DIOALIGN` / `BLKSSZGET` / `fstat`，取与默认 `runtime.io.align_bytes = 4096` 的较大 2 次幂值 `A`）；
   - 缓冲池通过 `posix_memalign` / `alloc_zeroed(Layout::from_size_align(cap, A))` 分配按 `A` 对齐的固定分档缓冲（例如 `4 KiB`、`16 KiB`、`64 KiB`、`256 KiB`、`1 MiB`），全部内存通过 `PoolBudget::IoBuffer` 计入 `EngineBudget`。
 - **任意非对齐读取的对齐扩展与精确切片**：
   - 上层请求任意逻辑区间 `[offset, offset + len)` 时，`IoManager` 计算：
@@ -697,7 +699,7 @@ pub trait IoBackend: Send + Sync {
 
 #### 3. 受限文件系统自动降级与跨平台回退
 
-- **受限文件系统探测与降级**：在目录初始化或文件打开探测阶段，若操作系统返回 `EINVAL`（典型如内存盘 `tmpfs`、部分容器 `OverlayFS` 或不支持 Direct I/O 的挂载点）或用户显式设置 `io_direct_enabled = false`，`FileSystem` 与 `IoManager` 记录结构化告警日志并自动降级为 **Buffered I/O**；降级后对大顺序写出与 Spill 文件在 Flush/读完后调用 `posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED)` 主动通知内核回收 Page Cache，抑制 RSS 膨胀。
+- **受限文件系统探测与降级**：在目录初始化或文件打开探测阶段，若操作系统返回 `EINVAL`（典型如内存盘 `tmpfs`、部分容器 `OverlayFS` 或不支持 Direct I/O 的挂载点）或用户显式设置 `runtime.io.direct_enabled = false`，`FileSystem` 与 `IoManager` 记录结构化告警日志并自动降级为 **Buffered I/O**；降级后对大顺序写出与 Spill 文件在 Flush/读完后调用 `posix_fadvise(fd, off, len, POSIX_FADV_DONTNEED)` 主动通知内核回收 Page Cache，抑制 RSS 膨胀。
 - **跨平台透明回退（`PosixPoolBackend`）**：在 macOS、其他非 Linux 平台，或内核禁用 `io_uring`（如受限容器 `seccomp` 策略返回 `ENOSYS`/`EPERM`）的 Linux 环境上，自动透明回退至 `PosixPoolBackend`，由专用小型 I/O 线程池执行 `pread`/`pwrite`/`fdatasync` 并复用完全相同的 `IoManager` 准入、缓冲池与完成唤醒协议。
 
 ### 6.4 双资源准入、预读收缩与提交保护
@@ -711,32 +713,48 @@ pub trait IoBackend: Send + Sync {
    - 当 `MemoryManager` 进入 `>= 75% SoftLimit` 或 `IoManager` 排队深度超过高水位时，首先将所有扫描流的异步预读深度（`readahead_window`）指数级减半直至 `0`（仅保留当前按需读取），并累加 `io_readahead_shrink_total` 指标；
    - 若压力持续，暂停向普通扫描发放新的 `IoPermit`，返回 `WaitToken(WaitCause::SlowIo)` 挂起上游 `PipelineTask` 形成端到端背压。
 3. **高优提交与恢复槽位隔离**：
-   - 将总 I/O 并发槽位划分为通用池（默认 85%）与**提交/恢复保留池**（默认 `io_reserved_commit_ratio = 15%`，至少保留 2 个槽位）；
+   - 将总 I/O 并发槽位划分为通用池（默认 85%）与**提交/恢复保留池**（默认 `runtime.io.reserved_commit_ratio = 15%`，至少保留 2 个槽位）；
    - 事务提交持久同步（`fsync`/`fdatasync`）、Cellar 必要 Flush、MetaStore 同步及内存压力下的必要 Spill 回收优先使用保留槽位，并配合 `MemoryManager` 的 8% `ReservedHeadroom`，确保即便在全表扫描或重算子 Spill 风暴期间，前台持续写入与提交仍维持稳定低尾延迟。
 
 ## 7. 默认可配置参数与可观测指标清单
 
 ### 7.1 核心可配置参数默认值与调优边界
 
-下表列出 `brew-runtime` 与 `brew-pipeline` 的 15 项核心可配置参数（启动冻结参数修改需重启，运行期参数支持受控热调）：
+`RuntimeConfig::register` 一次注册 `WorkerPoolOptions`、`MemoryOptions`、`BufferOptions` 和 `IoOptions` 四个命名空间。`brew-pipeline` 单独注册 `PipelineConfig`。两者共用 `config_namespace!` 和 `ConfigOptions`，遵循[配置来源与覆盖规则](server.md)。旧的扁平键没有别名。启动冻结项须重启，动态项更新后由调用方将新快照交给消费方。M0 未实现服务端热更新分发。
 
-| 序号 | 参数名 | 默认值 | 生效级别 | 作用与工程调优边界 |
+`MemoryManager::from_options` 接收宿主提供的可用字节数，取显式字节上限和可用字节数乘比例向下取整的较小值。宿主负责确定容器或进程限制。`FileSystem::from_io_config` 与 `IoManager::new` 使用同一份已校验的直接 I/O 策略和对齐参数。
+
+| 序号 | 键 | 默认值 | 生效范围 | 语义 |
 | --- | --- | --- | --- | --- |
-| 1 | `worker_threads` | 物理 CPU 核心数 | 启动冻结 | `WorkerPool` 同步计算 OS 线程数；过小浪费算力，超过物理核数易加剧超线程争抢与 L1/L2 Cache 抖动 |
-| 2 | `background_max_workers_ratio` | `0.25`（25%） | 运行可调 | 后台任务（Compaction/TTL/GC/Checkpoint）在有前台竞争时的最大并发核占比（最少 1 核）；前台空闲时允许弹性借用 |
-| 3 | `vector_chunk_size` | `8192` 行 | 启动冻结 | 向量化算子单批处理行数与取消/让出检查粒度（对齐 [vector-engine.md](vector-engine.md) 中 `brew-vector` 的 `VECTOR_SIZE = 8192`，FastLanes 1024 整数倍）；支持配置调整，摊薄批调度开销同时避免字符串视图溢出 L2 Cache |
-| 4 | `scan_morsel_rows` | `65536` 行 | 运行可调 | `Source` 单次派发给 `PipelineTask` 的并行扫描工作单元行数（默认对齐 8 个 Chunk）；过小增大派发开销，过大降低负载倾斜均衡性 |
-| 5 | `memory_limit_ratio` | `0.80`（推荐范围 `0.75`–`0.80`） | 启动冻结 | `EngineBudget` 占系统可用物理内存的比例；为 OS 内核、非受控元数据与网络缓冲保留余量 |
-| 6 | `memory_thread_slab_bytes` | `524288`（`512 KiB`） | 启动冻结 | 每工作线程 `ThreadLocalSlab` 本地批借桶大小；过大增加空转预占，过小增加全局 CAS 频次 |
-| 7 | `memory_soft_limit_ratio` | `0.75`（75%） | 运行可调 | 软限水位：停止空闲借用，依次收缩 I/O 预读、淘汰 S3-FIFO 未固定块、触发 Cellar 可回收写缓冲 Flush |
-| 8 | `memory_spill_limit_ratio` | `0.85`（85%） | 运行可调 | 溢出水位：按超额比例向可 Spill 算子发送异步 `ReclaimRequest`，必须在 `soft_limit` 与 `hard_limit` 之间 |
-| 9 | `memory_hard_limit_ratio` | `0.92`（92%） | 运行可调 | 硬限水位：普通查询上限，余下 **8% `ReservedHeadroom`** 专供事务提交、Flush、MetaStore 同步与恢复，严禁超过 `0.95` |
-| 10 | `memory_reclaim_timeout_ms` | `5000` ms | 运行可调 | 硬限等待回收的有限超时窗口；超时仍未回收到足够额度则拒绝扩容（`ErrorKind::ResourceExhausted`），防止死等 |
-| 11 | `buffer_s3fifo_small_ratio` | `0.10`（10%） | 启动冻结 | S3-FIFO `Small Queue` 占共享块缓存容量的比例（剩余 90% 为 `Main Queue`）；过滤一次性大表扫描污染 |
-| 12 | `buffer_shards` | `64`–`256`（自动 `next_pow2(cores * 4).clamp(64, 256)`） | 启动冻结 | `BufferManager` 并发索引与淘汰队列分片数（必须为 2 的幂），用于隔离高核数锁竞争 |
-| 13 | `io_direct_enabled` | Linux 默认 `true`（非 Linux `false`） | 启动冻结 | 是否启用操作系统 `O_DIRECT`；`tmpfs`/OverlayFS 等受限文件系统自动告警降级为 Buffered I/O |
-| 14 | `io_align_bytes` | `4096` B（`4 KiB`） | 启动冻结 | `IoManager` 对齐页缓冲池最小对齐字节数（运行时取与底层文件系统逻辑块大小的较大 2 次幂） |
-| 15 | `io_reserved_commit_ratio` | `0.15`（15%） | 运行可调 | 专供事务提交同步、Flush、MetaStore 同步与必要回收的高优 I/O 并发槽位比例（最少 2 槽） |
+| 1 | `runtime.worker.threads` | `available_parallelism()` | `StartupFrozen` | 同步计算线程数，至少 1 |
+| 2 | `runtime.worker.pin_cpu_affinity` | `false` | `StartupFrozen` | Linux 下按调用线程允许的 CPU 集合轮转绑定，失败则启动报错。其他系统拒绝开启 |
+| 3 | `runtime.worker.background_max_workers_ratio` | `0.25` | `DynamicSystem` | 前台有压力时取线程数乘比例向下取整，最低 1 个 |
+| 4 | `runtime.worker.allow_background_elastic_borrow` | `true` | `DynamicSystem` | 允许后台在前台空闲时借用工作线程 |
+| 5 | `runtime.memory.limit_ratio` | `0.80` | `StartupFrozen` | 可用内存占比，范围 (0, 0.95] |
+| 6 | `runtime.memory.limit_bytes` | `4 GiB` | `StartupFrozen` | 包括保留额度的引擎硬上限 |
+| 7 | `runtime.memory.thread_slab_bytes` | `512 KiB` | `StartupFrozen` | 每线程的批量预留大小 |
+| 8 | `runtime.memory.default_query_limit_bytes` | `512 MiB` | `DynamicSystem` | 默认单查询上限 |
+| 9 | `runtime.memory.soft_limit_ratio` | `0.75` | `DynamicSystem` | 低成本回收起点，最低 0.50 |
+| 10 | `runtime.memory.spill_limit_ratio` | `0.85` | `DynamicSystem` | 主动溢写水位，严格位于软限与硬限之间 |
+| 11 | `runtime.memory.hard_limit_ratio` | `0.92` | `DynamicSystem` | 常规分配硬限，最高 0.95，余量保留给关键操作 |
+| 12 | `runtime.memory.reclaim_timeout_ms` | `5000 ms` | `DynamicSystem` | 硬限下回收的总等待上限 |
+| 13 | `runtime.buffer.capacity_bytes` | `1 GiB` | `StartupFrozen` | 共享缓存总容量 |
+| 14 | `runtime.buffer.shards` | `64–256` | `StartupFrozen` | 根据可用并行度自动选择 2 的幂 |
+| 15 | `runtime.buffer.s3fifo_small_ratio` | `0.10` | `StartupFrozen` | S3-FIFO 每分片 Small 队列的容量占比，范围 (0, 0.5] |
+| 16 | `runtime.buffer.max_query_pin_bytes` | `256 MiB` | `DynamicSystem` | 每查询去重后的固定块上限 |
+| 17 | `runtime.io.direct_enabled` | `cfg!(target_os = "linux")` | `StartupFrozen` | Linux 默认启用 O_DIRECT，受限文件系统回退到缓冲 I/O |
+| 18 | `runtime.io.uring_enabled` | `cfg!(target_os = "linux")` | `StartupFrozen` | Linux 默认优先使用 io_uring，失败时回退到 POSIX |
+| 19 | `runtime.io.align_bytes` | `4096 B` | `StartupFrozen` | 对齐下限，取 4096 至 65536 之间的 2 的幂 |
+| 20 | `runtime.io.buffer_pool_bytes` | `128 MiB` | `StartupFrozen` | 对齐缓冲池上限，不小于对齐下限 |
+| 21 | `runtime.io.max_concurrency` | `64` | `StartupFrozen` | 在途槽位数，至少 4 |
+| 22 | `runtime.io.reserved_commit_ratio` | `0.15` | `DynamicSystem` | 提交和恢复保留比例，至少 2 个槽位 |
+| 23 | `runtime.io.readahead_window_bytes` | `4 MiB` | `DynamicSystem` | 初始预读窗口，0 关闭 |
+| 24 | `runtime.io.posix_pool_threads` | `4` | `StartupFrozen` | POSIX 后端线程数 |
+| 25 | `runtime.io.uring_entries` | `256` | `StartupFrozen` | 提交队列深度，取 16 至 4096 之间的 2 的幂 |
+| 26 | `runtime.io.admission_timeout_ms` | `5000 ms` | `DynamicSystem` | I/O 准入的总等待上限 |
+| 27 | `pipeline.chunks_per_slice` | `8` | `DynamicSystem` | 正整数，每个执行时间片的拉取或排空上限 |
+
+[内部常量](../../../crates/brew-runtime/src/constants.rs) 不参与注册和覆盖。WorkerPool 每线程本地环形队列容量为 256 项，满时溢出 32 项，每批最多窃取 32 项，连续本地出队 16 次后强制轮询全局队列，空闲时自旋 32 次。I/O 准入和内存回收的单次等待分别最多 5 ms 和 10 ms，均受剩余总超时限制。I/O 完成轮询最多 5000 µs，错误退避 1 ms。
 
 ### 7.2 默认汇总指标与按需追踪开关
 
@@ -749,7 +767,7 @@ pub trait IoBackend: Send + Sync {
 | I/O 延迟与治理 | `io_queue_latency_us`、`io_exec_latency_us`、`metastore_sync_latency_us`、`io_readahead_shrink_total`、`io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | 默认开启（直方图/计数） |
 | 内存与 Spill 回收 | `memory_used_bytes`、`memory_reserved_bytes`、`memory_headroom_used_bytes`、`memory_spill_triggers_total`、`memory_spilled_bytes_total`、`memory_reclaimed_bytes_total` | `domain`, `query_id`（活跃快照） | 默认开启（汇总） |
 | 调度与取消/错误 | `worker_active_leases`、`worker_bg_yield_total`、`task_wait_duration_us`（按 `WaitCause` 分类）、`task_cancellations_total`（按 `CancelReason`）、`runtime_errors_total`（按 `ErrorKind`） | `priority`, `cause`/`kind` | 默认开启（汇总） |
-| 单次 I/O 追踪与剖析 | 单笔 I/O 请求级时间线（提交/入队/完成时间戳、对齐扩展前后偏移长度、后端类型）、算子级详细 Profile、Task ↔ OS 线程运行区间（供离线 `perf` 归因） | `query_id`, `pipeline_id`, `task_id`, `os_tid` | **按需开启**（`io_trace_enabled` / `EXPLAIN ANALYZE` / 会话诊断开关） |
+| 单次 I/O 追踪与剖析 | 单笔 I/O 请求级时间线（提交/入队/完成时间戳、对齐扩展前后偏移长度、后端类型）、算子级详细 Profile、Task ↔ OS 线程运行区间（供离线 `perf` 归因） | `query_id`, `pipeline_id`, `task_id`, `os_tid` | 后续接入逐请求追踪后再注册开关 |
 
 ## 8. 模块级验收与故障注入清单
 
@@ -757,11 +775,11 @@ pub trait IoBackend: Send + Sync {
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |
-| 1 | **单核慢读不阻塞热读 + 挂起/完成同瞬间无丢唤醒压测** | 将 `WorkerPool` 配置为 `worker_threads = 1`；注入可控延迟的模拟 `IoBackend` 构造慢未命中读（及慢外部输入/输出背压），同时提交热缓存命中读任务；另使用线程屏障在 100,000 次迭代中强制让 `commit_suspend` 与回调 `wake()` 同纳秒并发竞争 | 慢任务挂起立即让出唯一计算核，热读任务无阻塞率先完成；放行后慢任务准确续算；10 万次竞态压测结果：**0 次丢唤醒、0 次双唤醒、0 次同批数据重复消费** |
+| 1 | **单核慢读不阻塞热读 + 挂起/完成同瞬间无丢唤醒压测** | 将 `WorkerPool` 配置为 `runtime.worker.threads = 1`；注入可控延迟的模拟 `IoBackend` 构造慢未命中读（及慢外部输入/输出背压），同时提交热缓存命中读任务；另使用线程屏障在 100,000 次迭代中强制让 `commit_suspend` 与回调 `wake()` 同纳秒并发竞争 | 慢任务挂起立即让出唯一计算核，热读任务无阻塞率先完成；放行后慢任务准确续算；10 万次竞态压测结果：**0 次丢唤醒、0 次双唤醒、0 次同批数据重复消费** |
 | 2 | **取消与迟到 I/O 安全清理** | 通过故障注入让一笔 Spill 写入与一笔缓存块加载延迟 200 ms 后才完成；在 I/O 在途期间触发 `CancelToken` 取消任务，并额外测试一次 I/O 返回写入错误 | 底层完成前 `inflight_io > 0`，文件句柄有效、`CachedBlockPin` 未提前解固定、对齐缓冲未提前释放复用；迟到完成回调**绝不重新入队**，仅递减 `inflight_io`；退出后内存预留、固定量与临时文件数全部严格归零 |
 | 3 | **Thread-Local Slab 记账与 `transfer_to` 原子性** | 多线程并发在多个 `QueryBudget` 间高频执行小额预留/释放并频繁切换 Task；构造独占缓冲 `A -> B` 移交，先使 `B` 预算不足再使 `B` 预算充足 | 所有任务结束后每 `QueryBudget` 与 `EngineBudget` 余额零漂移；`B` 额度不足时移交失败，`A` 仍保有所有权与计费；`B` 额度充足时所有权与计费同步切换；两次尝试期间 `EngineBudget.used` 均**零波动** |
-| 4 | **四段水位触发跨查询 Spill 与 `ReservedHeadroom` 不可透支验证** | 设定受控小预算 `EngineBudget`：依次压测至 75%（验证预读收缩 → S3-FIFO 淘汰 → Cellar Flush 回调顺序）、85%（查询 A 触发对超额查询 B 的 `ReclaimRequest`，记录 B 实际归还与 A 获批时序）、92%（持续施压超过 `memory_reclaim_timeout_ms`，同时并发发起 `CriticalCommit` 预留） | 75% 按序执行三步回收；85% 下仅在 B 实际归还足够字节后 A 才获批；92% 处普通查询在有限超时内返回 `ErrorKind::ResourceExhausted` 且绝不突破 92%；并发 `CriticalCommit` 在 8% `ReservedHeadroom` 内稳定获批 |
+| 4 | **四段水位触发跨查询 Spill 与 `ReservedHeadroom` 不可透支验证** | 设定受控小预算 `EngineBudget`：依次压测至 75%（验证预读收缩 → S3-FIFO 淘汰 → Cellar Flush 回调顺序）、85%（查询 A 触发对超额查询 B 的 `ReclaimRequest`，记录 B 实际归还与 A 获批时序）、92%（持续施压超过 `runtime.memory.reclaim_timeout_ms`，同时并发发起 `CriticalCommit` 预留） | 75% 按序执行三步回收；85% 下仅在 B 实际归还足够字节后 A 才获批；92% 处普通查询在有限超时内返回 `ErrorKind::ResourceExhausted` 且绝不突破 92%；并发 `CriticalCommit` 在 8% `ReservedHeadroom` 内稳定获批 |
 | 5 | **S3-FIFO 抗大表扫描污染对比测试** | 预热占缓存容量 60% 的热点工作集（模拟主键 SST 与高频字典页）进入 `Main Queue`，随后执行总量为缓存容量 5 倍的一次性顺序全表冷扫描，统计扫描期间及扫描后热点集的缓存命中率，并与同容量传统 LRU 对照 | S3-FIFO 将一次性冷扫块隔离在 10% `Small Queue` 内消化，热点工作集保留率与命中率显著高于传统 LRU（热点命中率无断崖式下跌），且无全局链表锁争抢 |
 | 6 | **按 Query 去重 Pin 上限验证** | 设定单查询固定上限为 12 MiB；让 Query A 对同一个 8 MiB 缓存块固定两次、Query B 固定一次；随后 A 尝试额外固定另一个 8 MiB 块；接着 A 依次解除两次固定，最后 B 解除固定并触发淘汰 | 两次固定后 Engine 总缓存仅占 8 MiB，A 与 B 的 `pinned_bytes` 均为 8 MiB；A 申请第二个 8 MiB 块超过 12 MiB 上限被拒绝（`ErrorKind::ResourceExhausted`）；A 第一次解固定后仍计 8 MiB，第二次解固定后归零而 B 仍可读；B 解固定且块淘汰释放后 Engine 归还 8 MiB |
-| 7 | **`O_DIRECT` 4 KiB 非对齐读/尾块截断精确性及 `tmpfs` 降级测试** | 在支持 `O_DIRECT` 的 Linux 本地文件系统上，对随机非对齐偏移与长度（如 `offset = 13, len = 5000`、`offset = 4095, len = 2`）执行读校验；执行结尾不足 4 KiB（如 `8192 + 37` B）的顺序写与最终 Flush/重开校验；再将目标路径指向 `tmpfs`（或关闭 `io_direct_enabled`）重复读写 | 非对齐读返回字节与源数据逐字节一致且准确上报 `backend_read_bytes >= logical_read_bytes`；尾块写入后磁盘精确文件长度为 `8229` B 且重开校验和通过；`tmpfs` 环境记录清晰降级告警并经 Buffered I/O + `posix_fadvise` 无报错通过 |
+| 7 | **`O_DIRECT` 4 KiB 非对齐读/尾块截断精确性及 `tmpfs` 降级测试** | 在支持 `O_DIRECT` 的 Linux 本地文件系统上，对随机非对齐偏移与长度（如 `offset = 13, len = 5000`、`offset = 4095, len = 2`）执行读校验；执行结尾不足 4 KiB（如 `8192 + 37` B）的顺序写与最终 Flush/重开校验；再将目标路径指向 `tmpfs`（或关闭 `runtime.io.direct_enabled`）重复读写 | 非对齐读返回字节与源数据逐字节一致且准确上报 `backend_read_bytes >= logical_read_bytes`；尾块写入后磁盘精确文件长度为 `8229` B 且重开校验和通过；`tmpfs` 环境记录清晰降级告警并经 Buffered I/O + `posix_fadvise` 无报错通过 |
 | 8 | **后台 Compaction 遇高优交互查询在 Morsel 边界快速让出测试** | 先仅运行后台 `Background` Compaction Pipeline 使其通过弹性借用占满 100% 计算核；稳定后突发注入一批 `Interactive` 点查任务，测量交互任务从提交到获取 `WorkerLease` 的排队尾延迟与后台活跃核数变化 | 后台任务在当前 Morsel/Chunk（默认 `8192` 行）边界立即检测到前台压力信号并归还借用的 `WorkerLease`，后台并发快速回落至 `<= 25%` 配额，`Interactive` 任务 P99 调度排队延迟受单 Chunk 计算耗时严格封顶 |

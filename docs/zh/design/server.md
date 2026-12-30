@@ -89,7 +89,7 @@
 
 | 步骤 | 执行动作 | 失败策略（Fail-Closed / 降级边界） |
 | --- | --- | --- |
-| **1. 配置加载与静态校验** | 解析默认配置 → TOML 配置文件 → 环境变量 → CLI 参数，校验三级约束（内存水位 `soft < spill < hard <= 0.95`、`vector_chunk_size` 为 `1024` 整数倍、非回环/Token TLS 策略、端口冲突与路径合法性） | 任一校验失败直接拒绝启动并输出明确字段级错误 |
+| **1. 配置加载与静态校验** | 解析默认配置 → TOML 配置文件 → 环境变量 → CLI 参数，校验三级约束（内存水位 `soft < spill < hard <= 0.95`、`vector.chunk_size` 为 `1024` 整数倍、非回环/Token TLS 策略、端口冲突与路径合法性） | 任一校验失败直接拒绝启动并输出明确字段级错误 |
 | **2. 初始化 `brew-runtime`** | 创建 `WorkerPool`（物理核数 + 25% 后台配额）、`MemoryManager`（`EngineBudget` 75%–80% 物理内存 + 8% `ReservedHeadroom`）、分片 S3-FIFO `BufferManager`、`FileSystem`、`IoManager`（探测 `O_DIRECT` 与 `io_uring`，受限文件系统告警降级）与 `MetricsRegistry` | 无法分配核心池或数据/Spill 目录能力校验失败直接拒绝启动 |
 | **3. 初始化存储后端与 `probe_conditional_writes`** | 按目标 `location`（`s3://`/`gs://`/`az://`/`file://`/`mem://`）构造统一条件写存储后端，执行 **`probe_conditional_writes`** 强制验证 Store Contract C1–C3（拦截静默忽略 `If-None-Match` / `If-Match` 的伪兼容后端） | 探针失败或不可达立即拒绝启动，严禁绕过条件写护栏 |
 | **4. 打开 `catalog/` Name Registry Head Log** | 冷开 `<location>/cellar/v1/catalog/`（若为全新空目录按配置初始化），校验 `head.format`/`head.features`、Checkpoint Pack BLAKE3 与日志完整性，重建库注册表、对象依赖与认证授权元数据 | **`catalog/` 损坏或遇未知 `format`/`features`/Action 严格 Fail-Closed 拒绝启动（I11）** |
@@ -505,11 +505,11 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 
 ### 7.1 六级来源优先级、变更作用域与 `SHOW`/`RESET` 语义
 
-全部配置统一基于 `brew-common::config` 的模块化点分框架（`<prefix>.<field>`，如 `server.location`、`runtime.memory_soft_limit_ratio`、`vector.chunk_size`、`cellar.compaction_interval_ms`、`session.view_lag_ms`），重启与运行期合并严格遵循**六级来源优先级（低 → 高）**：
+全部配置统一基于 `brew-common::config` 的模块化点分框架（`<prefix>.<field>`，如 `server.location`、`runtime.memory.soft_limit_ratio`、`vector.chunk_size`、`cellar.compaction_interval_ms`、`session.view_lag_ms`），重启与运行期合并严格遵循**六级来源优先级（低 → 高）**：
 
 `Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (catalog/ ALTER SYSTEM) < Cli < Session`
 
-- **环境变量点分映射**：`BREWDB_<PREFIX>__<FIELD>`（双下划线分隔命名空间前缀与字段名，或规范小写映射至 `<prefix>.<field>`）；CLI 参数高于持久化的 `DynamicSystem`，便于运维在应急启动时临时覆写；
+- **环境变量点分映射**：`BREWDB_<PREFIX>__<FIELD>`（每个点对应一个双下划线，单下划线保留，例如 `BREWDB_RUNTIME__WORKER__THREADS` 对应 `runtime.worker.threads`）；CLI 参数高于持久化的 `DynamicSystem`，便于运维在应急启动时临时覆写；
 - **运行期四层快照**：① `Static`（启动冻结）；② `Arc<ConfigOptions>`（动态系统配置经 `clone -> batch apply -> Extension::validate() + CrossValidator -> 原子发布` 无锁替换）；③ `SessionConfigOverrides`（稀疏会话覆盖，写时校验作用域与 `ceiling_key` 上限）；④ `QueryConfig`（每条查询冻结的不可变 `Arc<ConfigOptions>`，热路径 O(1) 无锁 `extension::<T>()`）；
 - **`SHOW` / `RESET` / `ALTER SYSTEM RESET` 语义**：
   - `SHOW <prefix>.<field>` / `SHOW ALL` 遍历注册表生成脱敏视图（`sensitive = true` 的密钥/路径凭证统一掩码输出，与 `system.settings` 和 `pg_catalog.pg_settings` 同源）；
@@ -518,20 +518,20 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 
 | 变更作用域（`ConfigMutability`） | 变更方式 | 生效范围与持久化 | 典型点分键示例 |
 | --- | --- | --- | --- |
-| **启动冻结（`StartupFrozen`）** | 仅启动前通过 Default/TOML/Env/CLI 指定，运行期 `ALTER SYSTEM` 与 `SET` 均拒绝 | 整个 Engine 生命周期不可变 | `server.location`、`server.brewtap_listen_addr`、`runtime.worker_threads`、`runtime.memory_limit_ratio`、`vector.chunk_size`、`runtime.io_direct_enabled`、`server.authz_mode` |
-| **动态系统（`DynamicSystem`）** | 管理员经 `ALTER SYSTEM SET / RESET` 原子提交至 `catalog/` Head Log | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 `catalog/` Head 同步） | `runtime.memory_soft_limit_ratio`、`runtime.memory_spill_limit_ratio`、`runtime.memory_hard_limit_ratio`、`server.slow_query_threshold_ms`、`server.max_concurrent_queries`、`cellar.compaction_interval_ms` |
-| **仅会话（`SessionOnly`）** | 任意会话经 `SET` / `RESET` 或协议启动参数覆盖 | 仅作用于当前 `Session`，不持久化 | `session.search_path`、`session.profile_mode`、`runtime.io_trace_enabled` |
+| **启动冻结（`StartupFrozen`）** | 仅启动前通过 Default/TOML/Env/CLI 指定，运行期 `ALTER SYSTEM` 与 `SET` 均拒绝 | 整个 Engine 生命周期不可变 | `server.location`、`server.brewtap_listen_addr`、`runtime.worker.threads`、`runtime.memory.limit_ratio`、`vector.chunk_size`、`runtime.io.direct_enabled`、`server.authz_mode` |
+| **动态系统（`DynamicSystem`）** | 管理员经 `ALTER SYSTEM SET / RESET` 原子提交至 `catalog/` Head Log | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 `catalog/` Head 同步） | `pipeline.chunks_per_slice`、`runtime.memory.soft_limit_ratio`、`runtime.memory.spill_limit_ratio`、`runtime.memory.hard_limit_ratio`、`server.slow_query_threshold_ms`、`server.max_concurrent_queries`、`cellar.compaction_interval_ms` |
+| **仅会话（`SessionOnly`）** | 任意会话经 `SET` / `RESET` 或协议启动参数覆盖 | 仅作用于当前 `Session`，不持久化 | `session.search_path`、`session.profile_mode` |
 | **动态默认 + 会话覆盖（`DynamicSystemWithSessionOverride`）** | 系统默认经 `ALTER SYSTEM` 调整；单会话经 `SET` 覆盖且受 `ceiling_key` 系统上限封顶 | 系统默认持久化，会话覆盖不持久化 | `session.view_lag_ms`（`S < T`）、`session.query_timeout_ms`（封顶 `server.max_query_timeout_ms`）、`session.query_memory_limit_bytes`（封顶 `server.max_query_memory_limit_bytes`） |
 
 强校验规则（原子事务流水线在启动期、`ALTER SYSTEM` 与 `SET` 均强制执行，覆盖跨字段不变量 V1–V8）：
-- 内存水位必须满足 `0.50 <= runtime.memory_soft_limit_ratio < runtime.memory_spill_limit_ratio < runtime.memory_hard_limit_ratio <= 0.95`（V1，保护末端至少 5%–8% `ReservedHeadroom`）；
+- 内存水位必须满足 `0.50 <= runtime.memory.soft_limit_ratio < runtime.memory.spill_limit_ratio < runtime.memory.hard_limit_ratio <= 0.95`（V1，保护末端至少 5%–8% `ReservedHeadroom`）；
 - `vector.chunk_size` 必须为 `1024` 整数倍且在 `1024..=65536` 之间，且与 `cellar.vortex_part_rows` / `cellar.vortex_row_group_rows` 保持对齐（V3）；
 - 监听非回环地址且 `server.require_tls_non_loopback == true` 时必须提供合法可解析的 TLS 证书与私钥，且启用端口不得冲突（V4）；
 - 会话 `session.query_memory_limit_bytes` 与 `session.query_timeout_ms` 不得超过 `server.max_query_memory_limit_bytes` / `server.max_query_timeout_ms`（V5），且 `session.view_lag_ms < T`（V2）。
 
 ### 7.2 服务层核心点分配置参数表
 
-（内核 `runtime.*`、`vector.*`、`cellar.*`、`exec.*` 参数分别见对应子系统设计文档；下表汇总 `server.*` 与 `session.*` 核心配置键）：
+（内核 `runtime.*`、`pipeline.*`、`vector.*`、`cellar.*`、`exec.*` 参数分别见对应子系统设计文档；下表汇总 `server.*` 与 `session.*` 核心配置键）：
 
 | 序号 | 点分配置键（`<prefix>.<field>`） | 默认值 | 生效级别 | 作用与安全边界 |
 | --- | --- | --- | --- | --- |
@@ -544,7 +544,7 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 | 7 | `server.require_tls_non_loopback` | `true` | `StartupFrozen` | 非回环接入或使用 API Token 时强制 TLS 1.3 |
 | 8 | `server.authz_mode` | `two_tier`（可选 `rbac_b`） | `StartupFrozen` | 授权引擎模式：Phase 1 默认固定两级策略，可切换 RBAC 方案 B |
 | 9 | `server.max_sessions` | `1024` | `DynamicSystem` | 全局最大已认证并发会话数（未认证连接另有独立上限 `128`） |
-| 10 | `server.max_concurrent_queries` | `max(16, worker_threads * 2)` | `DynamicSystem` | 全局并发执行查询准入上限 |
+| 10 | `server.max_concurrent_queries` | `max(16, runtime.worker.threads * 2)` | `DynamicSystem` | 全局并发执行查询准入上限 |
 | 11 | `server.brewtap_max_frame_bytes` | `16777216`（`16 MiB`） | `StartupFrozen` | BrewTap V1 单帧载荷硬上限 |
 | 12 | `server.brewtap_outbound_max_bytes` | `33554432`（`32 MiB`） | `DynamicSystem` | 单连接有界出站通道字节上限（计入受控内存并驱动 TCP 背压） |
 | 13 | `server.brewtap_drain_max_bytes` / `server.brewtap_drain_timeout_ms` | `8 MiB` / `2000 ms` | `DynamicSystem` | 流式上传中断后限时限量排空在途输入以安全复用连接的上限 |
