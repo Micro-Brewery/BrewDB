@@ -10,6 +10,8 @@ use crate::{LocalState, OperatorResult, SinkResult, SourceResult, TaskContext};
 // operators too, so neither selective filters nor fan-out can starve peers.
 const CHUNKS_PER_SLICE: usize = 8;
 
+/// Task-private counterparts of the shared states in [`Branch`].
+/// Both operator vectors use the same index as the pipeline definition.
 struct Locals {
     source: LocalState,
     operators: Vec<LocalState>,
@@ -22,6 +24,7 @@ pub(crate) struct PipelineExecutor {
     // Slot i is the input to operator i. The final slot feeds the sink.
     // Retained inputs form a stack of operators with more output to drain.
     inputs: Vec<Option<Chunk>>,
+    // An operator cut off upstream input. Its last output may still be in flight.
     finished: bool,
 }
 
@@ -59,6 +62,8 @@ impl PipelineExecutor {
             if pulled >= CHUNKS_PER_SLICE || drained >= CHUNKS_PER_SLICE || ctx.should_yield() {
                 return Ok(Step::Yield);
             }
+            // Drain downstream first. If A and B both have more output,
+            // resume B before A so A cannot overwrite B's pending input.
             let Some(i) = self.inputs.iter().rposition(Option::is_some) else {
                 if self.finished {
                     break;
@@ -103,9 +108,13 @@ impl PipelineExecutor {
                 &mut output,
             )? {
                 OperatorResult::Blocked(wait) => return Ok(Step::Blocked(wait)),
+                // Leave slot i intact. A nonempty output in i + 1 takes
+                // priority until downstream has consumed it.
                 OperatorResult::HaveMoreOutput => {}
                 OperatorResult::NeedMoreInput => self.inputs[i] = None,
                 OperatorResult::Finished => {
+                    // Discard even upstream producers with more output.
+                    // The final output still goes through the normal path below.
                     self.finished = true;
                     self.inputs[..=i].fill(None);
                 }

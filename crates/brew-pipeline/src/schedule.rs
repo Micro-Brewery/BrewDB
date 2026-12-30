@@ -143,6 +143,8 @@ impl PipelineSchedule {
     }
 }
 
+/// Per-execution countdowns. The last dependency starts this stage and
+/// the last completed branch schedules its sink's finalization.
 pub(crate) struct Event {
     stage: Arc<MetaPipeline>,
     pending_dependencies: AtomicU32,
@@ -150,6 +152,8 @@ pub(crate) struct Event {
     downstream: Vec<Arc<Event>>,
 }
 
+/// Shared by all executors of one pipeline. Only the sink state is also
+/// shared with the other branches in the stage.
 pub(crate) struct Branch {
     pub(crate) pipeline: Pipeline,
     pub(crate) source: GlobalState,

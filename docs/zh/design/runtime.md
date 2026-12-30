@@ -318,7 +318,8 @@ pub trait Sink: Send + Sync {
   - 计数归零的唯一线程触发该 `MetaPipeline` 的 `FinalizeEvent`（例如 Hash Join Build Finalize 构造并发布紧凑 Runtime Filter，或 Sort Finalize 完成局部 Run 目录封装）；
   - `FinalizeEvent` 完成后递减所有下游依赖 `Event` 的 `pending_dependencies`，归零即向 `WorkerPool` 提交下游 Probe/Merge `PipelineTask`，天然保证构建侧先于探测侧启动。
 - **`LocalState` 与 `GlobalState` 的提前回收**：
-  - `LocalState` 随 `PipelineTask` 独占存在，完全无锁，在 `Blocked` 挂起期间原样保留当前算子索引、输入 `Chunk` 与批内游标，恢复后从原进度无缝续算；Task 结束或取消后随 `PipelineTask` 立即释放。
+  - 每个任务为 Source、每个中间算子位置和 Sink 各创建一份 `LocalState`（`Box<dyn Any + Send>`）。它随任务迁移，保存批内游标等私有数据。挂起时，`PipelineExecutor` 另行保留待处理的输入 `Chunk`。成功结束时，`Sink::combine` 接管 Sink 的局部状态，其余局部状态随任务释放。
+  - 每次执行时，同一分支内的任务共享该分支的 Source 状态和各中间算子位置的共享状态。同一阶段的所有分支共享一份 Sink 状态。以 DuckDB 的中间算子为例，`OperatorState` 对应这里的 `LocalState`，`GlobalOperatorState` 对应 `GlobalState`。BrewDB 用这两个别名统一表示三种角色的状态，具体类型由各自的 `init_local` 和 `init_global` 决定。
   - `GlobalState` 由 `Arc<dyn Any + Send + Sync>` 管理。上游 `MetaPipeline`、`FinalizeEvent`、下游消费 Pipeline 及任意访问该状态的**在途 I/O 回调**各自持有 `Arc` 引用。当最后一个使用方（含在途 I/O）完成访问并释放 `Arc` 时，`GlobalState` 及其持有的哈希表、物化缓冲与内存预留立即释放回收，无需等待整条查询结束。
 
 #### M0.3c 执行契约

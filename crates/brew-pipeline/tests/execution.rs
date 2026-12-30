@@ -178,6 +178,47 @@ fn nested_expansion_retains_inputs_across_early_wakes_and_reexecution() {
     assert_eq!(out.finalizes.load(SeqCst), 2);
 }
 
+#[test]
+fn finished_discards_pending_upstream_but_drains_final_output() {
+    struct TakeFirst;
+    impl Operator for TakeFirst {
+        fn name(&self) -> &'static str {
+            "take first"
+        }
+
+        fn execute(
+            &self,
+            _: &TaskContext,
+            _: &dyn Any,
+            _: &mut dyn Any,
+            input: &Chunk,
+            output: &mut Chunk,
+        ) -> BrewResult<OperatorResult> {
+            *output = input.clone();
+            Ok(OperatorResult::Finished)
+        }
+    }
+
+    let pool = pool(1);
+    let out = Arc::new(Collect::default());
+    let source = scan(|_, n| {
+        assert_eq!(n, 0, "pulled from source after Finished");
+        Ok(SourceResult::HaveMore(chunk(1)?))
+    });
+    // The first Expand still has 13 pending. Only 11 reaches the second
+    // Expand, which blocks and resumes between its two outputs.
+    let ops: Vec<Arc<dyn Operator>> = vec![Arc::new(Expand), Arc::new(TakeFirst), Arc::new(Expand)];
+    let graph = schedule(Pipeline::new(source, ops, 1).unwrap(), out.clone());
+    graph
+        .execute(&pool, QueryId::new_v7(), TaskPriority::Analytical)
+        .wait_timeout(TIMEOUT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(*out.rows.lock().unwrap(), [111, 113]);
+    assert_eq!(out.combines.load(SeqCst), 1);
+    assert_eq!(out.finalizes.load(SeqCst), 1);
+}
+
 struct PausedSink(mpsc::Sender<(Arc<TaskWaker>, usize)>);
 
 impl Sink for PausedSink {
