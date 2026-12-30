@@ -236,7 +236,7 @@ flowchart LR
   - 单核慢读不阻塞热读 + 10 万次同纳秒 `commit_suspend`/`wake` 竞态压测：**0 丢唤醒、0 双唤醒、0 重复消费**；
   - 取消与迟到 I/O 清理后预留/Pin/临时文件归零；Thread-Local Slab 与 `transfer_to` 零波动；4 段水位与 `8% ReservedHeadroom` 不可透支验证；S3-FIFO 抗 5× 冷扫污染对照 LRU；按 Query 去重 Pin 上限；`O_DIRECT` 非对齐读/尾块精确截断及 `tmpfs` 降级；后台任务在 Chunk 边界快速让出。
 
-**M0.3d 排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4 节](design/runtime.md)冻结以 Engine 为根的 `MemoryTracker` 树、预留消费、受管 `realloc`、字节 Arena 和 I/O 复用。直接注册和消费 `WorkerPoolConfig`、`MemoryManagerConfig`、`BufferManagerConfig`、`IoManagerConfig`。验证压力更新一致性、祖先拒绝回滚、共享祖先零波动、管理器销毁后最终释放及 Pipeline 与 Vector 的 Pin 契约。仅 `brewdb` 进程启用混合堆并支持 System 回退，库保留宿主选择权。通过[隔离实验](../perf/1-managed-allocation.md)对比两种构建。
+**M0.3d 排在 PR-0.3c 之后、M0.4 之前。** 按 [Runtime 第 4 节](design/runtime.md)冻结以 Engine 为根的 `MemoryTracker` 树、预留消费、受管 `realloc`、字节 Arena 和 I/O 复用。直接注册和消费 `WorkerPoolConfig`、`MemoryManagerConfig`、`BufferManagerConfig`、`IoManagerConfig`。验证压力更新一致性、祖先拒绝回滚、共享祖先零波动、管理器销毁后最终释放及 Pipeline 与 Vector 的 Pin 契约。物理分配在编译期二选一。独立 `brewdb` 默认直接调用 `KegAllocator`，并为进程注册同一实现。未开启 `keg` 时沿用宿主分配器，独立进程回退 System。通过[隔离实验](../perf/1-managed-allocation.md)对比两种构建。
 
 #### `M0.4` · 条件写存储原语与 Store Contract（C1–C9）合规套件
 
@@ -602,10 +602,15 @@ cargo test -p brew-vector -- --nocapture                      # 覆盖 11 种 Fo
 
 # 4. Runtime & Pipeline 并发竞态、内存水位与 O_DIRECT 测试（M0.3 起强制）
 cargo test -p brew-runtime -p brew-pipeline -- --nocapture    # 含 10 万次无丢唤醒压测、S3-FIFO、4 段水位、O_DIRECT 对齐与 tmpfs 降级
+cargo test -p brew-runtime --no-default-features
+cargo test -p brew-runtime --features keg
+cargo tree -p brew-runtime --features keg --edges normal,features
 cargo test -p brewdb
 cargo test -p brewdb --no-default-features
 cargo tree -p brewdb --edges normal,features
 cargo tree -p brewdb --no-default-features --edges normal,features
+cargo tree -p brewdb -i brew-runtime --edges features
+cargo tree -p brewdb --no-default-features -i brew-runtime --edges features
 
 # 5. Store Contract C1–C9 正/负例合规与 file:// SIGKILL 恢复测试（M0.4 起强制）
 cargo test -p brew-metastore --test store_contract_c1_c9      # 覆盖 mem://、file://、S3 兼容后端及全部负例包装存储

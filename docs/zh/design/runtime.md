@@ -531,9 +531,13 @@ impl Drop for MemoryReservation {
 
 对齐 I/O 池只消费一次准入凭证，空闲链表保留原分配对象供复用。回收、销毁池中空闲项或非缓存对象最后释放时才归还。独占移交成功后脱离回收池。下游可用地址稳定、只读的 `BufferPin` 封装分配对象。Pipeline 集成测试验证零拷贝切片、错位拒绝、解除 Pin 与跨线程最后释放，保持 Runtime 与 Vector 无依赖。
 
-### 4.6 独立服务进程的堆
+### 4.6 物理分配与宿主隔离
 
-库和 `brewtap` 不安装分配器。仅 `bins/brewdb` 默认开启 `mimalloc` 特性（mimalloc 2，`no_thp`），用 `--no-default-features` 可回退 System。策略沿用 `63db6a1a` 的 `brew-cli`，去掉退出时的清理策略修改。1,025 至 131,072 字节向上归入二次幂尺寸，超对齐使用对齐接口。Linux x86_64 和 AArch64 上至少 256 KiB 且对齐不超过 4 KiB 的请求使用匿名映射。缓存上限为 256 段、256 MiB，按内核页边界切分，清零请求会擦除复用部分。扩容可原地使用相邻空闲段、移至其他缓存段、`mremap` 或复制。跨阈值时复制共同前缀，成功才释放旧块。见[实测报告](../../perf/1-managed-allocation.md)。
+`brew-runtime/src/allocator.rs` 负责预算准入和 `Allocation` 生命周期。`arena.rs` 基于同一分配器提供字节 Arena。物理路径在编译期确定，凭证和内存块均不存后端标记，移交只改归属。未开启 `keg` 时，受管清零分配、扩缩和释放使用宿主的进程分配器。启用 `brew-runtime/keg` 后，三项操作均通过 `GlobalAlloc` 方法直接调用 `allocator/keg.rs` 中的 `KegAllocator`。库内不注册全局分配器，宿主可以让受管块使用 Keg、普通集合使用 System。
+
+`brewdb` 默认开启 `keg` 并传递给 Runtime，进程全局入口只注册同一个类型。两条路径共享唯一的映射缓存。Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语，避免递归调用进程入口。`cargo build -p brewdb --no-default-features` 回退 System。工作区构建会合并 Cargo 特性，验证两种模式时须分开调用 Cargo。`brewtap` 不依赖 Runtime。
+
+策略沿用 `63db6a1a` 的 `brew-cli`，去掉退出时的清理策略修改。1,025 至 131,072 字节向上归入二次幂尺寸，超对齐使用对齐接口。Linux x86_64 和 AArch64 上至少 256 KiB 且对齐不超过 4 KiB 的请求使用匿名映射。缓存上限为 256 段、256 MiB，按内核页边界切分，清零请求会擦除复用部分。扩容可原地使用相邻空闲段、移至其他缓存段、`mremap` 或复制。跨阈值时复制共同前缀，成功才释放旧块。见[实测报告](../../perf/1-managed-allocation.md)。
 
 ## 5. `BufferManager` 抗扫描块缓存与 `CachedBlockPin` 契约
 
