@@ -11,7 +11,7 @@ macro_rules! __brew_log {
             logger.log($crate::logging::LogRecord {
                 level: SITE.level, target: SITE.target, event_code: $crate::__brew_log!(@code $($code)?),
                 fields: ::std::vec![$($($crate::logging::LogField(::std::stringify!($key), ::std::convert::Into::into($value))),*)?],
-                message: ::std::format!($fmt $($rest)*),
+                message: $crate::logging::LogRecord::message(::std::format_args!($fmt $($rest)*)),
             });
         }
     }};

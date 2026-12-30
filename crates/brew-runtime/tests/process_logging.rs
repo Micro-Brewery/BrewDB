@@ -200,6 +200,17 @@ fn overload_and_shutdown() {
         .unwrap();
         info!("in flight");
         wait.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Pause a producer in argument evaluation across shutdown. No lock
+        // can be held there, and no sender clone can keep the writer alive.
+        let barrier = Arc::new(Barrier::new(2));
+        let gate = barrier.clone();
+        let late = thread::spawn(move || {
+            info!("late {:?}", {
+                gate.wait();
+                gate.wait()
+            })
+        });
+        barrier.wait();
         thread::scope(|s| {
             for _ in 0..4 {
                 s.spawn(|| {
@@ -214,17 +225,9 @@ fn overload_and_shutdown() {
             [Counter(0), Counter(3998), Counter(0), Gauge(2), Gauge(2)]
         );
 
-        // Pause a producer in argument evaluation across shutdown. No lock
-        // can be held there, and no sender clone can keep the writer alive.
-        let barrier = Arc::new(Barrier::new(2));
-        let gate = barrier.clone();
-        let late = thread::spawn(move || {
-            info!("late {:?}", {
-                gate.wait();
-                gate.wait()
-            })
-        });
-        barrier.wait();
+        let evaluated = Cell::new(false);
+        info!("full {:?}", evaluated.set(true));
+        assert!(!evaluated.get());
         let closing = thread::spawn(move || logger.shutdown());
         resume.send(()).unwrap();
         closing.join().unwrap().unwrap();
@@ -232,7 +235,7 @@ fn overload_and_shutdown() {
         late.join().unwrap();
         assert_eq!(
             metrics(&registry),
-            [Counter(3), Counter(3998), Counter(0), Gauge(0), Gauge(2)]
+            [Counter(3), Counter(3999), Counter(0), Gauge(0), Gauge(2)]
         );
     });
 }
@@ -281,5 +284,45 @@ fn failed_output() {
         assert!(stderr.contains("worker_id=8"));
         assert!(stderr.contains("write failed") && stderr.contains("writer unwound"));
         assert!(!stderr.contains("recursive") && !stderr.contains("private"));
+    }
+}
+
+#[test]
+fn cached_filtering_keeps_override_boundaries_and_emergency_output() {
+    let stderr = isolated(
+        "cached_filtering_keeps_override_boundaries_and_emergency_output",
+        || {
+            fn detail() {
+                trace!(target: "db::scan::read", "detail");
+            }
+            fn suppressed() {
+                warn!(target: "db::scan::quiet", "shutdown fallback");
+            }
+            detail();
+            let mut opts = options();
+            opts.set("log.level", "off").unwrap();
+            opts.set("log.filter", "db=off,db::scan=trace,db::scan::quiet=off")
+                .unwrap();
+            let mut registry = MetricsRegistry::new();
+            let logger = RuntimeLogger::start(&opts, &mut registry, io::sink()).unwrap();
+            let calls = Cell::new(0);
+            for _ in 0..3 {
+                detail();
+                suppressed();
+                trace!(target:"db::scanner", "{:?}",calls.set(1));
+                debug!(target:"db::scan::quiet::nested", "{:?}",calls.set(2));
+                info!(target:"other", "{:?}",calls.set(3));
+                trace!(target:"db::scan::quietly", "included");
+            }
+            logger.shutdown().unwrap();
+            suppressed();
+            detail();
+            assert_eq!(calls.get(), 0);
+            assert_eq!(metrics(&registry)[0], MetricValue::Counter(6));
+        },
+    );
+    if std::env::var_os("BREW_LOG_TEST_CHILD").is_none() {
+        assert_eq!(stderr.matches("shutdown fallback").count(), 1);
+        assert!(!stderr.contains("detail"));
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! ```
 //! use brew_common::{ConfigOptions, MetricsRegistry, info};
-//! use brew_runtime::logging::{LogConfig,RuntimeLogger};
+//! use brew_runtime::logging::{LogConfig, RuntimeLogger};
 //! let mut options = ConfigOptions::new();
 //! LogConfig::register(&mut options)?;
 //! let mut registry = MetricsRegistry::new();
@@ -15,7 +15,6 @@
 //! allocator, under a component lock, or from the output implementation.
 
 mod config;
-
 mod record;
 
 use brew_common::logging::{Level, LogRecord, LogSite, Logger, LoggerRegistration};

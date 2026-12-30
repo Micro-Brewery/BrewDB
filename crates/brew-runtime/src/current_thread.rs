@@ -114,6 +114,7 @@ mod tests {
         let start = READS.get();
         CurrentThread::scope(ThreadStatus::default(), || {
             debug!("disabled");
+            info!(target:"quiet::read","also disabled");
             assert_eq!(READS.get(), start);
             info!("first");
             info!("second");

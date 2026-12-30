@@ -6,9 +6,10 @@
 //! ```
 mod macros;
 use crate::{BrewError, BrewResult};
+use std::borrow::Cow;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -71,8 +72,19 @@ pub struct LogRecord {
     pub level: Level,
     pub target: &'static str,
     pub event_code: Option<&'static str>,
-    pub message: String,
+    pub message: Cow<'static, str>,
     pub fields: Vec<LogField>,
+}
+
+impl LogRecord {
+    #[doc(hidden)]
+    #[inline]
+    pub fn message(args: std::fmt::Arguments<'_>) -> Cow<'static, str> {
+        match args.as_str() {
+            Some(text) => Cow::Borrowed(text),
+            None => Cow::Owned(std::fmt::format(args)),
+        }
+    }
 }
 
 /// Static metadata for one macro expansion. A logger may permanently
@@ -121,9 +133,13 @@ pub struct LoggerRegistration(MutexGuard<'static, ()>);
 impl LoggerRegistration {
     pub fn acquire() -> BrewResult<Self> {
         static START: Mutex<()> = Mutex::new(());
-        let guard = START
-            .try_lock()
-            .map_err(|_| BrewError::already_exists("logger registration in progress"))?;
+        let guard = match START.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                return Err(BrewError::already_exists("logger registration in progress"));
+            }
+        };
         if GLOBAL.get().is_some() {
             return Err(BrewError::already_exists("logger already installed"));
         }

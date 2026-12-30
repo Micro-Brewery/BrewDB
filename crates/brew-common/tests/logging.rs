@@ -33,6 +33,13 @@ impl Logger for Probe {
 
 #[test]
 fn single_publication_lazy_arguments_and_typed_records() {
+    assert!(
+        std::panic::catch_unwind(|| {
+            let _claim = LoggerRegistration::acquire().unwrap();
+            panic!("startup failed")
+        })
+        .is_err()
+    );
     let logger = Arc::new(Probe::default());
     let claim = LoggerRegistration::acquire().unwrap();
     assert!(LoggerRegistration::acquire().is_err());
@@ -58,4 +65,8 @@ fn single_publication_lazy_arguments_and_typed_records() {
     assert!(matches!(records[0].fields[0].1, LogValue::Unsigned(3)));
     assert!(matches!(records[0].fields[1].1, LogValue::Bool(true)));
     assert_eq!(records[1].target, module_path!());
+    assert!(matches!(
+        records[1].message,
+        std::borrow::Cow::Borrowed("ready")
+    ));
 }

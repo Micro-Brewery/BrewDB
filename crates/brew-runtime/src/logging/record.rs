@@ -153,3 +153,36 @@ impl Record {
         out.push('\n');
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{quoted, sensitive};
+    #[test]
+    fn mask_case_insensitive_substrings_and_escape_controls() {
+        for key in [
+            "password",
+            "passwd",
+            "token",
+            "secret",
+            "credential",
+            "cookie",
+            "key",
+            "sql",
+            "statement",
+            "query_text",
+            "dsn",
+            "auth",
+            "path",
+            "uri",
+            "url",
+            "sensitive",
+        ] {
+            assert!(sensitive(&format!("x_{}_2", key.to_ascii_uppercase())));
+        }
+        assert!(!sensitive("cached"));
+        let mut text = String::new();
+        quoted(&mut text, "simple line");
+        quoted(&mut text, "\"\\\n\u{7f}\u{2028}中");
+        assert_eq!(text, r#""simple line""\"\\\n\u007f\u2028中""#);
+    }
+}
