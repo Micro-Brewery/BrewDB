@@ -590,11 +590,6 @@ impl WorkerLease {
     /// Release all slice resources once, including during unwinding.
     fn release(&mut self) -> Option<Arc<WorkerPoolInner>> {
         let pool = self.pool.take()?;
-        #[cfg(test)]
-        assert_eq!(
-            CurrentThread::status().worker_id,
-            Some(WorkerId(self.worker_id))
-        );
         // Deterministically return ThreadLocalSlab balances on task slice completion (`runtime.md` §4.2).
         flush_current_thread_slab();
 
@@ -1099,7 +1094,11 @@ fn worker_loop(
             };
             let (released, panicked) = CurrentThread::scope(status, || {
                 let result = catch_unwind(AssertUnwindSafe(|| task.run_slice(&lease)));
+                #[cfg(test)]
+                assert_eq!(CurrentThread::status(), status);
                 let released = lease.release().expect("active worker lease");
+                #[cfg(test)]
+                assert_eq!(CurrentThread::status(), status);
                 let panicked = result.is_err()
                     || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err();
                 if panicked {

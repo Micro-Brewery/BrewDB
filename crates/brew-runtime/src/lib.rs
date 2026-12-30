@@ -5,7 +5,7 @@
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
 //! # Scope (`M0.3` through `PR-0.3f`)
-//! - Worker threads expose their current task for on-demand attribution.
+//! - Workers bind a copy of the executing slice’s identity in `CurrentThread`.
 //! - Register each manager once with the service's [`brew_common::MetricsRegistry`].
 //!   With `keg`, call `KegAllocator::register_metrics` once on that same registry.
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),

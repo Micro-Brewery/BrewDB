@@ -155,13 +155,14 @@ fn chase_lev_local_spawn_and_work_stealing_across_workers() {
     let worker_hits: Arc<[AtomicUsize; 4]> = Arc::new(std::array::from_fn(|_| AtomicUsize::new(0)));
 
     struct ChildTask {
+        query: QueryId,
         completed: Arc<AtomicUsize>,
         worker_hits: Arc<[AtomicUsize; 4]>,
     }
 
     impl RunnableTask for ChildTask {
         fn query_id(&self) -> QueryId {
-            QueryId::new_v7()
+            self.query
         }
 
         fn priority(&self) -> TaskPriority {
@@ -184,6 +185,7 @@ fn chase_lev_local_spawn_and_work_stealing_across_workers() {
         for _ in 0..160 {
             lease
                 .spawn_local(Arc::new(ChildTask {
+                    query: QueryId::new_v7(),
                     completed: Arc::clone(&c),
                     worker_hits: Arc::clone(&hits),
                 }))
@@ -364,6 +366,7 @@ fn background_fast_yield_at_chunk_boundary_on_interactive_burst() {
     let bg_active_during_interactive = Arc::new(AtomicUsize::new(usize::MAX));
 
     struct YieldingBgTask {
+        query: QueryId,
         pool: Arc<WorkerPool>,
         saturated: Arc<Barrier>,
         first_round: AtomicBool,
@@ -372,7 +375,7 @@ fn background_fast_yield_at_chunk_boundary_on_interactive_burst() {
 
     impl RunnableTask for YieldingBgTask {
         fn query_id(&self) -> QueryId {
-            QueryId::new_v7()
+            self.query
         }
 
         fn priority(&self) -> TaskPriority {
@@ -396,6 +399,7 @@ fn background_fast_yield_at_chunk_boundary_on_interactive_burst() {
                 if lease.should_yield() {
                     // Yield immediately at Chunk boundary and re-enqueue self for later resumption.
                     let _ = self.pool.submit(Arc::new(YieldingBgTask {
+                        query: self.query,
                         pool: Arc::clone(&self.pool),
                         saturated: Arc::clone(&self.saturated),
                         first_round: AtomicBool::new(false),
@@ -410,6 +414,7 @@ fn background_fast_yield_at_chunk_boundary_on_interactive_burst() {
 
     for _ in 0..8 {
         pool.submit(Arc::new(YieldingBgTask {
+            query: QueryId::new_v7(),
             pool: Arc::clone(&pool),
             saturated: Arc::clone(&saturated),
             first_round: AtomicBool::new(true),

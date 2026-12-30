@@ -53,7 +53,8 @@ impl CurrentThread {
                 STATUS.set(self.0);
             }
         }
-        let _restore = Restore(STATUS.replace(next), PhantomData);
+        let _restore = Restore(STATUS.get(), PhantomData);
+        STATUS.set(next);
         run()
     }
 }
