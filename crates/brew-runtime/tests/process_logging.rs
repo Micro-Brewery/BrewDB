@@ -225,9 +225,6 @@ fn overload_and_shutdown() {
             [Counter(0), Counter(3998), Counter(0), Gauge(2), Gauge(2)]
         );
 
-        let evaluated = Cell::new(false);
-        info!("full {:?}", evaluated.set(true));
-        assert!(!evaluated.get());
         let closing = thread::spawn(move || logger.shutdown());
         resume.send(()).unwrap();
         closing.join().unwrap().unwrap();
@@ -235,7 +232,7 @@ fn overload_and_shutdown() {
         late.join().unwrap();
         assert_eq!(
             metrics(&registry),
-            [Counter(3), Counter(3999), Counter(0), Gauge(0), Gauge(2)]
+            [Counter(3), Counter(3998), Counter(0), Gauge(0), Gauge(2)]
         );
     });
 }

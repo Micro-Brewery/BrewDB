@@ -190,16 +190,7 @@ impl Logger for RuntimeLogger {
             }
             return false;
         }
-        if thread::current().id() == self.writer_id {
-            return false;
-        }
-        // Reject a saturated queue before evaluating user fields. The send
-        // still reserves a slot because other producers can win this race.
-        if self.stats.depth.load(Ordering::Relaxed) >= self.stats.capacity {
-            self.stats.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        true
+        thread::current().id() != self.writer_id
     }
 
     fn log(&self, event: LogRecord) {
