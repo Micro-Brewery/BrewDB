@@ -3,7 +3,10 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use brew_common::{BrewError, BrewResult, ErrorKind, QueryId};
+use brew_common::{
+    BrewError, BrewResult, ConfigOptions, ConfigSource, ConfigStore, ErrorKind, QueryConfig,
+    QueryId,
+};
 use brew_pipeline::*;
 use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolOptions};
 use brew_vector::{Chunk, Form, ScalarValue, Vector};
@@ -120,6 +123,131 @@ impl Sink for Collect {
         self.finalizes.fetch_add(1, SeqCst);
         Ok(FinalizeResult::Finished)
     }
+}
+
+#[test]
+fn slice_budget_is_validated_and_frozen_for_a_suspended_execution() {
+    let mut options = ConfigOptions::new();
+    let pool = pool(1);
+    let (tx, rx) = mpsc::channel();
+    let source = scan(move |ctx, n| {
+        if n == 0 {
+            let wait = ctx.prepare_suspend(WaitCause::ExternalInput)?;
+            tx.send(wait.waker_slot.clone()).unwrap();
+            return Ok(SourceResult::Blocked(wait));
+        }
+        if n > 8 {
+            return Ok(SourceResult::Finished);
+        }
+        Ok(SourceResult::HaveMore(chunk(n as u32)?))
+    });
+    let sink = Arc::new(Collect::default());
+    let graph = schedule(pipeline(source), sink.clone());
+    let execute = |snapshot| {
+        graph.execute_with_config(
+            &pool,
+            QueryId::new_v7(),
+            TaskPriority::Analytical,
+            &QueryConfig::from_arc(snapshot),
+        )
+    };
+    assert!(execute(Arc::new(options.clone())).is_err());
+    options
+        .register_extension(PipelineConfig::default())
+        .unwrap();
+    let key = "pipeline.chunks_per_slice";
+    assert_eq!(
+        options
+            .extension::<PipelineConfig>()
+            .unwrap()
+            .chunks_per_slice,
+        8
+    );
+    for value in ["0", "-1", "18446744073709551616"] {
+        assert!(options.set(key, value).is_err());
+    }
+    options
+        .apply_env_vars([("BREWDB_PIPELINE__CHUNKS_PER_SLICE", "1")])
+        .unwrap();
+    let store = ConfigStore::new(options).unwrap();
+    let first = execute(store.snapshot()).unwrap();
+    let waker = rx.recv_timeout(TIMEOUT).unwrap();
+    suspended(&waker);
+    let next = store.apply_dynamic_system(&[(key, "8")]).unwrap();
+    assert_eq!(next.effective_source(key), ConfigSource::DynamicSystem);
+    assert!(store.apply_dynamic_system(&[(key, "0")]).is_err());
+    waker.wake();
+    first.wait_timeout(TIMEOUT).unwrap().unwrap();
+    // Start + blocked poll + 8 pulls + 8 sink drains + EOF + finalize.
+    assert_eq!(pool.metrics_snapshot().submitted_total, 20);
+    let second = execute(next).unwrap();
+    let waker = rx.recv_timeout(TIMEOUT).unwrap();
+    suspended(&waker);
+    waker.wake();
+    second.wait_timeout(TIMEOUT).unwrap().unwrap();
+    // Start + blocked poll + yield on pull eight + final drain/EOF + finalize.
+    assert_eq!(pool.metrics_snapshot().submitted_total, 20 + 5);
+    assert!(
+        sink.rows
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .eq((1..=8).chain(1..=8))
+    );
+    assert_eq!(
+        store
+            .reset_dynamic_system(key)
+            .unwrap()
+            .extension::<PipelineConfig>()
+            .unwrap()
+            .chunks_per_slice,
+        1
+    );
+}
+
+#[test]
+fn default_slice_budget_bounds_fan_out_without_new_pulls() {
+    struct FanOut;
+    impl Operator for FanOut {
+        fn name(&self) -> &'static str {
+            "fan-out"
+        }
+        fn init_local(&self, _: &ExecutionContext, _: &dyn Any) -> BrewResult<LocalState> {
+            Ok(Box::new(0usize))
+        }
+        fn execute(
+            &self,
+            _: &TaskContext,
+            _: &dyn Any,
+            local: &mut dyn Any,
+            input: &Chunk,
+            output: &mut Chunk,
+        ) -> BrewResult<OperatorResult> {
+            let n = local.downcast_mut::<usize>().unwrap();
+            *n += 1;
+            *output = input.clone();
+            Ok(if *n < 16 {
+                OperatorResult::HaveMoreOutput
+            } else {
+                OperatorResult::NeedMoreInput
+            })
+        }
+    }
+    let pool = pool(1);
+    let sink = Arc::new(Collect::default());
+    let graph = schedule(
+        Pipeline::new(once(), vec![Arc::new(FanOut)], 1).unwrap(),
+        sink.clone(),
+    );
+    graph
+        .execute(&pool, QueryId::new_v7(), TaskPriority::Interactive)
+        .wait_timeout(TIMEOUT)
+        .unwrap()
+        .unwrap();
+    assert_eq!(sink.rows.lock().unwrap().len(), 16);
+    // Start + two full drain slices + EOF + finalize.
+    assert_eq!(pool.metrics_snapshot().submitted_total, 5);
 }
 
 struct Expand;

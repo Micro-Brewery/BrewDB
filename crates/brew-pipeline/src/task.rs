@@ -120,6 +120,10 @@ impl ExecutionContext<'_> {
         Ok(())
     }
 
+    pub(crate) fn chunks_per_slice(&self) -> usize {
+        self.task.run.chunks_per_slice
+    }
+
     pub(crate) fn worker_count(&self) -> u32 {
         self.task.run.workers
     }
@@ -291,6 +295,7 @@ struct Run {
     query: QueryId,
     priority: TaskPriority,
     workers: u32,
+    chunks_per_slice: usize,
     pool: WorkerSubmitter,
     cancel: Arc<CancelToken>,
     progress: Mutex<Progress>,
@@ -376,11 +381,13 @@ impl Execution {
         pool: &WorkerPool,
         query: QueryId,
         priority: TaskPriority,
+        chunks_per_slice: usize,
         roots: Vec<Work>,
     ) -> Self {
         let run = Arc::new_cyclic(|weak| Run {
             query,
             priority,
+            chunks_per_slice,
             workers: u32::try_from(pool.worker_count()).unwrap_or(u32::MAX),
             pool: pool.submitter(),
             cancel: Arc::new(CancelToken {

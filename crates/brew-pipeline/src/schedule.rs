@@ -2,13 +2,42 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use brew_common::{BrewError, BrewResult, QueryId};
+use brew_common::{
+    BrewError, BrewResult, ConfigExtension, ConfigMutability, QueryConfig, QueryId,
+    config_namespace,
+};
 use brew_runtime::{TaskPriority, WorkerPool};
 
 use crate::executor::PipelineExecutor;
 use crate::{
     Execution, FinalizeResult, GlobalState, Operator, Sink, Source, TaskContext, WaitToken,
 };
+
+config_namespace! {
+    /// Per-execution work budget. A running schedule retains its initial value
+    /// across suspensions, yields and worker migration.
+    pub struct PipelineConfig,
+    prefix = "pipeline",
+    validate = PipelineConfig::validate_inner
+    {
+        /// Yield when either source pulls or drains reach this count in a slice.
+        pub chunks_per_slice: usize,
+            default = 8,
+            mutability = ConfigMutability::DynamicSystem,
+            description = "Maximum source pulls or drains per pipeline task slice";
+    }
+}
+
+impl PipelineConfig {
+    fn validate_inner(&self) -> BrewResult<()> {
+        if self.chunks_per_slice == 0 {
+            return Err(BrewError::invalid_input(
+                "pipeline.chunks_per_slice must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct Pipeline {
@@ -119,9 +148,41 @@ impl PipelineBuilder {
 pub struct PipelineSchedule(Vec<Arc<MetaPipeline>>);
 
 impl PipelineSchedule {
+    /// Execute with the default work budget when there is no query configuration.
+    pub fn execute(&self, pool: &WorkerPool, query: QueryId, priority: TaskPriority) -> Execution {
+        self.start(
+            pool,
+            query,
+            priority,
+            PipelineConfig::default().chunks_per_slice,
+        )
+    }
+
+    /// Read the typed query snapshot once, before scheduling any work.
+    /// Register PipelineConfig with ConfigOptions before materializing the query.
+    pub fn execute_with_config(
+        &self,
+        pool: &WorkerPool,
+        query: QueryId,
+        priority: TaskPriority,
+        config: &QueryConfig,
+    ) -> BrewResult<Execution> {
+        let pipeline = config.extension::<PipelineConfig>().ok_or_else(|| {
+            BrewError::invalid_input("pipeline.chunks_per_slice is not registered")
+        })?;
+        pipeline.validate()?;
+        Ok(self.start(pool, query, priority, pipeline.chunks_per_slice))
+    }
+
     /// Each execution gets fresh event counters and operator state. Only
     /// downstream edges own events, so finished stages can be reclaimed early.
-    pub fn execute(&self, pool: &WorkerPool, query: QueryId, priority: TaskPriority) -> Execution {
+    fn start(
+        &self,
+        pool: &WorkerPool,
+        query: QueryId,
+        priority: TaskPriority,
+        chunks_per_slice: usize,
+    ) -> Execution {
         let mut downstream = vec![Vec::new(); self.0.len()];
         let mut roots = Vec::new();
         for (idx, stage) in self.0.iter().enumerate().rev() {
@@ -139,7 +200,7 @@ impl PipelineSchedule {
                 }
             }
         }
-        Execution::start(pool, query, priority, roots)
+        Execution::start(pool, query, priority, chunks_per_slice, roots)
     }
 }
 

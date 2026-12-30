@@ -27,7 +27,9 @@ use std::sync::Arc;
 use brew_common::BrewResult;
 use brew_vector::Chunk;
 
-pub use schedule::{MetaPipeline, Pipeline, PipelineBuilder, PipelineSchedule, StageId};
+pub use schedule::{
+    MetaPipeline, Pipeline, PipelineBuilder, PipelineConfig, PipelineSchedule, StageId,
+};
 pub use task::{
     CancelToken, Execution, ExecutionContext, IoCompletionGuard, TaskContext, TaskState, TaskWaker,
     WaitCause, WaitToken,

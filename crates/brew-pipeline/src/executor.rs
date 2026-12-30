@@ -6,10 +6,6 @@ use brew_vector::Chunk;
 use crate::schedule::{Branch, Step};
 use crate::{LocalState, OperatorResult, SinkResult, SourceResult, TaskContext};
 
-// Eight default-size batches per scan morsel. Bound empty and expanding
-// operators too, so neither selective filters nor fan-out can starve peers.
-const CHUNKS_PER_SLICE: usize = 8;
-
 /// Task-private counterparts of the shared states in [`Branch`].
 /// Both operator vectors use the same index as the pipeline definition.
 struct Locals {
@@ -55,11 +51,15 @@ impl PipelineExecutor {
             });
         }
         let local = self.locals.as_mut().unwrap();
+        // Count pulls and drains separately. The last pull can yield before
+        // its input reaches the sink, and fan-out can yield without a new pull.
+        // Background pressure can preempt either counter at any step.
+        let budget = ctx.chunks_per_slice();
         let mut pulled = 0;
         let mut drained = 0;
         loop {
             ctx.check_cancelled()?;
-            if pulled >= CHUNKS_PER_SLICE || drained >= CHUNKS_PER_SLICE || ctx.should_yield() {
+            if pulled >= budget || drained >= budget || ctx.should_yield() {
                 return Ok(Step::Yield);
             }
             // Drain downstream first. If A and B both have more output,
