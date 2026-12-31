@@ -70,6 +70,10 @@ At this stage `brew-ledger-slate` provides a [local integration test](../../../c
 - After a missing point read, an empty prefix scan or a scan stopped at its first record, a concurrent insertion in the corresponding range must cause a conflict. A transaction reading an unrelated prefix can still commit. The adapter must address durable conflict decisions, retries with the same AttemptId and limiting public reads to durable data.
 - Local storage lacks conditional overwrite (If-Match). Before enabling SlateDB GC, evaluate the risk that a stale writer resumes and recreates deleted metadata with `boundary_files_enabled` off. All collectors must agree on a `min_age` longer than the maximum lifetime of a stale writer. Verify writer fencing, separate create and open operations, rejection of missing or damaged stores, and equivalent behavior on S3.
 
+**Shared object storage client.** The host selects a client by endpoint, bucket, credential identity and transport policy. For matching profiles it passes the same `Arc<dyn ObjectStore>` to `S3FileSystem::from_store` and SlateDB’s `Db::builder`. With the built-in S3 builder, `S3FileSystem::store()` returns the shared handle. The WAL uses this instance by default. Built-in HTTP counters cover all users of that client. An injected provider owns its own instrumentation. Never share across authorization domains. Data and Ledger use disjoint prefixes, which by themselves provide no access control.
+
+A future in-house SDK can implement `object_store::ObjectStore` and supply its own HTTP client internally. Verify conditional writes, range reads, listing, error classification and retries before switching. The generic Ledger API stays independent of the SDK.
+
 ### 1.4 Standalone protocol scope
 
 Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Ledger.

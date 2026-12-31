@@ -70,6 +70,10 @@
 - 读取缺失键、扫描空前缀范围或只读取前缀第一页的第一条记录后，另一事务在对应范围内插入记录。原事务必须检测到冲突，读取不相交前缀的事务仍可提交。后续适配器需要单独处理冲突决议的持久化、同一 AttemptId 重试和仅发布已持久化数据的读视图。
 - 本地存储不支持条件覆盖（If-Match）。正式启用 SlateDB GC 前，须评估关闭 `boundary_files_enabled` 后旧写者恢复并重建已删除元数据的风险，所有回收器需采用一致的 `min_age`，超过旧写者可能存活的最长期限。还须验证写者隔离、区分创建与打开、缺失和损坏拒绝打开，以及 S3 上的等价行为。
 
+**对象存储客户端共享。** 宿主按端点、桶、凭据身份与传输策略构建客户端。相同配置下，宿主将同一份 `Arc<dyn ObjectStore>` 分别交给 `S3FileSystem::from_store` 和 SlateDB 的 `Db::builder`。使用内置 S3 构造器时可通过 `S3FileSystem::store()` 取得共享句柄。默认 WAL 也复用该实例。内置 HTTP 计数覆盖该客户端的全部调用，外部注入时由提供方负责观测。不同权限域不得共享。数据和 Ledger 使用互不重叠的前缀，前缀本身不提供权限隔离。
+
+后续自研 SDK 可直接实现 `object_store::ObjectStore`，在 SDK 内部接入自研 HTTP 客户端。切换前需验证条件写、范围读取、列表、错误分类与重试行为。通用 Ledger 接口无需依赖 SDK。
+
 ### 1.4 独立模式的协议范围
 
 第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。

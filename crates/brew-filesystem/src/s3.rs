@@ -1,12 +1,12 @@
 //! Asynchronous S3 access. The caller polls futures on its network executor.
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::{FsCapabilities, http::HttpMetrics};
 use futures_util::TryStreamExt;
 use object_store::{
-    GetOptions, ObjectStore as _, ObjectStoreExt as _, PutMode, UpdateVersion, aws::AmazonS3,
-    path::Path,
+    GetOptions, ObjectStore, ObjectStoreExt as _, PutMode, UpdateVersion, path::Path,
 };
 
 use crate::{FileSystem, Object, ObjectMeta, probe_conditional_writes};
@@ -14,8 +14,8 @@ use crate::{conflict, range_len, validate};
 
 #[derive(Debug)]
 pub struct S3FileSystem {
-    client: AmazonS3,
-    http: HttpMetrics,
+    client: Arc<dyn ObjectStore>,
+    http: Option<HttpMetrics>,
 }
 
 fn convert(e: object_store::Error) -> Error {
@@ -63,13 +63,29 @@ impl S3FileSystem {
             .with_http_connector(http.clone())
             .build()
             .map_err(convert)?;
+        Self::checked(Arc::new(client), Some(http)).await
+    }
+
+    /// Probe an existing client for conditional writes before sharing it.
+    pub async fn from_store(store: Arc<dyn ObjectStore>) -> Result<Self> {
+        Self::checked(store, None).await
+    }
+
+    async fn checked(client: Arc<dyn ObjectStore>, http: Option<HttpMetrics>) -> Result<Self> {
         let fs = Self { client, http };
         probe_conditional_writes(&fs).await?;
         Ok(fs)
     }
-    /// Includes probe and SDK retries, counted once per HTTP attempt.
-    pub fn http_attempts(&self) -> u64 {
-        self.http.attempts()
+
+    /// Share the same client and connection pool with another consumer.
+    pub fn store(&self) -> Arc<dyn ObjectStore> {
+        Arc::clone(&self.client)
+    }
+
+    /// Counts all HTTP attempts on the shared client, including probes and retries.
+    /// Returns `None` for injected clients whose connector is owned by the caller.
+    pub fn http_attempts(&self) -> Option<u64> {
+        self.http.as_ref().map(HttpMetrics::attempts)
     }
     async fn put(&self, k: &str, data: &[u8], mode: PutMode) -> Result<String> {
         let p = path(k)?;
