@@ -4,8 +4,6 @@
 //!
 //! Design invariants:
 //! - [`FileId`] is a strongly-typed RFC 9562 UUIDv7 local physical file identifier.
-//! - [`OpenPurpose`] maps deterministically to [`CachePolicy`] (`SharedCache` vs `BypassCache`)
-//!   without any reverse naming toward higher layers.
 //! - [`FileSystem::open`] validates backend [`FsCapabilities`] **before** performing any
 //!   `create`, `truncate`, or `write` side effect.
 //! - [`FileHandle`] binds its [`FileIdentity`] (`DatabaseId`, `FileId`, `file_version`) and
@@ -22,11 +20,30 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use brew_common::{BrewError, ConfigExtension, DatabaseId, warn};
+use brew_common::{BrewError, DatabaseId, warn};
 
-use crate::config::{DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_DIRECT_ENABLED, MIN_IO_ALIGN_BYTES};
-use crate::constants::io::MAX_RECENT_FALLBACK_EVENTS;
+const MAX_RECENT_FALLBACK_EVENTS: usize = 64;
+pub const MIN_IO_ALIGN_BYTES: usize = 4096;
+pub const MAX_IO_ALIGN_BYTES: usize = 65536;
 
+/// Local filesystem defaults supplied by the host at startup.
+#[derive(Debug, Clone, Copy)]
+pub struct FileSystemConfig {
+    pub direct_enabled: bool,
+    pub align_bytes: usize,
+}
+impl FileSystemConfig {
+    pub const DEFAULT_DIRECT: bool = cfg!(target_os = "linux");
+    pub const DEFAULT_ALIGN: usize = 4096;
+}
+impl Default for FileSystemConfig {
+    fn default() -> Self {
+        Self {
+            direct_enabled: Self::DEFAULT_DIRECT,
+            align_bytes: Self::DEFAULT_ALIGN,
+        }
+    }
+}
 brew_common::define_uuid_v7_id!(
     /// Globally unique immutable physical file identifier (RFC 9562 UUIDv7).
     FileId,
@@ -56,67 +73,6 @@ impl FileIdentity {
             file_id,
             file_version,
         }
-    }
-}
-
-/// Cache routing policy determined by [`OpenPurpose`] (`runtime.md` §6.1–6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CachePolicy {
-    /// Reads are routed through the shared S3-FIFO [`crate::BufferManager`].
-    SharedCache,
-    /// Reads and writes bypass [`crate::BufferManager`] and execute directly through [`crate::IoManager`].
-    BypassCache,
-}
-
-/// Caller-declared file access purpose (`runtime.md` §6.1).
-///
-/// Deliberately uses Layer-0 storage semantics without referencing higher-layer engines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OpenPurpose {
-    /// Immutable rereadable data, index, deletion-vector, or blob block reads (routed via shared block cache).
-    ReadOnlyBlock,
-    /// Private durable sequential file creation, writing, and sync (bypasses shared block cache).
-    PrivateDurableWrite,
-    /// Temporary operator spill file read/write (bypasses shared block cache).
-    TempSpill,
-    /// Durable metadata log or checkpoint read/write/sync (bypasses shared block cache).
-    Metadata,
-    /// External raw file scan or export (bypasses shared block cache).
-    ExternalScan,
-}
-
-impl OpenPurpose {
-    /// Deterministic cache routing policy for this access purpose.
-    #[inline]
-    pub const fn cache_policy(self) -> CachePolicy {
-        match self {
-            Self::ReadOnlyBlock => CachePolicy::SharedCache,
-            Self::PrivateDurableWrite | Self::TempSpill | Self::Metadata | Self::ExternalScan => {
-                CachePolicy::BypassCache
-            }
-        }
-    }
-
-    /// Minimum backend capabilities required to open a file for this purpose.
-    #[inline]
-    pub const fn required_capabilities(self) -> FsCapabilities {
-        match self {
-            Self::ReadOnlyBlock | Self::ExternalScan => FsCapabilities::READ,
-            Self::PrivateDurableWrite => FsCapabilities::WRITE.union(FsCapabilities::DURABLE_SYNC),
-            Self::TempSpill => FsCapabilities::READ.union(FsCapabilities::WRITE),
-            Self::Metadata => FsCapabilities::READ
-                .union(FsCapabilities::WRITE)
-                .union(FsCapabilities::DURABLE_SYNC),
-        }
-    }
-
-    /// Returns `true` if sequential buffered fallback I/O should issue `POSIX_FADV_DONTNEED`.
-    #[inline]
-    pub const fn prefers_fadvise_dontneed(self) -> bool {
-        matches!(
-            self,
-            Self::PrivateDurableWrite | Self::TempSpill | Self::ExternalScan
-        )
     }
 }
 
@@ -215,8 +171,9 @@ impl fmt::Display for FsCapabilities {
 /// Options controlling [`FileSystem::open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileOpenOptions {
-    /// Declared access purpose governing cache policy and capability checks.
-    pub purpose: OpenPurpose,
+    immutable: bool,
+    durable: bool,
+    streaming: bool,
     /// Stable physical file identity bound to the resulting [`FileHandle`].
     pub identity: FileIdentity,
     /// Open with read permission.
@@ -234,10 +191,12 @@ pub struct FileOpenOptions {
 }
 
 impl FileOpenOptions {
-    /// Options for opening an immutable rereadable block file (`SharedCache`, read-only).
-    pub const fn read_only_block(identity: FileIdentity) -> Self {
+    /// Options for opening an immutable rereadable block file (read-only).
+    pub const fn immutable_read(identity: FileIdentity) -> Self {
         Self {
-            purpose: OpenPurpose::ReadOnlyBlock,
+            immutable: true,
+            durable: false,
+            streaming: false,
             identity,
             read: true,
             write: false,
@@ -248,10 +207,12 @@ impl FileOpenOptions {
         }
     }
 
-    /// Options for creating/writing a private durable file (`BypassCache`, read+write+create+truncate).
-    pub const fn private_durable_write(identity: FileIdentity) -> Self {
+    /// Options for creating/writing a private durable file (read+write+create+truncate).
+    pub const fn durable_write(identity: FileIdentity) -> Self {
         Self {
-            purpose: OpenPurpose::PrivateDurableWrite,
+            immutable: false,
+            durable: true,
+            streaming: true,
             identity,
             read: true,
             write: true,
@@ -262,10 +223,12 @@ impl FileOpenOptions {
         }
     }
 
-    /// Options for creating/opening a temporary spill file (`BypassCache`, read+write+create+truncate).
-    pub const fn temp_spill(identity: FileIdentity) -> Self {
+    /// Options for creating/opening a temporary spill file (read+write+create+truncate).
+    pub const fn temporary(identity: FileIdentity) -> Self {
         Self {
-            purpose: OpenPurpose::TempSpill,
+            immutable: false,
+            durable: false,
+            streaming: true,
             identity,
             read: true,
             write: true,
@@ -276,10 +239,12 @@ impl FileOpenOptions {
         }
     }
 
-    /// Options for opening a durable metadata file (`BypassCache`, read+write+create).
-    pub const fn metadata(identity: FileIdentity) -> Self {
+    /// Options for opening a durable metadata file (read+write+create).
+    pub const fn durable_update(identity: FileIdentity) -> Self {
         Self {
-            purpose: OpenPurpose::Metadata,
+            immutable: false,
+            durable: true,
+            streaming: false,
             identity,
             read: true,
             write: true,
@@ -290,10 +255,12 @@ impl FileOpenOptions {
         }
     }
 
-    /// Options for scanning an external raw file (`BypassCache`, read-only).
-    pub const fn external_scan(identity: FileIdentity) -> Self {
+    /// Options for scanning an external raw file (read-only).
+    pub const fn sequential_read(identity: FileIdentity) -> Self {
         Self {
-            purpose: OpenPurpose::ExternalScan,
+            immutable: false,
+            durable: false,
+            streaming: true,
             identity,
             read: true,
             write: false,
@@ -324,7 +291,11 @@ impl FileOpenOptions {
 
     /// Computes all backend capabilities required before any open side effect is executed.
     pub const fn required_capabilities(&self) -> FsCapabilities {
-        let mut req = self.purpose.required_capabilities();
+        let mut req = if self.durable {
+            FsCapabilities::DURABLE_SYNC
+        } else {
+            FsCapabilities(0)
+        };
         if self.read {
             req = req.union(FsCapabilities::READ);
         }
@@ -428,8 +399,8 @@ impl Default for FileSystem {
     fn default() -> Self {
         Self::new(
             FsCapabilities::LOCAL_DEFAULT,
-            DEFAULT_IO_DIRECT_ENABLED,
-            DEFAULT_IO_ALIGN_BYTES,
+            FileSystemConfig::DEFAULT_DIRECT,
+            FileSystemConfig::DEFAULT_ALIGN,
         )
         .expect("default FileSystem configuration must be valid")
     }
@@ -443,9 +414,11 @@ impl FileSystem {
         default_direct_io: bool,
         align_bytes: usize,
     ) -> Result<Self, BrewError> {
-        if !align_bytes.is_power_of_two() || align_bytes < MIN_IO_ALIGN_BYTES {
+        if !align_bytes.is_power_of_two()
+            || !(MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&align_bytes)
+        {
             return Err(BrewError::invalid_input(format!(
-                "FileSystem align_bytes must be a power of 2 >= {MIN_IO_ALIGN_BYTES}, got {align_bytes}"
+                "FileSystem align_bytes must be a power of 2 in {MIN_IO_ALIGN_BYTES}..={MAX_IO_ALIGN_BYTES}, got {align_bytes}"
             )));
         }
         Ok(Self {
@@ -473,9 +446,8 @@ impl FileSystem {
         )
     }
 
-    /// Share the validated direct-I/O policy and alignment with the I/O manager.
-    pub fn from_io_config(cfg: &crate::IoManagerConfig) -> Result<Self, BrewError> {
-        cfg.validate()?;
+    /// Open a local filesystem with the supplied defaults.
+    pub fn from_config(cfg: FileSystemConfig) -> Result<Self, BrewError> {
         Self::local(cfg.direct_enabled, cfg.align_bytes)
     }
 
@@ -514,16 +486,14 @@ impl FileSystem {
             let missing = self.inner.capabilities.missing(required);
             return Err(BrewError::unsupported(format!(
                 "filesystem lacks required capabilities ({missing}) for {:?} open on `{}`",
-                opts.purpose,
+                opts.identity,
                 path.display()
             )));
         }
 
-        if opts.purpose == OpenPurpose::ReadOnlyBlock
-            && (opts.write || opts.create || opts.create_new || opts.truncate)
-        {
+        if opts.immutable && (opts.write || opts.create || opts.create_new || opts.truncate) {
             return Err(BrewError::invalid_input(
-                "OpenPurpose::ReadOnlyBlock cannot be opened with write, create, or truncate flags",
+                "Immutable file cannot be opened with write, create, or truncate flags",
             ));
         }
 
@@ -547,8 +517,9 @@ impl FileSystem {
             fs: Arc::clone(&self.inner),
             path,
             identity: opts.identity,
-            purpose: opts.purpose,
-            cache_policy: opts.purpose.cache_policy(),
+
+            immutable: opts.immutable,
+            streaming: opts.streaming,
             readable: opts.read,
             writable: opts.write,
             align_bytes: effective_align,
@@ -767,8 +738,9 @@ pub struct FileHandle {
     fs: Arc<FsInner>,
     path: PathBuf,
     identity: FileIdentity,
-    purpose: OpenPurpose,
-    cache_policy: CachePolicy,
+
+    immutable: bool,
+    streaming: bool,
     readable: bool,
     writable: bool,
     align_bytes: usize,
@@ -783,8 +755,6 @@ impl fmt::Debug for FileHandle {
         f.debug_struct("FileHandle")
             .field("path", &self.path)
             .field("identity", &self.identity)
-            .field("purpose", &self.purpose)
-            .field("cache_policy", &self.cache_policy)
             .field("align_bytes", &self.align_bytes)
             .field("direct_io_active", &self.is_direct_io_active())
             .field("direct_io_fallback", &self.did_fallback_to_buffered())
@@ -805,18 +775,12 @@ impl FileHandle {
         self.identity
     }
 
-    /// Returns the declared [`OpenPurpose`].
-    #[inline]
-    pub const fn purpose(&self) -> OpenPurpose {
-        self.purpose
+    pub const fn immutable(&self) -> bool {
+        self.immutable
     }
-
-    /// Returns the deterministic [`CachePolicy`] for this handle.
-    #[inline]
-    pub const fn cache_policy(&self) -> CachePolicy {
-        self.cache_policy
+    pub const fn streaming(&self) -> bool {
+        self.streaming
     }
-
     /// Returns `true` if this handle was opened with read permission.
     #[inline]
     pub const fn can_read(&self) -> bool {
@@ -957,16 +921,8 @@ impl FileHandle {
 
     /// Returns a shared reference to the underlying [`std::fs::File`] for backend I/O.
     #[inline]
-    pub(crate) fn file(&self) -> &File {
+    pub fn file(&self) -> &File {
         &self.file
-    }
-
-    /// Returns the raw POSIX file descriptor for `io_uring` / syscall backends.
-    #[cfg(unix)]
-    #[inline]
-    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        self.file.as_raw_fd()
     }
 }
 
@@ -1075,9 +1031,7 @@ fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
         use std::os::linux::fs::MetadataExt;
         if let Ok(meta) = file.metadata() {
             let blk = meta.st_blksize() as usize;
-            if blk.is_power_of_two()
-                && (MIN_IO_ALIGN_BYTES..=crate::config::MAX_IO_ALIGN_BYTES).contains(&blk)
-            {
+            if blk.is_power_of_two() && (MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&blk) {
                 return base.max(blk);
             }
         }
@@ -1088,3 +1042,12 @@ fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
     }
     base
 }
+
+mod local;
+mod store;
+pub use local::LocalStore;
+pub use store::{MemoryStore, Object, ObjectMeta, ObjectStore, probe_conditional_writes};
+#[cfg(feature = "s3")]
+mod s3;
+#[cfg(feature = "s3")]
+pub use s3::S3Store;

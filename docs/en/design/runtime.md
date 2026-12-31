@@ -14,7 +14,7 @@ Following the Layer 0 topology rules defined in [workspace.md](workspace.md), th
 | --- | --- | --- | --- | --- |
 | `brew-common` | Layer 0 | None | Pure `std` zero-external-dependency foundation: cross-layer stable identifiers (`DatabaseId`, `QueryId`, etc.), `BrewError`/`ErrorKind`, and modular dotted configuration framework | Contains no thread pools, memory allocators, cache eviction policies, subsystem watermark thresholds, or I/O implementations |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | No dependency on Runtime |
-| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | Single-node shared resource and scheduling foundation: `WorkerPool`, `MemoryManager` (incl. `MemoryManagerConfig`), `BufferManager` (S3-FIFO, `FileId`/`BlockId`, and `CachedBlockPin` exposing only `as_bytes()`), I/O routing (`OpenPurpose`/`CachePolicy`), `IoManager` (`IoBackend`), and shared `Metrics` interfaces | No dependencies on Vector, SQL, Cellar or concrete network protocols. |
+| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | Single-node shared resource and scheduling foundation: `WorkerPool`, `MemoryManager` (incl. `MemoryManagerConfig`), `BufferManager` (S3-FIFO, `BlockId`, and `CachedBlockPin` exposing only `as_bytes()`), I/O routing (`OpenPurpose`/`CachePolicy`), `IoManager` (`IoBackend`), and shared `Metrics` interfaces | No dependencies on Vector, SQL, Cellar or concrete network protocols. |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | Pure Morsel-driven dataflow execution skeleton: `Source`/`Operator`/`Sink`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event`-driven dependency advancement, and `PipelineTask`/`PipelineExecutor` (suspension, lost-wakeup-free resumption, cancellation, and early state reclamation) | Must never depend on SQL parsing, Catalog, Planner, `brew-exec`, or `brew-cellar` |
 
 This split enforces two critical architectural boundaries:
@@ -546,7 +546,7 @@ With `keg`, the shared `MemoryManager` can request cleanup after synchronous rec
 
 `BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, 4 KiB-aligned primary-key LSM-SST blocks, Deletion Vector and metadata blob blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
 
-- **Globally unique `BlockId` and physical `FileId` (owned by `brew-runtime`):** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
+- **Globally unique `BlockId` and physical `FileId` (owned by `brew-filesystem`):** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
@@ -643,12 +643,12 @@ impl Drop for CachedBlockPin {
 
 ### 6.1 `FileSystem` Capability Validation, `OpenPurpose`/`CachePolicy`, and Handle Binding
 
-**M0.4 migration target.** The M0.3b local implementation still lives in `crates/brew-runtime/src/fs.rs`. Move implementation, callers, metric registration and tests together, then delete that file and `mod fs`. Runtime imports `brew_filesystem` directly. Leave no forwarding module, compatibility alias or facade re-export.
+M0.4a moves the local implementation and physical file identity to `brew-filesystem`. Runtime imports it directly. `IoManagerConfig::filesystem_config()` projects the existing `runtime.io.direct_enabled` and `runtime.io.align_bytes` settings without duplicate registration.
 
 | Owner | Types and operations |
 | --- | --- |
-| `brew-filesystem` | `FileSystem`, `FileHandle`, `FileIdentity`, `FsCapabilities`, `FileOpenOptions`, `DirectIoFallbackEvent`, URI resolution, probing, direct I/O fallback and backend metrics |
-| `brew-runtime` | Scheduling and cache intent in `OpenPurpose`, `CachePolicy`, `FileId` / `BlockId`, `IoManager`, `BufferManager`, aligned buffer pools, reserved commit slots and backpressure |
+| `brew-filesystem` | `FileSystem`, `FileId`, `FileHandle`, `FileIdentity`, `FsCapabilities`, `FileOpenOptions`, `DirectIoFallbackEvent`, URI resolution, probing, direct I/O fallback and backend metrics |
+| `brew-runtime` | Scheduling and cache intent in `OpenPurpose`, `CachePolicy`, `BlockId`, `IoManager`, `BufferManager`, aligned buffer pools, reserved commit slots and backpressure |
 
 1. **Open and cache.** Runtime maps purpose to cache policy and per-open access options. The filesystem sees only the latter and checks capabilities before side effects. Handles bind a backend and physical version. After replacement, an old handle must read the original version or report invalidation. It cannot silently read a newer version. Runtime derives cache keys from that identity.
 2. **Configuration and dependencies.** `FileSystemConfig` owns filesystem defaults, `FileOpenOptions` describes one request and `IoManagerConfig` controls scheduling. Remove the filesystem reference to `IoManagerConfig`. Assembly separates settings and verifies existing keys and defaults. The filesystem depends directly on `brew-common`. The core Runtime build excludes the S3 client.

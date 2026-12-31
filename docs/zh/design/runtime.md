@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- |
 | `brew-common` | Layer 0 | 无 | 纯 `std` 零外部依赖基座：提供跨层稳定 ID（`DatabaseId`、`QueryId` 等）、`BrewError`/`ErrorKind` 与模块化点分配置框架 | 不包含线程池、内存分配器、缓存淘汰策略、业务水位参数或 I/O 实现 |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | 不得反向依赖 Runtime |
-| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`FileId`/`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、I/O 路由（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 不得依赖 Vector、SQL、Cellar 或具体网络协议实现。 |
+| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、I/O 路由（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 不得依赖 Vector、SQL、Cellar 或具体网络协议实现。 |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | 纯 Morsel 驱动数据流执行骨架：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进与 `PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒/取消/早期状态回收） | 严禁依赖 SQL 解析、Catalog、Planner、`brew-exec` 或 `brew-cellar` |
 
 该拆分守住两条核心架构边界：
@@ -546,7 +546,7 @@ Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语。工作区构�
 
 `BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、4 KiB 对齐主键 LSM-SST 块、Deletion Vector 与元数据 Blob 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
 
-- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-runtime`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
+- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-filesystem`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
@@ -643,12 +643,12 @@ impl Drop for CachedBlockPin {
 
 ### 6.1 `FileSystem` 能力校验、`OpenPurpose`/`CachePolicy` 与句柄绑定
 
-**M0.4 迁移目标。** M0.3b 的本地实现仍在 `crates/brew-runtime/src/fs.rs`。迁移时把实现、调用方、指标注册和测试一起迁到新边界，删除该文件及 `mod fs`。Runtime 直接导入 `brew_filesystem`，不保留转发模块、兼容别名或整套重导出。
+M0.4a 已将本地文件实现及物理文件标识迁入 `brew-filesystem`，Runtime 直接引用。`IoManagerConfig::filesystem_config()` 将已有的 `runtime.io.direct_enabled` 和 `runtime.io.align_bytes` 转为文件系统默认值，避免重复注册。
 
 | 归属 | 类型与操作 |
 | --- | --- |
-| `brew-filesystem` | `FileSystem`、`FileHandle`、`FileIdentity`、`FsCapabilities`、`FileOpenOptions`、`DirectIoFallbackEvent`、URI 解析、能力探测、Direct I/O 降级与后端指标 |
-| `brew-runtime` | `OpenPurpose` 的调度和缓存意图、`CachePolicy`、`FileId` / `BlockId`、`IoManager`、`BufferManager`、对齐缓冲池、提交保留槽位与背压 |
+| `brew-filesystem` | `FileSystem`、`FileId`、`FileHandle`、`FileIdentity`、`FsCapabilities`、`FileOpenOptions`、`DirectIoFallbackEvent`、URI 解析、能力探测、Direct I/O 降级与后端指标 |
+| `brew-runtime` | `OpenPurpose` 的调度和缓存意图、`CachePolicy`、`BlockId`、`IoManager`、`BufferManager`、对齐缓冲池、提交保留槽位与背压 |
 
 1. **打开与缓存。** Runtime 将用途映射为缓存策略及单次打开所需的访问选项。文件系统只处理后者，在产生副作用前检查能力。句柄绑定后端及物理版本，路径被替换后，旧句柄应继续读原版本或报版本失效，不能静默读入新版本。Runtime 用该身份构造缓存键。
 2. **配置与依赖。** `FileSystemConfig` 管理文件系统默认值，`FileOpenOptions` 表达单次请求，`IoManagerConfig` 管理调度。移除文件系统对 `IoManagerConfig` 的引用，由装配方拆分配置并核对已有键和默认值。文件系统直接依赖 `brew-common`，Runtime 核心构建不引入 S3 客户端。

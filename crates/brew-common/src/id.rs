@@ -10,7 +10,7 @@
 //!   sparse per-table) are strictly isolated types** with no implicit
 //!   conversions or cross-type comparisons.
 //! - Local storage/runtime IDs live in their respective LCA crates:
-//!   `FileId`/`BlockId` (`brew-runtime`), `LeaseGeneration` (`brew-metastore`),
+//!   `FileId` (`brew-filesystem`), `BlockId` (`brew-runtime`), `LeaseGeneration` (`brew-cellar`),
 //!   and `WriteId`/`FileSeq` (`brew-cellar`).
 
 use std::cell::Cell;
@@ -64,7 +64,7 @@ fn next_thread_rand_u64() -> u64 {
 /// Generates a globally unique, monotonic 128-bit RFC 9562 UUIDv7 value without global locks.
 ///
 /// Exposed publicly so upper-layer crates defining local UUIDv7 IDs (such as
-/// `brew_runtime::FileId` and `brew_cellar::WriteId`) share the same generator.
+/// `brew_filesystem::FileId` and `brew_cellar::WriteId`) share the same generator.
 pub fn generate_uuid_v7_u128() -> u128 {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

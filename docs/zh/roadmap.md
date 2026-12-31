@@ -178,8 +178,8 @@ flowchart LR
 | --- | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | Layer 0 · `lib` | M0 冻结 | `M0.1` | 10 种跨层稳定 ID（含 `CommitNumber`/`SequenceNumber`）、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`） |
 | 2 | `brew-vector` | Layer 0 · `lib` | M0 冻结 + 契约扩展 | `M0.2`（数据面）、`M3.1`（原语内核） | `M0.2` 冻结 `Vector`、11 种 `Form`、`Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`Buffer<T>`、`BufferPin`、`validate_vector_chunk_size`、`Validity`/`Live<'l>`、`Selection`、`StringView`、`DictIdentity`；`M3.1` 冻结 `for_each_layout!` 算子原语与字典校验内核 |
-| 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`、`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
-| 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
+| 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`BlockId`/`CachedBlockPin`、`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`、`FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-metastore` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 系统元数据、托管表版本与事务恢复，后端待定 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
@@ -201,7 +201,7 @@ flowchart LR
 
 ## 5. 实施清单（29 个主线 Slice、5 个独立模式 Slice、1 个可选演进 Slice）
 
-> 当前为 19 个库和 2 个二进制。M0.4 新增 `brew-filesystem` 后目标为 20 个库和 2 个二进制，共 22 个产品 crate，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
+> 加入 `brew-filesystem` 后，工作区共有 20 个库和 2 个二进制，共 22 个产品 crate，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
 
 ---
 
@@ -213,7 +213,7 @@ flowchart LR
 - **前置依赖**：无（首期起点）。
 - **核心交付内容**（依据 [workspace.md](design/workspace.md) 第 2–6 节）：
   - 初始化 `crates/`（19 个库）与 `bins/`（`brewdb`、`brewtap`）物理目录结构与根 `Cargo.toml` 共享依赖；
-  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
+  - 在 `brew-common` 冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID（`DatabaseId`、`SchemaId`、`TableId`、`ColumnId`、`UserId`、`QueryId`、`TxnId`、`AttemptId`、`CommitNumber`、`SequenceNumber`）、`LogicalType` 基础类型与语义规则、纯逻辑 `Schema`/`Field`（无 `ColumnId`、允许同名与派生列）、`BrewError`/`ErrorKind` 分类（统一 `Fenced`）及模块化点分配置框架（`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）；并在设计文档中明确局部契约的 LCA Crate 归属边界（`brew-vector::BufferPin`、`brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`、`brew-txn::ViewLag`、`brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`、`brew-cellar::LeaseGeneration`、`brew-formats::{FileFormat, FileSource}`；未进入对应 Slice 的下游 Crate 仅保留最小骨架，待进入各自 Slice 时结合真实上下文落地）；
   - 在 `xtask` 与 `deny.toml` 落地 8 条架构依赖护栏自动化校验脚本（基于 `cargo metadata --format-version 1` 与 `cargo-deny`）。
 - **强制自动化验收门禁**：
   - `cargo check --workspace --all-targets` 零警告通过；

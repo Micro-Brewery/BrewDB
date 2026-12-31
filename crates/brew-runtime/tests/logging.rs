@@ -9,12 +9,12 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{ConfigOptions, DatabaseId, MetricValue, MetricsRegistry, QueryId, debug, info};
+use brew_filesystem::{FileId, FileIdentity, FileSystem, FsCapabilities};
 use brew_runtime::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
 use brew_runtime::logging::{LogConfig, RuntimeLogger};
 use brew_runtime::{
-    FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager, IoManagerConfig,
-    IoPriority, MemoryManager, RunnableTask, TaskPriority, WorkerLease, WorkerPool,
-    WorkerPoolConfig,
+    IoManager, IoManagerConfig, IoPriority, MemoryManager, RunnableTask, TaskPriority, WorkerLease,
+    WorkerPool, WorkerPoolConfig,
 };
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -141,8 +141,11 @@ fn log_from_io_completion() {
     .unwrap();
     let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
     let open = || {
-        fs.open(path.to_str().unwrap(), FileOpenOptions::read_only_block(id))
-            .unwrap()
+        fs.open(
+            path.to_str().unwrap(),
+            brew_runtime::OpenPurpose::ReadOnlyBlock.options(id),
+        )
+        .unwrap()
     };
     let handle = open();
     drop(open());

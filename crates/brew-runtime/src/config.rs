@@ -68,19 +68,19 @@ pub const MAX_BUFFER_S3FIFO_SMALL_RATIO: f64 = 0.50;
 pub const DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES: u64 = 256 * ByteSize::MIB;
 
 /// Default `O_DIRECT` switch (`true` on Linux, `false` elsewhere; `runtime.md` §7.1).
-pub const DEFAULT_IO_DIRECT_ENABLED: bool = cfg!(target_os = "linux");
+pub const DEFAULT_IO_DIRECT_ENABLED: bool = brew_filesystem::FileSystemConfig::DEFAULT_DIRECT;
 
 /// Default Linux `io_uring` backend switch (`true` on Linux, `false` elsewhere).
 pub const DEFAULT_IO_URING_ENABLED: bool = cfg!(target_os = "linux");
 
 /// Default minimum alignment for `IoManager` aligned page pool (`4 KiB`, `runtime.md` §7.1).
-pub const DEFAULT_IO_ALIGN_BYTES: usize = 4096;
+pub const DEFAULT_IO_ALIGN_BYTES: usize = brew_filesystem::FileSystemConfig::DEFAULT_ALIGN;
 
 /// Minimum permitted alignment for `IoManager` aligned page pool (`4 KiB`).
-pub const MIN_IO_ALIGN_BYTES: usize = 4096;
+pub const MIN_IO_ALIGN_BYTES: usize = brew_filesystem::MIN_IO_ALIGN_BYTES;
 
 /// Maximum permitted alignment for `IoManager` aligned page pool (`64 KiB`).
-pub const MAX_IO_ALIGN_BYTES: usize = 65_536;
+pub const MAX_IO_ALIGN_BYTES: usize = brew_filesystem::MAX_IO_ALIGN_BYTES;
 
 /// Default `IoManager` aligned page buffer pool ceiling (`128 MiB`).
 pub const DEFAULT_IO_BUFFER_POOL_BYTES: u64 = 128 * ByteSize::MIB;
@@ -550,6 +550,14 @@ impl BufferManagerConfig {
 }
 
 impl IoManagerConfig {
+    /// Preserve the established runtime.io keys at the assembly boundary.
+    pub fn filesystem_config(&self) -> brew_filesystem::FileSystemConfig {
+        brew_filesystem::FileSystemConfig {
+            direct_enabled: self.direct_enabled,
+            align_bytes: self.align_bytes,
+        }
+    }
+
     /// Validates alignment, buffer pool cap, concurrency slots, reserved ratio, and timeout.
     fn validate_inner(&self) -> Result<(), BrewError> {
         if !self.align_bytes.is_power_of_two()

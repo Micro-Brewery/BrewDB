@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-metastore.workspace = true
+brew-filesystem.workspace = true
 brew-pipeline.workspace = true
 brew-runtime.workspace = true
 brew-txn.workspace = true

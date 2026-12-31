@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Single-node shared runtime foundation: WorkerPool, MemoryManager, BufferManager, FileSystem, and IoManager"
+description = "Single-node shared runtime foundation: WorkerPool, MemoryManager, BufferManager, and IoManager"
 
 [lints]
 workspace = true
@@ -15,6 +15,7 @@ keg = ["dep:libmimalloc-sys"]
 
 [dependencies]
 brew-common.workspace = true
+brew-filesystem.workspace = true
 libmimalloc-sys = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]

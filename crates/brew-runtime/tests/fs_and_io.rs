@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use brew_common::{ByteSize, DatabaseId, ErrorKind, Ratio};
+use brew_filesystem::{FileId, FileIdentity, FileSystem, FsCapabilities, resolve_local_path};
 use brew_runtime::{
-    CachePolicy, FileId, FileIdentity, FileOpenOptions, FileSystem, FsCapabilities, IoManager,
-    IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig, OpenPurpose, PosixPoolBackend,
-    resolve_local_path,
+    CachePolicy, IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig,
+    OpenPurpose, PosixPoolBackend,
 };
 
 struct TempDirGuard(PathBuf);
@@ -55,7 +55,7 @@ fn run_unaligned_and_tail_roundtrip(
     let expected = deterministic_bytes(8192 + 37, 7);
     {
         let wh = fs
-            .open(path_str, FileOpenOptions::private_durable_write(id))
+            .open(path_str, OpenPurpose::PrivateDurableWrite.options(id))
             .unwrap();
         if expect_direct_active {
             assert!(
@@ -85,7 +85,7 @@ fn run_unaligned_and_tail_roundtrip(
     let mut expected_mut = expected;
     let patch = deterministic_bytes(500, 99);
     {
-        let mut opts = FileOpenOptions::metadata(id);
+        let mut opts = OpenPurpose::Metadata.options(id);
         opts.truncate = false;
         let wh = fs.open(path_str, opts).unwrap();
         io.write_at(&wh, 4090, &patch, IoPriority::Normal).unwrap();
@@ -97,7 +97,7 @@ fn run_unaligned_and_tail_roundtrip(
 
     // 3. Arbitrary unaligned reads matching `runtime.md` §8 #7 (`offset=13, len=5000`; `offset=4095, len=2`; tail & EOF crossing).
     let rh = fs
-        .open(path_str, FileOpenOptions::read_only_block(id))
+        .open(path_str, OpenPurpose::ReadOnlyBlock.options(id))
         .unwrap();
     if expect_direct_active {
         assert!(rh.is_direct_io_active());
@@ -197,7 +197,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     let ro_fs = FileSystem::new(FsCapabilities::READ, false, 4096).unwrap();
     let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
     let err = ro_fs
-        .open(missing_str, FileOpenOptions::private_durable_write(id))
+        .open(missing_str, OpenPurpose::PrivateDurableWrite.options(id))
         .expect_err("read-only FS must reject PrivateDurableWrite upfront");
     assert_eq!(err.kind(), ErrorKind::Unsupported);
     assert!(
@@ -215,7 +215,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     let id_v1 = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
     let uri = format!("file://{}", target.to_str().unwrap());
     let h_v1 = fs
-        .open(&uri, FileOpenOptions::read_only_block(id_v1))
+        .open(&uri, OpenPurpose::ReadOnlyBlock.options(id_v1))
         .unwrap();
 
     // Atomically replace path with v2 content while h_v1 remains open.
@@ -224,7 +224,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
 
     let id_v2 = FileIdentity::new(id_v1.db_id, FileId::new_v7(), 2);
     let h_v2 = fs
-        .open(&uri, FileOpenOptions::read_only_block(id_v2))
+        .open(&uri, OpenPurpose::ReadOnlyBlock.options(id_v2))
         .unwrap();
 
     let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
@@ -265,7 +265,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     let probe_h = fs
         .open(
             probe_path.to_str().unwrap(),
-            FileOpenOptions::private_durable_write(FileIdentity::new(
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
                 DatabaseId::new_v7(),
                 FileId::new_v7(),
                 1,
@@ -331,7 +331,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
             let rh = fs
                 .open(
                     async_file.to_str().unwrap(),
-                    FileOpenOptions::read_only_block(FileIdentity::new(
+                    OpenPurpose::ReadOnlyBlock.options(FileIdentity::new(
                         DatabaseId::new_v7(),
                         FileId::new_v7(),
                         2,
@@ -391,7 +391,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
         let handle = fs
             .open(
                 file_path.to_str().unwrap(),
-                FileOpenOptions::temp_spill(id).with_direct_io(true),
+                OpenPurpose::TempSpill.options(id).with_direct_io(true),
             )
             .unwrap();
         assert!(
@@ -435,7 +435,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let h1 = no_dio_fs
         .open(
             f1.to_str().unwrap(),
-            FileOpenOptions::private_durable_write(FileIdentity::new(
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
                 DatabaseId::new_v7(),
                 FileId::new_v7(),
                 1,
@@ -457,7 +457,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let h2 = live_fs
         .open(
             f2.to_str().unwrap(),
-            FileOpenOptions::private_durable_write(FileIdentity::new(
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
                 DatabaseId::new_v7(),
                 FileId::new_v7(),
                 1,
@@ -534,7 +534,7 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     let fh = fs
         .open(
             fpath.to_str().unwrap(),
-            FileOpenOptions::private_durable_write(FileIdentity::new(
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
                 DatabaseId::new_v7(),
                 FileId::new_v7(),
                 1,
@@ -631,4 +631,33 @@ fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
     assert_eq!(pool.drain_cached(), 4096);
     assert_eq!(mm.root_tracker().reserved_bytes(), 0);
     assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 8192);
+}
+
+#[test]
+fn object_range_uses_runtime_admission_and_releases_after_errors() {
+    use brew_filesystem::{MemoryStore, ObjectStore};
+    let mm = MemoryManager::new(
+        MemoryManagerConfig {
+            limit_bytes: ByteSize::from_bytes(128 * 1024 * 1024),
+            ..Default::default()
+        },
+        usize::MAX,
+    )
+    .unwrap();
+    let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
+    let store = MemoryStore::open().unwrap();
+    store.put_immutable("block", b"12345678").unwrap();
+    let baseline = io.metrics_snapshot();
+    assert!(
+        io.read_object_range(&store, "block", 5, 5, IoPriority::Normal)
+            .is_err()
+    );
+    let bytes = io
+        .read_object_range(&store, "block", 1, 5, IoPriority::Normal)
+        .unwrap();
+    assert_eq!(bytes.as_bytes(), b"23456");
+    assert_eq!(
+        io.metrics_snapshot().logical_read_bytes_total,
+        baseline.logical_read_bytes_total + 5
+    );
 }

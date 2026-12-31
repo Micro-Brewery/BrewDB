@@ -72,6 +72,8 @@ Local directories execute the **exact same Head Log, Lease Fencing, Copy Rule, a
 
 All backends (S3/GCS/Azure, `file://`, `mem://`) must satisfy the following 9 store requirements. Each requirement carries a conformance test plus a negative control wrapper (e.g., dropping conditions, reissuing versions, delaying writes, or losing unsynced writes) that must fail the test:
 
+M0.4a exposes blocking `ObjectStore` operations for I/O threads. `LocalStore` requires an exclusively managed Unix directory with flock, hard links and nanosecond mtimes. Each parent stores its timestamp floor and lock stripes under `.brew-fs`. Interrupted writes can leave hidden staging files. The optional `s3` feature uses a host-owned multi-thread Tokio runtime. S3 compatibility tests cover MinIO only.
+
 | # | The store must | Why required | Conformance verification |
 | --- | --- | --- | --- |
 | **C1** | Accept at most one concurrent create of a given name and permanently retain the winner's bytes | Immutable objects never change; safe concurrent batch sealing and unique 2PC decision | Multiple clients race to create one key across rounds: exactly 1 succeeds, others conflict, read returns winner's bytes |

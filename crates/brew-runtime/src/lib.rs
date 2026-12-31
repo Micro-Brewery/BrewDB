@@ -25,9 +25,7 @@
 //! - [`buffer`]: 64–256 sharded S3-FIFO [`BufferManager`] (`Small 10%` / `Main 90%` / `Ghost`),
 //!   [`BlockId`], read-only zero-`brew-vector`-dependency [`CachedBlockPin`], per-`QueryId`
 //!   deduplicated pin caps, single-flight miss coalescing, and `MemoryManager` soft-reclaim linkage.
-//! - [`fs`]: Local [`FileSystem`] & bound [`FileHandle`], UUIDv7 [`FileId`], [`FileIdentity`],
-//!   [`OpenPurpose`]/[`CachePolicy`] routing, upfront zero-side-effect [`FsCapabilities`] checks,
-//!   and `O_DIRECT` probing with automatic `tmpfs`/`EINVAL` Buffered I/O degradation.
+//! - [`OpenPurpose`]/[`CachePolicy`] route handles from `brew-filesystem`.
 //! - [`io`]: [`IoManager`] with self-implemented 4 KiB+ [`AlignedBufferPool`]/[`AlignedIoBuffer`],
 //!   deadlock-free dual-resource atomic admission (`IoBuffer` + [`IoPermit`]), `15%` reserved
 //!   high-priority commit/flush slots, dynamic readahead shrinking, unaligned `O_DIRECT` read
@@ -40,7 +38,7 @@ pub mod config;
 mod constants;
 pub mod current_thread;
 mod deque;
-pub mod fs;
+
 pub mod io;
 pub mod logging;
 pub mod memory;
@@ -68,16 +66,13 @@ pub use config::{
     MIN_MEMORY_SOFT_LIMIT_RATIO, MemoryManagerConfig, RuntimeConfig, WorkerPoolConfig,
     default_buffer_shards, default_worker_threads,
 };
-pub use fs::{
-    CachePolicy, DirectIoFallbackEvent, FileHandle, FileId, FileIdentity, FileOpenOptions,
-    FileSystem, FsCapabilities, FsMetricsSnapshot, OpenPurpose, resolve_local_path,
-};
 #[cfg(target_os = "linux")]
 pub use io::IoUringBackend;
 pub use io::{
     AlignedBufferPool, AlignedIoBuffer, IoBackend, IoCompletion, IoManager, IoMetricsSnapshot,
     IoOp, IoOutcome, IoPermit, IoPriority, IoReadSlice, IoSubmission, IoToken, PosixPoolBackend,
 };
+pub use io::{CachePolicy, OpenPurpose};
 pub use memory::{
     AllocationPriority, AllocationStats, MemoryManager, MemoryMetricsSnapshot, MemoryPool,
     MemoryPressure, MemoryReservation, MemoryScope, MemoryTracker, MemoryTrackerSnapshot,

@@ -31,11 +31,61 @@ use brew_common::{BrewError, ConfigExtension, ErrorKind, warn};
 use crate::allocator::{Allocation, Allocator};
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
-use crate::fs::FileHandle;
 use crate::memory::{
     AllocationPriority, MemoryManager, MemoryPool, MemoryPressure, MemoryTracker, SoftReclaimGuard,
     SoftReclaimHook, SoftReclaimStage,
 };
+use brew_filesystem::FileHandle;
+use brew_filesystem::{FileIdentity, FileOpenOptions, ObjectStore};
+/// Cache routing policy determined by [`OpenPurpose`] (`runtime.md` §6.1–6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CachePolicy {
+    /// Reads are routed through the shared S3-FIFO [`crate::BufferManager`].
+    SharedCache,
+    /// Reads and writes bypass [`crate::BufferManager`] and execute directly through [`crate::IoManager`].
+    BypassCache,
+}
+
+/// Caller-declared file access purpose (`runtime.md` §6.1).
+///
+/// Deliberately uses Layer-0 storage semantics without referencing higher-layer engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenPurpose {
+    /// Immutable rereadable data, index, deletion-vector, or blob block reads (routed via shared block cache).
+    ReadOnlyBlock,
+    /// Private durable sequential file creation, writing, and sync (bypasses shared block cache).
+    PrivateDurableWrite,
+    /// Temporary operator spill file read/write (bypasses shared block cache).
+    TempSpill,
+    /// Durable metadata log or checkpoint read/write/sync (bypasses shared block cache).
+    Metadata,
+    /// External raw file scan or export (bypasses shared block cache).
+    ExternalScan,
+}
+
+impl OpenPurpose {
+    /// Deterministic cache routing policy for this access purpose.
+    #[inline]
+    pub const fn cache_policy(self) -> CachePolicy {
+        match self {
+            Self::ReadOnlyBlock => CachePolicy::SharedCache,
+            Self::PrivateDurableWrite | Self::TempSpill | Self::Metadata | Self::ExternalScan => {
+                CachePolicy::BypassCache
+            }
+        }
+    }
+
+    /// Resolve runtime routing intent into filesystem access flags.
+    pub const fn options(self, id: FileIdentity) -> FileOpenOptions {
+        match self {
+            Self::ReadOnlyBlock => FileOpenOptions::immutable_read(id),
+            Self::PrivateDurableWrite => FileOpenOptions::durable_write(id),
+            Self::TempSpill => FileOpenOptions::temporary(id),
+            Self::Metadata => FileOpenOptions::durable_update(id),
+            Self::ExternalScan => FileOpenOptions::sequential_read(id),
+        }
+    }
+}
 
 /// Opaque unique token identifying a single submitted backend I/O operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -887,7 +937,7 @@ fn posix_write_at(handle: &FileHandle, offset: u64, src: &[u8]) -> Result<usize,
 mod linux_uring {
     use std::collections::{HashMap, VecDeque};
     use std::fmt;
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -896,7 +946,7 @@ mod linux_uring {
     use io_uring::{IoUring, opcode, squeue, types};
 
     use super::{IoBackend, IoCompletion, IoOp, IoOutcome, IoSubmission, IoToken};
-    use crate::fs::FileHandle;
+    use brew_filesystem::FileHandle;
 
     // Reserved completion tags keep control CQEs distinct from request tokens.
     const WAKE_USER_DATA: u64 = u64::MAX - 1;
@@ -1205,7 +1255,7 @@ mod linux_uring {
                         buf.capacity()
                     )));
                 }
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Read::new(fd, buf.as_mut_ptr(), *len as u32)
                     .offset(*offset)
                     .build()
@@ -1228,7 +1278,7 @@ mod linux_uring {
                 let remaining = len.saturating_sub(entry.write_progress);
                 // SAFETY: `entry.write_progress <= *len <= buf.capacity()`.
                 let ptr = unsafe { buf.as_ptr().add(entry.write_progress) };
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Write::new(fd, ptr, remaining as u32)
                     .offset(*offset + entry.write_progress as u64)
                     .build()
@@ -1236,7 +1286,7 @@ mod linux_uring {
                 Ok(Some(sqe))
             }
             IoOp::Fdatasync { handle } => {
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Fsync::new(fd)
                     .flags(types::FsyncFlags::DATASYNC)
                     .build()
@@ -1244,7 +1294,7 @@ mod linux_uring {
                 Ok(Some(sqe))
             }
             IoOp::Fsync { handle } => {
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Fsync::new(fd).build().user_data(ud);
                 Ok(Some(sqe))
             }
@@ -2285,7 +2335,7 @@ impl IoManager {
             .backend_read_bytes_total
             .fetch_add(bytes_read as u64, Ordering::Relaxed);
 
-        if !handle.is_direct_io_active() && handle.purpose().prefers_fadvise_dontneed() {
+        if !handle.is_direct_io_active() && handle.streaming() {
             handle.advise_dontneed(offset, logical_len as u64);
         }
 
@@ -2294,6 +2344,42 @@ impl IoManager {
             logical_offset: lead,
             logical_len,
             backend_bytes: bytes_read,
+        })
+    }
+
+    /// Blocking object read for I/O threads. Acquire both resources before
+    /// dispatch, retaining only the budgeted buffer after completion.
+    pub fn read_object_range(
+        &self,
+        store: &dyn ObjectStore,
+        key: &str,
+        offset: u64,
+        len: usize,
+        priority: IoPriority,
+    ) -> Result<IoReadSlice, BrewError> {
+        if len == 0 {
+            return Ok(IoReadSlice::empty());
+        }
+        let end = offset
+            .checked_add(len as u64)
+            .ok_or_else(|| BrewError::invalid_input("object range overflow"))?;
+        let inner = &self.handle.inner;
+        let (_permit, mut buf) = self.acquire_admission(len, inner.align_bytes, priority)?;
+        store.read_range_into(key, offset..end, &mut buf.as_mut_slice()[..len])?;
+        inner
+            .logical_read_requests_total
+            .fetch_add(1, Ordering::Relaxed);
+        inner
+            .logical_read_bytes_total
+            .fetch_add(len as u64, Ordering::Relaxed);
+        inner
+            .backend_read_bytes_total
+            .fetch_add(len as u64, Ordering::Relaxed);
+        Ok(IoReadSlice {
+            buf: Some(buf),
+            logical_offset: 0,
+            logical_len: len,
+            backend_bytes: len,
         })
     }
 
@@ -2389,9 +2475,7 @@ impl IoManager {
                 inner
                     .backend_read_bytes_total
                     .fetch_add(bytes_read as u64, Ordering::Relaxed);
-                if !handle_cb.is_direct_io_active()
-                    && handle_cb.purpose().prefers_fadvise_dontneed()
-                {
+                if !handle_cb.is_direct_io_active() && handle_cb.streaming() {
                     handle_cb.advise_dontneed(offset, logical_len as u64);
                 }
                 on_complete(Ok(IoReadSlice {
@@ -2494,7 +2578,7 @@ impl IoManager {
                 }
             };
             self.record_write_metrics(data.len(), written);
-            if handle.purpose().prefers_fadvise_dontneed() {
+            if handle.streaming() {
                 handle.advise_dontneed(offset, written as u64);
             }
             return Ok(written);

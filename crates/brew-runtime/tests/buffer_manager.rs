@@ -11,10 +11,10 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{ByteSize, DatabaseId, ErrorKind, QueryId, Ratio};
+use brew_filesystem::{FileId, FileIdentity, FileSystem};
 use brew_runtime::{
-    AllocationPriority, BlockId, BufferManager, BufferManagerConfig, FileId, FileIdentity,
-    FileOpenOptions, FileSystem, IoManager, IoManagerConfig, IoPriority, MemoryManager,
-    MemoryManagerConfig,
+    AllocationPriority, BlockId, BufferManager, BufferManagerConfig, IoManager, IoManagerConfig,
+    IoPriority, MemoryManager, MemoryManagerConfig,
 };
 
 fn assert_send_sync_static<T: Send + Sync + 'static>() {}
@@ -545,7 +545,10 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
 
     // Write file via BypassCache PrivateDurableWrite handle.
     let write_handle = fs
-        .open(path_str, FileOpenOptions::private_durable_write(identity))
+        .open(
+            path_str,
+            brew_runtime::OpenPurpose::PrivateDurableWrite.options(identity),
+        )
         .unwrap();
     io.write_at(&write_handle, 0, &data, IoPriority::Normal)
         .unwrap();
@@ -564,7 +567,10 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
 
     // Reopen as SharedCache ReadOnlyBlock and verify miss -> IoManager read -> cache hit.
     let read_handle = fs
-        .open(path_str, FileOpenOptions::read_only_block(identity))
+        .open(
+            path_str,
+            brew_runtime::OpenPurpose::ReadOnlyBlock.options(identity),
+        )
         .unwrap();
     let reads_before = io.metrics_snapshot().logical_read_requests_total;
     let pin1 = bm

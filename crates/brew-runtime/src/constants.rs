@@ -30,8 +30,6 @@ pub(crate) mod io {
     pub(crate) const COMPLETION_POLL_TIMEOUT_US: u64 = 5_000;
     /// Prevent a failing backend from busy-looping the dispatcher.
     pub(crate) const POLL_ERROR_BACKOFF: Duration = Duration::from_millis(1);
-    /// Keep diagnostic history bounded independently of the lifetime fallback counter.
-    pub(crate) const MAX_RECENT_FALLBACK_EVENTS: usize = 64;
 }
 
 pub(crate) mod memory {

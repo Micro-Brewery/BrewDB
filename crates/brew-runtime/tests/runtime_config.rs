@@ -6,6 +6,7 @@ use brew_common::{
     ByteSize, ConfigExtension, ConfigMutability, ConfigOptions, ConfigSource, ConfigStore,
     ErrorKind, Ratio,
 };
+use brew_filesystem::FileSystem;
 use brew_runtime::{
     BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,
     DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES, DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
@@ -16,9 +17,9 @@ use brew_runtime::{
     DEFAULT_MEMORY_HARD_LIMIT_RATIO, DEFAULT_MEMORY_LIMIT_RATIO, DEFAULT_MEMORY_RECLAIM_TIMEOUT_MS,
     DEFAULT_MEMORY_SOFT_LIMIT_RATIO, DEFAULT_MEMORY_SPILL_LIMIT_RATIO,
     DEFAULT_QUERY_MEMORY_LIMIT_BYTES, DEFAULT_RESERVED_HEADROOM_RATIO,
-    DEFAULT_THREAD_LOCAL_SLAB_BYTES, FileSystem, IoManagerConfig, MAX_BUFFER_SHARDS,
-    MIN_BUFFER_SHARDS, MemoryManager, MemoryManagerConfig, MemoryPressure, RuntimeConfig,
-    WorkerPool, WorkerPoolConfig,
+    DEFAULT_THREAD_LOCAL_SLAB_BYTES, IoManagerConfig, MAX_BUFFER_SHARDS, MIN_BUFFER_SHARDS,
+    MemoryManager, MemoryManagerConfig, MemoryPressure, RuntimeConfig, WorkerPool,
+    WorkerPoolConfig,
 };
 
 #[test]
@@ -512,7 +513,7 @@ fn runtime_configs_are_consumed_without_registering_internal_policies() {
     );
     assert!(MemoryManager::new(memory.clone(), 1).is_err());
     let io = opts.extension::<IoManagerConfig>().unwrap();
-    let fs = FileSystem::from_io_config(io).unwrap();
+    let fs = FileSystem::from_config(io.filesystem_config()).unwrap();
     assert!(!fs.default_direct_io());
     assert_eq!(fs.align_bytes(), 8192);
     let manager = MemoryManager::new(memory.clone(), 512 << 20).unwrap();

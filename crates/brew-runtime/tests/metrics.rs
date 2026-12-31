@@ -6,12 +6,12 @@ use brew_common::{
     Counter, DatabaseId, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
     MetricsSnapshot, QueryId,
 };
+use brew_filesystem::{FileId, FileIdentity, FileSystem};
 #[cfg(feature = "keg")]
 use brew_runtime::KegAllocator;
 use brew_runtime::{
-    Allocator, BlockId, BufferManager, FileId, FileIdentity, FileOpenOptions, FileSystem,
-    IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryPool, TaskPriority, WorkerPool,
-    WorkerPoolConfig,
+    Allocator, BlockId, BufferManager, IoManager, IoManagerConfig, IoPriority, MemoryManager,
+    MemoryPool, TaskPriority, WorkerPool, WorkerPoolConfig,
 };
 
 fn value<'a>(
@@ -93,7 +93,9 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
     let handle = fs
         .open(
             path.to_str().unwrap(),
-            FileOpenOptions::temp_spill(FileIdentity::new(db, file, 1)).with_direct_io(false),
+            brew_runtime::OpenPurpose::TempSpill
+                .options(FileIdentity::new(db, file, 1))
+                .with_direct_io(false),
         )
         .unwrap();
     io.write_at(&handle, 0, &[7; 512], IoPriority::Normal)

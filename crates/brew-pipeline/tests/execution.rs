@@ -686,11 +686,11 @@ mod io {
     use std::sync::Barrier;
 
     use brew_common::DatabaseId;
+    use brew_filesystem::{FileHandle, FileId, FileIdentity, FileSystem};
     use brew_runtime::{
-        BlockId, BufferManager, BufferManagerConfig, FileHandle, FileId, FileIdentity,
-        FileOpenOptions, FileSystem, IoBackend, IoCompletion, IoManager, IoManagerConfig, IoOp,
-        IoOutcome, IoPriority, IoSubmission, IoToken, MemoryManager, MemoryManagerConfig,
-        flush_current_thread_slab,
+        BlockId, BufferManager, BufferManagerConfig, IoBackend, IoCompletion, IoManager,
+        IoManagerConfig, IoOp, IoOutcome, IoPriority, IoSubmission, IoToken, MemoryManager,
+        MemoryManagerConfig, flush_current_thread_slab,
     };
 
     use super::*;
@@ -772,7 +772,7 @@ mod io {
             .unwrap()
             .open(
                 path.to_str().unwrap(),
-                FileOpenOptions::temp_spill(identity),
+                brew_runtime::OpenPurpose::TempSpill.options(identity),
             )
             .unwrap();
         let spill = Arc::new(Spill(file));
@@ -1059,7 +1059,7 @@ mod io {
                 .unwrap()
                 .open(
                     path.to_str().unwrap(),
-                    FileOpenOptions::temp_spill(identity),
+                    brew_runtime::OpenPurpose::TempSpill.options(identity),
                 )
                 .unwrap(),
         );
