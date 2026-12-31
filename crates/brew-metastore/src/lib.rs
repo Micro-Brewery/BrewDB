@@ -99,7 +99,7 @@ pub struct ScanResult {
 
 /// Preconditions always refer to the state before the entire batch.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Change {
+pub enum WriteOp {
     /// Assert absence or an exact version without changing the referenced key.
     Check(Option<Version>),
     Create {
@@ -113,7 +113,7 @@ pub enum Change {
     Delete(Version),
 }
 
-impl Change {
+impl WriteOp {
     pub fn expected(&self) -> Option<Version> {
         match self {
             Self::Check(v) => *v,
@@ -124,28 +124,28 @@ impl Change {
 }
 
 /// A canonical batch binds the attempt to all conditions, identities and bytes.
-/// Change ordering has no effect on retries. Duplicate keys are ambiguous.
+/// Operation ordering has no effect on retries. Duplicate keys are ambiguous.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommitBatch {
+pub struct WriteBatch {
     attempt: AttemptId,
-    changes: Vec<(Key, Change)>,
+    ops: Vec<(Key, WriteOp)>,
 }
 
-impl CommitBatch {
-    pub fn new(attempt: AttemptId, mut changes: Vec<(Key, Change)>) -> BrewResult<Self> {
-        if attempt.is_nil() || changes.iter().all(|(_, op)| matches!(op, Change::Check(_))) {
+impl WriteBatch {
+    pub fn new(attempt: AttemptId, mut ops: Vec<(Key, WriteOp)>) -> BrewResult<Self> {
+        if attempt.is_nil() || ops.iter().all(|(_, op)| matches!(op, WriteOp::Check(_))) {
             return Err(BrewError::invalid_input(
                 "a commit requires an attempt ID and a mutation",
             ));
         }
-        changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut created = BTreeSet::new();
-        for (i, (key, op)) in changes.iter().enumerate() {
+        for (i, (key, op)) in ops.iter().enumerate() {
             key.validate()?;
-            if i > 0 && changes[i - 1].0 == *key {
+            if i > 0 && ops[i - 1].0 == *key {
                 return Err(BrewError::invalid_input("duplicate metadata key"));
             }
-            if let Change::Create { id, .. } = op
+            if let WriteOp::Create { id, .. } = op
                 && (id.is_nil() || !created.insert(*id))
             {
                 return Err(BrewError::invalid_input(
@@ -156,13 +156,13 @@ impl CommitBatch {
                 return Err(BrewError::invalid_input("invalid expected identity"));
             }
         }
-        Ok(Self { attempt, changes })
+        Ok(Self { attempt, ops })
     }
     pub fn attempt(&self) -> AttemptId {
         self.attempt
     }
-    pub fn changes(&self) -> &[(Key, Change)] {
-        &self.changes
+    pub fn ops(&self) -> &[(Key, WriteOp)] {
+        &self.ops
     }
 }
 
@@ -174,7 +174,7 @@ pub enum Decision {
 }
 
 /// Implementations serialize validation and publication, and acknowledge only
-/// after the decision and all changes are durable. Reuse with a different
+/// after the decision and all mutations are durable. Reuse with a different
 /// batch is invalid. An I/O error can leave the outcome unknown.
 pub trait Metastore: Send + Sync {
     /// Latest committed revision across namespaces. None until the first success.
@@ -182,13 +182,13 @@ pub trait Metastore: Send + Sync {
     /// Validate the key and reject future revisions.
     /// Read the latest value or the last value visible at the supplied revision.
     /// Missing and deleted bindings return None. Unavailable history is an error.
-    fn read(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>>;
+    fn get(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>>;
     /// Validate the options and return up to limit visible entries. Reject
     /// future or unavailable revisions. Resume at the returned revision using
     /// next_after and the same namespace and prefix. Scans add no range checks
     /// to a later commit. Writers guarding membership must version it explicitly.
     fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult>;
-    fn commit(&self, batch: &CommitBatch) -> BrewResult<Decision>;
+    fn write(&self, batch: &WriteBatch) -> BrewResult<Decision>;
     /// None means unresolved. Never infer rollback or release referenced files.
     fn decision(&self, attempt: AttemptId) -> BrewResult<Option<Decision>>;
 }
