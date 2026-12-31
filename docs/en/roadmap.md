@@ -277,7 +277,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M1.2` · Embedded backend selection and durable system metadata
 
 - **M1.2a** makes all five Ledger operations asynchronous and usable through `Arc<dyn Ledger>`. Verify `Send`, revision gaps, cancellation before polling and lost replies after publication with `cargo test -p brew-ledger`.
-- **Subsequent evaluation.** Evaluate embedded SlateDB for single-node local and object storage. Verify Rust 1.88 compatibility, dependency isolation, synchronous durability and writer fencing before adoption. Keep backend types outside the contract. M1.2a adds no persistence dependency.
+- **Subsequent evaluation.** Evaluate embedded SlateDB for single-node local and object storage. Use Rust 1.88 as the current baseline. Evaluate and verify any MSRV increase required by the chosen version, dependency isolation, synchronous durability and writer fencing before adoption. Keep backend types outside the contract. M1.2a adds no persistence dependency.
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
