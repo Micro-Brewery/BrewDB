@@ -1,10 +1,10 @@
-# BrewDB Metastore、Cellar Catalog 与事务协议
+# BrewDB Ledger、Cellar Catalog 与事务协议
 
-中文 · [English](../../en/design/metastore-txn.md)
+中文 · [English](../../en/design/ledger-txn.md)
 
-> **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-ledger`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
-本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-metastore`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
+本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-ledger`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
 
 ## 1. 元数据权属与提交边界
 
@@ -15,10 +15,10 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
-| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
+| `brew-ledger` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-metastore`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
 ### 1.2 一个表契约，两种元数据权威来源
 
@@ -26,25 +26,41 @@
 
 | 持久化内容 | 独立模式 · `ObjectNativeCatalog` | 完全托管模式 · `BrewCatalog` |
 | --- | --- | --- |
-| Namespace、表名到 UUID 的映射、Schema、约束与属性 | Cellar 目录和表日志 | BrewDB Metastore |
-| Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、Checkpoint Pack 与事务对象 | BrewDB Metastore，包含完整恢复所需的历史 |
-| 数据文件、外置 DV、索引和 Blob | 表位置下的不可变文件 | 同一文件格式，文件仍在表位置，引用由 Metastore 管理 |
-| 提交生效点 | 单表 Head CAS，跨表按下文 2PC 决议 | Metastore 持久化的原子提交决议 |
+| Namespace、表名到 UUID 的映射、Schema、约束与属性 | Cellar 目录和表日志 | BrewDB Ledger |
+| Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、Checkpoint Pack 与事务对象 | BrewDB Ledger，包含完整恢复所需的历史 |
+| 数据文件、外置 DV、索引和 Blob | 表位置下的不可变文件 | 同一文件格式，文件仍在表位置，引用由 Ledger 管理 |
+| 提交生效点 | 单表 Head CAS，跨表按下文 2PC 决议 | Ledger 持久化的原子提交决议 |
 
 `CellarCatalog` 由 `brew-cellar` 定义，覆盖命名空间和表的创建、枚举、加载、重命名与删除，按版本加载读视图、校验预期版本、提交变更和查询不确定写的结果。调用方提交逻辑变更，无需持有 ETag 或拼装 Head 路径。两种实现共享 Action 语义、确定性回放、冲突规则和快照可见性。跨表写必须全成或全败，不承诺跨表快照隔离。
 
 ### 1.3 托管提交与恢复
 
 1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、尝试 ID、Action 及新文件引用。
-2. `brew-catalog` 的 `BrewCatalog` 将变更映射到 Metastore。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
-3. 应答丢失时按原尝试 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Metastore 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
+2. `brew-catalog` 的 `BrewCatalog` 将变更映射到 Ledger。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
+3. 应答丢失时按原尝试 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Ledger 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
 4. 每张表同一时刻只有一个写入权威。托管路径不生成第二套 Head Log。切换模式必须显式迁移、隔离旧写者并核对版本和文件可达性。首版不假设支持在线迁移。
 
 底层存储引擎、事务实现、恢复日志布局和服务部署方式尚未选定。验收须覆盖两种实现的同一操作序列、并发版本冲突、提交后丢应答、重启、失败回滚、多表原子性及无双写。仅通过对象存储 C1–C9 无法证明托管实现达标。
 
+#### M1.1 待评审契约
+
+[Ledger 契约](../../../crates/brew-ledger/src/lib.rs)提供版本化事务 KV。`Key` 由 `Namespace` 和非空字节串组成。`System` 容纳 Catalog 注册、数据库挂载等系统对象，`Database(DatabaseId)` 以非空数据库 ID 隔离库内元数据。上层定义强类型接口，负责规范化名称、分配业务 ID 和编码键值。`RecordId` 标识一次绑定，删除重建必须分配新身份。`Version` 由该身份和非零的 Ledger `Revision` 组成。一次成功提交为全部变更记录分配同一版本号，仅参与检查的记录保留原版本。此顺序独立于 Cellar 的提交号和序列号。
+
+`write` 接收一个 `WriteBatch`，其中包含尝试 ID 和至少一次变更。调用 `ops()` 可按键序获取各键及对应的 `WriteOp`，批次内禁止重复键。可以检查不存在或精确版本、以未使用的 ID 创建不存在的绑定，或按身份及版本号替换和删除。所有条件在同一份提交前状态上校验。`AttemptId` 绑定包含载荷的完整规范化批次。成功时原子发布全部变更和 `Committed` 决议，冲突时仅记录批次及终态 `Conflict`。同一批次重试始终返回原决议，即使之后前置条件发生变化。同 ID 不同批次必须拒绝。
+
+`revision()` 返回跨命名空间最近一次成功提交的版本，首次成功前为空。`scan` 根据 `ScanOptions` 按单一命名空间内的键字节升序返回可见记录，空前缀匹配全部，页长必须为正。首页可指定版本或原子读取最新版本及该页数据。仅当还有匹配记录时才返回末键 `next_after`。续页保持原命名空间、前缀和首页返回的版本，`after` 必须非空、匹配前缀，且不包含该键。点读和扫描均拒绝未来或已不可用的版本。
+
+扫描只读，不自动为后续提交添加范围前置条件。如果 DDL 依赖集合成员不变，上层需在同一读版本获取集合版本键，并在提交中校验它。所有改变成员关系的写入都要在各自原子批次中按预期版本更新该键。
+
+`get` 按最新状态或指定提交版本读取，键不存在或已删除时返回空，历史不可用时返回错误。查不到决议说明结果未知，出错后保留原尝试 ID 和文件引用。持久化后端重启后必须先恢复版本、历史读、已退役身份以及批次与决议的绑定，再对外提供服务。
+
+M1.1 公开导出 [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs)。通过 `MemoryLedger::new()` 或 `Default` 显式构造独立空实例，Engine 不默认选用它。单个互斥锁串行化操作，有序扫描从前缀下界开始，续页时跳过上页末键。已确认写入、幂等重试和决议仅在当前实例生命周期内有效，销毁实例即丢失全部状态，不支持重启恢复。所有历史值、退役身份、含载荷的完整批次及决议（含冲突）均驻留内存至实例销毁，历史记录与批次各自保存一份写入载荷，当前不回收历史，容量规划需计入这些开销。[契约测试](../../../crates/brew-ledger/tests/contract.rs)直接使用该公开实现。
+
+持久化后端仍须在应答前持久化决议及对应变更。M1.2 负责本地持久化后端选型，需明确格式校验、写者独占、持久初始化、恢复开销上界以及损坏和缺失数据的处理。M1.3 在选定后端落实原子提交与决议查询。
+
 ### 1.4 独立模式的协议范围
 
-第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Metastore。
+第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。
 
 ## 2. 存储原语、本地耐久边界与 Store Contract（C1–C9）
 

@@ -1,11 +1,11 @@
 [package]
-name = "brew-metastore"
+name = "brew-ledger"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Object-native conditional-write metastore protocol: Store Contract C1-C9, Head Log, Lease Fencing, and Checkpoint Pack container"
+description = "BrewDB system metadata and managed record transaction contracts"
 
 [lints]
 workspace = true

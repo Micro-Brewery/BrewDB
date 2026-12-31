@@ -443,7 +443,7 @@ fn buffer_manager_memory_manager_soft_reclaim_evicts_unpinned_and_keeps_pinned()
     // Clean up remaining blocks and verify critical commit headroom works too.
     let _ = bm.reclaim_unpinned(usize::MAX);
     let _crit = mm
-        .pool_tracker(brew_runtime::MemoryPool::MetaStore)
+        .pool_tracker(brew_runtime::MemoryPool::Ledger)
         .reserve_with_priority(64 * KIB, AllocationPriority::CriticalCommit)
         .unwrap();
 }

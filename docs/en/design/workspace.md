@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/workspace.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](ledger-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-ledger`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This is the first subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md) and [System Architecture (L1)](../arch/architecture.md) into a Cargo Workspace structure, crate decomposition, dependency layering rules, cross-layer foundational contracts, and CI static guardrails ready to guide repository setup and implementation.
 
@@ -21,7 +21,7 @@ Phase 1 maintains the following 7 subsystem detailed design documents and 1 engi
 | 1 | `workspace.md` | Finalized (this document) | Cargo Workspace crate decomposition, dependency topology, and foundational contracts |
 | 2 | [runtime.md](runtime.md) | Finalized | Runtime, memory management, block cache, FileSystem, and I/O engine |
 | 3 | [vector-engine.md](vector-engine.md) | Finalized | `brew-vector` memory model, compressed execution kernels, and function dispatch |
-| 4 | [metastore-txn.md](metastore-txn.md) | Finalized | BrewDB Metastore, Cellar catalogs, standalone Head Log and transactions |
+| 4 | [ledger-txn.md](ledger-txn.md) | Finalized | BrewDB Ledger, Cellar catalogs, standalone Head Log and transactions |
 | 5 | [cellar.md](cellar.md) | Finalized | Cellar `cellar/v1/` layout, in-house `brew-vortex`, state machine & incremental Checkpoint Packs, Mem-tier, Deletion Vectors, stats, TTL, compaction, and 3-part GC |
 | 6 | [query-engine.md](query-engine.md) | Finalized | SQL frontend, logical optimizer & budgeted DPccp, deep Cellar scan & dictionary safety, spillable heavy operators, DML/2PC, and external formats (`brew-formats`) |
 | 7 | [server.md](server.md) | Finalized | Server layer, BrewTap V1 / PG Wire, authentication & authorization (two-tier & RBAC Plan B), and `system` observability |
@@ -45,7 +45,7 @@ With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 produ
 
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
-| 5 | `brew-metastore` | `lib` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | `brew-common`, `brew-runtime` |
+| 5 | `brew-ledger` | `lib` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | `brew-common`, `brew-runtime` |
 | 6 | `brew-txn` | `lib` | Generic per-database transaction protocol traits (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`), canonical read freshness policy `ViewLag` (`DEFAULT_VIEW_LAG`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | In-house Vortex codec and Reader/Writer: 13 `main`-parity integer/string encodings (official standard encodings + `brew.*` extension encoding IDs), sampled `Chooser` and `tally`, column pruning and late materialization, predicate and Runtime Filter pushdown, physical file stats (`VortexFileStats`) and mergeable HLL/KMV sketch generation, bridging `brew-runtime::CachedBlockPin` into `brew-vector::Buffer::Pinned` and mapping physical encodings to core compressed forms with zero heavy third-party dependencies | `brew-common`, `brew-vector`, `brew-runtime` |
 
@@ -54,7 +54,7 @@ With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 produ
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
 | 8 | `brew-cellar` | `lib` | Object-native table storage and catalog (aligned with Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`): builds `catalog/` Name Registry Head Log, per-table Head Logs, and `transactions/<id>/{intent,decision}` cross-table 2PC in standalone mode; defines `WriteId`/`FileSeq`, `TableReadView`/`ReadView`/`Visibility`/`DeleteKind`, DV-aware `exact` table file stats, typed Protobuf actions (table-level `SetConfig` reuses `brew-common::config`) and deterministic `apply(state, record)`, content-defined incremental Checkpoint Packs, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint coordination, Invariant I16) and inline small writes, key/position Deletion Vectors (merged `delete_sequence` files and `<= 4 KiB` inline `AddInlineDeleteFiles`), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics and NDV HLL sketches, explicit time-column TTL (`TtlSpec`), in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), bridging `CachedBlockPin` into `Buffer::Pinned`, maintenance beside the writer and concurrent writers, and 3-part reader-write-nothing GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
-| 9 | `brew-catalog` | `lib` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. Retains `CatalogSet`, versioned `TableDefinition` / `TableSchema`, stable UUIDv7, search paths and function signatures. | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` |
+| 9 | `brew-catalog` | `lib` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. Retains `CatalogSet`, versioned `TableDefinition` / `TableSchema`, stable UUIDv7, search paths and function signatures. | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · Expressions, functions, parsing, planning, execution, and file format interop
 
@@ -71,7 +71,7 @@ With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 produ
 
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
-| 16 | `brew-engine` | `lib` | Standalone `Engine` lifecycle, configuring `brew-cellar` and its selected catalog against the target `location` (`s3://`/`gs://`/`az://`/`file://`/`mem://`), `DatabaseManager` (on-demand attach/reuse and read-only `system` database), `Session` and prepared-statement invalidation, `system` virtual tables and async diagnostic log writer, User (SCRAM-SHA-256) / API Token auth and pluggable authorization hook | Assembles all Layer 0–3 kernel crates (`brew-common`, `brew-filesystem`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex`, `brew-cellar`, `brew-catalog`, `brew-expr`, `brew-functions`, `brew-parser`, `brew-planner`, `brew-exec`, `brew-formats`) |
+| 16 | `brew-engine` | `lib` | Standalone `Engine` lifecycle, configuring `brew-cellar` and its selected catalog against the target `location` (`s3://`/`gs://`/`az://`/`file://`/`mem://`), `DatabaseManager` (on-demand attach/reuse and read-only `system` database), `Session` and prepared-statement invalidation, `system` virtual tables and async diagnostic log writer, User (SCRAM-SHA-256) / API Token auth and pluggable authorization hook | Assembles all Layer 0–3 kernel crates (`brew-common`, `brew-filesystem`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-ledger`, `brew-txn`, `brew-vortex`, `brew-cellar`, `brew-catalog`, `brew-expr`, `brew-functions`, `brew-parser`, `brew-planner`, `brew-exec`, `brew-formats`) |
 | 17 | `brew-tap` | `lib` | BrewTap V1 frame and columnar stream codec + Rust client connection SDK; defaults to codec-only, with the `client` Cargo feature enabling client connectivity (`brew-server` uses default codec-only; `brewtap` CLI and external Rust collectors enable `client`) | `brew-common`, `brew-vector` |
 | 18 | `brew-pgwire` | `lib` | PG Wire protocol codec and Simple/Extended/CancelRequest state machine (server-side only) | `brew-common`, `brew-vector` |
 | 19 | `brew-server` | `lib` | Independent network listeners (BrewTap / PG Wire / read-only Ops HTTP), Direct TLS and PG `SSLRequest`, handshake/connection/frame guards and backpressure, total request timeout, and graceful shutdown draining | `brew-common`, `brew-engine`, `brew-tap` (default codec), `brew-pgwire` |
@@ -101,7 +101,7 @@ Layer 2
       │                 └────────► brew-filesystem, brew-runtime, brew-vector
       ▼
 Layer 1
-  brew-metastore ──► brew-runtime
+  brew-ledger ─────► brew-runtime
   brew-txn ────────► brew-runtime
   brew-vortex ─────► brew-runtime, brew-vector
 
@@ -118,7 +118,7 @@ Layer 0
 2. **`brew-pipeline` is independent of SQL and storage.**
    L1 requires queries, writes, and background Data Compaction to share the Morsel-driven Pipeline execution skeleton, yet Data Compaction is physical maintenance inside `brew-cellar` that must neither invoke SQL planning nor depend on `brew-exec`. Placing `Source`/`Operator`/`Sink`, `PipelineSchedule`, `Event`, and `PipelineExecutor` in Layer 0 (`brew-pipeline`) eliminates any `brew-cellar ↔ brew-exec` cycle and enables deterministic concurrency tests for suspension, lossless wakeup, cancellation Lease return, and early Global State release without SQL or storage dependencies.
 3. **Cellar owns the catalog contract.**
-   `brew-catalog` implements `BrewCatalog` externally and depends on both Cellar and Metastore. Cellar includes its own object-native catalog and builds without either BrewDB service.
+   `brew-catalog` implements `BrewCatalog` externally and depends on both Cellar and Ledger. Cellar includes its own object-native catalog and builds without either BrewDB service.
 4. **Complete removal of a standalone hot-write tier; hot and small writes are native to Cellar.**
    High-frequency small transactions and hot-key upserts no longer rely on an external hot log or cross-log watermark alignment. Small writes accumulate in Cellar's native **Mem-tier** in-memory write buffer and commit in groups at acknowledgement points: tiny commits inline their rows directly in Head Log records and flush to L0 `.vortex` files at the next Checkpoint; Mem-tier's Seal (inline shadow) and Checkpoint flush register the snapshot and clear the shadow in the **exact same atomic Head record** (Invariant I16), eliminating dual-log split-brain by construction.
 5. **Unified `FileFormat` owned by `brew-formats`, physical split between `brew-vortex` and `brew-formats`, and cache policy owned by `brew-runtime`.**
@@ -238,8 +238,8 @@ The following 8 hard architectural prohibitions must be enforced in CI from repo
 | --- | --- | --- | --- | --- |
 | 1 | Strict DAG and no upward dependencies | Higher layers depend on lower layers and upstream crates in the same layer | Any dependency cycle; any lower-layer crate depending on a higher-layer crate | Breaks layered evolution and incremental builds; CI graph check fails immediately |
 | 2 | Zero mutual dependency between `brew-vector` and `brew-runtime` | `brew-vector` → `brew-common`, `brew-runtime` → `brew-common` + `brew-filesystem` | `brew-vector -> brew-runtime` or `brew-runtime -> brew-vector` (including transitive) | Forces protocol and client crates to pull in standalone Runtime; CI graph check fails |
-| 3 | Metadata and filesystem isolation | Metastore → Common and Runtime. Filesystem → Common | Metastore importing Cellar, SQL or an external metadata DB, filesystem importing Runtime | Reject cycles and upward edges |
-| 4 | `brew-cellar` stays independent of SQL and heavy format ecosystems | Allowed Layer 0, `brew-txn`, and `brew-vortex` | Direct or transitive dependency on `brew-metastore`, `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates | Forces standalone Cellar tools/tests to pull in SQL server dependencies; CI rejects |
+| 3 | Metadata and filesystem isolation | Ledger → Common and Runtime. Filesystem → Common | Ledger importing Cellar, SQL or an external metadata DB, filesystem importing Runtime | Reject cycles and upward edges |
+| 4 | `brew-cellar` stays independent of SQL and heavy format ecosystems | Allowed Layer 0, `brew-txn`, and `brew-vortex` | Direct or transitive dependency on `brew-ledger`, `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates | Forces standalone Cellar tools/tests to pull in SQL server dependencies; CI rejects |
 | 5 | Isolate heavy formats and networking | Only assembly explicitly enables the optional S3 backend in `brew-filesystem` | Layer 0 or Vortex importing Arrow, Parquet, CSV or networking in the base build | Check both the dependency tree without remote features and an explicit S3 build for default feature leaks |
 | 6 | `brew-tap` and `brewtap` isolated from server and engine | Depend only on `brew-common`, `brew-vector` (and `brewtap` on `brew-tap`) | `brew-tap` or `brewtap` depending on `brew-engine`, `brew-server`, `brew-pgwire`, or `brew-runtime` | Bloats client binaries and leaks server internals; CI graph check fails |
 | 7 | `brew-server` uses `brew-tap` without enabling `client` feature | `brew-server` enables only `brew-tap`'s default codec feature | `brew-tap/client` enabled anywhere in `brew-server`'s dependency tree | Pulls client connection SDK dependencies into the database server; CI `cargo metadata` / `cargo tree` feature assertion fails |
@@ -261,7 +261,7 @@ Place all **20 library crates under `crates/`** and the **2 binary entry points 
 │   ├── brew-vector/            # Layer 0
 │   ├── brew-runtime/           # Layer 0
 │   ├── brew-pipeline/          # Layer 0
-│   ├── brew-metastore/         # Layer 1 (BrewDB metadata service)
+│   ├── brew-ledger/            # Layer 1 (BrewDB metadata service)
 │   ├── brew-txn/               # Layer 1
 │   ├── brew-vortex/            # Layer 1
 │   ├── brew-cellar/            # Layer 2 (Cellar state machine / Mem-tier / DV / Compaction / 3-Part GC / 2PC)
@@ -289,8 +289,8 @@ Place all **20 library crates under `crates/`** and the **2 binary entry points 
 When initializing the Cargo Workspace skeleton and CI gates, all 6 static checks below must pass:
 
 1. **Full dependency graph and layer guardrails:** Run the `cargo metadata --format-version 1` graph verifier asserting all 22 members (20 libs + 2 bins) match their declared layers, the graph is strictly acyclic, and all 8 rules in Section 5 have zero violations.
-2. **Cellar independence and zero SQL / heavy-format dependencies:** `cargo check -p brew-cellar` compiles cleanly, and `cargo tree -p brew-cellar --edges normal` contains only Layer 0 and Layer 1 (`brew-txn`, `brew-vortex`)—never `brew-metastore`, `brew-catalog`, `brew-parser`, `brew-planner`, `brew-expr`, `brew-functions`, `brew-exec`, `brew-formats`, `parquet`, `csv`, or Layer 4 crates.
-3. **Isolation.** Check the normal dependency trees of `brew-metastore` and `brew-filesystem` against rule 3 and verify that the base Runtime build excludes remote clients.
+2. **Cellar independence and zero SQL / heavy-format dependencies:** `cargo check -p brew-cellar` compiles cleanly, and `cargo tree -p brew-cellar --edges normal` contains only Layer 0 and Layer 1 (`brew-txn`, `brew-vortex`)—never `brew-ledger`, `brew-catalog`, `brew-parser`, `brew-planner`, `brew-expr`, `brew-functions`, `brew-exec`, `brew-formats`, `parquet`, `csv`, or Layer 4 crates.
+3. **Isolation.** Check the normal dependency trees of `brew-ledger` and `brew-filesystem` against rule 3 and verify that the base Runtime build excludes remote clients.
 4. **Client isolation from server and engine:** `cargo check -p brewtap` compiles cleanly, and `cargo tree -p brewtap --edges normal` excludes `brew-engine`, `brew-server`, `brew-pgwire`, and `brew-runtime`.
 5. **Protocol feature isolation:** `cargo tree -p brew-server --edges normal,features` confirms `brew-tap` does not enable `client`; `cargo tree -p brewtap --edges normal,features` confirms `brew-tap` enables `client`.
 6. **Layer 0 bidirectional decoupling:** `cargo tree -p brew-vector --edges normal` and `cargo tree -p brew-runtime --edges normal` confirm zero mutual dependency, and no Layer 0 crate or `brew-vortex` pulls in `arrow`, `parquet`, `csv`, or network protocol crates.

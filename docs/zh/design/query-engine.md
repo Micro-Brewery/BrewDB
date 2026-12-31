@@ -2,9 +2,9 @@
 
 中文 · [English](../../en/design/query-engine.md)
 
-> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](ledger-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-ledger`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
-本文是 BrewDB 单机重写项目的第六份子系统详细设计文档，承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)第 2、3、4、5、6、9 节，并与[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)、[Runtime 与 Pipeline](runtime.md)、[向量引擎与函数体系](vector-engine.md)、[MetaStore 与事务](metastore-txn.md)及[Cellar 存储引擎](cellar.md)保持严格契约一致，将 `brew-parser`、`brew-planner`、`brew-exec` 与 `brew-formats` 四个 Layer 3 Crate 落实为可直接指导编码的工程详细设计。
+本文是 BrewDB 单机重写项目的第六份子系统详细设计文档，承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)第 2、3、4、5、6、9 节，并与[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)、[Runtime 与 Pipeline](runtime.md)、[向量引擎与函数体系](vector-engine.md)、[Ledger 与事务](ledger-txn.md)及[Cellar 存储引擎](cellar.md)保持严格契约一致，将 `brew-parser`、`brew-planner`、`brew-exec` 与 `brew-formats` 四个 Layer 3 Crate 落实为可直接指导编码的工程详细设计。
 
 ## 1. 模块边界、Crate 协作与端到端执行总览
 
@@ -75,7 +75,7 @@ brew-cellar                    brew-formats                      brew-runtime
 
 Binder 在当前事务已固定的读视图内消费 AST，一次性完成全部符号解析并直接产出强类型逻辑计划 IR：
 
-1. **三级名称解析与搜索路径**：严格调用 `brew-catalog` 的 `NameResolver`，遵循 [metastore-txn.md](metastore-txn.md) 第 9 节与 L1 规则——一段名按 `temp` → `search_path` → 当前库默认 Schema → `system` 视图查找；二段名 `x.t` 若 `x` 同时匹配库名与 Schema 名则立即报 `ErrorKind::Binding` 歧义错误要求三段名；记录 `ResolutionFingerprint` 供预备语句校验路径遮蔽与临时表变化。
+1. **三级名称解析与搜索路径**：严格调用 `brew-catalog` 的 `NameResolver`，遵循 [ledger-txn.md](ledger-txn.md) 第 9 节与 L1 规则——一段名按 `temp` → `search_path` → 当前库默认 Schema → `system` 视图查找；二段名 `x.t` 若 `x` 同时匹配库名与 Schema 名则立即报 `ErrorKind::Binding` 歧义错误要求三段名；记录 `ResolutionFingerprint` 供预备语句校验路径遮蔽与临时表变化。
 2. **基于 `RelationId` 与 `ColumnId` 的强绑定**：
    - 表扫描、派生表、CTE 与子查询的每一次出现均分配语句内唯一的 `RelationId(u32)`；
    - 物理表列直接绑定至 Cellar 不可变带版本 `TableDefinition` 中的稳定 **`ColumnId(u32)`**（`brew-expr::ColumnRef::Bound { relation, column }`），改名与调序不改变列身份，自连接两侧（如 `employees e JOIN employees m`）因 `RelationId` 不同而天然无歧义；
@@ -267,7 +267,7 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
 
 ### 4.3 Cellar 统一快照扫描与主键/辅助索引直连
 
-`PhysicalTableScan` 与 `PhysicalPkLookupScan` 直接构建在 `brew-cellar::TableStorage` 之上，严格落实 [metastore-txn.md](metastore-txn.md) 与 [cellar.md](cellar.md) 的全部一致性与存储契约：
+`PhysicalTableScan` 与 `PhysicalPkLookupScan` 直接构建在 `brew-cellar::TableStorage` 之上，严格落实 [ledger-txn.md](ledger-txn.md) 与 [cellar.md](cellar.md) 的全部一致性与存储契约：
 
 1. **会话一致性视图捕获、`commit` Pin 与读截止时间 `T`**：
    - 读路径按会话一致性策略捕获每张表已确认的 Head 版本 `(TableId, CommitNumber)`：写节点服务本地最新提交/缓冲态，只读副本通过条件 GET（`If-None-Match`，未变 304 零 body）满足视图滞后 `S`（默认 `1 s`）；**严格线性读与所有写语句的读路径强制采用 `S = 0`**；Head 确认严格受 `G = 10 s`（`HEAD_CONFIRM_DEADLINE`）约束，自发出 GET 时刻起算，超时返回 `ErrorKind::Timeout`；
@@ -439,7 +439,7 @@ impl DictIdentity {
 
 ### 6.2 读依赖写 Read/Write Footprint 采集与可串行化冲突重试（I12）
 
-为满足 [metastore-txn.md](metastore-txn.md) 不变量 **I12（每次提交后的表状态等价于按提交序逐个串行执行全部已接受写，且每主键至多 1 条存活行）**，执行引擎在写语句与显式事务的读/写算子中自动采集两类 Footprint，随提交送入 Cellar Head CAS 校验：
+为满足 [ledger-txn.md](ledger-txn.md) 不变量 **I12（每次提交后的表状态等价于按提交序逐个串行执行全部已接受写，且每主键至多 1 条存活行）**，执行引擎在写语句与显式事务的读/写算子中自动采集两类 Footprint，随提交送入 Cellar Head CAS 校验：
 
 1. **Read Footprint 自动采集**：
    - **主键点查与唯一性探查（含未命中键）**：`PhysicalPkLookupScan`、唯一性校验与 `ON CONFLICT` 记录**全部探查过的主键集合（包括在快照中不存在的未命中键）**——防止并发事务插入该原本不存在的键造成幻读或重复插入；
@@ -462,7 +462,7 @@ impl DictIdentity {
 
 ### 6.4 单表事务、跨表 2PC 事务与会话状态机
 
-查询引擎严格遵守 `brew-txn` 与 [metastore-txn.md](metastore-txn.md) 第 7 节的全部事务边界与错误处理规则：
+查询引擎严格遵守 `brew-txn` 与 [ledger-txn.md](ledger-txn.md) 第 7 节的全部事务边界与错误处理规则：
 
 - **单表事务**：自动提交单表 DML 或显式 `BEGIN ... COMMIT` 仅修改单张表时，整笔变更折叠为目标表 Head Log 的**单条原子记录**，经 1 次 Head CAS 完成定序、Footprint 校验与发布，提供读己之写与可串行化（I12）；
 - **跨表多表事务（2PC）**：同一持久化挂载库内涉及多张表修改（含跨表 DML 与 DDL+DML 组合）时，走 `transactions/<id>/{intent,decision}` 五步 2PC 协议（`intent` → 各表 `Prepare` 预留 Footprint 与 Cutoff Cap → `create-if-absent` `decision` → 各表 `Resolve` 拷贝写入表日志 → 先删 `intent` 后删 `decision`），保证**写侧原子提交（全有或全无，不变量 I6）**；

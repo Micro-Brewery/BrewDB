@@ -1,10 +1,10 @@
-# BrewDB Metastore, Cellar Catalog and transaction protocols
+# BrewDB Ledger, Cellar Catalog and transaction protocols
 
-[中文](../../zh/design/metastore-txn.md) · English
+[中文](../../zh/design/ledger-txn.md) · English
 
-> **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-ledger`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
-This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-metastore`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and Protobuf encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
+This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-ledger`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and Protobuf encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
 
 ## 1. Metadata ownership and commit boundaries
 
@@ -15,10 +15,10 @@ In standalone mode, both data files and metadata reside together in the target `
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | `brew-runtime` |
-| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
+| `brew-ledger` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-metastore`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-ledger`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
 
 ### 1.2 One table contract, two metadata authorities
 
@@ -26,25 +26,41 @@ In standalone mode, both data files and metadata reside together in the target `
 
 | Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `BrewCatalog` |
 | --- | --- | --- |
-| Namespaces, table names to UUIDs, schemas, constraints and properties | Cellar registry and table logs | BrewDB Metastore |
-| Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, checkpoint packs and transaction objects | BrewDB Metastore, including history needed for recovery |
-| Data files, external DVs, indexes and blobs | Immutable files at the table location | Same file format and table location, with references held by Metastore |
-| Publication point | Single-table head CAS or the cross-table 2PC decision below | Durable atomic decision in Metastore |
+| Namespaces, table names to UUIDs, schemas, constraints and properties | Cellar registry and table logs | BrewDB Ledger |
+| Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, checkpoint packs and transaction objects | BrewDB Ledger, including history needed for recovery |
+| Data files, external DVs, indexes and blobs | Immutable files at the table location | Same file format and table location, with references held by Ledger |
+| Publication point | Single-table head CAS or the cross-table 2PC decision below | Durable atomic decision in Ledger |
 
 `brew-cellar` defines `CellarCatalog` for namespace and table creation, listing, loading, rename and removal, versioned views, expected-version checks, committing changes and resolving uncertain writes. Clients submit logical changes without ETags or Head paths. Both implementations share Action semantics, deterministic replay, conflict rules and snapshot visibility. Cross-table writes are atomic. Cross-table snapshot isolation is outside the guarantee.
 
 ### 1.3 Managed commits and recovery
 
 1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, attempt ID, Actions and new file references.
-2. `BrewCatalog` in `brew-catalog` maps the changes to Metastore. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
-3. On a lost reply, resolve the original attempt ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Metastore on restart. Fail on unavailability without falling back to an object Head.
+2. `BrewCatalog` in `brew-catalog` maps the changes to Ledger. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
+3. On a lost reply, resolve the original attempt ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Ledger on restart. Fail on unavailability without falling back to an object Head.
 4. Each table has one write authority at a time. Managed writes create no parallel Head Log. Changing modes requires explicit migration, fencing previous writers and checking versions and reachable files. Online migration is outside the initial scope.
 
 Storage engine, transaction mechanism, recovery log layout and service deployment remain open. Test identical operation sequences against both implementations, concurrent version conflicts, lost acknowledgements, restart, rollback, multi-table atomicity and absence of dual writes. Store C1–C9 alone cannot validate managed operation.
 
+#### M1.1 contract under review
+
+The [Ledger contract](../../../crates/brew-ledger/src/lib.rs) provides a versioned transactional key-value store. A `Key` consists of a `Namespace` and nonempty bytes. `System` holds Catalog registrations, mounts and other system objects. `Database(DatabaseId)` isolates metadata by non-nil database ID. Higher layers own typed interfaces, canonical names, domain IDs and key and value encoding. `RecordId` identifies a binding incarnation. Deletion followed by creation requires a fresh identity. `Version` combines it with a nonzero Ledger `Revision`. A successful batch assigns one revision to all changed records. Checked records retain their version. This order is independent of Cellar commit and sequence numbers.
+
+`write` accepts a `WriteBatch` containing an attempt ID and at least one mutation. Its `ops()` accessor returns the unique keys in sorted order with their corresponding `WriteOp` values. Check absence or an exact version, create an absent binding with an unused ID, or replace or delete an exact incarnation and revision. Evaluate every condition against the same state before publishing anything. Bind the canonical batch including payloads to `AttemptId`. Atomically publish either the entire write set with `Committed` or just a terminal `Conflict` with its batch. An identical retry returns the original outcome, even when the preconditions now differ. A changed batch under the same ID is invalid.
+
+`revision()` returns the latest successful revision across namespaces, or none before the first success. `scan` uses `ScanOptions` to select visible entries in one namespace in lexicographic byte order. An empty prefix matches all keys. The page limit must be positive. The first page uses a supplied revision or reads the latest revision atomically with the page. Only a page with more matches returns its last key as `next_after`. Resume with the same namespace, prefix and first page revision. The exclusive `after` must be nonempty and match the prefix. Point reads and scans reject future or unavailable revisions.
+
+Scans are read-only and register no range preconditions. DDL that requires unchanged membership must read a membership version key at the same revision and check it in the commit. Every membership change must conditionally update that key in its atomic batch.
+
+`get` reads a key at the latest state or as of a committed revision. An absent or deleted key yields no record. Reject unavailable history. A missing decision means unresolved. Preserve the same attempt and file references across errors. Persistent backends must restore versions, historical reads, retired identities and batch bindings before serving traffic.
+
+M1.1 exports [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs). Explicit construction with `MemoryLedger::new()` or `Default` creates an independent, empty instance. The Engine does not select it by default. A single mutex serializes operations. Ordered scans seek to a prefix or exclusive continuation key. Acknowledged writes, retries and decisions are valid only within the instance lifetime. Dropping it loses all state. There is no restart recovery. Capacity planning must include all historical values, retired identities, complete batches with payloads and decisions, including conflicts. History and batches keep separate copies of written values. No history is reclaimed before drop. The [contract tests](../../../crates/brew-ledger/tests/contract.rs) use this public implementation.
+
+Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 will select the local persistence backend and define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
+
 ### 1.4 Standalone protocol scope
 
-Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Metastore.
+Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Ledger.
 
 ## 2. Storage primitives, local durability boundary, and Store Contract (C1–C9)
 

@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
-> **目标架构**　Cellar 定义统一的 [Catalog 契约](../design/metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](../design/ledger-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-ledger`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
@@ -23,7 +23,7 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> Catalog registrations (BrewDB Metastore)
+    +--> DatabaseManager <---------> Catalog registrations (BrewDB Ledger)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
@@ -40,13 +40,13 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager 从 BrewDB Metastore 恢复挂载信息，按需打开数据库。每个 Catalog 选择独立或托管实现。单个事务允许跨库读，持久写限定在一个挂载库内。
+DatabaseManager 从 BrewDB Ledger 恢复挂载信息，按需打开数据库。每个 Catalog 选择独立或托管实现。单个事务允许跨库读，持久写限定在一个挂载库内。
 
 **三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器与 Cellar 固定对应表已确认的 `(table, commit)` 视图，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
 
 | 组件 | 职责 |
 | --- | --- |
-| BrewDB Metastore (`brew-metastore`) | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 |
+| BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
@@ -77,7 +77,7 @@ Binder 在事务读视图内按下表解析已有表和视图。查询和 DML �
 
 ### 对象存储原生 Metastore、持久化与恢复边界
 
-在独立模式下，Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[对象存储原生 MetaStore 与事务详细设计](../design/metastore-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
+在独立模式下，Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[Ledger、Cellar Catalog 与事务详细设计](../design/ledger-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
 
 | 存储与数据域 | 内容 | 持久化、损坏与恢复语义 |
 | --- | --- | --- |
@@ -95,7 +95,7 @@ Server 独立推进异步网络 I/O、连接与握手限制、协议分帧和控
   - **PG Wire** 覆盖 Simple/Extended Query、**有序 Pipelining**、预备语句、`CancelRequest` 与经验证的最小兼容目录视图，首版暂缓 `COPY` 协议流。
   - **外部写入与观测接入。** AI Agent 可观测性写入经 BrewTap 客户端或外部采集器适配，首版不在 Server 内置 OTLP 协议端。原生 **REST Catalog** 定位为未来的外部写入方接口，必须遵循与库内相同的原子提交协议，不提供绕过提交协议的文件直写通道。
 - **监听、安全与账号管理。** BrewTap、PG Wire 与只读 Ops HTTP 采用独立监听端口，按配置分别启停。BrewTap 支持直接 TLS 包装，PG Wire 遵循标准 `SSLRequest` 升级 TLS；**非回环地址接入或使用 API Token 时默认要求 TLS**。Ops HTTP 严格只读，仅提供 Liveness/Readiness 探针与和 `system` 同源的指标，所有管理操作统一走数据库 SQL 会话。首版按单一可信团队部署，采用**普通账号与管理员固定两级策略**，同时预留可插拔授权检查钩子（首版不提供逐项 `GRANT`、RBAC 或对象级权限过滤）：普通账号共享业务数据读写并查看/取消自身查询；账号与 Token 管理、跨账号诊断、查看他人敏感 SQL/参数/详细 Profile 及取消他人查询限管理员。
-- **超时与优雅停机。** 请求总时限覆盖准入、执行与数据传输。收到停机信号后，Server 立即拒绝新连接并将 Readiness 置为不可服务，在停机宽限内排空在途请求，超时后取消仍可中止的工作，并等待已进入提交阶段的事务完成判定与持久化后再关闭 MetaStore 与句柄；提交结果未知时不得伪报已回滚。
+- **超时与优雅停机。** 请求总时限覆盖准入、执行与数据传输。收到停机信号后，Server 立即拒绝新连接并将 Readiness 置为不可服务，在停机宽限内排空在途请求，超时后取消仍可中止的工作，并等待已进入提交阶段的事务完成判定与持久化后再关闭 Ledger 与句柄；提交结果未知时不得伪报已回滚。
 
 ## 2. 查询计划与写入路径
 
@@ -129,7 +129,7 @@ Server 独立推进异步网络 I/O、连接与握手限制、协议分帧和控
 
 ### 函数体系
 
-**注册与查找。** 首版只提供内置函数。函数模块提供定义与实现，每个 Engine 在初始化时将其统一注册到系统 Catalog（保留的 `system` 库的目录），运行期间定义固定。所有会话和挂载库共享这些条目，挂载新库时不复制。注册不依赖 MetaStore 或诊断表的持久化，也不另设 `FunctionRegistry` 维护第二份索引。
+**注册与查找。** 首版只提供内置函数。函数模块提供定义与实现，每个 Engine 在初始化时将其统一注册到系统 Catalog（保留的 `system` 库的目录），运行期间定义固定。所有会话和挂载库共享这些条目，挂载新库时不复制。注册不依赖 Ledger 或诊断表的持久化，也不另设 `FunctionRegistry` 维护第二份索引。
 
 **绑定与重载。** Catalog 按名称和调用上下文返回候选签名。函数可补充参数约束，Binder 依据统一的类型规则选择重载并插入必要的隐式转换。若没有匹配项或多个候选同等适用，绑定失败并报告原因，注册顺序不影响结果。函数可根据绑定后的参数推导返回类型或输出 Schema。执行时直接复用绑定结果，无须为每个 Chunk 重新查找函数名。
 
@@ -167,11 +167,11 @@ Session 管理预备语句并支持**分层计划复用**：依次缓存解析�
 
 Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `FileSource` 契约下同等作为文件数据源接入。外部裸文件（包括外部裸 `.vortex`、Parquet、CSV、JSON/NDJSON 与 Arrow IPC）统一通过表函数与 `PhysicalTableScan` 接入 Pipeline，无须构造完整的挂载库或 Catalog。Schema 在绑定阶段由用户显式声明或从文件元数据/样本推断。Parquet 支持列裁剪、基于 Row Group 统计的谓词与 Runtime Filter 裁剪、按 Morsel 并行扫描并直接解码为 `brew-vector`；CSV 与 NDJSON 支持列裁剪及语义安全条件下的按块并行扫描。文件读取是否经过原生共享块缓存取决于**托管归属**而非格式种类：Cellar 托管文件经共享块缓存，外部裸文件一律经由第 5 节的 `FileSystem`、I/O Manager 和 Memory Manager 受统一预算与取消控制，但**绕过原生库的共享块缓存**。Apache Arrow 明确作为内存列式交换边界（非 File Source），必要时在边界转换，不反向约束内部压缩布局。
 
-外部文件导入复用标准 `INSERT ... SELECT` 写入 Pipeline、类型转换、约束检查、Sort Order 与单库原子提交。外部导出（`COPY (...) TO`）通过文件写 Sink 写出外部文件，其外部文件本身不纳入 MetaStore 事务提交或崩溃恢复，失败或取消时尽力清理未完成的外部文件，不承诺与库内变更跨系统原子提交；但若在显式事务中执行已受理的 `COPY TO` 并发生失败或取消，仍按第 3 节规则使该显式事务进入 `Failed` 并整笔回滚，不承诺“不影响所在库内事务”。外部文件不受 BrewDB MVCC 保护；若读取期间被外部原地修改、截断或删除，不保证可重复读，检测到格式损坏或不一致时必须明确报错。
+外部文件导入复用标准 `INSERT ... SELECT` 写入 Pipeline、类型转换、约束检查、Sort Order 与单库原子提交。外部导出（`COPY (...) TO`）通过文件写 Sink 写出外部文件，其外部文件本身不纳入 Ledger 事务提交或崩溃恢复，失败或取消时尽力清理未完成的外部文件，不承诺与库内变更跨系统原子提交；但若在显式事务中执行已受理的 `COPY TO` 并发生失败或取消，仍按第 3 节规则使该显式事务进入 `Failed` 并整笔回滚，不承诺“不影响所在库内事务”。外部文件不受 BrewDB MVCC 保护；若读取期间被外部原地修改、截断或删除，不保证可重复读，检测到格式损坏或不一致时必须明确报错。
 
 ## 3. 事务管理、读视图与原子提交
 
-以下为独立模式的事务实现。托管模式通过 Metastore 实现相同的提交和可见性保证。
+以下为独立模式的事务实现。托管模式通过 Ledger 实现相同的提交和可见性保证。
 - **单表事务**：折叠为目标表 Head Log 的**单条原子记录**，经单次 Head CAS 严格定序并本地校验守卫，提供读己之写与读依赖写可串行化（不变量 I12）。
 - **跨表多表事务（2PC）**：跨表写入经 `transactions/<id>/{intent,decision}` 与各参与表 Head Log 的 `Prepare`/`Resolve` 两阶段提交保证**写侧原子提交（全有或全无，不变量 I6）**。
 - **明确的一致性边界（No Cross-Table Atomic Snapshot Isolation）**：跨表事务**不提供跨表原子快照隔离**——各参与表随各自 Head Log 的 `Resolve` 独立生效，并发读者在多个表完成 `Resolve` 的短暂窗口内可能看到一表已更新而另一表仍为旧版本。本架构绝不承诺单库跨表快照隔离或跨表一致读快照（未来若需跨表一致读，可将“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量作为显式取舍另行演进）。
@@ -220,7 +220,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
    - 跨表依次写 `intent` → 各表 `Prepare` → `create-if-absent` `decision`（60 s 协调者截止时限）→ 各表 `Resolve`（将决策写入表日志，读者永不读 `decision`）→ 先删 `intent` 后删 `decision`。
 3. **确认成功（I2）**：**仅在覆盖该变更的 Head CAS（或跨表 `intent` 尚存时确认的 `Commit` 决策）成功后**才向客户端确认 `COMMIT` 或确认流式源位点。后台异步封批并每 8 批写增量 Checkpoint Pack。
 
-任何失败 CAS（含 `412`）均具歧义，必须经 `attempt_id` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [metastore-txn.md](../design/metastore-txn.md) 第 4.5 节）。
+任何失败 CAS（含 `412`）均具歧义，必须经 `attempt_id` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [ledger-txn.md](../design/ledger-txn.md) 第 4.5 节）。
 
 ### 会话状态与事务收尾
 
@@ -336,7 +336,7 @@ Memory Manager 只能重新分配实际归还的额度。申请不得无限等�
 
 ### 文件系统、对象存储与 I/O 路径
 
-Cellar 文件通过 [brew-filesystem](../design/runtime.md) 访问。Runtime 管理准入、缓存与调度。托管表通过 Metastore 发布文件引用，独立表通过 Head CAS 发布。
+Cellar 文件通过 [brew-filesystem](../design/runtime.md) 访问。Runtime 管理准入、缓存与调度。托管表通过 Ledger 发布文件引用，独立表通过 Head CAS 发布。
 
 **路径只用于定位文件。** 原生库的缓存块、文件句柄和在途请求都须绑定库标识、文件标识和物理版本。同一路径切换到新文件后，旧查询和在途 I/O 仍可访问旧版，新读视图使用新版。外部文件被任意原地修改时，不保证重复读取的结果一致。
 
@@ -366,7 +366,7 @@ I/O 缓冲区与其他受控内存动态共享 Engine 的总预算。I/O Manager
 
 ### I/O 观测
 
-默认按库和用途汇总逻辑请求数与请求字节数、缓存命中数、后端实际传输字节数、排队和执行耗时、MetaStore 同步耗时、错误数与取消数。执行计划分析提供查询级汇总。仅在诊断时按需追踪单次请求。
+默认按库和用途汇总逻辑请求数与请求字节数、缓存命中数、后端实际传输字节数、排队和执行耗时、Ledger 同步耗时、错误数与取消数。执行计划分析提供查询级汇总。仅在诊断时按需追踪单次请求。
 
 ### 执行上下文与查询剖析（Query Profiler）
 
@@ -376,9 +376,9 @@ I/O 缓冲区与其他受控内存动态共享 Engine 的总预算。I/O Manager
 - **`EXPLAIN`、`EXPLAIN ANALYZE` 与事后 Profile 同源。** `EXPLAIN` 静态输出逻辑或物理计划而不执行；`EXPLAIN ANALYZE` 触发单次真实执行并实时返回详细剖析结果，与写入 `system` 表的事后详细 Profile **共用同一套实际执行计划结构与指标定义**。
 - **离线 `perf` 归因支持。** 支持按需记录 Task 与 OS 线程的运行区间（含 Query/Pipeline/Task 标识、线程 ID 与起止时间戳），供外部 `perf` 采样数据离线归因到具体查询与算子，无须在进程内嵌采样器。
 
-### 原生存储与 Metastore 的写出和后台维护
+### 原生存储与 Ledger 的写出和后台维护
 
-Cellar 与 `brew-metastore` 制定各自的维护策略。Runtime 统一调度维护任务，将内存、I/O 与同步耗时计入与前台请求共享的预算与观测体系。维护职责清晰解耦：
+Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维护任务，将内存、I/O 与同步耗时计入与前台请求共享的预算与观测体系。维护职责清晰解耦：
 
 | 操作 | 职责 |
 | --- | --- |
@@ -462,7 +462,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 
 | 系统表内容 | 数据来源与读取方式 |
 | --- | --- |
-| 库与库内对象 | MetaStore 提供库注册信息，各库的 Catalog 提供对象元数据。 |
+| 库与库内对象 | Ledger 提供库注册信息，各库的 Catalog 提供对象元数据。 |
 | 运行中的查询与资源使用 | 从 Engine 和 Runtime 取得实时快照，标明采样时点。 |
 | 配置与指标 | 从管理配置或采集指标的组件读取当前值，包括按库和用途汇总的 I/O 指标。 |
 | 查询历史与详细 Profile | 扫描内部原生表，按事务读视图读取已提交的记录。 |

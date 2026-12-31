@@ -570,8 +570,8 @@ fn four_stage_watermarks_soft_order_cross_query_spill_and_headroom_isolation() {
     );
 
     // Privileged CriticalCommit path succeeds inside the 8% ReservedHeadroom!
-    let meta_pool = mm.pool_tracker(MemoryPool::MetaStore);
-    let mut crit = meta_pool
+    let ledger_pool = mm.pool_tracker(MemoryPool::Ledger);
+    let mut crit = ledger_pool
         .reserve_with_priority(headroom_bytes / 2, AllocationPriority::CriticalCommit)
         .expect("CriticalCommit must be able to use 8% ReservedHeadroom");
     assert_eq!(

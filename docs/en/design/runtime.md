@@ -99,7 +99,7 @@ BrewDB separates the standalone service into three isolated execution domains so
 
 | Priority | Enum Variant | Typical Workloads | Scheduling and Preemption Policy |
 | --- | --- | --- | --- |
-| High | `TaskPriority::Interactive` | Primary-key point lookups, short interactive queries, explicit transaction commit finalization, critical MetaStore metadata reads | Highest dequeue priority; enqueue sets the foreground-pressure signal and wakes idle cores, suppressing background core borrowing |
+| High | `TaskPriority::Interactive` | Primary-key point lookups, short interactive queries, explicit transaction commit finalization, critical Ledger metadata reads | Highest dequeue priority; enqueue sets the foreground-pressure signal and wakes idle cores, suppressing background core borrowing |
 | Medium | `TaskPriority::Analytical` | Large columnar scans, multi-table Hash Joins, high-cardinality grouped aggregations, global Sort/Window, and long reports | Prioritized over `Background`; scales across cores when `Interactive` is empty, bounded by per-Pipeline active parallelism caps |
 | Low | `TaskPriority::Background` | Cellar Data/Index Compaction, TTL expiry cleanup, 3-part GC, Head Log batch sealing & incremental Checkpoint Packs, and System Log Writer | Concurrency capped by `runtime.worker.background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
 
@@ -420,7 +420,7 @@ Suppose worker thread `W` issues an asynchronous I/O in `Source::next_chunk` or 
 
 ```text
 Engine
-├── BufferManager, MetaStore, IoBuffer, Background
+├── BufferManager, Ledger, IoBuffer, Background
 └── Queries
     └── Query(QueryId)
         └── Operator (optional)
@@ -457,7 +457,7 @@ use std::time::Duration;
 use brew_common::{BrewError, QueryId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryPool { Queries, BufferManager, MetaStore, IoBuffer, Background }
+pub enum MemoryPool { Queries, BufferManager, Ledger, IoBuffer, Background }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScope {
@@ -470,7 +470,7 @@ pub enum MemoryScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocationPriority {
     Normal,         // Bounded by the 92% HardLimit
-    CriticalCommit, // Reserved for commits, Flush, MetaStore sync, and recovery (may use 8% ReservedHeadroom)
+    CriticalCommit, // Reserved for commits, Flush, Ledger sync, and recovery (may use 8% ReservedHeadroom)
 }
 
 pub struct ReclaimRequest {
@@ -652,8 +652,8 @@ M0.4a moves the local implementation and physical file identity to `brew-filesys
 
 1. **Open and cache.** Runtime maps purpose to cache policy and per-open access options. The filesystem sees only the latter and checks capabilities before side effects. Handles bind a backend and physical version. After replacement, an old handle must read the original version or report invalidation. It cannot silently read a newer version. Runtime derives cache keys from that identity.
 2. **Configuration and dependencies.** `FileSystemConfig` owns filesystem defaults, `FileOpenOptions` describes one request and `IoManagerConfig` controls scheduling. Remove the filesystem reference to `IoManagerConfig`. Assembly separates settings and verifies existing keys and defaults. The filesystem depends directly on `brew-common`. The core Runtime build excludes the S3 client.
-3. **Backend capabilities.** Local, Memory and S3 share range reads, metadata, listing, deletion and conditional write contracts. Only local handles expose lifetime-bound descriptors to `io_uring` / POSIX. Remote requests also consume I/O admission budgets. Copy plus delete cannot implement atomic rename. Never downgrade a conditional write to an unconditional overwrite. See [C1–C9](metastore-txn.md) for M0.4 acceptance.
-4. **Boundaries.** The local backend encapsulates staging, file sync, hard links or replacement, directory sync and version reuse prevention. Standalone Cellar handles logical Head CAS retries and uncertain outcomes. Managed commits go through Metastore. Local cache and Spill never participate in durable object-store commits.
+3. **Backend capabilities.** Local, Memory and S3 share range reads, metadata, listing, deletion and conditional write contracts. Only local handles expose lifetime-bound descriptors to `io_uring` / POSIX. Remote requests also consume I/O admission budgets. Copy plus delete cannot implement atomic rename. Never downgrade a conditional write to an unconditional overwrite. See [C1–C9](ledger-txn.md) for M0.4 acceptance.
+4. **Boundaries.** The local backend encapsulates staging, file sync, hard links or replacement, directory sync and version reuse prevention. Standalone Cellar handles logical Head CAS retries and uncertain outcomes. Managed commits go through Ledger. Local cache and Spill never participate in durable object-store commits.
 
 **One filesystem contract.** `FileSystemRegistry` resolves an explicit storage scope and URI by longest complete mount prefix. Scope includes endpoint and credential identity. Duplicate mounts fail and resolution never falls back to another scope. `LocalFileSystem` provides path-based descriptors or a rooted conditional mount created with `at`. The rooted mode rejects raw descriptor access to prevent bypassing publication. `MemoryFileSystem` and `S3FileSystem` use the same asynchronous key methods. Test `FsCapabilities` before use. Descriptor writes and sync remain on the local handle path. Atomic rename is restricted to native same-filesystem operations.
 
@@ -667,7 +667,7 @@ M0.4a moves the local implementation and physical file identity to `brew-filesys
 | --- | --- | --- | --- |
 | Cellar rereadable block reads (`.vortex` blocks, primary-key LSM-SST blocks, Deletion Vector/blob blocks) | `BufferManager` → pin & return on hit; load via `IoManager` → `brew-filesystem` | **Yes** | Shared cache budget + `IoManager` dual admission + per-`QueryId` Pin cap |
 | Cellar final-key data file writes and `fsync`/`fdatasync` | Direct via `IoManager` → `brew-filesystem` | **No (bypass)** | `IoBuffer` / write-buffer budget + reserved commit I/O slots |
-| Standalone Cellar metadata writes and sync | `IoManager` → `brew-filesystem` | **No (bypass)** | `MetaStore` budget + reserved commit I/O slots |
+| Standalone Cellar metadata writes and sync | `IoManager` → `brew-filesystem` | **No (bypass)** | `Ledger` budget + reserved commit I/O slots |
 | Heavy operator Spill temp file reads/writes | Direct via `IoManager` → `FileSystem` | **No (bypass)** | query tracker / `IoBuffer` budget + cancellation cleanup |
 | External raw file scans (external raw `.vortex`, Parquet, CSV) and `COPY TO` exports | Direct via `IoManager` → `FileSystem` | **No (bypass)** | query tracker / `IoBuffer` budget + read-ahead shrink & backpressure |
 
@@ -735,7 +735,7 @@ Three deterministic mechanisms handle alignment and edge cases cleanly:
    - If pressure persists, `IoManager` throttles normal scan `IoPermit` grants and returns `WaitToken(WaitCause::SlowIo)` to suspend upstream `PipelineTask`s, applying clean end-to-end backpressure.
 3. **Reserved commit and recovery I/O lane:**
    - Total I/O concurrency slots split into a general pool (default 85%) and a **reserved commit/recovery lane** (default `runtime.io.reserved_commit_ratio = 15%`, minimum 2 slots);
-   - Transaction commit durable syncs (`fsync`/`fdatasync`), required Cellar Flushes, MetaStore syncs, and urgent memory-reclamation Spills draw from the reserved lane alongside `MemoryManager`'s 8% `ReservedHeadroom`, ensuring heavy scans or Spill storms never starve foreground commits.
+   - Transaction commit durable syncs (`fsync`/`fdatasync`), required Cellar Flushes, Ledger syncs, and urgent memory-reclamation Spills draw from the reserved lane alongside `MemoryManager`'s 8% `ReservedHeadroom`, ensuring heavy scans or Spill storms never starve foreground commits.
 
 ## 7. Default Configurable Parameters and Observability Metrics Inventory
 
@@ -812,9 +812,9 @@ The inventory below describes later consumers and additional measurements. Datab
 
 | Metric Group | Core Metrics | Dimension Labels | Collection Mode |
 | --- | --- | --- | --- |
-| Logical & Physical I/O | `io_logical_requests_total`, `io_logical_bytes_total`, `io_backend_bytes_total`, derived **read amplification** (`backend_read_bytes / logical_read_bytes`) | `db_id`, `purpose` (`block_read`/`private_write`/`spill`/`metastore`/`external`) | Default on (aggregated) |
+| Logical & Physical I/O | `io_logical_requests_total`, `io_logical_bytes_total`, `io_backend_bytes_total`, derived **read amplification** (`backend_read_bytes / logical_read_bytes`) | `db_id`, `purpose` (`block_read`/`private_write`/`spill`/`ledger`/`external`) | Default on (aggregated) |
 | Cache Efficiency | `buffer_hits_total`, `buffer_misses_total`, cache hit ratio, `buffer_s3fifo_promotions_total`, `buffer_s3fifo_evictions_total`, `buffer_pinned_bytes` | `db_id`, `shard` (optional drill-down) | Default on (aggregated) |
-| I/O Latency & Control | `io_queue_latency_us`, `io_exec_latency_us`, `metastore_sync_latency_us`, `io_readahead_shrink_total`, `io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | Default on (histograms/counters) |
+| I/O Latency & Control | `io_queue_latency_us`, `io_exec_latency_us`, `ledger_sync_latency_us`, `io_readahead_shrink_total`, `io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | Default on (histograms/counters) |
 | Memory & Spill Reclamation | `memory_used_bytes`, `memory_reserved_bytes`, `memory_headroom_used_bytes`, `memory_spill_triggers_total`, `memory_spilled_bytes_total`, `memory_reclaimed_bytes_total` | `domain`, `query_id` (live snapshot) | Default on (aggregated) |
 | Scheduling, Cancels & Errors | `worker_active_leases`, `worker_bg_yield_total`, `task_wait_duration_us` (by `WaitCause`), `task_cancellations_total` (by `CancelReason`), `runtime_errors_total` (by `ErrorKind`) | `priority`, `cause`/`kind` | Default on (aggregated) |
 | Per-I/O Tracing & Profiling | Single-request I/O timeline (submit/queue/complete timestamps, logical vs. aligned bounds, backend), per-operator detailed Profile, Task ↔ OS thread intervals (for offline `perf` attribution) | `query_id`, `pipeline_id`, `task_id`, `os_tid` | Deferred until a per-request trace consumer exists |

@@ -2,7 +2,7 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](../design/metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](../design/ledger-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-ledger`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
@@ -23,7 +23,7 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> Catalog registrations (BrewDB Metastore)
+    +--> DatabaseManager <---------> Catalog registrations (BrewDB Ledger)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
@@ -40,13 +40,13 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager restores mounts from BrewDB Metastore and opens databases on demand. Each catalog selects standalone or managed operation. A transaction may read across databases and write persistently to one attached database.
+DatabaseManager restores mounts from BrewDB Ledger and opens databases on demand. Each catalog selects standalone or managed operation. A transaction may read across databases and write persistently to one attached database.
 
 **Three-part names use `database.schema.table`.** For `sales.public.orders`, DatabaseManager opens or reuses `sales`, Cellar pins each table's confirmed `(table, commit)` view, and the SQL Catalog resolves `public.orders` in that view. Operators exchange batches directly with table storage.
 
 | Component | Responsibilities |
 | --- | --- |
-| BrewDB Metastore (`brew-metastore`) | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. |
+| BrewDB Ledger (`brew-ledger`) | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Defines the generic per-database transaction protocol (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
@@ -77,7 +77,7 @@ For example, with `sales.reporting,archive.raw` as the path and only `archive.ra
 
 ### Object-native metastore, durability, and recovery boundaries
 
-In standalone mode, Cellar's metastore relies solely on two conditional-write primitives from the target store (S3/GCS/Azure, local directory `file://`, or `mem://`)—`Create-if-absent` (`put_immutable`) and `CAS` (`If-Match` on ETag)—running `probe_conditional_writes` at open to enforce Store Contract (C1–C9) **with zero external metadata database or coordination service**; see [Object-Native MetaStore and Transaction Detailed Design](../design/metastore-txn.md) for the complete protocol and invariants (I1–I16). Data files, Deletion Vectors, primary-key LSM-SSTs, and metadata reside together in the target `location`; when targeting object storage, local disk is strictly a discardable cache, and no commit ever spans local disk and remote storage. All Head Log, Checkpoint Pack, and background sync memory/I/O counts against Runtime budgets and metrics.
+In standalone mode, Cellar's metastore relies solely on two conditional-write primitives from the target store (S3/GCS/Azure, local directory `file://`, or `mem://`)—`Create-if-absent` (`put_immutable`) and `CAS` (`If-Match` on ETag)—running `probe_conditional_writes` at open to enforce Store Contract (C1–C9) **with zero external metadata database or coordination service**; see [Ledger, Cellar Catalog and transactions](../design/ledger-txn.md) for the complete protocol and invariants (I1–I16). Data files, Deletion Vectors, primary-key LSM-SSTs, and metadata reside together in the target `location`; when targeting object storage, local disk is strictly a discardable cache, and no commit ever spans local disk and remote storage. All Head Log, Checkpoint Pack, and background sync memory/I/O counts against Runtime budgets and metrics.
 
 | Storage / data domain | Contents | Durability, corruption, and recovery semantics |
 | --- | --- | --- |
@@ -95,7 +95,7 @@ The Server drives asynchronous network I/O, connection and handshake limits, pro
   - **PG Wire** covers Simple and Extended Query, **ordered pipelining**, prepared statements, `CancelRequest`, and minimal validated compatibility catalog views, deferring `COPY` streams.
   - **External writes and observability ingestion.** AI agent observability ingestion uses BrewTap clients or external collectors rather than a built-in OTLP endpoint in the first release. The native **REST Catalog** is a future external writer interface that must follow the exact same atomic commit protocol, with no direct file writes bypassing commit publication.
 - **Listeners, security, and user management.** BrewTap, PG Wire, and read-only Ops HTTP use separate listeners enabled independently by configuration. BrewTap supports direct TLS wrapping, while PG Wire uses standard `SSLRequest` TLS upgrade; **non-loopback access and API Token authentication require TLS by default**. Ops HTTP is strictly read-only, exposing only liveness/readiness probes and metrics sourced from the same Engine/Runtime data as `system`; all management operations go through authenticated SQL sessions. The first phase targets a single trusted team with a **fixed two-tier policy (ordinary users vs. administrators)** and a pluggable authorization check reserved (no per-privilege `GRANT`, RBAC, or object-level ACLs in Phase 1): ordinary users share read/write access to business tables and see/cancel only their own queries, whereas user/token administration, cross-account diagnostics, viewing other users’ sensitive SQL/parameters/detailed Profiles, and cancelling other users’ queries are restricted to administrators.
-- **Timeouts and graceful shutdown.** A request deadline covers admission, execution, and data transfer. On shutdown signal, the Server stops accepting new connections, marks readiness unavailable, drains in-flight requests within a grace period, cancels remaining abortable work after timeout, and waits for commits already in progress to resolve and persist before closing MetaStore and handles. Unknown commit outcomes must never be reported as rolled back.
+- **Timeouts and graceful shutdown.** A request deadline covers admission, execution, and data transfer. On shutdown signal, the Server stops accepting new connections, marks readiness unavailable, drains in-flight requests within a grace period, cancels remaining abortable work after timeout, and waits for commits already in progress to resolve and persist before closing Ledger and handles. Unknown commit outcomes must never be reported as rolled back.
 
 ## 2. Query planning and writes
 
@@ -129,7 +129,7 @@ Dynamic filters must be conservative over-approximations (never producing false 
 
 ### Functions
 
-**Registration and lookup.** The first release supports only built-in functions. The function module supplies their definitions and implementations. Each Engine registers them in the system Catalog (the Catalog of the reserved `system` database) at startup. Definitions remain fixed for the lifetime of the Engine. All sessions and attached databases share these entries. Attaching a database creates no copies. Registration is independent of MetaStore and diagnostic table persistence. No separate `FunctionRegistry` maintains a second index.
+**Registration and lookup.** The first release supports only built-in functions. The function module supplies their definitions and implementations. Each Engine registers them in the system Catalog (the Catalog of the reserved `system` database) at startup. Definitions remain fixed for the lifetime of the Engine. All sessions and attached databases share these entries. Attaching a database creates no copies. Registration is independent of Ledger and diagnostic table persistence. No separate `FunctionRegistry` maintains a second index.
 
 **Binding and overload resolution.** The Catalog returns candidate signatures by name and call context. Functions may supply additional argument constraints. The Binder applies the common type rules to select an overload and insert any necessary implicit casts. If no candidate matches or several are equally good, binding fails with a diagnostic. Registration order cannot break a tie. Functions may derive their return type or output schema from the bound arguments. Execution reuses the binding without looking up the name for each Chunk.
 
@@ -167,11 +167,11 @@ Clients can submit SQL directly or use a structured batch API for appends and up
 
 Vortex, Parquet, CSV, JSON/NDJSON, and Arrow IPC integrate as peer file sources under a unified `FileFormat` / `FileSource` contract. External raw files (including external raw `.vortex`, Parquet, CSV, JSON/NDJSON, and Arrow IPC) enter the Pipeline through Table Functions and `PhysicalTableScan`, without requiring a full AttachedDatabase or Catalog. The output schema is fixed at binding time from explicit declarations or file metadata and samples. Parquet supports column pruning, Row Group statistics pruning (including Runtime Filter pushdown), Morsel-parallel scanning, and direct decoding to `brew-vector`. CSV and NDJSON support column pruning and parallel chunk splitting where quoting and newline semantics permit. Whether file reads use the shared block cache depends on **management ownership**, not format: Cellar-managed files use the shared block cache, whereas all external raw files go through `FileSystem`, the I/O Manager, and the Memory Manager in section 5 under shared budgets and cancellation while **bypassing the native shared block cache**. Apache Arrow is strictly an in-memory columnar exchange boundary (not a File Source), converting at boundaries without constraining internal compressed layouts.
 
-External imports reuse normal `INSERT ... SELECT` write Pipelines, type conversions, constraint checks, Sort Order enforcement, and single-database atomic commit. External exports (`COPY (...) TO`) write external files through a file write Sink outside MetaStore transactions and crash recovery; on failure or cancellation they clean up incomplete external output on a best-effort basis without promising cross-system atomic commits with database writes. However, if an accepted `COPY TO` statement fails or is cancelled inside an explicit transaction, the session still enters `Failed` and rolls back the entire explicit transaction per section 3—never promising that the enclosing database transaction is unaffected. External files are outside BrewDB MVCC: concurrent external modification, truncation, or deletion during a scan offers no repeatable-read guarantee, and corrupted or inconsistent data must fail explicitly.
+External imports reuse normal `INSERT ... SELECT` write Pipelines, type conversions, constraint checks, Sort Order enforcement, and single-database atomic commit. External exports (`COPY (...) TO`) write external files through a file write Sink outside Ledger transactions and crash recovery; on failure or cancellation they clean up incomplete external output on a best-effort basis without promising cross-system atomic commits with database writes. However, if an accepted `COPY TO` statement fails or is cancelled inside an explicit transaction, the session still enters `Failed` and rolls back the entire explicit transaction per section 3—never promising that the enclosing database transaction is unaffected. External files are outside BrewDB MVCC: concurrent external modification, truncation, or deletion during a scan offers no repeatable-read guarantee, and corrupted or inconsistent data must fail explicitly.
 
 ## 3. Transaction management, read views, and atomic commit
 
-The following transaction implementation applies to standalone mode. Managed mode provides the same commit and visibility guarantees through Metastore.
+The following transaction implementation applies to standalone mode. Managed mode provides the same commit and visibility guarantees through Ledger.
 - **Single-table transactions:** Fold into **one atomic record** on the target table's Head Log, strictly ordered by a single Head CAS with local guard validation, providing Read-Your-Writes and serializable read-dependent writes (Invariant I12).
 - **Cross-table multi-table transactions (2PC):** Coordinate across tables via `transactions/<id>/{intent,decision}` and per-table Head Log `Prepare`/`Resolve` records to guarantee **write-side atomic commits (all-or-nothing, Invariant I6)**.
 - **Explicit consistency boundary (No Cross-Table Atomic Snapshot Isolation):** Cross-table transactions **do NOT provide cross-table atomic snapshot isolation**—visibility takes effect independently as each participating table commits its `Resolve` record, so concurrent readers during the brief resolution window may observe one table updated while another still reflects its prior state. No document or API promises single-database cross-table snapshot isolation or atomic cross-table read snapshots (co-locating tables onto one shared Head Log or introducing a global `(table, commit)` frontier vector remains an explicit future trade-off).
@@ -220,7 +220,7 @@ Standalone Cellar writes, SQL DML, and structured batch writes share the same gu
    - Cross-table runs `intent` → per-table `Prepare` → `create-if-absent` `decision` (60 s coordinator deadline) → per-table `Resolve` (copying decision into the table log so readers never read `decision`) → delete `intent` then `decision`.
 3. **Acknowledge commit (I2):** Acknowledge SQL `COMMIT` or streaming source positions **only after the covering Head CAS succeeds (or `Commit` decision is confirmed while `intent` exists)**. Background workers seal final batches and stage incremental Checkpoint Packs every 8 batches.
 
-Every failed CAS (including `412`) is ambiguous and must resolve from the Head via `attempt_id` + `PreparedAttempt` (`accepted`/`rejected`/`unresolved`), never sending a new attempt before confirmed `rejected`; unknown outcomes converge in the background via a new-generation lease takeover while blocking catalog reads on the writing node for up to `READ_BACK_WAIT = 1 min` (see [metastore-txn.md](../design/metastore-txn.md) Section 4.5).
+Every failed CAS (including `412`) is ambiguous and must resolve from the Head via `attempt_id` + `PreparedAttempt` (`accepted`/`rejected`/`unresolved`), never sending a new attempt before confirmed `rejected`; unknown outcomes converge in the background via a new-generation lease takeover while blocking catalog reads on the writing node for up to `READ_BACK_WAIT = 1 min` (see [ledger-txn.md](../design/ledger-txn.md) Section 4.5).
 
 ### Session states and transaction completion
 
@@ -336,7 +336,7 @@ First-release Spill coverage for core stateful operators is:
 
 ### File systems, object storage, and I/O paths
 
-Cellar accesses files through [brew-filesystem](../design/runtime.md). Runtime manages admission, caching and scheduling. Managed tables publish references through Metastore and standalone tables through Head CAS.
+Cellar accesses files through [brew-filesystem](../design/runtime.md). Runtime manages admission, caching and scheduling. Managed tables publish references through Ledger and standalone tables through Head CAS.
 
 **A path only locates a file.** Cached blocks, file handles, and in-flight requests in a native database must bind to the database identity, file identity, and physical version. When a new file replaces an old one at the same path, existing queries and in-flight I/O retain access to the old version. New read views use the new version. Repeatable reads are not guaranteed for external files modified arbitrarily in place.
 
@@ -366,7 +366,7 @@ On failure or effective cancellation, return unused reservations and request can
 
 ### I/O observability
 
-By default, aggregate logical request counts and requested bytes, cache hits, bytes actually transferred by the backend, queue and execution times, MetaStore sync latency, errors, and cancellations by database and purpose. Execution plan analysis provides per-query summaries. Trace individual requests only on demand for diagnostics.
+By default, aggregate logical request counts and requested bytes, cache hits, bytes actually transferred by the backend, queue and execution times, Ledger sync latency, errors, and cancellations by database and purpose. Execution plan analysis provides per-query summaries. Trace individual requests only on demand for diagnostics.
 
 ### Query context and execution profiling (Query Profiler)
 
@@ -376,9 +376,9 @@ Each query or write execution owns an isolated **Query Context** holding a **Que
 - **Shared model across `EXPLAIN`, `EXPLAIN ANALYZE`, and post-hoc Profiles.** `EXPLAIN` renders the static logical or physical plan without executing; `EXPLAIN ANALYZE` runs a single execution with detailed profiling enabled and **shares the exact same actual execution plan representation and metric definitions** as post-hoc detailed Profiles persisted in `system`.
 - **Offline `perf` attribution.** Optionally records on-demand Task-to-OS-thread execution intervals (Query/Pipeline/Task identity, OS thread ID, and start/end timestamps) so external Linux `perf` samples can be attributed offline to specific queries and operators without embedding a profiler in process.
 
-### Native storage and metastore writes and background maintenance
+### Native storage and ledger writes and background maintenance
 
-Cellar and `brew-metastore` define their own maintenance policies. The Runtime schedules maintenance tasks and charges their memory, I/O, and sync latency to budgets and metrics shared with foreground requests. Maintenance responsibilities stay cleanly decoupled:
+Cellar and `brew-ledger` define their own maintenance policies. The Runtime schedules maintenance tasks and charges their memory, I/O, and sync latency to budgets and metrics shared with foreground requests. Maintenance responsibilities stay cleanly decoupled:
 
 | Operation | Responsibility |
 | --- | --- |
@@ -462,7 +462,7 @@ Each Engine manages one reserved `system` database through DatabaseManager. The 
 
 | System table contents | Source and read path |
 | --- | --- |
-| Databases and their objects | MetaStore supplies database registrations. Each database’s Catalog supplies object metadata. |
+| Databases and their objects | Ledger supplies database registrations. Each database’s Catalog supplies object metadata. |
 | Running queries and resource use | The Engine and Runtime supply live snapshots with sampling timestamps. |
 | Configuration and metrics | Read current values from the components that manage settings or collect metrics, including I/O metrics by database and purpose. |
 | Query history and detailed Profiles | Scan internal native tables for committed records visible to the transaction’s read view. |
