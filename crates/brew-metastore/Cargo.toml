@@ -13,6 +13,3 @@ workspace = true
 [dependencies]
 brew-common.workspace = true
 brew-runtime.workspace = true
-
-[target.'cfg(unix)'.dev-dependencies]
-libc.workspace = true

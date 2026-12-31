@@ -175,7 +175,6 @@ version = "0.1.0"
 dependencies = [
  "brew-common",
  "brew-runtime",
- "libc",
 ]
 
 [[package]]

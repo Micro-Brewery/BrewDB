@@ -162,7 +162,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ### 4.1 Three-Tier Interface Freeze Policy
 
-1. **Design baseline.** Follow the [workspace](design/workspace.md) target graph and [catalog contract](design/metastore-txn.md). M1.1 reviews the persistence mechanism for managed commits.
+1. **Design baseline.** Follow the [workspace](design/workspace.md) target graph and [catalog contract](design/metastore-txn.md). M1.2 reviews the persistence mechanism for managed commits.
 2. **Layer 0/1 Shared Cross-Track Code Interfaces (Frozen in M0):** Every foundational type, data-plane structure, and base trait shared directly across parallel tracks is frozen as real compilable Rust code in M0 with zero temporary placeholders:
    - **`M0.1` (`brew-common` & LCA boundary alignment):** Freezes pure-`std` zero-external-dep 10 cross-layer typed IDs, `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`), relocated LCA contracts in target crates, and all 8 CI dependency guardrails;
    - **`M0.2` (`brew-vector` data plane):** Freezes `VECTOR_SIZE = 8192`, 3-state `Buffer<T>` & `BufferPin` borrowing, `Validity`/`Live<'l>`, `Selection`, 16B `StringView`, all 11 `#[non_exhaustive] Form`s, physical `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `DictIdentity`, and minimal constructors—letting `brew-pipeline` and `brew-vortex` compile directly against real types from Day 1;
@@ -267,16 +267,17 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ### M1 · BrewDB Metastore and transactions (4 slices)
 
-#### `M1.1` · Metadata contract and persistence selection
+#### `M1.1` · Metadata contract
 
 - **Prerequisites:** `M0.4`. Separate system objects and managed records in `brew-metastore`. Specify stable identity, expected versions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
-- **Acceptance:** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations. An in-memory implementation alone cannot pass M1.2 durability tests.
+- **Acceptance.** Use an in-memory reference model to verify conditional batch atomicity, payloads and historical reads, retired identities, conflicts, idempotent retries and concurrent writers.
 
-- **Review status.** The [M1.1 contract](design/metastore-txn.md#13-managed-commits-and-recovery) and [WAL versus transaction-file trials](../perf/6-metastore.md) are ready for review. The proposed WAL requires approval before production implementation. Run `cargo test -p brew-metastore --test persistence` on Unix.
+- Run `cargo test -p brew-metastore --test contract` to verify the [M1.1 contract](design/metastore-txn.md#13-managed-commits-and-recovery).
 
-#### `M1.2` · Durable system metadata
+#### `M1.2` · Local backend selection and durable system metadata
 
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
+- **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
 
 #### `M1.3` · Conditional transactions, idempotence and decision lookup

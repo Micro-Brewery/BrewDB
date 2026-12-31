@@ -50,7 +50,7 @@ A `CommitRequest` sorts unique keys and contains at least one mutation. Check ab
 
 Read a key at the latest state or as of a committed revision. An absent or deleted key yields no record. Reject unavailable history. A missing decision means unresolved. Preserve the same attempt and file references across errors. Recovery must restore versions, historical reads, retired identities and request bindings before serving traffic.
 
-The [paired persistence trials](../../perf/6-metastore.md) favor an append-only WAL for M1.2. Both candidates live exclusively in integration tests. Approval is pending. M1.2 must define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
+The M1.1 [in-memory reference model](../../../crates/brew-metastore/tests/contract.rs) tests transaction semantics within a single process lifetime. M1.2 will select the local persistence backend and define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
 
 ### 1.4 Standalone protocol scope
 

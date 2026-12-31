@@ -162,7 +162,7 @@ flowchart LR
 
 ### 4.1 三层接口冻结策略
 
-1. **设计基线。** 以 [Workspace](design/workspace.md) 的目标依赖图和 [Catalog 契约](design/metastore-txn.md) 为准。托管提交的持久化机制由 M1.1 的设计评审决定。
+1. **设计基线。** 以 [Workspace](design/workspace.md) 的目标依赖图和 [Catalog 契约](design/metastore-txn.md) 为准。托管提交的持久化机制由 M1.2 的设计评审决定。
 2. **Layer 0/1 跨并行流共享代码接口（M0 冻结）**：凡被多条并行工作流直接引用的公共类型、数据面与底层 Trait，均在 M0 一次性冻结为真实可编译 Rust 代码，零临时占位：
    - **`M0.1`（`brew-common` 及 LCA 边界归位）**：冻结纯 `std` 零外部依赖的 10 种跨层稳定 ID、`LogicalType`、纯逻辑 `Schema`/`Field`、`BrewError`/`ErrorKind`（统一 `Fenced`）、模块化点分配置框架（`config_namespace!` / `ConfigOptions` / 6 级优先级 / 原子校验 / 4 层快照 / `TableConfigOverrides`）、各目标 Crate 的 LCA 迁入契约与 8 条 CI 依赖护栏；
    - **`M0.2`（`brew-vector` 数据面）**：冻结 `VECTOR_SIZE = 8192`、三态 `Buffer<T>` 与 `BufferPin` 借用、`Validity`/`Live<'l>`、`Selection`、16B `StringView`、11 种 `#[non_exhaustive] Form`、物理 `Data`、无 Schema 热路径 `Chunk`（含 `validate_against(&brew_common::Schema)`）、`DictIdentity` 与最小构造，使 `brew-pipeline` 与 `brew-vortex` 自首日起直接面向真实类型编译；
@@ -267,16 +267,17 @@ flowchart LR
 
 ### M1 · BrewDB Metastore 与事务（4 个 Slice）
 
-#### `M1.1` · 元数据契约与持久化选型
+#### `M1.1` · 元数据契约
 
 - **前置依赖**：`M0.4`。在 `brew-metastore` 区分系统对象和托管记录。定义稳定身份、版本比较、原子写集、尝试 ID、决议查询、持久确认边界及恢复范围。Cellar Action 的解释留给上层。
-- **验收**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审通过后记录选型与限制。只支持内存的实现不能进入 M1.2 的耐久验收。
+- **验收**：通过内存参考模型验证条件写集的原子性、载荷与历史版本、身份退役、冲突、幂等重试和并发写入。
 
-- **评审状态**：[M1.1 契约](design/metastore-txn.md#13-托管提交与恢复)及 [WAL 与逐事务文件对照实验](../perf/6-metastore.md)已提交评审。建议采用 WAL，评审通过后再实现生产后端。Unix 验证命令为 `cargo test -p brew-metastore --test persistence`。
+- [M1.1 契约](design/metastore-txn.md#13-托管提交与恢复)的验证命令为 `cargo test -p brew-metastore --test contract`。
 
-#### `M1.2` · 系统元数据持久化
+#### `M1.2` · 本地后端选型与系统元数据持久化
 
 - **前置依赖**：`M1.1`。在选定的真实后端实现 Catalog 注册、数据库挂载和版本化读写，定义初始化、打开与格式校验。账号和系统设置在各自功能接入时复用相同机制。
+- **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
 - **验收**：重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除再创建获得新 ID。损坏或版本不支持时拒绝打开，禁止静默初始化空库。
 
 #### `M1.3` · 条件事务、幂等提交与决议查询
