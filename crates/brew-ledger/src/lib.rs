@@ -8,11 +8,6 @@ pub use memory::MemoryLedger;
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
 use std::{num::NonZeroU64, pin::Pin};
 
-brew_common::define_uuid_v7_id!(
-    /// Stable identity of one record incarnation, independent of its value.
-    RecordId, ordered = true
-);
-
 /// Storage scope, independent of the types of metadata stored in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Namespace {
@@ -49,31 +44,15 @@ impl Key {
 
 /// Ledger publication order, unrelated to table commit and row sequences.
 /// Successful writes strictly increase this value. Gaps are allowed.
-/// A read in a retained gap sees the last state at or before the bound.
+/// A persistent ledger must not reuse revisions across restarts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Revision(pub NonZeroU64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Version {
-    pub id: RecordId,
-    pub revision: Revision,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub id: RecordId,
     /// None only for a transaction's unpublished create or replacement.
     pub revision: Option<Revision>,
     pub value: Vec<u8>,
-}
-
-impl Record {
-    pub fn version(&self) -> Option<Version> {
-        self.revision.map(|revision| Version {
-            id: self.id,
-            revision,
-        })
-    }
 }
 
 /// Read one page in a single namespace, in lexicographic byte order.
@@ -115,24 +94,20 @@ pub struct ScanResult {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
     /// Assert absence or an exact version without changing the referenced key.
-    Check(Option<Version>),
-    Create {
-        id: RecordId,
+    Check(Option<Revision>),
+    /// None requires absence. Some requires the exact current revision.
+    Put {
+        expected: Option<Revision>,
         value: Vec<u8>,
     },
-    Replace {
-        expected: Version,
-        value: Vec<u8>,
-    },
-    Delete(Version),
+    Delete(Revision),
 }
 
 impl WriteOp {
-    fn expected(&self) -> Option<Version> {
+    fn expected(&self) -> Option<Revision> {
         match self {
-            Self::Check(v) => *v,
-            Self::Create { .. } => None,
-            Self::Replace { expected, .. } | Self::Delete(expected) => Some(*expected),
+            Self::Check(v) | Self::Put { expected: v, .. } => *v,
+            Self::Delete(expected) => Some(*expected),
         }
     }
 }
@@ -151,8 +126,8 @@ pub type LedgerFuture<'a, T> = Pin<Box<dyn Future<Output = BrewResult<T>> + Send
 pub trait LedgerRead: Send + Sync {
     /// Missing and deleted keys return None.
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>>;
-    /// Resume on the same fixed view. Live reads require snapshot(page.revision)
-    /// before supplying a continuation. A transaction tracks the entire prefix.
+    /// For pagination use the same snapshot or transaction from page one.
+    /// Live scans reject continuations. Transactions track the entire prefix.
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult>;
 }
 
@@ -178,9 +153,8 @@ pub trait LedgerTransaction: LedgerRead {
 /// before acknowledgement. MemoryLedger provides instance-lifetime visibility only.
 pub trait Ledger: LedgerRead {
     fn revision(&self) -> LedgerFuture<'_, Option<Revision>>;
-    /// Freeze the latest state or the last state at or below a retained bound.
-    /// Future and unavailable bounds are errors.
-    fn snapshot(&self, at: Option<Revision>) -> LedgerFuture<'_, Box<dyn LedgerRead>>;
+    /// Pin the current view for its handle lifetime.
+    fn snapshot(&self) -> LedgerFuture<'_, Box<dyn LedgerRead>>;
     /// A retry must match the original keys, conditions, payloads and read
     /// dependencies. Reuse with a different operation set is invalid.
     fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>>;
