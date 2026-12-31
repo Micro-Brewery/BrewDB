@@ -1,20 +1,19 @@
 use crate::{
-    Decision, Key, Ledger, LedgerFuture, LedgerRead, LedgerTransaction, Record, RecordId, Revision,
+    Decision, Key, Ledger, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision,
     ScanOptions, ScanResult, WriteOp,
 };
 use brew_common::{AttemptId, BrewError, BrewResult};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU64,
     ops::Bound::{Excluded, Included, Unbounded},
     sync::{Arc, Mutex, MutexGuard},
 };
 
 /// Volatile metadata store. Each instance starts empty and is independent.
-/// All historical values, retired identities, transaction intents (including payloads)
-/// and decisions remain resident until drop. Memory grows with total writes,
-/// including conflicts. History and transaction intents retain separate copies of values.
-/// Snapshots and transactions retain this state until the last handle drops. There is no restart recovery.
+/// Snapshots share immutable records. Original operations (including payloads)
+/// and decisions remain resident for idempotency until the ledger and its
+/// transactions are dropped. There is no restart recovery.
 #[derive(Default)]
 pub struct MemoryLedger(Arc<Mutex<State>>);
 
@@ -40,60 +39,47 @@ impl MemoryLedger {
 #[derive(Default)]
 struct State {
     attempts: HashMap<AttemptId, (Intent, Decision)>,
-    history: BTreeMap<Key, Vec<(Revision, Option<Record>)>>,
-    used: HashSet<RecordId>,
-    revision: u64,
+    current: Snapshot,
+    active: BTreeMap<Option<Revision>, usize>,
+    // A missing key can be created and deleted while a transaction is open.
+    // Track the last deletion only while older transactions could observe it.
+    deleted: BTreeMap<Key, Revision>,
 }
 
 impl State {
-    fn revision(&self) -> Option<Revision> {
-        NonZeroU64::new(self.revision).map(Revision)
-    }
-
-    fn resolve(&self, at: Option<Revision>) -> BrewResult<Option<Revision>> {
-        if at > self.revision() {
-            return Err(BrewError::invalid_input("future revision"));
-        }
-        Ok(at.or_else(|| self.revision()))
-    }
-
-    fn at(&self, key: &Key, at: Option<Revision>) -> Option<&Record> {
-        let at = at?;
-        let entries = self.history.get(key)?;
-        let end = entries.partition_point(|e| e.0 <= at);
-        entries[..end].last()?.1.as_ref()
-    }
-
     fn evaluate(&self, at: Option<Revision>, intent: &Intent) -> BrewResult<Decision> {
-        let changed = |entries: &Vec<(Revision, Option<Record>)>| {
-            entries.last().is_some_and(|e| Some(e.0) > at)
-        };
         for key in intent.reads.keys.iter().chain(intent.ops.keys()) {
-            if self.history.get(key).is_some_and(changed) {
+            if self.current.revision_of(key) > at || self.deleted.get(key).copied() > at {
                 return Ok(Decision::Conflict);
             }
         }
         for prefix in &intent.reads.prefixes {
+            let matches =
+                |k: &Key| k.namespace == prefix.namespace && k.key.starts_with(&prefix.key);
             if self
-                .history
+                .current
+                .records
                 .range(prefix..)
-                .take_while(|(k, _)| {
-                    k.namespace == prefix.namespace && k.key.starts_with(&prefix.key)
-                })
-                .any(|(_, v)| changed(v))
+                .take_while(|(k, _)| matches(k))
+                .any(|(_, r)| r.revision > at)
+                || self
+                    .deleted
+                    .range(prefix..)
+                    .take_while(|(k, _)| matches(k))
+                    .any(|(_, r)| Some(*r) > at)
             {
                 return Ok(Decision::Conflict);
             }
         }
         for (key, op) in &intent.ops {
-            if self.at(key, at).and_then(Record::version) != op.expected()
-                || matches!(op,WriteOp::Create{id,..} if self.used.contains(id))
-            {
+            if self.current.revision_of(key) != op.expected() {
                 return Ok(Decision::Conflict);
             }
         }
         let next = self
-            .revision
+            .current
+            .at
+            .map_or(0, |r| r.0.get())
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(|| BrewError::invalid_input("revision exhausted"))?;
@@ -114,44 +100,58 @@ impl State {
         }
         let outcome = self.evaluate(at, &intent)?;
         if let Decision::Committed(revision) = outcome {
-            self.revision = revision.0.get();
+            self.current.at = Some(revision);
+            let records = Arc::make_mut(&mut self.current.records);
             for (key, op) in &intent.ops {
-                if matches!(op, WriteOp::Check(_)) {
-                    continue;
+                match op {
+                    WriteOp::Check(_) => continue,
+                    WriteOp::Put { value, .. } => {
+                        self.deleted.remove(key);
+                        records.insert(
+                            key.clone(),
+                            Arc::new(Record {
+                                revision: Some(revision),
+                                value: value.clone(),
+                            }),
+                        );
+                    }
+                    WriteOp::Delete(_) => {
+                        records.remove(key);
+                        self.deleted.insert(key.clone(), revision);
+                    }
                 }
-                if let WriteOp::Create { id, .. } = op {
-                    self.used.insert(*id);
-                }
-                self.history
-                    .entry(key.clone())
-                    .or_default()
-                    .push((revision, op.record(Some(revision))));
             }
         }
         self.attempts.insert(attempt, (intent, outcome));
         Ok(outcome)
     }
+}
 
-    fn read(
-        &self,
-        key: &Key,
-        at: Option<Revision>,
-        ops: &BTreeMap<Key, WriteOp>,
-    ) -> Option<Record> {
+#[derive(Clone, Default)]
+struct Snapshot {
+    at: Option<Revision>,
+    records: Arc<BTreeMap<Key, Arc<Record>>>,
+}
+
+impl Snapshot {
+    fn revision_of(&self, key: &Key) -> Option<Revision> {
+        self.records.get(key).and_then(|r| r.revision)
+    }
+
+    fn read(&self, key: &Key, ops: &BTreeMap<Key, WriteOp>) -> Option<Record> {
         match ops.get(key) {
-            None | Some(WriteOp::Check(_)) => self.at(key, at).cloned(),
-            Some(op) => op.record(None),
+            None | Some(WriteOp::Check(_)) => self.records.get(key).map(|r| (**r).clone()),
+            Some(WriteOp::Put { value, .. }) => Some(Record {
+                revision: None,
+                value: value.clone(),
+            }),
+            Some(WriteOp::Delete(_)) => None,
         }
     }
 
-    fn scan(
-        &self,
-        options: &ScanOptions,
-        at: Option<Revision>,
-        ops: &BTreeMap<Key, WriteOp>,
-    ) -> ScanResult {
+    fn scan(&self, options: &ScanOptions, ops: &BTreeMap<Key, WriteOp>) -> ScanResult {
         let mut page = ScanResult {
-            revision: at,
+            revision: self.at,
             entries: Vec::new(),
             next_after: None,
         };
@@ -166,7 +166,7 @@ impl State {
         };
         // Merge both ordered key streams, preferring the overlay on equal keys.
         let mut stored = self
-            .history
+            .records
             .range((start.clone(), Unbounded))
             .map(|(k, _)| k)
             .peekable();
@@ -187,7 +187,7 @@ impl State {
             if staged.peek() == Some(&key) {
                 staged.next();
             }
-            let Some(record) = self.read(key, at, ops) else {
+            let Some(record) = self.read(key, ops) else {
                 continue;
             };
             if page.entries.len() == options.limit {
@@ -197,21 +197,6 @@ impl State {
             page.entries.push((key.clone(), record));
         }
         page
-    }
-}
-
-impl WriteOp {
-    fn record(&self, revision: Option<Revision>) -> Option<Record> {
-        let (id, value) = match self {
-            Self::Create { id, value } => (*id, value),
-            Self::Replace { expected, value } => (expected.id, value),
-            Self::Delete(_) | Self::Check(_) => return None,
-        };
-        Some(Record {
-            id,
-            revision,
-            value: value.clone(),
-        })
     }
 }
 
@@ -227,17 +212,40 @@ struct Intent {
     ops: BTreeMap<Key, WriteOp>,
 }
 
-struct Snapshot {
+// Kept alive through validation, including while an unpolled commit is held.
+struct Registration {
     ledger: MemoryLedger,
     at: Option<Revision>,
 }
 
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.ledger.lock() else {
+            return;
+        };
+        let Some(count) = state.active.get_mut(&self.at) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            state.active.remove(&self.at);
+            if let Some((&oldest, _)) = state.active.first_key_value() {
+                if oldest > self.at {
+                    state.deleted.retain(|_, rev| Some(*rev) > oldest);
+                }
+            } else {
+                state.deleted.clear();
+            }
+        }
+    }
+}
+
 struct Transaction {
+    registration: Registration,
     view: Snapshot,
     attempt: AttemptId,
     reads: Mutex<Reads>,
     ops: BTreeMap<Key, WriteOp>,
-    created: HashSet<RecordId>,
     failed: bool,
 }
 
@@ -245,13 +253,13 @@ impl LedgerRead for Snapshot {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
         Box::pin(async move {
             key.validate()?;
-            Ok(self.ledger.lock()?.at(key, self.at).cloned())
+            Ok(self.records.get(key).map(|v| (**v).clone()))
         })
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
         Box::pin(async move {
             options.validate()?;
-            Ok(self.ledger.lock()?.scan(options, self.at, &BTreeMap::new()))
+            Ok(self.scan(options, &BTreeMap::new()))
         })
     }
 }
@@ -269,7 +277,7 @@ impl LedgerRead for Transaction {
         Box::pin(async move {
             key.validate()?;
             self.reads()?.keys.insert(key.clone());
-            Ok(self.view.ledger.lock()?.read(key, self.view.at, &self.ops))
+            Ok(self.view.read(key, &self.ops))
         })
     }
 
@@ -280,11 +288,7 @@ impl LedgerRead for Transaction {
                 namespace: options.namespace,
                 key: options.prefix.clone(),
             });
-            Ok(self
-                .view
-                .ledger
-                .lock()?
-                .scan(options, self.view.at, &self.ops))
+            Ok(self.view.scan(options, &self.ops))
         })
     }
 }
@@ -300,17 +304,8 @@ impl LedgerTransaction for Transaction {
         }
         self.failed = true;
         key.validate()?;
-        if self.ops.contains_key(&key) || op.expected().is_some_and(|v| v.id.is_nil()) {
-            return Err(BrewError::invalid_input(
-                "duplicate key or invalid expected identity",
-            ));
-        }
-        if let WriteOp::Create { id, .. } = &op
-            && (id.is_nil() || !self.created.insert(*id))
-        {
-            return Err(BrewError::invalid_input(
-                "invalid or duplicate creation identity",
-            ));
+        if self.ops.contains_key(&key) {
+            return Err(BrewError::invalid_input("duplicate key"));
         }
         self.ops.insert(key, op);
         self.failed = false;
@@ -326,9 +321,12 @@ impl LedgerTransaction for Transaction {
                 .reads
                 .into_inner()
                 .map_err(|_| BrewError::internal("ledger read set poisoned"))?;
-            self.view.ledger.lock()?.publish(
+            // Release our snapshot before COW. The guard must drop before registration.
+            drop(self.view);
+            let mut state = self.registration.ledger.lock()?;
+            state.publish(
                 self.attempt,
-                self.view.at,
+                self.registration.at,
                 Intent {
                     reads,
                     ops: self.ops,
@@ -349,7 +347,7 @@ impl LedgerRead for MemoryLedger {
         Box::pin(async move {
             key.validate()?;
             let state = self.lock()?;
-            Ok(state.at(key, state.revision()).cloned())
+            Ok(state.current.records.get(key).map(|v| (**v).clone()))
         })
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
@@ -359,38 +357,35 @@ impl LedgerRead for MemoryLedger {
                 return Err(BrewError::invalid_input("resume on a snapshot"));
             }
             let state = self.lock()?;
-            Ok(state.scan(options, state.revision(), &BTreeMap::new()))
-        })
-    }
-}
-
-impl MemoryLedger {
-    fn view(&self, at: Option<Revision>) -> BrewResult<Snapshot> {
-        Ok(Snapshot {
-            ledger: MemoryLedger(self.0.clone()),
-            at: self.lock()?.resolve(at)?,
+            Ok(state.current.scan(options, &BTreeMap::new()))
         })
     }
 }
 
 impl Ledger for MemoryLedger {
     fn revision(&self) -> LedgerFuture<'_, Option<Revision>> {
-        Box::pin(async move { Ok(self.lock()?.revision()) })
+        Box::pin(async move { Ok(self.lock()?.current.at) })
     }
-    fn snapshot(&self, at: Option<Revision>) -> LedgerFuture<'_, Box<dyn LedgerRead>> {
-        Box::pin(async move { Ok(Box::new(self.view(at)?) as Box<dyn LedgerRead>) })
+    fn snapshot(&self) -> LedgerFuture<'_, Box<dyn LedgerRead>> {
+        Box::pin(async move { Ok(Box::new(self.lock()?.current.clone()) as Box<dyn LedgerRead>) })
     }
     fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
         Box::pin(async move {
             if attempt.is_nil() {
                 return Err(BrewError::invalid_input("nil attempt"));
             }
+            let mut state = self.lock()?;
+            let view = state.current.clone();
+            *state.active.entry(view.at).or_default() += 1;
             Ok(Box::new(Transaction {
-                view: self.view(None)?,
+                registration: Registration {
+                    ledger: MemoryLedger(self.0.clone()),
+                    at: view.at,
+                },
+                view,
                 attempt,
                 reads: Mutex::default(),
                 ops: BTreeMap::new(),
-                created: HashSet::new(),
                 failed: false,
             }) as Box<dyn LedgerTransaction>)
         })
@@ -399,56 +394,57 @@ impl Ledger for MemoryLedger {
         Box::pin(async move { Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d)) })
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Namespace;
     use std::task::{Context, Poll, Waker};
 
+    fn ready<T>(mut f: LedgerFuture<'_, T>) -> T {
+        let Poll::Ready(v) = f.as_mut().poll(&mut Context::from_waker(Waker::noop())) else {
+            panic!("unexpected suspension");
+        };
+        v.unwrap()
+    }
+
     #[test]
-    fn retained_gap_uses_the_previous_publication() {
-        let ledger = MemoryLedger::new();
+    fn only_live_views_pin_indexes_and_only_transactions_pin_deletions() {
+        let db = MemoryLedger::new();
         let key = Key {
             namespace: Namespace::System,
             key: vec![1],
         };
-        let rev = |n| Revision(NonZeroU64::new(n).unwrap());
-        let version = crate::Version {
-            id: RecordId::from_u128(1),
-            revision: rev(1),
-        };
-        let record = Record {
-            id: version.id,
-            revision: Some(version.revision),
-            value: vec![1],
-        };
-        // Simulate a backend that skips revision 2 and deletes the key at 3.
-        {
-            let mut state = ledger.lock().unwrap();
-            state.revision = 3;
-            state.history.insert(
-                key.clone(),
-                vec![(rev(1), Some(record.clone())), (rev(3), None)],
-            );
-        }
-        let mut cx = Context::from_waker(Waker::noop());
-        let Poll::Ready(Ok(snapshot)) = ledger.snapshot(Some(rev(2))).as_mut().poll(&mut cx) else {
+        let begin = |n| ready(db.begin(AttemptId::from_u128(n)));
+        let index = || Arc::as_ptr(&db.lock().unwrap().current.records);
+        let initial = index();
+        let mut put = begin(1);
+        put.apply(
+            key.clone(),
+            WriteOp::Put {
+                expected: None,
+                value: vec![2],
+            },
+        )
+        .unwrap();
+        let Decision::Committed(rev) = ready(put.commit()) else {
             panic!()
         };
-        let Poll::Ready(Ok(found)) = snapshot.get(&key).as_mut().poll(&mut cx) else {
-            panic!()
-        };
-        assert_eq!(found, Some(record.clone()));
-        let options = ScanOptions {
-            namespace: Namespace::System,
-            prefix: vec![],
-            after: None,
-            limit: 1,
-        };
-        let Poll::Ready(Ok(page)) = snapshot.scan(&options).as_mut().poll(&mut cx) else {
-            panic!()
-        };
-        assert_eq!(page.revision, Some(rev(2)));
-        assert_eq!(page.entries, vec![(key, record)]);
+        assert_eq!(index(), initial);
+        let view = ready(db.snapshot());
+        let first = begin(2);
+        let mut second = begin(3);
+        let mut delete = begin(4);
+        delete.apply(key.clone(), WriteOp::Delete(rev)).unwrap();
+        ready(delete.commit());
+        assert_ne!(index(), initial);
+        drop(first);
+        assert!(db.lock().unwrap().deleted.contains_key(&key));
+        assert_eq!(ready(second.get(&key)).unwrap().revision, Some(rev));
+        second.apply(key.clone(), WriteOp::Delete(rev)).unwrap();
+        drop(second.commit());
+        assert!(db.lock().unwrap().deleted.is_empty());
+        assert!(db.lock().unwrap().active.is_empty());
+        assert!(ready(view.get(&key)).is_some());
     }
 }
