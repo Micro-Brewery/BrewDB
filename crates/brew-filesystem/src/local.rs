@@ -1,340 +1,28 @@
-//! Local filesystem abstraction, physical file identity binding, and `O_DIRECT` probing.
-//!
-//! Aligned with `docs/zh/design/workspace.md` §4.1 and `docs/zh/design/runtime.md` §6.1, §6.3, §8 (#7).
-//!
-//! Design invariants:
-//! - [`FileId`] is a strongly-typed RFC 9562 UUIDv7 local physical file identifier.
-//! - [`OpenPurpose`] maps deterministically to [`CachePolicy`] (`SharedCache` vs `BypassCache`)
-//!   without any reverse naming toward higher layers.
-//! - [`FileSystem::open`] validates backend [`FsCapabilities`] **before** performing any
-//!   `create`, `truncate`, or `write` side effect.
-//! - [`FileHandle`] binds its [`FileIdentity`] (`DatabaseId`, `FileId`, `file_version`) and
-//!   underlying OS descriptor at open time, isolating in-flight I/O from path replacements.
-//! - On Linux, `O_DIRECT` is probed at open time (and monitored at I/O time); unsupported
-//!   filesystems such as `tmpfs` (`/dev/shm`) or `OverlayFS` (`EINVAL`) automatically degrade
-//!   to Buffered I/O with recorded metrics and structured fallback diagnostics, plus
-//!   `posix_fadvise(POSIX_FADV_DONTNEED)` support to curb OS Page Cache growth.
-
-use std::collections::VecDeque;
-use std::fmt;
-use std::fs::{File, Metadata, OpenOptions};
+//! Atomic local publication on a trusted, exclusively store-managed directory.
+//! Process-crash safety only. All writers must use the same lock and clock protocol.
+use std::fs::{self, File};
+use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use brew_common::{BrewError, ConfigExtension, DatabaseId, warn};
+use crate::{FileId, FileSystem, FsCapabilities, Object, ObjectMeta, probe_conditional_writes};
+use crate::{conflict, range_len, validate};
 
-use crate::config::{DEFAULT_IO_ALIGN_BYTES, DEFAULT_IO_DIRECT_ENABLED, MIN_IO_ALIGN_BYTES};
-use crate::constants::io::MAX_RECENT_FALLBACK_EVENTS;
-
-brew_common::define_uuid_v7_id!(
-    /// Globally unique immutable physical file identifier (RFC 9562 UUIDv7).
-    FileId,
-    ordered = true
-);
-
-/// Physical file identity bound to a [`FileHandle`] at open time (`runtime.md` §6.1).
-///
-/// Pairing `db_id`, `file_id`, and `file_version` prevents stale reads across database
-/// recreations or same-path atomic file replacements.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct FileIdentity {
-    /// Owning database identifier.
-    pub db_id: DatabaseId,
-    /// Immutable physical file identifier.
-    pub file_id: FileId,
-    /// Monotonic physical version tag guarding against same-path replacement.
-    pub file_version: u64,
-}
-
-impl FileIdentity {
-    /// Creates a new [`FileIdentity`].
-    #[inline]
-    pub const fn new(db_id: DatabaseId, file_id: FileId, file_version: u64) -> Self {
-        Self {
-            db_id,
-            file_id,
-            file_version,
-        }
-    }
-}
-
-/// Cache routing policy determined by [`OpenPurpose`] (`runtime.md` §6.1–6.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CachePolicy {
-    /// Reads are routed through the shared S3-FIFO [`crate::BufferManager`].
-    SharedCache,
-    /// Reads and writes bypass [`crate::BufferManager`] and execute directly through [`crate::IoManager`].
-    BypassCache,
-}
-
-/// Caller-declared file access purpose (`runtime.md` §6.1).
-///
-/// Deliberately uses Layer-0 storage semantics without referencing higher-layer engines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OpenPurpose {
-    /// Immutable rereadable data, index, deletion-vector, or blob block reads (routed via shared block cache).
-    ReadOnlyBlock,
-    /// Private durable sequential file creation, writing, and sync (bypasses shared block cache).
-    PrivateDurableWrite,
-    /// Temporary operator spill file read/write (bypasses shared block cache).
-    TempSpill,
-    /// Durable metadata log or checkpoint read/write/sync (bypasses shared block cache).
-    Metadata,
-    /// External raw file scan or export (bypasses shared block cache).
-    ExternalScan,
-}
-
-impl OpenPurpose {
-    /// Deterministic cache routing policy for this access purpose.
-    #[inline]
-    pub const fn cache_policy(self) -> CachePolicy {
-        match self {
-            Self::ReadOnlyBlock => CachePolicy::SharedCache,
-            Self::PrivateDurableWrite | Self::TempSpill | Self::Metadata | Self::ExternalScan => {
-                CachePolicy::BypassCache
-            }
-        }
-    }
-
-    /// Minimum backend capabilities required to open a file for this purpose.
-    #[inline]
-    pub const fn required_capabilities(self) -> FsCapabilities {
-        match self {
-            Self::ReadOnlyBlock | Self::ExternalScan => FsCapabilities::READ,
-            Self::PrivateDurableWrite => FsCapabilities::WRITE.union(FsCapabilities::DURABLE_SYNC),
-            Self::TempSpill => FsCapabilities::READ.union(FsCapabilities::WRITE),
-            Self::Metadata => FsCapabilities::READ
-                .union(FsCapabilities::WRITE)
-                .union(FsCapabilities::DURABLE_SYNC),
-        }
-    }
-
-    /// Returns `true` if sequential buffered fallback I/O should issue `POSIX_FADV_DONTNEED`.
-    #[inline]
-    pub const fn prefers_fadvise_dontneed(self) -> bool {
-        matches!(
-            self,
-            Self::PrivateDurableWrite | Self::TempSpill | Self::ExternalScan
-        )
-    }
-}
-
-/// Bitmask of filesystem backend capabilities verified before open side effects (`runtime.md` §6.1).
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(transparent)]
-pub struct FsCapabilities(u32);
-
-impl FsCapabilities {
-    /// Empty capability set.
-    pub const NONE: Self = Self(0);
-    /// Backend supports reading file contents.
-    pub const READ: Self = Self(1 << 0);
-    /// Backend supports creating, writing, and truncating files.
-    pub const WRITE: Self = Self(1 << 1);
-    /// Backend supports durable `fdatasync`/`fsync` barriers.
-    pub const DURABLE_SYNC: Self = Self(1 << 2);
-    /// Backend supports operating system `O_DIRECT` unbuffered I/O.
-    pub const DIRECT_IO: Self = Self(1 << 3);
-    /// Backend supports `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction hints.
-    pub const FADVISE: Self = Self(1 << 4);
-
-    /// Full local filesystem capability set for the current target platform.
-    pub const LOCAL_DEFAULT: Self = {
-        let base = Self::READ.union(Self::WRITE).union(Self::DURABLE_SYNC);
-        if cfg!(target_os = "linux") {
-            base.union(Self::DIRECT_IO).union(Self::FADVISE)
-        } else {
-            base
-        }
-    };
-
-    /// Returns the union of `self` and `other`.
-    #[inline]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Returns `self` with all bits from `other` cleared.
-    #[inline]
-    pub const fn without(self, other: Self) -> Self {
-        Self(self.0 & !other.0)
-    }
-
-    /// Returns `true` if `self` contains all capability bits in `required`.
-    #[inline]
-    pub const fn contains(self, required: Self) -> bool {
-        (self.0 & required.0) == required.0
-    }
-
-    /// Returns the missing capability bits required by `required` that `self` lacks.
-    #[inline]
-    pub const fn missing(self, required: Self) -> Self {
-        Self(required.0 & !self.0)
-    }
-
-    /// Returns `true` if no capability bits are set.
-    #[inline]
-    pub const fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-}
-
-impl fmt::Debug for FsCapabilities {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "FsCapabilities({self})")
-    }
-}
-
-impl fmt::Display for FsCapabilities {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts = Vec::new();
-        if self.contains(Self::READ) {
-            parts.push("READ");
-        }
-        if self.contains(Self::WRITE) {
-            parts.push("WRITE");
-        }
-        if self.contains(Self::DURABLE_SYNC) {
-            parts.push("DURABLE_SYNC");
-        }
-        if self.contains(Self::DIRECT_IO) {
-            parts.push("DIRECT_IO");
-        }
-        if self.contains(Self::FADVISE) {
-            parts.push("FADVISE");
-        }
-        if parts.is_empty() {
-            f.write_str("NONE")
-        } else {
-            f.write_str(&parts.join("|"))
-        }
-    }
-}
-
-/// Options controlling [`FileSystem::open`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileOpenOptions {
-    /// Declared access purpose governing cache policy and capability checks.
-    pub purpose: OpenPurpose,
-    /// Stable physical file identity bound to the resulting [`FileHandle`].
-    pub identity: FileIdentity,
-    /// Open with read permission.
-    pub read: bool,
-    /// Open with write permission.
-    pub write: bool,
-    /// Create file if it does not exist.
-    pub create: bool,
-    /// Create file atomically, failing if it already exists.
-    pub create_new: bool,
-    /// Truncate existing file to 0 bytes upon open.
-    pub truncate: bool,
-    /// Override `O_DIRECT` preference (`None` inherits [`FileSystem`] default).
-    pub direct_io: Option<bool>,
-}
-
-impl FileOpenOptions {
-    /// Options for opening an immutable rereadable block file (`SharedCache`, read-only).
-    pub const fn read_only_block(identity: FileIdentity) -> Self {
-        Self {
-            purpose: OpenPurpose::ReadOnlyBlock,
-            identity,
-            read: true,
-            write: false,
-            create: false,
-            create_new: false,
-            truncate: false,
-            direct_io: None,
-        }
-    }
-
-    /// Options for creating/writing a private durable file (`BypassCache`, read+write+create+truncate).
-    pub const fn private_durable_write(identity: FileIdentity) -> Self {
-        Self {
-            purpose: OpenPurpose::PrivateDurableWrite,
-            identity,
-            read: true,
-            write: true,
-            create: true,
-            create_new: false,
-            truncate: true,
-            direct_io: None,
-        }
-    }
-
-    /// Options for creating/opening a temporary spill file (`BypassCache`, read+write+create+truncate).
-    pub const fn temp_spill(identity: FileIdentity) -> Self {
-        Self {
-            purpose: OpenPurpose::TempSpill,
-            identity,
-            read: true,
-            write: true,
-            create: true,
-            create_new: false,
-            truncate: true,
-            direct_io: None,
-        }
-    }
-
-    /// Options for opening a durable metadata file (`BypassCache`, read+write+create).
-    pub const fn metadata(identity: FileIdentity) -> Self {
-        Self {
-            purpose: OpenPurpose::Metadata,
-            identity,
-            read: true,
-            write: true,
-            create: true,
-            create_new: false,
-            truncate: false,
-            direct_io: None,
-        }
-    }
-
-    /// Options for scanning an external raw file (`BypassCache`, read-only).
-    pub const fn external_scan(identity: FileIdentity) -> Self {
-        Self {
-            purpose: OpenPurpose::ExternalScan,
-            identity,
-            read: true,
-            write: false,
-            create: false,
-            create_new: false,
-            truncate: false,
-            direct_io: None,
-        }
-    }
-
-    /// Overrides the `O_DIRECT` flag for this open request.
-    #[inline]
-    pub const fn with_direct_io(mut self, enabled: bool) -> Self {
-        self.direct_io = Some(enabled);
-        self
-    }
-
-    /// Sets `create_new` (atomic exclusive creation).
-    #[inline]
-    pub const fn with_create_new(mut self, create_new: bool) -> Self {
-        self.create_new = create_new;
-        if create_new {
-            self.create = false;
-            self.truncate = false;
-        }
-        self
-    }
-
-    /// Computes all backend capabilities required before any open side effect is executed.
-    pub const fn required_capabilities(&self) -> FsCapabilities {
-        let mut req = self.purpose.required_capabilities();
-        if self.read {
-            req = req.union(FsCapabilities::READ);
-        }
-        if self.write || self.create || self.create_new || self.truncate {
-            req = req.union(FsCapabilities::WRITE);
-        }
-        req
-    }
-}
-
+use crate::{
+    FileIdentity, FileOpenOptions, FileSystemConfig, MAX_IO_ALIGN_BYTES, MIN_IO_ALIGN_BYTES,
+};
+use brew_common::{BrewError, warn};
+use std::{
+    collections::VecDeque,
+    fmt,
+    fs::{Metadata, OpenOptions},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+const MAX_RECENT_FALLBACK_EVENTS: usize = 64;
 /// Structured diagnostic signal recorded whenever `O_DIRECT` degrades to Buffered I/O.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectIoFallbackEvent {
@@ -346,7 +34,7 @@ pub struct DirectIoFallbackEvent {
     pub reason: String,
 }
 
-/// Point-in-time observability snapshot for [`FileSystem`].
+/// Point-in-time observability snapshot for [`LocalFileSystem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FsMetricsSnapshot {
     pub capabilities: FsCapabilities,
@@ -362,6 +50,7 @@ pub struct FsMetricsSnapshot {
 }
 
 struct FsInner {
+    root: Option<PathBuf>,
     capabilities: FsCapabilities,
     default_direct_io: bool,
     align_bytes: usize,
@@ -420,36 +109,44 @@ impl FsInner {
 /// Handles local paths and `file://` URIs, enforces zero-side-effect upfront capability
 /// validation, binds [`FileIdentity`] to every [`FileHandle`], and probes/degrades `O_DIRECT`.
 #[derive(Debug, Clone)]
-pub struct FileSystem {
+pub struct LocalFileSystem {
     inner: Arc<FsInner>,
 }
 
-impl Default for FileSystem {
+impl Default for LocalFileSystem {
     fn default() -> Self {
         Self::new(
             FsCapabilities::LOCAL_DEFAULT,
-            DEFAULT_IO_DIRECT_ENABLED,
-            DEFAULT_IO_ALIGN_BYTES,
+            FileSystemConfig::DEFAULT_DIRECT,
+            FileSystemConfig::DEFAULT_ALIGN,
         )
-        .expect("default FileSystem configuration must be valid")
+        .expect("default LocalFileSystem configuration must be valid")
     }
 }
 
-impl FileSystem {
-    /// Creates a local [`FileSystem`] with explicit capabilities, default `O_DIRECT` setting,
+impl LocalFileSystem {
+    /// Creates a local [`LocalFileSystem`] with explicit capabilities, default `O_DIRECT` setting,
     /// and minimum block alignment (`align_bytes` must be a power of 2 >= 4096).
     pub fn new(
         capabilities: FsCapabilities,
         default_direct_io: bool,
         align_bytes: usize,
     ) -> Result<Self, BrewError> {
-        if !align_bytes.is_power_of_two() || align_bytes < MIN_IO_ALIGN_BYTES {
+        if capabilities != capabilities.without(FsCapabilities::CONDITIONAL) {
+            return Err(BrewError::invalid_input(
+                "conditional writes require a rooted filesystem",
+            ));
+        }
+        if !align_bytes.is_power_of_two()
+            || !(MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&align_bytes)
+        {
             return Err(BrewError::invalid_input(format!(
-                "FileSystem align_bytes must be a power of 2 >= {MIN_IO_ALIGN_BYTES}, got {align_bytes}"
+                "LocalFileSystem align_bytes must be a power of 2 in {MIN_IO_ALIGN_BYTES}..={MAX_IO_ALIGN_BYTES}, got {align_bytes}"
             )));
         }
         Ok(Self {
             inner: Arc::new(FsInner {
+                root: None,
                 capabilities,
                 default_direct_io,
                 align_bytes,
@@ -464,7 +161,7 @@ impl FileSystem {
         })
     }
 
-    /// Creates a [`FileSystem`] with full local capabilities and the specified `O_DIRECT` default.
+    /// Creates a [`LocalFileSystem`] with full local capabilities and the specified `O_DIRECT` default.
     pub fn local(default_direct_io: bool, align_bytes: usize) -> Result<Self, BrewError> {
         Self::new(
             FsCapabilities::LOCAL_DEFAULT,
@@ -473,16 +170,15 @@ impl FileSystem {
         )
     }
 
-    /// Share the validated direct-I/O policy and alignment with the I/O manager.
-    pub fn from_io_config(cfg: &crate::IoManagerConfig) -> Result<Self, BrewError> {
-        cfg.validate()?;
+    /// Open a local filesystem with the supplied defaults.
+    pub fn from_config(cfg: FileSystemConfig) -> Result<Self, BrewError> {
         Self::local(cfg.direct_enabled, cfg.align_bytes)
     }
 
     /// Returns this filesystem's declared [`FsCapabilities`].
     #[inline]
     pub fn capabilities(&self) -> FsCapabilities {
-        self.inner.capabilities
+        self.inner.capabilities.union(FsCapabilities::BLOCKING)
     }
 
     /// Returns whether `O_DIRECT` is enabled by default for opens on this filesystem.
@@ -503,6 +199,11 @@ impl FileSystem {
         path_or_uri: &str,
         opts: FileOpenOptions,
     ) -> Result<Arc<FileHandle>, BrewError> {
+        if self.inner.root.is_some() {
+            return Err(BrewError::unsupported(
+                "rooted filesystems only allow key operations",
+            ));
+        }
         let path = resolve_local_path(path_or_uri)?;
 
         // Upfront capability check BEFORE touching the filesystem (zero side effects on failure).
@@ -514,16 +215,14 @@ impl FileSystem {
             let missing = self.inner.capabilities.missing(required);
             return Err(BrewError::unsupported(format!(
                 "filesystem lacks required capabilities ({missing}) for {:?} open on `{}`",
-                opts.purpose,
+                opts.identity,
                 path.display()
             )));
         }
 
-        if opts.purpose == OpenPurpose::ReadOnlyBlock
-            && (opts.write || opts.create || opts.create_new || opts.truncate)
-        {
+        if opts.immutable && (opts.write || opts.create || opts.create_new || opts.truncate) {
             return Err(BrewError::invalid_input(
-                "OpenPurpose::ReadOnlyBlock cannot be opened with write, create, or truncate flags",
+                "Immutable file cannot be opened with write, create, or truncate flags",
             ));
         }
 
@@ -547,8 +246,9 @@ impl FileSystem {
             fs: Arc::clone(&self.inner),
             path,
             identity: opts.identity,
-            purpose: opts.purpose,
-            cache_policy: opts.purpose.cache_policy(),
+
+            immutable: opts.immutable,
+            streaming: opts.streaming,
             readable: opts.read,
             writable: opts.write,
             align_bytes: effective_align,
@@ -560,17 +260,27 @@ impl FileSystem {
     }
 
     /// Queries metadata for a local path or `file://` URI.
-    pub fn metadata(&self, path_or_uri: &str) -> Result<Metadata, BrewError> {
+    pub fn file_metadata(&self, path_or_uri: &str) -> Result<Metadata, BrewError> {
+        if self.inner.root.is_some() {
+            return Err(BrewError::unsupported(
+                "rooted filesystems only allow key operations",
+            ));
+        }
         let path = resolve_local_path(path_or_uri)?;
-        std::fs::metadata(&path).map_err(|err| {
+        fs::metadata(&path).map_err(|err| {
             BrewError::from(err)
                 .with_object_key(path.display().to_string())
-                .with_context("FileSystem::metadata failed")
+                .with_context("LocalFileSystem::metadata failed")
         })
     }
 
     /// Removes a local file after verifying `FsCapabilities::WRITE`.
     pub fn remove_file(&self, path_or_uri: &str) -> Result<(), BrewError> {
+        if self.inner.root.is_some() {
+            return Err(BrewError::unsupported(
+                "rooted filesystems only allow key operations",
+            ));
+        }
         let path = resolve_local_path(path_or_uri)?;
         if !self.inner.capabilities.contains(FsCapabilities::WRITE) {
             self.inner
@@ -581,10 +291,10 @@ impl FileSystem {
                 path.display()
             )));
         }
-        std::fs::remove_file(&path).map_err(|err| {
+        fs::remove_file(&path).map_err(|err| {
             BrewError::from(err)
                 .with_object_key(path.display().to_string())
-                .with_context("FileSystem::remove_file failed")
+                .with_context("LocalFileSystem::remove_file failed")
         })
     }
 
@@ -760,15 +470,16 @@ impl FileSystem {
     }
 }
 
-/// Physical file handle bound to a [`FileSystem`] backend, [`FileIdentity`], and OS descriptor.
+/// Physical file handle bound to a [`LocalFileSystem`] backend, [`FileIdentity`], and OS descriptor.
 ///
 /// Remains pinned to the opened inode even if the underlying path is replaced or unlinked.
 pub struct FileHandle {
     fs: Arc<FsInner>,
     path: PathBuf,
     identity: FileIdentity,
-    purpose: OpenPurpose,
-    cache_policy: CachePolicy,
+
+    immutable: bool,
+    streaming: bool,
     readable: bool,
     writable: bool,
     align_bytes: usize,
@@ -783,8 +494,6 @@ impl fmt::Debug for FileHandle {
         f.debug_struct("FileHandle")
             .field("path", &self.path)
             .field("identity", &self.identity)
-            .field("purpose", &self.purpose)
-            .field("cache_policy", &self.cache_policy)
             .field("align_bytes", &self.align_bytes)
             .field("direct_io_active", &self.is_direct_io_active())
             .field("direct_io_fallback", &self.did_fallback_to_buffered())
@@ -805,18 +514,12 @@ impl FileHandle {
         self.identity
     }
 
-    /// Returns the declared [`OpenPurpose`].
-    #[inline]
-    pub const fn purpose(&self) -> OpenPurpose {
-        self.purpose
+    pub const fn immutable(&self) -> bool {
+        self.immutable
     }
-
-    /// Returns the deterministic [`CachePolicy`] for this handle.
-    #[inline]
-    pub const fn cache_policy(&self) -> CachePolicy {
-        self.cache_policy
+    pub const fn streaming(&self) -> bool {
+        self.streaming
     }
-
     /// Returns `true` if this handle was opened with read permission.
     #[inline]
     pub const fn can_read(&self) -> bool {
@@ -957,16 +660,8 @@ impl FileHandle {
 
     /// Returns a shared reference to the underlying [`std::fs::File`] for backend I/O.
     #[inline]
-    pub(crate) fn file(&self) -> &File {
+    pub fn file(&self) -> &File {
         &self.file
-    }
-
-    /// Returns the raw POSIX file descriptor for `io_uring` / syscall backends.
-    #[cfg(unix)]
-    #[inline]
-    pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
-        use std::os::fd::AsRawFd;
-        self.file.as_raw_fd()
     }
 }
 
@@ -998,22 +693,20 @@ pub fn resolve_local_path(path_or_uri: &str) -> Result<PathBuf, BrewError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
     {
         return Err(BrewError::unsupported(format!(
-            "local FileSystem does not support URI scheme `{scheme}://`"
+            "local LocalFileSystem does not support URI scheme `{scheme}://`"
         )));
     }
 
     Ok(PathBuf::from(path_or_uri))
 }
 
-fn map_open_error(err: std::io::Error, path: &Path) -> BrewError {
+fn map_open_error(err: Error, path: &Path) -> BrewError {
     let key = path.display().to_string();
     match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            BrewError::not_found(format!("file `{key}` not found: {err}"))
-                .with_object_key(key)
-                .with_source(err)
-        }
-        std::io::ErrorKind::AlreadyExists => {
+        ErrorKind::NotFound => BrewError::not_found(format!("file `{key}` not found: {err}"))
+            .with_object_key(key)
+            .with_source(err),
+        ErrorKind::AlreadyExists => {
             BrewError::already_exists(format!("file `{key}` already exists: {err}"))
                 .with_object_key(key)
                 .with_source(err)
@@ -1023,7 +716,7 @@ fn map_open_error(err: std::io::Error, path: &Path) -> BrewError {
 }
 
 #[cfg(target_os = "linux")]
-fn is_direct_io_unsupported_errno(err: &std::io::Error) -> bool {
+fn is_direct_io_unsupported_errno(err: &Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
 }
 
@@ -1053,7 +746,7 @@ fn clear_o_direct_flag(file: &File) -> Result<(), BrewError> {
     // SAFETY: `fd` is a valid open file descriptor owned by `file`.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
-        return Err(BrewError::from(std::io::Error::last_os_error())
+        return Err(BrewError::from(Error::last_os_error())
             .with_context("fcntl(F_GETFL) failed while degrading O_DIRECT"));
     }
     if (flags & libc::O_DIRECT) != 0 {
@@ -1061,7 +754,7 @@ fn clear_o_direct_flag(file: &File) -> Result<(), BrewError> {
         // SAFETY: clearing `O_DIRECT` via `F_SETFL` is explicitly supported by Linux.
         let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) };
         if rc < 0 {
-            return Err(BrewError::from(std::io::Error::last_os_error())
+            return Err(BrewError::from(Error::last_os_error())
                 .with_context("fcntl(F_SETFL) failed while clearing O_DIRECT"));
         }
     }
@@ -1075,9 +768,7 @@ fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
         use std::os::linux::fs::MetadataExt;
         if let Ok(meta) = file.metadata() {
             let blk = meta.st_blksize() as usize;
-            if blk.is_power_of_two()
-                && (MIN_IO_ALIGN_BYTES..=crate::config::MAX_IO_ALIGN_BYTES).contains(&blk)
-            {
+            if blk.is_power_of_two() && (MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&blk) {
                 return base.max(blk);
             }
         }
@@ -1087,4 +778,257 @@ fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
         let _ = file;
     }
     base
+}
+
+struct Stage(PathBuf);
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn lock(path: &Path) -> std::io::Result<File> {
+    use std::os::fd::AsRawFd;
+    let f = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    // SAFETY: f owns the descriptor for the entire syscall. Closing releases flock.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(Error::last_os_error());
+    }
+    Ok(f)
+}
+#[cfg(not(unix))]
+fn lock(_: &Path) -> std::io::Result<File> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+// Fixed cross-process stripes bound lock files even across probes and GC.
+// Collisions only serialize publication. Never remove locks under live writers.
+fn publication_lock(path: &Path) -> std::io::Result<File> {
+    let dir = path.parent().unwrap().join(".brew-fs/locks");
+    fs::create_dir_all(&dir)?;
+    let slot = path
+        .file_name()
+        .unwrap()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0u8, |hash, b| hash.wrapping_mul(31).wrapping_add(*b));
+    lock(&dir.join(format!("{slot:02x}")))
+}
+
+fn meta(f: &File) -> std::io::Result<ObjectMeta> {
+    let m = f.metadata()?;
+    let modified = m.modified()?;
+    let stamp = modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(Error::other)?
+        .as_nanos();
+    Ok(ObjectMeta {
+        version: format!("{stamp}-{}", m.len()),
+        modified,
+        size: m.len(),
+    })
+}
+
+/// Reserve a timestamp before publishing. Store the floor in the inode metadata
+/// itself so a killed writer cannot leave a half-written counter.
+fn stamp(file: &File, control: &Path) -> std::io::Result<()> {
+    let floor = lock(&control.join("clock"))?;
+    let last = floor.metadata()?.modified()?;
+    let next = SystemTime::now().max(last + Duration::from_nanos(1));
+    file.set_modified(next)?;
+    let actual = file.metadata()?.modified()?;
+    if actual <= last {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            "insufficient mtime precision",
+        ));
+    }
+    floor.set_modified(actual)?;
+    if floor.metadata()?.modified()? != actual {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    floor.sync_all()
+}
+
+impl LocalFileSystem {
+    /// Open a trusted directory for key operations and verify conditional writes.
+    /// Poll this constructor on a blocking I/O worker.
+    pub async fn at(root: impl AsRef<Path>) -> std::io::Result<Self> {
+        let root = match root.as_ref().to_str() {
+            Some(s) => resolve_local_path(s).map_err(|_| ErrorKind::InvalidInput)?,
+            None => root.as_ref().to_owned(),
+        };
+        fs::create_dir_all(&root)?;
+        let mut store = Self::default();
+        let inner = Arc::get_mut(&mut store.inner).unwrap();
+        inner.root = Some(root.canonicalize()?);
+        inner.capabilities = FsCapabilities::READ
+            .union(FsCapabilities::RANGE_READ)
+            .union(FsCapabilities::CONDITIONAL);
+        probe_conditional_writes(&store).await?;
+        Ok(store)
+    }
+    fn root(&self) -> std::io::Result<&Path> {
+        self.inner
+            .root
+            .as_deref()
+            .ok_or_else(|| ErrorKind::Unsupported.into())
+    }
+    fn path(&self, key: &str) -> std::io::Result<PathBuf> {
+        validate(key)?;
+        let mut path = self.root()?.to_owned();
+        for part in key.split('/') {
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(m) if m.is_symlink() => return Err(ErrorKind::InvalidInput.into()),
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(path)
+    }
+
+    fn sync_dirs(&self, path: &Path) -> std::io::Result<()> {
+        for parent in path.ancestors().skip(1) {
+            File::open(parent)?.sync_all()?;
+            if parent == self.root()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn publish(&self, key: &str, expected: Option<&str>, data: &[u8]) -> std::io::Result<String> {
+        let path = self.path(key)?;
+        let control = path.parent().unwrap().join(".brew-fs");
+        fs::create_dir_all(&control)?;
+        let tmp = control.join(FileId::new_v7().to_string());
+        let mut f = File::create_new(&tmp)?;
+        let stage = Stage(tmp);
+        f.write_all(data)?;
+        stamp(&f, &control)?;
+        f.sync_all()?;
+        let version = meta(&f)?.version;
+        if let Some(expected) = expected {
+            let _guard = publication_lock(&path)?;
+            match File::open(&path) {
+                Ok(current) if meta(&current)?.version == expected => {}
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => return Err(conflict()),
+            }
+            fs::rename(&stage.0, &path)?;
+        } else {
+            fs::hard_link(&stage.0, &path)?;
+        }
+        self.sync_dirs(&path)?;
+        Ok(version)
+    }
+}
+#[async_trait::async_trait]
+impl FileSystem for LocalFileSystem {
+    fn capabilities(&self) -> FsCapabilities {
+        self.capabilities()
+    }
+    fn open(&self, path: &str, opts: FileOpenOptions) -> Result<Arc<FileHandle>, BrewError> {
+        self.open(path, opts)
+    }
+
+    async fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        if !self
+            .capabilities()
+            .contains(FsCapabilities::ATOMIC_RENAME.union(FsCapabilities::WRITE))
+        {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let resolve = |s: &str| resolve_local_path(s).map_err(|_| ErrorKind::InvalidInput);
+        fs::rename(resolve(from)?, resolve(to)?)
+    }
+
+    async fn put_immutable(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
+        self.publish(k, None, data)
+    }
+    async fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> std::io::Result<String> {
+        self.publish(k, Some(v), data)
+    }
+    async fn get_if_changed(&self, k: &str, v: Option<&str>) -> std::io::Result<Option<Object>> {
+        let path = self.path(k)?;
+        let mut f = File::open(&path)?;
+        let meta = meta(&f)?;
+        if v == Some(&meta.version) {
+            return Ok(None);
+        }
+        // A previous process may have died between publication and directory sync.
+        f.sync_all()?;
+        self.sync_dirs(&path)?;
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes)?;
+        Ok(Some(Object { meta, bytes }))
+    }
+    async fn metadata(&self, k: &str) -> std::io::Result<ObjectMeta> {
+        meta(&File::open(self.path(k)?)?)
+    }
+    async fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> std::io::Result<()> {
+        if range_len(&r)? != dst.len() {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        let mut f = File::open(self.path(k)?)?;
+        if r.end > f.metadata()?.len() {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        f.seek(SeekFrom::Start(r.start))?;
+        f.read_exact(dst)
+    }
+    async fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
+        let mut todo = vec![if dir.is_empty() {
+            self.root()?.to_owned()
+        } else {
+            self.path(dir)?
+        }];
+        let mut keys = vec![];
+        while let Some(path) = todo.pop() {
+            let entries = match fs::read_dir(path) {
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                r => r?,
+            };
+            for entry in entries {
+                let entry = entry?;
+                if entry.file_name() == ".brew-fs" {
+                    continue;
+                }
+                let ty = entry.file_type()?;
+                if ty.is_dir() {
+                    todo.push(entry.path())
+                } else if ty.is_file() {
+                    let path = entry.path();
+                    keys.push(
+                        path.strip_prefix(self.root()?)
+                            .unwrap()
+                            .to_str()
+                            .ok_or(ErrorKind::InvalidData)?
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
+    async fn delete(&self, k: &str) -> std::io::Result<()> {
+        let path = self.path(k)?;
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let _guard = publication_lock(&path)?;
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(()) => self.sync_dirs(&path),
+        }
+    }
 }

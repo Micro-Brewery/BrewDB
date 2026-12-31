@@ -31,11 +31,61 @@ use brew_common::{BrewError, ConfigExtension, ErrorKind, warn};
 use crate::allocator::{Allocation, Allocator};
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
 use crate::constants::io::{ADMISSION_WAIT_STEP, COMPLETION_POLL_TIMEOUT_US, POLL_ERROR_BACKOFF};
-use crate::fs::FileHandle;
 use crate::memory::{
     AllocationPriority, MemoryManager, MemoryPool, MemoryPressure, MemoryTracker, SoftReclaimGuard,
     SoftReclaimHook, SoftReclaimStage,
 };
+use brew_filesystem::FileHandle;
+use brew_filesystem::{FileIdentity, FileOpenOptions};
+/// Cache routing policy determined by [`OpenPurpose`] (`runtime.md` §6.1–6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CachePolicy {
+    /// Reads are routed through the shared S3-FIFO [`crate::BufferManager`].
+    SharedCache,
+    /// Reads and writes bypass [`crate::BufferManager`] and execute directly through [`crate::IoManager`].
+    BypassCache,
+}
+
+/// Caller-declared file access purpose (`runtime.md` §6.1).
+///
+/// Deliberately uses Layer-0 storage semantics without referencing higher-layer engines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpenPurpose {
+    /// Immutable rereadable data, index, deletion-vector, or blob block reads (routed via shared block cache).
+    ReadOnlyBlock,
+    /// Private durable sequential file creation, writing, and sync (bypasses shared block cache).
+    PrivateDurableWrite,
+    /// Temporary operator spill file read/write (bypasses shared block cache).
+    TempSpill,
+    /// Durable metadata log or checkpoint read/write/sync (bypasses shared block cache).
+    Metadata,
+    /// External raw file scan or export (bypasses shared block cache).
+    ExternalScan,
+}
+
+impl OpenPurpose {
+    /// Deterministic cache routing policy for this access purpose.
+    #[inline]
+    pub const fn cache_policy(self) -> CachePolicy {
+        match self {
+            Self::ReadOnlyBlock => CachePolicy::SharedCache,
+            Self::PrivateDurableWrite | Self::TempSpill | Self::Metadata | Self::ExternalScan => {
+                CachePolicy::BypassCache
+            }
+        }
+    }
+
+    /// Resolve runtime routing intent into filesystem access flags.
+    pub const fn options(self, id: FileIdentity) -> FileOpenOptions {
+        match self {
+            Self::ReadOnlyBlock => FileOpenOptions::immutable_read(id),
+            Self::PrivateDurableWrite => FileOpenOptions::durable_write(id),
+            Self::TempSpill => FileOpenOptions::temporary(id),
+            Self::Metadata => FileOpenOptions::durable_update(id),
+            Self::ExternalScan => FileOpenOptions::sequential_read(id),
+        }
+    }
+}
 
 /// Opaque unique token identifying a single submitted backend I/O operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -887,7 +937,7 @@ fn posix_write_at(handle: &FileHandle, offset: u64, src: &[u8]) -> Result<usize,
 mod linux_uring {
     use std::collections::{HashMap, VecDeque};
     use std::fmt;
-    use std::os::fd::RawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
@@ -896,7 +946,7 @@ mod linux_uring {
     use io_uring::{IoUring, opcode, squeue, types};
 
     use super::{IoBackend, IoCompletion, IoOp, IoOutcome, IoSubmission, IoToken};
-    use crate::fs::FileHandle;
+    use brew_filesystem::FileHandle;
 
     // Reserved completion tags keep control CQEs distinct from request tokens.
     const WAKE_USER_DATA: u64 = u64::MAX - 1;
@@ -1205,7 +1255,7 @@ mod linux_uring {
                         buf.capacity()
                     )));
                 }
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Read::new(fd, buf.as_mut_ptr(), *len as u32)
                     .offset(*offset)
                     .build()
@@ -1228,7 +1278,7 @@ mod linux_uring {
                 let remaining = len.saturating_sub(entry.write_progress);
                 // SAFETY: `entry.write_progress <= *len <= buf.capacity()`.
                 let ptr = unsafe { buf.as_ptr().add(entry.write_progress) };
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Write::new(fd, ptr, remaining as u32)
                     .offset(*offset + entry.write_progress as u64)
                     .build()
@@ -1236,7 +1286,7 @@ mod linux_uring {
                 Ok(Some(sqe))
             }
             IoOp::Fdatasync { handle } => {
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Fsync::new(fd)
                     .flags(types::FsyncFlags::DATASYNC)
                     .build()
@@ -1244,7 +1294,7 @@ mod linux_uring {
                 Ok(Some(sqe))
             }
             IoOp::Fsync { handle } => {
-                let fd = types::Fd(handle.raw_fd());
+                let fd = types::Fd(handle.file().as_raw_fd());
                 let sqe = opcode::Fsync::new(fd).build().user_data(ud);
                 Ok(Some(sqe))
             }
@@ -1763,6 +1813,8 @@ struct IoManagerInner {
     admission_timeout: Duration,
     admission: Arc<AdmissionInner>,
     buffer_pool: AlignedBufferPool,
+    #[cfg(feature = "remote-io")]
+    fs_tasks: Mutex<HashMap<IoToken, tokio::task::AbortHandle>>,
     next_token: AtomicU64,
     waiters: Mutex<HashMap<IoToken, InFlightWaiter>>,
     shutdown: AtomicBool,
@@ -1804,7 +1856,45 @@ impl SoftReclaimHook for IoReadaheadReclaimHook {
     }
 }
 
+#[cfg(feature = "remote-io")]
+type FsFuture<T> = std::pin::Pin<Box<dyn Future<Output = Result<T, BrewError>> + Send>>;
+#[cfg(feature = "remote-io")]
+struct FsRequest<T, F: FnOnce(Result<T, BrewError>)> {
+    token: IoToken,
+    inner: Arc<IoManagerInner>,
+    permit: Option<IoPermit>,
+    operation: Option<FsFuture<T>>,
+    callback: Option<F>,
+}
+#[cfg(feature = "remote-io")]
+impl<T, F: FnOnce(Result<T, BrewError>)> FsRequest<T, F> {
+    async fn run(mut self) {
+        let result = self.operation.as_mut().unwrap().await;
+        self.finish(result);
+    }
+    fn finish(&mut self, result: Result<T, BrewError>) {
+        if let Some(callback) = self.callback.take() {
+            self.inner.fs_tasks.lock().unwrap().remove(&self.token);
+            // Drop the response stream and any borrowed buffer before waking
+            // the pipeline, including when cancelled before the first poll.
+            drop(self.operation.take());
+            drop(self.permit.take());
+            callback(result);
+        }
+    }
+}
+#[cfg(feature = "remote-io")]
+impl<T, F: FnOnce(Result<T, BrewError>)> Drop for FsRequest<T, F> {
+    fn drop(&mut self) {
+        if self.callback.is_some() {
+            self.finish(Err(BrewError::cancelled("filesystem operation cancelled")));
+        }
+    }
+}
+
 struct IoManagerHandle {
+    #[cfg(feature = "remote-io")]
+    network: Mutex<Option<tokio::runtime::Runtime>>,
     inner: Arc<IoManagerInner>,
     _reclaim_guard: SoftReclaimGuard,
     dispatcher: Mutex<Option<JoinHandle<()>>>,
@@ -1812,6 +1902,11 @@ struct IoManagerHandle {
 
 impl Drop for IoManagerHandle {
     fn drop(&mut self) {
+        #[cfg(feature = "remote-io")]
+        if let Some(rt) = self.network.get_mut().unwrap().take() {
+            // The final owner can disappear inside a completion callback.
+            rt.shutdown_background();
+        }
         self.inner.shutdown.store(true, Ordering::Release);
         let handle = self
             .dispatcher
@@ -1962,6 +2057,8 @@ impl IoManager {
             admission_timeout: Duration::from_millis(cfg.admission_timeout_ms),
             admission,
             buffer_pool,
+            #[cfg(feature = "remote-io")]
+            fs_tasks: Mutex::new(HashMap::new()),
             next_token: AtomicU64::new(1),
             waiters: Mutex::new(HashMap::new()),
             shutdown: AtomicBool::new(false),
@@ -1990,6 +2087,8 @@ impl IoManager {
 
         Ok(Self {
             handle: Arc::new(IoManagerHandle {
+                #[cfg(feature = "remote-io")]
+                network: Mutex::new(None),
                 inner,
                 _reclaim_guard: reclaim_guard,
                 dispatcher: Mutex::new(Some(dispatcher)),
@@ -2285,7 +2384,7 @@ impl IoManager {
             .backend_read_bytes_total
             .fetch_add(bytes_read as u64, Ordering::Relaxed);
 
-        if !handle.is_direct_io_active() && handle.purpose().prefers_fadvise_dontneed() {
+        if !handle.is_direct_io_active() && handle.streaming() {
             handle.advise_dontneed(offset, logical_len as u64);
         }
 
@@ -2295,6 +2394,134 @@ impl IoManager {
             logical_len,
             backend_bytes: bytes_read,
         })
+    }
+
+    /// Initialize the dedicated executor at engine assembly. The server's
+    /// network runtime is never borrowed, even when the engine is embedded.
+    #[cfg(feature = "remote-io")]
+    pub fn enable_remote_io(&self, threads: usize) -> Result<(), BrewError> {
+        if threads == 0 {
+            return Err(BrewError::invalid_input("remote I/O requires workers"));
+        }
+        let mut runtime = self.handle.network.lock().unwrap();
+        if runtime.is_some() {
+            return Err(BrewError::invalid_input("remote I/O already running"));
+        }
+        *runtime = Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(threads)
+                .thread_name("brew-remote-io")
+                .enable_all()
+                .build()?,
+        );
+        Ok(())
+    }
+
+    /// Admit a filesystem range without waiting for a slot or buffer. For local
+    /// descriptors use try_submit_read_async to retain the io_uring fast path.
+    #[cfg(feature = "remote-io")]
+    pub fn try_submit_range<F>(
+        &self,
+        fs: Arc<dyn brew_filesystem::FileSystem>,
+        key: String,
+        range: std::ops::Range<u64>,
+        priority: IoPriority,
+        on_complete: F,
+    ) -> Result<IoToken, BrewError>
+    where
+        F: FnOnce(Result<IoReadSlice, BrewError>) + Send + 'static,
+    {
+        use brew_filesystem::FsCapabilities;
+        let caps = fs.capabilities();
+        if !caps.contains(FsCapabilities::RANGE_READ) {
+            return Err(BrewError::unsupported("filesystem cannot read"));
+        }
+        let len = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(|| BrewError::invalid_input("invalid filesystem range"))?;
+        let inner = Arc::clone(&self.handle.inner);
+        let (permit, mut buf) = self.try_acquire_admission(len, inner.align_bytes, priority)?;
+        let operation = async move {
+            fs.read_range_into(&key, range, &mut buf.as_mut_slice()[..len])
+                .await?;
+            inner
+                .logical_read_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+            inner
+                .logical_read_bytes_total
+                .fetch_add(len as u64, Ordering::Relaxed);
+            inner
+                .backend_read_bytes_total
+                .fetch_add(len as u64, Ordering::Relaxed);
+            Ok(IoReadSlice {
+                buf: Some(buf),
+                logical_offset: 0,
+                logical_len: len,
+                backend_bytes: len,
+            })
+        };
+        self.submit_fs(
+            permit,
+            caps.contains(FsCapabilities::BLOCKING),
+            operation,
+            on_complete,
+        )
+    }
+
+    /// Schedule nonblocking control operations (client setup, metadata or CAS).
+    /// Use try_submit_range for bulk reads. An interrupted write may have landed.
+    #[cfg(feature = "remote-io")]
+    pub fn try_submit_remote<T: Send + 'static>(
+        &self,
+        priority: IoPriority,
+        operation: impl Future<Output = Result<T, BrewError>> + Send + 'static,
+        on_complete: impl FnOnce(Result<T, BrewError>) + Send + 'static,
+    ) -> Result<IoToken, BrewError> {
+        let permit = self
+            .try_acquire_permit(priority)
+            .ok_or_else(|| BrewError::resource_exhausted("I/O slots exhausted"))?;
+        self.submit_fs(permit, false, operation, on_complete)
+    }
+    #[cfg(feature = "remote-io")]
+    fn submit_fs<T: Send + 'static>(
+        &self,
+        permit: IoPermit,
+        blocking: bool,
+        operation: impl Future<Output = Result<T, BrewError>> + Send + 'static,
+        on_complete: impl FnOnce(Result<T, BrewError>) + Send + 'static,
+    ) -> Result<IoToken, BrewError> {
+        let handle = self
+            .handle
+            .network
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or_else(|| BrewError::invalid_input("remote I/O disabled"))?
+            .handle()
+            .clone();
+        let inner = &self.handle.inner;
+        let token = self.next_token();
+        let request = FsRequest {
+            token,
+            inner: Arc::clone(inner),
+            permit: Some(permit),
+            operation: Some(Box::pin(operation)),
+            callback: Some(on_complete),
+        };
+        // A fast completion must not remove its token before insertion.
+        let mut ranges = inner.fs_tasks.lock().unwrap();
+        let future = request.run();
+        let job = if blocking {
+            let driver = handle.clone();
+            handle.spawn_blocking(move || driver.block_on(future))
+        } else {
+            handle.spawn(future)
+        };
+        ranges.insert(token, job.abort_handle());
+        Ok(token)
     }
 
     /// Submits a non-blocking asynchronous read and invokes `on_complete` when the backend finishes.
@@ -2389,9 +2616,7 @@ impl IoManager {
                 inner
                     .backend_read_bytes_total
                     .fetch_add(bytes_read as u64, Ordering::Relaxed);
-                if !handle_cb.is_direct_io_active()
-                    && handle_cb.purpose().prefers_fadvise_dontneed()
-                {
+                if !handle_cb.is_direct_io_active() && handle_cb.streaming() {
                     handle_cb.advise_dontneed(offset, logical_len as u64);
                 }
                 on_complete(Ok(IoReadSlice {
@@ -2494,7 +2719,7 @@ impl IoManager {
                 }
             };
             self.record_write_metrics(data.len(), written);
-            if handle.purpose().prefers_fadvise_dontneed() {
+            if handle.streaming() {
                 handle.advise_dontneed(offset, written as u64);
             }
             return Ok(written);
@@ -2690,6 +2915,21 @@ impl IoManager {
 
     /// Requests cancellation of an in-flight asynchronous operation.
     pub fn cancel(&self, token: IoToken) -> Result<(), BrewError> {
+        #[cfg(feature = "remote-io")]
+        {
+            let task = self
+                .handle
+                .inner
+                .fs_tasks
+                .lock()
+                .unwrap()
+                .get(&token)
+                .cloned();
+            if let Some(task) = task {
+                task.abort();
+                return Ok(());
+            }
+        }
         self.handle.inner.backend.cancel(token)
     }
 

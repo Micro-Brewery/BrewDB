@@ -178,8 +178,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | --- | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | Layer 0 · `lib` | Frozen in M0 | `M0.1` | 10 cross-layer typed IDs (incl. `CommitNumber`/`SequenceNumber`), `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`) |
 | 2 | `brew-vector` | Layer 0 · `lib` | Frozen in M0 + Extension | `M0.2` (data plane), `M3.1` (kernels) | `M0.2` freezes `Vector`, 11 `Form`s, `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `Buffer<T>`, `BufferPin`, `validate_vector_chunk_size`, `Validity`/`Live<'l>`, `Selection`, `StringView`, `DictIdentity`; `M3.1` freezes `for_each_layout!` primitives & dictionary check kernels |
-| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`, `OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
-| 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
+| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`BlockId`/`CachedBlockPin`, `OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-metastore` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Backend open. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
@@ -201,7 +201,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ## 5. Implementation plan (29 main slices, 5 standalone slices and 1 optional evolution slice)
 
-> The current workspace has 19 libraries and two binaries. M0.4 adds `brew-filesystem` for a target of 20 libraries and two binaries, 22 product crates plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
+> With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 product crates plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
 
 ---
 
@@ -213,7 +213,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** None (initial kickoff).
 - **Core Deliverables** (see [workspace.md](design/workspace.md) Sections 2–6):
   - Initialize `crates/` (19 libraries) and `bins/` (`brewdb`, `brewtap`) layout with shared root `Cargo.toml` dependency declarations;
-  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-cellar::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
+  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-cellar::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
   - Implement automated enforcement for all 8 architectural dependency guardrails in `xtask` and `deny.toml` (via `cargo metadata --format-version 1` and `cargo-deny`).
 - **Mandatory Automated Acceptance Gate:**
   - `cargo check --workspace --all-targets` passes with zero warnings;
@@ -632,7 +632,7 @@ Start after M2.3. The five slices below preserve the previous standalone protoco
 | `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
 | `M0.3` | `PR-0.3e` Metrics | `brew-common::metrics`, Runtime registration, snapshot reconciliation and concurrent histogram comparison | [workspace.md](design/workspace.md) §4.5, [runtime.md](design/runtime.md) §7.2 |
 | `M0.3` | `PR-0.3f` Process logging | `brew-common::logging` facade, `brew-runtime::logging` backend, Runtime-owned CurrentThread and queue metrics | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
-| `M0.4` | `PR-0.4a` Filesystem extraction and three backends | `brew-runtime` → `brew-filesystem`, `FileSystemConfig`, store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
+| `M0.4` | `PR-0.4a` Filesystem extraction and three backends | `brew-runtime` → `brew-filesystem`, `FileSystemConfig`, `FileSystem`, `FileSystemRegistry`, asynchronous range admission, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
 ### 6.2 Mandatory M0 CI Gate Commands
@@ -679,6 +679,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/
 
 # 5. Store Contract C1–C9 positive/negative conformance & file:// SIGKILL recovery (mandatory from M0.4)
 cargo tree -p brew-filesystem --edges normal
+cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
 cargo test -p brew-filesystem --test store_contract_c1_c9      # Covers mem://, file://, S3-compatible store & all negative wrappers
 cargo test -p brew-filesystem --test local_sigkill_recovery    # Random SIGKILL process-crash reopen verification (C9)
 ```

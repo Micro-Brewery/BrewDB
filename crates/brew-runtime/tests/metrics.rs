@@ -6,12 +6,12 @@ use brew_common::{
     Counter, DatabaseId, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
     MetricsSnapshot, QueryId,
 };
+use brew_filesystem::{FileId, FileIdentity, LocalFileSystem};
 #[cfg(feature = "keg")]
 use brew_runtime::KegAllocator;
 use brew_runtime::{
-    Allocator, BlockId, BufferManager, FileId, FileIdentity, FileOpenOptions, FileSystem,
-    IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryPool, TaskPriority, WorkerPool,
-    WorkerPoolConfig,
+    Allocator, BlockId, BufferManager, IoManager, IoManagerConfig, IoPriority, MemoryManager,
+    MemoryPool, TaskPriority, WorkerPool, WorkerPoolConfig,
 };
 
 fn value<'a>(
@@ -37,7 +37,7 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
         ..Default::default()
     })
     .unwrap();
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     let io = IoManager::new(
         IoManagerConfig {
             uring_enabled: false,
@@ -93,7 +93,9 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
     let handle = fs
         .open(
             path.to_str().unwrap(),
-            FileOpenOptions::temp_spill(FileIdentity::new(db, file, 1)).with_direct_io(false),
+            brew_runtime::OpenPurpose::TempSpill
+                .options(FileIdentity::new(db, file, 1))
+                .with_direct_io(false),
         )
         .unwrap();
     io.write_at(&handle, 0, &[7; 512], IoPriority::Normal)
@@ -182,7 +184,7 @@ fn late_component_conflict_rejects_the_whole_batch() {
         MetricUnit::Count,
     );
     registry.register_counter(last.clone(), &counter).unwrap();
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     assert!(fs.register_metrics(&mut registry).is_err());
     assert!(registry.descriptors().eq([&last]));
     counter.add(7);

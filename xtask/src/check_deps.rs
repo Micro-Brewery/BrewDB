@@ -1,6 +1,6 @@
 //! Architecture dependency guardrail validator (`cargo xtask check-deps`).
 //!
-//! Parses `cargo metadata --format-version 1` and enforces all 21 workspace
+//! Parses `cargo metadata --format-version 1` and enforces all 22 workspace
 //! members, 5-layer strict DAG rules, 8 hard dependency guardrails, and
 //! `brew-tap/client` feature isolation defined in `docs/zh/design/workspace.md`.
 
@@ -33,7 +33,7 @@ pub(crate) struct MemberSpec {
     pub(crate) dir_prefix: &'static str,
 }
 
-/// Authoritative 21 business workspace members from `docs/zh/design/workspace.md` Section 2.
+/// Authoritative 22 business workspace members from `docs/zh/design/workspace.md` Section 2.
 pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     // Layer 0
     MemberSpec {
@@ -44,6 +44,12 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     },
     MemberSpec {
         name: "brew-vector",
+        layer: 0,
+        kind: CrateKind::Lib,
+        dir_prefix: "crates/",
+    },
+    MemberSpec {
+        name: "brew-filesystem",
         layer: 0,
         kind: CrateKind::Lib,
         dir_prefix: "crates/",
@@ -168,10 +174,10 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     },
 ];
 
-/// Tooling packages that live in the Cargo workspace but are excluded from the 21 business members.
+/// Tooling packages that live in the Cargo workspace but are excluded from the 22 business members.
 const TOOLING_MEMBERS: &[&str] = &["xtask"];
 
-/// External embedded/metadata DB crates strictly forbidden across all 21 business crates.
+/// External embedded/metadata DB crates strictly forbidden across all 22 business crates.
 const BANNED_EXTERNAL_DB_CRATES: &[&str] = &[
     "rusqlite",
     "libsqlite3-sys",
@@ -355,7 +361,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         .map(|p| (p.id.as_str(), p))
         .collect();
 
-    // 1. Validate exact 21 business workspace members, target kinds, and physical directories.
+    // 1. Validate exact 22 business workspace members, target kinds, and physical directories.
     let mut member_id_by_name: BTreeMap<&str, &str> = BTreeMap::new();
     let mut member_pkg_by_name: BTreeMap<&str, &Package> = BTreeMap::new();
 
@@ -377,7 +383,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
                 violations.push(Violation {
                     rule: "workspace-members",
                     message: format!(
-                        "unexpected workspace member `{}` (not in the 21 finalized BrewDB members)",
+                        "unexpected workspace member `{}` (not in the 22 finalized BrewDB members)",
                         pkg.name
                     ),
                 });
@@ -490,7 +496,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         }
     }
 
-    // Precompute transitive normal dependency crate names for each of the 21 business members.
+    // Precompute transitive normal dependency crate names for each of the 22 business members.
     let mut reachable_by_member: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (name, id) in &member_id_by_name {
         let reach = collect_transitive_names(id, &normal_graph, &pkg_by_id);
@@ -517,6 +523,16 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         });
     }
 
+    if let Some(deps) = reachable_by_member.get("brew-filesystem") {
+        for dep in deps {
+            if spec_by_name.contains_key(dep.as_str()) && dep != "brew-common" {
+                violations.push(Violation {
+                    rule: "guardrail-3-filesystem-isolation",
+                    message: format!("`brew-filesystem` cannot depend on `{dep}`"),
+                });
+            }
+        }
+    }
     // 4. Guardrail #3: `brew-metastore` zero cellar/catalog/SQL/Layer 3-4/external DB deps.
     if let Some(reach) = reachable_by_member.get("brew-metastore") {
         for dep in reach {
@@ -545,10 +561,10 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
     // 5. Guardrail #4: `brew-cellar` zero `brew-catalog`, Layer 3/4, or heavy format crates.
     if let Some(reach) = reachable_by_member.get("brew-cellar") {
         for dep in reach {
-            if dep == "brew-catalog" {
+            if dep == "brew-catalog" || dep == "brew-metastore" {
                 violations.push(Violation {
                     rule: "guardrail-4-cellar-isolation",
-                    message: "`brew-cellar` must not depend on `brew-catalog`".to_owned(),
+                    message: format!("`brew-cellar` must not depend on `{dep}`"),
                 });
             } else if let Some(spec) = spec_by_name.get(dep.as_str())
                 && spec.layer >= 3
@@ -576,6 +592,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
     for crate_name in [
         "brew-common",
         "brew-vector",
+        "brew-filesystem",
         "brew-runtime",
         "brew-pipeline",
         "brew-vortex",
@@ -981,7 +998,8 @@ mod tests {
         let edges: &[(&str, &[&str])] = &[
             ("brew-common", &[]),
             ("brew-vector", &["brew-common"]),
-            ("brew-runtime", &["brew-common"]),
+            ("brew-filesystem", &["brew-common"]),
+            ("brew-runtime", &["brew-common", "brew-filesystem"]),
             (
                 "brew-pipeline",
                 &["brew-common", "brew-vector", "brew-runtime"],
@@ -999,7 +1017,7 @@ mod tests {
                     "brew-vector",
                     "brew-runtime",
                     "brew-pipeline",
-                    "brew-metastore",
+                    "brew-filesystem",
                     "brew-txn",
                     "brew-vortex",
                 ],
@@ -1244,6 +1262,26 @@ mod tests {
         let violations = validate_metadata(&meta);
         assert!(violations.iter().any(|v| v.rule == "guardrail-1-layering"));
         assert!(violations.iter().any(|v| v.rule == "guardrail-1-acyclic"));
+    }
+
+    #[test]
+    fn rejects_reversed_filesystem_and_cellar_edges() {
+        for (from, to, rule) in [
+            (
+                "brew-filesystem",
+                "brew-runtime",
+                "guardrail-3-filesystem-isolation",
+            ),
+            (
+                "brew-cellar",
+                "brew-metastore",
+                "guardrail-4-cellar-isolation",
+            ),
+        ] {
+            let mut meta = make_valid_metadata();
+            add_internal_dep(&mut meta, from, to);
+            assert!(validate_metadata(&meta).iter().any(|v| v.rule == rule));
+        }
     }
 
     #[test]

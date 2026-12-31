@@ -33,12 +33,12 @@ use brew_common::ConfigExtension;
 use brew_common::{BrewError, DatabaseId, QueryId};
 
 use crate::config::BufferManagerConfig;
-use crate::fs::{CachePolicy, FileHandle, FileId, FileIdentity};
 use crate::io::{IoManager, IoPriority};
 use crate::memory::{
     MemoryManager, MemoryPool, MemoryReservation, MemoryTracker, SoftReclaimGuard, SoftReclaimHook,
     SoftReclaimStage,
 };
+use brew_filesystem::{FileHandle, FileId, FileIdentity};
 
 // S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
 const MAX_S3FIFO_FREQ: u8 = 3;
@@ -1267,7 +1267,7 @@ impl BufferManager {
 
     /// Pins a cached block or loads `[offset, offset + len)` via [`IoManager`] on miss.
     ///
-    /// Enforces [`CachePolicy::SharedCache`] on `handle` (rejecting `BypassCache` handles so
+    /// Enforces [`crate::CachePolicy::SharedCache`] on `handle` (rejecting `BypassCache` handles so
     /// dual-path routing boundaries are upheld) and pre-checks the caller's query pin ceiling
     /// before issuing backend I/O.
     pub fn pin_or_load_io(
@@ -1279,11 +1279,10 @@ impl BufferManager {
         offset: u64,
         len: usize,
     ) -> Result<CachedBlockPin, BrewError> {
-        if handle.cache_policy() != CachePolicy::SharedCache {
+        if !handle.immutable() {
             return Err(BrewError::invalid_input(format!(
-                "BufferManager::pin_or_load_io requires CachePolicy::SharedCache handle (got {:?} / {:?})",
-                handle.purpose(),
-                handle.cache_policy()
+                "BufferManager::pin_or_load_io requires CachePolicy::SharedCache handle (got {:?})",
+                handle.identity()
             )));
         }
 

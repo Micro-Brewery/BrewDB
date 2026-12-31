@@ -14,3 +14,6 @@ workspace = true
 brew-common.workspace = true
 brew-runtime.workspace = true
 brew-vector.workspace = true
+
+[dev-dependencies]
+brew-filesystem.workspace = true

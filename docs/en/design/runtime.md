@@ -14,7 +14,7 @@ Following the Layer 0 topology rules defined in [workspace.md](workspace.md), th
 | --- | --- | --- | --- | --- |
 | `brew-common` | Layer 0 | None | Pure `std` zero-external-dependency foundation: cross-layer stable identifiers (`DatabaseId`, `QueryId`, etc.), `BrewError`/`ErrorKind`, and modular dotted configuration framework | Contains no thread pools, memory allocators, cache eviction policies, subsystem watermark thresholds, or I/O implementations |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | No dependency on Runtime |
-| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | Single-node shared resource and scheduling foundation: `WorkerPool`, `MemoryManager` (incl. `MemoryManagerConfig`), `BufferManager` (S3-FIFO, `FileId`/`BlockId`, and `CachedBlockPin` exposing only `as_bytes()`), I/O routing (`OpenPurpose`/`CachePolicy`), `IoManager` (`IoBackend`), and shared `Metrics` interfaces | No dependencies on Vector, SQL, Cellar or concrete network protocols. |
+| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | Single-node shared resource and scheduling foundation: `WorkerPool`, `MemoryManager` (incl. `MemoryManagerConfig`), `BufferManager` (S3-FIFO, `BlockId`, and `CachedBlockPin` exposing only `as_bytes()`), I/O routing (`OpenPurpose`/`CachePolicy`), `IoManager` (`IoBackend`), and shared `Metrics` interfaces | No dependencies on Vector, SQL, Cellar or concrete network protocols. |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | Pure Morsel-driven dataflow execution skeleton: `Source`/`Operator`/`Sink`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`, `Event`-driven dependency advancement, and `PipelineTask`/`PipelineExecutor` (suspension, lost-wakeup-free resumption, cancellation, and early state reclamation) | Must never depend on SQL parsing, Catalog, Planner, `brew-exec`, or `brew-cellar` |
 
 This split enforces two critical architectural boundaries:
@@ -546,7 +546,7 @@ With `keg`, the shared `MemoryManager` can request cleanup after synchronous rec
 
 `BufferManager` caches rereadable physical blocks for native Cellar databases (`.vortex` data blocks, 4 KiB-aligned primary-key LSM-SST blocks, Deletion Vector and metadata blob blocks). To eliminate global hash-table lock contention on high-core servers while strictly preventing cross-database, cross-file, or same-path file-replacement stale reads, the index uses:
 
-- **Globally unique `BlockId` and physical `FileId` (owned by `brew-runtime`):** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
+- **Globally unique `BlockId` and physical `FileId` (owned by `brew-filesystem`):** Strictly conforms to [workspace.md](workspace.md) Section 4.1:
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
@@ -643,17 +643,21 @@ impl Drop for CachedBlockPin {
 
 ### 6.1 `FileSystem` Capability Validation, `OpenPurpose`/`CachePolicy`, and Handle Binding
 
-**M0.4 migration target.** The M0.3b local implementation still lives in `crates/brew-runtime/src/fs.rs`. Move implementation, callers, metric registration and tests together, then delete that file and `mod fs`. Runtime imports `brew_filesystem` directly. Leave no forwarding module, compatibility alias or facade re-export.
+M0.4a moves the local implementation and physical file identity to `brew-filesystem`. Runtime imports it directly. `IoManagerConfig::filesystem_config()` projects the existing `runtime.io.direct_enabled` and `runtime.io.align_bytes` settings without duplicate registration.
 
 | Owner | Types and operations |
 | --- | --- |
-| `brew-filesystem` | `FileSystem`, `FileHandle`, `FileIdentity`, `FsCapabilities`, `FileOpenOptions`, `DirectIoFallbackEvent`, URI resolution, probing, direct I/O fallback and backend metrics |
-| `brew-runtime` | Scheduling and cache intent in `OpenPurpose`, `CachePolicy`, `FileId` / `BlockId`, `IoManager`, `BufferManager`, aligned buffer pools, reserved commit slots and backpressure |
+| `brew-filesystem` | `FileSystem`, `FileId`, `FileHandle`, `FileIdentity`, `FsCapabilities`, `FileOpenOptions`, `DirectIoFallbackEvent`, URI resolution, probing, direct I/O fallback and backend metrics |
+| `brew-runtime` | Scheduling and cache intent in `OpenPurpose`, `CachePolicy`, `BlockId`, `IoManager`, `BufferManager`, aligned buffer pools, reserved commit slots and backpressure |
 
 1. **Open and cache.** Runtime maps purpose to cache policy and per-open access options. The filesystem sees only the latter and checks capabilities before side effects. Handles bind a backend and physical version. After replacement, an old handle must read the original version or report invalidation. It cannot silently read a newer version. Runtime derives cache keys from that identity.
 2. **Configuration and dependencies.** `FileSystemConfig` owns filesystem defaults, `FileOpenOptions` describes one request and `IoManagerConfig` controls scheduling. Remove the filesystem reference to `IoManagerConfig`. Assembly separates settings and verifies existing keys and defaults. The filesystem depends directly on `brew-common`. The core Runtime build excludes the S3 client.
 3. **Backend capabilities.** Local, Memory and S3 share range reads, metadata, listing, deletion and conditional write contracts. Only local handles expose lifetime-bound descriptors to `io_uring` / POSIX. Remote requests also consume I/O admission budgets. Copy plus delete cannot implement atomic rename. Never downgrade a conditional write to an unconditional overwrite. See [C1–C9](metastore-txn.md) for M0.4 acceptance.
 4. **Boundaries.** The local backend encapsulates staging, file sync, hard links or replacement, directory sync and version reuse prevention. Standalone Cellar handles logical Head CAS retries and uncertain outcomes. Managed commits go through Metastore. Local cache and Spill never participate in durable object-store commits.
+
+**One filesystem contract.** `FileSystemRegistry` resolves an explicit storage scope and URI by longest complete mount prefix. Scope includes endpoint and credential identity. Duplicate mounts fail and resolution never falls back to another scope. `LocalFileSystem` provides path-based descriptors or a rooted conditional mount created with `at`. The rooted mode rejects raw descriptor access to prevent bypassing publication. `MemoryFileSystem` and `S3FileSystem` use the same asynchronous key methods. Test `FsCapabilities` before use. Descriptor writes and sync remain on the local handle path. Atomic rename is restricted to native same-filesystem operations.
+
+**Execution.** The optional `brew-runtime/remote-io` feature lets assembly start an independent executor with `IoManager::enable_remote_io`. The `s3` feature adds the SDK. `try_submit_range` acquires a slot and a managed buffer before dispatch. Blocking local key reads run on blocking workers. S3 streams response chunks into the admitted buffer. `try_submit_remote` admits nonblocking control futures such as client setup and Head CAS by slot. Callers own their payload budget. Both return `IoToken` for `ExecutionContext::submit_io`. Complete once after dropping the operation and slot. A cancelled write may have landed and requires protocol-level reconciliation. Running local system calls may finish after cancellation. The HTTP connector counts attempts and preserves the SDK connection pool and TLS settings. Engine startup wiring is deferred.
 
 ### 6.2 Dual-Path Routing
 

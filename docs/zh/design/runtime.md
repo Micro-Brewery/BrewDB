@@ -14,7 +14,7 @@
 | --- | --- | --- | --- | --- |
 | `brew-common` | Layer 0 | 无 | 纯 `std` 零外部依赖基座：提供跨层稳定 ID（`DatabaseId`、`QueryId` 等）、`BrewError`/`ErrorKind` 与模块化点分配置框架 | 不包含线程池、内存分配器、缓存淘汰策略、业务水位参数或 I/O 实现 |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | 不得反向依赖 Runtime |
-| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`FileId`/`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、I/O 路由（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 不得依赖 Vector、SQL、Cellar 或具体网络协议实现。 |
+| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、I/O 路由（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 不得依赖 Vector、SQL、Cellar 或具体网络协议实现。 |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | 纯 Morsel 驱动数据流执行骨架：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进与 `PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒/取消/早期状态回收） | 严禁依赖 SQL 解析、Catalog、Planner、`brew-exec` 或 `brew-cellar` |
 
 该拆分守住两条核心架构边界：
@@ -546,7 +546,7 @@ Keg 内部使用 mimalloc 2（`v2`、`no_thp`）和系统原语。工作区构�
 
 `BufferManager` 专责缓存原生库 Cellar 的可重读物理块（`.vortex` 数据块、4 KiB 对齐主键 LSM-SST 块、Deletion Vector 与元数据 Blob 块）。为在高核数并发扫描下消除全局哈希表锁竞争，同时严格防止跨库、跨文件与同路径替换引发的串读，索引采用以下设计：
 
-- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-runtime`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
+- **全局唯一块键 `BlockId` 与物理文件标识 `FileId`（归属 `brew-filesystem`）**：严格遵循 [workspace.md](workspace.md) 第 4.1 节规范：
   ```rust
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
   pub struct BlockId {
@@ -643,17 +643,21 @@ impl Drop for CachedBlockPin {
 
 ### 6.1 `FileSystem` 能力校验、`OpenPurpose`/`CachePolicy` 与句柄绑定
 
-**M0.4 迁移目标。** M0.3b 的本地实现仍在 `crates/brew-runtime/src/fs.rs`。迁移时把实现、调用方、指标注册和测试一起迁到新边界，删除该文件及 `mod fs`。Runtime 直接导入 `brew_filesystem`，不保留转发模块、兼容别名或整套重导出。
+M0.4a 已将本地文件实现及物理文件标识迁入 `brew-filesystem`，Runtime 直接引用。`IoManagerConfig::filesystem_config()` 将已有的 `runtime.io.direct_enabled` 和 `runtime.io.align_bytes` 转为文件系统默认值，避免重复注册。
 
 | 归属 | 类型与操作 |
 | --- | --- |
-| `brew-filesystem` | `FileSystem`、`FileHandle`、`FileIdentity`、`FsCapabilities`、`FileOpenOptions`、`DirectIoFallbackEvent`、URI 解析、能力探测、Direct I/O 降级与后端指标 |
-| `brew-runtime` | `OpenPurpose` 的调度和缓存意图、`CachePolicy`、`FileId` / `BlockId`、`IoManager`、`BufferManager`、对齐缓冲池、提交保留槽位与背压 |
+| `brew-filesystem` | `FileSystem`、`FileId`、`FileHandle`、`FileIdentity`、`FsCapabilities`、`FileOpenOptions`、`DirectIoFallbackEvent`、URI 解析、能力探测、Direct I/O 降级与后端指标 |
+| `brew-runtime` | `OpenPurpose` 的调度和缓存意图、`CachePolicy`、`BlockId`、`IoManager`、`BufferManager`、对齐缓冲池、提交保留槽位与背压 |
 
 1. **打开与缓存。** Runtime 将用途映射为缓存策略及单次打开所需的访问选项。文件系统只处理后者，在产生副作用前检查能力。句柄绑定后端及物理版本，路径被替换后，旧句柄应继续读原版本或报版本失效，不能静默读入新版本。Runtime 用该身份构造缓存键。
 2. **配置与依赖。** `FileSystemConfig` 管理文件系统默认值，`FileOpenOptions` 表达单次请求，`IoManagerConfig` 管理调度。移除文件系统对 `IoManagerConfig` 的引用，由装配方拆分配置并核对已有键和默认值。文件系统直接依赖 `brew-common`，Runtime 核心构建不引入 S3 客户端。
 3. **后端差异。** Local、Memory 和 S3 共享范围读、元数据、列举、删除与条件写契约。只有本地句柄向 `io_uring` / POSIX 后端提供受生命周期保护的文件描述符。远端请求同样受 I/O 准入约束。禁止把 Copy + Delete 当作原子 rename，禁止将条件写降级为无条件覆盖。M0.4 验收见 [C1–C9](metastore-txn.md)。
 4. **边界。** 本地后端封装暂存、文件同步、硬链接或替换、目录同步与版本防复用。Cellar 独立实现负责 Head CAS 的业务重试和不确定写判定。托管实现通过 Metastore 提交。对象存储模式下本地缓存和 Spill 不参与持久提交。
+
+**统一文件系统。** `FileSystemRegistry` 在显式存储作用域内按 URI 最长完整挂载前缀解析。作用域包含端点及凭据身份，拒绝重复挂载，禁止跨作用域回退。`LocalFileSystem` 提供本地路径句柄，也可用 `at` 创建限定根目录的条件写挂载。后者拒绝直接打开描述符，避免绕过发布协议。`MemoryFileSystem`、`S3FileSystem` 共用异步键操作接口，调用前检查 `FsCapabilities`。描述符写入和同步保留在本地句柄路径，仅支持原生同文件系统的原子重命名。
+
+**执行。** 可选 `brew-runtime/remote-io` 特性允许装配方用 `IoManager::enable_remote_io` 启动独立执行器，`s3` 特性额外启用 SDK。`try_submit_range` 在提交前一起取得槽位和受管缓冲区，本地阻塞键读取在阻塞工作线程上运行，S3 将响应分块写入已获批的缓冲区。`try_submit_remote` 按槽位准入客户端初始化、Head CAS 等非阻塞控制操作，调用方负责请求载荷预算。两个接口均返回 `IoToken`，可接入 `ExecutionContext::submit_io`。操作及槽位释放后仅通知一次。取消写入后仍需协议层核实结果，已执行的本地系统调用可能在取消后完成。HTTP 连接器统计请求尝试次数，保留 SDK 连接池和 TLS 设置。Engine 启动装配留待后续实现。
 
 ### 6.2 双路径路由
 
