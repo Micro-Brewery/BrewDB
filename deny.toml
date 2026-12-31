@@ -32,7 +32,7 @@ highlight = "all"
 # - Strictly forbid external embedded/local metadata databases everywhere in BrewDB.
 # - Restrict heavy external format ecosystems (parquet / csv / arrow) exclusively to `brew-formats`.
 deny = [
-  { crate = "slatedb", wrappers = ["brew-ledger-slate"], reason = "Only the Ledger backend probe may use SlateDB (Guardrail #8)" },
+  { crate = "slatedb", wrappers = ["brew-ledger-slate"], reason = "Only the Ledger backend may use SlateDB (Guardrail #8)" },
   # External metadata databases (strictly forbidden by Object-Native Metastore architecture)
   { crate = "rusqlite", reason = "BrewDB uses Object-Native Cellar Metastore; external metadata DBs are forbidden (Guardrail #3/#8)" },
   { crate = "libsqlite3-sys", reason = "BrewDB uses Object-Native Cellar Metastore; external metadata DBs are forbidden (Guardrail #3/#8)" },

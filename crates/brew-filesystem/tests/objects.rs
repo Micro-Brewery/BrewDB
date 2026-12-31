@@ -18,6 +18,10 @@ async fn exercise(s: &dyn FileSystem) {
     let mut buf = [0; 3];
     s.read_range_into(&key, 1..4, &mut buf).await.unwrap();
     assert_eq!(&buf, b"rig");
+    let partial = s.get_range(&key, 1..100).await.unwrap();
+    assert_eq!(partial.bytes, b"riginal");
+    assert_eq!(partial.meta.size, 8);
+    assert_eq!(partial.meta.version, v);
     assert!(s.read_range_into(&key, 1..100, &mut [0; 99]).await.is_err());
     assert!(s.get_if_changed(&key, Some(&v)).await.unwrap().is_none());
     for invalid in ["*", &format!("{v}, {v}")] {
@@ -37,6 +41,17 @@ async fn exercise(s: &dyn FileSystem) {
     s.delete(&key).await.unwrap();
     assert!(s.list(&dir).await.unwrap().is_empty());
     assert_eq!(s.get(&key).await.unwrap_err().kind(), ErrorKind::NotFound);
+    s.overwrite(&key, b"one").await.unwrap();
+    let version = s.overwrite(&key, b"two").await.unwrap();
+    let object = s.get(&key).await.unwrap();
+    assert_eq!(object.bytes, b"two");
+    assert_eq!(object.meta.version, version);
+    let entries = s.list_with_metadata(&dir).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, key);
+    assert_eq!(entries[0].1.version, version);
+    assert_eq!(entries[0].1.size, object.meta.size);
+    s.delete(&key).await.unwrap();
     for bad in ["", "/abs", "a/../b", "a//b", "a/.brew-fs/clock", "a/./b"] {
         assert_eq!(
             s.put_immutable(bad, b"invalid").await.unwrap_err().kind(),

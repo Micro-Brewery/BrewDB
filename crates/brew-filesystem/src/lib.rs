@@ -363,6 +363,12 @@ pub struct Object {
     pub bytes: Vec<u8>,
 }
 
+pub(crate) enum Publish<'a> {
+    Create,
+    Update(&'a str),
+    Overwrite,
+}
+
 /// A conditional conflict is AlreadyExists. Other write errors may have landed.
 /// Resolve uncertain mutable writes at the catalog layer using the original attempt.
 /// Key operations return Send futures. Dispatch BLOCKING backends on I/O workers.
@@ -376,6 +382,10 @@ pub trait FileSystem: Send + Sync {
 
     /// Never emulate rename with copy and delete.
     async fn rename(&self, _from: &str, _to: &str) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    /// Atomically publish bytes regardless of any previous version.
+    async fn overwrite(&self, _key: &str, _data: &[u8]) -> std::io::Result<String> {
         Err(ErrorKind::Unsupported.into())
     }
     async fn put_immutable(&self, _key: &str, _data: &[u8]) -> std::io::Result<String> {
@@ -405,6 +415,15 @@ pub trait FileSystem: Send + Sync {
     async fn metadata(&self, _key: &str) -> std::io::Result<ObjectMeta> {
         Err(ErrorKind::Unsupported.into())
     }
+    /// Return bytes and whole-object metadata from the same version. The
+    /// half-open range must start inside the object. Clip its end at EOF.
+    async fn get_range(&self, key: &str, range: Range<u64>) -> std::io::Result<Object> {
+        let mut object = self.get(key).await?;
+        let end = range.end.min(object.bytes.len() as u64);
+        range_len(&(range.start..end))?;
+        object.bytes = object.bytes[range.start as usize..end as usize].to_vec();
+        Ok(object)
+    }
     /// Exact, nonempty, half-open range. Short reads fail.
     async fn read_range_into(
         &self,
@@ -415,6 +434,19 @@ pub trait FileSystem: Send + Sync {
     /// List descendants of a directory, with the empty directory denoting the root.
     async fn list(&self, _dir: &str) -> std::io::Result<Vec<String>> {
         Err(ErrorKind::Unsupported.into())
+    }
+    /// List descendants with their metadata. Remote stores can satisfy this
+    /// from the listing itself, without a separate request for every key.
+    async fn list_with_metadata(&self, dir: &str) -> std::io::Result<Vec<(String, ObjectMeta)>> {
+        let mut entries = Vec::new();
+        for key in self.list(dir).await? {
+            match self.metadata(&key).await {
+                Ok(meta) => entries.push((key, meta)),
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(entries)
     }
     async fn delete(&self, _key: &str) -> std::io::Result<()> {
         Err(ErrorKind::Unsupported.into())

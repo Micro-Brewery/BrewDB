@@ -69,6 +69,14 @@ impl S3FileSystem {
     pub fn http_attempts(&self) -> u64 {
         self.http.attempts()
     }
+    async fn range_response(&self, k: &str, r: Range<u64>) -> Result<object_store::GetResult> {
+        range_len(&r)?;
+        let opts = GetOptions {
+            range: Some(r.into()),
+            ..Default::default()
+        };
+        self.client.get_opts(&path(k)?, opts).await.map_err(convert)
+    }
     async fn put(&self, k: &str, data: &[u8], mode: PutMode) -> Result<String> {
         let p = path(k)?;
         let res = self
@@ -87,6 +95,9 @@ impl FileSystem for S3FileSystem {
             .union(FsCapabilities::CONDITIONAL)
     }
 
+    async fn overwrite(&self, k: &str, data: &[u8]) -> Result<String> {
+        self.put(k, data, PutMode::Overwrite).await
+    }
     async fn put_immutable(&self, k: &str, data: &[u8]) -> Result<String> {
         self.put(k, data, PutMode::Create).await
     }
@@ -126,19 +137,24 @@ impl FileSystem for S3FileSystem {
     async fn metadata(&self, k: &str) -> Result<ObjectMeta> {
         meta(self.client.head(&path(k)?).await.map_err(convert)?)
     }
+    async fn get_range(&self, k: &str, r: Range<u64>) -> Result<Object> {
+        let response = self.range_response(k, r.clone()).await?;
+        let meta = meta(response.meta.clone())?;
+        let expected = r.start..r.end.min(meta.size);
+        if response.range != expected {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let bytes = response.bytes().await.map_err(convert)?.to_vec();
+        if bytes.len() != range_len(&expected)? {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        Ok(Object { meta, bytes })
+    }
     async fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> Result<()> {
         if range_len(&r)? != dst.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        let opts = GetOptions {
-            range: Some(r.clone().into()),
-            ..Default::default()
-        };
-        let response = self
-            .client
-            .get_opts(&path(k)?, opts)
-            .await
-            .map_err(convert)?;
+        let response = self.range_response(k, r.clone()).await?;
         if response.range != r {
             return Err(ErrorKind::UnexpectedEof.into());
         }
@@ -157,20 +173,28 @@ impl FileSystem for S3FileSystem {
         Ok(())
     }
     async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        Ok(self
+            .list_with_metadata(dir)
+            .await?
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect())
+    }
+    async fn list_with_metadata(&self, dir: &str) -> Result<Vec<(String, ObjectMeta)>> {
         let prefix = if dir.is_empty() {
             None
         } else {
             Some(path(dir)?)
         };
-        let mut keys: Vec<String> = self
+        let mut entries: Vec<_> = self
             .client
             .list(prefix.as_ref())
-            .map_ok(|m| m.location.to_string())
+            .map_err(convert)
+            .and_then(|m| async move { Ok((m.location.to_string(), meta(m)?)) })
             .try_collect()
-            .await
-            .map_err(convert)?;
-        keys.sort();
-        Ok(keys)
+            .await?;
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(entries)
     }
     async fn delete(&self, k: &str) -> Result<()> {
         self.client.delete(&path(k)?).await.map_err(convert)

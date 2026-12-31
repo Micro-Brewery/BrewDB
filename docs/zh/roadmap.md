@@ -182,7 +182,7 @@ flowchart LR
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`、`FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 系统元数据、托管表版本与事务恢复，后端待定 |
-| 23 | `brew-ledger-slate` | Layer 1 · `test` | M1.2c | `M1.2c-1` | 嵌入式后端验证，无生产接口。 |
+| 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
 | 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
@@ -202,7 +202,7 @@ flowchart LR
 
 ## 5. 实施清单（29 个主线 Slice、5 个独立模式 Slice、1 个可选演进 Slice）
 
-> 工作区共有 20 个库、2 个二进制和 1 个仅含测试的后端验证包，共 23 个业务成员，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
+> 工作区共有 21 个库、2 个二进制，共 23 个业务成员，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
 
 ---
 
@@ -280,7 +280,7 @@ flowchart LR
 - **M1.2a** 将 Ledger 操作异步化，支持 `Arc<dyn Ledger>`。执行 `cargo test -p brew-ledger` 验证 `Send`、未轮询取消及发布后丢应答。
 - **M1.2b** 统一使用按 Revision 校验的条件 `Put`，分页从第一页起固定当前快照，验证读己写、条件冲突、写偏斜、幻读、回滚和重试。
 - **M1.2c-1** 将 MSRV 升至 Rust 1.91，统一 `object_store` 0.14.2。仅在 `brew-ledger-slate` 集成测试中引入 SlateDB 0.19.0，关闭默认特性。验证本地事务、持久确认和重开读取。
-- **M1.2c-2** 在 `brew-ledger-slate` 实现 `SlateLedger` 和私有 `SlateObjectStore`，通过 BrewDB `FileSystem` 访问存储。单独评审生产依赖边界。
+- **M1.2c-2** 在 `brew-ledger-slate` 实现 `SlateLedger` 和私有 `SlateFileSystem`，通过 BrewDB `FileSystem` 访问存储。单独评审生产依赖边界。
 - **M1.2c-3** 按实际调用补齐文件系统能力，验证本地目录与对象存储的条件写、恢复、写者隔离和性能。
 - **前置依赖**：`M1.1`。在选定的真实后端实现 Catalog 注册、数据库挂载和版本化读写，定义初始化、打开与格式校验。账号和系统设置在各自功能接入时复用相同机制。
 - **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
@@ -659,7 +659,7 @@ cargo deny check bans                                         # 拦截非法外�
 cargo tree -p brew-cellar --edges normal                      # 断言零 SQL / brew-catalog / brew-formats / parquet / csv
 cargo tree -p brew-ledger --edges normal                   # 断言零 brew-cellar / SQL / 外部元数据 DB
 cargo +1.91.0 check --locked --workspace --all-targets --features brew-filesystem/s3
-cargo test --locked -p brew-ledger-slate --test slate_contract
+cargo test --locked -p brew-ledger-slate
 cargo tree -p brewtap --edges normal,features                 # 断言启用 brew-tap/client 且零 brew-engine / brew-server / brew-runtime
 cargo tree -p brew-server --edges normal,features             # 断言严禁启用 brew-tap/client
 cargo tree -p brew-vector --edges normal                      # 断言零 brew-runtime / arrow / parquet / 网络库
@@ -692,6 +692,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # 不启用 brew-r
 cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # 为一次性 MinIO 测试桶设置 AWS_ENDPOINT、AWS_REGION、AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 和 BREW_TEST_BUCKET。仅在本机 HTTP 测试时设置 AWS_ALLOW_HTTP=true。
+cargo test --locked -p brew-ledger-slate --features s3 --test s3
 cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
 cargo test -p brew-filesystem --test local_sigkill_recovery    # 随机进程 SIGKILL 强杀重开恢复（C9）

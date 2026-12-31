@@ -5,17 +5,24 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "SlateDB backend integration checks for BrewDB Ledger"
+description = "Persistent BrewDB Ledger backed by SlateDB"
 publish = false
 
 [lints]
 workspace = true
 
-[[test]]
-name = "slate_contract"
-path = "tests/slate_contract.rs"
+[features]
+s3 = ["brew-filesystem/s3"]
+
+[dependencies]
+brew-common.workspace = true
+brew-ledger.workspace = true
+brew-filesystem.workspace = true
+async-trait.workspace = true
+futures-util.workspace = true
+object_store.workspace = true
+slatedb.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 object_store = { workspace = true, features = ["fs"] }
-slatedb.workspace = true
-tokio.workspace = true

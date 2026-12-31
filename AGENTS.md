@@ -8,7 +8,7 @@
 
 ## Code and tests
 
-- The [workspace design](docs/en/design/workspace.md) covers 20 libraries and the brew-ledger-slate integration test package in `crates/` and two binaries in `bins/` (`brewdb` and `brewtap`). Cargo also includes `xtask/` as tooling. Respect the five layers, eight dependency rules and client feature isolation.
+- The [workspace design](docs/en/design/workspace.md) covers 21 libraries in `crates/` and two binaries in `bins/` (`brewdb` and `brewtap`). Cargo also includes `xtask/` as tooling. Respect the five layers, eight dependency rules and client feature isolation.
 - Introduce real contracts in the owning slice. Leave unstarted crates alone. Record future constraints in the design without adding placeholder APIs, modules or tests. Update all callers, tests and the bilingual L2 design together when changing a frozen interface.
 - Consult equivalent implementations in DuckDB, DataFusion or Velox. Adapt established names to Rust, use consistent BrewDB terms and review names and responsibilities before committing. Avoid unnecessary abstractions.
 - Add positive and negative tests alongside changes. Use crate unit tests and crate-local integration tests for public APIs, controlled interleavings, cancellation and fault injection.

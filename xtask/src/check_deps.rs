@@ -14,7 +14,6 @@ use serde::Deserialize;
 pub(crate) enum CrateKind {
     Lib,
     Bin,
-    Test,
 }
 
 impl CrateKind {
@@ -22,7 +21,6 @@ impl CrateKind {
         match self {
             Self::Lib => "lib",
             Self::Bin => "bin",
-            Self::Test => "test",
         }
     }
 }
@@ -78,7 +76,7 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     MemberSpec {
         name: "brew-ledger-slate",
         layer: 1,
-        kind: CrateKind::Test,
+        kind: CrateKind::Lib,
         dir_prefix: "crates/",
     },
     MemberSpec {
@@ -672,13 +670,11 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         .filter(|p| metadata.workspace_members.contains(&p.id))
     {
         for dep in &pkg.dependencies {
-            if dep.name == "slatedb"
-                && (pkg.name != "brew-ledger-slate" || dep.kind.as_deref() != Some("dev"))
-            {
+            if dep.name == "slatedb" && (pkg.name != "brew-ledger-slate" || dep.kind.is_some()) {
                 violations.push(Violation {
                     rule: "guardrail-8-slate-isolation",
                     message: format!(
-                        "{} may not link SlateDB outside brew-ledger-slate dev-dependencies",
+                        "{} may not link SlateDB outside brew-ledger-slate normal dependencies",
                         pkg.name
                     ),
                 });
@@ -707,7 +703,9 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         // Transitive normal dependency checks.
         if let Some(reach) = reachable_by_member.get(member_name) {
             for dep in reach {
-                if dep == "slatedb" || is_banned_external_db(dep) {
+                if (dep == "slatedb" && *member_name != "brew-ledger-slate")
+                    || is_banned_external_db(dep)
+                {
                     violations.push(Violation {
                         rule: "guardrail-8-no-external-db",
                         message: format!(
@@ -1029,7 +1027,10 @@ mod tests {
                 &["brew-common", "brew-vector", "brew-runtime"],
             ),
             ("brew-ledger", &["brew-common"]),
-            ("brew-ledger-slate", &[]),
+            (
+                "brew-ledger-slate",
+                &["brew-common", "brew-ledger", "brew-filesystem"],
+            ),
             ("brew-txn", &["brew-common", "brew-runtime"]),
             (
                 "brew-vortex",
@@ -1318,10 +1319,23 @@ mod tests {
     }
 
     #[test]
-    fn confines_slate_to_backend_tests() {
+    fn rejects_transitive_slate_leaks() {
+        let mut meta = make_valid_metadata();
+        add_external_dep(&mut meta, "brew-ledger-slate", "slatedb");
+        add_internal_dep(&mut meta, "brew-cellar", "brew-ledger-slate");
+        assert!(
+            validate_metadata(&meta).iter().any(
+                |v| v.rule == "guardrail-8-no-external-db" && v.message.contains("brew-cellar")
+            )
+        );
+    }
+
+    #[test]
+    fn confines_slate_to_backend() {
         for (member, kind, allowed) in [
-            ("brew-ledger-slate", Some("dev"), true),
-            ("brew-ledger-slate", None, false),
+            ("brew-ledger-slate", Some("dev"), false),
+            ("brew-ledger-slate", None, true),
+            ("brew-ledger-slate", Some("build"), false),
             ("brew-common", Some("dev"), false),
             ("brew-cellar", Some("build"), false),
             ("brew-engine", None, false),

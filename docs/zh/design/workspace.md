@@ -29,7 +29,7 @@
 
 ## 2. Cargo Workspace 目录与完整 Crate 清单
 
-工作区共有 20 个库、2 个二进制和 1 个仅含测试的后端验证包，共 23 个业务成员，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
+工作区共有 21 个库、2 个二进制，共 23 个业务成员，另计工具 `xtask`。五层依赖保持单向，同层依赖也必须无环。
 
 ### Layer 0 · 基础类型、内存数据面与执行骨架（零重生态依赖）
 
@@ -46,7 +46,7 @@
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
 | 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | `brew-common` |
-| 23 | `brew-ledger-slate` | `test` | M1.2c-1 验证 SlateDB 事务、持久确认与重开读取。 | 无 |
+| 23 | `brew-ledger-slate` | `lib` | 持久化 Ledger 及私有文件系统适配器。 | `brew-common`, `brew-filesystem`, `brew-ledger` |
 | 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、物理文件统计（`VortexFileStats`）与可合并 HLL/KMV Sketch 同步生成、将 `brew-runtime::CachedBlockPin` 桥接至 `brew-vector::Buffer::Pinned` 并映射物理编码至核心压缩形态，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
 
@@ -246,13 +246,13 @@ Layer 0
 | 7 | `brew-server` 使用 `brew-tap` 默认不开启 `client` feature | `brew-server` 仅启用 `brew-tap` 的协议编解码默认 feature | `brew-server` 的依赖树中启用 `brew-tap/client` | 将客户端连接 SDK 依赖引入数据库服务端；CI `cargo metadata` / `cargo tree` feature 断言失败 |
 | 8 | 第三方重格式互操作生态仅限 `brew-formats` | `parquet`、`csv`、外部 JSON 解析及通用 `arrow` 生态作为正式依赖仅允许出现在 `brew-formats`（测试辅助仅允许出现在 `dev-dependencies`） | 其他任意库或二进制的正常依赖树引入 `parquet`、`csv` 或外部元数据 DB 依赖 | 导致外部互操作依赖侵入内核或存储格式；CI 依赖图与 `cargo-deny` 直接失败 |
 
-规则 8 仅允许 `brew-ledger-slate` 在开发依赖中直接引用 `slatedb`。所有业务成员的生产依赖树继续禁止 SlateDB。
+规则 8 仅允许 `brew-ledger-slate` 在普通依赖中引入 `slatedb`，其他业务成员的生产依赖树禁止 SlateDB。
 
 ## 6. 落地目录布局与验收清单
 
 ### 6.1 推荐的 Cargo Workspace 物理目录布局
 
-推荐将 **20 个库 Crate 统一放置在 `crates/` 下**，将 **2 个二进制入口放置在 `bins/` 下**，使库边界与可执行产物入口一目了然；根 `Cargo.toml` 统一声明 Workspace 成员、共享版本与依赖版本，辅以 `deny.toml` 和 `xtask/` 承载自动化依赖校验与协议模型检验入口。
+推荐将 **21 个库 Crate 统一放置在 `crates/` 下**，将 **2 个二进制入口放置在 `bins/` 下**，使库边界与可执行产物入口一目了然；根 `Cargo.toml` 统一声明 Workspace 成员、共享版本与依赖版本，辅以 `deny.toml` 和 `xtask/` 承载自动化依赖校验与协议模型检验入口。
 
 ```text
 .
@@ -265,7 +265,7 @@ Layer 0
 │   ├── brew-runtime/           # Layer 0
 │   ├── brew-pipeline/          # Layer 0
 │   ├── brew-ledger/            # Layer 1 (BrewDB metadata service)
-│   ├── brew-ledger-slate/      # Layer 1 (SlateDB integration tests)
+│   ├── brew-ledger-slate/      # Layer 1 (SlateDB backend)
 │   ├── brew-txn/               # Layer 1
 │   ├── brew-vortex/            # Layer 1
 │   ├── brew-cellar/            # Layer 2（Cellar 状态机 / Mem-tier / DV / Compaction / 3-Part GC / 2PC）
@@ -292,7 +292,7 @@ Layer 0
 
 在初始化 Cargo Workspace 骨架并引入 CI 门禁时，必须逐项通过以下可执行静态验收：
 
-1. **完整依赖图与层级护栏校验**：运行基于 `cargo metadata --format-version 1` 的依赖校验命令，断言全部 23 个成员（20 库 + 2 二进制 + 1 测试包）均归属既定层级、全图严格无环，且第 5 节全部 8 条硬禁令零违例。
+1. **完整依赖图与层级护栏校验**：运行基于 `cargo metadata --format-version 1` 的依赖校验命令，断言全部 23 个成员（21 库 + 2 二进制）均归属既定层级、全图严格无环，且第 5 节全部 8 条硬禁令零违例。
 2. **Cellar 独立性与零 SQL/重格式依赖校验**：执行 `cargo check -p brew-cellar` 编过，并通过 `cargo tree -p brew-cellar --edges normal` 验证依赖树仅包含 Layer 0 与 Layer 1（`brew-txn`、`brew-vortex`），不包含 `brew-ledger`, `brew-catalog`、`brew-parser`、`brew-planner`、`brew-expr`、`brew-functions`、`brew-exec`、`brew-formats`、`parquet`、`csv` 或 Layer 4 crate。
 3. **隔离验证。** 检查 `brew-ledger` 和 `brew-filesystem` 的普通依赖树，执行规则 3，并单独核验 Runtime 基础构建不会启用远端客户端。
 4. **客户端零服务端与引擎依赖校验**：执行 `cargo check -p brewtap` 编过，并通过 `cargo tree -p brewtap --edges normal` 验证依赖树中不包含 `brew-engine`、`brew-server`、`brew-pgwire` 及 `brew-runtime`。
