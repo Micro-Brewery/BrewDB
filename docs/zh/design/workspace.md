@@ -230,6 +230,27 @@ Layer 0 · 基础数据面与执行骨架|                              |      |
 
 独立的 `HistogramSnapshot` 从已复制的桶计算样本数。并发写入时，各桶、极值、截断数和总和的两个字可能对应不同时刻，进位也可能尚未完成。精确统计应在写入静止后采集。空分布各结果为零。分位按浮点数计算秩并向上取整，报告所在槽的闭区间上界，最高不超过实测最大值。槽量化误差小于截断值的 1%。分位参数非正或为 NaN 时返回最小值，大于等于一时返回最大值。`buckets()` 依次列出非空闭区间及各自计数。合并用于互不重叠的样本集，上限不符时在修改前拒绝，不能叠加同一来源的连续累计快照。计数在 `u64::MAX` 饱和，溢出时 `overflowed()` 为真，总和报告 `u128::MAX`，此时不应使用均值或分位。
 
+### 4.6 进程日志
+
+[`brew-common::logging`](../../../crates/brew-common/src/logging/mod.rs) 提供纯标准库门面。宏使用 `Level`、静态调用点元数据，以及带类型化 `LogField` 的通用 `LogRecord`。`Logger: Send + Sync` 提供 `enabled`、`log` 和 `flush`。common 无需了解任务、过滤规则、输出队列或指标。各调用方共用一次进程注册。
+
+[`brew-runtime::logging`](../../../crates/brew-runtime/src/logging/mod.rs) 持有唯一后端。应用启动覆盖值前调用 `LogConfig::register(&mut options)`，通过 `config_namespace!` 原子注册两个启动冻结的命名空间。服务在创建工作线程前，用同一服务注册表和实现 `Write + Send + 'static` 的输出（标准错误或文件）调用一次 `RuntimeLogger::start(&options, &mut registry, output)`。启动预留失败后可重试，发布成功后进程内不能再次安装。持有返回的守卫直至工作线程退出，再调用 `shutdown()`。Drop 也排空，但忽略错误。服务入口的装配归 M5.1。
+
+| 启动键 | 默认值 | 校验 |
+| --- | --- | --- |
+| `log.level` | `info` | 从静默到详细依次为 `off`、`error`、`warn`、`info`、`debug`、`trace` |
+| `log.format` | `json` | `json` 或 `text` |
+| `log.filter` | 空 | 逗号分隔的 `module=level` 规则，模块唯一，例如 `brew_runtime=warn,brew_runtime::io=debug`。按完整 `::` 段匹配，最长前缀优先。 |
+| `log.queue.capacity` | 4096 | 1–65536 条。假设每秒 4 万条，可容纳约 102 ms 的输出停顿。按每条 512 字节估计，载荷约为 2 MiB。这些是选型假设，字符串实际长度可变，没有字节硬上限。 |
+
+`error!`、`warn!`、`info!`、`debug!`、`trace!` 默认使用 `module_path!()`。模块顶部按需导入，例如 `use brew_common::{warn, error};`。调用示例为 `info!(target: "io", event_code: "READ", { bytes: n, cached: true }, "read {} blocks", count)`。
+
+每个宏调用点只用一个原子标志缓存永久拒绝结果。首次检查的进程级上限包含所有模块覆盖与应急 WARN 阈值。Runtime 按顺序匹配一次规则。注册前、写线程防递归、队满与关闭阶段的临时判断均不进入缓存。禁用事件不加锁、不求值参数、不分配、不读取身份。通过检查后复用同一日志对象引用。字面量消息可以借用静态文本。Runtime 对敏感字段脱敏，去掉手填身份字段，读取一次 [CurrentThread](current-thread.md)。
+
+队满时所有级别均丢弃新事件。为处理竞争，预留容量和调用 `sync_channel` 的 `try_send` 时短暂持读锁保护发送端生命周期。写线程逐行编码输出。显式调用 `brew_common::logging::flush()` 时，按 FIFO 发送请求并等待写线程确认。关闭时先停止接收，再排空、刷新并等待写线程结束。输出永久阻塞也会拖住显式刷新和关闭。
+
+服务注册表只注册一批无标签指标。`log.written_total` 统计主输出写成功次数，`log.dropped_total` 统计队满和断连拒绝次数，`log.write_errors_total` 统计写入和刷新失败次数。`log.queue.depth` 包含预留槽位，排除正在写的记录。`log.queue.capacity` 固定。关闭后仍可读最终计数，尽力写入的应急标准错误不计入主输出。参见[事件与隐私规则](server.md#64-结构化运行日志与关键诊断事件)和[实测](../../perf/4-logging.md)。
+
 ## 5. 架构依赖护栏与自动化校验（CI 强制规则）
 
 以下 8 条架构硬禁令须在 Workspace 建立之初即通过 `cargo metadata --format-version 1` 依赖图脚本与 `cargo-deny` 纳入 CI 强制门禁，任何违背均直接阻断合并：

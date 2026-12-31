@@ -26,8 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use brew_common::ConfigExtension;
-use brew_common::{BrewError, ErrorKind};
+use brew_common::{BrewError, ConfigExtension, ErrorKind, warn};
 
 use crate::allocator::{Allocation, Allocator};
 use crate::config::{IoManagerConfig, MIN_IO_ALIGN_BYTES};
@@ -1901,6 +1900,10 @@ impl IoManager {
             }
         };
 
+        if cfg.uring_enabled && !io_uring_active {
+            warn!(event_code: "IO_URING_FALLBACK",
+                { threads: cfg.posix_pool_threads }, "io_uring unavailable, using POSIX pool");
+        }
         Self::from_parts(
             cfg,
             memory_manager,

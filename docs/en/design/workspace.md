@@ -230,6 +230,27 @@ A `MetricDescriptor` has a dotted name, description, kind, unit and up to eight 
 
 A detached `HistogramSnapshot` computes count from the copied slots. During writes the slots, extrema, clamp count and sum words can describe different instants, including a pending carry. Use a quiescent snapshot for exact statistics. Empty results are zero. Quantiles use nearest rank with floating-point rank calculation and report the inclusive slot high capped by the observed maximum. The slot error is below 1% of the clipped value. Nonpositive quantiles and NaN return the minimum, and values at or above one return the maximum. `buckets()` lists nonempty inclusive intervals with individual counts. Merge adds disjoint sample sets and rejects mismatched limits before mutation. Do not merge successive cumulative snapshots of one source. Counts saturate at `u64::MAX`. On overflow, `overflowed()` is true, sum reports `u128::MAX`, and consumers must disregard means and quantiles.
 
+### 4.6 Process logging
+
+[`brew-common::logging`](../../../crates/brew-common/src/logging/mod.rs) provides a std-only facade. The macros use `Level`, static callsite metadata and a generic `LogRecord` with typed `LogField` values. A `Logger: Send + Sync` implements `enabled`, `log` and `flush`. Common knows nothing about tasks, filters, output queues or metrics. All callers share the same registration.
+
+[`brew-runtime::logging`](../../../crates/brew-runtime/src/logging/mod.rs) owns the sole backend. Call `LogConfig::register(&mut options)` before applying overrides to install both frozen namespaces atomically via `config_namespace!`. The service calls `RuntimeLogger::start(&options, &mut registry, output)` once before creating workers, using the service registry and a `Write + Send + 'static` output such as stderr or a file. The startup reservation permits retry on failure. Publication permanently claims the process slot. Keep the returned guard until workers exit, then call `shutdown()`. Drop drains but ignores errors. Service assembly belongs to M5.1.
+
+| Startup key | Default | Validation |
+| --- | --- | --- |
+| `log.level` | `info` | `off`, `error`, `warn`, `info`, `debug`, `trace` in increasing verbosity |
+| `log.format` | `json` | `json` or `text` |
+| `log.filter` | empty | Comma-separated unique `module=level` rules, e.g. `brew_runtime=warn,brew_runtime::io=debug`. Match complete `::` segments, longest prefix first. |
+| `log.queue.capacity` | 4096 | 1–65536 records. At a hypothetical 40,000 records/s, 4096 absorbs about 102 ms of stalled output. At 512 bytes per record the payload would be 2 MiB. These are sizing assumptions. Strings vary in size and there is no byte cap. |
+
+`error!`, `warn!`, `info!`, `debug!` and `trace!` default to `module_path!()`. Import only the macros used at module scope, e.g. `use brew_common::{warn, error};`. For example, `info!(target: "io", event_code: "READ", { bytes: n, cached: true }, "read {} blocks", count)`.
+
+Each expansion caches only permanent rejection in one atomic flag. A cold call checks the process ceiling including all overrides and the emergency WARN threshold. Runtime applies the ordered rules once. Pre-registration, writer recursion, saturation and shutdown decisions never poison the cache. Disabled events take no lock, evaluate no arguments, allocate nothing and read no identity. An admitted call reuses the selected logger reference. Literal messages can borrow static text. Runtime masks sensitive fields, removes manual identity keys and captures [CurrentThread](current-thread.md) once.
+
+A full queue drops new events at every severity. A short shared lock protects sender lifetime during reservation and `sync_channel` `try_send` to handle races. The writer encodes and writes each line. Explicit `brew_common::logging::flush()` sends a FIFO request and waits for a writer acknowledgement. Closing stops admission, drains, flushes and joins. A blocked output can delay explicit flush and shutdown indefinitely.
+
+Register one unlabeled batch in the service registry. `log.written_total` counts successful primary writes, `log.dropped_total` counts capacity and disconnect rejections, and `log.write_errors_total` counts failed writes and flushes. `log.queue.depth` includes reservations and excludes the record being written. `log.queue.capacity` is fixed. Final counts remain readable. Emergency stderr writes are best effort and excluded. See [event and privacy rules](server.md#64-structured-runtime-logs-and-key-diagnostic-events) and [measurements](../../perf/4-logging.md).
+
 ## 5. Architectural dependency guardrails and automated enforcement (CI rules)
 
 The following 8 hard architectural prohibitions must be enforced in CI from repository creation via a `cargo metadata --format-version 1` dependency-graph script and `cargo-deny`; any violation blocks merge:

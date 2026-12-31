@@ -475,7 +475,13 @@ The table below specifies all 18 read-only `system` views, their backing impleme
 
 ### 6.4 Structured Runtime Logs and Key Diagnostic Events
 
-Process runtime logs support `json` (production default) and `text` (local development) formats, propagating `query_id`, `session_id`, `txn_id`, `database_id`, and `table_id` across every subsystem log span:
+M0.3f implements [process logging](workspace.md#46-process-logging). Each JSON or text line includes Unix milliseconds, severity, target and a message. Stable `event_code`, `query_id`, execution-local `task_id` and pool-local `worker_id` are included when available. JSON keeps user fields under `fields`, preserves booleans and numbers, and maps nonfinite floats to null. String quoting escapes line breaks and controls in both formats.
+
+Runtime emits WARN `IO_URING_FALLBACK` when requested ring startup falls back to POSIX and WARN `DIRECT_IO_FALLBACK` on the first degradation per FileSystem. ERROR `WORKER_TASK_PANIC` and `PIPELINE_CALLBACK_PANIC` identify caught failures. After filtering the producer copies [CurrentThread](current-thread.md). Outside a slice all three IDs are absent. A nil query or failed lookup leaves only the worker ID. A valid unnumbered task omits only the task ID. A drop-only panic may name `failed_worker_id` after restoration. Emit outside component locks. Never log inside the allocator. Keep raw paths, SQL, credentials, error strings and panic payloads out of messages, targets, codes and fields. [Field masking](../../../crates/brew-runtime/src/logging/record.rs) replaces recognized sensitive values before enqueue, including password, token, SQL, key and path names. Free text and arbitrary keys require caller review. Rust panic hooks are separate from this writer.
+
+The service installs one `RuntimeLogger` through the common facade. Before registration WARN and ERROR write a minimal escaped stderr line without fields or identity. After shutdown or on a failed primary write Runtime uses synchronous best-effort stderr with the masked record and its captured identity. Writer-thread macros are suppressed. A flush failure is reported at shutdown without replay. Process logs have no rotation, audit or history-table guarantees.
+
+Later owners supply `session_id`, `txn_id`, `database_id` and `table_id` when their task bindings exist. The slow-query record and the following kernel events are future contracts.
 
 - **Slow-query log:** Queries whose wall-clock duration reaches `>= slow_query_threshold_ms` (default `1000 ms`) automatically emit a structured slow-query record carrying `query_id`, `user_id`, redacted SQL, plan/exec/wait latency breakdown, peak memory, spilled bytes, and scan file/pruning counts.
 - **Key kernel diagnostic events** (always tagged with a stable `event_code`):

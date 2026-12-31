@@ -82,7 +82,7 @@
 
 ## 2. 线程模型与 `WorkerPool` 调度（`brew-runtime`）
 
-进程日志如何关联执行时间片，参见 [CurrentThread 提案](current-thread.md)。
+进程日志如何关联执行时间片，参见 [CurrentThread 设计](current-thread.md)。
 
 ### 2.1 计算与网络/磁盘彻底解耦
 
@@ -127,7 +127,11 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 ### 2.4 `WorkerLease` 机制与核心 Rust 轮廓
 
-每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过 `Drop` 保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
+Runtime 持有 `current_thread` 与[进程日志后端](../../../crates/brew-runtime/src/logging/mod.rs)。M0.3f 只在 `worker_loop` 成功领取任务、建立租约后绑定 [CurrentThread](current-thread.md)。每个时间片至多读取一次查询和可选任务编号，使用实际执行线程的索引，覆盖窃取与恢复。调度器将任务 `Arc` 留在栈上，`CURRENT_WORKER` 只路由本地队列。PipelineTask 复用原有编号，重新入队时升级已有的自身弱引用。
+
+作用域覆盖 `run_slice`、归还租约、正常返回后的 `after_slice` 和捕获回调 panic 后的报告。在释放调度引用和下次轮询前恢复原身份。[进程日志](workspace.md#46-进程日志)只在过滤通过后复制身份值。内存仍按预留令牌归属结算。
+
+每条 `Pipeline` 在受控活跃并行度上限（`max_active_tasks`）内通过 RAII `WorkerLease` 借用工作线程执行单个 `PipelineTask` 时间片（按固定拉取或排空次数切分）。`WorkerLease` 通过显式归还及 `Drop` 兜底保证**无论正常结束、`Blocked` 挂起、取消退出还是异常展开，租约、活跃并行度计数与后台核计数均确定性归还**：
 
 ```rust
 use std::sync::Arc;
@@ -152,48 +156,32 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
+    fn task_id(&self) -> Option<usize> { None }
     fn priority(&self) -> TaskPriority;
     /// 在持有 WorkerLease 期间执行一个时间片；返回后由调用方归还 Lease。
     fn run_slice(&self, lease: &WorkerLease);
-    fn after_slice(self: Arc<Self>) {}
+    fn after_slice(&self) {}
 }
 
 pub struct WorkerLease {
-    pool: Arc<WorkerPoolInner>,
+    pool: Option<Arc<WorkerPoolInner>>,
     worker_id: usize,
     priority: TaskPriority,
     borrowed_for_bg: bool,
     pipeline_concurrency_slot: Option<Arc<AtomicU32>>,
+    yield_recorded: AtomicBool,
 }
 
 impl WorkerLease {
-    #[inline]
     pub fn worker_id(&self) -> usize { self.worker_id }
-
-    /// 供后台任务在 Morsel/Chunk 边界轮询是否需要快速让出计算核。
-    #[inline]
-    pub fn should_yield(&self) -> bool {
-        if self.priority != TaskPriority::Background {
-            return false;
-        }
-        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
-        if fg_waiting == 0 {
-            return false;
-        }
-        self.borrowed_for_bg
-            || self.pool.active_bg_workers.load(Ordering::Relaxed) > self.pool.bg_quota
-    }
+    /// 后台任务在 Morsel 或 Chunk 边界轮询，向前台工作让出借用的核。
+    pub fn should_yield(&self) -> bool;
+    fn release(&mut self) -> Option<Arc<WorkerPoolInner>>;
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(slot) = &self.pipeline_concurrency_slot {
-            slot.fetch_sub(1, Ordering::AcqRel);
-        }
-        if self.priority == TaskPriority::Background {
-            self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.release();
     }
 }
 
@@ -784,6 +772,7 @@ pub trait IoBackend: Send + Sync {
 
 ```rust
 let mut registry = MetricsRegistry::new();
+let logger = RuntimeLogger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -796,10 +785,11 @@ let snapshot = registry.collect()?;
 
 每次注册先校验整批指标，全部通过才写入。发生冲突时已注册批次保持不变，启动流程应丢弃尚未对外发布的注册表。五个组件通过弱引用读取已有状态。组件状态销毁后，采集跳过该组样本，保留描述符。开启 `keg` 时，五个组件全部销毁后仍可采集进程映射缓存。关闭时没有 `keg.*` 描述符或样本。
 
-任务、分配和 I/O 路径不增加额外写入、字符串拼接或注册表查找。每组每轮只读一次所属组件快照。各字段加载之间状态仍可变化，采集面向管理操作，可能获取组件已有锁。
+指标采集在任务、分配和 I/O 路径不增加额外写入、字符串拼接或注册表查找。每组每轮只读一次所属组件快照。各字段加载之间状态仍可变化，采集面向管理操作，可能获取组件已有锁。
 
-| 归属 | M0.3e 指标和维度 |
+| 归属 | M0.3e–f 指标和维度 |
 | --- | --- |
+| RuntimeLogger | 单批进程指标覆盖写入、丢弃、输出失败、队列深度和容量，见 [§4.6](workspace.md#46-进程日志)。 |
 | WorkerPool | `worker.*` 覆盖工作线程占用、配额、按 `priority` 分组的排队量、提交、完成、窃取、让出、异常与关闭状态。 |
 | MemoryManager | `memory.*` 覆盖各水位、保留空间、压力等级（0 至 3）、活跃查询、回收、Spill 和拒绝次数。按 `domain` 列出 Engine 与五个池的限额、预留、预留峰值、受管容量、累计分配、释放和移交。根统计已包含子节点。 |
 | BufferManager | `buffer.*` 覆盖缓存和队列占用、固定量、命中、未命中、S3-FIFO 变化、并发请求合并、压力回收和固定拒绝次数。 |

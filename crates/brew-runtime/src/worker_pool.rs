@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use brew_common::{BrewError, ConfigExtension, QueryId, Ratio};
+use brew_common::{BrewError, ConfigExtension, QueryId, Ratio, error};
 
 use crate::config::{
     DEFAULT_WORKER_THREAD_NAME_PREFIX, WorkerPoolConfig, compute_background_quota,
 };
+use crate::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
 use crate::deque::{Stealer, Worker};
 use crate::memory::flush_current_thread_slab;
 
@@ -61,8 +62,14 @@ impl TaskPriority {
 
 /// Unit of synchronous compute work scheduled on [`WorkerPool`].
 pub trait RunnableTask: Send + Sync + 'static {
-    /// Query identifier associated with this task (for observability and attribution).
+    /// Read once at dispatch. Both identity accessors must be constant-time,
+    /// read-only and nonblocking. Nil denotes work without a query.
     fn query_id(&self) -> QueryId;
+
+    /// Execution-local number when this task belongs to a numbered schedule.
+    fn task_id(&self) -> Option<usize> {
+        None
+    }
 
     /// Scheduling priority tier.
     fn priority(&self) -> TaskPriority;
@@ -72,7 +79,7 @@ pub trait RunnableTask: Send + Sync + 'static {
 
     /// Publish a suspension or continuation only after returning the worker lease.
     /// Called after a successful slice, before this worker polls again.
-    fn after_slice(self: Arc<Self>) {}
+    fn after_slice(&self) {}
 }
 
 struct FnTask<F> {
@@ -231,7 +238,7 @@ pub struct WorkerPoolMetricsSnapshot {
     pub steals_total: u64,
     /// Total background task slices that observed a cooperative yield signal.
     pub bg_yields_total: u64,
-    /// Total tasks whose `run_slice` panicked and was caught by the worker loop.
+    /// Tasks that panicked in a slice, its continuation or final drop on this worker.
     pub panics_total: u64,
     /// Whether graceful shutdown has been initiated.
     pub is_shutdown: bool,
@@ -578,6 +585,7 @@ impl WorkerLease {
     }
 
     /// Release all slice resources once, including during unwinding.
+    #[inline(always)]
     fn release(&mut self) -> Option<Arc<WorkerPoolInner>> {
         let pool = self.pool.take()?;
         // Deterministically return ThreadLocalSlab balances on task slice completion (`runtime.md` §4.2).
@@ -1066,14 +1074,44 @@ fn worker_loop(
                 yield_recorded: AtomicBool::new(false),
             };
 
-            let run_result = catch_unwind(AssertUnwindSafe(|| {
-                polled.scheduled.task.run_slice(&lease);
-            }));
-            pool = lease.release().expect("active worker lease");
-            drop(lease);
-            if run_result.is_err()
-                || catch_unwind(AssertUnwindSafe(|| polled.scheduled.task.after_slice())).is_err()
-            {
+            let task = polled.scheduled.task;
+            // No queue locks or active identity during fallible task access.
+            let (query_id, task_id) = catch_unwind(AssertUnwindSafe(|| {
+                let query = task.query_id();
+                if query.is_nil() {
+                    (None, None)
+                } else {
+                    (Some(query), task.task_id().map(TaskId))
+                }
+            }))
+            .unwrap_or_default();
+            let status = ThreadStatus {
+                query_id,
+                task_id,
+                worker_id: Some(WorkerId(worker_id)),
+            };
+            let (released, panicked) = CurrentThread::scope(status, || {
+                let result = catch_unwind(AssertUnwindSafe(|| task.run_slice(&lease)));
+                #[cfg(test)]
+                assert_eq!(CurrentThread::status(), status);
+                let released = lease.release().expect("active worker lease");
+                #[cfg(test)]
+                assert_eq!(CurrentThread::status(), status);
+                let panicked = result.is_err()
+                    || catch_unwind(AssertUnwindSafe(|| task.after_slice())).is_err();
+                if panicked {
+                    report_task_panic(None);
+                }
+                (released, panicked)
+            });
+            pool = released;
+            // Keep the scheduling reference outside the scope. Destructors
+            // may themselves log or panic after the worker is unbound.
+            let drop_failed = catch_unwind(AssertUnwindSafe(|| drop(task))).is_err();
+            if drop_failed && !panicked {
+                report_task_panic(Some(worker_id));
+            }
+            if panicked || drop_failed {
                 pool.panics_total.fetch_add(1, Ordering::Relaxed);
             }
             pool.completed_total.fetch_add(1, Ordering::Relaxed);
@@ -1121,6 +1159,18 @@ fn worker_loop(
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         pool.idle_workers.fetch_sub(1, Ordering::SeqCst);
         drop(guard);
+    }
+}
+
+// Keep record construction and fallback off the dispatch hot path.
+#[cold]
+#[inline(never)]
+fn report_task_panic(drop_worker: Option<usize>) {
+    if let Some(worker_id) = drop_worker {
+        error!(event_code: "WORKER_TASK_PANIC",
+            { failed_worker_id: worker_id }, "worker caught task drop panic");
+    } else {
+        error!(event_code: "WORKER_TASK_PANIC", "worker caught task panic");
     }
 }
 

@@ -4,7 +4,9 @@
 //! primitives (Unix `libc` and Linux `io-uring`) and optional mimalloc 2. It remains strictly
 //! decoupled from `brew-vector`, SQL, storage, heavy format, and network crates.
 //!
-//! # Scope (`M0.3` through `PR-0.3e`)
+//! # Scope (`M0.3` through `PR-0.3f`)
+//! - Workers bind a copy of the executing slice’s identity in [`current_thread::CurrentThread`].
+//! - [`logging`]: Process logger, filtering, output, metrics and shutdown.
 //! - Register each manager once with the service's [`brew_common::MetricsRegistry`].
 //!   With `keg`, call `KegAllocator::register_metrics` once on that same registry.
 //! - [`config`]: Modular dotted [`RuntimeConfig`] (`runtime.*`),
@@ -36,9 +38,11 @@ pub mod arena;
 pub mod buffer;
 pub mod config;
 mod constants;
+pub mod current_thread;
 mod deque;
 pub mod fs;
 pub mod io;
+pub mod logging;
 pub mod memory;
 pub mod worker_pool;
 

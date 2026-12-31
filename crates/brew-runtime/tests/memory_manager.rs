@@ -7,6 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use brew_common::{ErrorKind, QueryId};
+use brew_runtime::current_thread::{CurrentThread, ThreadStatus};
 use brew_runtime::{
     AllocationPriority, Allocator, Arena, DEFAULT_THREAD_LOCAL_SLAB_BYTES, MemoryManager,
     MemoryManagerConfig, MemoryPool, MemoryPressure, MemoryReservation, ReclaimRequest,
@@ -1197,5 +1198,49 @@ fn cross_thread_resize_transfer_and_free_preserve_all_scope_totals() {
         (stats.transferred_in_bytes, stats.transferred_out_bytes),
         (0, 0)
     );
+    assert_eq!(mm.root_tracker().reserved_bytes(), 0);
+}
+
+#[test]
+fn allocation_ownership_is_independent_of_current_thread() {
+    let mm = test_manager(1024 * 1024, 1);
+    let qa = QueryId::new_v7();
+    let qb = QueryId::new_v7();
+    let a = mm.create_query_tracker(qa, Some(128)).unwrap();
+    let b = mm.create_query_tracker(qb, Some(32)).unwrap();
+    let status = |query| ThreadStatus {
+        query_id: Some(query),
+        ..Default::default()
+    };
+    let allocate = || {
+        CurrentThread::scope(status(qa), || {
+            Allocator::new(a.clone())
+                .allocate(Layout::new::<[u8; 48]>())
+                .unwrap()
+        })
+    };
+    let mut block = allocate();
+    CurrentThread::scope(status(qb), || {
+        block.resize(64).unwrap();
+        assert!(block.transfer_to(&b).is_err());
+        assert!(Arc::ptr_eq(block.tracker(), &a));
+        assert_eq!(a.allocation_stats().live_bytes, 64);
+        assert_eq!(b.allocation_stats().live_bytes, 0);
+        drop(block);
+        assert_eq!(a.allocation_stats().live_bytes, 0);
+    });
+    b.set_limit_bytes(128).unwrap();
+    let mut block = allocate();
+    CurrentThread::scope(status(qb), || {
+        block.transfer_to(&b).unwrap();
+        assert!(Arc::ptr_eq(block.tracker(), &b));
+        assert_eq!(a.allocation_stats().live_bytes, 0);
+        assert_eq!(b.allocation_stats().live_bytes, 48);
+        drop(block);
+    });
+    brew_runtime::flush_current_thread_slab();
+    assert_eq!(b.allocation_stats().live_bytes, 0);
+    assert_eq!(a.allocation_stats().transferred_out_bytes, 48);
+    assert_eq!(b.allocation_stats().transferred_in_bytes, 48);
     assert_eq!(mm.root_tracker().reserved_bytes(), 0);
 }

@@ -8,6 +8,7 @@ use brew_common::{
     QueryId,
 };
 use brew_pipeline::*;
+use brew_runtime::current_thread::{CurrentThread, WorkerId};
 use brew_runtime::{TaskPriority, WorkerPool, WorkerPoolConfig};
 use brew_vector::{Chunk, Form, ScalarValue, Vector};
 
@@ -558,7 +559,13 @@ fn reject_invalid_graph_and_closed_pool() {
 fn error_cancels_suspended_peer_and_skips_finalize_and_dependents() {
     let pool = pool(1);
     let (tx, rx) = mpsc::channel();
-    let bad = pipeline(scan(|_, _| Err(BrewError::io_error("read failed"))));
+    let bad = pipeline(scan(|ctx, _| {
+        let status = CurrentThread::status();
+        assert_eq!(status.query_id, Some(ctx.query_id()));
+        assert_eq!(status.worker_id, Some(WorkerId(0)));
+        assert!(status.task_id.is_some());
+        Err(BrewError::io_error("read failed"))
+    }));
     let sink = Arc::new(Collect::default());
     let mut b = PipelineBuilder::default();
     let id = b
@@ -579,6 +586,7 @@ fn error_cancels_suspended_peer_and_skips_finalize_and_dependents() {
     assert_eq!(wake.state(), TaskState::Done);
     assert_eq!(sink.finalizes.load(SeqCst), 0);
     assert!(sink.rows.lock().unwrap().is_empty());
+    assert_eq!(CurrentThread::status(), Default::default());
 }
 
 #[test]
@@ -588,10 +596,14 @@ fn background_yields_at_chunk_boundary() {
     let queue = pool.submitter();
     let observed = Arc::new(AtomicUsize::new(0));
     let count = observed.clone();
-    let source = scan(move |_, n| {
+    let source = scan(move |ctx, n| {
+        let status = CurrentThread::status();
+        assert_eq!(status.query_id, Some(ctx.query_id()));
+        assert_eq!(status.worker_id, Some(WorkerId(0)));
+        assert!(status.task_id.is_some());
         if n == 0 {
             let count = count.clone();
-            queue.submit(Arc::new(Interactive(count)))?;
+            queue.submit(Arc::new(Interactive(count, QueryId::new_v7())))?;
         } else {
             assert_eq!(count.load(SeqCst), 1);
         }
@@ -601,15 +613,17 @@ fn background_yields_at_chunk_boundary() {
             SourceResult::Finished
         })
     });
-    struct Interactive(Arc<AtomicUsize>);
+    struct Interactive(Arc<AtomicUsize>, QueryId);
     impl brew_runtime::RunnableTask for Interactive {
         fn query_id(&self) -> QueryId {
-            QueryId::new_v7()
+            self.1
         }
         fn priority(&self) -> TaskPriority {
             TaskPriority::Interactive
         }
         fn run_slice(&self, _: &brew_runtime::WorkerLease) {
+            assert_eq!(CurrentThread::status().query_id, Some(self.1));
+            assert_eq!(CurrentThread::status().task_id, None);
             self.0.fetch_add(1, SeqCst);
         }
     }
@@ -618,7 +632,9 @@ fn background_yields_at_chunk_boundary() {
         .wait_timeout(TIMEOUT)
         .unwrap()
         .unwrap();
+    pool.shutdown_graceful();
     assert!(pool.metrics_snapshot().bg_yields_total > 0);
+    assert_eq!(pool.metrics_snapshot().active_bg_workers, 0);
     assert_eq!(*out.rows.lock().unwrap(), (0..40).collect::<Vec<_>>());
 }
 

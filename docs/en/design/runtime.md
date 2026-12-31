@@ -82,7 +82,7 @@ The diagram below depicts control flow (thin arrows) and data/I/O flow (thick ar
 
 ## 2. Threading Model and `WorkerPool` Scheduling (`brew-runtime`)
 
-See the [CurrentThread proposal](current-thread.md) for slice attribution in process logs.
+See the [CurrentThread design](current-thread.md) for slice attribution in process logs.
 
 ### 2.1 Complete Decoupling of Compute from Network and Disk
 
@@ -127,7 +127,11 @@ Background maintenance shares the same `WorkerPool` as foreground queries and en
 
 ### 2.4 `WorkerLease` Mechanism and Core Rust Interface Outline
 
-Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). `WorkerLease`'s `Drop` guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
+Runtime owns `current_thread` and the [process logger](../../../crates/brew-runtime/src/logging/mod.rs). In M0.3f only `worker_loop` binds [CurrentThread](current-thread.md), after a successful claim and lease creation. Each slice reads its query and optional task number at most once and uses the executing worker index. This covers steals and resumption. The scheduler keeps its task `Arc` on the stack. `CURRENT_WORKER` only routes local queues. PipelineTask reuses its number and upgrades its existing weak reference for resubmission.
+
+The scope covers `run_slice`, lease return, `after_slice` on normal return and any caught callback panic report. It restores the previous identity before task drop and the next poll. [Process logging](workspace.md#46-process-logging) copies values only after filtering. Memory ownership continues to follow reservation tokens.
+
+Each `Pipeline` borrows worker threads within its active parallelism cap (`max_active_tasks`) using an RAII `WorkerLease` for a single `PipelineTask` execution slice (bounded by a fixed pull or drain count). Explicit lease release with a `Drop` fallback guarantees that normal completion, `Blocked` suspension, cancellation, and panic unwinding all deterministically return the lease, active-parallelism slot, and background core counter:
 
 ```rust
 use std::sync::Arc;
@@ -152,48 +156,32 @@ pub struct WorkerPoolConfig {
 
 pub trait RunnableTask: Send + Sync + 'static {
     fn query_id(&self) -> QueryId;
+    fn task_id(&self) -> Option<usize> { None }
     fn priority(&self) -> TaskPriority;
     /// Executes one slice while holding WorkerLease; caller drops Lease upon return.
     fn run_slice(&self, lease: &WorkerLease);
-    fn after_slice(self: Arc<Self>) {}
+    fn after_slice(&self) {}
 }
 
 pub struct WorkerLease {
-    pool: Arc<WorkerPoolInner>,
+    pool: Option<Arc<WorkerPoolInner>>,
     worker_id: usize,
     priority: TaskPriority,
     borrowed_for_bg: bool,
     pipeline_concurrency_slot: Option<Arc<AtomicU32>>,
+    yield_recorded: AtomicBool,
 }
 
 impl WorkerLease {
-    #[inline]
     pub fn worker_id(&self) -> usize { self.worker_id }
-
-    /// Polled by background tasks at Morsel/Chunk boundaries to yield cores promptly.
-    #[inline]
-    pub fn should_yield(&self) -> bool {
-        if self.priority != TaskPriority::Background {
-            return false;
-        }
-        let fg_waiting = self.pool.fg_waiting_tasks.load(Ordering::Acquire);
-        if fg_waiting == 0 {
-            return false;
-        }
-        self.borrowed_for_bg
-            || self.pool.active_bg_workers.load(Ordering::Relaxed) > self.pool.bg_quota
-    }
+    /// Poll at Morsel or Chunk boundaries to yield borrowed cores to foreground work.
+    pub fn should_yield(&self) -> bool;
+    fn release(&mut self) -> Option<Arc<WorkerPoolInner>>;
 }
 
 impl Drop for WorkerLease {
     fn drop(&mut self) {
-        if let Some(slot) = &self.pipeline_concurrency_slot {
-            slot.fetch_sub(1, Ordering::AcqRel);
-        }
-        if self.priority == TaskPriority::Background {
-            self.pool.active_bg_workers.fetch_sub(1, Ordering::AcqRel);
-        }
-        self.pool.active_workers.fetch_sub(1, Ordering::AcqRel);
+        self.release();
     }
 }
 
@@ -784,6 +772,7 @@ The standalone service has one Engine. All sessions and attached databases share
 
 ```rust
 let mut registry = MetricsRegistry::new();
+let logger = RuntimeLogger::start(&options, &mut registry, std::io::stderr())?;
 mm.register_metrics(&mut registry)?;
 pool.register_metrics(&mut registry)?;
 fs.register_metrics(&mut registry)?;
@@ -796,10 +785,11 @@ let snapshot = registry.collect()?;
 
 Each registration validates a whole batch before publishing it. A conflict preserves earlier batches. Startup must discard the unpublished registry on failure. The five managers use weak references. After a manager's state expires, collection skips its samples and retains its descriptors. With `keg`, the process cache remains observable after all five managers drop. Without it there are no `keg.*` descriptors or samples.
 
-No extra writes, string construction or registry lookup are added to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
+Metric collection adds no writes, string construction or registry lookup to task, allocation or I/O paths. One batch reads one owner snapshot per pass. A live component can change between field loads. Sampling is intended for the control plane and can take existing component locks.
 
-| Owner | M0.3e inventory and dimensions |
+| Owner | M0.3e–f inventory and dimensions |
 | --- | --- |
+| RuntimeLogger | One process batch covers writes, rejected records, output failures and queue depth and capacity. See [§4.6](workspace.md#46-process-logging). |
 | WorkerPool | `worker.*` includes occupancy, quota, queue depth by `priority`, submissions, completions, steals, yields, panics and shutdown. |
 | MemoryManager | `memory.*` includes thresholds, headroom, pressure (0 through 3), active queries, reclaim, Spill and rejections. The `domain` label selects the Engine or one of the five pools for limits, reserved bytes, peak reserved bytes, live managed bytes and cumulative allocation, release and transfer totals. Engine totals already include children. |
 | BufferManager | `buffer.*` reports cache and queue occupancy, pins, hits, misses, S3-FIFO changes, coalescing, pressure relief and pin rejects. |
