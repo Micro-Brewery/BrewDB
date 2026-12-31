@@ -11,7 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{ByteSize, DatabaseId, ErrorKind, QueryId, Ratio};
-use brew_filesystem::{FileId, FileIdentity, FileSystem};
+use brew_filesystem::{FileId, FileIdentity, LocalFileSystem};
 use brew_runtime::{
     AllocationPriority, BlockId, BufferManager, BufferManagerConfig, IoManager, IoManagerConfig,
     IoPriority, MemoryManager, MemoryManagerConfig,
@@ -528,7 +528,7 @@ fn buffer_manager_loads_through_io_manager_and_enforces_shared_cache_policy() {
     )
     .unwrap();
     let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
-    let fs = FileSystem::default();
+    let fs = LocalFileSystem::default();
     let bm = BufferManager::new(
         BufferManagerConfig {
             capacity_bytes: ByteSize::from_bytes((16 * 1024 * 1024) as u64),

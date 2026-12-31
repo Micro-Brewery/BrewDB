@@ -632,7 +632,7 @@ M2.3 通过后可以启动。以下五项沿用原有的独立协议验收。ON.
 | `M0.3` | `PR-0.3d` 受管分配 | `MemoryTracker`、`MemoryReservation`、`Allocator`、`Allocation`、`Arena`、I/O 复用、Pin 生命周期与宿主方案对照 | [runtime.md](design/runtime.md) 第 4、6、8 节 |
 | `M0.3` | `PR-0.3e` 指标框架 | `brew-common::metrics`、Runtime 注册、快照对账与并发直方图对照 | [workspace.md](design/workspace.md) §4.5、[runtime.md](design/runtime.md) §7.2 |
 | `M0.3` | `PR-0.3f` 进程日志 | `brew-common::logging` 门面、`brew-runtime::logging` 后端、Runtime 的 CurrentThread 与队列指标 | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
-| `M0.4` | `PR-0.4a` 文件系统迁移与三个后端 | `brew-runtime` → `brew-filesystem`, `FileSystemConfig`, 条件写 Trait、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
+| `M0.4` | `PR-0.4a` 文件系统迁移与三个后端 | `brew-runtime` → `brew-filesystem`, `FileSystemConfig`, `FileSystem`、`FileSystemRegistry`、异步范围读准入、`probe_conditional_writes`、S3 兼容 / 耐久 `file://`（staged + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor）/ `mem://` | [metastore-txn.md](design/metastore-txn.md) 第 2.1–2.2 节 |
 | `M0.4` | `PR-0.4b` C1–C9 正/负例与 `SIGKILL` 套件 | 故障注入代理包装存储（丢条件/复发 ETag/丢同步/延迟）、Store Contract **C1–C9** 自动化套件与 `file://` 进程强杀恢复压测 | [metastore-txn.md](design/metastore-txn.md) 第 2.3 节、第 10.2 节 |
 
 ### 6.2 M0 阶段 CI 强制门禁命令
@@ -682,6 +682,7 @@ cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # 为一次性 MinIO 测试桶设置 AWS_ENDPOINT、AWS_REGION、AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 和 BREW_TEST_BUCKET。仅在本机 HTTP 测试时设置 AWS_ALLOW_HTTP=true。
 cargo test -p brew-filesystem --features s3
+cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
 cargo test -p brew-filesystem --test local_sigkill_recovery    # 随机进程 SIGKILL 强杀重开恢复（C9）
 ```
 

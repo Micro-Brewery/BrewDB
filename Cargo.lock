@@ -137,7 +137,9 @@ dependencies = [
 name = "brew-filesystem"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "brew-common",
+ "futures-executor",
  "futures-util",
  "libc",
  "object_store",
@@ -216,11 +218,14 @@ dependencies = [
 name = "brew-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "brew-common",
  "brew-filesystem",
+ "futures-executor",
  "io-uring",
  "libc",
  "libmimalloc-sys",
+ "tokio",
 ]
 
 [[package]]

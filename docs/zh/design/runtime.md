@@ -655,6 +655,10 @@ M0.4a 已将本地文件实现及物理文件标识迁入 `brew-filesystem`，Ru
 3. **后端差异。** Local、Memory 和 S3 共享范围读、元数据、列举、删除与条件写契约。只有本地句柄向 `io_uring` / POSIX 后端提供受生命周期保护的文件描述符。远端请求同样受 I/O 准入约束。禁止把 Copy + Delete 当作原子 rename，禁止将条件写降级为无条件覆盖。M0.4 验收见 [C1–C9](metastore-txn.md)。
 4. **边界。** 本地后端封装暂存、文件同步、硬链接或替换、目录同步与版本防复用。Cellar 独立实现负责 Head CAS 的业务重试和不确定写判定。托管实现通过 Metastore 提交。对象存储模式下本地缓存和 Spill 不参与持久提交。
 
+**统一文件系统。** `FileSystemRegistry` 在显式存储作用域内按 URI 最长完整挂载前缀解析。作用域包含端点及凭据身份，拒绝重复挂载，禁止跨作用域回退。`LocalFileSystem` 提供本地路径句柄，也可用 `at` 创建限定根目录的条件写挂载。后者拒绝直接打开描述符，避免绕过发布协议。`MemoryFileSystem`、`S3FileSystem` 共用异步键操作接口，调用前检查 `FsCapabilities`。描述符写入和同步保留在本地句柄路径，仅支持原生同文件系统的原子重命名。
+
+**执行。** 可选 `brew-runtime/remote-io` 特性允许装配方用 `IoManager::enable_remote_io` 启动独立执行器，`s3` 特性额外启用 SDK。`try_submit_range` 在提交前一起取得槽位和受管缓冲区，本地阻塞键读取在阻塞工作线程上运行，S3 将响应分块写入已获批的缓冲区。`try_submit_remote` 按槽位准入客户端初始化、Head CAS 等非阻塞控制操作，调用方负责请求载荷预算。两个接口均返回 `IoToken`，可接入 `ExecutionContext::submit_io`。操作及槽位释放后仅通知一次。取消写入后仍需协议层核实结果，已执行的本地系统调用可能在取消后完成。HTTP 连接器统计请求尝试次数，保留 SDK 连接池和 TLS 设置。Engine 启动装配留待后续实现。
+
 ### 6.2 双路径路由
 
 `IoManager` 按托管归属与操作类型实施清晰的双路径路由（逻辑路由与是否启用操作系统 `O_DIRECT` 解耦）：

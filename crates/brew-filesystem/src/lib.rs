@@ -1,10 +1,10 @@
-//! Local filesystem abstraction, physical file identity binding, and `O_DIRECT` probing.
+//! Unified filesystem access, physical file identity binding, and `O_DIRECT` probing.
 //!
 //! Aligned with `docs/zh/design/workspace.md` §4.1 and `docs/zh/design/runtime.md` §6.1, §6.3, §8 (#7).
 //!
 //! Design invariants:
 //! - [`FileId`] is a strongly-typed RFC 9562 UUIDv7 local physical file identifier.
-//! - [`FileSystem::open`] validates backend [`FsCapabilities`] **before** performing any
+//! - [`LocalFileSystem::open`] validates backend [`FsCapabilities`] **before** performing any
 //!   `create`, `truncate`, or `write` side effect.
 //! - [`FileHandle`] binds its [`FileIdentity`] (`DatabaseId`, `FileId`, `file_version`) and
 //!   underlying OS descriptor at open time, isolating in-flight I/O from path replacements.
@@ -13,16 +13,15 @@
 //!   to Buffered I/O with recorded metrics and structured fallback diagnostics, plus
 //!   `posix_fadvise(POSIX_FADV_DONTNEED)` support to curb OS Page Cache growth.
 
-use std::collections::VecDeque;
-use std::fmt;
-use std::fs::{File, Metadata, OpenOptions};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use brew_common::{BrewError, DatabaseId};
+use std::{
+    fmt,
+    io::{Error, ErrorKind},
+    ops::Range,
+    sync::Arc,
+    time::SystemTime,
+};
 
-use brew_common::{BrewError, DatabaseId, warn};
-
-const MAX_RECENT_FALLBACK_EVENTS: usize = 64;
 pub const MIN_IO_ALIGN_BYTES: usize = 4096;
 pub const MAX_IO_ALIGN_BYTES: usize = 65536;
 
@@ -95,9 +94,27 @@ impl FsCapabilities {
     /// Backend supports `posix_fadvise(POSIX_FADV_DONTNEED)` cache eviction hints.
     pub const FADVISE: Self = Self(1 << 4);
 
+    /// Atomic create-if-absent.
+    pub const CREATE_IF_ABSENT: Self = Self(1 << 5);
+    /// Conditional replacement of a single version.
+    pub const CAS: Self = Self(1 << 6);
+    /// Conditional GET with an opaque version.
+    pub const CONDITIONAL_GET: Self = Self(1 << 7);
+    /// These operations require a blocking I/O worker.
+    pub const BLOCKING: Self = Self(1 << 8);
+    pub const CONDITIONAL: Self = Self::CREATE_IF_ABSENT
+        .union(Self::CAS)
+        .union(Self::CONDITIONAL_GET);
+    /// Exact key-based range reads, distinct from local descriptor reads.
+    pub const RANGE_READ: Self = Self(1 << 9);
+    /// Atomic rename on the same local filesystem.
+    pub const ATOMIC_RENAME: Self = Self(1 << 10);
     /// Full local filesystem capability set for the current target platform.
     pub const LOCAL_DEFAULT: Self = {
-        let base = Self::READ.union(Self::WRITE).union(Self::DURABLE_SYNC);
+        let base = Self::READ
+            .union(Self::WRITE)
+            .union(Self::DURABLE_SYNC)
+            .union(Self::ATOMIC_RENAME);
         if cfg!(target_os = "linux") {
             base.union(Self::DIRECT_IO).union(Self::FADVISE)
         } else {
@@ -160,6 +177,18 @@ impl fmt::Display for FsCapabilities {
         if self.contains(Self::FADVISE) {
             parts.push("FADVISE");
         }
+        for (bit, name) in [
+            (Self::CREATE_IF_ABSENT, "CREATE_IF_ABSENT"),
+            (Self::CAS, "CAS"),
+            (Self::CONDITIONAL_GET, "CONDITIONAL_GET"),
+            (Self::BLOCKING, "BLOCKING"),
+            (Self::RANGE_READ, "RANGE_READ"),
+            (Self::ATOMIC_RENAME, "ATOMIC_RENAME"),
+        ] {
+            if self.contains(bit) {
+                parts.push(name);
+            }
+        }
         if parts.is_empty() {
             f.write_str("NONE")
         } else {
@@ -168,7 +197,7 @@ impl fmt::Display for FsCapabilities {
     }
 }
 
-/// Options controlling [`FileSystem::open`].
+/// Options controlling [`LocalFileSystem::open`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileOpenOptions {
     immutable: bool,
@@ -186,7 +215,7 @@ pub struct FileOpenOptions {
     pub create_new: bool,
     /// Truncate existing file to 0 bytes upon open.
     pub truncate: bool,
-    /// Override `O_DIRECT` preference (`None` inherits [`FileSystem`] default).
+    /// Override `O_DIRECT` preference (`None` inherits [`LocalFileSystem`] default).
     pub direct_io: Option<bool>,
 }
 
@@ -306,748 +335,172 @@ impl FileOpenOptions {
     }
 }
 
-/// Structured diagnostic signal recorded whenever `O_DIRECT` degrades to Buffered I/O.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirectIoFallbackEvent {
-    /// Target filesystem path where fallback occurred.
-    pub path: PathBuf,
-    /// Bound file identifier.
-    pub file_id: FileId,
-    /// Human-readable cause (e.g., `tmpfs`, `EINVAL` on open, `EINVAL` during I/O).
-    pub reason: String,
-}
-
-/// Point-in-time observability snapshot for [`FileSystem`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FsMetricsSnapshot {
-    pub capabilities: FsCapabilities,
-    pub default_direct_io: bool,
-    pub align_bytes: usize,
-    pub opens_total: u64,
-    pub direct_io_opens_total: u64,
-    pub buffered_opens_total: u64,
-    pub direct_io_fallbacks_total: u64,
-    pub capability_rejections_total: u64,
-    pub fadvise_dontneed_total: u64,
-    pub recent_fallback_events: Vec<DirectIoFallbackEvent>,
-}
-
-struct FsInner {
-    capabilities: FsCapabilities,
-    default_direct_io: bool,
-    align_bytes: usize,
-    opens_total: AtomicU64,
-    direct_io_opens_total: AtomicU64,
-    buffered_opens_total: AtomicU64,
-    direct_io_fallbacks_total: AtomicU64,
-    capability_rejections_total: AtomicU64,
-    fadvise_dontneed_total: AtomicU64,
-    fallback_events: Mutex<VecDeque<DirectIoFallbackEvent>>,
-}
-
-impl fmt::Debug for FsInner {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FsInner")
-            .field("capabilities", &self.capabilities)
-            .field("default_direct_io", &self.default_direct_io)
-            .field("align_bytes", &self.align_bytes)
-            .field("opens_total", &self.opens_total.load(Ordering::Relaxed))
-            .field(
-                "direct_io_fallbacks_total",
-                &self.direct_io_fallbacks_total.load(Ordering::Relaxed),
-            )
-            .finish()
-    }
-}
-
-impl FsInner {
-    fn record_direct_io_fallback(&self, path: &Path, file_id: FileId, reason: impl Into<String>) {
-        let previous = self
-            .direct_io_fallbacks_total
-            .fetch_add(1, Ordering::Relaxed);
-        let mut events = self
-            .fallback_events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if events.len() >= MAX_RECENT_FALLBACK_EVENTS {
-            events.pop_front();
-        }
-        events.push_back(DirectIoFallbackEvent {
-            path: path.to_path_buf(),
-            file_id,
-            reason: reason.into(),
-        });
-        drop(events);
-        // A mount can reject every open. Report only its first occurrence per filesystem.
-        if previous == 0 {
-            warn!(event_code: "DIRECT_IO_FALLBACK",
-                { file_id: file_id.to_string() }, "direct I/O unavailable, using buffered I/O");
-        }
-    }
-}
-
-/// Unified local filesystem entry point (`docs/zh/design/runtime.md` §6.1).
-///
-/// Handles local paths and `file://` URIs, enforces zero-side-effect upfront capability
-/// validation, binds [`FileIdentity`] to every [`FileHandle`], and probes/degrades `O_DIRECT`.
-#[derive(Debug, Clone)]
-pub struct FileSystem {
-    inner: Arc<FsInner>,
-}
-
-impl Default for FileSystem {
-    fn default() -> Self {
-        Self::new(
-            FsCapabilities::LOCAL_DEFAULT,
-            FileSystemConfig::DEFAULT_DIRECT,
-            FileSystemConfig::DEFAULT_ALIGN,
-        )
-        .expect("default FileSystem configuration must be valid")
-    }
-}
-
-impl FileSystem {
-    /// Creates a local [`FileSystem`] with explicit capabilities, default `O_DIRECT` setting,
-    /// and minimum block alignment (`align_bytes` must be a power of 2 >= 4096).
-    pub fn new(
-        capabilities: FsCapabilities,
-        default_direct_io: bool,
-        align_bytes: usize,
-    ) -> Result<Self, BrewError> {
-        if !align_bytes.is_power_of_two()
-            || !(MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&align_bytes)
-        {
-            return Err(BrewError::invalid_input(format!(
-                "FileSystem align_bytes must be a power of 2 in {MIN_IO_ALIGN_BYTES}..={MAX_IO_ALIGN_BYTES}, got {align_bytes}"
-            )));
-        }
-        Ok(Self {
-            inner: Arc::new(FsInner {
-                capabilities,
-                default_direct_io,
-                align_bytes,
-                opens_total: AtomicU64::new(0),
-                direct_io_opens_total: AtomicU64::new(0),
-                buffered_opens_total: AtomicU64::new(0),
-                direct_io_fallbacks_total: AtomicU64::new(0),
-                capability_rejections_total: AtomicU64::new(0),
-                fadvise_dontneed_total: AtomicU64::new(0),
-                fallback_events: Mutex::new(VecDeque::new()),
-            }),
-        })
-    }
-
-    /// Creates a [`FileSystem`] with full local capabilities and the specified `O_DIRECT` default.
-    pub fn local(default_direct_io: bool, align_bytes: usize) -> Result<Self, BrewError> {
-        Self::new(
-            FsCapabilities::LOCAL_DEFAULT,
-            default_direct_io,
-            align_bytes,
-        )
-    }
-
-    /// Open a local filesystem with the supplied defaults.
-    pub fn from_config(cfg: FileSystemConfig) -> Result<Self, BrewError> {
-        Self::local(cfg.direct_enabled, cfg.align_bytes)
-    }
-
-    /// Returns this filesystem's declared [`FsCapabilities`].
-    #[inline]
-    pub fn capabilities(&self) -> FsCapabilities {
-        self.inner.capabilities
-    }
-
-    /// Returns whether `O_DIRECT` is enabled by default for opens on this filesystem.
-    #[inline]
-    pub fn default_direct_io(&self) -> bool {
-        self.inner.default_direct_io
-    }
-
-    /// Returns the configured minimum alignment in bytes.
-    #[inline]
-    pub fn align_bytes(&self) -> usize {
-        self.inner.align_bytes
-    }
-
-    /// Opens a local path or `file://` URI, verifying capabilities before any filesystem side effect.
-    pub fn open(
-        &self,
-        path_or_uri: &str,
-        opts: FileOpenOptions,
-    ) -> Result<Arc<FileHandle>, BrewError> {
-        let path = resolve_local_path(path_or_uri)?;
-
-        // Upfront capability check BEFORE touching the filesystem (zero side effects on failure).
-        let required = opts.required_capabilities();
-        if !self.inner.capabilities.contains(required) {
-            self.inner
-                .capability_rejections_total
-                .fetch_add(1, Ordering::Relaxed);
-            let missing = self.inner.capabilities.missing(required);
-            return Err(BrewError::unsupported(format!(
-                "filesystem lacks required capabilities ({missing}) for {:?} open on `{}`",
-                opts.identity,
-                path.display()
-            )));
-        }
-
-        if opts.immutable && (opts.write || opts.create || opts.create_new || opts.truncate) {
-            return Err(BrewError::invalid_input(
-                "Immutable file cannot be opened with write, create, or truncate flags",
-            ));
-        }
-
-        let want_direct = opts.direct_io.unwrap_or(self.inner.default_direct_io);
-        let (file, direct_active, direct_fallback) =
-            self.open_with_direct_probe(&path, opts, want_direct)?;
-
-        let effective_align = probe_effective_alignment(&file, self.inner.align_bytes);
-        self.inner.opens_total.fetch_add(1, Ordering::Relaxed);
-        if direct_active {
-            self.inner
-                .direct_io_opens_total
-                .fetch_add(1, Ordering::Relaxed);
-        } else {
-            self.inner
-                .buffered_opens_total
-                .fetch_add(1, Ordering::Relaxed);
-        }
-
-        Ok(Arc::new(FileHandle {
-            fs: Arc::clone(&self.inner),
-            path,
-            identity: opts.identity,
-
-            immutable: opts.immutable,
-            streaming: opts.streaming,
-            readable: opts.read,
-            writable: opts.write,
-            align_bytes: effective_align,
-            file,
-            direct_io_active: AtomicBool::new(direct_active),
-            direct_io_fallback: AtomicBool::new(direct_fallback),
-            flag_mutex: Mutex::new(()),
-        }))
-    }
-
-    /// Queries metadata for a local path or `file://` URI.
-    pub fn metadata(&self, path_or_uri: &str) -> Result<Metadata, BrewError> {
-        let path = resolve_local_path(path_or_uri)?;
-        std::fs::metadata(&path).map_err(|err| {
-            BrewError::from(err)
-                .with_object_key(path.display().to_string())
-                .with_context("FileSystem::metadata failed")
-        })
-    }
-
-    /// Removes a local file after verifying `FsCapabilities::WRITE`.
-    pub fn remove_file(&self, path_or_uri: &str) -> Result<(), BrewError> {
-        let path = resolve_local_path(path_or_uri)?;
-        if !self.inner.capabilities.contains(FsCapabilities::WRITE) {
-            self.inner
-                .capability_rejections_total
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(BrewError::unsupported(format!(
-                "filesystem lacks WRITE capability to remove `{}`",
-                path.display()
-            )));
-        }
-        std::fs::remove_file(&path).map_err(|err| {
-            BrewError::from(err)
-                .with_object_key(path.display().to_string())
-                .with_context("FileSystem::remove_file failed")
-        })
-    }
-
-    /// Register one weakly held group. Each collection reads one component snapshot.
-    pub fn register_metrics(
-        &self,
-        registry: &mut brew_common::MetricsRegistry,
-    ) -> brew_common::BrewResult<()> {
-        use brew_common::{MetricDescriptor, MetricKind::Counter, MetricUnit::Count, MetricValue};
-        let metric = MetricDescriptor::new;
-        let weak = Arc::downgrade(&self.inner);
-        registry.register_batch(
-            vec![
-                metric("fs.opens_total", "File opens", Counter, Count),
-                metric("fs.direct_opens_total", "Direct file opens", Counter, Count),
-                metric(
-                    "fs.buffered_opens_total",
-                    "Buffered file opens",
-                    Counter,
-                    Count,
-                ),
-                metric(
-                    "fs.direct_fallbacks_total",
-                    "Direct I/O fallbacks",
-                    Counter,
-                    Count,
-                ),
-                metric(
-                    "fs.capability_rejections_total",
-                    "Unsupported file operations",
-                    Counter,
-                    Count,
-                ),
-                metric(
-                    "fs.fadvise_dontneed_total",
-                    "DONTNEED hints",
-                    Counter,
-                    Count,
-                ),
-            ],
-            move || {
-                let s = Self {
-                    inner: weak.upgrade()?,
-                }
-                .metrics_snapshot();
-                Some(vec![
-                    MetricValue::Counter(s.opens_total),
-                    MetricValue::Counter(s.direct_io_opens_total),
-                    MetricValue::Counter(s.buffered_opens_total),
-                    MetricValue::Counter(s.direct_io_fallbacks_total),
-                    MetricValue::Counter(s.capability_rejections_total),
-                    MetricValue::Counter(s.fadvise_dontneed_total),
-                ])
-            },
-        )
-    }
-
-    /// Captures a point-in-time [`FsMetricsSnapshot`].
-    pub fn metrics_snapshot(&self) -> FsMetricsSnapshot {
-        let recent_fallback_events = self
-            .inner
-            .fallback_events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        FsMetricsSnapshot {
-            capabilities: self.inner.capabilities,
-            default_direct_io: self.inner.default_direct_io,
-            align_bytes: self.inner.align_bytes,
-            opens_total: self.inner.opens_total.load(Ordering::Relaxed),
-            direct_io_opens_total: self.inner.direct_io_opens_total.load(Ordering::Relaxed),
-            buffered_opens_total: self.inner.buffered_opens_total.load(Ordering::Relaxed),
-            direct_io_fallbacks_total: self.inner.direct_io_fallbacks_total.load(Ordering::Relaxed),
-            capability_rejections_total: self
-                .inner
-                .capability_rejections_total
-                .load(Ordering::Relaxed),
-            fadvise_dontneed_total: self.inner.fadvise_dontneed_total.load(Ordering::Relaxed),
-            recent_fallback_events,
-        }
-    }
-
-    fn build_open_options(opts: FileOpenOptions) -> OpenOptions {
-        let mut oo = OpenOptions::new();
-        oo.read(opts.read)
-            .write(opts.write)
-            .create(opts.create)
-            .create_new(opts.create_new)
-            .truncate(opts.truncate);
-        oo
-    }
-
-    #[cfg(target_os = "linux")]
-    fn open_with_direct_probe(
-        &self,
-        path: &Path,
-        opts: FileOpenOptions,
-        want_direct: bool,
-    ) -> Result<(File, bool, bool), BrewError> {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        if !want_direct {
-            let file = Self::build_open_options(opts)
-                .open(path)
-                .map_err(|err| map_open_error(err, path))?;
-            return Ok((file, false, false));
-        }
-
-        if !self.inner.capabilities.contains(FsCapabilities::DIRECT_IO) {
-            let file = Self::build_open_options(opts)
-                .open(path)
-                .map_err(|err| map_open_error(err, path))?;
-            self.inner.record_direct_io_fallback(
-                path,
-                opts.identity.file_id,
-                "filesystem capabilities do not advertise DIRECT_IO; degraded to Buffered I/O",
-            );
-            return Ok((file, false, true));
-        }
-
-        let mut direct_oo = Self::build_open_options(opts);
-        direct_oo.custom_flags(libc::O_DIRECT);
-
-        match direct_oo.open(path) {
-            Ok(file) => {
-                // Some Linux virtual/memory filesystems accept O_DIRECT on open but cannot perform
-                // direct I/O reliably (e.g. tmpfs/ramfs). Probe fstatfs and degrade eagerly if so.
-                if let Some(fs_reason) = probe_unsupported_direct_fs(&file) {
-                    clear_o_direct_flag(&file)?;
-                    self.inner
-                        .record_direct_io_fallback(path, opts.identity.file_id, fs_reason);
-                    Ok((file, false, true))
-                } else {
-                    Ok((file, true, false))
-                }
-            }
-            Err(err) if is_direct_io_unsupported_errno(&err) => {
-                let file = Self::build_open_options(opts)
-                    .open(path)
-                    .map_err(|retry_err| map_open_error(retry_err, path))?;
-                self.inner.record_direct_io_fallback(
-                    path,
-                    opts.identity.file_id,
-                    format!("O_DIRECT rejected on open ({err}); degraded to Buffered I/O"),
-                );
-                Ok((file, false, true))
-            }
-            Err(err) => Err(map_open_error(err, path)),
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn open_with_direct_probe(
-        &self,
-        path: &Path,
-        opts: FileOpenOptions,
-        want_direct: bool,
-    ) -> Result<(File, bool, bool), BrewError> {
-        let file = Self::build_open_options(opts)
-            .open(path)
-            .map_err(|err| map_open_error(err, path))?;
-        if want_direct {
-            self.inner.record_direct_io_fallback(
-                path,
-                opts.identity.file_id,
-                "O_DIRECT not enabled on non-Linux platform; degraded to Buffered I/O",
-            );
-            return Ok((file, false, true));
-        }
-        Ok((file, false, false))
-    }
-}
-
-/// Physical file handle bound to a [`FileSystem`] backend, [`FileIdentity`], and OS descriptor.
-///
-/// Remains pinned to the opened inode even if the underlying path is replaced or unlinked.
-pub struct FileHandle {
-    fs: Arc<FsInner>,
-    path: PathBuf,
-    identity: FileIdentity,
-
-    immutable: bool,
-    streaming: bool,
-    readable: bool,
-    writable: bool,
-    align_bytes: usize,
-    file: File,
-    direct_io_active: AtomicBool,
-    direct_io_fallback: AtomicBool,
-    flag_mutex: Mutex<()>,
-}
-
-impl fmt::Debug for FileHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FileHandle")
-            .field("path", &self.path)
-            .field("identity", &self.identity)
-            .field("align_bytes", &self.align_bytes)
-            .field("direct_io_active", &self.is_direct_io_active())
-            .field("direct_io_fallback", &self.did_fallback_to_buffered())
-            .finish()
-    }
-}
-
-impl FileHandle {
-    /// Returns the resolved local path used to open this handle.
-    #[inline]
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Returns the bound [`FileIdentity`] (`db_id`, `file_id`, `file_version`).
-    #[inline]
-    pub const fn identity(&self) -> FileIdentity {
-        self.identity
-    }
-
-    pub const fn immutable(&self) -> bool {
-        self.immutable
-    }
-    pub const fn streaming(&self) -> bool {
-        self.streaming
-    }
-    /// Returns `true` if this handle was opened with read permission.
-    #[inline]
-    pub const fn can_read(&self) -> bool {
-        self.readable
-    }
-
-    /// Returns `true` if this handle was opened with write permission.
-    #[inline]
-    pub const fn can_write(&self) -> bool {
-        self.writable
-    }
-
-    /// Returns the effective alignment requirement in bytes for direct I/O on this handle.
-    #[inline]
-    pub const fn align_bytes(&self) -> usize {
-        self.align_bytes
-    }
-
-    /// Returns `true` if `O_DIRECT` is currently active on the underlying descriptor.
-    #[inline]
-    pub fn is_direct_io_active(&self) -> bool {
-        self.direct_io_active.load(Ordering::Acquire)
-    }
-
-    /// Returns `true` if `O_DIRECT` was requested but degraded to Buffered I/O.
-    #[inline]
-    pub fn did_fallback_to_buffered(&self) -> bool {
-        self.direct_io_fallback.load(Ordering::Acquire)
-    }
-
-    /// Queries the current exact logical byte length of the bound file inode.
-    pub fn logical_len(&self) -> Result<u64, BrewError> {
-        self.file
-            .metadata()
-            .map(|m| m.len())
-            .map_err(|err| BrewError::from(err).with_object_key(self.path.display().to_string()))
-    }
-
-    /// Queries full OS metadata of the bound file inode.
-    pub fn metadata(&self) -> Result<Metadata, BrewError> {
-        self.file
-            .metadata()
-            .map_err(|err| BrewError::from(err).with_object_key(self.path.display().to_string()))
-    }
-
-    /// Truncates or extends the file to `exact_len` bytes.
-    pub fn set_len(&self, exact_len: u64) -> Result<(), BrewError> {
-        if !self.writable {
-            return Err(BrewError::permission_denied(format!(
-                "cannot truncate read-only FileHandle `{}`",
-                self.path.display()
-            )));
-        }
-        self.file
-            .set_len(exact_len)
-            .map_err(|err| BrewError::from(err).with_object_key(self.path.display().to_string()))
-    }
-
-    /// Synchronizes file data (`fdatasync`).
-    pub fn sync_data(&self) -> Result<(), BrewError> {
-        self.file
-            .sync_data()
-            .map_err(|err| BrewError::from(err).with_object_key(self.path.display().to_string()))
-    }
-
-    /// Synchronizes file data and metadata (`fsync`).
-    pub fn sync_all(&self) -> Result<(), BrewError> {
-        self.file
-            .sync_all()
-            .map_err(|err| BrewError::from(err).with_object_key(self.path.display().to_string()))
-    }
-
-    /// Atomically degrades this live handle from `O_DIRECT` to Buffered I/O (`fcntl` clear `O_DIRECT`)
-    /// while preserving the exact open inode descriptor.
-    ///
-    /// Returns `Ok(true)` if this call performed the transition, or `Ok(false)` if already buffered.
-    pub fn degrade_to_buffered(&self, reason: impl Into<String>) -> Result<bool, BrewError> {
-        let _guard = self
-            .flag_mutex
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !self.direct_io_active.load(Ordering::Acquire) {
-            return Ok(false);
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            clear_o_direct_flag(&self.file)?;
-        }
-
-        self.direct_io_active.store(false, Ordering::Release);
-        self.direct_io_fallback.store(true, Ordering::Release);
-        drop(_guard);
-        self.fs
-            .record_direct_io_fallback(&self.path, self.identity.file_id, reason);
-        Ok(true)
-    }
-
-    /// Issues a best-effort `posix_fadvise(POSIX_FADV_DONTNEED)` hint when operating in Buffered I/O
-    /// mode to avoid OS Page Cache bloat (`runtime.md` §6.3).
-    pub fn advise_dontneed(&self, offset: u64, len: u64) {
-        if self.is_direct_io_active()
-            || !self.fs.capabilities.contains(FsCapabilities::FADVISE)
-            || len == 0
-        {
-            return;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let Ok(off_i64) = i64::try_from(offset) else {
-                return;
-            };
-            let Ok(len_i64) = i64::try_from(len) else {
-                return;
-            };
-            // SAFETY: `self.file` owns a valid open file descriptor for the duration of this call;
-            // `posix_fadvise` is a pure advisory syscall with no pointer dereferences.
-            let rc = unsafe {
-                libc::posix_fadvise(
-                    self.file.as_raw_fd(),
-                    off_i64,
-                    len_i64,
-                    libc::POSIX_FADV_DONTNEED,
-                )
-            };
-            if rc == 0 {
-                self.fs
-                    .fadvise_dontneed_total
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (offset, len);
-        }
-    }
-
-    /// Returns a shared reference to the underlying [`std::fs::File`] for backend I/O.
-    #[inline]
-    pub fn file(&self) -> &File {
-        &self.file
-    }
-}
-
-/// Resolves a local path or `file://` URI into a validated [`PathBuf`].
-pub fn resolve_local_path(path_or_uri: &str) -> Result<PathBuf, BrewError> {
-    if path_or_uri.is_empty() {
-        return Err(BrewError::invalid_input("file path must not be empty"));
-    }
-    if path_or_uri.as_bytes().contains(&0) {
-        return Err(BrewError::invalid_input(
-            "file path must not contain NUL bytes",
-        ));
-    }
-
-    if let Some(rest) = path_or_uri.strip_prefix("file://") {
-        let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
-        if stripped.is_empty() || !stripped.starts_with('/') {
-            return Err(BrewError::invalid_input(format!(
-                "file:// URI must specify an absolute local path: `{path_or_uri}`"
-            )));
-        }
-        return Ok(PathBuf::from(stripped));
-    }
-
-    if let Some((scheme, _)) = path_or_uri.split_once("://")
-        && !scheme.is_empty()
-        && scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-    {
-        return Err(BrewError::unsupported(format!(
-            "local FileSystem does not support URI scheme `{scheme}://`"
-        )));
-    }
-
-    Ok(PathBuf::from(path_or_uri))
-}
-
-fn map_open_error(err: std::io::Error, path: &Path) -> BrewError {
-    let key = path.display().to_string();
-    match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            BrewError::not_found(format!("file `{key}` not found: {err}"))
-                .with_object_key(key)
-                .with_source(err)
-        }
-        std::io::ErrorKind::AlreadyExists => {
-            BrewError::already_exists(format!("file `{key}` already exists: {err}"))
-                .with_object_key(key)
-                .with_source(err)
-        }
-        _ => BrewError::from(err).with_object_key(key),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn is_direct_io_unsupported_errno(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP))
-}
-
-#[cfg(target_os = "linux")]
-fn probe_unsupported_direct_fs(file: &File) -> Option<&'static str> {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `statfs` is a POD struct initialized to zero before calling `fstatfs` on a valid fd.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stat) };
-    if rc != 0 {
-        return None;
-    }
-    if stat.f_type == libc::TMPFS_MAGIC {
-        return Some("tmpfs detected via fstatfs; degraded O_DIRECT to Buffered I/O");
-    }
-    const RAMFS_MAGIC: u64 = 0x8584_58f6;
-    if stat.f_type as u64 == RAMFS_MAGIC {
-        return Some("ramfs detected via fstatfs; degraded O_DIRECT to Buffered I/O");
-    }
-    None
-}
-
-#[cfg(target_os = "linux")]
-fn clear_o_direct_flag(file: &File) -> Result<(), BrewError> {
-    use std::os::fd::AsRawFd;
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` is a valid open file descriptor owned by `file`.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(BrewError::from(std::io::Error::last_os_error())
-            .with_context("fcntl(F_GETFL) failed while degrading O_DIRECT"));
-    }
-    if (flags & libc::O_DIRECT) != 0 {
-        let new_flags = flags & !libc::O_DIRECT;
-        // SAFETY: clearing `O_DIRECT` via `F_SETFL` is explicitly supported by Linux.
-        let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) };
-        if rc < 0 {
-            return Err(BrewError::from(std::io::Error::last_os_error())
-                .with_context("fcntl(F_SETFL) failed while clearing O_DIRECT"));
-        }
-    }
-    Ok(())
-}
-
-fn probe_effective_alignment(file: &File, configured_align: usize) -> usize {
-    let base = configured_align.max(MIN_IO_ALIGN_BYTES);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::linux::fs::MetadataExt;
-        if let Ok(meta) = file.metadata() {
-            let blk = meta.st_blksize() as usize;
-            if blk.is_power_of_two() && (MIN_IO_ALIGN_BYTES..=MAX_IO_ALIGN_BYTES).contains(&blk) {
-                return base.max(blk);
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = file;
-    }
-    base
-}
-
+pub use local::{
+    DirectIoFallbackEvent, FileHandle, FsMetricsSnapshot, LocalFileSystem, resolve_local_path,
+};
 mod local;
-mod store;
-pub use local::LocalStore;
-pub use store::{MemoryStore, Object, ObjectMeta, ObjectStore, probe_conditional_writes};
+mod memory;
+mod registry;
+pub use memory::MemoryFileSystem;
+pub use registry::FileSystemRegistry;
+#[cfg(feature = "s3")]
+mod http;
 #[cfg(feature = "s3")]
 mod s3;
 #[cfg(feature = "s3")]
-pub use s3::S3Store;
+pub use s3::S3FileSystem;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectMeta {
+    pub version: String,
+    pub modified: SystemTime,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Object {
+    pub meta: ObjectMeta,
+    pub bytes: Vec<u8>,
+}
+
+/// A conditional conflict is AlreadyExists. Other write errors may have landed.
+/// Resolve uncertain mutable writes at the catalog layer using the original attempt.
+/// Key operations return Send futures. Dispatch BLOCKING backends on I/O workers.
+/// Descriptor access is local-only and unavailable on a conditional mount.
+#[async_trait::async_trait]
+pub trait FileSystem: Send + Sync {
+    fn capabilities(&self) -> FsCapabilities;
+    fn open(&self, _path: &str, _options: FileOpenOptions) -> Result<Arc<FileHandle>, BrewError> {
+        Err(BrewError::unsupported("descriptor access unsupported"))
+    }
+
+    /// Never emulate rename with copy and delete.
+    async fn rename(&self, _from: &str, _to: &str) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    async fn put_immutable(&self, _key: &str, _data: &[u8]) -> std::io::Result<String> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    async fn compare_and_swap(
+        &self,
+        _key: &str,
+        _version: &str,
+        _data: &[u8],
+    ) -> std::io::Result<String> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    /// None corresponds to HTTP 304. Missing keys return NotFound.
+    async fn get_if_changed(
+        &self,
+        _key: &str,
+        _version: Option<&str>,
+    ) -> std::io::Result<Option<Object>> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    async fn get(&self, key: &str) -> std::io::Result<Object> {
+        self.get_if_changed(key, None)
+            .await?
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "unexpected unconditional 304"))
+    }
+    async fn metadata(&self, _key: &str) -> std::io::Result<ObjectMeta> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    /// Exact, nonempty, half-open range. Short reads fail.
+    async fn read_range_into(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        dst: &mut [u8],
+    ) -> std::io::Result<()>;
+    /// List descendants of a directory, with the empty directory denoting the root.
+    async fn list(&self, _dir: &str) -> std::io::Result<Vec<String>> {
+        Err(ErrorKind::Unsupported.into())
+    }
+    async fn delete(&self, _key: &str) -> std::io::Result<()> {
+        Err(ErrorKind::Unsupported.into())
+    }
+
+    /// Immutable retries may only accept the exact same bytes. Local read-back
+    /// passes the durability barrier even if an earlier link lost its reply.
+    async fn ensure_immutable(&self, key: &str, data: &[u8]) -> std::io::Result<String> {
+        match self.put_immutable(key, data).await {
+            Ok(v) => Ok(v),
+            Err(error) => match self.get(key).await {
+                Ok(obj) if obj.bytes == data => Ok(obj.meta.version),
+                _ => Err(error),
+            },
+        }
+    }
+}
+
+fn validate(key: &str) -> std::io::Result<()> {
+    if key.contains(['\\', '\0', ':'])
+        || key
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".." | ".brew-fs"))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid relative object key",
+        ));
+    }
+    Ok(())
+}
+fn range_len(r: &Range<u64>) -> std::io::Result<usize> {
+    r.end
+        .checked_sub(r.start)
+        .filter(|v| *v > 0)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "invalid object range"))
+}
+fn conflict() -> Error {
+    Error::new(ErrorKind::AlreadyExists, "object condition failed")
+}
+
+/// Verify both conditions and their effects on a disposable key before use.
+pub async fn probe_conditional_writes(store: &dyn FileSystem) -> std::io::Result<()> {
+    if !store.capabilities().contains(FsCapabilities::CONDITIONAL) {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    let key = format!(".probe-{}", FileId::new_v7());
+    let invalid = || Error::new(ErrorKind::Unsupported, "conditional write probe failed");
+    let rejected = |result: std::io::Result<String>| match result {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(invalid()),
+    };
+    let first = store.ensure_immutable(&key, b"first").await?;
+    let result = async {
+        rejected(store.put_immutable(&key, b"duplicate").await)?;
+        let read = store.get(&key).await?;
+        if read.meta.version != first || read.bytes != b"first" {
+            return Err(invalid());
+        }
+        let next = match store.compare_and_swap(&key, &first, b"second").await {
+            Ok(v) => v,
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+                let seen = store.get(&key).await?;
+                if seen.bytes == b"second" {
+                    seen.meta.version
+                } else if seen.meta.version == first {
+                    store.compare_and_swap(&key, &first, b"second").await?
+                } else {
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+        if next == first {
+            return Err(invalid());
+        }
+        rejected(store.compare_and_swap(&key, &first, b"stale").await)?;
+        let read = store.get(&key).await?;
+        if read.meta.version != next || read.bytes != b"second" {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+    .await;
+    let cleanup = store.delete(&key).await;
+    result.and(cleanup)
+}

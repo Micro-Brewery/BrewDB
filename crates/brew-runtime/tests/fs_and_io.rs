@@ -1,4 +1,4 @@
-//! Acceptance tests for `FileSystem`, `FileHandle`, `IoManager`, `PosixPoolBackend`,
+//! Acceptance tests for `LocalFileSystem`, `FileHandle`, `IoManager`, `PosixPoolBackend`,
 //! Linux `IoUringBackend`, `O_DIRECT` alignment/tail truncation, `tmpfs` fallback,
 //! and dual-resource atomic admission with 15% reserved commit slots.
 //!
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
 use brew_common::{ByteSize, DatabaseId, ErrorKind, Ratio};
-use brew_filesystem::{FileId, FileIdentity, FileSystem, FsCapabilities, resolve_local_path};
+use brew_filesystem::{FileId, FileIdentity, FsCapabilities, LocalFileSystem, resolve_local_path};
 use brew_runtime::{
     CachePolicy, IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig,
     OpenPurpose, PosixPoolBackend,
@@ -42,7 +42,7 @@ fn deterministic_bytes(len: usize, seed: u8) -> Vec<u8> {
 
 fn run_unaligned_and_tail_roundtrip(
     label: &str,
-    fs: &FileSystem,
+    fs: &LocalFileSystem,
     io: &IoManager,
     dir: &Path,
     expect_direct_active: bool,
@@ -193,8 +193,8 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     let missing_file = dir.path().join("must_not_be_created.bin");
     let missing_str = missing_file.to_str().unwrap();
 
-    // Read-only FileSystem rejects PrivateDurableWrite upfront with ZERO file creation side effects.
-    let ro_fs = FileSystem::new(FsCapabilities::READ, false, 4096).unwrap();
+    // Read-only LocalFileSystem rejects PrivateDurableWrite upfront with ZERO file creation side effects.
+    let ro_fs = LocalFileSystem::new(FsCapabilities::READ, false, 4096).unwrap();
     let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
     let err = ro_fs
         .open(missing_str, OpenPurpose::PrivateDurableWrite.options(id))
@@ -207,7 +207,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     assert_eq!(ro_fs.metrics_snapshot().capability_rejections_total, 1);
 
     // Physical inode binding isolates open handle from same-path atomic replacement.
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     let target = dir.path().join("replaced.bin");
     let staged = dir.path().join("replaced.tmp");
     std::fs::write(&target, b"version-1-payload").unwrap();
@@ -220,7 +220,8 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
 
     // Atomically replace path with v2 content while h_v1 remains open.
     std::fs::write(&staged, b"version-2-brand-new-payload").unwrap();
-    std::fs::rename(&staged, &target).unwrap();
+    let backend: &dyn brew_filesystem::FileSystem = &fs;
+    futures_executor::block_on(backend.rename(staged.to_str().unwrap(), &uri)).unwrap();
 
     let id_v2 = FileIdentity::new(id_v1.db_id, FileId::new_v7(), 2);
     let h_v2 = fs
@@ -258,7 +259,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     )
     .unwrap();
 
-    let fs = FileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
+    let fs = LocalFileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
 
     // Probe whether `base_dir` supports O_DIRECT on this host (ext4/xfs = true, tmpfs = false).
     let probe_path = dir.path().join("probe.bin");
@@ -384,7 +385,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let dev_shm = Path::new("/dev/shm");
     if cfg!(target_os = "linux") && dev_shm.is_dir() {
         let dir = TempDirGuard::in_base(dev_shm, "brew_rt_tmpfs");
-        let fs = FileSystem::local(true, 4096).unwrap();
+        let fs = LocalFileSystem::local(true, 4096).unwrap();
         let file_path = dir.path().join("spill_tmpfs.bin");
         let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
 
@@ -425,7 +426,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
 
     // 2. Deterministic simulated fallback via `FileHandle::degrade_to_buffered` & no-DIRECT_IO caps.
     let dir = TempDirGuard::in_base(&std::env::temp_dir(), "brew_rt_sim_fallback");
-    let no_dio_fs = FileSystem::new(
+    let no_dio_fs = LocalFileSystem::new(
         FsCapabilities::LOCAL_DEFAULT.without(FsCapabilities::DIRECT_IO),
         true,
         4096,
@@ -452,7 +453,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     assert_eq!(read_back.as_bytes(), data.as_slice());
 
     // 3. Live `O_DIRECT` -> Buffered I/O transition on an already-open handle preserves inode & data.
-    let live_fs = FileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
+    let live_fs = LocalFileSystem::local(cfg!(target_os = "linux"), 4096).unwrap();
     let f2 = dir.path().join("live_degrade.bin");
     let h2 = live_fs
         .open(
@@ -529,7 +530,7 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
 
     // Even perform a real fdatasync while all 8 normal slots are saturated!
     let dir = TempDirGuard::in_base(&std::env::temp_dir(), "brew_rt_reserved_slots");
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     let fpath = dir.path().join("commit_sync.bin");
     let fh = fs
         .open(
@@ -633,9 +634,10 @@ fn aligned_pool_moves_one_allocation_through_cache_transfer_and_reclaim() {
     assert_eq!(mm.root_tracker().allocation_stats().freed_bytes, 8192);
 }
 
+#[cfg(feature = "remote-io")]
 #[test]
 fn object_range_uses_runtime_admission_and_releases_after_errors() {
-    use brew_filesystem::{MemoryStore, ObjectStore};
+    use brew_filesystem::{FileSystem, MemoryFileSystem};
     let mm = MemoryManager::new(
         MemoryManagerConfig {
             limit_bytes: ByteSize::from_bytes(128 * 1024 * 1024),
@@ -645,19 +647,178 @@ fn object_range_uses_runtime_admission_and_releases_after_errors() {
     )
     .unwrap();
     let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
-    let store = MemoryStore::open().unwrap();
-    store.put_immutable("block", b"12345678").unwrap();
+    let store = futures_executor::block_on(async {
+        let store = MemoryFileSystem::new().await.unwrap();
+        store.put_immutable("block", b"12345678").await.unwrap();
+        Arc::new(store)
+    });
     let baseline = io.metrics_snapshot();
     assert!(
-        io.read_object_range(&store, "block", 5, 5, IoPriority::Normal)
-            .is_err()
+        io.try_submit_range(
+            store.clone(),
+            "block".into(),
+            1..6,
+            IoPriority::Normal,
+            |_| panic!()
+        )
+        .is_err()
     );
-    let bytes = io
-        .read_object_range(&store, "block", 1, 5, IoPriority::Normal)
+    io.enable_remote_io(1).unwrap();
+    let read = |range| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        io.try_submit_range(
+            store.clone(),
+            "block".into(),
+            range,
+            IoPriority::Normal,
+            move |r| tx.send(r).unwrap(),
+        )
         .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+    };
+    assert!(read(5..10).is_err());
+    let bytes = read(1..6).unwrap();
+    assert_eq!(io.metrics_snapshot().inflight_total_ops, 0);
     assert_eq!(bytes.as_bytes(), b"23456");
     assert_eq!(
         io.metrics_snapshot().logical_read_bytes_total,
         baseline.logical_read_bytes_total + 5
     );
+}
+
+#[cfg(feature = "remote-io")]
+#[test]
+fn remote_cancellation_and_shutdown_release_slots_before_callback() {
+    use brew_filesystem::FileSystem;
+    use std::{sync::mpsc, time::Duration};
+    struct Pending(mpsc::Sender<()>);
+    #[async_trait::async_trait]
+    impl FileSystem for Pending {
+        fn capabilities(&self) -> FsCapabilities {
+            FsCapabilities::RANGE_READ
+        }
+        async fn read_range_into(
+            &self,
+            _: &str,
+            _: std::ops::Range<u64>,
+            _: &mut [u8],
+        ) -> std::io::Result<()> {
+            self.0.send(()).unwrap();
+            std::future::pending().await
+        }
+    }
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
+    let timeout = Duration::from_secs(5);
+    for shutdown in [false, true] {
+        let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
+        io.enable_remote_io(1).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let token = io
+            .try_submit_range(
+                Arc::new(Pending(tx)),
+                "key".into(),
+                0..4096,
+                IoPriority::Normal,
+                move |r| done.send(r.map(|_| ())).unwrap(),
+            )
+            .unwrap();
+        rx.recv_timeout(timeout).unwrap();
+        assert_eq!(io.metrics_snapshot().inflight_total_ops, 1);
+        // The sole network worker must still progress while the read is pending.
+        let (tx, rx) = mpsc::channel();
+        io.try_submit_remote(IoPriority::CommitReserved, async { Ok(42) }, move |v| {
+            tx.send(v).unwrap()
+        })
+        .unwrap();
+        assert_eq!(rx.recv_timeout(timeout).unwrap().unwrap(), 42);
+        if shutdown {
+            drop(io)
+        } else {
+            io.cancel(token).unwrap();
+        }
+        assert_eq!(
+            result.recv_timeout(timeout).unwrap().unwrap_err().kind(),
+            ErrorKind::Cancelled
+        );
+        assert!(matches!(
+            result.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn minio_range_and_conditional_write_on_io_manager() {
+    use brew_filesystem::{FileSystem, S3FileSystem};
+    use std::{sync::mpsc, time::Duration};
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
+    let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
+    io.enable_remote_io(1).unwrap();
+    let timeout = Duration::from_secs(15);
+    let (tx, rx) = mpsc::channel();
+    io.try_submit_remote(
+        IoPriority::CommitReserved,
+        async {
+            let fs = Arc::new(
+                S3FileSystem::from_env(&std::env::var("BREW_TEST_BUCKET").unwrap()).await?,
+            );
+            let key = FileId::new_v7().to_string();
+            let v = fs.put_immutable(&key, b"initial").await?;
+            fs.compare_and_swap(&key, &v, &vec![42; 524288]).await?;
+            Ok((fs, key))
+        },
+        move |r| tx.send(r).unwrap(),
+    )
+    .unwrap();
+    let (fs, key) = rx.recv_timeout(timeout).unwrap().unwrap();
+    let (tx, rx) = mpsc::channel();
+    io.try_submit_range(
+        fs.clone(),
+        key.clone(),
+        123..501234,
+        IoPriority::Normal,
+        move |r| tx.send(r).unwrap(),
+    )
+    .unwrap();
+    let buf = rx.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(buf.as_bytes(), vec![42; 501111]);
+    let (tx, rx) = mpsc::channel();
+    io.try_submit_remote(
+        IoPriority::Normal,
+        async move {
+            fs.delete(&key).await?;
+            Ok(())
+        },
+        move |r| tx.send(r).unwrap(),
+    )
+    .unwrap();
+    rx.recv_timeout(timeout).unwrap().unwrap();
+    assert_eq!(io.metrics_snapshot().inflight_total_ops, 0);
+}
+
+#[cfg(all(unix, feature = "remote-io"))]
+#[test]
+fn rooted_local_range_uses_io_worker() {
+    use brew_filesystem::FileSystem;
+    let dir = TempDirGuard::in_base(&std::env::temp_dir(), "brew_rooted");
+    let fs = futures_executor::block_on(async {
+        let local = LocalFileSystem::at(dir.path()).await.unwrap();
+        local.put_immutable("data", b"abcde").await.unwrap();
+        Arc::new(local)
+    });
+    let mm = MemoryManager::new(MemoryManagerConfig::default(), usize::MAX).unwrap();
+    let io = IoManager::new(IoManagerConfig::default(), &mm).unwrap();
+    io.enable_remote_io(1).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    io.try_submit_range(fs, "data".into(), 1..4, IoPriority::Normal, move |r| {
+        tx.send(r).unwrap()
+    })
+    .unwrap();
+    let bytes = rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(bytes.as_bytes(), b"bcd");
 }
