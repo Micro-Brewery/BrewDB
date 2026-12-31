@@ -2,21 +2,27 @@
 
 中文 · [English](../../en/design/cellar.md)
 
-> **架构基线**　Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底取代旧 JSON 表元数据、自适应清单树、双轨 Catalog 及独立热写层。小写入与热写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录统一承载；跨表事务保证写侧原子提交（2PC），不承诺跨表原子快照隔离。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)。Crate 边界见 [Workspace](workspace.md)，Head Log、Store Contract（C1–C9）、租约 Fencing、不确定写、跨表 2PC 与协议不变量（I1–I16）见 [MetaStore 与事务](metastore-txn.md)，I/O 与向量契约见 [Runtime](runtime.md) 和[向量引擎](vector-engine.md)。
 
 ## 1. Cellar 模块边界、统一存储路径与终态键直写
 
-### 1.1 Crate 职责与单存储协议边界
+### 1.1 Crate 职责与 Catalog 边界
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | 自研 Vortex 列式文件编解码器与 Reader/Writer：Row Group / Part 物理布局、13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、同步 Footer 统计与 HLL/KMV Sketch、谓词/Runtime Filter 裁剪与延迟取列、到 `brew-vector` 压缩态直映；实现统一 `FileFormat` 契约 | **零重第三方格式依赖（严禁引入 `arrow`/`parquet`/`csv`）**、零 SQL/Catalog/事务/网络依赖；不感知 Head Log 或表状态 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 统一对象存储原生表引擎：构建 `catalog/` Name Registry 与每表 Head Log、确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
 
-核心存储契约：
-1. **一表一作用域存储句柄（`TableStorage`）**：每张表绑定 `{store, prefix, local_root}`，拒绝越界路径；所有数据文件、Deletion Vector、主键 LSM-SST 与 Blob 的读写删列全部经同一对象存储抽象执行（对象存储、耐久 `file://` 与 `mem://` 同码运行）。对象存储模式下本地磁盘仅作缓存（经 `BufferManager` S3-FIFO 与 Linux `io_uring + O_DIRECT` 加速），**严禁任何提交横跨本地盘与远端对象存储**。
+### Catalog 与表引擎
+
+`brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，其 `object_native` 子模块实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
+
+BrewDB 从外部注入 `ManagedCatalog`。表读写及维护只消费已确认读视图、版本和提交结果。GC 以选定 Catalog 的可达集为准。托管模式不扫描独立模式的日志目录。两种模式的元数据归属及失败恢复见 [Catalog 契约](metastore-txn.md)。
+
+核心存储契约如下。
+1. **一表一作用域存储句柄（`TableStorage`）**：每张表绑定 `{filesystem, prefix, local_root}`，拒绝越界路径；所有数据文件、Deletion Vector、主键 LSM-SST 与 Blob 的读写删列全部经`brew-filesystem`执行（对象存储、耐久 `file://` 与 `mem://` 同码运行）。对象存储模式下本地磁盘仅作缓存（经 `BufferManager` S3-FIFO 与 Linux `io_uring + O_DIRECT` 加速），**严禁任何提交横跨本地盘与远端对象存储**。
 2. **终态键直写（彻底移除 `_staging/` 与拷贝）**：每个新 `.vortex` 文件直接写入终态唯一键 `data/<table_id>/<write_id>_<n>.vortex`，Deletion Vector 直接写入 `data/<table_id>/deletions/delete_<uuidv7>.arrow`，主键 LSM-SST 直接写入 `data/<table_id>/index/pk/<file_id>.sst`（表内相对路径 `index/pk/<file_id>.sst`），Blob 直接写入 `data/<table_id>/blobs/<uuidv7>`。提交记录命名该键即原子生效，写后零拷贝、零重命名；失败重试必须铸造新 `WriteId`/`UUIDv7`，绝不覆盖旧键。
 3. **已提交状态是存活集的唯一权威（严禁列表推断存活）**：扫描、Compaction 选文件、容量统计与写前校验**只能读取已提交表状态或本进程未提交文件登记表（`UncommittedFiles`）**。状态损坏或对象缺失必须直接报错，绝不回退 `LIST`（`LIST` 会错误采纳崩溃或被 Fence 写者的孤儿上传）。正常运行时**仅有孤儿清理（Orphan Sweep）执行 `LIST`**。
 4. **扁平表目录与相对路径定位**：表内所有快照共享扁平目录 `<table_id>/`（不按快照建子目录），Manifest 记录表内相对路径，表条目记录相对 `location` 的路径 `tables/<slug>-<uuidv7>/data`，使复制或迁移的 `location` 完全自包含。
@@ -298,7 +304,7 @@ GC 在写者或独立 GC 单元中运行，**读者全程零写入（无读者�
 
 #### 第一段：低于 `floor` 的日志对象（Log Below Floor）
 
-由 `brew-metastore::Collector` 伴随每次 Checkpoint 后台执行，**无需持久化待删清单**：
+由 `brew-cellar` / `catalog::object_native::Collector` 伴随每次 Checkpoint 后台执行，**无需持久化待删清单**：
 1. **两阶段存储时钟戳**：首次观测到新 `floor` 记下其 `commit`，并采用**更高 `commit` 的后续 Head 的 `LastModified`** 作为该 `floor` 的基准时间戳（确保该时刻一定晚于 `floor` 发布）；当更晚 Head 的 `LastModified` 超过基准时间 **`10 min`（Log Retention）** 后执行清理（重启后对当前 `floor` 重新打戳，仅延迟绝不提前）。
 2. **`floor_checkpoint` BLAKE3 防复生校验**：清理前核对 `checkpoints/<floor>` 的 BLAKE3 摘要必须匹配 `head.floor_checkpoint`（抵御被 Fence 写者的延迟上传在旧 Checkpoint 被删后重新创建出不同字节）；校验通过后按名删除 `<= floor` 的批对象 `wal/`、溢出载荷 `records/`，以及**未被 `checkpoints/<floor>` Pack 列表引用的旧 Checkpoint 对象**。
 

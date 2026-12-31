@@ -4,7 +4,7 @@
 
 BrewDB 是面向**实时分析与持续写入更正**的高性能列式数据库服务。传统批式 OLAP 引擎擅长只追加大扫描，却难以支撑高频行级更正与提交即见；传统行存 OLTP 引擎擅长点写，却在宽表聚合与存储成本上存在数量级瓶颈。BrewDB 旨在弥合这一技术断层：以独立数据库服务形态提供强一致的持续写入与主键更正能力，同时通过存储-执行深度协同，在单机分析查询上逼近硬件带宽与计算极限。
 
-第一阶段聚焦**单机独立服务**（不做嵌入式库），并在存储与元数据层采用**对象存储原生（Object-Native）Cellar 架构**：单一协议统一覆盖对象存储（S3/GCS/Azure）、本地目录（`file://`）与内存（`mem://`），零外部元数据数据库或协调服务，为后续**分布式并行执行、多副本共享读与多写者扩展**奠定统一底座。本分支的重写工作处于架构设计阶段，尚无可运行实现；下文全部性能与兼容目标均属设计目标，须经独立验收验证。
+Phase 1 聚焦单节点独立数据库服务。原生存储引擎 Cellar 支持 BrewDB 完全托管和独立对象原生两种元数据管理方式，统一访问本地目录、内存与对象存储。分布式并行执行、共享只读副本与多写者扩展留待后续阶段。性能与兼容性目标均需独立验证。
 
 ## 1. 系统定位与核心工作负载
 
@@ -21,7 +21,7 @@ BrewDB 不以“通用向量化引擎 + 封闭黑盒存储”为终点，而是�
 
 1. **存储-执行协同的压缩态穿透执行。** 基于自研 `brew-vector` 受控多形态压缩内存表示（如 `BitPacked`、`Rle`、`Dictionary`、`StringView`、`Fsst`、`Constant` 与 `Gathered`）以及自研 `brew-vortex` 13 种主线对等物理编码映射，将过滤、聚合、字典/字符串计算与打包整数运算尽量留在压缩态完成；配合扫描层与执行层两层延迟物化、运行时动态过滤（Runtime Filter）和动态 TopN 裁剪，直接削减内存带宽压力与无效 I/O，并以慢路径回退观测数据驱动热点内核特化。
 2. **统一 Pipeline 与共享 Runtime 资源治理。** 全部查询、主键点查与批量写入统一经 Morsel 驱动的向量化 Pipeline 执行，不设旁路执行模型；单机进程内单 Engine 统一管理多会话与多挂载库，共享 Worker Pool、受控 Memory Manager、共享 Buffer Manager 与 I/O Manager，通过分区化并行与重算子同构 Spill（Hash Join、Hash Aggregation、Sort、Materialized CTE）及跨查询内存回收，杜绝无界内存增长并隔离前台请求与后台维护任务。
-3. **对象存储原生列式存储（Cellar）。** Cellar 采用单一对象存储原生 Metastore 协议（每表独立 Head Log + 内容切分增量 Checkpoint Pack + 双重编号 `commit`/`seq`），统一运行在对象存储（S3/GCS/Azure）、本地目录（`file://`）与内存（`mem://`）之上，零外部元数据数据库。基于不可变 `.vortex` 数据文件、原生 Mem-tier 内存写缓冲（Seal/Checkpoint 原子协同与小写入内联进 Head Log）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）、Metadata-only Schema Evolution、声明式分区、Sort Order、显式时间列 TTL、旁路水平/垂直及原地 `ReplaceFiles` Data Compaction（兼供手动 `REWRITE`）、独立 Index Compaction 以及无读侧写入的三段式安全 GC。
+3. **原生列式存储（Cellar）。** 两种 Catalog 共享表格式和可见性语义。基于不可变 `.vortex` 数据文件、原生 Mem-tier 内存写缓冲（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）、Metadata-only Schema Evolution、声明式分区、Sort Order、显式时间列 TTL、旁路水平/垂直及原地 `ReplaceFiles` Data Compaction（兼供手动 `REWRITE`）、独立 Index Compaction 以及无读侧写入的三段式安全 GC。
 4. **清晰的一致性边界与白盒可观测性。** 仅凭目标存储的 `Create-if-absent` 与 `CAS`（`If-Match`）两个条件写原语实现单表严格定序、租约代际 Fencing、不确定写收敛与 Fail-Closed 恢复（严禁通过目录枚举或文件时间推断已提交状态）；内置只读 `system` 系统表与只读运维指标，统一暴露目录元数据、实时执行状态、内存/I/O 统计、查询历史与 Profile，支撑性能归因与线上诊断。
 
 ## 3. 事务、一致性与持久化目标
@@ -54,7 +54,7 @@ BrewDB 不以“通用向量化引擎 + 封闭黑盒存储”为终点，而是�
 
 - **不做嵌入式进程内库模式**，专注独立单机数据库服务与统一 Runtime 资源治理。
 - **不提供跨表原子快照隔离（No cross-table atomic snapshot isolation）**，不面向高争用热点键 OLTP 交易，不提供跨区域（Cross-Region）原子提交；跨挂载库事务仍保持多库只读与单持久写库边界。
-- **首版不内置多节点分布式查询执行（MPP）或外部协调服务**；虽然 Cellar 元数据与数据面从首版即采用对象存储原生协议（支持 `file://` 与 `s3://`/`gs://`/`az://`），但单机查询规划与执行保持单进程模型。
+- **Phase 1 保持单进程查询规划与执行**，不内置 MPP，也不要求外部协调服务。
 - **首版不在服务端内嵌专用采集协议（如 OTLP/HTTP）或 PG `COPY` 协议流**，观测数据经 BrewTap 客户端或外部采集器适配写入，保持协议面精简正交。
 - **不承诺本地目录（`file://`）下的 OS 崩溃或掉电安全**，亦不承诺对旧版原生存储文件的隐式原地打开或自动迁移。
 - **首版暂缓跨表物理 Graph Link（Predefined Joins / CSR 邻接连接索引）**，避免在对象存储原生不可变文件与后台 Compaction 体系上过早引入跨表物理行指针维护复杂度；首版连接加速聚焦强 Runtime Filter（Range / Bloom / Exact Key Bitmap）/ Predicate Transfer 与压缩态向量执行（`brew-vector` 已预留 `Form::Gathered`，Cellar 预留表级 `features` 扩展位）。

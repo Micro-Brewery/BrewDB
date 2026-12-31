@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/server.md)
 
-> **架构基线**　BrewDB 第一阶段以单机独立数据库服务形态运行，底层统一运行在对象存储原生（Object-Native）Cellar 底座之上（零外部元数据数据库与外部协调服务）。服务层（Layer 4：`brew-engine`、`brew-tap`、`brew-pgwire`、`brew-server`、`brewdb`、`brewtap`）将异步网络 I/O 与同步计算执行严格隔离：BrewTap V1 坚持单会话单在途与有界缓冲 TCP 背压（不引入协议级 Credit 或逐块 ACK），PG Wire v3 覆盖 Simple/Extended Query 与有序 Pipelining（首版暂缓 PG `COPY` 线协议流，批量导入导出走 SQL `COPY FROM/TO`），授权层在统一可插拔 `Authorizer` 契约下默认落地 Phase 1 固定两级策略（普通账号 vs 管理员）并完整定义 **RBAC 方案 B** 目标模型与平滑切换路径。单表事务经单次 Head CAS 满足 ACID 与可串行化（I12）；跨表事务经 2PC 保证**写侧原子提交（全有或全无，I6）**，**不提供跨表原子快照隔离**。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文是 BrewDB 重写项目的第七份、也是第一阶段最后一份子系统详细设计文档，承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)第 1、3、5、7、8、9 节，并与[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)、[Runtime 与 Pipeline](runtime.md)、[向量引擎与函数体系](vector-engine.md)、[MetaStore 与事务](metastore-txn.md)、[Cellar 存储引擎](cellar.md)及[查询引擎与外部格式](query-engine.md)保持 100% 契约一致。
 
@@ -14,7 +14,7 @@
 
 | Crate | 类型 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
-| `brew-engine` | `lib` | 装配 Layer 0–3 全部内核 Crate（`brew-common` 至 `brew-formats`） | 单机 `Engine` 生命周期、按目标 `location`（`s3://`/`gs://`/`az://`/`file://`/`mem://`）装配统一对象原生 Cellar、`DatabaseManager`（按需开库/复用与只读 `system` 库）、`Session` 与预备语句 3 级复用/失效、事务控制与取消传播、`Authenticator` 与可插拔 `Authorizer`（Phase 1 两级策略 + 目标 RBAC 方案 B）、`system` 虚拟表与异步 `System Log Writer`、审计事件分发 | 严禁依赖网络监听、TLS 传输或任何具体线协议（`brew-tap`、`brew-pgwire`、`brew-server`） |
+| `brew-engine` | `lib` | 装配 Layer 0–3 全部内核 Crate（`brew-common` 至 `brew-formats`） | 单机 `Engine` 生命周期、按目标 `location`（`s3://`/`gs://`/`az://`/`file://`/`mem://`）装配 Cellar 及选定 Catalog、`DatabaseManager`（按需开库/复用与只读 `system` 库）、`Session` 与预备语句 3 级复用/失效、事务控制与取消传播、`Authenticator` 与可插拔 `Authorizer`（Phase 1 两级策略 + 目标 RBAC 方案 B）、`system` 虚拟表与异步 `System Log Writer`、审计事件分发 | 严禁依赖网络监听、TLS 传输或任何具体线协议（`brew-tap`、`brew-pgwire`、`brew-server`） |
 | `brew-tap` | `lib` | `brew-common`, `brew-vector` | BrewTap V1 二进制帧编解码、列式批次序列化与 Rust 客户端 SDK；默认仅编译协议编解码，启用 Cargo feature `client` 后开启客户端连接与流式写入能力 | 严禁依赖 `brew-engine`、`brew-server`、`brew-pgwire` 或 `brew-runtime`（护栏第 6 条） |
 | `brew-pgwire` | `lib` | `brew-common`, `brew-vector` | PostgreSQL Wire Protocol v3 编解码、Simple/Extended Query、有序 Pipelining、`CancelRequest` 状态机、OID 编解码与 `SQLSTATE` 映射（仅服务端使用） | 严禁依赖 `brew-engine`、`brew-server`、`brew-tap` 或 `brew-runtime` |
 | `brew-server` | `lib` | `brew-common`, `brew-engine`, `brew-tap`（**仅默认编解码，严禁 `client` feature**）, `brew-pgwire` | 独立轻量 Tokio 网络 Runtime、独立监听端口（BrewTap / PG Wire / 只读 Ops HTTP）、Direct TLS / PG `SSLRequest` / Unix Socket、握手与连接数限流、单帧与有界缓冲背压、请求总时限、信号处理与优雅停机排空 | 严禁启用 `brew-tap/client` feature（护栏第 7 条）；严禁在网络线程中直接执行 SQL 规划、向量化计算或阻塞磁盘 I/O；Ops HTTP 严禁暴露 SQL 执行或写变更入口 |
@@ -53,7 +53,7 @@
 |  | SessionRegistry  |  | Authenticator &   |  | DatabaseManager          |  |
 |  | - SessionId/User |  | Authorizer Trait  |  | - system (只读虚表+历史) |  |
 |  | - CancelRegistry |  |   Phase1: TwoTier |  | - AttachedDatabase (按需)|  |
-|  | - Prepared Cache |  |   Target: RBAC-B  |  | - catalog/ Name Registry |  |
+|  | - Prepared Cache |  |   Target: RBAC-B  |  | - BrewDB Metastore       |  |
 |  +--------+---------+  +---------+---------+  +------------+-------------+  |
 |           |                      |                         |                |
 |           +----------------------+-------------------------+                |
@@ -75,7 +75,7 @@
 
 ### 1.3 多实例共享对象存储扩展路径（Phase 2+ 平滑演进）
 
-虽然 Phase 1 聚焦单机服务，但控制面与存储面从首版即基于统一的对象存储原生 `cellar/v1/` 协议（[metastore-txn.md](metastore-txn.md)）构建，**零共享内存外部协调器（零 etcd/ZooKeeper/外部元数据 DB）**，为多实例共享同一 `<location>`（`s3://`/`gs://`/`az://`）奠定直接演进路径：
+以下为独立 Catalog 的多实例共享位置约束。托管模式下 Engine 绑定 Metastore，访问失败不得切换至对象 Head。
 
 - **写单元租约单写多读**：每个表（`tables/<slug>-<uuidv7>/leases/writer.json`）或多表消费槽（`leases/consumer-<slot>-<digest>.json`）在同一时刻由唯一写实例持有；切换主写实例通过 `-request.json` 礼让交接与提升 `head.lease` generation 实现绝对 Fencing（不变量 I3），无需任何外部锁服务。
 - **只读副本按视图滞后 `S`/`G`/`T` 服务**：只读实例全程对存储**零写入**，通过条件 GET（`If-None-Match`，未变更 304 零 body）以 `S/2` 周期刷新热表 Head，提供有界滞后读（默认 `S = 1 s`）或严格线性读（`S = 0`），并在 `T = 1 h`（扣除 `max(S, G)`）保留窗口内稳定读取历史快照（不变量 I7）。
@@ -90,12 +90,12 @@
 | 步骤 | 执行动作 | 失败策略（Fail-Closed / 降级边界） |
 | --- | --- | --- |
 | **1. 配置加载与静态校验** | 解析默认配置 → TOML 配置文件 → 环境变量 → CLI 参数，校验三级约束（内存水位 `soft < spill < hard <= 0.95`、`vector.chunk_size` 为 `1024` 整数倍、非回环/Token TLS 策略、端口冲突与路径合法性） | 任一校验失败直接拒绝启动并输出明确字段级错误 |
-| **2. 初始化 `brew-runtime`** | 创建 `WorkerPool`（物理核数 + 25% 后台配额）、`MemoryManager`（`EngineBudget` 75%–80% 物理内存 + 8% `ReservedHeadroom`）、分片 S3-FIFO `BufferManager`、`FileSystem`、`IoManager`（探测 `O_DIRECT` 与 `io_uring`，受限文件系统告警降级）与进程唯一的 `MetricsRegistry`。发布注册表前，[为五个组件和启用的 Keg 各注册一次](runtime.md#72-运行时指标) | 注册失败、无法分配核心池或数据/Spill 目录能力校验失败直接拒绝启动 |
+| **2. 初始化 `brew-filesystem` + `brew-runtime`** | 创建 `WorkerPool`（物理核数 + 25% 后台配额）、`MemoryManager`（`EngineBudget` 75%–80% 物理内存 + 8% `ReservedHeadroom`）、分片 S3-FIFO `BufferManager`、`FileSystem`、`IoManager`（探测 `O_DIRECT` 与 `io_uring`，受限文件系统告警降级）与进程唯一的 `MetricsRegistry`。发布注册表前，[为五个组件和启用的 Keg 各注册一次](runtime.md#72-运行时指标) | 注册失败、无法分配核心池或数据/Spill 目录能力校验失败直接拒绝启动 |
 | **3. 初始化存储后端与 `probe_conditional_writes`** | 按目标 `location`（`s3://`/`gs://`/`az://`/`file://`/`mem://`）构造统一条件写存储后端，执行 **`probe_conditional_writes`** 强制验证 Store Contract C1–C3（拦截静默忽略 `If-None-Match` / `If-Match` 的伪兼容后端） | 探针失败或不可达立即拒绝启动，严禁绕过条件写护栏 |
-| **4. 打开 `catalog/` Name Registry Head Log** | 冷开 `<location>/cellar/v1/catalog/`（若为全新空目录按配置初始化），校验 `head.format`/`head.features`、Checkpoint Pack BLAKE3 与日志完整性，重建库注册表、对象依赖与认证授权元数据 | **`catalog/` 损坏或遇未知 `format`/`features`/Action 严格 Fail-Closed 拒绝启动（I11）** |
+| **4. 打开 BrewDB Metastore** | 恢复 Catalog 注册、数据库挂载、系统配置与安全状态。独立库按需打开自己的 `catalog/` 并校验版本、特性、Checkpoint 和日志。 | 系统元数据损坏或不可用时拒绝启动。独立库目录损坏时拒绝打开该库。 |
 | **5. 装配 `system` 库、内置函数、安全状态与诊断日志** | 由 `DatabaseManager` 初始化保留只读 `system` 库；调用 `brew_functions::register_builtins` 一次性将全部内置函数注册进 `system` Catalog（无独立 `FunctionRegistry`）；装载 `Authenticator` 凭据快照与 `Authorizer` 实例（Phase 1 `TwoTierAuthorizer` 或目标 `RbacPlanBAuthorizer`）；启动 `System Log Writer` 并按持久化 ID 重开诊断历史表 | 内置函数或认证状态加载失败拒绝启动；**仅当故障严格局限于 `system` 诊断历史表打开时允许降级启动**（明确告警标记历史不可用，用户库与实时 `system` 视图照常服务） |
-| **6. 扫描并收敛未决跨表 2PC 事务** | 扫描 `<location>/cellar/v1/transactions/` 下残留的未决 `intent`/`decision`：已存在 `decision` 则驱动各参与表完成 `Resolve` 后先删 `intent` 再删 `decision`；已超 `60 s` 协调者截止时限或参与表租约已推进则以 `create-if-absent` 写 `Abort` 决策并推动清理 | 后台/启动收敛保护参与表免受永久 `Prepare` Cutoff Cap 阻塞；单表损坏仅隔离该表而不阻塞其他健康表 |
-| **7. 按需开库与后台维护调度注册** | `DatabaseManager` 仅注册已发现挂载库元信息，**启动时不预开全部用户库与表**；按需打开或热表挂载后，启动表级写单元租约获取与每 `10 s`（`1/3` 租期）续约任务（同身份重启立即接管防抖）、后台 Head Log 封批/Checkpoint、Data/Index Compaction、TTL 与三段式 GC 调度 | 单表对象损坏、缺块或未知特性按表精准 Fail-Closed 隔离，不影响其他健康表与 `system` 实时查询 |
+| **6. 扫描并收敛未决跨表 2PC 事务** | 托管表从 Metastore 恢复决议。以下对象协议仅用于独立库。 扫描 `<location>/cellar/v1/transactions/` 下残留的未决 `intent`/`decision`：已存在 `decision` 则驱动各参与表完成 `Resolve` 后先删 `intent` 再删 `decision`；已超 `60 s` 协调者截止时限或参与表租约已推进则以 `create-if-absent` 写 `Abort` 决策并推动清理 | 后台/启动收敛保护参与表免受永久 `Prepare` Cutoff Cap 阻塞；单表损坏仅隔离该表而不阻塞其他健康表 |
+| **7. 按需开库与后台维护调度注册** | `DatabaseManager` 按需打开库和表，注册 Compaction、TTL 和 GC。仅独立模式获取表写租约、每 10 秒（租期的 1/3）续约，并调度 Head Log 封存与 Checkpoint。同身份重启沿用防抖快速接管。 | 单表对象损坏、缺块或未知特性按表精准 Fail-Closed 隔离，不影响其他健康表与 `system` 实时查询 |
 | **8. 启动协议监听与就绪切换** | 按配置依次绑定 BrewTap V1、PG Wire v3 与只读 Ops HTTP 监听端口（加载 TLS 证书与密钥），全部绑定成功后原子置 `readiness = Ready`，`/readyz` 返回 `200 OK` | 任一已启用端口绑定或 TLS 证书校验失败则回滚已开句柄并拒绝启动 |
 
 ### 2.2 优雅停机序列（确定性 6 步与零状态泄露）
@@ -343,7 +343,7 @@ pub struct SessionState {
 
 | 认证方式 | 凭据存储与校验机制 | 传输与适用边界 |
 | --- | --- | --- |
-| **SCRAM-SHA-256**（默认） | 遵循 RFC 5802 / RFC 7677：每账号独立 16B 随机盐、迭代次数 `>= 4096`（默认 `15,000`），`catalog/` 仅持久化 `(salt, iterations, stored_key, server_key)`，**严禁存储明文密码或可逆密文** | 同时支持 BrewTap V1 与 PG Wire；非回环访问默认要求 TLS 1.3 |
+| **SCRAM-SHA-256**（默认） | 遵循 RFC 5802 / RFC 7677：每账号独立 16B 随机盐、迭代次数 `>= 4096`（默认 `15,000`），Metastore 仅持久化 `(salt, iterations, stored_key, server_key)`，**严禁存储明文密码或可逆密文** | 同时支持 BrewTap V1 与 PG Wire；非回环访问默认要求 TLS 1.3 |
 | **API Token / API Key** | 固定可识别前缀（如 `btk_<token_id>_<secret>`），服务端仅持久化 `token_id`、绑定 `user_id`、`BLAKE3`/`SHA-256(secret)` 摘要、创建时间、可选过期时间 `expires_at` 与吊销标记 | 专为采集器、BI 与自动化脚本设计；**默认强制 TLS 1.3（或 UDS）**，明文非回环连接直接拒收 |
 | **TLS 1.3 / 可选 mTLS** | 配置客户端 CA 信任链开启 mTLS 时，按客户端证书 `SAN` / `CN` 映射至已注册账号（可叠加 SCRAM/Token 双因素） | 适用于零信任微服务与自动化数据管道 |
 | **Unix Domain Socket Peer** | 通过内核 `SO_PEERCRED` 获取对端 OS `uid`/`pid`，按显式 `peer_user_map` 映射至本机维护账号 | 仅限本机同宿主机 UDS 连接，不可跨网络使用 |
@@ -411,17 +411,17 @@ pub trait Authorizer: Send + Sync {
      $$\text{EffectiveGrants}(U) = \text{DirectGrants}(U) \cup \bigcup_{R \in \text{ReachableActiveRoles}(U)} \text{RoleGrants}(R)$$
      其中 `ReachableActiveRoles(U)` 是从 `U` 的直接激活角色出发沿继承有向图可达的全部祖先角色集合（支持可选 `SET ROLE` 缩小当前会话激活集，默认激活全部已授予角色）。
 2. **强制 DAG 无环校验（Cycle Prevention）**：
-   - 角色继承关系构成有向图 $G = (V_{\text{roles}}, E_{\text{inherit}})$。每次执行 `GRANT ROLE parent TO ROLE child` 时，在提交至 `catalog/` Head Log 的守卫校验阶段先以 `child` 为起点遍历其现有祖先/后代闭包：若 `parent == child` 或 `child` 已可达 `parent`（引入任意长度环路），**立即拒绝提交并返回 `ErrorKind::ConstraintViolation`（`cyclic role inheritance detected`）**。
-   - 通过 `catalog/` Head CAS 严格串行化角色拓扑变更，即使两个并发会话同时执行 `GRANT ROLE A TO ROLE B` 与 `GRANT ROLE B TO ROLE A`，至多一笔 CAS 落地，另一笔在新 Head 守卫复核时确定性检测成环并被拒绝，**100% 消除并发成环竞态**。
+   - 角色继承构成有向图。每次 `GRANT ROLE parent TO ROLE child` 在 Metastore 提交事务中校验可达性。若两者相同或 child 已能到达 parent，以 `ErrorKind::ConstraintViolation` 拒绝。
+   - 串行化角色图变更。并发交叉授权最多一个成功，另一个必须在最新版本上重新校验并拒绝环。
 3. **6 级客体层次与权限继承/覆盖规则**：
    - 客体层次严格为 **`System` → `Database` → `Schema` → `Table` → `Column` / `Function`**；
    - 访问表级 `SELECT` 可由表级 `SELECT` 授权满足，或由被引用全部列的列级 `SELECT` 授权共同满足；访问某 Schema 下对象需具备对应 `Database`/`Schema` 的 `USAGE` 权限（或更高层通配管理权限）；`REWRITE`、`DIAGNOSE_READ`、`CANCEL_ANY`、`MANAGE_AUTH`、`MANAGE_CONFIG` 作为一等权限动作参与统一授权与角色继承。
-4. **`catalog/` Head Log 原子持久化与版本化缓存即时失效**：
-   - **统一持久化载体**：所有 User（`UserId` + SCRAM 凭据 + 状态）、API Token（摘要 + 过期时间）、Role（`RoleId`）、继承边 `(member_id, role_id, admin_option)` 与 Grant 记录 `(grantee_kind, grantee_id, object_ref, action, grant_option)` 均编码为强类型 Protobuf Action，持久化在 `<location>/cellar/v1/catalog/` Name Registry Head Log（通过 CAS 原子演进并随增量 Checkpoint Pack 保存，零外部权限 DB）。
-   - **按 `catalog_commit` 版本化缓存失效**：每个服务节点在内存中维护不可变 `Arc<AuthzCatalogSnapshot>`，携带对应的 `catalog_commit: CommitNumber` 及预计算的每角色传递闭包与权限索引。当本地或远端提交了任意 `GRANT`/`REVOKE`/`DROP ROLE`/`DROP USER` 使 `catalog/` Head 的 `commit` 前进时（写节点 CAS 落地立即刷新，副本按 `catalog/` 轮询推进），引擎原子替换 `Arc<AuthzCatalogSnapshot>`。
+4. **Metastore 原子持久化与版本化缓存即时失效**：
+   - Metastore 原子持久化用户 ID、SCRAM 凭据与状态、Token 摘要与有效期，以及启用 RBAC 后的角色、继承边与授权记录。
+   - `catalog_commit` 表示 Metastore 中的安全元数据版本。版本变化时原子替换 `Arc<AuthzCatalogSnapshot>`，同步更新角色传递闭包与权限索引。
    - **撤销即时生效保证**：每条新 SQL 语句在 Binder 阶段强制绑定当前最新 `catalog_commit` 的权限快照；任何 `REVOKE` 提交确认后，**对该会话及其他会话的下一条语句立即生效**（不依赖固定 TTL 过期等待）。对于已吊销的 API Token 或被禁用账号，下一次请求入口或跨连接操作立即返回 `ErrorKind::Authentication` / `PermissionDenied`。
 5. **从 Phase 1 两级策略到 RBAC 方案 B 的平滑切换**：
-   - `catalog/` 授权 Schema 从 Phase 1 起即统一预留 Role 与 Grant Action 定义；
+   - Metastore 授权 Schema 从 Phase 1 起即统一预留 Role 与 Grant Action 定义；
    - 切换至 `authz_mode = "rbac_b"` 时，原 `Admin` 账号自动具备内置系统角色 `brew_admin`（拥有全量权限），原 `StandardUser` 账号可按迁移策略映射至内置默认业务角色（保持向后兼容，后续由管理员按需收紧）。
 
 ### 5.4 结构化安全审计日志（与诊断日志严格分离）
@@ -447,7 +447,7 @@ pub trait Authorizer: Send + Sync {
 
 | 分类 | 系统视图名 | 实现形态 | 数据来源 | 核心列摘要与隔离规则 |
 | --- | --- | --- | --- | --- |
-| **目录元数据** | `system.databases` | 虚表 | `DatabaseManager` + `catalog/` | `node_id`, `database_id`, `database_name`, `location`, `state`, `is_read_only`, `attached_at` |
+| **目录元数据** | `system.databases` | 虚表 | `DatabaseManager` + Metastore | `node_id`, `database_id`, `database_name`, `location`, `state`, `is_read_only`, `attached_at` |
 | | `system.schemas` | 虚表 | 各库 `brew-catalog` | `database_name`, `schema_id`, `schema_name`, `is_default` |
 | | `system.tables` | 虚表 | 各库 `brew-catalog` + Cellar | `database_name`, `schema_name`, `table_id`, `table_name`, `table_type`, `schema_version`, `has_primary_key`, `partition_spec`, `sort_order`, `ttl_spec`, `estimated_rows`, `exact_stats` |
 | | `system.columns` | 虚表 | 各库 `brew-catalog` | `database_name`, `schema_name`, `table_name`, `column_id`, `column_name`, `ordinal_position`, `logical_type`, `nullable`, `has_initial_default`, `has_write_default` |
@@ -462,15 +462,15 @@ pub trait Authorizer: Send + Sync {
 | | `system.cellar_files` | 虚表 | `brew-cellar` `TableState` | `database_name`, `table_id`, `file_kind` (`vortex`/`dv`/`pk_sst`/`sec_idx`/`blob`), `file_seq`, `relative_path`, `row_count`, `byte_size`, `min_seq`, `max_seq`, `lsm_level`, `partition`, `sort_order_id`, `sketch_pending` |
 | | `system.cellar_maintenance` | 虚表 | Cellar 租约/Compaction/GC/2PC | `node_id`, `table_id`, `lease_unit`, `lease_generation`, `lease_holder`, `lease_expires_at`, `compaction_state`, `last_compaction_at`, `last_gc_floor_commit`, `gc_retired_deleted_total`, `gc_orphans_retired_total`, `unresolved_prepares_count`, `sampled_at` |
 | **配置与安全** | `system.settings` | 虚表 | Config Manager + Session | `name`, `value`, `default_value`, `scope` (`startup_frozen`/`dynamic_system`/`session`), `description`, `is_overridden` |
-| | `system.users` | 虚表 | `catalog/` 安全快照 | `user_id`, `username`, `tier` (`admin`/`standard`), `is_disabled`, `auth_methods`, `created_at`（非管理员仅见自身行） |
-| | `system.authz_grants` | 虚表 | `catalog/` 安全快照 | `grantee_kind` (`user`/`role`), `grantee_name`, `role_parent`, `object_type`, `object_name`, `privilege`, `with_grant_option`, `catalog_commit`（Phase 1 映射两级有效视图；RBAC 方案 B 暴露完整 User/Role 继承与授权图，非管理员仅见自身有效权限） |
+| | `system.users` | 虚表 | Metastore 安全快照 | `user_id`, `username`, `tier` (`admin`/`standard`), `is_disabled`, `auth_methods`, `created_at`（非管理员仅见自身行） |
+| | `system.authz_grants` | 虚表 | Metastore 安全快照 | `grantee_kind` (`user`/`role`), `grantee_name`, `role_parent`, `object_type`, `object_name`, `privilege`, `with_grant_option`, `catalog_commit`（Phase 1 映射两级有效视图；RBAC 方案 B 暴露完整 User/Role 继承与授权图，非管理员仅见自身有效权限） |
 | **健康指标** | `system.metrics` | 虚表 | `MetricsRegistry` | `node_id`, `metric_name`, `metric_type` (`counter`/`gauge`/`histogram`), `labels_json`, `value`, `sampled_at`（与 Ops HTTP `/metrics` 100% 同源） |
 
 ### 6.3 异步诊断日志写入（`System Log Writer`）、过载保护与保留清理
 
 - **有界异步缓冲与零写提交阻塞**：查询结束时由 `QueryProfiler` 生成摘要记录（默认开启）及可选详细 Profile（仅在 `profile_mode` 或慢查询触发时采集），推入 `Engine` 托管的有界内存环形缓冲（默认 `diag_log_buffer_max_bytes = 32 MiB`，计入 `PoolBudget::Background`）。**用户事务提交绝不等待诊断日志落盘**；后台 `System Log Writer` 以 `Background` 优先级按时间（默认 `2 s`）或批次大小（默认 `1,024` 条）组批，经通用 Table Writer 在独立内部事务中提交至 `system.query_history` / `system.query_profiles`。写日志与清理任务强制标注 `skip_diagnostic_logging = true`，杜绝递归自产日志。
 - **过载丢弃优先级与显式缺口提示**：当诊断缓冲区满时，严禁阻塞前台查询或无限扩容；新入队与队列淘汰严格执行优先级：**优先丢弃正常成功的普通快速查询摘要，优先保留失败查询（`status != 'ok'`）与慢查询（耗时超过 `slow_query_threshold_ms`）的摘要**；每次丢弃递增原子计数器 `system_log_dropped_total`（按类别细分）并记录最新缺口时间窗，在 `system.metrics` 与运维日志中显式暴露缺口提示。
-- **持久化恢复与故障隔离**：新建内部历史表默认复用原生库标准 `TableStorage`（对象存储原生 Cellar）；服务重启时严格依据 `catalog/` 持久化的存储标识与位置重新打开既有历史表，跨版本演进解耦。异常崩溃可能丢失缓冲中尚未提交的尾批，符合非审计定位。**仅当故障严格局限于诊断历史表时允许降级启动**：服务明确标记 `diagnostic_history_degraded = true`，查询历史表返回明确提示错误，而全部用户库、实时 `system` 虚表与 `/metrics` 照常服务。
+- **持久化恢复与故障隔离**：新建内部历史表默认复用原生库标准 `TableStorage`（对象存储原生 Cellar）；服务重启时严格依据 Metastore 持久化的存储标识与位置重新打开既有历史表，跨版本演进解耦。异常崩溃可能丢失缓冲中尚未提交的尾批，符合非审计定位。**仅当故障严格局限于诊断历史表时允许降级启动**：服务明确标记 `diagnostic_history_degraded = true`，查询历史表返回明确提示错误，而全部用户库、实时 `system` 虚表与 `/metrics` 照常服务。
 - **保留与容量预算清理**：按日志类别分别配置保留时间（`diag_history_retention_hours = 168 h` / `diag_profile_retention_hours = 72 h`）与容量上限（`diag_storage_budget_bytes`）；触发容量提前清理时**严格先清理最旧的详细 `system.query_profiles`，容量仍超标再从最早的 `system.query_history` 开始清理**。清理完全复用 Cellar 原生表的 TTL / 删除与三段式安全 GC 机制，受旧查询读视图保护；普通用户表仅在显式配置 `TtlSpec` 时清理，绝不受诊断保留策略影响。
 
 ### 6.4 结构化运行日志与关键诊断事件
@@ -504,7 +504,7 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 | 端点 | HTTP 状态码与载荷语义 | 实现逻辑与数据源 |
 | --- | --- | --- |
 | `GET /healthz` | 进程存活且 Tokio/Runtime 主事件循环响应正常返回 `200 OK`（JSON `{ "status": "ok", "node_id": "..." }`）；致命死锁或核心退出返回 `503` | 轻量非阻塞探针，不访问远端存储 |
-| `GET /readyz` | 启动完成全部 8 步、`catalog/` 可用、未进入停机排空且关键监听存活返回 `200 OK`；启动中、停机排空中或 `catalog/` 不可用立即返回 `503 Service Unavailable`（附 JSON 原因，含 `diagnostic_history_degraded` 告警位但不阻断就绪） | 读取 Engine 原子 `ReadinessState` |
+| `GET /readyz` | 启动完成全部 8 步、Metastore 可用、未进入停机排空且关键监听存活返回 `200 OK`；启动中、停机排空中或 Metastore 不可用立即返回 `503 Service Unavailable`（附 JSON 原因，含 `diagnostic_history_degraded` 告警位但不阻断就绪） | 读取 Engine 原子 `ReadinessState` |
 | `GET /metrics` | 返回 Prometheus Text Exposition Format (`text/plain; version=0.0.4`) | 与 `system.metrics` 直接共享同一 `MetricsRegistry`，涵盖查询 QPS/延迟、连接与会话数、3 级内存水位与 Spill、S3-FIFO 命中率、I/O 读放大、Cellar Head CAS/Lease/GC/2PC 与诊断丢弃计数 |
 
 ## 7. 模块化点分配置体系（`brew-common::config`）
@@ -513,19 +513,19 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 
 全部配置统一基于 `brew-common::config` 的模块化点分框架（`<prefix>.<field>`，如 `server.location`、`runtime.memory.soft_limit_ratio`、`vector.chunk_size`、`cellar.compaction_interval_ms`、`session.view_lag_ms`），重启与运行期合并严格遵循**六级来源优先级（低 → 高）**：
 
-`Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (catalog/ ALTER SYSTEM) < Cli < Session`
+`Default < ConfigFile (TOML) < Env (BREWDB_*) < DynamicSystem (Metastore ALTER SYSTEM) < Cli < Session`
 
 - **环境变量点分映射**：`BREWDB_<PREFIX>__<FIELD>`（每个点对应一个双下划线，单下划线保留，例如 `BREWDB_RUNTIME__WORKER__THREADS` 对应 `runtime.worker.threads`）；CLI 参数高于持久化的 `DynamicSystem`，便于运维在应急启动时临时覆写；
 - **运行期四层快照**：① `Static`（启动冻结）；② `Arc<ConfigOptions>`（动态系统配置经 `clone -> batch apply -> Extension::validate() + CrossValidator -> 原子发布` 无锁替换）；③ `SessionConfigOverrides`（稀疏会话覆盖，写时校验作用域与 `ceiling_key` 上限）；④ `QueryConfig`（每条查询冻结的不可变 `Arc<ConfigOptions>`，热路径 O(1) 无锁 `extension::<T>()`）；
 - **`SHOW` / `RESET` / `ALTER SYSTEM RESET` 语义**：
   - `SHOW <prefix>.<field>` / `SHOW ALL` 遍历注册表生成脱敏视图（`sensitive = true` 的密钥/路径凭证统一掩码输出，与 `system.settings` 和 `pg_catalog.pg_settings` 同源）；
   - `RESET <prefix>.<field>` / `RESET ALL` 清除当前会话 `SessionConfigOverrides` 中对应覆盖，立即回落至当前生效的系统配置（`Cli` / `DynamicSystem` / `Env` / `ConfigFile` / `Default`）；
-  - `ALTER SYSTEM RESET <prefix>.<field>`（需 `PrivilegeAction::ManageConfig`）从 `catalog/` Head Log 移除对应 `DynamicSystem` 持久化覆盖，原子回退至启动基线（`Cli` / `Env` / `ConfigFile` / `Default`）。
+  - `ALTER SYSTEM RESET <prefix>.<field>`（需 `PrivilegeAction::ManageConfig`）从 Metastore 移除对应 `DynamicSystem` 持久化覆盖，原子回退至启动基线（`Cli` / `Env` / `ConfigFile` / `Default`）。
 
 | 变更作用域（`ConfigMutability`） | 变更方式 | 生效范围与持久化 | 典型点分键示例 |
 | --- | --- | --- | --- |
 | **启动冻结（`StartupFrozen`）** | 仅启动前通过 Default/TOML/Env/CLI 指定，运行期 `ALTER SYSTEM` 与 `SET` 均拒绝 | 整个 Engine 生命周期不可变 | `server.location`、`server.brewtap_listen_addr`、`runtime.worker.threads`、`runtime.memory.limit_ratio`、`vector.chunk_size`、`runtime.io.direct_enabled`、`server.authz_mode` |
-| **动态系统（`DynamicSystem`）** | 管理员经 `ALTER SYSTEM SET / RESET` 原子提交至 `catalog/` Head Log | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 `catalog/` Head 同步） | `pipeline.chunks_per_slice`、`runtime.memory.soft_limit_ratio`、`runtime.memory.spill_limit_ratio`、`runtime.memory.hard_limit_ratio`、`server.slow_query_threshold_ms`、`server.max_concurrent_queries`、`cellar.compaction_interval_ms` |
+| **动态系统（`DynamicSystem`）** | 管理员经 `ALTER SYSTEM SET / RESET` 原子提交至 Metastore | 持久化跨重启，提交后立即对新查询与后台任务生效（副本按 Metastore Head 同步） | `pipeline.chunks_per_slice`、`runtime.memory.soft_limit_ratio`、`runtime.memory.spill_limit_ratio`、`runtime.memory.hard_limit_ratio`、`server.slow_query_threshold_ms`、`server.max_concurrent_queries`、`cellar.compaction_interval_ms` |
 | **仅会话（`SessionOnly`）** | 任意会话经 `SET` / `RESET` 或协议启动参数覆盖 | 仅作用于当前 `Session`，不持久化 | `session.search_path`、`session.profile_mode` |
 | **动态默认 + 会话覆盖（`DynamicSystemWithSessionOverride`）** | 系统默认经 `ALTER SYSTEM` 调整；单会话经 `SET` 覆盖且受 `ceiling_key` 系统上限封顶 | 系统默认持久化，会话覆盖不持久化 | `session.view_lag_ms`（`S < T`）、`session.query_timeout_ms`（封顶 `server.max_query_timeout_ms`）、`session.query_memory_limit_bytes`（封顶 `server.max_query_memory_limit_bytes`） |
 
@@ -541,7 +541,7 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 
 | 序号 | 点分配置键（`<prefix>.<field>`） | 默认值 | 生效级别 | 作用与安全边界 |
 | --- | --- | --- | --- | --- |
-| 1 | `server.location` | 必填（如 `file://...` / `s3://...`） | `StartupFrozen` | Cellar 统一对象存储原生数据与元数据根位置 |
+| 1 | `server.location` | 必填（如 `file://...` / `s3://...`） | `StartupFrozen` | 数据根 URI，独立模式也在此保存表元数据 |
 | 2 | `server.node_id` | 自动生成 UUIDv7（可显式配置） | `StartupFrozen` | 节点稳定标识，写入租约、诊断历史、系统表与审计日志 |
 | 3 | `server.brewtap_listen_addr` | `127.0.0.1:5433`（可配 UDS） | `StartupFrozen` | BrewTap V1 监听地址（空值则禁用） |
 | 4 | `server.pgwire_listen_addr` | `127.0.0.1:5432` | `StartupFrozen` | PG Wire v3 监听地址（空值则禁用） |
@@ -570,7 +570,7 @@ Ops HTTP 由 `brew-server` 在独立端口监听（默认 `127.0.0.1:9100`，可
 | --- | --- | --- | --- |
 | **1** | **BrewTap V1 协议往返、单在途、背压与 `< 100 ms` 取消释放** | ① 覆盖 `ClientHello`/TLS/UDS/SCRAM/Token、`Query`/`Prepare`/`Execute`、`brew_vec_v1` 与 `arrow_ipc_v1` 往返、多语句与流式输入+`RETURNING` 前置拒绝；② 在请求在途期间于同连接再发 `Query` 验证单在途拒绝；③ 用限速慢客户端暂停读取 10 GiB 大结果集，观测出站通道与 `QueryBudget` 内存；④ 跨连接按 `QueryId` 发 `Cancel` 并测算 `MemoryReservation`、`BufferPin`/`CachedBlockPin` 与 Cellar `commit` Pin 归零耗时；⑤ 在流式上传中途分别触发客户端 `Cancel` 与服务端 `StopInput`（含超排空上限用例） | ① 帧格式与两套编码往返 100% 一致，非法组合在执行前拒绝；② 同连接并发业务请求确定性拒收；③ 慢客户端受 `server.brewtap_outbound_max_bytes` 封顶零 OOM，`PipelineTask` 挂起于 `WaitCause::OutputBackpressure` 让出计算核；④ 取消受理与原请求终态严格分离，取消传播至内存/Pin 释放延迟 **`< 100 ms`**；⑤ 限额内排空安全复用会话，超限确定断连 |
 | **2** | **PG Wire v3 生态驱动兼容矩阵** | 使用真实 `psql`、`tokio-postgres`、`psycopg` 与 PostgreSQL JDBC 驱动连接测试：① `SSLRequest` 升级 TLS 1.3 + SCRAM-SHA-256；② Simple Query 与 Extended Query（`Parse`/`Bind`/`Describe`/`Execute`/`Sync`/`Flush`/`Close`）文本与二进制类型全覆盖；③ 单 `Sync` 内发多条查询验证**有序 Pipelining** 及中途出错跳至 `Sync`；④ 新连接发 `CancelRequest(pid, secret_key)` 终止长查询；⑤ 在显式事务 `Failed` 态发 `COMMIT`；⑥ 查 `pg_catalog` 与 `information_schema` 兼容视图；⑦ 发 PG `COPY IN/OUT` 线协议流 vs 执行 SQL `COPY FROM/TO` | ① 四大驱动握手、类型编解码、元数据自省与预备语句全通过；② 有序 Pipelining 100% 保序返回；③ `CancelRequest` 精准终止目标查询；④ `Failed` 态 `COMMIT` 返回 `ROLLBACK` 标签与 `ReadyForQuery('I')`；⑤ PG `COPY` 线协议流返回明确 `SQLSTATE 0A000`，SQL `COPY FROM/TO` 经 `brew-formats` 正常完成 |
-| **3** | **认证安全策略、Phase 1 两级授权与 RBAC 方案 B 全矩阵** | ① 测试 SCRAM-SHA-256、API Token、mTLS 与 UDS Peer 认证，验证非回环与 Token 默认强制 TLS，制造 200 条未认证挂起连接检验 Engine 会话与预算；② `authz_mode = two_tier` 验证普通用户 vs 管理员隔离（含直调底层表函数防绕过）；③ `authz_mode = rbac_b` 测试：User 直授、Role 授权与 4 层 Role 继承合并、构造自环/间接环与并发交叉 `GRANT ROLE`、6 级客体与 `REWRITE`/`DIAGNOSE_READ`/`CANCEL_ANY`、`catalog/` Head CAS 持久化跨重启验证、会话 A `REVOKE` 后会话 B 下一语句立即执行；④ 核查安全审计日志 | ① 未认证连接占用 Engine Session 与 `QueryBudget` 恒为 `0`，非回环明文/Token 被默认拒收；② 两级策略与底层表函数防绕过 100% 生效；③ RBAC 方案 B 所有直授与多级继承精确合集，所有同步/并发成环 100% 被 DAG 校验拒绝，撤销对下一条语句即时生效零缓存陈旧窗；④ 全部认证/越权/授权变更均落盘审计日志且零明文密码或明文 Token 泄露 |
-| **4** | **冷启动 Fail-Closed、优雅停机与 2PC/`CommitOutcomeUnknown` 契约** | ① 注入忽略条件写的伪后端验证 `probe_conditional_writes` 拦停，注入损坏 `catalog/` 拒绝启动，注入单表损坏验证精准表隔离；② 并发运行长读查询、未提交写事务与正处于 `Committing` 的单表/跨表 2PC 写入时发送 `SIGTERM`，测算 `/readyz` 切换时间与收尾行为；③ 注入 `Committing` 阶段存储超时构造 `CommitOutcomeUnknown`，验证结构化错误含 `txn_id` 且写节点按 `READ_BACK_WAIT` 后台收敛；④ 停机前模拟未决 2PC 崩溃后重启 | ① 非法后端与损坏 `catalog/` 100% 拒绝启动，单表损坏零波及健康表；② `/readyz` 立即翻 `503`，新连接被拒，可中止查询在宽限后取消，已进入 `Committing` 事务全部完成判定与持久化后才礼让释放租约退出；③ `CommitOutcomeUnknown` 必含 `txn_id` 且 `retryable = false`，绝不伪报已回滚；④ 重启后未决 2PC 自动收敛，停机后 `MemoryReservation` 与 `SpillManager` 临时文件严格归零 |
+| **3** | **认证安全策略、Phase 1 两级授权与 RBAC 方案 B 全矩阵** | ① 测试 SCRAM-SHA-256、API Token、mTLS 与 UDS Peer 认证，验证非回环与 Token 默认强制 TLS，制造 200 条未认证挂起连接检验 Engine 会话与预算；② `authz_mode = two_tier` 验证普通用户 vs 管理员隔离（含直调底层表函数防绕过）；③ `authz_mode = rbac_b` 测试：User 直授、Role 授权与 4 层 Role 继承合并、构造自环/间接环与并发交叉 `GRANT ROLE`、6 级客体与 `REWRITE`/`DIAGNOSE_READ`/`CANCEL_ANY`、Metastore Head CAS 持久化跨重启验证、会话 A `REVOKE` 后会话 B 下一语句立即执行；④ 核查安全审计日志 | ① 未认证连接占用 Engine Session 与 `QueryBudget` 恒为 `0`，非回环明文/Token 被默认拒收；② 两级策略与底层表函数防绕过 100% 生效；③ RBAC 方案 B 所有直授与多级继承精确合集，所有同步/并发成环 100% 被 DAG 校验拒绝，撤销对下一条语句即时生效零缓存陈旧窗；④ 全部认证/越权/授权变更均落盘审计日志且零明文密码或明文 Token 泄露 |
+| **4** | **冷启动 Fail-Closed、优雅停机与 2PC/`CommitOutcomeUnknown` 契约** | ① 注入忽略条件写的伪后端验证 `probe_conditional_writes` 拦停，注入损坏 Metastore 拒绝启动，注入单表损坏验证精准表隔离；② 并发运行长读查询、未提交写事务与正处于 `Committing` 的单表/跨表 2PC 写入时发送 `SIGTERM`，测算 `/readyz` 切换时间与收尾行为；③ 注入 `Committing` 阶段存储超时构造 `CommitOutcomeUnknown`，验证结构化错误含 `txn_id` 且写节点按 `READ_BACK_WAIT` 后台收敛；④ 停机前模拟未决 2PC 崩溃后重启 | ① 非法后端与损坏 Metastore 100% 拒绝启动，单表损坏零波及健康表；② `/readyz` 立即翻 `503`，新连接被拒，可中止查询在宽限后取消，已进入 `Committing` 事务全部完成判定与持久化后才礼让释放租约退出；③ `CommitOutcomeUnknown` 必含 `txn_id` 且 `retryable = false`，绝不伪报已回滚；④ 重启后未决 2PC 自动收敛，停机后 `MemoryReservation` 与 `SpillManager` 临时文件严格归零 |
 | **5** | **系统表、`EXPLAIN ANALYZE` 与 `/metrics` 账本一致性** | ① 并发运行活跃查询（含触发 Spill 与缓存 Pin）与写入，交叉核对 `system.sessions`、`system.running_queries`、`system.memory_pools`、`system.io_stats`、`system.cellar_tables`、`system.cellar_maintenance` 与 Ops HTTP `/metrics` 的逐项数值；② 同一查询执行 `EXPLAIN ANALYZE` 并比对 `system.query_profiles`；③ 尝试向 `system.*` 执行 `INSERT`/`DROP` 与 `DETACH system`；④ 验证 Ops HTTP 对 `POST`/`PUT` 及非法路径一律拒绝 | ① `system.*` 与 `/metrics` 在活跃查询数、受控内存占用、Spill 字节、Cellar Head `commit`/`floor`/文件数/租约代际上与真实运行时账本 **100% 一致**；② `EXPLAIN ANALYZE` 与 `system.query_profiles` 树结构及指标逐项一致；③ 所有对 `system` 的写或卸载操作均报 `PermissionDenied`；④ Ops HTTP 严格只读 |
 | **6** | **异步诊断日志过载保护与历史表故障降级** | ① 暂停 `System Log Writer`，提交用户写入并用新视图立即确认可见而 `system.query_history` 尚不可见；② 混合压入大量普通快查询、慢查询与失败查询直至诊断缓冲区溢出，恢复后对账；③ 触发诊断容量超限清理；④ 仅破坏 `system.query_history` 底层存储对象后重启服务 | ① 用户提交延迟不受诊断日志暂停影响，零递归自日志；② 缓冲区溢出时慢查询与失败摘要优先保留，`system_log_dropped_total` 精确记录缺口；③ 提前清理严格先删最旧 `query_profiles` 再删最旧 `query_history`，用户表零受影响；④ 仅诊断历史损坏时成功降级启动，`/readyz` 携带降级标记，用户库读写与实时 `system` 视图全正常 |

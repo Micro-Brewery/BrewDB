@@ -13,7 +13,8 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-common` | Layer 0 | 无 | 纯 `std` 零外部依赖基座：提供跨层稳定 ID（`DatabaseId`、`QueryId` 等）、`BrewError`/`ErrorKind` 与模块化点分配置框架 | 不包含线程池、内存分配器、缓存淘汰策略、业务水位参数或 I/O 实现 |
-| `brew-runtime` | Layer 0 | `brew-common` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`FileId`/`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、`FileSystem`（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 严禁直接或传递依赖 `brew-vector`、任何 SQL/存储层 Crate 或网络协议库 |
+| `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | 不得反向依赖 Runtime |
+| `brew-runtime` | Layer 0 | `brew-common`, `brew-filesystem` | 单机共享资源与调度底座：`WorkerPool`、`MemoryManager`（含 `MemoryManagerConfig`）、`BufferManager`（S3-FIFO、`FileId`/`BlockId` 与仅暴露 `as_bytes()` 的 `CachedBlockPin`）、I/O 路由（`OpenPurpose`/`CachePolicy`）、`IoManager`（`IoBackend`）与共享 `Metrics` 接口 | 不得依赖 Vector、SQL、Cellar 或具体网络协议实现。 |
 | `brew-pipeline` | Layer 0 | `brew-common`, `brew-vector`, `brew-runtime` | 纯 Morsel 驱动数据流执行骨架：`Source`/`Operator`/`Sink`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`、`Event` 依赖推进与 `PipelineTask`/`PipelineExecutor`（挂起/无丢唤醒/取消/早期状态回收） | 严禁依赖 SQL 解析、Catalog、Planner、`brew-exec` 或 `brew-cellar` |
 
 该拆分守住两条核心架构边界：
@@ -45,7 +46,7 @@
           | 归还 WorkerLease      |                       | & 块读/私有写/Spill 请求
           v                       v                       v
 +-----------------------------------------------------------------------------+
-| brew-runtime (Layer 0 · 单机共享资源底座，仅依赖 brew-common)               |
+| brew-runtime (Layer 0 · brew-common + brew-filesystem)                     |
 |                                                                             |
 |  +-----------------------+   +-----------------------+   +---------------+  |
 |  | WorkerPool            |   | MemoryManager         |   | Metrics &     |  |
@@ -66,7 +67,7 @@
 |                                                          |                  |
 |                                                          v                  |
 |  +-----------------------------------------------------------------------+  |
-|  | FileSystem (统一路径/URI 入口 · 能力前置校验 · 绑定物理身份 FileHandle)|  |
+|  | IoManager -> brew-filesystem (capabilities and bound handles)          |  |
 |  +-----------------------------------+-----------------------------------+  |
 |                                      | 可插拔 IoBackend                     |
 |             +------------------------+------------------------+             |
@@ -642,11 +643,17 @@ impl Drop for CachedBlockPin {
 
 ### 6.1 `FileSystem` 能力校验、`OpenPurpose`/`CachePolicy` 与句柄绑定
 
-`FileSystem` 为全引擎提供统一的路径/URI 入口（如本地路径或 `file://` URI），并在打开阶段强制执行以下不变量：
+**M0.4 迁移目标。** M0.3b 的本地实现仍在 `crates/brew-runtime/src/fs.rs`。迁移时把实现、调用方、指标注册和测试一起迁到新边界，删除该文件及 `mod fs`。Runtime 直接导入 `brew_filesystem`，不保留转发模块、兼容别名或整套重导出。
 
-1. **句柄绑定后端与物理身份**：`FileSystem::open` 返回的 `FileHandle` 在创建时即绑定具体后端实例与稳定物理文件身份 `(DatabaseId, FileId, FileVersion)`（以及操作系统底层打开文件描述符）。即使上层在同一路径用新文件原子替换旧文件，已打开句柄与在途 I/O 仍严格访问旧版本文件，彻底隔离路径复用竞态。
-2. **能力前置校验与缓存策略（零副作用失败）**：调用方必须声明 `OpenPurpose`（`ReadOnlyBlock`、`PrivateDurableWrite`、`TempSpill`、`ExternalScan`），由 `OpenPurpose::cache_policy()` 确定性映射到 `CachePolicy::{SharedCache, BypassCache}`（彻底消除 L0 中的 `CellarManaged` 反向命名）。`FileSystem` 在执行任何 `create`、`truncate` 或 `write` 副作用**之前**逐项校验后端能力位（`READ`、`WRITE`、`DURABLE_SYNC`、`DIRECT_IO`）。能力不足时立即返回 `ErrorKind::Unsupported`，绝不创建空文件或破坏现有文件。
-3. **本地文件与对象存储分工**：Cellar 元数据与数据持久化通过 `brew-metastore` 的统一条件写对象存储接口（Store Contract C1–C9）覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；`brew-runtime::FileSystem` 负责本地文件与缓存/Spill 的高性能直通 I/O 句柄绑定（`LocalFsBackend`），对象存储模式下本地磁盘仅作缓存与 Spill，严禁跨本地盘与远端对象存储提交。
+| 归属 | 类型与操作 |
+| --- | --- |
+| `brew-filesystem` | `FileSystem`、`FileHandle`、`FileIdentity`、`FsCapabilities`、`FileOpenOptions`、`DirectIoFallbackEvent`、URI 解析、能力探测、Direct I/O 降级与后端指标 |
+| `brew-runtime` | `OpenPurpose` 的调度和缓存意图、`CachePolicy`、`FileId` / `BlockId`、`IoManager`、`BufferManager`、对齐缓冲池、提交保留槽位与背压 |
+
+1. **打开与缓存。** Runtime 将用途映射为缓存策略及单次打开所需的访问选项。文件系统只处理后者，在产生副作用前检查能力。句柄绑定后端及物理版本，路径被替换后，旧句柄应继续读原版本或报版本失效，不能静默读入新版本。Runtime 用该身份构造缓存键。
+2. **配置与依赖。** `FileSystemConfig` 管理文件系统默认值，`FileOpenOptions` 表达单次请求，`IoManagerConfig` 管理调度。移除文件系统对 `IoManagerConfig` 的引用，由装配方拆分配置并核对已有键和默认值。文件系统直接依赖 `brew-common`，Runtime 核心构建不引入 S3 客户端。
+3. **后端差异。** Local、Memory 和 S3 共享范围读、元数据、列举、删除与条件写契约。只有本地句柄向 `io_uring` / POSIX 后端提供受生命周期保护的文件描述符。远端请求同样受 I/O 准入约束。禁止把 Copy + Delete 当作原子 rename，禁止将条件写降级为无条件覆盖。M0.4 验收见 [C1–C9](metastore-txn.md)。
+4. **边界。** 本地后端封装暂存、文件同步、硬链接或替换、目录同步与版本防复用。Cellar 独立实现负责 Head CAS 的业务重试和不确定写判定。托管实现通过 Metastore 提交。对象存储模式下本地缓存和 Spill 不参与持久提交。
 
 ### 6.2 双路径路由
 
@@ -654,9 +661,9 @@ impl Drop for CachedBlockPin {
 
 | I/O 场景 | 路由路径 | 是否经共享 `BufferManager` | 预算与控制 |
 | --- | --- | --- | --- |
-| Cellar 可重读块读（`.vortex` 数据块、主键 LSM-SST 块、Deletion Vector/Blob 块） | `BufferManager` → 命中直接 Pin 返回；未命中 → `IoManager` → `FileSystem` / 对象存储 | **是** | 共享缓存预算 + `IoManager` 双资源准入 + 按 QueryId Pin 上限 |
-| Cellar 终态数据文件写出与 `fsync`/`fdatasync` | 直达 `IoManager` → `FileSystem` / 对象存储 | **否（绕过）** | 计入 `IoBuffer` / 写缓冲预算 + 提交保留 I/O 槽位 |
-| Cellar Metastore（Head CAS、`wal/` 批、Checkpoint Pack）写与同步 | 直达 `IoManager` → `brew-metastore` | **否（绕过）** | 计入 `MetaStore` 预算 + 提交保留 I/O 槽位 |
+| Cellar 可重读块读（`.vortex` 数据块、主键 LSM-SST 块、Deletion Vector/Blob 块） | `BufferManager` → 命中直接 Pin 返回；未命中 → `IoManager` → `brew-filesystem` | **是** | 共享缓存预算 + `IoManager` 双资源准入 + 按 QueryId Pin 上限 |
+| Cellar 终态数据文件写出与 `fsync`/`fdatasync` | 直达 `IoManager` → `brew-filesystem` | **否（绕过）** | 计入 `IoBuffer` / 写缓冲预算 + 提交保留 I/O 槽位 |
+| 独立 Cellar 元数据写与同步 | `IoManager` → `brew-filesystem` | **否（绕过）** | 计入 `MetaStore` 预算 + 提交保留 I/O 槽位 |
 | 重算子 Spill 临时文件读写 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 查询 Tracker / `IoBuffer` 预算 + 取消清理 |
 | 外部裸文件扫描（外部裸 `.vortex`、Parquet、CSV）与 `COPY TO` 导出 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 查询 Tracker / `IoBuffer` 预算 + 预读收缩与背压 |
 

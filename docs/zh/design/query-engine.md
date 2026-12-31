@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/query-engine.md)
 
-> **架构基线**　BrewDB 查询引擎全面运行在统一对象存储原生（Object-Native）Cellar 底座之上（对齐 Cayenne 设计）：零外部元数据数据库，无独立热写日志层，所有读路径直接对接每表确认的 Head Log 视图（`S`/`G`/`T`）、不可变 `.vortex` 文件、对象/内联 Deletion Vector、写节点 Mem-tier 与 Head Log 内联小写入，以及 4 KiB 对齐的全表主键 LSM-SST（`primary_key_lsm_v1`）。单表事务经单条原子 Head 记录满足读依赖写可串行化（不变量 I12）；跨表事务经 2PC 保证**写侧原子提交（全有或全无，不变量 I6）**，**不提供跨表原子快照隔离（No cross-table atomic snapshot isolation）**。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文是 BrewDB 单机重写项目的第六份子系统详细设计文档，承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)第 2、3、4、5、6、9 节，并与[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)、[Runtime 与 Pipeline](runtime.md)、[向量引擎与函数体系](vector-engine.md)、[MetaStore 与事务](metastore-txn.md)及[Cellar 存储引擎](cellar.md)保持严格契约一致，将 `brew-parser`、`brew-planner`、`brew-exec` 与 `brew-formats` 四个 Layer 3 Crate 落实为可直接指导编码的工程详细设计。
 
@@ -22,7 +22,7 @@
 关键解耦护栏：
 
 1. **零独立 `FunctionRegistry`**：所有内置标量、聚合、专用窗口与表函数在 Engine 启动时由 `brew-functions` 一次性注册进保留库 `system` 的 Catalog（[vector-engine.md](vector-engine.md) 第 6.1 节）；`brew-planner` 的 Binder 直接通过 `brew-catalog` 查询 `system` Catalog 签名，全系统不存在第二份函数注册表。
-2. **零 `brew-cellar` 重格式污染**：`parquet`、`csv`、`json` 与通用 `arrow` 生态严格收敛在 `brew-formats`；`brew-cellar` 仅依赖 Layer 0 与 Layer 1（`brew-metastore`、`brew-txn`、`brew-vortex`），保持零重格式依赖。
+2. **零 `brew-cellar` 重格式污染**：`parquet`、`csv`、`json` 与通用 `arrow` 生态严格收敛在 `brew-formats`；`brew-cellar` 仅依赖 Layer 0 与 Layer 1（`brew-txn`、`brew-vortex`），保持零重格式依赖。
 3. **无旁路 ShortCircuit 执行模型**：所有查询、主键点查、DML 与外部批量写入统一走 `brew-pipeline`（Layer 0）的 Morsel 驱动执行骨架，复用同一套 `WorkerPool`、取消、内存记账、`WaitCause` 挂起与 Query Profiler 链路。
 
 ### 1.2 端到端查询与写入数据流架构图

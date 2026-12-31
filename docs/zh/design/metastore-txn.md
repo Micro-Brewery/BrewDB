@@ -1,46 +1,50 @@
-# BrewDB 对象存储原生 MetaStore、Head Log 协议、事务（2PC）与 Catalog 详细设计
+# BrewDB Metastore、Cellar Catalog 与事务协议
 
 中文 · [English](../../en/design/metastore-txn.md)
 
-> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库或协调服务，彻底取代旧 JSON 表元数据、自适应清单树、双轨 Catalog、本地 Commit WAL 引擎与独立热写层。单表内事务对应单条原子 Head Record；跨表事务通过基于 `transactions/<id>/{intent,decision}` 的 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
+> **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-metastore`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
 
-## 1. 模块边界与统一对象原生架构总览
+## 1. 元数据权属与提交边界
 
-### 1.1 四组核心模块职责与边界
+### 1.1 模块职责
 
-Cellar 的数据文件与元数据统一存放在目标 `location`（`s3://`、`gs://`、`az://`、`file://` 或 `mem://`）下；对象存储模式下本地磁盘仅作为只读/加速缓存，**严禁任何提交横跨本地磁盘与远端对象存储**。
+独立模式下，Cellar 的数据文件与元数据统一存放在目标 `location`（`s3://`、`gs://`、`az://`、`file://` 或 `mem://`）下；对象存储模式下本地磁盘仅作为只读/加速缓存，**严禁任何提交横跨本地磁盘与远端对象存储**。
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
-| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | 统一对象存储原生 Metastore 协议层：Store Contract（C1–C9）条件写抽象（`put_immutable`、`If-Match` CAS、打开期 `probe_conditional_writes`），统一覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；载荷透明的通用 Head Log（`Writer`/`Reader`/`Collector`、Protobuf `prost` 原字节拷贝、Copy Rule、`PreparedAttempt` 不确定写收敛、增量 Checkpoint Pack 容器）；JSON Lease 与 `-request.json` 礼让交接 | **载荷字节透明、零 Cellar 动作语义、零 SQL/Catalog 依赖、零外部元数据 DB（SQLite/RocksDB/LMDB 等）** |
+| `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
+| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | 基于 `brew-metastore` 构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 Protobuf Action 与确定性 `apply(state, record)`、双重编号（`commit` vs `seq`）、Mem-tier Seal/Checkpoint、Deletion Vector、Key Footprint / 读依赖写验证与三段式 GC（物理存储细节见 [cellar.md](cellar.md)） | 不依赖 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | SQL 命名空间（`CatalogSet`）、三级命名空间与会话搜索路径解析、稳定 `UUIDv7` 标识与对象依赖、预备语句绑定与路径遮蔽失效校验；通过 `CommitParticipant` 将 SQL DDL 目录变更并入 `brew-cellar` 的 `catalog/` 注册表与表 Head Log 原子提交 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-metastore`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `ManagedCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
-### 1.2 统一对象存储原生控制面拓扑
+### 1.2 一个表契约，两种元数据权威来源
 
-```text
-  SQL Client / Streaming Source (BrewTap / PG Wire)
-                    |
-                    v
-  brew-catalog (SQL namespaces, dependencies, CommitParticipant)
-                    |
-                    v
-  brew-cellar (Deterministic apply, State, Mem-tier, DV, 2PC, 3-Part GC)
-                    |
-                    v
-  brew-metastore (Head Log: Writer / Reader / Collector + Lease JSON + Store Contract C1–C9)
-                    |
-        +-----------+-----------+
-        |           |           |
-   s3:// gs://   file://      mem://
-      az://     (staged +    (tests)
-                 sync_all +
-                link/rename +
-                ts floor)
-```
+`brew-catalog` 解析 SQL 对象名、检查依赖并路由请求。Engine 根据已注册的 Catalog 绑定实现。以 `warehouse.sales.orders` 为例，BrewDB 记录 `warehouse` 的注册信息。选定的 Cellar Catalog 负责 `sales.orders` 的稳定身份、版本与提交。SQL 目录缓存可以丢弃并重建。
+
+| 持久化内容 | 独立模式 · `ObjectNativeCatalog` | 完全托管模式 · `ManagedCatalog` |
+| --- | --- | --- |
+| Namespace、表名到 UUID 的映射、Schema、约束与属性 | Cellar 目录和表日志 | BrewDB Metastore |
+| Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、Checkpoint Pack 与事务对象 | BrewDB Metastore，包含完整恢复所需的历史 |
+| 数据文件、外置 DV、索引和 Blob | 表位置下的不可变文件 | 同一文件格式，文件仍在表位置，引用由 Metastore 管理 |
+| 提交生效点 | 单表 Head CAS，跨表按下文 2PC 决议 | Metastore 持久化的原子提交决议 |
+
+`CellarCatalog` 由 `brew-cellar` 定义，覆盖命名空间和表的创建、枚举、加载、重命名与删除，按版本加载读视图、校验预期版本、提交变更和查询不确定写的结果。调用方提交逻辑变更，无需持有 ETag 或拼装 Head 路径。两种实现共享 Action 语义、确定性回放、冲突规则和快照可见性。跨表写必须全成或全败，不承诺跨表快照隔离。
+
+### 1.3 托管提交与恢复
+
+1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、尝试 ID、Action 及新文件引用。
+2. `brew-catalog` 的 `ManagedCatalog` 将变更映射到 Metastore。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
+3. 应答丢失时按原尝试 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Metastore 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
+4. 每张表同一时刻只有一个写入权威。托管路径不生成第二套 Head Log。切换模式必须显式迁移、隔离旧写者并核对版本和文件可达性。首版不假设支持在线迁移。
+
+底层存储引擎、事务实现、恢复日志布局和服务部署方式尚未选定。验收须覆盖两种实现的同一操作序列、并发版本冲突、提交后丢应答、重启、失败回滚、多表原子性及无双写。仅通过对象存储 C1–C9 无法证明托管实现达标。
+
+### 1.4 独立模式的协议范围
+
+第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Metastore。
 
 ## 2. 存储原语、本地耐久边界与 Store Contract（C1–C9）
 
@@ -395,7 +399,7 @@ sequenceDiagram
 
 - **正例运行（`holds`）**：在有界并发模型中穷举/仿真写者、读者、旁路维护、GC、崩溃、接管、丢应答、重复投递与存储时钟偏移交错，验证 I1–I16 在全部可达状态成立；
 - **负例对照（`rule-required`）**：针对每条关键护栏（如移除 CAS、移除 Copy Rule 的“先存在后丢弃”、移除 `PreparedAttempt` 相同字节重发、移除 Head `lease` generation 仅凭租约文件、移除 2PC `intent` 存在检查、移除 `Prepare` Cutoff Cap、移除 `floor_checkpoint` BLAKE3 校验、移除未知动作 Fail-Closed 拒绝、拆分 Seal Shadow 清除与 Checkpoint 注册），模型检验**必须确定性复现对应违例反例**，证明每条规则均属安全必需；
-- **Trace 回放与故障注入**：将模型生成的正例见证与负例反例 Trace 直接回放到真实 `brew-metastore` / `brew-cellar` 代码与故障注入存储代理（丢应答、双投递、阻塞读、时钟偏移、进程强杀）中验证。
+- **Trace 回放与故障注入**：将模型生成的正例见证与负例反例 Trace 直接回放到真实 `brew-filesystem` / `brew-cellar` 代码与故障注入存储代理（丢应答、双投递、阻塞读、时钟偏移、进程强杀）中验证。
 
 | 编号 | 验收项 | 测试构造与故障注入方法 | 通过判定标准 |
 | --- | --- | --- | --- |

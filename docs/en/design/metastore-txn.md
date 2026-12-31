@@ -1,46 +1,50 @@
-# BrewDB Object-Native MetaStore, Head Log Protocol, Transactions (2PC), and Catalog Detailed Design
+# BrewDB Metastore, Cellar Catalog and transaction protocols
 
 [中文](../../zh/design/metastore-txn.md) · English
 
-> **Architectural Baseline**　BrewDB Cellar adopts one unified Object-Native Metastore protocol aligned with the Cayenne design: a single protocol covers object storage (S3/GCS/Azure), durable local directories (`file://`), and memory (`mem://`) with zero external metadata database or coordination service, fully replacing legacy JSON Table Metadata, adaptive manifest trees, dual-track catalogs, local Commit WAL engines, and standalone hot-write tiers. A single-table transaction is one atomic Head Record; cross-table transactions use 2PC over `transactions/<id>/{intent,decision}` to guarantee **write-side atomic commits (all-or-nothing)**, **without providing cross-table atomic snapshot isolation**.
+> **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `ManagedCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-metastore`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and Protobuf encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
 
-## 1. Module boundaries and unified object-native overview
+## 1. Metadata ownership and commit boundaries
 
-### 1.1 Responsibilities and boundaries of the four core modules
+### 1.1 Module responsibilities
 
-Both data files and metadata reside together in the target `location` (`s3://`, `gs://`, `az://`, `file://`, or `mem://`); when targeting object storage, local disk acts strictly as a discardable cache, and **no commit ever spans local disk and remote object storage**.
+In standalone mode, both data files and metadata reside together in the target `location` (`s3://`, `gs://`, `az://`, `file://`, or `mem://`); when targeting object storage, local disk acts strictly as a discardable cache, and **no commit ever spans local disk and remote object storage**.
 
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
-| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | Unified Object-Native Metastore protocol layer: Store Contract (C1–C9) conditional-write primitives (`put_immutable`, `If-Match` CAS, open-time `probe_conditional_writes`) uniformly over S3/GCS/Azure, durable local directories (`file://`), and `mem://`; payload-opaque generic Head Log (`Writer`/`Reader`/`Collector`, single-encode `prost` Protobuf raw-byte copy, Copy Rule, `PreparedAttempt` uncertain-write resolution, incremental Checkpoint Pack container); JSON Leases and `-request.json` polite handoff | **Payload-opaque bytes only; zero Cellar action semantics, zero SQL/Catalog dependencies, zero external metadata DB (SQLite/RocksDB/LMDB, etc.)** |
+| `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | `brew-runtime` |
+| `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-metastore`, `brew-txn`, `brew-vortex` | Builds `catalog/` Name Registry Head Log, per-table Head Logs, and `transactions/<id>/{intent,decision}` cross-table 2PC over `brew-metastore`; defines Protobuf Actions and deterministic `apply(state, record)`, dual numbering (`commit` vs `seq`), Mem-tier Seal/Checkpoint, Deletion Vectors, Key Footprints / read-dependent write validation, and 3-part GC (physical storage details in [cellar.md](cellar.md)) | No dependency on `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | SQL namespaces (`CatalogSet`), 3-level name and session `search_path` resolution, stable `UUIDv7` IDs and object dependencies, prepared-statement binding and path-shadowing invalidation; integrates SQL DDL changes into `brew-cellar`'s `catalog/` registry and per-table Head Log atomic commits via `CommitParticipant` | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-metastore`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `ManagedCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
 
-### 1.2 Unified object-native control-plane topology
+### 1.2 One table contract, two metadata authorities
 
-```text
-  SQL Client / Streaming Source (BrewTap / PG Wire)
-                    |
-                    v
-  brew-catalog (SQL namespaces, dependencies, CommitParticipant)
-                    |
-                    v
-  brew-cellar (Deterministic apply, State, Mem-tier, DV, 2PC, 3-Part GC)
-                    |
-                    v
-  brew-metastore (Head Log: Writer / Reader / Collector + Lease JSON + Store Contract C1–C9)
-                    |
-        +-----------+-----------+
-        |           |           |
-   s3:// gs://   file://      mem://
-      az://     (staged +    (tests)
-                 sync_all +
-                link/rename +
-                ts floor)
-```
+`brew-catalog` resolves SQL names, checks dependencies and routes requests. The Engine binds the implementation from the catalog registration. For `warehouse.sales.orders`, BrewDB stores the registration of `warehouse`. The selected Cellar catalog owns the identity, versions and commits of `sales.orders`. SQL directory caches are disposable.
+
+| Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `ManagedCatalog` |
+| --- | --- | --- |
+| Namespaces, table names to UUIDs, schemas, constraints and properties | Cellar registry and table logs | BrewDB Metastore |
+| Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, checkpoint packs and transaction objects | BrewDB Metastore, including history needed for recovery |
+| Data files, external DVs, indexes and blobs | Immutable files at the table location | Same file format and table location, with references held by Metastore |
+| Publication point | Single-table head CAS or the cross-table 2PC decision below | Durable atomic decision in Metastore |
+
+`brew-cellar` defines `CellarCatalog` for namespace and table creation, listing, loading, rename and removal, versioned views, expected-version checks, committing changes and resolving uncertain writes. Clients submit logical changes without ETags or Head paths. Both implementations share Action semantics, deterministic replay, conflict rules and snapshot visibility. Cross-table writes are atomic. Cross-table snapshot isolation is outside the guarantee.
+
+### 1.3 Managed commits and recovery
+
+1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, attempt ID, Actions and new file references.
+2. `ManagedCatalog` in `brew-catalog` maps the changes to Metastore. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
+3. On a lost reply, resolve the original attempt ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Metastore on restart. Fail on unavailability without falling back to an object Head.
+4. Each table has one write authority at a time. Managed writes create no parallel Head Log. Changing modes requires explicit migration, fencing previous writers and checking versions and reachable files. Online migration is outside the initial scope.
+
+Storage engine, transaction mechanism, recovery log layout and service deployment remain open. Test identical operation sequences against both implementations, concurrent version conflicts, lost acknowledgements, restart, rollback, multi-table atomicity and absence of dual writes. Store C1–C9 alone cannot validate managed operation.
+
+### 1.4 Standalone protocol scope
+
+Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Metastore.
 
 ## 2. Storage primitives, local durability boundary, and Store Contract (C1–C9)
 
@@ -395,7 +399,7 @@ Beyond unit tests and SQL regressions, the metastore and transaction protocol la
 
 - **Positive runs (`holds`):** Exhaustively or via bounded simulation explore interleavings of writers, readers, remote maintenance, GC, crashes, takeovers, dropped responses, duplicate deliveries, and store clock offsets, asserting I1–I16 across every reachable state.
 - **Negative controls (`rule-required`):** Removing any single safeguard—such as CAS, Copy Rule's "batch exists before drop", identical `PreparedAttempt` resend, Head `lease` generation fencing, 2PC `intent`-exists check, `Prepare` Cutoff Cap, `floor_checkpoint` BLAKE3 check, fail-closed unknown Action refusal, or single-record Seal shadow clear + Checkpoint registration—**must deterministically produce the target invariant violation counterexample**.
-- **Trace replay & fault injection:** Replay model-generated witnesses and control counterexamples directly against real `brew-metastore` / `brew-cellar` code behind a fault-injecting store proxy (dropped responses, duplicate deliveries, stalled reads, clock skew, and `SIGKILL`).
+- **Trace replay & fault injection:** Replay model-generated witnesses and control counterexamples directly against real `brew-filesystem` / `brew-cellar` code behind a fault-injecting store proxy (dropped responses, duplicate deliveries, stalled reads, clock skew, and `SIGKILL`).
 
 | # | Acceptance item | Test setup and fault injection | Pass criteria |
 | --- | --- | --- | --- |
