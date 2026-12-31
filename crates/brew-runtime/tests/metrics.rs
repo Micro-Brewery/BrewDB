@@ -6,7 +6,7 @@ use brew_common::{
     Counter, DatabaseId, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
     MetricsSnapshot, QueryId,
 };
-use brew_filesystem::{FileId, FileIdentity, FileSystem};
+use brew_filesystem::{FileId, FileIdentity, LocalFileSystem};
 #[cfg(feature = "keg")]
 use brew_runtime::KegAllocator;
 use brew_runtime::{
@@ -37,7 +37,7 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
         ..Default::default()
     })
     .unwrap();
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     let io = IoManager::new(
         IoManagerConfig {
             uring_enabled: false,
@@ -184,7 +184,7 @@ fn late_component_conflict_rejects_the_whole_batch() {
         MetricUnit::Count,
     );
     registry.register_counter(last.clone(), &counter).unwrap();
-    let fs = FileSystem::local(false, 4096).unwrap();
+    let fs = LocalFileSystem::local(false, 4096).unwrap();
     assert!(fs.register_metrics(&mut registry).is_err());
     assert!(registry.descriptors().eq([&last]));
     counter.add(7);

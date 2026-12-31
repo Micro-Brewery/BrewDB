@@ -6,7 +6,7 @@ use brew_common::{
     ByteSize, ConfigExtension, ConfigMutability, ConfigOptions, ConfigSource, ConfigStore,
     ErrorKind, Ratio,
 };
-use brew_filesystem::FileSystem;
+use brew_filesystem::LocalFileSystem;
 use brew_runtime::{
     BufferManagerConfig, DEFAULT_BACKGROUND_MAX_WORKERS_RATIO, DEFAULT_BUFFER_CAPACITY_BYTES,
     DEFAULT_BUFFER_MAX_QUERY_PIN_BYTES, DEFAULT_BUFFER_S3FIFO_SMALL_RATIO,
@@ -513,7 +513,7 @@ fn runtime_configs_are_consumed_without_registering_internal_policies() {
     );
     assert!(MemoryManager::new(memory.clone(), 1).is_err());
     let io = opts.extension::<IoManagerConfig>().unwrap();
-    let fs = FileSystem::from_config(io.filesystem_config()).unwrap();
+    let fs = LocalFileSystem::from_config(io.filesystem_config()).unwrap();
     assert!(!fs.default_direct_io());
     assert_eq!(fs.align_bytes(), 8192);
     let manager = MemoryManager::new(memory.clone(), 512 << 20).unwrap();

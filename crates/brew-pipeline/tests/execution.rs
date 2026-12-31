@@ -686,7 +686,7 @@ mod io {
     use std::sync::Barrier;
 
     use brew_common::DatabaseId;
-    use brew_filesystem::{FileHandle, FileId, FileIdentity, FileSystem};
+    use brew_filesystem::{FileHandle, FileId, FileIdentity, LocalFileSystem};
     use brew_runtime::{
         BlockId, BufferManager, BufferManagerConfig, IoBackend, IoCompletion, IoManager,
         IoManagerConfig, IoOp, IoOutcome, IoPriority, IoSubmission, IoToken, MemoryManager,
@@ -768,7 +768,7 @@ mod io {
         let query = QueryId::new_v7();
         let identity = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
         let path = std::env::temp_dir().join(format!("brew-pipeline-{query}"));
-        let file = FileSystem::local(false, 4096)
+        let file = LocalFileSystem::local(false, 4096)
             .unwrap()
             .open(
                 path.to_str().unwrap(),
@@ -1055,7 +1055,7 @@ mod io {
         let identity = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
         let path = std::env::temp_dir().join(format!("brew-admission-{}", QueryId::new_v7()));
         let spill = Spill(
-            FileSystem::local(false, 4096)
+            LocalFileSystem::local(false, 4096)
                 .unwrap()
                 .open(
                     path.to_str().unwrap(),

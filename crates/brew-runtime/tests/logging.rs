@@ -9,7 +9,7 @@ use std::thread;
 use std::time::Duration;
 
 use brew_common::{ConfigOptions, DatabaseId, MetricValue, MetricsRegistry, QueryId, debug, info};
-use brew_filesystem::{FileId, FileIdentity, FileSystem, FsCapabilities};
+use brew_filesystem::{FileId, FileIdentity, FsCapabilities, LocalFileSystem};
 use brew_runtime::current_thread::{CurrentThread, TaskId, ThreadStatus, WorkerId};
 use brew_runtime::logging::{LogConfig, RuntimeLogger};
 use brew_runtime::{
@@ -133,7 +133,7 @@ impl Write for Delay {
 fn log_from_io_completion() {
     let path = std::env::temp_dir().join(format!("private-path-{}", FileId::new_v7()));
     std::fs::write(&path, b"x").unwrap();
-    let fs = FileSystem::new(
+    let fs = LocalFileSystem::new(
         FsCapabilities::LOCAL_DEFAULT.without(FsCapabilities::DIRECT_IO),
         true,
         4096,

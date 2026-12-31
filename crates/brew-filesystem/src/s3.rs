@@ -1,20 +1,20 @@
-//! Synchronous I/O-thread adapter. The host owns the async runtime and credentials.
+//! Asynchronous S3 access. The caller polls futures on its network executor.
 use std::io::{Error, ErrorKind, Result};
 use std::ops::Range;
 
+use crate::{FsCapabilities, http::HttpMetrics};
 use futures_util::TryStreamExt;
 use object_store::{
     GetOptions, ObjectStore as _, PutMode, UpdateVersion, aws::AmazonS3, path::Path,
 };
-use tokio::runtime::Handle;
 
-use crate::store::{conflict, range_len, validate};
-use crate::{Object, ObjectMeta, ObjectStore, probe_conditional_writes};
+use crate::{FileSystem, Object, ObjectMeta, probe_conditional_writes};
+use crate::{conflict, range_len, validate};
 
 #[derive(Debug)]
-pub struct S3Store {
+pub struct S3FileSystem {
     client: AmazonS3,
-    runtime: Handle,
+    http: HttpMetrics,
 }
 
 fn convert(e: object_store::Error) -> Error {
@@ -51,45 +51,47 @@ fn meta(m: object_store::ObjectMeta) -> Result<ObjectMeta> {
     })
 }
 
-impl S3Store {
-    /// Use from blocking I/O threads with a live multi-thread runtime.
-    pub fn open(client: AmazonS3, runtime: Handle) -> Result<Self> {
-        if runtime.runtime_flavor() != tokio::runtime::RuntimeFlavor::MultiThread {
-            return Err(Error::new(
-                ErrorKind::InvalidInput,
-                "S3 requires a multi-thread runtime",
-            ));
-        }
-        let store = Self { client, runtime };
-        probe_conditional_writes(&store)?;
-        Ok(store)
+impl S3FileSystem {
+    /// Build one reusable client from the host's AWS environment.
+    pub async fn from_env(bucket: &str) -> Result<Self> {
+        Self::new(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket)).await
     }
-    fn run<T>(&self, op: impl Future<Output = Result<T>>) -> Result<T> {
-        if Handle::try_current().is_ok() {
-            return Err(Error::new(
-                ErrorKind::WouldBlock,
-                "S3 operations require a blocking I/O thread",
-            ));
-        }
-        self.runtime.block_on(op)
+    pub async fn new(builder: object_store::aws::AmazonS3Builder) -> Result<Self> {
+        let http = HttpMetrics::default();
+        let client = builder
+            .with_http_connector(http.clone())
+            .build()
+            .map_err(convert)?;
+        let fs = Self { client, http };
+        probe_conditional_writes(&fs).await?;
+        Ok(fs)
     }
-    fn put(&self, k: &str, data: &[u8], mode: PutMode) -> Result<String> {
-        self.run(async {
-            let p = path(k)?;
-            let res = self
-                .client
-                .put_opts(&p, data.to_vec().into(), mode.into())
-                .await
-                .map_err(convert)?;
-            tag(res.e_tag)
-        })
+    /// Includes probe and SDK retries, counted once per HTTP attempt.
+    pub fn http_attempts(&self) -> u64 {
+        self.http.attempts()
+    }
+    async fn put(&self, k: &str, data: &[u8], mode: PutMode) -> Result<String> {
+        let p = path(k)?;
+        let res = self
+            .client
+            .put_opts(&p, data.to_vec().into(), mode.into())
+            .await
+            .map_err(convert)?;
+        tag(res.e_tag)
     }
 }
-impl ObjectStore for S3Store {
-    fn put_immutable(&self, k: &str, data: &[u8]) -> Result<String> {
-        self.put(k, data, PutMode::Create)
+#[async_trait::async_trait]
+impl FileSystem for S3FileSystem {
+    fn capabilities(&self) -> FsCapabilities {
+        FsCapabilities::READ
+            .union(FsCapabilities::RANGE_READ)
+            .union(FsCapabilities::CONDITIONAL)
     }
-    fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> Result<String> {
+
+    async fn put_immutable(&self, k: &str, data: &[u8]) -> Result<String> {
+        self.put(k, data, PutMode::Create).await
+    }
+    async fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> Result<String> {
         check_version(v)?;
         self.put(
             k,
@@ -99,65 +101,79 @@ impl ObjectStore for S3Store {
                 version: None,
             }),
         )
+        .await
     }
-    fn get_if_changed(&self, k: &str, v: Option<&str>) -> Result<Option<Object>> {
-        self.run(async {
-            if let Some(v) = v {
-                check_version(v)?;
-            }
-            let opts = GetOptions {
-                if_none_match: v.map(str::to_owned),
-                ..Default::default()
-            };
-            match self.client.get_opts(&path(k)?, opts).await {
-                Err(object_store::Error::NotModified { .. }) if v.is_some() => Ok(None),
-                Err(e) => Err(convert(e)),
-                Ok(obj) => {
-                    let meta = meta(obj.meta.clone())?;
-                    let bytes = obj.bytes().await.map_err(convert)?.to_vec();
-                    if bytes.len() as u64 != meta.size {
-                        return Err(ErrorKind::UnexpectedEof.into());
-                    }
-                    Ok(Some(Object { meta, bytes }))
+    async fn get_if_changed(&self, k: &str, v: Option<&str>) -> Result<Option<Object>> {
+        if let Some(v) = v {
+            check_version(v)?;
+        }
+        let opts = GetOptions {
+            if_none_match: v.map(str::to_owned),
+            ..Default::default()
+        };
+        match self.client.get_opts(&path(k)?, opts).await {
+            Err(object_store::Error::NotModified { .. }) if v.is_some() => Ok(None),
+            Err(e) => Err(convert(e)),
+            Ok(obj) => {
+                let meta = meta(obj.meta.clone())?;
+                let bytes = obj.bytes().await.map_err(convert)?.to_vec();
+                if bytes.len() as u64 != meta.size {
+                    return Err(ErrorKind::UnexpectedEof.into());
                 }
+                Ok(Some(Object { meta, bytes }))
             }
-        })
+        }
     }
-    fn metadata(&self, k: &str) -> Result<ObjectMeta> {
-        self.run(async { meta(self.client.head(&path(k)?).await.map_err(convert)?) })
+    async fn metadata(&self, k: &str) -> Result<ObjectMeta> {
+        meta(self.client.head(&path(k)?).await.map_err(convert)?)
     }
-    fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> Result<()> {
+    async fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> Result<()> {
         if range_len(&r)? != dst.len() {
             return Err(ErrorKind::InvalidInput.into());
         }
-        self.run(async {
-            let bytes = self.client.get_range(&path(k)?, r).await.map_err(convert)?;
-            if bytes.len() != dst.len() {
-                return Err(ErrorKind::UnexpectedEof.into());
-            }
-            dst.copy_from_slice(&bytes);
-            Ok(())
-        })
+        let opts = GetOptions {
+            range: Some(r.clone().into()),
+            ..Default::default()
+        };
+        let response = self
+            .client
+            .get_opts(&path(k)?, opts)
+            .await
+            .map_err(convert)?;
+        if response.range != r {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        let mut chunks = response.into_stream();
+        let mut remaining = dst;
+        while let Some(chunk) = chunks.try_next().await.map_err(convert)? {
+            let (out, tail) = remaining
+                .split_at_mut_checked(chunk.len())
+                .ok_or(ErrorKind::InvalidData)?;
+            out.copy_from_slice(&chunk);
+            remaining = tail;
+        }
+        if !remaining.is_empty() {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        Ok(())
     }
-    fn list(&self, dir: &str) -> Result<Vec<String>> {
-        self.run(async {
-            let prefix = if dir.is_empty() {
-                None
-            } else {
-                Some(path(dir)?)
-            };
-            let mut keys: Vec<String> = self
-                .client
-                .list(prefix.as_ref())
-                .map_ok(|m| m.location.to_string())
-                .try_collect()
-                .await
-                .map_err(convert)?;
-            keys.sort();
-            Ok(keys)
-        })
+    async fn list(&self, dir: &str) -> Result<Vec<String>> {
+        let prefix = if dir.is_empty() {
+            None
+        } else {
+            Some(path(dir)?)
+        };
+        let mut keys: Vec<String> = self
+            .client
+            .list(prefix.as_ref())
+            .map_ok(|m| m.location.to_string())
+            .try_collect()
+            .await
+            .map_err(convert)?;
+        keys.sort();
+        Ok(keys)
     }
-    fn delete(&self, k: &str) -> Result<()> {
-        self.run(async { self.client.delete(&path(k)?).await.map_err(convert) })
+    async fn delete(&self, k: &str) -> Result<()> {
+        self.client.delete(&path(k)?).await.map_err(convert)
     }
 }

@@ -11,9 +11,16 @@ description = "Single-node shared runtime foundation: WorkerPool, MemoryManager,
 workspace = true
 
 [features]
+remote-io = ["dep:tokio"]
+s3 = ["remote-io", "brew-filesystem/s3"]
 keg = ["dep:libmimalloc-sys"]
 
+[dev-dependencies]
+futures-executor.workspace = true
+async-trait.workspace = true
+
 [dependencies]
+tokio = { workspace = true, optional = true }
 brew-common.workspace = true
 brew-filesystem.workspace = true
 libmimalloc-sys = { workspace = true, optional = true }
