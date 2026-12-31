@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/metastore-txn.md) · English
 
-> **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `ManagedCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one catalog contract. Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This is the fourth subsystem detailed design document for the BrewDB rewrite. It translates [Product Positioning and Design Goals (L0)](../arch/goal.md), Sections 1, 3, 5, and 6 of [System Architecture (L1)](../arch/architecture.md), [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), and the resource/data-plane contracts in [runtime.md](runtime.md) and [vector-engine.md](vector-engine.md) into an implementation-ready specification for `brew-metastore`, `brew-txn`, `brew-cellar` (transaction and concurrency protocol plane), and `brew-catalog`. It covers Store Contract (C1–C9), `cellar/v1/` storage layout and Protobuf encoding, Head/Window/Batch/Copy Rule, uncertain writes, lease fencing, read path and dual numbering (`commit` vs `seq`), cross-table 2PC and consistency boundaries, concurrent writers and maintenance beside the writer, SQL Catalog coordination, protocol invariants (I1–I16), and model-checking plus fault-injection acceptance criteria.
 
@@ -18,13 +18,13 @@ In standalone mode, both data files and metadata reside together in the target `
 | `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-metastore`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `ManagedCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
 
 ### 1.2 One table contract, two metadata authorities
 
 `brew-catalog` resolves SQL names, checks dependencies and routes requests. The Engine binds the implementation from the catalog registration. For `warehouse.sales.orders`, BrewDB stores the registration of `warehouse`. The selected Cellar catalog owns the identity, versions and commits of `sales.orders`. SQL directory caches are disposable.
 
-| Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `ManagedCatalog` |
+| Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `BrewCatalog` |
 | --- | --- | --- |
 | Namespaces, table names to UUIDs, schemas, constraints and properties | Cellar registry and table logs | BrewDB Metastore |
 | Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, checkpoint packs and transaction objects | BrewDB Metastore, including history needed for recovery |
@@ -36,7 +36,7 @@ In standalone mode, both data files and metadata reside together in the target `
 ### 1.3 Managed commits and recovery
 
 1. Write immutable files and confirm readability. Submit stable table IDs, expected versions, attempt ID, Actions and new file references.
-2. `ManagedCatalog` in `brew-catalog` maps the changes to Metastore. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
+2. `BrewCatalog` in `brew-catalog` maps the changes to Metastore. For DDL spanning directory and table state or multi-table writes, validate all preconditions and publish atomically. Conflicts must leave no partial changes. Acknowledge only after a durable decision.
 3. On a lost reply, resolve the original attempt ID. Preserve candidate references while undecided, without issuing a fresh logical commit or collecting files early. Restore the directory, snapshots and decisions from Metastore on restart. Fail on unavailability without falling back to an object Head.
 4. Each table has one write authority at a time. Managed writes create no parallel Head Log. Changing modes requires explicit migration, fencing previous writers and checking versions and reachable files. Online migration is outside the initial scope.
 

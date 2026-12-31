@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/cellar.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `ManagedCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This document extends [Product Positioning and Design Goals (L0)](../arch/goal.md) and [System Architecture (L1)](../arch/architecture.md). See [Workspace](workspace.md) for crate boundaries, [MetaStore & Transactions](metastore-txn.md) for Head Log, Store Contract (C1–C9), lease fencing, uncertain writes, cross-table 2PC, and protocol invariants (I1–I16), and [Runtime](runtime.md) and [Vector Engine](vector-engine.md) for I/O and vector contracts.
 
@@ -19,7 +19,7 @@ This document extends [Product Positioning and Design Goals (L0)](../arch/goal.m
 
 `brew-cellar` owns the table format, Actions, `TableState`, snapshots, reads and writes, primary-key indexes and maintenance. Its `catalog` module defines `CellarCatalog`. The `object_native` submodule implements `ObjectNativeCatalog` with registry, Head Log, leases, checkpoints and cross-table 2PC. These ship inside Cellar without separate log or native catalog crates.
 
-BrewDB injects `ManagedCatalog`. Table operations and maintenance consume confirmed views, versions and commit outcomes. GC derives reachability from the selected catalog. Managed operation never scans standalone log directories. See the [Catalog contract](metastore-txn.md) for ownership and failure recovery.
+BrewDB injects `BrewCatalog`. Table operations and maintenance consume confirmed views, versions and commit outcomes. GC derives reachability from the selected catalog. Managed operation never scans standalone log directories. See the [Catalog contract](metastore-txn.md) for ownership and failure recovery.
 
 Core storage contracts follow.
 1. **Per-table scoped storage handle (`TableStorage`):** Each table binds `{filesystem, prefix, local_root}` and refuses any path outside its prefix. Every read, write, delete, and list of data files, Deletion Vectors, primary-key LSM-SSTs, and blobs goes through `brew-filesystem` across S3/GCS/Azure, durable `file://`, and `mem://`. When targeting object storage, local disk acts strictly as a cache (accelerated by `BufferManager` S3-FIFO and Linux `io_uring + O_DIRECT`), and **no commit ever spans local disk and remote object storage**.

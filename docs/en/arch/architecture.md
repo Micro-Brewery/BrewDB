@@ -2,7 +2,7 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](../design/metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `ManagedCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](../design/metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
@@ -53,7 +53,7 @@ DatabaseManager restores mounts from BrewDB Metastore and opens databases on dem
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (Head Log batch sealing/checkpointing, Mem-tier Seal/Checkpoint, Data/Index Compaction, TTL, and 3-part GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
 | `brew-filesystem` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. |
 | Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines Protobuf Actions and deterministic `apply(state, record)`, content-defined incremental Checkpoint Packs, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
-| Catalog (SQL Catalog) | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `ManagedCatalog` for Engine injection into Cellar. |
+| Catalog (SQL Catalog) | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
 

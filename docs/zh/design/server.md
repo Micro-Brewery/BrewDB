@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/server.md)
 
-> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文是 BrewDB 重写项目的第七份、也是第一阶段最后一份子系统详细设计文档，承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)第 1、3、5、7、8、9 节，并与[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)、[Runtime 与 Pipeline](runtime.md)、[向量引擎与函数体系](vector-engine.md)、[MetaStore 与事务](metastore-txn.md)、[Cellar 存储引擎](cellar.md)及[查询引擎与外部格式](query-engine.md)保持 100% 契约一致。
 

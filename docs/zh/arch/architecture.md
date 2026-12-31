@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
-> **目标架构**　Cellar 定义统一的 [Catalog 契约](../design/metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](../design/metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
@@ -53,7 +53,7 @@ DatabaseManager 从 BrewDB Metastore 恢复挂载信息，按需打开数据库�
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
 | Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
-| Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `ManagedCatalog`，由 Engine 注入 Cellar。 |
+| Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
 

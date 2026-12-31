@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/query-engine.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `ManagedCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This is the sixth subsystem detailed design document for the BrewDB standalone rewrite. It extends [Product Positioning and Design Goals (L0)](../arch/goal.md) and Sections 2, 3, 4, 5, 6, and 9 of [System Architecture (L1)](../arch/architecture.md), staying 100% aligned with [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), [Runtime & Pipeline](runtime.md), [Vector Engine & Functions](vector-engine.md), [MetaStore & Transactions](metastore-txn.md), and [Cellar Storage Engine](cellar.md). It specifies the implementation-ready engineering design for the four Layer 3 crates: `brew-parser`, `brew-planner`, `brew-exec`, and `brew-formats`.
 

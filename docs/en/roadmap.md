@@ -2,7 +2,7 @@
 
 [中文](../zh/roadmap.md) · English
 
-> **Delivery order.** M0.4 unifies file access. M1 verifies transactions and recovery in BrewDB Metastore. M2 delivers `ManagedCatalog` first. M3–M5 use managed tables by default. Standalone work ON.1–ON.5 runs in parallel after managed contract verification and has its own acceptance gate.
+> **Delivery order.** M0.4 unifies file access. M1 verifies transactions and recovery in BrewDB Metastore. M2 delivers `BrewCatalog` first. M3–M5 use managed tables by default. Standalone work ON.1–ON.5 runs in parallel after managed contract verification and has its own acceptance gate.
 
 ## 1. Document Positioning and Execution Principles
 
@@ -34,7 +34,7 @@ This roadmap aligns strictly with Section 6 (Phase 1 Non-Goals and Future Evolut
 | --- | --- | --- | --- | --- |
 | **M0** | **Engineering Foundation, Data Plane & Store Contracts:** Establish the 22-member Workspace, `brew-vector` core data plane, shared Runtime/Pipeline skeleton, and conditional-write store layer | `M0.1`–`M0.4` (4) | Compilable 5-layer Workspace, frozen `brew-vector` 11-`Form` data plane & `DictIdentity` contract, lost-wakeup-free Morsel skeleton compiled against real `Chunk`, hierarchical memory & S3-FIFO block cache, conditional-write store across S3/`file://`/`mem://` | Zero violations of all 8 dependency guardrails (incl. zero `brew-runtime` dep in `brew-vector`); `Buffer::Pinned` alignment & `DictIdentity` gates pass; 100k suspend/wake races with 0 lost wakeups; Store Contract **C1–C9** positive/negative pass; `file://` random `SIGKILL` recovery 100% pass |
 | **M1** | **BrewDB Metastore and transactions** | `M1.1`–`M1.4` (4) | System metadata, conditional transactions, durable decisions and recovery | Concurrent conflicts, idempotence, process crashes and lost replies verified |
-| **M2** | **Managed Cellar, Vortex and table storage** | `M2.1`–`M2.8` (8) | ManagedCatalog supports creation, reads, writes, point lookups, updates, compaction, GC and restart | Managed contract suite passes. Strict-standard `brew-vortex` bidirectional cross-read/write 100% parity with official reference; 13-codec zero compression regression; PK Bloom miss rejection >99%; **I16** atomic shadow clear & manual `REWRITE` / independent Index Compaction pass |
+| **M2** | **Managed Cellar, Vortex and table storage** | `M2.1`–`M2.8` (8) | BrewCatalog supports creation, reads, writes, point lookups, updates, compaction, GC and restart | Managed contract suite passes. Strict-standard `brew-vortex` bidirectional cross-read/write 100% parity with official reference; 13-codec zero compression regression; PK Bloom miss rejection >99%; **I16** atomic shadow clear & manual `REWRITE` / independent Index Compaction pass |
 | **M3** | **Vector Engine Kernels & Minimal SQL Closure (Walking Skeleton):** Complete `brew-vector` operator primitives, `brew-expr`, `brew-functions`, SQL frontend, and basic execution | `M3.1`–`M3.4` (4) | In-process `brew-engine` running end-to-end DDL, DML, scans, PK lookups, and basic analytical SQL across both `file://` and S3-compatible object storage | 11 `Form`s × `Selection` × `Validity` 100% equivalent to forced `Flat`; zero separate `FunctionRegistry`; Cellar Scan `S`/`G`/`T` & `QueryExpired` fault injection pass; dual-store end-to-end SQL suite green |
 | **M4** | **Full Optimizer, Spillable Heavy Operators & External Formats:** Add decorrelation, DPccp, full spillable operators, I12 DML & `brew-formats` | `M4.1`–`M4.5` (5) | Full analytical SQL capability (TPC-H / ClickBench / correlated subqueries / windows), bounded-memory spill, I12 serializable DML, and 5 external formats | 100% DuckDB differential equivalence on core analytical suites; DPccp 20-run byte-identical determinism; 5%–15% `QueryBudget` forced-Spill zero-OOM equivalence; zero heterogeneous dictionary mismerge; zero heavy-format leak in `brew-cellar` |
 | **M5** | **Server Layer, Dual Protocols & Observability Delivery:** Ship standalone `brewdb`, BrewTap V1, `brewtap` CLI, PG Wire v3, security & full acceptance | `M5.1`–`M5.4` (4) + opt `M5.5` | Deployable standalone single-node service with dual protocols, TLS/SCRAM/Token, two-tier authz, 18 `system.*` views, Ops HTTP & full benchmark verification | BrewTap single-in-flight / TCP backpressure / `< 100 ms` cancel release pass; `psql`/`tokio-postgres`/`psycopg`/JDBC green; fail-closed boot & graceful shutdown 0 leaks; begin L0/L1 DuckDB ≥10× & zero-regression vs. `main` benchmark gates |
@@ -68,7 +68,7 @@ flowchart LR
         M26["M2.6 Mem-tier / Inline Writes & I16"]
         M27["M2.7 Deletion Vectors & Coverage"]
         M28["M2.8 Stats / TTL / Compaction / REWRITE"]
-        M22["M2.2 ManagedCatalog"]
+        M22["M2.2 BrewCatalog"]
         M23["M2.3 Managed contract tests"]
         M21 --> M22 --> M23 --> M25
         M24 --> M25
@@ -185,7 +185,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
 | 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `ManagedCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
+| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | Contract-First PR | `M3.2` | SQL `Parser` entry point, immutable statement/expression `AST` definitions, and lexical/syntax `Span` error contract |
@@ -296,7 +296,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Implement `brew-cellar::TableState`, deterministic pure `apply(state, record)` (tightened validations placed on Writer build path, never breaking replay, Invariant I8), and strictly separated `CommitNumber` (`commit`) vs. `SequenceNumber` (`seq`) dual numbering (maintenance draws zero `seq`, Invariant I9);
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Metastore and SQL Catalog.
 
-#### `M2.2` · Implement ManagedCatalog in brew-catalog
+#### `M2.2` · Implement BrewCatalog in brew-catalog
 
 - **Prerequisites:** `M2.1`. Persist namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Metastore. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
 - **Acceptance:** Without a standalone catalog, create namespaces and tables, evolve schemas, rename, load versions and drop and recreate tables. Reopen with empty caches and verify recovery without creating a parallel Head Log.
@@ -319,7 +319,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Bidirectional cross-read/write with official Vortex reference under `vortex_interop_strict_standard = true` passes 100%;
   - Zero compression regression across all 13 codecs on ClickBench samples; `Sampled` within `< 2%` ratio of `Exhaustive`; no codec `> 5%` encode CPU with `< 1%` keep rate; zero projected bytes read for zero-hit Parts.
 
-#### `M2.5` · 4 KiB Full-Table Primary-Key LSM-SST (`primary_key_lsm_v1`) & ManagedCatalog Integration
+#### `M2.5` · 4 KiB Full-Table Primary-Key LSM-SST (`primary_key_lsm_v1`) & BrewCatalog Integration
 
 - **Crates:** `brew-cellar`.
 - **Prerequisites:** `M2.3`, `M2.4`.
@@ -367,7 +367,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Items 6, 7 & 9):
   - Racing in-place `ReplaceFiles` against appends/position deletes/key deletes/overwrites returns `ApplyError::Lost` cleanly without stopping the log; manual `REWRITE` migrates historical files cleanly;
   - TTL never deletes rescued or unselected late rows; `global_dictionary_v1` mixed with local dicts/Mem-tier/DVs matches full decode 100%; stats & `sketch_pending` converge across restarts.
-  - **M2 acceptance:** Write real Vortex, DV and SST files through ManagedCatalog on local and S3-compatible storage. Verify scans and point lookups after restart. GC must protect files referenced by read views, snapshots and undecided commits and reclaim only unreachable files after the safety period.
+  - **M2 acceptance:** Write real Vortex, DV and SST files through BrewCatalog on local and S3-compatible storage. Verify scans and point lookups after restart. GC must protect files referenced by read views, snapshots and undecided commits and reclaim only unreachable files after the safety period.
 
 ---
 
@@ -406,7 +406,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Integrate Cellar confirmed views: session `S` (`S = 0` forced on write reads)/`G = 10 s`/`T = 1 h`, `commit` pin registration, explicit `ErrorKind::QueryExpired` past `T`, and `DataFileMissing`/`DataFileUnreadable`/`Corruption` on missing/corrupt objects (I4, I7);
   - Implement unified 3-source scans (`.vortex` + external/inline DVs + writer Mem-tier/inline small writes), Vortex Row Group/Part pruning & 2-layer late materialization, PK LSM-SST batch lookups, and optional `3-gram` skipping.
 - **Mandatory Automated Acceptance Gate** ([query-engine.md](design/query-engine.md) Section 8.3 Item 5 read path):
-  - Mixed `.vortex` + external/inline DV + Mem-tier + ManagedCatalog inline scan matches `PhysicalPkLookupScan` 100%;
+  - Mixed `.vortex` + external/inline DV + Mem-tier + BrewCatalog inline scan matches `PhysicalPkLookupScan` 100%;
   - Fault-injected Metastore timeout `G`, expired clock past `T`, and missing data/DV/SST objects fail explicitly with zero silent partial results; unapplied DV/Mem-tier strictly disables metadata short-circuit.
 
 #### `M3.4` · Core Physical Operators & `brew-engine` Minimal End-to-End SQL Closure (Walking Skeleton)
@@ -416,7 +416,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Core Deliverables** (see [architecture.md](arch/architecture.md) Sections 1–3 & [query-engine.md](design/query-engine.md) Sections 4–6):
   - Implement core physical operators in `brew-exec` (`Filter`, `Projection`, `Limit`, `Values`, `UnionAll`, basic in-memory `HashJoin`/`HashAgg`/`Sort`, and basic single-table `INSERT`/`UPDATE`/`DELETE` write operators);
   - Assemble minimal standalone `Engine`, `DatabaseManager` (on-demand attach/reuse + reserved `system` placeholder), and `Session` (autocommit + explicit `BEGIN`/`COMMIT`/`ROLLBACK`) in `brew-engine`;
-  - Restore mounts from Metastore and inject `ManagedCatalog` in the Engine. Both paths below vary only the data file backend and use the same managed metadata protocol.
+  - Restore mounts from Metastore and inject `BrewCatalog` in the Engine. Both paths below vary only the data file backend and use the same managed metadata protocol.
   - Complete end-to-end `SQL -> Parser -> Binder -> PhysicalPlan -> Pipeline -> Cellar -> Chunk` execution over BOTH local `file://` and S3-compatible object storage.
 - **Mandatory Automated Acceptance Gate:**
   - Single-node order dashboard scenario ([architecture.md](arch/architecture.md) Section 3: snapshot read + PK correction + append + crash recovery verifying 80/50/20 totaling 150) passes automatically on both `file://` and S3-compatible storage;

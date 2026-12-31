@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/cellar.md)
 
-> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文承接[产品定位与设计目标（L0）](../arch/goal.md)与[总体架构（L1）](../arch/architecture.md)。Crate 边界见 [Workspace](workspace.md)，Head Log、Store Contract（C1–C9）、租约 Fencing、不确定写、跨表 2PC 与协议不变量（I1–I16）见 [MetaStore 与事务](metastore-txn.md)，I/O 与向量契约见 [Runtime](runtime.md) 和[向量引擎](vector-engine.md)。
 
@@ -19,7 +19,7 @@
 
 `brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，其 `object_native` 子模块实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
 
-BrewDB 从外部注入 `ManagedCatalog`。表读写及维护只消费已确认读视图、版本和提交结果。GC 以选定 Catalog 的可达集为准。托管模式不扫描独立模式的日志目录。两种模式的元数据归属及失败恢复见 [Catalog 契约](metastore-txn.md)。
+BrewDB 从外部注入 `BrewCatalog`。表读写及维护只消费已确认读视图、版本和提交结果。GC 以选定 Catalog 的可达集为准。托管模式不扫描独立模式的日志目录。两种模式的元数据归属及失败恢复见 [Catalog 契约](metastore-txn.md)。
 
 核心存储契约如下。
 1. **一表一作用域存储句柄（`TableStorage`）**：每张表绑定 `{filesystem, prefix, local_root}`，拒绝越界路径；所有数据文件、Deletion Vector、主键 LSM-SST 与 Blob 的读写删列全部经`brew-filesystem`执行（对象存储、耐久 `file://` 与 `mem://` 同码运行）。对象存储模式下本地磁盘仅作缓存（经 `BufferManager` S3-FIFO 与 Linux `io_uring + O_DIRECT` 加速），**严禁任何提交横跨本地盘与远端对象存储**。

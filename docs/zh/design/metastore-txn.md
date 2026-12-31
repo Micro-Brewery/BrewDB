@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/design/metastore-txn.md)
 
-> **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `ManagedCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
+> **目标架构**　Cellar 定义统一的 Catalog 契约。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 本文是 BrewDB 重写项目的第四份子系统详细设计文档，将[产品定位与设计目标（L0）](../arch/goal.md)、[总体架构（L1）](../arch/architecture.md)第 1、3、5、6 节、[Cargo Workspace、Crate 拓扑与基础契约](workspace.md)以及 [runtime.md](runtime.md) 与 [vector-engine.md](vector-engine.md) 中的资源与数据面契约，落实为 `brew-metastore`、`brew-txn`、`brew-cellar`（事务与并发协议面）与 `brew-catalog` 的工程级详细设计，完整覆盖 Store Contract（C1–C9）、`cellar/v1/` 存储布局与 Protobuf 编码、Head/Window/Batch/Copy Rule、不确定写、租约 Fencing、读路径与双重编号（`commit` vs `seq`）、跨表 2PC 事务与一致性边界、并发写者与旁路维护、SQL Catalog 协同、协议不变量（I1–I16）以及模型检验与故障注入验收清单。
 
@@ -18,13 +18,13 @@
 | `brew-metastore` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-metastore`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `ManagedCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-metastore`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
 ### 1.2 一个表契约，两种元数据权威来源
 
 `brew-catalog` 解析 SQL 对象名、检查依赖并路由请求。Engine 根据已注册的 Catalog 绑定实现。以 `warehouse.sales.orders` 为例，BrewDB 记录 `warehouse` 的注册信息。选定的 Cellar Catalog 负责 `sales.orders` 的稳定身份、版本与提交。SQL 目录缓存可以丢弃并重建。
 
-| 持久化内容 | 独立模式 · `ObjectNativeCatalog` | 完全托管模式 · `ManagedCatalog` |
+| 持久化内容 | 独立模式 · `ObjectNativeCatalog` | 完全托管模式 · `BrewCatalog` |
 | --- | --- | --- |
 | Namespace、表名到 UUID 的映射、Schema、约束与属性 | Cellar 目录和表日志 | BrewDB Metastore |
 | Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、Checkpoint Pack 与事务对象 | BrewDB Metastore，包含完整恢复所需的历史 |
@@ -36,7 +36,7 @@
 ### 1.3 托管提交与恢复
 
 1. 先写入不可变文件并确认可读。提交携带稳定表 ID、预期版本、尝试 ID、Action 及新文件引用。
-2. `brew-catalog` 的 `ManagedCatalog` 将变更映射到 Metastore。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
+2. `brew-catalog` 的 `BrewCatalog` 将变更映射到 Metastore。对涉及目录和表的 DDL 或多表写，必须校验所有前置条件并原子发布。冲突不得部分生效。持久化决议后才返回成功。
 3. 应答丢失时按原尝试 ID 查决议。结果未知期间保留引用候选，禁止重新生成一次逻辑提交或提前 GC。重启从 Metastore 恢复目录、快照和事务决议。不可用时报告错误，禁止回退读取对象 Head。
 4. 每张表同一时刻只有一个写入权威。托管路径不生成第二套 Head Log。切换模式必须显式迁移、隔离旧写者并核对版本和文件可达性。首版不假设支持在线迁移。
 

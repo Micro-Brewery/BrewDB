@@ -2,7 +2,7 @@
 
 中文 · [English](../en/roadmap.md)
 
-> **交付顺序**　M0.4 统一文件访问，M1 验证 BrewDB Metastore 的事务与恢复，M2 先交付 `ManagedCatalog`。M3–M5 默认在托管表上验收。独立模式 ON.1–ON.5 在托管契约验证后并行推进，单独验收。
+> **交付顺序**　M0.4 统一文件访问，M1 验证 BrewDB Metastore 的事务与恢复，M2 先交付 `BrewCatalog`。M3–M5 默认在托管表上验收。独立模式 ON.1–ON.5 在托管契约验证后并行推进，单独验收。
 
 ## 1. 文档定位与推进原则
 
@@ -34,7 +34,7 @@
 | --- | --- | --- | --- | --- |
 | **M0** | **工程底座、数据面与存储契约**：建立 22 成员 Workspace、`brew-vector` 核心数据面、共享 Runtime / Pipeline 骨架与条件写存储底座 | `M0.1`–`M0.4`（4 个） | 可编译的 5 层 Workspace、冻结的 `brew-vector` 11 种 `Form` 数据面与 `DictIdentity` 契约、面向真实 `Chunk` 的无丢唤醒 Morsel 引擎、分层内存与 S3-FIFO 块缓存、跨 S3/`file://`/`mem://` 的条件写存储层 | 8 条架构依赖护栏 0 违例（含 `brew-vector` 零 `brew-runtime` 依赖）；`Buffer::Pinned` 对齐与 `DictIdentity` 门禁通过；10 万次挂起/唤醒竞态 0 丢唤醒；Store Contract **C1–C9** 正/负例全过；`file://` 随机 `SIGKILL` 恢复 100% 通过 |
 | **M1** | **BrewDB Metastore 与事务** | `M1.1`–`M1.4`（4 个） | 系统元数据、条件事务、持久决议和恢复 | 并发冲突、幂等提交、进程崩溃及丢应答回放通过 |
-| **M2** | **托管 Cellar、Vortex 与表存储** | `M2.1`–`M2.8` (8) | 通过 ManagedCatalog 建表、读写、点查、更新、压缩、回收并在重启后恢复 | 托管契约测试通过。`brew-vortex` 纯标准模式与官方参考双向交叉读写 100% 一致；13 编码压缩率零回归；PK Bloom 缺失键过滤 >99%；**I16** 原子清 Shadow 与手动 `REWRITE` / 独立 Index Compaction 全通过 |
+| **M2** | **托管 Cellar、Vortex 与表存储** | `M2.1`–`M2.8` (8) | 通过 BrewCatalog 建表、读写、点查、更新、压缩、回收并在重启后恢复 | 托管契约测试通过。`brew-vortex` 纯标准模式与官方参考双向交叉读写 100% 一致；13 编码压缩率零回归；PK Bloom 缺失键过滤 >99%；**I16** 原子清 Shadow 与手动 `REWRITE` / 独立 Index Compaction 全通过 |
 | **M3** | **向量引擎内核与最小 SQL 闭环（Walking Skeleton）**：补齐 `brew-vector` 完整算子原语、`brew-expr`、`brew-functions`、SQL 前端与基础执行 | `M3.1`–`M3.4`（4 个） | 进程内可通过 `brew-engine` 在 `file://` 与 S3 兼容存储双路径端到端执行基础建表、写入、扫描、主键点查与简单分析 SQL | 11 种 `Form` × `Selection` × `Validity` 与强制 `Flat` 100% 等价；零独立 `FunctionRegistry`；Cellar Scan `S`/`G`/`T` 与 `QueryExpired` 故障注入通过；双存储路径端到端 SQL 用例全绿 |
 | **M4** | **完整优化器、可控 Spill 重算子与外部格式**：补齐去相关、DPccp、全套 Spill 重算子、I12 DML 与 `brew-formats` | `M4.1`–`M4.5`（5 个） | 具备完整分析 SQL 能力（TPC-H / ClickBench / 关联子查询 / 窗口）、紧缩内存稳定落盘、I12 可串行化 DML 与 5 类外部格式互操作 | DuckDB 差分测试核心分析集 100% 等价；DPccp 20 次重复规划字节一致；5%–15% `QueryBudget` 强制 Spill 零 OOM 等价；异构字典混合分组 0 错并；`brew-cellar` 静态依赖零重格式污染 |
 | **M5** | **服务层、双协议与可观测性交付**：交付独立 `brewdb` 服务、BrewTap V1、`brewtap` CLI、PG Wire v3、安全治理与整机验收 | `M5.1`–`M5.4`（4 个）+ 可选 `M5.5` | 可独立部署的单机数据库服务，支持双协议接入、TLS/SCRAM/Token、两级授权、18 张 `system.*` 视图、Ops HTTP 与完整整机/基准验证 | BrewTap 单在途/TCP 背压/`< 100 ms` 取消释放达标；`psql`/`tokio-postgres`/`psycopg`/JDBC 全绿；冷启 Fail-Closed 与优雅停机 0 泄露；启动 L0/L1 DuckDB ≥10× 与 `main` 零回归基准实测验收 |
@@ -68,7 +68,7 @@ flowchart LR
         M26["M2.6 Mem-tier / 内联小写与 I16"]
         M27["M2.7 Deletion Vector 与 Coverage"]
         M28["M2.8 统计 / TTL / Compaction / REWRITE"]
-        M22["M2.2 ManagedCatalog"]
+        M22["M2.2 BrewCatalog"]
         M23["M2.3 Managed contract tests"]
         M21 --> M22 --> M23 --> M25
         M24 --> M25
@@ -185,7 +185,7 @@ flowchart LR
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
 | 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `ManagedCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
+| 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | SQL `Parser` 入口、不可变语句/表达式 `AST` 定义与词法/语法位置 `Span` 错误契约 |
@@ -296,7 +296,7 @@ flowchart LR
   - 实现 `brew-cellar` 的 `TableState` 与确定性纯函数 `apply(state, record)`（校验规则在 Writer 构建期、回放期永不破坏旧日志，不变量 I8）以及严格分离的 `CommitNumber`（`commit`）与 `SequenceNumber`（`seq`）双重编号（维护绝不抽新 `seq`，不变量 I9）；
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Metastore 或 SQL Catalog。
 
-#### `M2.2` · 在 brew-catalog 实现 ManagedCatalog
+#### `M2.2` · 在 brew-catalog 实现 BrewCatalog
 
 - **前置依赖**：`M2.1`。适配器把 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议全部持久化到 Metastore。不可变数据文件仍由文件系统保存。测试装配直接注入适配器，M3.4 接入 Engine。
 - **验收**：不启动独立 Catalog 即可创建库内命名空间、建表、演进 Schema、重命名、按版本加载和删除重建。重启并清空缓存后可恢复，不创建平行的 Head Log。
@@ -319,7 +319,7 @@ flowchart LR
   - `vortex_interop_strict_standard = true` 与官方 Vortex 参考实现双向交叉读写 100% 一致；
   - ClickBench 样本验证 13 编码压缩率零回归、`Sampled` 对比 `Exhaustive` 差距 `< 2%`、无编码耗时 `> 5%` 且采纳率 `< 1%`；零命中 Part 投影列读字节严格为 `0`。
 
-#### `M2.5` · 4 KiB 全表主键 LSM-SST（`primary_key_lsm_v1`）与 ManagedCatalog 集成
+#### `M2.5` · 4 KiB 全表主键 LSM-SST（`primary_key_lsm_v1`）与 BrewCatalog 集成
 
 - **涉及 Crate**：`brew-cellar`。
 - **前置依赖**：`M2.3`, `M2.4`。
@@ -367,7 +367,7 @@ flowchart LR
 - **强制自动化验收门禁**（[cellar.md](design/cellar.md) 第 8.2 节第 6、7、9 项）：
   - 并发运行原地 `ReplaceFiles` 与追加/位置删/键删/覆盖，竞态仅返 `ApplyError::Lost` 不停日志；手动 `REWRITE` 迁移旧 Schema/分区/排序通过；
   - TTL 并发救回行与迟到行零误删；`global_dictionary_v1` 混读局部字典/Mem-tier/DV 100% 等价；全表统计与 `sketch_pending` 跨重启收敛。
-  - **M2 验收**：通过 ManagedCatalog 在本地与 S3 兼容存储写入真实 Vortex、DV 和 SST，重启后验证扫描与点查。验证 GC 保留读视图、快照和未决提交引用的文件，安全期结束后只回收不可达文件。
+  - **M2 验收**：通过 BrewCatalog 在本地与 S3 兼容存储写入真实 Vortex、DV 和 SST，重启后验证扫描与点查。验证 GC 保留读视图、快照和未决提交引用的文件，安全期结束后只回收不可达文件。
 
 ---
 
@@ -406,7 +406,7 @@ flowchart LR
   - 深度衔接 Cellar 读视图：按会话 `S`（写语句强 `S = 0`）/`G = 10 s`/`T = 1 h` 确认托管版本、登记 `commit` Pin、超期确定返回 `ErrorKind::QueryExpired`、缺对象/校验错返回 `DataFileMissing`/`DataFileUnreadable`/`Corruption`（I4、I7）；
   - 实现统一三源扫描（`.vortex` + 对象/内联 DV + 写节点 Mem-tier/内联小写入）、Vortex Row Group/Part 裁剪与两层延迟物化、PK LSM-SST 批量点查及可选 `3-gram` 文本跳过。
 - **强制自动化验收门禁**（[query-engine.md](design/query-engine.md) 第 8.3 节第 5 项读路径部分）：
-  - 混读 `.vortex` + 外部/内联 DV + Mem-tier + ManagedCatalog 内联行，验证 `PhysicalTableScan` 与 `PhysicalPkLookupScan` 100% 一致；
+  - 混读 `.vortex` + 外部/内联 DV + Mem-tier + BrewCatalog 内联行，验证 `PhysicalTableScan` 与 `PhysicalPkLookupScan` 100% 一致；
   - 故障注入 Metastore 超时 `G`、时钟越过 `T` 与删除数据/DV/SST 对象，验证确定报错、零静默空结果；验证存在未应用 DV/Mem-tier 时绝不走元数据直答。
 
 #### `M3.4` · 基础物理算子与 `brew-engine` 最小端到端 SQL 闭环（Walking Skeleton）
@@ -416,7 +416,7 @@ flowchart LR
 - **核心交付内容**（依据 [architecture.md](arch/architecture.md) 第 1–3 节与 [query-engine.md](design/query-engine.md) 第 4–6 节）：
   - 在 `brew-exec` 实现基础物理算子（`Filter`、`Projection`、`Limit`、`Values`、`UnionAll`、基础内存版 `HashJoin`/`HashAgg`/`Sort` 与单表 `INSERT`/`UPDATE`/`DELETE` 写算子）；
   - 在 `brew-engine` 装配单机最小 `Engine`、`DatabaseManager`（按需开库/复用 + 保留 `system` 库占位）与 `Session`（自动提交 + 显式 `BEGIN`/`COMMIT`/`ROLLBACK`）；
-  - Engine 从 Metastore 恢复挂载并注入 `ManagedCatalog`。以下两条路径只切换数据文件后端，均使用同一托管元数据协议。
+  - Engine 从 Metastore 恢复挂载并注入 `BrewCatalog`。以下两条路径只切换数据文件后端，均使用同一托管元数据协议。
   - 打通 `SQL -> Parser -> Binder -> PhysicalPlan -> Pipeline -> Cellar -> Chunk` 完整链路，同时覆盖 `file://` 本地目录与 S3 兼容对象存储。
 - **强制自动化验收门禁**：
   - 在 `file://` 与 S3 兼容存储双路径上，全自动跑通单机订单看板读写场景（[architecture.md](arch/architecture.md) 第 3 节：快照隔离读 + 主键更正 + 追加 + 崩溃重启恢复验证 80/50/20 元共 150 元）；
