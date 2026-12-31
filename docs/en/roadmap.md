@@ -270,7 +270,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M1.1` · Metadata contract
 
 - **Prerequisites:** `M0.4`. Provide a versioned transactional key-value store in `brew-ledger` with system and database namespaces. Specify revision preconditions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
-- **Acceptance.** Expose `MemoryLedger` for explicit construction. Its intents and decisions stay in memory until drop, with no restart recovery. Verify instance and namespace isolation, ordered prefix scans pinned to one revision across pages, conditional batch atomicity, payloads and pinned reads, stale revisions after recreation, conflicts, idempotent retries and concurrent writers.
+- **Acceptance.** Expose `MemoryLedger` for explicit construction. Its intents and decisions stay in memory until drop, with no restart recovery. Verify instance and namespace isolation, ordered prefix scans pinned to one revision across pages, conditional batch atomicity, payloads and pinned reads, rejection of stale writes after recreation, idempotent retries and concurrent writers.
 
 - Run `cargo test -p brew-ledger --test contract` to verify the [M1.1 contract](design/ledger-txn.md#13-managed-commits-and-recovery).
 
