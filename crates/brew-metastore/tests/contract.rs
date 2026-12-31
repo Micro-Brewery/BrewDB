@@ -2,8 +2,8 @@
 //! Durability and recovery require a concrete backend.
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
 use brew_metastore::{
-    Change, CommitRequest, Decision, Key, Metastore, Namespace, Record, RecordId, Revision,
-    ScanRequest, ScanResult, Version,
+    Change, CommitBatch, Decision, Key, Metastore, Namespace, Record, RecordId, Revision,
+    ScanOptions, ScanResult, Version,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -16,7 +16,7 @@ struct MemoryMetastore(Mutex<State>);
 
 #[derive(Default)]
 struct State {
-    attempts: HashMap<AttemptId, (CommitRequest, Decision)>,
+    attempts: HashMap<AttemptId, (CommitBatch, Decision)>,
     history: BTreeMap<Key, Vec<(Revision, Option<Record>)>>,
     used: HashSet<RecordId>,
     revision: u64,
@@ -36,8 +36,8 @@ impl State {
         let end = at.map_or(entries.len(), |r| entries.partition_point(|e| e.0 <= r));
         entries[..end].last()?.1.as_ref()
     }
-    fn evaluate(&self, req: &CommitRequest) -> BrewResult<Decision> {
-        for (key, op) in req.changes() {
+    fn evaluate(&self, batch: &CommitBatch) -> BrewResult<Decision> {
+        for (key, op) in batch.changes() {
             if self.at(key, None).map(|r| r.version) != op.expected()
                 || matches!(op, Change::Create { id, .. } if self.used.contains(id))
             {
@@ -50,10 +50,10 @@ impl State {
             .ok_or_else(|| BrewError::invalid_input("revision exhausted"))?;
         Ok(Decision::Committed(Revision(NonZeroU64::new(n).unwrap())))
     }
-    fn apply(&mut self, req: CommitRequest, outcome: Decision) {
+    fn apply(&mut self, batch: CommitBatch, outcome: Decision) {
         if let Decision::Committed(revision) = outcome {
             self.revision = revision.0.get();
-            for (key, op) in req.changes() {
+            for (key, op) in batch.changes() {
                 let record = match op {
                     Change::Check(_) => continue,
                     Change::Create { id, value } => {
@@ -78,7 +78,7 @@ impl State {
                     .push((revision, record));
             }
         }
-        self.attempts.insert(req.attempt(), (req, outcome));
+        self.attempts.insert(batch.attempt(), (batch, outcome));
     }
 }
 
@@ -86,19 +86,19 @@ impl Metastore for MemoryMetastore {
     fn revision(&self) -> BrewResult<Option<Revision>> {
         Ok(self.0.lock().unwrap().revision())
     }
-    fn scan(&self, request: &ScanRequest) -> BrewResult<ScanResult> {
-        request.validate()?;
+    fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult> {
+        options.validate()?;
         let state = self.0.lock().unwrap();
-        let revision = state.resolve(request.at)?;
+        let revision = state.resolve(options.at)?;
         let mut page = ScanResult {
             revision,
             entries: Vec::new(),
             next_after: None,
         };
         for key in state.history.keys() {
-            if key.namespace != request.namespace
-                || !key.key.starts_with(&request.prefix)
-                || request
+            if key.namespace != options.namespace
+                || !key.key.starts_with(&options.prefix)
+                || options
                     .after
                     .as_ref()
                     .is_some_and(|after| key.key <= *after)
@@ -108,7 +108,7 @@ impl Metastore for MemoryMetastore {
             let Some(record) = state.at(key, revision) else {
                 continue;
             };
-            if page.entries.len() == request.limit {
+            if page.entries.len() == options.limit {
                 page.next_after = page.entries.last().map(|(k, _)| k.key.clone());
                 break;
             }
@@ -116,16 +116,16 @@ impl Metastore for MemoryMetastore {
         }
         Ok(page)
     }
-    fn commit(&self, req: &CommitRequest) -> BrewResult<Decision> {
+    fn commit(&self, batch: &CommitBatch) -> BrewResult<Decision> {
         let mut state = self.0.lock().unwrap();
-        if let Some((original, decision)) = state.attempts.get(&req.attempt()) {
-            if original != req {
+        if let Some((original, decision)) = state.attempts.get(&batch.attempt()) {
+            if original != batch {
                 return Err(BrewError::invalid_input("attempt payload mismatch"));
             }
             return Ok(*decision);
         }
-        let decision = state.evaluate(req)?;
-        state.apply(req.clone(), decision);
+        let decision = state.evaluate(batch)?;
+        state.apply(batch.clone(), decision);
         Ok(decision)
     }
     fn decision(&self, id: AttemptId) -> BrewResult<Option<Decision>> {
@@ -138,8 +138,8 @@ impl Metastore for MemoryMetastore {
     }
 }
 
-fn request(id: u128, ops: Vec<(Key, Change)>) -> CommitRequest {
-    CommitRequest::new(AttemptId::from_u128(id), ops).unwrap()
+fn batch(id: u128, ops: Vec<(Key, Change)>) -> CommitBatch {
+    CommitBatch::new(AttemptId::from_u128(id), ops).unwrap()
 }
 fn create(id: u128) -> Change {
     Change::Create {
@@ -171,11 +171,11 @@ fn catalog() -> Key {
 fn managed() -> Key {
     key(Namespace::Database(DatabaseId::from_u128(1)), b"orders")
 }
-fn seed() -> CommitRequest {
-    request(1, vec![(catalog(), create(1)), (managed(), create(2))])
+fn seed() -> CommitBatch {
+    batch(1, vec![(catalog(), create(1)), (managed(), create(2))])
 }
-fn update() -> CommitRequest {
-    request(
+fn update() -> CommitBatch {
+    batch(
         2,
         vec![
             (catalog(), replace(version(1, 1), 2)),
@@ -185,7 +185,7 @@ fn update() -> CommitRequest {
 }
 
 #[test]
-fn canonical_requests_reject_ambiguous_writes() {
+fn canonical_batches_reject_ambiguous_writes() {
     let valid = AttemptId::new_v7();
     for ops in [
         vec![],
@@ -194,12 +194,12 @@ fn canonical_requests_reject_ambiguous_writes() {
         vec![(catalog(), create(1)), (managed(), create(1))],
         vec![(managed(), create(0))],
     ] {
-        assert!(CommitRequest::new(valid, ops).is_err());
+        assert!(CommitBatch::new(valid, ops).is_err());
     }
-    assert!(CommitRequest::new(AttemptId::nil(), seed().changes().to_vec()).is_err());
+    assert!(CommitBatch::new(AttemptId::nil(), seed().changes().to_vec()).is_err());
     assert_eq!(
         seed(),
-        request(1, seed().changes().iter().cloned().rev().collect())
+        batch(1, seed().changes().iter().cloned().rev().collect())
     );
 }
 
@@ -216,7 +216,7 @@ fn batches_publish_both_values_or_neither() {
     assert_eq!(db.decision(seed().attempt()).unwrap(), None);
     let first = db.commit(&seed()).unwrap();
     assert_eq!(first, Decision::Committed(version(1, 1).revision));
-    let stale = request(
+    let stale = batch(
         3,
         vec![
             (catalog(), replace(version(1, 1), 9)),
@@ -230,7 +230,7 @@ fn batches_publish_both_values_or_neither() {
     assert_eq!(second, Decision::Committed(version(1, 2).revision));
     assert_eq!(db.commit(&seed()).unwrap(), first);
     assert_eq!(db.commit(&update()).unwrap(), second);
-    let changed = request(
+    let changed = batch(
         2,
         vec![
             (catalog(), replace(version(1, 1), 8)),
@@ -253,22 +253,17 @@ fn recreation_preserves_history_and_retires_identity() {
     db.commit(&seed()).unwrap();
     db.commit(&update()).unwrap();
     assert_eq!(
-        db.commit(&request(
-            4,
-            vec![(catalog(), Change::Delete(version(1, 2)))]
-        ))
-        .unwrap(),
+        db.commit(&batch(4, vec![(catalog(), Change::Delete(version(1, 2)))]))
+            .unwrap(),
         Decision::Committed(version(1, 3).revision)
     );
     assert_eq!(
-        db.commit(&request(5, vec![(catalog(), create(1))]))
-            .unwrap(),
+        db.commit(&batch(5, vec![(catalog(), create(1))])).unwrap(),
         Decision::Conflict
     );
     assert_eq!(db.read(&catalog(), None).unwrap(), None);
     assert_eq!(
-        db.commit(&request(6, vec![(catalog(), create(3))]))
-            .unwrap(),
+        db.commit(&batch(6, vec![(catalog(), create(3))])).unwrap(),
         Decision::Committed(version(3, 4).revision)
     );
     assert_eq!(db.read(&catalog(), None).unwrap(), record(3, 4, 1));
@@ -290,7 +285,7 @@ fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
         (catalog(), Change::Check(Some(version(1, 1)))),
         (key(Namespace::System, b"mount/db"), create(3)),
     ];
-    let before = request(3, ops.clone());
+    let before = batch(3, ops.clone());
     assert_eq!(db.commit(&before).unwrap(), Decision::Conflict);
     db.commit(&seed()).unwrap();
 
@@ -300,7 +295,7 @@ fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
         None
     );
     assert_eq!(
-        db.commit(&request(4, ops)).unwrap(),
+        db.commit(&batch(4, ops)).unwrap(),
         Decision::Committed(version(3, 2).revision)
     );
     assert_eq!(
@@ -315,9 +310,9 @@ fn one_winner_per_version() {
     db.commit(&seed()).unwrap();
     let barrier = std::sync::Barrier::new(2);
     let run = |id| {
-        let r = request(id, vec![(managed(), replace(version(2, 1), id as u8))]);
+        let candidate = batch(id, vec![(managed(), replace(version(2, 1), id as u8))]);
         barrier.wait();
-        db.commit(&r).unwrap()
+        db.commit(&candidate).unwrap()
     };
     let results = std::thread::scope(|s| {
         let other = s.spawn(|| run(3));
@@ -337,8 +332,8 @@ fn one_winner_per_version() {
     }
 }
 
-fn scan(namespace: Namespace) -> ScanRequest {
-    ScanRequest {
+fn scan(namespace: Namespace) -> ScanOptions {
+    ScanOptions {
         namespace,
         prefix: vec![],
         at: None,
@@ -348,7 +343,7 @@ fn scan(namespace: Namespace) -> ScanRequest {
 }
 
 #[test]
-fn empty_store_and_invalid_requests() {
+fn empty_store_and_invalid_inputs() {
     let db = MemoryMetastore::default();
     let all = scan(Namespace::System);
     let future = Some(version(1, 1).revision);
@@ -369,39 +364,39 @@ fn empty_store_and_invalid_requests() {
         key(Namespace::Database(DatabaseId::from_u128(1)), b""),
     ] {
         assert!(db.read(&k, None).is_err());
-        assert!(CommitRequest::new(AttemptId::new_v7(), vec![(k, create(1))]).is_err());
+        assert!(CommitBatch::new(AttemptId::new_v7(), vec![(k, create(1))]).is_err());
     }
     assert!(
-        db.scan(&ScanRequest {
+        db.scan(&ScanOptions {
             at: future,
             ..all.clone()
         })
         .is_err()
     );
     db.commit(&seed()).unwrap();
-    for req in [
+    for options in [
         scan(nil),
-        ScanRequest {
+        ScanOptions {
             limit: 0,
             ..all.clone()
         },
-        ScanRequest {
+        ScanOptions {
             after: Some(vec![1]),
             ..all.clone()
         },
-        ScanRequest {
+        ScanOptions {
             after: Some(vec![]),
             at: future,
             ..all.clone()
         },
-        ScanRequest {
+        ScanOptions {
             after: Some(vec![1]),
             at: future,
             prefix: vec![2],
             ..all
         },
     ] {
-        assert!(db.scan(&req).is_err());
+        assert!(db.scan(&options).is_err());
     }
 }
 
@@ -418,7 +413,7 @@ fn identical_bytes_are_isolated_by_namespace() {
         .enumerate()
         .map(|(i, ns)| (key(*ns, &[255]), create(i as u128 + 1)))
         .collect();
-    db.commit(&request(1, ops)).unwrap();
+    db.commit(&batch(1, ops)).unwrap();
     for (i, ns) in scopes.into_iter().enumerate() {
         let k = key(ns, &[255]);
         let expected = record(i as u128 + 1, 1, 1).unwrap();
@@ -436,7 +431,7 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
     let a = key(system, &[255]);
     let b = key(system, &[255, 0]);
     let c = key(system, &[255, 255]);
-    db.commit(&request(
+    db.commit(&batch(
         1,
         vec![
             (c.clone(), create(3)),
@@ -446,22 +441,22 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
         ],
     ))
     .unwrap();
-    let mut req = ScanRequest {
+    let mut options = ScanOptions {
         prefix: vec![255],
         limit: 1,
         ..scan(system)
     };
-    let page = db.scan(&req).unwrap();
+    let page = db.scan(&options).unwrap();
     assert_eq!(page.entries, vec![(a.clone(), record(1, 1, 1).unwrap())]);
     assert_eq!(page.revision, Some(version(1, 1).revision));
     assert_eq!(page.next_after, Some(a.key.clone()));
-    req.after = page.next_after;
-    req.at = page.revision;
-    req.limit = 2;
+    options.after = page.next_after;
+    options.at = page.revision;
+    options.limit = 2;
     let added = key(system, &[255, 1]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            db.commit(&request(
+            db.commit(&batch(
                 2,
                 vec![
                     (a.clone(), Change::Delete(version(1, 1))),
@@ -474,8 +469,8 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
         });
     });
     assert_eq!(db.revision().unwrap(), Some(version(1, 2).revision));
-    let second = db.scan(&req).unwrap();
-    assert_eq!(second.revision, req.at);
+    let second = db.scan(&options).unwrap();
+    assert_eq!(second.revision, options.at);
     assert_eq!(
         second.entries,
         vec![
@@ -485,10 +480,10 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
     );
     assert_eq!(second.next_after, None);
     let latest = db
-        .scan(&ScanRequest {
+        .scan(&ScanOptions {
             at: None,
             after: None,
-            ..req
+            ..options
         })
         .unwrap();
     assert_eq!(

@@ -62,7 +62,7 @@ pub struct Record {
 
 /// Read one page in a single namespace, in lexicographic byte order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScanRequest {
+pub struct ScanOptions {
     pub namespace: Namespace,
     /// Empty selects every key in this namespace.
     pub prefix: Vec<u8>,
@@ -73,7 +73,7 @@ pub struct ScanRequest {
     pub limit: usize,
 }
 
-impl ScanRequest {
+impl ScanOptions {
     pub fn validate(&self) -> BrewResult<()> {
         self.namespace.validate()?;
         if self.limit == 0 {
@@ -123,15 +123,15 @@ impl Change {
     }
 }
 
-/// A canonical request binds the attempt to all conditions, identities and bytes.
-/// Request ordering has no effect on retries. Duplicate keys are ambiguous.
+/// A canonical batch binds the attempt to all conditions, identities and bytes.
+/// Change ordering has no effect on retries. Duplicate keys are ambiguous.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommitRequest {
+pub struct CommitBatch {
     attempt: AttemptId,
     changes: Vec<(Key, Change)>,
 }
 
-impl CommitRequest {
+impl CommitBatch {
     pub fn new(attempt: AttemptId, mut changes: Vec<(Key, Change)>) -> BrewResult<Self> {
         if attempt.is_nil() || changes.iter().all(|(_, op)| matches!(op, Change::Check(_))) {
             return Err(BrewError::invalid_input(
@@ -175,7 +175,7 @@ pub enum Decision {
 
 /// Implementations serialize validation and publication, and acknowledge only
 /// after the decision and all changes are durable. Reuse with a different
-/// request is invalid. An I/O error can leave the outcome unknown.
+/// batch is invalid. An I/O error can leave the outcome unknown.
 pub trait Metastore: Send + Sync {
     /// Latest committed revision across namespaces. None until the first success.
     fn revision(&self) -> BrewResult<Option<Revision>>;
@@ -183,12 +183,12 @@ pub trait Metastore: Send + Sync {
     /// Read the latest value or the last value visible at the supplied revision.
     /// Missing and deleted bindings return None. Unavailable history is an error.
     fn read(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>>;
-    /// Validate the request and return up to limit visible entries. Reject
+    /// Validate the options and return up to limit visible entries. Reject
     /// future or unavailable revisions. Resume at the returned revision using
     /// next_after and the same namespace and prefix. Scans add no range checks
     /// to a later commit. Writers guarding membership must version it explicitly.
-    fn scan(&self, request: &ScanRequest) -> BrewResult<ScanResult>;
-    fn commit(&self, request: &CommitRequest) -> BrewResult<Decision>;
+    fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult>;
+    fn commit(&self, batch: &CommitBatch) -> BrewResult<Decision>;
     /// None means unresolved. Never infer rollback or release referenced files.
     fn decision(&self, attempt: AttemptId) -> BrewResult<Option<Decision>>;
 }
