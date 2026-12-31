@@ -272,6 +272,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M0.4`. Separate system objects and managed records in `brew-metastore`. Specify stable identity, expected versions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
 - **Acceptance:** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations. An in-memory implementation alone cannot pass M1.2 durability tests.
 
+- **Review status.** The [M1.1 contract](design/metastore-txn.md#13-managed-commits-and-recovery) and [WAL versus transaction-file trials](../perf/6-metastore.md) are ready for review. The proposed WAL requires approval before production implementation. Run `cargo test -p brew-metastore --test persistence` on Unix.
+
 #### `M1.2` · Durable system metadata
 
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.

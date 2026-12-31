@@ -42,6 +42,16 @@ In standalone mode, both data files and metadata reside together in the target `
 
 Storage engine, transaction mechanism, recovery log layout and service deployment remain open. Test identical operation sequences against both implementations, concurrent version conflicts, lost acknowledgements, restart, rollback, multi-table atomicity and absence of dual writes. Store C1–C9 alone cannot validate managed operation.
 
+#### M1.1 contract under review
+
+The [Metastore contract](../../../crates/brew-metastore/src/lib.rs) distinguishes Catalog registrations, database mounts and opaque managed keys scoped by `DatabaseId`. Callers supply canonical names, domain IDs and encoded payloads. `RecordId` identifies a binding incarnation. Deletion followed by creation requires a fresh identity. `Version` combines it with a nonzero Metastore `Revision`. A successful batch assigns one revision to all changed records. Checked records retain their version. This order is independent of Cellar commit and sequence numbers.
+
+A `CommitRequest` sorts unique keys and contains at least one mutation. Check absence or an exact version, create an absent binding with an unused ID, or replace or delete an exact incarnation and revision. Evaluate every condition against the same state before publishing anything. Bind the canonical request including payloads to `AttemptId`. Persist either the entire write set with `Committed` or just a terminal `Conflict` with its request. An identical retry returns the original outcome, even when the preconditions now differ. A changed request under the same ID is invalid.
+
+Read a key at the latest state or as of a committed revision. An absent or deleted key yields no record. Reject unavailable history. A missing decision means unresolved. Preserve the same attempt and file references across errors. Recovery must restore versions, historical reads, retired identities and request bindings before serving traffic.
+
+The [paired persistence trials](../../perf/6-metastore.md) favor an append-only WAL for M1.2. Both candidates live exclusively in integration tests. Approval is pending. M1.2 must define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
+
 ### 1.4 Standalone protocol scope
 
 Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Metastore.
