@@ -5,7 +5,8 @@ use std::ops::Range;
 use crate::{FsCapabilities, http::HttpMetrics};
 use futures_util::TryStreamExt;
 use object_store::{
-    GetOptions, ObjectStore as _, PutMode, UpdateVersion, aws::AmazonS3, path::Path,
+    GetOptions, ObjectStore as _, ObjectStoreExt as _, PutMode, UpdateVersion, aws::AmazonS3,
+    path::Path,
 };
 
 use crate::{FileSystem, Object, ObjectMeta, probe_conditional_writes};
@@ -54,11 +55,9 @@ fn meta(m: object_store::ObjectMeta) -> Result<ObjectMeta> {
 impl S3FileSystem {
     /// Build one reusable client from the host's AWS environment.
     pub async fn from_env(bucket: &str) -> Result<Self> {
-        Self::new(object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket)).await
-    }
-    pub async fn new(builder: object_store::aws::AmazonS3Builder) -> Result<Self> {
         let http = HttpMetrics::default();
-        let client = builder
+        let client = object_store::aws::AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
             .with_http_connector(http.clone())
             .build()
             .map_err(convert)?;

@@ -1,6 +1,6 @@
 //! Architecture dependency guardrail validator (`cargo xtask check-deps`).
 //!
-//! Parses `cargo metadata --format-version 1` and enforces all 22 workspace
+//! Parses `cargo metadata --format-version 1` and enforces all 23 workspace
 //! members, 5-layer strict DAG rules, 8 hard dependency guardrails, and
 //! `brew-tap/client` feature isolation defined in `docs/zh/design/workspace.md`.
 
@@ -14,6 +14,7 @@ use serde::Deserialize;
 pub(crate) enum CrateKind {
     Lib,
     Bin,
+    Test,
 }
 
 impl CrateKind {
@@ -21,6 +22,7 @@ impl CrateKind {
         match self {
             Self::Lib => "lib",
             Self::Bin => "bin",
+            Self::Test => "test",
         }
     }
 }
@@ -33,7 +35,7 @@ pub(crate) struct MemberSpec {
     pub(crate) dir_prefix: &'static str,
 }
 
-/// Authoritative 22 business workspace members from `docs/zh/design/workspace.md` Section 2.
+/// Authoritative 23 business workspace members from `docs/zh/design/workspace.md` Section 2.
 pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     // Layer 0
     MemberSpec {
@@ -71,6 +73,12 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
         name: "brew-ledger",
         layer: 1,
         kind: CrateKind::Lib,
+        dir_prefix: "crates/",
+    },
+    MemberSpec {
+        name: "brew-ledger-slate",
+        layer: 1,
+        kind: CrateKind::Test,
         dir_prefix: "crates/",
     },
     MemberSpec {
@@ -174,10 +182,10 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     },
 ];
 
-/// Tooling packages that live in the Cargo workspace but are excluded from the 22 business members.
+/// Tooling packages that live in the Cargo workspace but are excluded from the 23 business members.
 const TOOLING_MEMBERS: &[&str] = &["xtask"];
 
-/// External embedded/metadata DB crates strictly forbidden across all 22 business crates.
+/// External embedded/metadata DB crates strictly forbidden across all 23 business crates.
 const BANNED_EXTERNAL_DB_CRATES: &[&str] = &[
     "rusqlite",
     "libsqlite3-sys",
@@ -361,7 +369,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         .map(|p| (p.id.as_str(), p))
         .collect();
 
-    // 1. Validate exact 22 business workspace members, target kinds, and physical directories.
+    // 1. Validate exact 23 business workspace members, target kinds, and physical directories.
     let mut member_id_by_name: BTreeMap<&str, &str> = BTreeMap::new();
     let mut member_pkg_by_name: BTreeMap<&str, &Package> = BTreeMap::new();
 
@@ -383,7 +391,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
                 violations.push(Violation {
                     rule: "workspace-members",
                     message: format!(
-                        "unexpected workspace member `{}` (not in the 22 finalized BrewDB members)",
+                        "unexpected workspace member `{}` (not in the 23 finalized BrewDB members)",
                         pkg.name
                     ),
                 });
@@ -496,7 +504,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         }
     }
 
-    // Precompute transitive normal dependency crate names for each of the 22 business members.
+    // Precompute transitive normal dependency crate names for each of the 23 business members.
     let mut reachable_by_member: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
     for (name, id) in &member_id_by_name {
         let reach = collect_transitive_names(id, &normal_graph, &pkg_by_id);
@@ -542,7 +550,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
                     message: format!("brew-ledger may only depend on brew-common, found `{dep}`"),
                 });
             }
-            if is_banned_external_db(dep) {
+            if dep == "slatedb" || is_banned_external_db(dep) {
                 violations.push(Violation {
                     rule: "guardrail-3-ledger-no-external-db",
                     message: format!(
@@ -657,7 +665,28 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         &mut violations,
     );
 
-    // 9. Guardrail #8: Zero external metadata DBs anywhere; heavy format crates isolated to `brew-formats`.
+    // Guardrail #8 also covers development and build declarations, including renamed crates.
+    for pkg in metadata
+        .packages
+        .iter()
+        .filter(|p| metadata.workspace_members.contains(&p.id))
+    {
+        for dep in &pkg.dependencies {
+            if dep.name == "slatedb"
+                && (pkg.name != "brew-ledger-slate" || dep.kind.as_deref() != Some("dev"))
+            {
+                violations.push(Violation {
+                    rule: "guardrail-8-slate-isolation",
+                    message: format!(
+                        "{} may not link SlateDB outside brew-ledger-slate dev-dependencies",
+                        pkg.name
+                    ),
+                });
+            }
+        }
+    }
+
+    // External metadata DBs and heavy format crates in production dependency trees.
     for (member_name, pkg) in &member_pkg_by_name {
         // Direct normal dependencies check for heavy format crates.
         for dep in &pkg.dependencies {
@@ -678,7 +707,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         // Transitive normal dependency checks.
         if let Some(reach) = reachable_by_member.get(member_name) {
             for dep in reach {
-                if is_banned_external_db(dep) {
+                if dep == "slatedb" || is_banned_external_db(dep) {
                     violations.push(Violation {
                         rule: "guardrail-8-no-external-db",
                         message: format!(
@@ -1000,6 +1029,7 @@ mod tests {
                 &["brew-common", "brew-vector", "brew-runtime"],
             ),
             ("brew-ledger", &["brew-common"]),
+            ("brew-ledger-slate", &[]),
             ("brew-txn", &["brew-common", "brew-runtime"]),
             (
                 "brew-vortex",
@@ -1285,6 +1315,43 @@ mod tests {
                 .iter()
                 .any(|v| v.rule == "guardrail-2-vector-runtime-decoupling")
         );
+    }
+
+    #[test]
+    fn confines_slate_to_backend_tests() {
+        for (member, kind, allowed) in [
+            ("brew-ledger-slate", Some("dev"), true),
+            ("brew-ledger-slate", None, false),
+            ("brew-common", Some("dev"), false),
+            ("brew-cellar", Some("build"), false),
+            ("brew-engine", None, false),
+        ] {
+            let mut meta = make_valid_metadata();
+            add_external_dep(&mut meta, member, "slatedb");
+            let pkg = meta.packages.iter_mut().find(|p| p.name == member).unwrap();
+            let dep = pkg.dependencies.last_mut().unwrap();
+            dep.kind = kind.map(str::to_owned);
+            dep.rename = Some("kv".into());
+            let node = meta
+                .resolve
+                .as_mut()
+                .unwrap()
+                .nodes
+                .iter_mut()
+                .find(|n| n.id == pkg.id)
+                .unwrap();
+            node.deps.last_mut().unwrap().dep_kinds[0].kind = kind.map(str::to_owned);
+            let violations = validate_metadata(&meta);
+            if allowed {
+                assert!(violations.is_empty(), "{violations:?}");
+            } else {
+                assert!(
+                    violations
+                        .iter()
+                        .any(|v| v.rule == "guardrail-8-slate-isolation")
+                );
+            }
+        }
     }
 
     #[test]

@@ -158,7 +158,7 @@ flowchart LR
 
 ## 4. Module Interface Freeze Stages and Contract-First Rules
 
-To prevent both "widespread rework from temporary placeholder types when foundational data planes lag" and "rigid signatures from locking high-level APIs before real downstream constraints surface", all 22 workspace members follow a **three-tier staged interface freeze policy**.
+To prevent both "widespread rework from temporary placeholder types when foundational data planes lag" and "rigid signatures from locking high-level APIs before real downstream constraints surface", all 23 workspace members follow a **three-tier staged interface freeze policy**.
 
 ### 4.1 Three-Tier Interface Freeze Policy
 
@@ -172,7 +172,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
    - **Step 1 (Contract PR):** The first small PR introduces only the subsystem's public Rust traits, core struct/enum signatures, `prost` Protobuf schemas, wire frame definitions, and error-code mappings with minimal compile stubs and doc comments; once reviewed and merged, downstream parallel tracks immediately build against the stable signatures;
    - **Step 2 (Implementation & Gate PRs):** Subsequent PRs populate internal algorithms, fault injection, and automated acceptance gates atop the frozen signatures; any necessary breaking change to a frozen cross-crate signature must land via an explicit PR updating all affected callers and the corresponding L2 design doc in sync.
 
-### 4.2 Core Rust Interface Freeze Matrix Across All 22 Workspace Members
+### 4.2 Core Rust Interface Freeze Matrix Across All 23 Workspace Members
 
 | # | Member | Layer / Kind | Freeze Mechanism | Entry Freeze Slice | Frozen Public Interfaces (Traits / Types / Schemas / Protocols) |
 | --- | --- | --- | --- | --- | --- |
@@ -182,6 +182,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Backend open. |
+| 23 | `brew-ledger-slate` | Layer 1 · `test` | M1.2c | `M1.2c-1` | Embedded backend checks without a production API. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
 | 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
@@ -201,7 +202,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ## 5. Implementation plan (29 main slices, 5 standalone slices and 1 optional evolution slice)
 
-> With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 product crates plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
+> The workspace has 20 libraries, two binaries and one test-only backend package, 23 business members plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
 
 ---
 
@@ -278,7 +279,9 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 - **M1.2a** makes Ledger operations asynchronous and usable through `Arc<dyn Ledger>`. Verify `Send`, cancellation before polling and lost replies after publication with `cargo test -p brew-ledger`.
 - **M1.2b** Use conditional `Put` with revision checks and pin current snapshots from page one. Verify read-your-writes, conditions, skew, phantoms, rollback and retries.
-- **M1.2c** Evaluate embedded SlateDB for single-node local and object storage. Use Rust 1.88 as the current baseline. Evaluate and verify any MSRV increase required by the chosen version, dependency isolation, synchronous durability and writer fencing before adoption. Keep backend types outside the contract. M1.2b adds no persistence dependency.
+- **M1.2c-1** Raise the MSRV to Rust 1.91 and unify on `object_store` 0.14.2. Use SlateDB 0.19.0 with default features disabled only in `brew-ledger-slate` integration tests. Verify local transactions, durable acknowledgement and reopening.
+- **M1.2c-2** Implement `SlateLedger` and a private `SlateObjectStore` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
+- **M1.2c-3** Complete filesystem capabilities required by actual calls and verify conditional writes, recovery, writer fencing and performance on local directories and object storage.
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
@@ -655,6 +658,8 @@ cargo xtask check-deps                                        # Validates 5-laye
 cargo deny check bans                                         # Blocks external metadata DBs & heavy format leaks
 cargo tree -p brew-cellar --edges normal                      # Asserts zero SQL / brew-catalog / brew-formats / parquet / csv
 cargo tree -p brew-ledger --edges normal                   # Asserts zero brew-cellar / SQL / external metadata DB
+cargo +1.91.0 check --locked --workspace --all-targets --features brew-filesystem/s3
+cargo test --locked -p brew-ledger-slate --test slate_contract
 cargo tree -p brewtap --edges normal,features                 # Asserts brew-tap/client enabled & zero brew-engine / brew-server / brew-runtime
 cargo tree -p brew-server --edges normal,features             # Asserts brew-tap/client is NEVER enabled
 cargo tree -p brew-vector --edges normal                      # Asserts zero brew-runtime / arrow / parquet / networking crates

@@ -62,6 +62,18 @@ Validate all conditions atomically at commit. Any change since begin to a read o
 
 Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 will select the local persistence backend and define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
 
+#### M1.2c-1 · SlateDB integration checks
+
+At this stage `brew-ledger-slate` provides a [local integration test](../../../crates/brew-ledger-slate/tests/slate_contract.rs) only. Run `cargo test -p brew-ledger-slate --test slate_contract`. It uses Rust 1.91, SlateDB 0.19.0 and object_store 0.14.2's `LocalFileSystem` with `with_fsync(true)`, periodic flushing disabled and GC off. Engine integration with a persistent Ledger remains pending.
+
+- A single `SerializableSnapshot` transaction writes a sample record and decision. Default reads see them after commit, while `DurabilityLevel::Remote` hides both before the explicit flush. The writer calls `flush`, waits for `await_durable()`, verifies a shared commit sequence and exits without closing the database. Another process reopens it and checks both payloads and the original sequence. This exercises process exit. Power loss and mapping SlateDB sequences to Ledger revisions require separate validation.
+- After a missing point read, an empty prefix scan or a scan stopped at its first record, a concurrent insertion in the corresponding range must cause a conflict. A transaction reading an unrelated prefix can still commit. The adapter must address durable conflict decisions, retries with the same AttemptId and limiting public reads to durable data.
+- Local storage lacks conditional overwrite (If-Match). Before enabling SlateDB GC, evaluate the risk that a stale writer resumes and recreates deleted metadata with `boundary_files_enabled` off. All collectors must agree on a `min_age` longer than the maximum lifetime of a stale writer. Verify writer fencing, separate create and open operations, rejection of missing or damaged stores, and equivalent behavior on S3.
+
+**Storage adapter boundary.** BrewDB uses `brew_filesystem::FileSystem` for both local directories and object storage. The host resolves the mount in its storage scope and passes an `Arc<dyn FileSystem>` to the persistent Ledger backend. Only the private `SlateObjectStore` in `brew-ledger-slate` implements Arrow’s `ObjectStore` for SlateDB and forwards requests to that mount. The generic Ledger and filesystem APIs expose no Arrow types. The S3 backend currently uses the `object_store` SDK internally and can replace its SDK and HTTP client independently.
+
+The adapter must confine keys to the Ledger prefix and preserve version conditions, error categories and durability guarantees. Never emulate CAS with a read followed by an unconditional write. Return unsupported for operations that cannot meet their guarantees and verify capabilities before enabling features that depend on them. The direct local tests cover native SlateDB semantics only. Adapter coverage is pending.
+
 ### 1.4 Standalone protocol scope
 
 Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Ledger.

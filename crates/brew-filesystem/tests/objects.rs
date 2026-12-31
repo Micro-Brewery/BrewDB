@@ -88,11 +88,13 @@ fn s3_objects() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(
-            std::env::var("BREW_TEST_BUCKET").expect("set BREW_TEST_BUCKET to a disposable bucket"),
-        );
-        let fs = brew_filesystem::S3FileSystem::new(builder).await.unwrap();
+        let bucket =
+            std::env::var("BREW_TEST_BUCKET").expect("set BREW_TEST_BUCKET to a disposable bucket");
+        let fs = brew_filesystem::S3FileSystem::from_env(&bucket)
+            .await
+            .unwrap();
         let before = fs.http_attempts();
+        assert!(before > 0);
         exercise(&fs).await;
         assert!(fs.http_attempts() > before);
     });

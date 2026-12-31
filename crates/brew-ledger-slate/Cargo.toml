@@ -1,0 +1,21 @@
+[package]
+name = "brew-ledger-slate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "SlateDB backend integration checks for BrewDB Ledger"
+publish = false
+
+[lints]
+workspace = true
+
+[[test]]
+name = "slate_contract"
+path = "tests/slate_contract.rs"
+
+[dev-dependencies]
+object_store = { workspace = true, features = ["fs"] }
+slatedb.workspace = true
+tokio.workspace = true

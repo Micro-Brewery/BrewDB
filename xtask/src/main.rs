@@ -20,7 +20,7 @@ fn main() -> ExitCode {
         },
         Some("--help" | "-h" | "help") | None => {
             println!(
-                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 22-member 5-layer DAG, 8 dependency guardrails, and feature isolation"
+                "BrewDB xtask\n\nUsage:\n  cargo xtask check-deps    Validate 23-member 5-layer DAG, 8 dependency guardrails, and feature isolation"
             );
             ExitCode::SUCCESS
         }

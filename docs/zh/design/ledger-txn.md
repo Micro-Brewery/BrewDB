@@ -62,6 +62,18 @@
 
 持久化后端仍须在应答前持久化决议及对应变更。M1.2 负责本地持久化后端选型，需明确格式校验、写者独占、持久初始化、恢复开销上界以及损坏和缺失数据的处理。M1.3 在选定后端落实原子提交与决议查询。
 
+#### M1.2c-1 · SlateDB 接入验证
+
+`brew-ledger-slate` 在此阶段仅提供[本地集成测试](../../../crates/brew-ledger-slate/tests/slate_contract.rs)，执行 `cargo test -p brew-ledger-slate --test slate_contract`。测试使用 Rust 1.91、SlateDB 0.19.0 和 object_store 0.14.2 的 `LocalFileSystem`，开启 `with_fsync(true)`，禁用定时刷新和 GC。Engine 尚未接入持久化 Ledger。
+
+- 同一个 `SerializableSnapshot` 事务写入示例记录和决议。提交后默认读取已可见，`DurabilityLevel::Remote` 在显式刷新前仍不可见。写者调用 `flush` 并等待 `await_durable()`，确认两条记录具有同一提交序号后直接退出，跳过关闭流程。另一进程重开后核对载荷和原序号。该测试覆盖进程退出，断电恢复及 SlateDB 序号到 Ledger Revision 的映射仍待验证。
+- 读取缺失键、扫描空前缀范围或只读取前缀第一页的第一条记录后，另一事务在对应范围内插入记录。原事务必须检测到冲突，读取不相交前缀的事务仍可提交。后续适配器需要单独处理冲突决议的持久化、同一 AttemptId 重试和仅发布已持久化数据的读视图。
+- 本地存储不支持条件覆盖（If-Match）。正式启用 SlateDB GC 前，须评估关闭 `boundary_files_enabled` 后旧写者恢复并重建已删除元数据的风险，所有回收器需采用一致的 `min_age`，超过旧写者可能存活的最长期限。还须验证写者隔离、区分创建与打开、缺失和损坏拒绝打开，以及 S3 上的等价行为。
+
+**存储适配边界。** BrewDB 对本地目录和对象存储统一使用 `brew_filesystem::FileSystem`。宿主按存储作用域解析挂载，将 `Arc<dyn FileSystem>` 交给持久化 Ledger 后端。仅 `brew-ledger-slate` 内部的 `SlateObjectStore` 为 SlateDB 实现 Arrow `ObjectStore`，将请求转发给该挂载。通用 Ledger 接口和文件系统公共 API 均不暴露 Arrow 类型。当前 S3 后端在内部使用 `object_store` SDK，后续可独立替换 SDK 和 HTTP 客户端。
+
+适配器必须限定 Ledger 的键前缀，保留版本条件、错误分类与持久化保证。禁止用先读后写模拟 CAS。对无法保证的操作显式返回不支持，启用依赖这些操作的功能前先验证后端能力。当前直接使用 SlateDB 本地后端的测试只验证原生语义，尚未覆盖适配路径。
+
 ### 1.4 独立模式的协议范围
 
 第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。
