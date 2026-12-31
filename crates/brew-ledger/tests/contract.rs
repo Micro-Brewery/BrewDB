@@ -1,9 +1,9 @@
 //! Test-only reference for transaction semantics within one process lifetime.
 //! Durability and recovery require a concrete backend.
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
-use brew_metastore::{
-    Decision, Key, Metastore, Namespace, Record, RecordId, Revision, ScanOptions, ScanResult,
-    Version, WriteBatch, WriteOp,
+use brew_ledger::{
+    Decision, Key, Ledger, Namespace, Record, RecordId, Revision, ScanOptions, ScanResult, Version,
+    WriteBatch, WriteOp,
 };
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Default)]
-struct MemoryMetastore(Mutex<State>);
+struct MemoryLedger(Mutex<State>);
 
 #[derive(Default)]
 struct State {
@@ -82,7 +82,7 @@ impl State {
     }
 }
 
-impl Metastore for MemoryMetastore {
+impl Ledger for MemoryLedger {
     fn revision(&self) -> BrewResult<Option<Revision>> {
         Ok(self.0.lock().unwrap().revision())
     }
@@ -212,7 +212,7 @@ fn record(id: u128, revision: u64, byte: u8) -> Option<Record> {
 
 #[test]
 fn batches_publish_both_values_or_neither() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     assert_eq!(db.decision(seed().attempt()).unwrap(), None);
     let first = db.write(&seed()).unwrap();
     assert_eq!(first, Decision::Committed(version(1, 1).revision));
@@ -249,7 +249,7 @@ fn batches_publish_both_values_or_neither() {
 
 #[test]
 fn recreation_preserves_history_and_retires_identity() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     db.write(&seed()).unwrap();
     db.write(&update()).unwrap();
     assert_eq!(
@@ -280,7 +280,7 @@ fn recreation_preserves_history_and_retires_identity() {
 
 #[test]
 fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     let ops = vec![
         (catalog(), WriteOp::Check(Some(version(1, 1)))),
         (key(Namespace::System, b"mount/db"), create(3)),
@@ -306,7 +306,7 @@ fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
 
 #[test]
 fn one_winner_per_version() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     db.write(&seed()).unwrap();
     let barrier = std::sync::Barrier::new(2);
     let run = |id| {
@@ -344,7 +344,7 @@ fn scan(namespace: Namespace) -> ScanOptions {
 
 #[test]
 fn empty_store_and_invalid_inputs() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     let all = scan(Namespace::System);
     let future = Some(version(1, 1).revision);
     assert_eq!(db.revision().unwrap(), None);
@@ -402,7 +402,7 @@ fn empty_store_and_invalid_inputs() {
 
 #[test]
 fn identical_bytes_are_isolated_by_namespace() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     let scopes = [
         Namespace::System,
         Namespace::Database(DatabaseId::from_u128(1)),
@@ -426,7 +426,7 @@ fn identical_bytes_are_isolated_by_namespace() {
 
 #[test]
 fn prefix_pages_keep_the_first_revision_across_writes() {
-    let db = MemoryMetastore::default();
+    let db = MemoryLedger::default();
     let system = Namespace::System;
     let a = key(system, &[255]);
     let b = key(system, &[255, 0]);

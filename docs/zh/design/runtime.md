@@ -99,7 +99,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 
 | 优先级 | 枚举值 | 典型工作负载 | 调度与抢占策略 |
 | --- | --- | --- | --- |
-| 高 | `TaskPriority::Interactive` | 主键点查、短耗时交互式查询、显式事务提交收尾、MetaStore 关键元数据读 | 最高出队权；入队即置位前台压力信号并唤醒空闲核，压制后台任务借用 |
+| 高 | `TaskPriority::Interactive` | 主键点查、短耗时交互式查询、显式事务提交收尾、Ledger 关键元数据读 | 最高出队权；入队即置位前台压力信号并唤醒空闲核，压制后台任务借用 |
 | 中 | `TaskPriority::Analytical` | 大规模列式扫描、多表 Hash Join、高基数分组聚合、全局 Sort/Window 与长报表 | 优先于 `Background`，在 `Interactive` 队列空时全速利用计算核；受活跃并行度上限约束 |
 | 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与增量 Checkpoint Pack、System Log Writer | 默认并发受 `runtime.worker.background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
 
@@ -420,7 +420,7 @@ pub struct TaskControlBlock {
 
 ```text
 Engine
-├── BufferManager, MetaStore, IoBuffer, Background
+├── BufferManager, Ledger, IoBuffer, Background
 └── Queries
     └── Query(QueryId)
         └── Operator（可选）
@@ -457,7 +457,7 @@ use std::time::Duration;
 use brew_common::{BrewError, QueryId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MemoryPool { Queries, BufferManager, MetaStore, IoBuffer, Background }
+pub enum MemoryPool { Queries, BufferManager, Ledger, IoBuffer, Background }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryScope {
@@ -470,7 +470,7 @@ pub enum MemoryScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocationPriority {
     Normal,         // 受 92% HardLimit 约束
-    CriticalCommit, // 专供事务提交、Flush、MetaStore 同步与恢复，可动用 8% ReservedHeadroom
+    CriticalCommit, // 专供事务提交、Flush、Ledger 同步与恢复，可动用 8% ReservedHeadroom
 }
 
 pub struct ReclaimRequest {
@@ -652,8 +652,8 @@ M0.4a 已将本地文件实现及物理文件标识迁入 `brew-filesystem`，Ru
 
 1. **打开与缓存。** Runtime 将用途映射为缓存策略及单次打开所需的访问选项。文件系统只处理后者，在产生副作用前检查能力。句柄绑定后端及物理版本，路径被替换后，旧句柄应继续读原版本或报版本失效，不能静默读入新版本。Runtime 用该身份构造缓存键。
 2. **配置与依赖。** `FileSystemConfig` 管理文件系统默认值，`FileOpenOptions` 表达单次请求，`IoManagerConfig` 管理调度。移除文件系统对 `IoManagerConfig` 的引用，由装配方拆分配置并核对已有键和默认值。文件系统直接依赖 `brew-common`，Runtime 核心构建不引入 S3 客户端。
-3. **后端差异。** Local、Memory 和 S3 共享范围读、元数据、列举、删除与条件写契约。只有本地句柄向 `io_uring` / POSIX 后端提供受生命周期保护的文件描述符。远端请求同样受 I/O 准入约束。禁止把 Copy + Delete 当作原子 rename，禁止将条件写降级为无条件覆盖。M0.4 验收见 [C1–C9](metastore-txn.md)。
-4. **边界。** 本地后端封装暂存、文件同步、硬链接或替换、目录同步与版本防复用。Cellar 独立实现负责 Head CAS 的业务重试和不确定写判定。托管实现通过 Metastore 提交。对象存储模式下本地缓存和 Spill 不参与持久提交。
+3. **后端差异。** Local、Memory 和 S3 共享范围读、元数据、列举、删除与条件写契约。只有本地句柄向 `io_uring` / POSIX 后端提供受生命周期保护的文件描述符。远端请求同样受 I/O 准入约束。禁止把 Copy + Delete 当作原子 rename，禁止将条件写降级为无条件覆盖。M0.4 验收见 [C1–C9](ledger-txn.md)。
+4. **边界。** 本地后端封装暂存、文件同步、硬链接或替换、目录同步与版本防复用。Cellar 独立实现负责 Head CAS 的业务重试和不确定写判定。托管实现通过 Ledger 提交。对象存储模式下本地缓存和 Spill 不参与持久提交。
 
 **统一文件系统。** `FileSystemRegistry` 在显式存储作用域内按 URI 最长完整挂载前缀解析。作用域包含端点及凭据身份，拒绝重复挂载，禁止跨作用域回退。`LocalFileSystem` 提供本地路径句柄，也可用 `at` 创建限定根目录的条件写挂载。后者拒绝直接打开描述符，避免绕过发布协议。`MemoryFileSystem`、`S3FileSystem` 共用异步键操作接口，调用前检查 `FsCapabilities`。描述符写入和同步保留在本地句柄路径，仅支持原生同文件系统的原子重命名。
 
@@ -667,7 +667,7 @@ M0.4a 已将本地文件实现及物理文件标识迁入 `brew-filesystem`，Ru
 | --- | --- | --- | --- |
 | Cellar 可重读块读（`.vortex` 数据块、主键 LSM-SST 块、Deletion Vector/Blob 块） | `BufferManager` → 命中直接 Pin 返回；未命中 → `IoManager` → `brew-filesystem` | **是** | 共享缓存预算 + `IoManager` 双资源准入 + 按 QueryId Pin 上限 |
 | Cellar 终态数据文件写出与 `fsync`/`fdatasync` | 直达 `IoManager` → `brew-filesystem` | **否（绕过）** | 计入 `IoBuffer` / 写缓冲预算 + 提交保留 I/O 槽位 |
-| 独立 Cellar 元数据写与同步 | `IoManager` → `brew-filesystem` | **否（绕过）** | 计入 `MetaStore` 预算 + 提交保留 I/O 槽位 |
+| 独立 Cellar 元数据写与同步 | `IoManager` → `brew-filesystem` | **否（绕过）** | 计入 `Ledger` 预算 + 提交保留 I/O 槽位 |
 | 重算子 Spill 临时文件读写 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 查询 Tracker / `IoBuffer` 预算 + 取消清理 |
 | 外部裸文件扫描（外部裸 `.vortex`、Parquet、CSV）与 `COPY TO` 导出 | 直达 `IoManager` → `FileSystem` | **否（绕过）** | 计入 查询 Tracker / `IoBuffer` 预算 + 预读收缩与背压 |
 
@@ -735,7 +735,7 @@ pub trait IoBackend: Send + Sync {
    - 若压力持续，暂停向普通扫描发放新的 `IoPermit`，返回 `WaitToken(WaitCause::SlowIo)` 挂起上游 `PipelineTask` 形成端到端背压。
 3. **高优提交与恢复槽位隔离**：
    - 将总 I/O 并发槽位划分为通用池（默认 85%）与**提交/恢复保留池**（默认 `runtime.io.reserved_commit_ratio = 15%`，至少保留 2 个槽位）；
-   - 事务提交持久同步（`fsync`/`fdatasync`）、Cellar 必要 Flush、MetaStore 同步及内存压力下的必要 Spill 回收优先使用保留槽位，并配合 `MemoryManager` 的 8% `ReservedHeadroom`，确保即便在全表扫描或重算子 Spill 风暴期间，前台持续写入与提交仍维持稳定低尾延迟。
+   - 事务提交持久同步（`fsync`/`fdatasync`）、Cellar 必要 Flush、Ledger 同步及内存压力下的必要 Spill 回收优先使用保留槽位，并配合 `MemoryManager` 的 8% `ReservedHeadroom`，确保即便在全表扫描或重算子 Spill 风暴期间，前台持续写入与提交仍维持稳定低尾延迟。
 
 ## 7. 默认可配置参数与可观测指标清单
 
@@ -812,9 +812,9 @@ let snapshot = registry.collect()?;
 
 | 指标分组 | 核心指标项 | 维度标签 | 采集模式 |
 | --- | --- | --- | --- |
-| 逻辑与物理 I/O | `io_logical_requests_total`、`io_logical_bytes_total`、`io_backend_bytes_total`、派生**读放大比**（`backend_read_bytes / logical_read_bytes`） | `db_id`, `purpose` (`block_read`/`private_write`/`spill`/`metastore`/`external`) | 默认开启（汇总） |
+| 逻辑与物理 I/O | `io_logical_requests_total`、`io_logical_bytes_total`、`io_backend_bytes_total`、派生**读放大比**（`backend_read_bytes / logical_read_bytes`） | `db_id`, `purpose` (`block_read`/`private_write`/`spill`/`ledger`/`external`) | 默认开启（汇总） |
 | 缓存效率 | `buffer_hits_total`、`buffer_misses_total`、缓存命中率、`buffer_s3fifo_promotions_total`、`buffer_s3fifo_evictions_total`、`buffer_pinned_bytes` | `db_id`, `shard`（按需展开） | 默认开启（汇总） |
-| I/O 延迟与治理 | `io_queue_latency_us`、`io_exec_latency_us`、`metastore_sync_latency_us`、`io_readahead_shrink_total`、`io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | 默认开启（直方图/计数） |
+| I/O 延迟与治理 | `io_queue_latency_us`、`io_exec_latency_us`、`ledger_sync_latency_us`、`io_readahead_shrink_total`、`io_backpressure_wait_total` | `db_id`, `purpose`, `backend` | 默认开启（直方图/计数） |
 | 内存与 Spill 回收 | `memory_used_bytes`、`memory_reserved_bytes`、`memory_headroom_used_bytes`、`memory_spill_triggers_total`、`memory_spilled_bytes_total`、`memory_reclaimed_bytes_total` | `domain`, `query_id`（活跃快照） | 默认开启（汇总） |
 | 调度与取消/错误 | `worker_active_leases`、`worker_bg_yield_total`、`task_wait_duration_us`（按 `WaitCause` 分类）、`task_cancellations_total`（按 `CancelReason`）、`runtime_errors_total`（按 `ErrorKind`） | `priority`, `cause`/`kind` | 默认开启（汇总） |
 | 单次 I/O 追踪与剖析 | 单笔 I/O 请求级时间线（提交/入队/完成时间戳、对齐扩展前后偏移长度、后端类型）、算子级详细 Profile、Task ↔ OS 线程运行区间（供离线 `perf` 归因） | `query_id`, `pipeline_id`, `task_id`, `os_tid` | 后续接入逐请求追踪后再注册开关 |

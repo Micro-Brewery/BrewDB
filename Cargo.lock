@@ -67,7 +67,7 @@ version = "0.1.0"
 dependencies = [
  "brew-cellar",
  "brew-common",
- "brew-metastore",
+ "brew-ledger",
  "brew-txn",
 ]
 
@@ -99,7 +99,7 @@ dependencies = [
  "brew-expr",
  "brew-formats",
  "brew-functions",
- "brew-metastore",
+ "brew-ledger",
  "brew-parser",
  "brew-pipeline",
  "brew-planner",
@@ -170,7 +170,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "brew-metastore"
+name = "brew-ledger"
 version = "0.1.0"
 dependencies = [
  "brew-common",

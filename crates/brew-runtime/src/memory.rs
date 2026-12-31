@@ -31,7 +31,7 @@ pub enum MemoryPressure {
 pub enum MemoryPool {
     Queries,
     BufferManager,
-    MetaStore,
+    Ledger,
     IoBuffer,
     Background,
 }
@@ -50,7 +50,7 @@ pub enum MemoryScope {
 pub enum AllocationPriority {
     /// Subject to the `92%` hard watermark; strictly forbidden from encroaching on `ReservedHeadroom`.
     Normal,
-    /// System-reserved priority for transaction commit, flush, MetaStore sync, and crash recovery;
+    /// System-reserved priority for transaction commit, flush, Ledger sync, and crash recovery;
     /// permitted to allocate from the trailing `8%` `ReservedHeadroom`.
     CriticalCommit,
 }
@@ -1270,7 +1270,7 @@ impl MemoryManager {
             let pools = [
                 MemoryPool::Queries,
                 MemoryPool::BufferManager,
-                MemoryPool::MetaStore,
+                MemoryPool::Ledger,
                 MemoryPool::IoBuffer,
                 MemoryPool::Background,
             ]
@@ -1483,7 +1483,7 @@ impl MemoryManager {
         let pools = self.pools.iter().map(|p| match p.scope {
             MemoryScope::Pool(MemoryPool::Queries) => "queries",
             MemoryScope::Pool(MemoryPool::BufferManager) => "buffer_manager",
-            MemoryScope::Pool(MemoryPool::MetaStore) => "metastore",
+            MemoryScope::Pool(MemoryPool::Ledger) => "ledger",
             MemoryScope::Pool(MemoryPool::IoBuffer) => "io_buffer",
             MemoryScope::Pool(MemoryPool::Background) => "background",
             _ => unreachable!("built-in memory pool"),

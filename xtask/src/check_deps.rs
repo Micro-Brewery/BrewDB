@@ -68,7 +68,7 @@ pub(crate) const EXPECTED_MEMBERS: &[MemberSpec] = &[
     },
     // Layer 1
     MemberSpec {
-        name: "brew-metastore",
+        name: "brew-ledger",
         layer: 1,
         kind: CrateKind::Lib,
         dir_prefix: "crates/",
@@ -533,25 +533,25 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
             }
         }
     }
-    // 4. Guardrail #3: `brew-metastore` zero cellar/catalog/SQL/Layer 3-4/external DB deps.
-    if let Some(reach) = reachable_by_member.get("brew-metastore") {
+    // 4. Guardrail #3: `brew-ledger` zero cellar/catalog/SQL/Layer 3-4/external DB deps.
+    if let Some(reach) = reachable_by_member.get("brew-ledger") {
         for dep in reach {
             if let Some(spec) = spec_by_name.get(dep.as_str())
                 && spec.layer >= 2
             {
                 violations.push(Violation {
-                    rule: "guardrail-3-metastore-isolation",
+                    rule: "guardrail-3-ledger-isolation",
                     message: format!(
-                        "`brew-metastore` must not depend on Layer {} crate `{dep}`",
+                        "`brew-ledger` must not depend on Layer {} crate `{dep}`",
                         spec.layer
                     ),
                 });
             }
             if is_banned_external_db(dep) {
                 violations.push(Violation {
-                    rule: "guardrail-3-metastore-no-external-db",
+                    rule: "guardrail-3-ledger-no-external-db",
                     message: format!(
-                        "`brew-metastore` must not depend on external metadata database crate `{dep}`"
+                        "`brew-ledger` must not depend on external metadata database crate `{dep}`"
                     ),
                 });
             }
@@ -561,7 +561,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
     // 5. Guardrail #4: `brew-cellar` zero `brew-catalog`, Layer 3/4, or heavy format crates.
     if let Some(reach) = reachable_by_member.get("brew-cellar") {
         for dep in reach {
-            if dep == "brew-catalog" || dep == "brew-metastore" {
+            if dep == "brew-catalog" || dep == "brew-ledger" {
                 violations.push(Violation {
                     rule: "guardrail-4-cellar-isolation",
                     message: format!("`brew-cellar` must not depend on `{dep}`"),
@@ -626,7 +626,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         "brew-pgwire",
         "brew-runtime",
         "brew-pipeline",
-        "brew-metastore",
+        "brew-ledger",
         "brew-txn",
         "brew-vortex",
         "brew-cellar",
@@ -1004,7 +1004,7 @@ mod tests {
                 "brew-pipeline",
                 &["brew-common", "brew-vector", "brew-runtime"],
             ),
-            ("brew-metastore", &["brew-common", "brew-runtime"]),
+            ("brew-ledger", &["brew-common", "brew-runtime"]),
             ("brew-txn", &["brew-common", "brew-runtime"]),
             (
                 "brew-vortex",
@@ -1024,7 +1024,7 @@ mod tests {
             ),
             (
                 "brew-catalog",
-                &["brew-common", "brew-metastore", "brew-txn", "brew-cellar"],
+                &["brew-common", "brew-ledger", "brew-txn", "brew-cellar"],
             ),
             ("brew-expr", &["brew-common", "brew-vector"]),
             (
@@ -1077,7 +1077,7 @@ mod tests {
                     "brew-vector",
                     "brew-runtime",
                     "brew-pipeline",
-                    "brew-metastore",
+                    "brew-ledger",
                     "brew-txn",
                     "brew-vortex",
                     "brew-cellar",
@@ -1272,11 +1272,7 @@ mod tests {
                 "brew-runtime",
                 "guardrail-3-filesystem-isolation",
             ),
-            (
-                "brew-cellar",
-                "brew-metastore",
-                "guardrail-4-cellar-isolation",
-            ),
+            ("brew-cellar", "brew-ledger", "guardrail-4-cellar-isolation"),
         ] {
             let mut meta = make_valid_metadata();
             add_internal_dep(&mut meta, from, to);
@@ -1297,14 +1293,14 @@ mod tests {
     }
 
     #[test]
-    fn catches_metastore_external_db_and_cellar_dep() {
+    fn catches_ledger_external_db_and_cellar_dep() {
         let mut meta = make_valid_metadata();
-        add_external_dep(&mut meta, "brew-metastore", "rusqlite");
+        add_external_dep(&mut meta, "brew-ledger", "rusqlite");
         let violations = validate_metadata(&meta);
         assert!(
             violations
                 .iter()
-                .any(|v| v.rule == "guardrail-3-metastore-no-external-db")
+                .any(|v| v.rule == "guardrail-3-ledger-no-external-db")
         );
     }
 

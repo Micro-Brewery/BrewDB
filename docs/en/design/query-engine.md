@@ -2,9 +2,9 @@
 
 [中文](../../zh/design/query-engine.md) · English
 
-> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
+> **Target architecture.** Cellar defines one [Catalog contract](ledger-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-ledger`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
-This is the sixth subsystem detailed design document for the BrewDB standalone rewrite. It extends [Product Positioning and Design Goals (L0)](../arch/goal.md) and Sections 2, 3, 4, 5, 6, and 9 of [System Architecture (L1)](../arch/architecture.md), staying 100% aligned with [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), [Runtime & Pipeline](runtime.md), [Vector Engine & Functions](vector-engine.md), [MetaStore & Transactions](metastore-txn.md), and [Cellar Storage Engine](cellar.md). It specifies the implementation-ready engineering design for the four Layer 3 crates: `brew-parser`, `brew-planner`, `brew-exec`, and `brew-formats`.
+This is the sixth subsystem detailed design document for the BrewDB standalone rewrite. It extends [Product Positioning and Design Goals (L0)](../arch/goal.md) and Sections 2, 3, 4, 5, 6, and 9 of [System Architecture (L1)](../arch/architecture.md), staying 100% aligned with [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), [Runtime & Pipeline](runtime.md), [Vector Engine & Functions](vector-engine.md), [Ledger & Transactions](ledger-txn.md), and [Cellar Storage Engine](cellar.md). It specifies the implementation-ready engineering design for the four Layer 3 crates: `brew-parser`, `brew-planner`, `brew-exec`, and `brew-formats`.
 
 ## 1. Module Boundaries, Crate Collaboration, and End-to-End Execution Overview
 
@@ -75,7 +75,7 @@ brew-cellar                    brew-formats                      brew-runtime
 
 The Binder consumes the AST inside the current transaction's confirmed read view, resolving all symbols once to produce a strongly typed logical plan IR:
 
-1. **Three-level name resolution and `search_path`:** Delegates to `brew-catalog::NameResolver`, strictly following [metastore-txn.md](metastore-txn.md) Section 9 and L1 rules—unqualified names search `temp` → `search_path` → current DB default schema → `system` views; two-part names `x.t` raise `ErrorKind::Binding` ambiguity immediately whenever `x` matches both a database and a schema, requiring a three-part name; records a `ResolutionFingerprint` for prepared-statement shadowing and temp-table invalidation.
+1. **Three-level name resolution and `search_path`:** Delegates to `brew-catalog::NameResolver`, strictly following [ledger-txn.md](ledger-txn.md) Section 9 and L1 rules—unqualified names search `temp` → `search_path` → current DB default schema → `system` views; two-part names `x.t` raise `ErrorKind::Binding` ambiguity immediately whenever `x` matches both a database and a schema, requiring a three-part name; records a `ResolutionFingerprint` for prepared-statement shadowing and temp-table invalidation.
 2. **Strong binding via `RelationId` and `ColumnId`:**
    - Every occurrence of a table scan, derived table, CTE reference, or subquery receives a statement-unique `RelationId(u32)`;
    - Physical table columns bind directly to stable **`ColumnId(u32)`** values in Cellar's immutable versioned `TableDefinition` (`brew-expr::ColumnRef::Bound { relation, column }`), making renames/reorders transparent and eliminating self-join ambiguity (e.g., `employees e JOIN employees m`) by construction;
@@ -267,7 +267,7 @@ Every physical operator lowers through `brew-pipeline::PipelineBuilder` into lin
 
 ### 4.3 Deep Cellar Unified Snapshot Scan and Primary/Secondary Index Access
 
-`PhysicalTableScan` and `PhysicalPkLookupScan` integrate directly with `brew-cellar::TableStorage`, upholding every consistency and storage contract in [metastore-txn.md](metastore-txn.md) and [cellar.md](cellar.md):
+`PhysicalTableScan` and `PhysicalPkLookupScan` integrate directly with `brew-cellar::TableStorage`, upholding every consistency and storage contract in [ledger-txn.md](ledger-txn.md) and [cellar.md](cellar.md):
 
 1. **Confirmed Head view capture, `commit` pin, and read deadline `T`:**
    - Read paths capture a confirmed `(TableId, CommitNumber)` per table according to session consistency: writers serve local committed/buffered state; replicas confirm via conditional GET (`If-None-Match`, 304 zero-body when unchanged) within view lag `S` (default `1 s`); **strict linearizable reads and all write statements' read paths enforce `S = 0`**. Head confirmation obeys `G = 10 s` (`HEAD_CONFIRM_DEADLINE`), measured strictly from GET dispatch time, failing with `ErrorKind::Timeout` if exceeded.
@@ -439,7 +439,7 @@ All data mutations execute via `brew-exec` write operators on `brew-pipeline`, s
 
 ### 6.2 Read-Dependent-Write Read/Write Footprint Collection and Serializable Retry (I12)
 
-To uphold [metastore-txn.md](metastore-txn.md) Invariant **I12 (every committed table state is equivalent to executing all accepted writes serially in commit order, with at most 1 live row per primary key)**, read and write operators automatically record both footprints for Cellar Head CAS verification:
+To uphold [ledger-txn.md](ledger-txn.md) Invariant **I12 (every committed table state is equivalent to executing all accepted writes serially in commit order, with at most 1 live row per primary key)**, read and write operators automatically record both footprints for Cellar Head CAS verification:
 
 1. **Read Footprint collection:**
    - **PK probes and uniqueness checks (including absent keys):** `PhysicalPkLookupScan`, uniqueness checks, and `ON CONFLICT` record **every probed primary key—including keys that did not exist in the snapshot**—preventing concurrent inserts of absent keys from violating serializability.
@@ -462,7 +462,7 @@ Write operators route batches cleanly onto Cellar's two native persistence paths
 
 ### 6.4 Single-Table Transactions, Cross-Table 2PC, and Session State Machine
 
-Query execution strictly adheres to `brew-txn` and [metastore-txn.md](metastore-txn.md) Section 7:
+Query execution strictly adheres to `brew-txn` and [ledger-txn.md](ledger-txn.md) Section 7:
 
 - **Single-table transactions:** Collapse into one atomic Head Log record on the target table (1 Head CAS), providing Read-Your-Writes and commit-order serializability (I12).
 - **Cross-table transactions (2PC):** Mutations spanning multiple tables within one persistent attached database execute the 5-step `transactions/<id>/{intent,decision}` 2PC protocol (`intent` → per-table `Prepare` reserving Footprints and Cutoff Cap → `create-if-absent` `decision` → per-table `Resolve` copying decision into each table's Head Log → delete `intent` before deleting `decision`), guaranteeing **write-side all-or-nothing atomicity (Invariant I6)**.

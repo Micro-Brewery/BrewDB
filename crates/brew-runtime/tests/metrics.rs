@@ -28,6 +28,27 @@ fn value<'a>(
 }
 
 #[test]
+fn ledger_domain_tracks_live_allocations() {
+    let mut registry = MetricsRegistry::new();
+    let mm = MemoryManager::new(Default::default(), usize::MAX).unwrap();
+    mm.register_metrics(&mut registry).unwrap();
+    let allocator = Allocator::new(mm.pool_tracker(MemoryPool::Ledger));
+    let labels = &[("domain", "ledger")];
+    let allocation = allocator
+        .allocate(Layout::from_size_align(4096, 64).unwrap())
+        .unwrap();
+    assert_eq!(
+        value(&registry.collect().unwrap(), "memory.used_bytes", labels),
+        &MetricValue::Gauge(4096)
+    );
+    drop(allocation);
+    assert_eq!(
+        value(&registry.collect().unwrap(), "memory.used_bytes", labels),
+        &MetricValue::Gauge(0)
+    );
+}
+
+#[test]
 fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
     let mut registry = MetricsRegistry::new();
     let mm = MemoryManager::new(Default::default(), usize::MAX).unwrap();

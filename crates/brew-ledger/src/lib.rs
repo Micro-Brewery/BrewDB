@@ -1,6 +1,6 @@
 //! Engine-wide metadata authority. System bindings and opaque managed records
 //! can change in one transaction. Storage formats and table actions belong to
-//! their owners. See docs/en/design/metastore-txn.md §1.3.
+//! their owners. See docs/en/design/ledger-txn.md §1.3.
 
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
 use std::{collections::BTreeSet, num::NonZeroU64};
@@ -44,7 +44,7 @@ impl Key {
     }
 }
 
-/// Metastore publication order, unrelated to table commit and row sequences.
+/// Ledger publication order, unrelated to table commit and row sequences.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Revision(pub NonZeroU64);
 
@@ -176,7 +176,7 @@ pub enum Decision {
 /// Implementations serialize validation and publication, and acknowledge only
 /// after the decision and all mutations are durable. Reuse with a different
 /// batch is invalid. An I/O error can leave the outcome unknown.
-pub trait Metastore: Send + Sync {
+pub trait Ledger: Send + Sync {
     /// Latest committed revision across namespaces. None until the first success.
     fn revision(&self) -> BrewResult<Option<Revision>>;
     /// Validate the key and reject future revisions.

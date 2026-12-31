@@ -41,7 +41,7 @@ libc = "0.2"
 io-uring = "0.7"
 
 # Layer 1
-brew-metastore = { path = "crates/brew-metastore", version = "0.1.0" }
+brew-ledger = { path = "crates/brew-ledger", version = "0.1.0" }
 brew-txn = { path = "crates/brew-txn", version = "0.1.0" }
 brew-vortex = { path = "crates/brew-vortex", version = "0.1.0" }
 

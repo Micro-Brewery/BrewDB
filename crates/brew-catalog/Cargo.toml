@@ -13,5 +13,5 @@ workspace = true
 [dependencies]
 brew-cellar.workspace = true
 brew-common.workspace = true
-brew-metastore.workspace = true
+brew-ledger.workspace = true
 brew-txn.workspace = true
