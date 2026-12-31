@@ -81,50 +81,22 @@ fn local_objects() {
 
 #[cfg(feature = "s3")]
 #[test]
-fn injected_store() {
-    use std::sync::Arc;
-
-    futures_executor::block_on(async {
-        let store: Arc<dyn object_store::ObjectStore> =
-            Arc::new(object_store::memory::InMemory::new());
-        let fs = brew_filesystem::S3FileSystem::from_store(store.clone())
-            .await
-            .unwrap();
-        assert!(Arc::ptr_eq(&store, &fs.store()));
-        assert_eq!(fs.http_attempts(), None);
-        exercise(&fs).await;
-    });
-}
-
-#[cfg(feature = "s3")]
-#[test]
 fn s3_objects() {
-    use brew_filesystem::S3FileSystem;
-    use std::sync::Arc;
-
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
     rt.block_on(async {
-        let builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(
-            std::env::var("BREW_TEST_BUCKET").expect("set BREW_TEST_BUCKET to a disposable bucket"),
-        );
-        let disabled = builder
-            .clone()
-            .with_conditional_put(object_store::aws::S3ConditionalPut::Disabled)
-            .build()
+        let bucket =
+            std::env::var("BREW_TEST_BUCKET").expect("set BREW_TEST_BUCKET to a disposable bucket");
+        let fs = brew_filesystem::S3FileSystem::from_env(&bucket)
+            .await
             .unwrap();
-        assert!(S3FileSystem::from_store(Arc::new(disabled)).await.is_err());
-
-        let fs = S3FileSystem::new(builder).await.unwrap();
-        let before = fs.http_attempts().unwrap();
+        let before = fs.http_attempts();
         assert!(before > 0);
-        let shared = S3FileSystem::from_store(fs.store()).await.unwrap();
-        assert_eq!(shared.http_attempts(), None);
-        exercise(&shared).await;
-        assert!(fs.http_attempts().unwrap() > before);
+        exercise(&fs).await;
+        assert!(fs.http_attempts() > before);
     });
 }
 
