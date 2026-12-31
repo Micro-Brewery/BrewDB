@@ -45,7 +45,7 @@ With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 produ
 
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
-| 5 | `brew-ledger` | `lib` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | `brew-common`, `brew-runtime` |
+| 5 | `brew-ledger` | `lib` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | `brew-common` |
 | 6 | `brew-txn` | `lib` | Generic per-database transaction protocol traits (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`), canonical read freshness policy `ViewLag` (`DEFAULT_VIEW_LAG`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | In-house Vortex codec and Reader/Writer: 13 `main`-parity integer/string encodings (official standard encodings + `brew.*` extension encoding IDs), sampled `Chooser` and `tally`, column pruning and late materialization, predicate and Runtime Filter pushdown, physical file stats (`VortexFileStats`) and mergeable HLL/KMV sketch generation, bridging `brew-runtime::CachedBlockPin` into `brew-vector::Buffer::Pinned` and mapping physical encodings to core compressed forms with zero heavy third-party dependencies | `brew-common`, `brew-vector`, `brew-runtime` |
 
@@ -101,7 +101,7 @@ Layer 2
       │                 └────────► brew-filesystem, brew-runtime, brew-vector
       ▼
 Layer 1
-  brew-ledger ─────► brew-runtime
+  brew-ledger ─────► brew-common
   brew-txn ────────► brew-runtime
   brew-vortex ─────► brew-runtime, brew-vector
 
@@ -238,7 +238,7 @@ The following 8 hard architectural prohibitions must be enforced in CI from repo
 | --- | --- | --- | --- | --- |
 | 1 | Strict DAG and no upward dependencies | Higher layers depend on lower layers and upstream crates in the same layer | Any dependency cycle; any lower-layer crate depending on a higher-layer crate | Breaks layered evolution and incremental builds; CI graph check fails immediately |
 | 2 | Zero mutual dependency between `brew-vector` and `brew-runtime` | `brew-vector` → `brew-common`, `brew-runtime` → `brew-common` + `brew-filesystem` | `brew-vector -> brew-runtime` or `brew-runtime -> brew-vector` (including transitive) | Forces protocol and client crates to pull in standalone Runtime; CI graph check fails |
-| 3 | Metadata and filesystem isolation | Ledger → Common and Runtime. Filesystem → Common | Ledger importing Cellar, SQL or an external metadata DB, filesystem importing Runtime | Reject cycles and upward edges |
+| 3 | Metadata and filesystem isolation | Ledger → Common only. Filesystem → Common | Ledger importing anything beyond Common, filesystem importing Runtime | Reject cycles and upward edges |
 | 4 | `brew-cellar` stays independent of SQL and heavy format ecosystems | Allowed Layer 0, `brew-txn`, and `brew-vortex` | Direct or transitive dependency on `brew-ledger`, `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates | Forces standalone Cellar tools/tests to pull in SQL server dependencies; CI rejects |
 | 5 | Isolate heavy formats and networking | Only assembly explicitly enables the optional S3 backend in `brew-filesystem` | Layer 0 or Vortex importing Arrow, Parquet, CSV or networking in the base build | Check both the dependency tree without remote features and an explicit S3 build for default feature leaks |
 | 6 | `brew-tap` and `brewtap` isolated from server and engine | Depend only on `brew-common`, `brew-vector` (and `brewtap` on `brew-tap`) | `brew-tap` or `brewtap` depending on `brew-engine`, `brew-server`, `brew-pgwire`, or `brew-runtime` | Bloats client binaries and leaks server internals; CI graph check fails |

@@ -533,18 +533,13 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
             }
         }
     }
-    // 4. Guardrail #3: `brew-ledger` zero cellar/catalog/SQL/Layer 3-4/external DB deps.
+    // 4. Guardrail #3: keep the asynchronous Ledger contract executor-independent.
     if let Some(reach) = reachable_by_member.get("brew-ledger") {
         for dep in reach {
-            if let Some(spec) = spec_by_name.get(dep.as_str())
-                && spec.layer >= 2
-            {
+            if dep != "brew-common" {
                 violations.push(Violation {
                     rule: "guardrail-3-ledger-isolation",
-                    message: format!(
-                        "`brew-ledger` must not depend on Layer {} crate `{dep}`",
-                        spec.layer
-                    ),
+                    message: format!("brew-ledger may only depend on brew-common, found `{dep}`"),
                 });
             }
             if is_banned_external_db(dep) {
@@ -1004,7 +999,7 @@ mod tests {
                 "brew-pipeline",
                 &["brew-common", "brew-vector", "brew-runtime"],
             ),
-            ("brew-ledger", &["brew-common", "brew-runtime"]),
+            ("brew-ledger", &["brew-common"]),
             ("brew-txn", &["brew-common", "brew-runtime"]),
             (
                 "brew-vortex",
@@ -1290,6 +1285,20 @@ mod tests {
                 .iter()
                 .any(|v| v.rule == "guardrail-2-vector-runtime-decoupling")
         );
+    }
+
+    #[test]
+    fn catches_ledger_runtime_dependencies() {
+        let mut meta = make_valid_metadata();
+        add_internal_dep(&mut meta, "brew-ledger", "brew-runtime");
+        add_external_dep(&mut meta, "brew-ledger", "tokio");
+        for name in ["brew-runtime", "tokio"] {
+            assert!(
+                validate_metadata(&meta)
+                    .iter()
+                    .any(|v| v.rule == "guardrail-3-ledger-isolation" && v.message.contains(name))
+            );
+        }
     }
 
     #[test]

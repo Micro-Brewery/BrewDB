@@ -45,7 +45,7 @@
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | `brew-common`, `brew-runtime` |
+| 5 | `brew-ledger` | `lib` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | `brew-common` |
 | 6 | `brew-txn` | `lib` | 通用库级事务协议 Trait（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）、规范化读鲜度策略 `ViewLag`（`DEFAULT_VIEW_LAG`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | 自研 Vortex 编解码与 Reader/Writer：13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、列裁剪与延迟取列、谓词与 Runtime Filter 下推、物理文件统计（`VortexFileStats`）与可合并 HLL/KMV Sketch 同步生成、将 `brew-runtime::CachedBlockPin` 桥接至 `brew-vector::Buffer::Pinned` 并映射物理编码至核心压缩形态，零第三方重依赖 | `brew-common`, `brew-vector`, `brew-runtime` |
 
@@ -101,7 +101,7 @@ Layer 2
       │                 └────────► brew-filesystem, brew-runtime, brew-vector
       ▼
 Layer 1
-  brew-ledger ─────► brew-runtime
+  brew-ledger ─────► brew-common
   brew-txn ────────► brew-runtime
   brew-vortex ─────► brew-runtime, brew-vector
 
@@ -238,7 +238,7 @@ Layer 0
 | --- | --- | --- | --- | --- |
 | 1 | 严格无环（DAG）且禁止下层依赖上层 | 高层级依赖低层级，以及同层内严格按拓扑序依赖上游 Crate | 任意环依赖；任意低层级 Crate 依赖高层级 Crate | 破坏分层演化与增量编译边界；CI 依赖图校验直接失败 |
 | 2 | `brew-vector` 与 `brew-runtime` 互不依赖 | `brew-vector` → `brew-common`, `brew-runtime` → `brew-common` + `brew-filesystem` | `brew-vector -> brew-runtime` 或 `brew-runtime -> brew-vector`（含传递依赖） | 协议层与客户端被迫拉入单机 Runtime；CI 依赖图校验直接失败 |
-| 3 | 元数据服务与文件系统依赖隔离 | Ledger → Common、Runtime。Filesystem → Common | Ledger 反向依赖 Cellar、SQL 或外部元数据 DB，Filesystem 反向依赖 Runtime | 依赖检查拒绝环和越层 |
+| 3 | 元数据服务与文件系统依赖隔离 | Ledger → Common。Filesystem → Common | Ledger 引入 Common 之外的依赖，Filesystem 反向依赖 Runtime | 依赖检查拒绝环和越层 |
 | 4 | `brew-cellar` 独立于 SQL 层与重格式生态 | 允许 Layer 0、`brew-txn` 和 `brew-vortex` | 直接或传递依赖 `brew-ledger`, `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate | 独立 Cellar 存储测试与未来工具链被迫引入 SQL 服务依赖；CI 拒绝 |
 | 5 | 隔离重格式与网络依赖 | 仅装配方显式启用 `brew-filesystem` 的可选 S3 后端 | Layer 0 与 Vortex 引入 Arrow、Parquet、CSV 或在基础构建中拉入网络客户端 | 分别验证无远端功能的依赖树与显式启用 S3 的构建，防止默认功能泄漏 |
 | 6 | `brew-tap` 与 `brewtap` 隔离服务端与内核 | 仅依赖 `brew-common`、`brew-vector`（及 `brewtap` 依赖 `brew-tap`） | `brew-tap` 或 `brewtap` 依赖 `brew-engine`、`brew-server`、`brew-pgwire`、`brew-runtime` | 客户端二进制膨胀并泄露服务端内部依赖；CI 依赖图校验直接失败 |

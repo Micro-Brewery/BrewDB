@@ -4,7 +4,54 @@ use brew_ledger::{
     Decision, Key, Ledger, MemoryLedger, Namespace, Record, RecordId, Revision, ScanOptions,
     ScanResult, Version, WriteBatch, WriteOp,
 };
-use std::num::NonZeroU64;
+use std::{
+    num::NonZeroU64,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+};
+
+/// The in-memory implementation completes in one poll on any thread.
+fn ready<T>(future: impl Future<Output = T> + Send) -> T {
+    let Poll::Ready(value) = std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("memory operation suspended");
+    };
+    value
+}
+
+#[test]
+fn cancellation_and_lost_reply_through_dyn_ledger() {
+    let db: Arc<dyn Ledger> = Arc::new(MemoryLedger::new());
+    let batch = seed();
+    drop(db.write(&batch));
+    assert_eq!(ready(db.revision()).unwrap(), None);
+    assert_eq!(ready(db.decision(batch.attempt())).unwrap(), None);
+
+    // Suspend delivery after publication and cancel the caller before it gets the reply.
+    {
+        let mut call = std::pin::pin!(async {
+            let outcome = db.write(&batch).await.unwrap();
+            std::future::pending::<()>().await;
+            outcome
+        });
+        assert!(
+            call.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    let committed = Decision::Committed(version(1, 1).revision);
+    assert_eq!(
+        ready(db.decision(batch.attempt())).unwrap(),
+        Some(committed)
+    );
+    assert_eq!(ready(db.write(&batch)).unwrap(), committed);
+    assert_eq!(ready(db.get(&catalog(), None)).unwrap(), record(1, 1, 1));
+    assert_eq!(
+        ready(db.scan(&scan(Namespace::System))).unwrap().revision,
+        Some(version(1, 1).revision)
+    );
+}
 
 fn batch(id: u128, ops: Vec<(Key, WriteOp)>) -> WriteBatch {
     WriteBatch::new(AttemptId::from_u128(id), ops).unwrap()
@@ -81,8 +128,8 @@ fn record(id: u128, revision: u64, byte: u8) -> Option<Record> {
 #[test]
 fn batches_publish_both_values_or_neither() {
     let db = MemoryLedger::default();
-    assert_eq!(db.decision(seed().attempt()).unwrap(), None);
-    let first = db.write(&seed()).unwrap();
+    assert_eq!(ready(db.decision(seed().attempt())).unwrap(), None);
+    let first = ready(db.write(&seed())).unwrap();
     assert_eq!(first, Decision::Committed(version(1, 1).revision));
     let stale = batch(
         3,
@@ -91,13 +138,13 @@ fn batches_publish_both_values_or_neither() {
             (managed(), WriteOp::Check(Some(version(2, 2)))),
         ],
     );
-    assert_eq!(db.write(&stale).unwrap(), Decision::Conflict);
-    assert_eq!(db.get(&catalog(), None).unwrap(), record(1, 1, 1));
-    assert_eq!(db.get(&managed(), None).unwrap(), record(2, 1, 1));
-    let second = db.write(&update()).unwrap();
+    assert_eq!(ready(db.write(&stale)).unwrap(), Decision::Conflict);
+    assert_eq!(ready(db.get(&catalog(), None)).unwrap(), record(1, 1, 1));
+    assert_eq!(ready(db.get(&managed(), None)).unwrap(), record(2, 1, 1));
+    let second = ready(db.write(&update())).unwrap();
     assert_eq!(second, Decision::Committed(version(1, 2).revision));
-    assert_eq!(db.write(&seed()).unwrap(), first);
-    assert_eq!(db.write(&update()).unwrap(), second);
+    assert_eq!(ready(db.write(&seed())).unwrap(), first);
+    assert_eq!(ready(db.write(&update())).unwrap(), second);
     let changed = batch(
         2,
         vec![
@@ -105,11 +152,11 @@ fn batches_publish_both_values_or_neither() {
             (managed(), replace(version(2, 1), 3)),
         ],
     );
-    assert!(db.write(&changed).is_err());
+    assert!(ready(db.write(&changed)).is_err());
     for (key, id, byte) in [(catalog(), 1, 2), (managed(), 2, 3)] {
-        assert_eq!(db.get(&key, None).unwrap(), record(id, 2, byte));
+        assert_eq!(ready(db.get(&key, None)).unwrap(), record(id, 2, byte));
         assert_eq!(
-            db.get(&key, Some(version(id, 1).revision)).unwrap(),
+            ready(db.get(&key, Some(version(id, 1).revision))).unwrap(),
             record(id, 1, 1)
         );
     }
@@ -118,32 +165,31 @@ fn batches_publish_both_values_or_neither() {
 #[test]
 fn recreation_preserves_history_and_retires_identity() {
     let db = MemoryLedger::default();
-    db.write(&seed()).unwrap();
-    db.write(&update()).unwrap();
+    ready(db.write(&seed())).unwrap();
+    ready(db.write(&update())).unwrap();
     assert_eq!(
-        db.write(&batch(4, vec![(catalog(), WriteOp::Delete(version(1, 2)))]))
-            .unwrap(),
+        ready(db.write(&batch(4, vec![(catalog(), WriteOp::Delete(version(1, 2)))]))).unwrap(),
         Decision::Committed(version(1, 3).revision)
     );
     assert_eq!(
-        db.write(&batch(5, vec![(catalog(), create(1))])).unwrap(),
+        ready(db.write(&batch(5, vec![(catalog(), create(1))]))).unwrap(),
         Decision::Conflict
     );
-    assert_eq!(db.get(&catalog(), None).unwrap(), None);
+    assert_eq!(ready(db.get(&catalog(), None)).unwrap(), None);
     assert_eq!(
-        db.write(&batch(6, vec![(catalog(), create(3))])).unwrap(),
+        ready(db.write(&batch(6, vec![(catalog(), create(3))]))).unwrap(),
         Decision::Committed(version(3, 4).revision)
     );
-    assert_eq!(db.get(&catalog(), None).unwrap(), record(3, 4, 1));
+    assert_eq!(ready(db.get(&catalog(), None)).unwrap(), record(3, 4, 1));
     assert_eq!(
-        db.get(&catalog(), Some(version(1, 2).revision)).unwrap(),
+        ready(db.get(&catalog(), Some(version(1, 2).revision))).unwrap(),
         record(1, 2, 2)
     );
     assert_eq!(
-        db.get(&catalog(), Some(version(1, 3).revision)).unwrap(),
+        ready(db.get(&catalog(), Some(version(1, 3).revision))).unwrap(),
         None
     );
-    assert!(db.get(&catalog(), Some(version(3, 5).revision)).is_err());
+    assert!(ready(db.get(&catalog(), Some(version(3, 5).revision))).is_err());
 }
 
 #[test]
@@ -154,20 +200,20 @@ fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
         (key(Namespace::System, b"mount/db"), create(3)),
     ];
     let before = batch(3, ops.clone());
-    assert_eq!(db.write(&before).unwrap(), Decision::Conflict);
-    db.write(&seed()).unwrap();
+    assert_eq!(ready(db.write(&before)).unwrap(), Decision::Conflict);
+    ready(db.write(&seed())).unwrap();
 
-    assert_eq!(db.write(&before).unwrap(), Decision::Conflict);
+    assert_eq!(ready(db.write(&before)).unwrap(), Decision::Conflict);
     assert_eq!(
-        db.get(&key(Namespace::System, b"mount/db"), None).unwrap(),
+        ready(db.get(&key(Namespace::System, b"mount/db"), None)).unwrap(),
         None
     );
     assert_eq!(
-        db.write(&batch(4, ops)).unwrap(),
+        ready(db.write(&batch(4, ops))).unwrap(),
         Decision::Committed(version(3, 2).revision)
     );
     assert_eq!(
-        db.get(&catalog(), None).unwrap().unwrap().version,
+        ready(db.get(&catalog(), None)).unwrap().unwrap().version,
         version(1, 1)
     );
 }
@@ -175,12 +221,12 @@ fn rejected_attempt_stays_rejected_when_precondition_becomes_true() {
 #[test]
 fn one_winner_per_version() {
     let db = MemoryLedger::default();
-    db.write(&seed()).unwrap();
+    ready(db.write(&seed())).unwrap();
     let barrier = std::sync::Barrier::new(2);
     let run = |id| {
         let candidate = batch(id, vec![(managed(), replace(version(2, 1), id as u8))]);
         barrier.wait();
-        db.write(&candidate).unwrap()
+        ready(db.write(&candidate)).unwrap()
     };
     let results = std::thread::scope(|s| {
         let other = s.spawn(|| run(3));
@@ -194,9 +240,15 @@ fn one_winner_per_version() {
     for (id, d) in (2..=3).zip(results) {
         if let Decision::Committed(revision) = d {
             assert_eq!(revision, version(2, 2).revision);
-            assert_eq!(db.get(&managed(), None).unwrap(), record(2, 2, id as u8));
+            assert_eq!(
+                ready(db.get(&managed(), None)).unwrap(),
+                record(2, 2, id as u8)
+            );
         }
-        assert_eq!(db.decision(AttemptId::from_u128(id)).unwrap(), Some(d));
+        assert_eq!(
+            ready(db.decision(AttemptId::from_u128(id))).unwrap(),
+            Some(d)
+        );
     }
 }
 
@@ -215,33 +267,33 @@ fn empty_store_and_invalid_inputs() {
     let db = MemoryLedger::default();
     let all = scan(Namespace::System);
     let future = Some(version(1, 1).revision);
-    assert_eq!(db.revision().unwrap(), None);
+    assert_eq!(ready(db.revision()).unwrap(), None);
     assert_eq!(
-        db.scan(&all).unwrap(),
+        ready(db.scan(&all)).unwrap(),
         ScanResult {
             revision: None,
             entries: vec![],
             next_after: None
         }
     );
-    assert!(db.get(&catalog(), future).is_err());
+    assert!(ready(db.get(&catalog(), future)).is_err());
     let nil = Namespace::Database(DatabaseId::nil());
     for k in [
         key(nil, b"x"),
         key(Namespace::System, b""),
         key(Namespace::Database(DatabaseId::from_u128(1)), b""),
     ] {
-        assert!(db.get(&k, None).is_err());
+        assert!(ready(db.get(&k, None)).is_err());
         assert!(WriteBatch::new(AttemptId::new_v7(), vec![(k, create(1))]).is_err());
     }
     assert!(
-        db.scan(&ScanOptions {
+        ready(db.scan(&ScanOptions {
             at: future,
             ..all.clone()
-        })
+        }))
         .is_err()
     );
-    db.write(&seed()).unwrap();
+    ready(db.write(&seed())).unwrap();
     for options in [
         scan(nil),
         ScanOptions {
@@ -264,7 +316,7 @@ fn empty_store_and_invalid_inputs() {
             ..all
         },
     ] {
-        assert!(db.scan(&options).is_err());
+        assert!(ready(db.scan(&options)).is_err());
     }
 }
 
@@ -281,12 +333,12 @@ fn identical_bytes_are_isolated_by_namespace() {
         .enumerate()
         .map(|(i, ns)| (key(*ns, &[255]), create(i as u128 + 1)))
         .collect();
-    db.write(&batch(1, ops)).unwrap();
+    ready(db.write(&batch(1, ops))).unwrap();
     for (i, ns) in scopes.into_iter().enumerate() {
         let k = key(ns, &[255]);
         let expected = record(i as u128 + 1, 1, 1).unwrap();
-        assert_eq!(db.get(&k, None).unwrap(), Some(expected.clone()));
-        let page = db.scan(&scan(ns)).unwrap();
+        assert_eq!(ready(db.get(&k, None)).unwrap(), Some(expected.clone()));
+        let page = ready(db.scan(&scan(ns))).unwrap();
         assert_eq!(page.entries, vec![(k, expected)]);
         assert_eq!(page.next_after, None);
     }
@@ -299,7 +351,7 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
     let a = key(system, &[255]);
     let b = key(system, &[255, 0]);
     let c = key(system, &[255, 255]);
-    db.write(&batch(
+    ready(db.write(&batch(
         1,
         vec![
             (c.clone(), create(3)),
@@ -307,14 +359,14 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
             (b.clone(), create(2)),
             (key(system, &[254]), create(4)),
         ],
-    ))
+    )))
     .unwrap();
     let mut options = ScanOptions {
         prefix: vec![255],
         limit: 1,
         ..scan(system)
     };
-    let page = db.scan(&options).unwrap();
+    let page = ready(db.scan(&options)).unwrap();
     assert_eq!(page.entries, vec![(a.clone(), record(1, 1, 1).unwrap())]);
     assert_eq!(page.revision, Some(version(1, 1).revision));
     assert_eq!(page.next_after, Some(a.key.clone()));
@@ -324,7 +376,7 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
     let added = key(system, &[255, 1]);
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            db.write(&batch(
+            ready(db.write(&batch(
                 2,
                 vec![
                     (a.clone(), WriteOp::Delete(version(1, 1))),
@@ -332,12 +384,12 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
                     (c.clone(), replace(version(3, 1), 9)),
                     (added.clone(), create(5)),
                 ],
-            ))
+            )))
             .unwrap()
         });
     });
-    assert_eq!(db.revision().unwrap(), Some(version(1, 2).revision));
-    let second = db.scan(&options).unwrap();
+    assert_eq!(ready(db.revision()).unwrap(), Some(version(1, 2).revision));
+    let second = ready(db.scan(&options)).unwrap();
     assert_eq!(second.revision, options.at);
     assert_eq!(
         second.entries,
@@ -347,13 +399,12 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
         ]
     );
     assert_eq!(second.next_after, None);
-    let latest = db
-        .scan(&ScanOptions {
-            at: None,
-            after: None,
-            ..options
-        })
-        .unwrap();
+    let latest = ready(db.scan(&ScanOptions {
+        at: None,
+        after: None,
+        ..options
+    }))
+    .unwrap();
     assert_eq!(
         latest.entries,
         vec![
@@ -369,23 +420,23 @@ fn instances_own_their_records_identities_and_decisions() {
     let a = MemoryLedger::new();
     let b = MemoryLedger::default();
     let first = Decision::Committed(version(1, 1).revision);
-    assert_eq!(a.write(&seed()).unwrap(), first);
-    assert_eq!(b.revision().unwrap(), None);
-    assert_eq!(b.get(&catalog(), None).unwrap(), None);
-    assert_eq!(b.decision(seed().attempt()).unwrap(), None);
+    assert_eq!(ready(a.write(&seed())).unwrap(), first);
+    assert_eq!(ready(b.revision()).unwrap(), None);
+    assert_eq!(ready(b.get(&catalog(), None)).unwrap(), None);
+    assert_eq!(ready(b.decision(seed().attempt())).unwrap(), None);
     // Reuse the attempt and identity with different contents in another instance.
     let other = batch(1, vec![(managed(), create(1))]);
-    assert_eq!(b.write(&other).unwrap(), first);
-    assert_eq!(a.get(&managed(), None).unwrap(), record(2, 1, 1));
-    assert_eq!(b.get(&managed(), None).unwrap(), record(1, 1, 1));
+    assert_eq!(ready(b.write(&other)).unwrap(), first);
+    assert_eq!(ready(a.get(&managed(), None)).unwrap(), record(2, 1, 1));
+    assert_eq!(ready(b.get(&managed(), None)).unwrap(), record(1, 1, 1));
     drop(a);
 
     let fresh = MemoryLedger::new();
-    assert_eq!(fresh.revision().unwrap(), None);
-    assert_eq!(fresh.decision(seed().attempt()).unwrap(), None);
-    assert_eq!(fresh.get(&managed(), None).unwrap(), None);
-    assert_eq!(fresh.write(&seed()).unwrap(), first);
-    assert_eq!(b.write(&other).unwrap(), first);
+    assert_eq!(ready(fresh.revision()).unwrap(), None);
+    assert_eq!(ready(fresh.decision(seed().attempt())).unwrap(), None);
+    assert_eq!(ready(fresh.get(&managed(), None)).unwrap(), None);
+    assert_eq!(ready(fresh.write(&seed())).unwrap(), first);
+    assert_eq!(ready(b.write(&other)).unwrap(), first);
 }
 
 #[test]
@@ -394,34 +445,30 @@ fn page_lookahead_skips_tombstones_and_stops_at_prefix_end() {
     let a = key(Namespace::System, b"a");
     let hidden = key(Namespace::System, b"aa");
     let b = key(Namespace::System, b"b");
-    store
-        .write(&batch(
-            1,
-            vec![
-                (a.clone(), create(1)),
-                (hidden.clone(), create(2)),
-                (b, create(3)),
-            ],
-        ))
-        .unwrap();
-    store
-        .write(&batch(2, vec![(hidden, WriteOp::Delete(version(2, 1)))]))
-        .unwrap();
+    ready(store.write(&batch(
+        1,
+        vec![
+            (a.clone(), create(1)),
+            (hidden.clone(), create(2)),
+            (b, create(3)),
+        ],
+    )))
+    .unwrap();
+    ready(store.write(&batch(2, vec![(hidden, WriteOp::Delete(version(2, 1)))]))).unwrap();
     let options = ScanOptions {
         prefix: b"a".to_vec(),
         limit: 1,
         ..scan(Namespace::System)
     };
-    let page = store.scan(&options).unwrap();
+    let page = ready(store.scan(&options)).unwrap();
     assert_eq!(page.entries, vec![(a.clone(), record(1, 1, 1).unwrap())]);
     assert_eq!(page.next_after, None);
-    let empty = store
-        .scan(&ScanOptions {
-            after: Some(a.key),
-            at: page.revision,
-            ..options
-        })
-        .unwrap();
+    let empty = ready(store.scan(&ScanOptions {
+        after: Some(a.key),
+        at: page.revision,
+        ..options
+    }))
+    .unwrap();
     assert!(empty.entries.is_empty());
     assert_eq!(empty.next_after, None);
 }

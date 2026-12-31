@@ -15,7 +15,7 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
-| `brew-ledger` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
+| `brew-ledger` | Layer 1 | `brew-common` | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
 | `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
@@ -42,7 +42,13 @@
 
 底层存储引擎、事务实现、恢复日志布局和服务部署方式尚未选定。验收须覆盖两种实现的同一操作序列、并发版本冲突、提交后丢应答、重启、失败回滚、多表原子性及无双写。仅通过对象存储 C1–C9 无法证明托管实现达标。
 
-#### M1.1 待评审契约
+#### M1.1 契约与 M1.2a 异步操作
+
+`Arc<dyn Ledger>` 的五个方法均返回借用实现和输入的装箱 `Send` Future。当前内存后端每次调用为 Future 分配一次内存。契约仅依赖 `brew-common`，不暴露执行器和后端类型。在计算 Worker 外等待操作。`MemoryLedger` 在一次轮询内持互斥锁同步完成操作，持锁期间不挂起。锁竞争可能阻塞轮询线程。
+
+未轮询的写入无副作用。开始轮询后，取消、超时或丢失应答都可能导致结果未知。保留原批次和引用文件，用原 `AttemptId` 调用 `decision`。如仍未知，仅可使用原 ID 和相同批次重试。不得因查不到决议而推断已回滚或释放文件。
+
+成功发布的版本严格递增，允许跳号。调用方不得用加一预测下一版本。读取保留范围内的版本间隙时，采用不晚于指定上界的最近状态，含删除。分页沿用该上界，即便该版本没有实际提交。
 
 [Ledger 契约](../../../crates/brew-ledger/src/lib.rs)提供版本化事务 KV。`Key` 由 `Namespace` 和非空字节串组成。`System` 容纳 Catalog 注册、数据库挂载等系统对象，`Database(DatabaseId)` 以非空数据库 ID 隔离库内元数据。上层定义强类型接口，负责规范化名称、分配业务 ID 和编码键值。`RecordId` 标识一次绑定，删除重建必须分配新身份。`Version` 由该身份和非零的 Ledger `Revision` 组成。一次成功提交为全部变更记录分配同一版本号，仅参与检查的记录保留原版本。此顺序独立于 Cellar 的提交号和序列号。
 
@@ -52,7 +58,7 @@
 
 扫描只读，不自动为后续提交添加范围前置条件。如果 DDL 依赖集合成员不变，上层需在同一读版本获取集合版本键，并在提交中校验它。所有改变成员关系的写入都要在各自原子批次中按预期版本更新该键。
 
-`get` 按最新状态或指定提交版本读取，键不存在或已删除时返回空，历史不可用时返回错误。查不到决议说明结果未知，出错后保留原尝试 ID 和文件引用。持久化后端重启后必须先恢复版本、历史读、已退役身份以及批次与决议的绑定，再对外提供服务。
+`get` 按最新状态或指定版本上界读取，键不存在或已删除时返回空，历史不可用时返回错误。查不到决议说明结果未知，出错后保留原尝试 ID 和文件引用。持久化后端重启后必须先恢复版本、历史读、已退役身份以及批次与决议的绑定，再对外提供服务。
 
 M1.1 公开导出 [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs)。通过 `MemoryLedger::new()` 或 `Default` 显式构造独立空实例，Engine 不默认选用它。单个互斥锁串行化操作，有序扫描从前缀下界开始，续页时跳过上页末键。已确认写入、幂等重试和决议仅在当前实例生命周期内有效，销毁实例即丢失全部状态，不支持重启恢复。所有历史值、退役身份、含载荷的完整批次及决议（含冲突）均驻留内存至实例销毁，历史记录与批次各自保存一份写入载荷，当前不回收历史，容量规划需计入这些开销。[契约测试](../../../crates/brew-ledger/tests/contract.rs)直接使用该公开实现。
 

@@ -6,7 +6,7 @@ mod memory;
 pub use memory::MemoryLedger;
 
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{collections::BTreeSet, num::NonZeroU64, pin::Pin};
 
 brew_common::define_uuid_v7_id!(
     /// Stable identity of one record incarnation, independent of its value.
@@ -48,6 +48,8 @@ impl Key {
 }
 
 /// Ledger publication order, unrelated to table commit and row sequences.
+/// Successful writes strictly increase this value. Gaps are allowed.
+/// A read in a retained gap sees the last state at or before the bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Revision(pub NonZeroU64);
 
@@ -176,6 +178,9 @@ pub enum Decision {
     Conflict,
 }
 
+/// Executor-independent, movable result of one dynamically dispatched Ledger operation.
+pub type LedgerFuture<'a, T> = Pin<Box<dyn Future<Output = BrewResult<T>> + Send + 'a>>;
+
 /// Serialize validation and publish the decision and mutations atomically.
 /// Reusing an attempt ID with a different batch is invalid.
 ///
@@ -183,19 +188,23 @@ pub enum Decision {
 /// acknowledgement. An I/O error can leave the outcome unknown.
 /// [`MemoryLedger`] guarantees visibility and idempotency only for the lifetime
 /// of that instance. It cannot recover decisions after restart.
+/// All operations are lazy. Dropping an unpolled write has no effect.
+/// Once polled, cancellation, timeout or a lost reply may leave the outcome
+/// unknown. Keep the original batch, attempt ID and file references. Consult
+/// [`Ledger::decision`] and retry only the identical batch with the same ID.
 pub trait Ledger: Send + Sync {
     /// Latest committed revision across namespaces. None until the first success.
-    fn revision(&self) -> BrewResult<Option<Revision>>;
+    fn revision(&self) -> LedgerFuture<'_, Option<Revision>>;
     /// Validate the key and reject future revisions.
     /// Read the latest value or the last value visible at the supplied revision.
     /// Missing and deleted bindings return None. Unavailable history is an error.
-    fn get(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>>;
+    fn get<'a>(&'a self, key: &'a Key, at: Option<Revision>) -> LedgerFuture<'a, Option<Record>>;
     /// Validate the options and return up to limit visible entries. Reject
     /// future or unavailable revisions. Resume at the returned revision using
     /// next_after and the same namespace and prefix. Scans add no range checks
     /// to a later commit. Writers guarding membership must version it explicitly.
-    fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult>;
-    fn write(&self, batch: &WriteBatch) -> BrewResult<Decision>;
+    fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult>;
+    fn write<'a>(&'a self, batch: &'a WriteBatch) -> LedgerFuture<'a, Decision>;
     /// None means unresolved. Never infer rollback or release referenced files.
-    fn decision(&self, attempt: AttemptId) -> BrewResult<Option<Decision>>;
+    fn decision(&self, attempt: AttemptId) -> LedgerFuture<'_, Option<Decision>>;
 }
