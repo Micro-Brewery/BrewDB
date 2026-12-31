@@ -10,16 +10,38 @@ brew_common::define_uuid_v7_id!(
     RecordId, ordered = true
 );
 
-/// A key names a binding. Recreating it requires a fresh record identity.
+/// Storage scope, independent of the types of metadata stored in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Namespace {
+    System,
+    Database(DatabaseId),
+}
+
+impl Namespace {
+    fn validate(self) -> BrewResult<()> {
+        if matches!(self, Self::Database(id) if id.is_nil()) {
+            return Err(BrewError::invalid_input("nil database ID"));
+        }
+        Ok(())
+    }
+}
+
+/// Callers own the encoding of nonempty keys and their values.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Key {
-    Catalog(String),
-    Mount(String),
-    /// A database-scoped key whose encoding and payload are owned by the caller.
-    Managed {
-        database: DatabaseId,
-        key: Vec<u8>,
-    },
+pub struct Key {
+    pub namespace: Namespace,
+    pub key: Vec<u8>,
+}
+
+impl Key {
+    /// Shared validation for point reads and commit conditions.
+    pub fn validate(&self) -> BrewResult<()> {
+        self.namespace.validate()?;
+        if self.key.is_empty() {
+            return Err(BrewError::invalid_input("empty metadata key"));
+        }
+        Ok(())
+    }
 }
 
 /// Metastore publication order, unrelated to table commit and row sequences.
@@ -36,6 +58,43 @@ pub struct Version {
 pub struct Record {
     pub version: Version,
     pub value: Vec<u8>,
+}
+
+/// Read one page in a single namespace, in lexicographic byte order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanRequest {
+    pub namespace: Namespace,
+    /// Empty selects every key in this namespace.
+    pub prefix: Vec<u8>,
+    /// None selects the latest revision on the first page.
+    pub at: Option<Revision>,
+    /// Exclusive key bytes. Resume with the previous page's revision and prefix.
+    pub after: Option<Vec<u8>>,
+    pub limit: usize,
+}
+
+impl ScanRequest {
+    pub fn validate(&self) -> BrewResult<()> {
+        self.namespace.validate()?;
+        if self.limit == 0 {
+            return Err(BrewError::invalid_input("zero scan limit"));
+        }
+        if let Some(after) = &self.after
+            && (self.at.is_none() || after.is_empty() || !after.starts_with(&self.prefix))
+        {
+            return Err(BrewError::invalid_input("invalid scan continuation"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanResult {
+    /// Revision observed atomically with this page. None only before the first commit.
+    pub revision: Option<Revision>,
+    pub entries: Vec<(Key, Record)>,
+    /// Last returned key bytes only if another visible record matches.
+    pub next_after: Option<Vec<u8>>,
 }
 
 /// Preconditions always refer to the state before the entire batch.
@@ -82,14 +141,9 @@ impl CommitRequest {
         changes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let mut created = BTreeSet::new();
         for (i, (key, op)) in changes.iter().enumerate() {
-            let invalid = match key {
-                Key::Catalog(name) | Key::Mount(name) => name.is_empty(),
-                Key::Managed { database, key } => database.is_nil() || key.is_empty(),
-            };
-            if invalid || (i > 0 && changes[i - 1].0 == *key) {
-                return Err(BrewError::invalid_input(
-                    "invalid or duplicate metadata key",
-                ));
+            key.validate()?;
+            if i > 0 && changes[i - 1].0 == *key {
+                return Err(BrewError::invalid_input("duplicate metadata key"));
             }
             if let Change::Create { id, .. } = op
                 && (id.is_nil() || !created.insert(*id))
@@ -123,9 +177,17 @@ pub enum Decision {
 /// after the decision and all changes are durable. Reuse with a different
 /// request is invalid. An I/O error can leave the outcome unknown.
 pub trait Metastore: Send + Sync {
+    /// Latest committed revision across namespaces. None until the first success.
+    fn revision(&self) -> BrewResult<Option<Revision>>;
+    /// Validate the key and reject future revisions.
     /// Read the latest value or the last value visible at the supplied revision.
     /// Missing and deleted bindings return None. Unavailable history is an error.
     fn read(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>>;
+    /// Validate the request and return up to limit visible entries. Reject
+    /// future or unavailable revisions. Resume at the returned revision using
+    /// next_after and the same namespace and prefix. Scans add no range checks
+    /// to a later commit. Writers guarding membership must version it explicitly.
+    fn scan(&self, request: &ScanRequest) -> BrewResult<ScanResult>;
     fn commit(&self, request: &CommitRequest) -> BrewResult<Decision>;
     /// None means unresolved. Never infer rollback or release referenced files.
     fn decision(&self, attempt: AttemptId) -> BrewResult<Option<Decision>>;

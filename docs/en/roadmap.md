@@ -269,8 +269,8 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 #### `M1.1` · Metadata contract
 
-- **Prerequisites:** `M0.4`. Separate system objects and managed records in `brew-metastore`. Specify stable identity, expected versions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
-- **Acceptance.** Use an in-memory reference model to verify conditional batch atomicity, payloads and historical reads, retired identities, conflicts, idempotent retries and concurrent writers.
+- **Prerequisites:** `M0.4`. Provide a versioned transactional key-value store in `brew-metastore` with system and database namespaces. Specify stable identity, expected versions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
+- **Acceptance.** Use an in-memory reference model to verify namespace isolation, ordered prefix scans pinned to one revision across pages, conditional batch atomicity, payloads and historical reads, retired identities, conflicts, idempotent retries and concurrent writers.
 
 - Run `cargo test -p brew-metastore --test contract` to verify the [M1.1 contract](design/metastore-txn.md#13-managed-commits-and-recovery).
 
