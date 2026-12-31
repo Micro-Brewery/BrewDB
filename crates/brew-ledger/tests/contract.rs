@@ -1,142 +1,10 @@
-//! Test-only reference for transaction semantics within one process lifetime.
-//! Durability and recovery require a concrete backend.
-use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
+//! Exercise the public Ledger API against independent in-memory instances.
+use brew_common::{AttemptId, DatabaseId};
 use brew_ledger::{
-    Decision, Key, Ledger, Namespace, Record, RecordId, Revision, ScanOptions, ScanResult, Version,
-    WriteBatch, WriteOp,
+    Decision, Key, Ledger, MemoryLedger, Namespace, Record, RecordId, Revision, ScanOptions,
+    ScanResult, Version, WriteBatch, WriteOp,
 };
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    num::NonZeroU64,
-    sync::Mutex,
-};
-
-#[derive(Default)]
-struct MemoryLedger(Mutex<State>);
-
-#[derive(Default)]
-struct State {
-    attempts: HashMap<AttemptId, (WriteBatch, Decision)>,
-    history: BTreeMap<Key, Vec<(Revision, Option<Record>)>>,
-    used: HashSet<RecordId>,
-    revision: u64,
-}
-impl State {
-    fn revision(&self) -> Option<Revision> {
-        NonZeroU64::new(self.revision).map(Revision)
-    }
-    fn resolve(&self, at: Option<Revision>) -> BrewResult<Option<Revision>> {
-        if at > self.revision() {
-            return Err(BrewError::invalid_input("future revision"));
-        }
-        Ok(at.or_else(|| self.revision()))
-    }
-    fn at(&self, key: &Key, at: Option<Revision>) -> Option<&Record> {
-        let entries = self.history.get(key)?;
-        let end = at.map_or(entries.len(), |r| entries.partition_point(|e| e.0 <= r));
-        entries[..end].last()?.1.as_ref()
-    }
-    fn evaluate(&self, batch: &WriteBatch) -> BrewResult<Decision> {
-        for (key, op) in batch.ops() {
-            if self.at(key, None).map(|r| r.version) != op.expected()
-                || matches!(op, WriteOp::Create { id, .. } if self.used.contains(id))
-            {
-                return Ok(Decision::Conflict);
-            }
-        }
-        let n = self
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| BrewError::invalid_input("revision exhausted"))?;
-        Ok(Decision::Committed(Revision(NonZeroU64::new(n).unwrap())))
-    }
-    fn apply(&mut self, batch: WriteBatch, outcome: Decision) {
-        if let Decision::Committed(revision) = outcome {
-            self.revision = revision.0.get();
-            for (key, op) in batch.ops() {
-                let record = match op {
-                    WriteOp::Check(_) => continue,
-                    WriteOp::Create { id, value } => {
-                        self.used.insert(*id);
-                        Some(Record {
-                            version: Version { id: *id, revision },
-                            value: value.clone(),
-                        })
-                    }
-                    WriteOp::Replace { expected, value } => Some(Record {
-                        version: Version {
-                            id: expected.id,
-                            revision,
-                        },
-                        value: value.clone(),
-                    }),
-                    WriteOp::Delete(_) => None,
-                };
-                self.history
-                    .entry(key.clone())
-                    .or_default()
-                    .push((revision, record));
-            }
-        }
-        self.attempts.insert(batch.attempt(), (batch, outcome));
-    }
-}
-
-impl Ledger for MemoryLedger {
-    fn revision(&self) -> BrewResult<Option<Revision>> {
-        Ok(self.0.lock().unwrap().revision())
-    }
-    fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult> {
-        options.validate()?;
-        let state = self.0.lock().unwrap();
-        let revision = state.resolve(options.at)?;
-        let mut page = ScanResult {
-            revision,
-            entries: Vec::new(),
-            next_after: None,
-        };
-        for key in state.history.keys() {
-            if key.namespace != options.namespace
-                || !key.key.starts_with(&options.prefix)
-                || options
-                    .after
-                    .as_ref()
-                    .is_some_and(|after| key.key <= *after)
-            {
-                continue;
-            }
-            let Some(record) = state.at(key, revision) else {
-                continue;
-            };
-            if page.entries.len() == options.limit {
-                page.next_after = page.entries.last().map(|(k, _)| k.key.clone());
-                break;
-            }
-            page.entries.push((key.clone(), record.clone()));
-        }
-        Ok(page)
-    }
-    fn write(&self, batch: &WriteBatch) -> BrewResult<Decision> {
-        let mut state = self.0.lock().unwrap();
-        if let Some((original, decision)) = state.attempts.get(&batch.attempt()) {
-            if original != batch {
-                return Err(BrewError::invalid_input("attempt payload mismatch"));
-            }
-            return Ok(*decision);
-        }
-        let decision = state.evaluate(batch)?;
-        state.apply(batch.clone(), decision);
-        Ok(decision)
-    }
-    fn decision(&self, id: AttemptId) -> BrewResult<Option<Decision>> {
-        Ok(self.0.lock().unwrap().attempts.get(&id).map(|(_, d)| *d))
-    }
-    fn get(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>> {
-        key.validate()?;
-        let state = self.0.lock().unwrap();
-        Ok(state.at(key, state.resolve(at)?).cloned())
-    }
-}
+use std::num::NonZeroU64;
 
 fn batch(id: u128, ops: Vec<(Key, WriteOp)>) -> WriteBatch {
     WriteBatch::new(AttemptId::from_u128(id), ops).unwrap()
@@ -494,4 +362,66 @@ fn prefix_pages_keep_the_first_revision_across_writes() {
         ]
     );
     assert_eq!(latest.next_after, None);
+}
+
+#[test]
+fn instances_own_their_records_identities_and_decisions() {
+    let a = MemoryLedger::new();
+    let b = MemoryLedger::default();
+    let first = Decision::Committed(version(1, 1).revision);
+    assert_eq!(a.write(&seed()).unwrap(), first);
+    assert_eq!(b.revision().unwrap(), None);
+    assert_eq!(b.get(&catalog(), None).unwrap(), None);
+    assert_eq!(b.decision(seed().attempt()).unwrap(), None);
+    // Reuse the attempt and identity with different contents in another instance.
+    let other = batch(1, vec![(managed(), create(1))]);
+    assert_eq!(b.write(&other).unwrap(), first);
+    assert_eq!(a.get(&managed(), None).unwrap(), record(2, 1, 1));
+    assert_eq!(b.get(&managed(), None).unwrap(), record(1, 1, 1));
+    drop(a);
+
+    let fresh = MemoryLedger::new();
+    assert_eq!(fresh.revision().unwrap(), None);
+    assert_eq!(fresh.decision(seed().attempt()).unwrap(), None);
+    assert_eq!(fresh.get(&managed(), None).unwrap(), None);
+    assert_eq!(fresh.write(&seed()).unwrap(), first);
+    assert_eq!(b.write(&other).unwrap(), first);
+}
+
+#[test]
+fn page_lookahead_skips_tombstones_and_stops_at_prefix_end() {
+    let store = MemoryLedger::new();
+    let a = key(Namespace::System, b"a");
+    let hidden = key(Namespace::System, b"aa");
+    let b = key(Namespace::System, b"b");
+    store
+        .write(&batch(
+            1,
+            vec![
+                (a.clone(), create(1)),
+                (hidden.clone(), create(2)),
+                (b, create(3)),
+            ],
+        ))
+        .unwrap();
+    store
+        .write(&batch(2, vec![(hidden, WriteOp::Delete(version(2, 1)))]))
+        .unwrap();
+    let options = ScanOptions {
+        prefix: b"a".to_vec(),
+        limit: 1,
+        ..scan(Namespace::System)
+    };
+    let page = store.scan(&options).unwrap();
+    assert_eq!(page.entries, vec![(a.clone(), record(1, 1, 1).unwrap())]);
+    assert_eq!(page.next_after, None);
+    let empty = store
+        .scan(&ScanOptions {
+            after: Some(a.key),
+            at: page.revision,
+            ..options
+        })
+        .unwrap();
+    assert!(empty.entries.is_empty());
+    assert_eq!(empty.next_after, None);
 }

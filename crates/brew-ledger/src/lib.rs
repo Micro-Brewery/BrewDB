@@ -2,6 +2,9 @@
 //! can change in one transaction. Storage formats and table actions belong to
 //! their owners. See docs/en/design/ledger-txn.md §1.3.
 
+mod memory;
+pub use memory::MemoryLedger;
+
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -166,16 +169,20 @@ impl WriteBatch {
     }
 }
 
-/// Both outcomes are terminal and recoverable for the original attempt.
+/// Both outcomes are terminal for the original attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
     Committed(Revision),
     Conflict,
 }
 
-/// Implementations serialize validation and publication, and acknowledge only
-/// after the decision and all mutations are durable. Reuse with a different
-/// batch is invalid. An I/O error can leave the outcome unknown.
+/// Serialize validation and publish the decision and mutations atomically.
+/// Reusing an attempt ID with a different batch is invalid.
+///
+/// Persistent backends must make both decision and mutations durable before
+/// acknowledgement. An I/O error can leave the outcome unknown.
+/// [`MemoryLedger`] guarantees visibility and idempotency only for the lifetime
+/// of that instance. It cannot recover decisions after restart.
 pub trait Ledger: Send + Sync {
     /// Latest committed revision across namespaces. None until the first success.
     fn revision(&self) -> BrewResult<Option<Revision>>;
