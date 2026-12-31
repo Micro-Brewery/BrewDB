@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.91"
 license = "Apache-2.0"
 repository = "https://github.com/Micro-Brewery/BrewDB"
 
@@ -30,7 +30,7 @@ unimplemented = "warn"
 brew-common = { path = "crates/brew-common", version = "0.1.0" }
 brew-vector = { path = "crates/brew-vector", version = "0.1.0" }
 brew-filesystem = { path = "crates/brew-filesystem", version = "0.1.0" }
-object_store = { version = "0.12.5", default-features = false, features = ["aws"] }
+object_store = { version = "=0.14.2", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread","time","net"] }
 async-trait = "0.1"
 futures-executor = "0.3"
@@ -41,6 +41,7 @@ libc = "0.2"
 io-uring = "0.7"
 
 # Layer 1
+slatedb = { version = "=0.19.0", default-features = false }
 brew-ledger = { path = "crates/brew-ledger", version = "0.1.0" }
 brew-txn = { path = "crates/brew-txn", version = "0.1.0" }
 brew-vortex = { path = "crates/brew-vortex", version = "0.1.0" }

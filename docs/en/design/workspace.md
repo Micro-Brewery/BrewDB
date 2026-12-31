@@ -29,7 +29,7 @@ Phase 1 maintains the following 7 subsystem detailed design documents and 1 engi
 
 ## 2. Cargo Workspace directory and complete crate roster
 
-With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 product crates plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
+The workspace has 20 libraries, two binaries and one test-only backend package, 23 business members plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
 
 ### Layer 0 · Core types, in-memory data plane, and execution skeleton (zero heavy ecosystem dependencies)
 
@@ -46,6 +46,7 @@ With `brew-filesystem` the workspace has 20 libraries and two binaries, 22 produ
 | # | Crate | Kind | Core responsibilities | Direct internal dependencies |
 | --- | --- | --- | --- | --- |
 | 5 | `brew-ledger` | `lib` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | `brew-common` |
+| 23 | `brew-ledger-slate` | `test` | M1.2c-1 verifies SlateDB transactions, durable acknowledgement and reopening. | None |
 | 6 | `brew-txn` | `lib` | Generic per-database transaction protocol traits (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`), canonical read freshness policy `ViewLag` (`DEFAULT_VIEW_LAG`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | `brew-common`, `brew-runtime` |
 | 7 | `brew-vortex` | `lib` | In-house Vortex codec and Reader/Writer: 13 `main`-parity integer/string encodings (official standard encodings + `brew.*` extension encoding IDs), sampled `Chooser` and `tally`, column pruning and late materialization, predicate and Runtime Filter pushdown, physical file stats (`VortexFileStats`) and mergeable HLL/KMV sketch generation, bridging `brew-runtime::CachedBlockPin` into `brew-vector::Buffer::Pinned` and mapping physical encodings to core compressed forms with zero heavy third-party dependencies | `brew-common`, `brew-vector`, `brew-runtime` |
 
@@ -245,6 +246,8 @@ The following 8 hard architectural prohibitions must be enforced in CI from repo
 | 7 | `brew-server` uses `brew-tap` without enabling `client` feature | `brew-server` enables only `brew-tap`'s default codec feature | `brew-tap/client` enabled anywhere in `brew-server`'s dependency tree | Pulls client connection SDK dependencies into the database server; CI `cargo metadata` / `cargo tree` feature assertion fails |
 | 8 | Heavy third-party format interop crates confined to `brew-formats` | `parquet`, `csv`, external JSON parsing, and general `arrow` ecosystem allowed as normal dependencies only in `brew-formats` (test helpers allowed in `dev-dependencies` only) | Any other library or binary pulling `parquet`, `csv`, or an external metadata DB in normal dependencies | Leaks external interop dependencies into core engine or storage; CI graph check & `cargo-deny` fail |
 
+Rule 8 permits a direct `slatedb` dependency only in the dev-dependencies of `brew-ledger-slate`. All business members exclude SlateDB from production dependency trees.
+
 ## 6. Recommended directory layout and verification checklist
 
 ### 6.1 Recommended Cargo Workspace physical layout
@@ -262,6 +265,7 @@ Place all **20 library crates under `crates/`** and the **2 binary entry points 
 │   ├── brew-runtime/           # Layer 0
 │   ├── brew-pipeline/          # Layer 0
 │   ├── brew-ledger/            # Layer 1 (BrewDB metadata service)
+│   ├── brew-ledger-slate/      # Layer 1 (SlateDB integration tests)
 │   ├── brew-txn/               # Layer 1
 │   ├── brew-vortex/            # Layer 1
 │   ├── brew-cellar/            # Layer 2 (Cellar state machine / Mem-tier / DV / Compaction / 3-Part GC / 2PC)
@@ -288,7 +292,7 @@ Place all **20 library crates under `crates/`** and the **2 binary entry points 
 
 When initializing the Cargo Workspace skeleton and CI gates, all 6 static checks below must pass:
 
-1. **Full dependency graph and layer guardrails:** Run the `cargo metadata --format-version 1` graph verifier asserting all 22 members (20 libs + 2 bins) match their declared layers, the graph is strictly acyclic, and all 8 rules in Section 5 have zero violations.
+1. **Full dependency graph and layer guardrails:** Run the `cargo metadata --format-version 1` graph verifier asserting all 23 members (20 libs + 2 bins + 1 test package) match their declared layers, the graph is strictly acyclic, and all 8 rules in Section 5 have zero violations.
 2. **Cellar independence and zero SQL / heavy-format dependencies:** `cargo check -p brew-cellar` compiles cleanly, and `cargo tree -p brew-cellar --edges normal` contains only Layer 0 and Layer 1 (`brew-txn`, `brew-vortex`)—never `brew-ledger`, `brew-catalog`, `brew-parser`, `brew-planner`, `brew-expr`, `brew-functions`, `brew-exec`, `brew-formats`, `parquet`, `csv`, or Layer 4 crates.
 3. **Isolation.** Check the normal dependency trees of `brew-ledger` and `brew-filesystem` against rule 3 and verify that the base Runtime build excludes remote clients.
 4. **Client isolation from server and engine:** `cargo check -p brewtap` compiles cleanly, and `cargo tree -p brewtap --edges normal` excludes `brew-engine`, `brew-server`, `brew-pgwire`, and `brew-runtime`.

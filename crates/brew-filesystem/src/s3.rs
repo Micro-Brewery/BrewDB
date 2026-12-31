@@ -5,7 +5,8 @@ use std::ops::Range;
 use crate::{FsCapabilities, http::HttpMetrics};
 use futures_util::TryStreamExt;
 use object_store::{
-    GetOptions, ObjectStore as _, PutMode, UpdateVersion, aws::AmazonS3, path::Path,
+    GetOptions, ObjectStore as _, ObjectStoreExt as _, PutMode, UpdateVersion, aws::AmazonS3,
+    path::Path,
 };
 
 use crate::{FileSystem, Object, ObjectMeta, probe_conditional_writes};
