@@ -2,7 +2,7 @@
 
 中文 · [English](../../en/arch/architecture.md)
 
-> **架构基线**　BrewDB Cellar 全面采用统一的对象存储原生（Object-Native）Metastore 协议（对齐 Cayenne 设计）：单一协议覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`），零外部元数据数据库，彻底移除双轨 Catalog 与独立热写层。热写与小写入由 Cellar 原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与 Head Log 内联小记录承载；主键索引维持自研 4 KiB 对齐的全表主键 LSM-SST（`primary_key_lsm_v1`），其元数据托管于 Head Log 与增量 Checkpoint。单表事务对应单条原子 Head Record；跨表事务通过 2PC 保证**写侧原子提交（全有或全无）**，**不提供跨表原子快照隔离**。
+> **目标架构**　Cellar 定义统一的 [Catalog 契约](../design/metastore-txn.md)。独立模式使用内置的 `ObjectNativeCatalog`，BrewDB 托管模式由 `BrewCatalog` 将全部表元数据交给 `brew-metastore`。下文涉及 Head Log、Lease、对象路径和对象存储 2PC 的具体步骤仅适用于独立模式。
 
 BrewDB 的目标是构建面向通用 OLAP 和 AI Agent 可观测性的实时列式分析数据库。第一阶段聚焦单机，以独立数据库服务运行。
 
@@ -23,41 +23,41 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> Cellar Name Registry (catalog/ Head Log)
+    +--> DatabaseManager <---------> Catalog registrations (BrewDB Metastore)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Cellar (Object-Native Metastore: per-table Head Log,
-    |      (protocol & cross-db)       |         Checkpoint Packs, Mem-tier, 2PC, 3-Part GC)
+    +--> Transaction Coordinator ----> | Cellar (selected catalog, snapshots,
+    |      (protocol & cross-db)       |         Mem-tier, transactions, GC)
     |                                  |   ^   ^
     +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
          |         |                   |   |   |
          |         | <== read/write => | Cellar TableStorage (.vortex / DV / PK LSM-SST)
-         |                             | brew-metastore (CAS / put_immutable / Lease JSON)
+         |                             | brew-filesystem (local, memory, S3)
          v                                 v
   Runtime (shared by all sessions, attached databases, and background maintenance)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager 从 `cellar/v1/catalog/` Name Registry（同构 Head Log）查询库名、稳定标识和相对路径，按需打开或复用挂载库。启动时无需打开所有库，也无需部署独立的元数据数据库或协调服务。每张表拥有独立的 Head Log 与数据目录，跨表事务通过 `transactions/<id>/{intent,decision}` 协调。首版仍维持跨挂载库只读与单持久写库约束。
+DatabaseManager 从 BrewDB Metastore 恢复挂载信息，按需打开数据库。每个 Catalog 选择独立或托管实现。单个事务允许跨库读，持久写限定在一个挂载库内。
 
 **三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器与 Cellar 固定对应表已确认的 `(table, commit)` 视图，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
 
 | 组件 | 职责 |
 | --- | --- |
-| Object-Native MetaStore（`brew-metastore`） | 载荷透明的对象存储原生协议底座：提供仅依赖 `put_immutable` 与 `If-Match` CAS 的 Store Contract（C1–C9）、打开期 `probe_conditional_writes`、通用 Head Log（`Writer`/`Reader`/`Collector`、Copy Rule、不确定写 `PreparedAttempt`、增量 Checkpoint Pack 容器）与 JSON Lease Fencing，单一协议统一覆盖 S3/GCS/Azure、耐久本地目录（`file://`）与 `mem://`；零外部元数据数据库。 |
+| BrewDB Metastore (`brew-metastore`) | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
-| FileSystem（文件系统） | 通过统一的路径或 URI 入口选择后端，按用途校验能力，通过已绑定的文件句柄执行本地缓冲/直通 I/O 与缓存加速。 |
-| Cellar（对象存储原生列式存储） | 基于 `brew-metastore` 托管 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
-| Catalog（SQL 目录） | 管理 SQL 命名空间（`CatalogSet`）、稳定 `UUIDv7` 对象标识、约束与依赖，构造带版本表定义，并通过 `CommitParticipant` 将 SQL DDL 与目录变更并入 Cellar 的 `catalog/` Name Registry 与表 Head Log 原子提交。 |
+| `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
+| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
+| Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
 
-[Cellar](../design/cellar.md) 定义统一的对象存储原生表格式与状态机协议，单一协议透明覆盖对象存储、本地目录与内存，彻底消除双轨 Catalog 维护成本。未来可将可写的 Iceberg 库作为独立的 AttachedDatabase 挂载到同一 Engine；外部写入方须遵循同一条件写提交协议，禁止绕过 Head Log 直接发布文件。只需扫描普通文件时，提供数据源即可，无须实现完整的挂载库。
+[Cellar](../design/cellar.md) 确定表格式和读写语义。Engine 为每个 Catalog 选择一种权威发布路径，所有写者必须遵循同一路径。未来 Iceberg 等挂载库可使用自身的 Catalog。扫描普通文件只需数据源。
 
 ### Catalog 与名称解析
 
@@ -77,11 +77,11 @@ Binder 在事务读视图内按下表解析已有表和视图。查询和 DML �
 
 ### 对象存储原生 Metastore、持久化与恢复边界
 
-Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[对象存储原生 MetaStore 与事务详细设计](../design/metastore-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
+在独立模式下，Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[对象存储原生 MetaStore 与事务详细设计](../design/metastore-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
 
 | 存储与数据域 | 内容 | 持久化、损坏与恢复语义 |
 | --- | --- | --- |
-| 权威存储面（`cellar/v1/`） | `catalog/` Name Registry Head Log（库/表注册、认证凭据、SQL 定义与依赖）、每表独立 Head Log（`head`/`wal/`/`records/`/`checkpoints/`）、`leases/*.json` 与 `transactions/<id>/{intent,decision}` | **Fail-Closed**：`catalog/` 损坏拒绝启动；单表引用对象缺失或校验失败（BLAKE3/CRC32C/未知 `format`/`features`/Action）精确拒绝该表，隔离其他健康表。对象存储下容忍节点及本地盘故障；本地目录（`file://`）经 staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor 承诺**进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全** |
+| 权威存储面（`cellar/v1/`） | `catalog/` Name Registry Head Log（库/表注册、SQL 定义与依赖）、每表独立 Head Log（`head`/`wal/`/`records/`/`checkpoints/`）、`leases/*.json` 与 `transactions/<id>/{intent,decision}` | **Fail-Closed**：`catalog/` 损坏拒绝启动；单表引用对象缺失或校验失败（BLAKE3/CRC32C/未知 `format`/`features`/Action）精确拒绝该表，隔离其他健康表。对象存储下容忍节点及本地盘故障；本地目录（`file://`）经 staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor 承诺**进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全** |
 | 本地加速缓存 | 内存 `TableState`、共享 `BufferManager` 块缓存（`.vortex` / 主键 LSM-SST / DV 块）与表定义派生缓存 | 仅用于加速，可随时清空并在打开或轮询时从已提交 Head Log 与增量 Checkpoint Pack 无损重建 |
 
 每张表由写单元租约（`leases/writer.json` 或多表消费槽租约）协调写入权，安全性唯一依赖写入 `head.lease` 的单调 `generation`（绝不依赖主机时钟）。读者全程零写入，按三段式 GC 规则（日志 10 min、退役数据/DV/SST/Blob `T = 1 h + T/12`、孤儿 `RetireFiles`）回收空间。
@@ -171,7 +171,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 
 ## 3. 事务管理、读视图与原子提交
 
-Cellar 基于统一的对象存储原生 Head Log 协议承载事务语义：
+以下为独立模式的事务实现。托管模式通过 Metastore 实现相同的提交和可见性保证。
 - **单表事务**：折叠为目标表 Head Log 的**单条原子记录**，经单次 Head CAS 严格定序并本地校验守卫，提供读己之写与读依赖写可串行化（不变量 I12）。
 - **跨表多表事务（2PC）**：跨表写入经 `transactions/<id>/{intent,decision}` 与各参与表 Head Log 的 `Prepare`/`Resolve` 两阶段提交保证**写侧原子提交（全有或全无，不变量 I6）**。
 - **明确的一致性边界（No Cross-Table Atomic Snapshot Isolation）**：跨表事务**不提供跨表原子快照隔离**——各参与表随各自 Head Log 的 `Resolve` 独立生效，并发读者在多个表完成 `Resolve` 的短暂窗口内可能看到一表已更新而另一表仍为旧版本。本架构绝不承诺单库跨表快照隔离或跨表一致读快照（未来若需跨表一致读，可将“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量作为显式取舍另行演进）。
@@ -336,7 +336,7 @@ Memory Manager 只能重新分配实际归还的额度。申请不得无限等�
 
 ### 文件系统、对象存储与 I/O 路径
 
-Cellar 的持久化层通过 `brew-metastore` 的统一条件写对象存储接口（Store Contract C1–C9）覆盖对象存储（S3/GCS/Azure）、耐久本地目录（`file://`）与内存（`mem://`）。本地 `FileSystem` 接受路径或 URI 并绑定句柄，按用途校验读/写/持久化与 `O_DIRECT` 能力，能力不足时在产生任何副作用前拒绝请求。本地磁盘在对象存储模式下仅承担块缓存与算子 Spill，严禁跨本地盘与远端提交。
+Cellar 文件通过 [brew-filesystem](../design/runtime.md) 访问。Runtime 管理准入、缓存与调度。托管表通过 Metastore 发布文件引用，独立表通过 Head CAS 发布。
 
 **路径只用于定位文件。** 原生库的缓存块、文件句柄和在途请求都须绑定库标识、文件标识和物理版本。同一路径切换到新文件后，旧查询和在途 I/O 仍可访问旧版，新读视图使用新版。外部文件被任意原地修改时，不保证重复读取的结果一致。
 
@@ -488,7 +488,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 - 物理计划与每次执行的运行状态分离。数据库和库内对象的稳定标识、表定义版本及读视图应能跨节点传递，不依赖进程内地址。
 - 批次可经 Exchange 在节点间传输，传输格式独立于进程内布局。参与节点须使用一致的读视图，跨节点写入须有统一的提交或回滚结果。重试须保留原读视图，写入重试前须确认提交结果，避免重复发布。
 
-Cellar 存储与元数据层从首版即采用对象存储原生协议（统一覆盖 `s3://`/`gs://`/`az://`、`file://` 与 `mem://`）；多节点 MPP 查询执行、多副本共享读与多写者扩展保留为后续演进阶段。若未来需要跨表一致读，可另行引入“多表共享单 Head Log”或全局 `(table, commit)` 前沿向量方案。
+两种模式均保留单表读视图和跨表写原子性。跨表一致读、多节点 MPP、共享读副本与多写者扩展留待后续阶段。
 
 未来持久化的用户定义函数（UDF）归所属库的 Catalog 管理，复用第 2 节的查找、绑定、执行和计划失效机制。若允许动态增删重载，校验范围需覆盖可能改变绑定结果的候选集合。例如，原来 `INTEGER` 实参经隐式转换调用 `f(BIGINT)`，新增 `f(INTEGER)` 后，即使原定义未变，也须重新绑定。
 

@@ -2,7 +2,7 @@
 
 [中文](../../zh/design/query-engine.md) · English
 
-> **Architectural Baseline**　The BrewDB query engine runs natively over the unified Object-Native Cellar foundation (aligned with the Cayenne design): zero external metadata database and no standalone hot-write log tier. All read paths integrate directly with per-table confirmed Head Log views (`S`/`G`/`T`), immutable `.vortex` files, object/inline Deletion Vectors, writer Mem-tier and Head Log inline small writes, and the 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`). Single-table transactions collapse into a single atomic Head record guaranteeing read-dependent-write serializability (Invariant I12); cross-table transactions guarantee **write-side atomic all-or-nothing commits via 2PC (Invariant I6)** and explicitly provide **no cross-table atomic snapshot isolation**.
+> **Target architecture.** Cellar defines one [Catalog contract](metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 This is the sixth subsystem detailed design document for the BrewDB standalone rewrite. It extends [Product Positioning and Design Goals (L0)](../arch/goal.md) and Sections 2, 3, 4, 5, 6, and 9 of [System Architecture (L1)](../arch/architecture.md), staying 100% aligned with [Cargo Workspace, Crate Topology, and Foundational Contracts](workspace.md), [Runtime & Pipeline](runtime.md), [Vector Engine & Functions](vector-engine.md), [MetaStore & Transactions](metastore-txn.md), and [Cellar Storage Engine](cellar.md). It specifies the implementation-ready engineering design for the four Layer 3 crates: `brew-parser`, `brew-planner`, `brew-exec`, and `brew-formats`.
 
@@ -22,7 +22,7 @@ Strictly following the 5-layer unidirectional DAG (Layer 0 → Layer 4) defined 
 Key decoupling guardrails:
 
 1. **Zero separate `FunctionRegistry`:** All built-in scalar, aggregate, specialized window, and table functions are registered once into the reserved `system` database's Catalog by `brew-functions` at Engine startup ([vector-engine.md](vector-engine.md) Section 6.1). `brew-planner`'s Binder resolves signatures directly through `brew-catalog` against the `system` Catalog with no second registry.
-2. **Zero heavy-format contamination in `brew-cellar`:** `parquet`, `csv`, JSON, and general `arrow` ecosystem crates live strictly inside `brew-formats`; `brew-cellar` depends only on Layer 0 and Layer 1 (`brew-metastore`, `brew-txn`, `brew-vortex`) with zero heavy external format dependencies.
+2. **Zero heavy-format contamination in `brew-cellar`:** `parquet`, `csv`, JSON, and general `arrow` ecosystem crates live strictly inside `brew-formats`; `brew-cellar` depends only on Layer 0 and Layer 1 (`brew-txn`, `brew-vortex`) with zero heavy external format dependencies.
 3. **No bypass ShortCircuit execution model:** Every query, primary-key point lookup, DML statement, and external batch write runs uniformly on `brew-pipeline` (Layer 0), sharing `WorkerPool`, cancellation, memory accounting, `WaitCause` suspension, and Query Profiler instrumentation.
 
 ### 1.2 End-to-End Query and Write Dataflow Architecture

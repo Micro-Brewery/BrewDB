@@ -2,7 +2,7 @@
 
 [中文](../zh/roadmap.md) · English
 
-> **Architectural Baseline**　This roadmap directly extends the finalized L0/L1 architecture and all 7 L2 subsystem detailed designs over the unified Object-Native Cellar protocol (one protocol covering S3/GCS/Azure, `file://`, and `mem://`, with zero external metadata database or coordination service). Bounded strictly by the **21 finalized workspace members (19 library crates + 2 binaries)**, it organizes the standalone single-node rewrite into **6 milestone phases (M0–M5) / 27 independently PR-verifiable fine-grained Slices (plus 1 optional deferred evolution Slice `M5.5`)**. Single-table transactions guarantee serializability via one Head CAS (Invariant I12); cross-table transactions guarantee **write-side atomic commits (all-or-nothing, Invariant I6)** via 2PC **without providing cross-table atomic snapshot isolation**.
+> **Delivery order.** M0.4 unifies file access. M1 verifies transactions and recovery in BrewDB Metastore. M2 delivers `BrewCatalog` first. M3–M5 use managed tables by default. Standalone work ON.1–ON.5 runs in parallel after managed contract verification and has its own acceptance gate.
 
 ## 1. Document Positioning and Execution Principles
 
@@ -16,7 +16,7 @@ This roadmap sits at the engineering execution layer of the repository documenta
 ### 1.2 Four Hard Engineering Principles
 
 1. **Bounded PR Scope (1–2 PR Closure):** Every Slice closes cleanly within 1–2 independently reviewable and mergeable PRs, avoiding multi-week unreviewable mega-branches.
-2. **Explicit Dependencies (DAG + Parallel Tracks):** All Slices obey the 5-layer unidirectional DAG in [workspace.md](design/workspace.md); once `M0.1`–`M0.2` freeze `brew-common` and `brew-vector` shared data-plane contracts and CI guardrails, 4 decoupled workstreams run in parallel without blocking on a single bottleneck.
+2. **Explicit dependencies.** Follow the five layers in [Workspace](design/workspace.md) and parallelize according to Section 3.
 3. **Gates First (Positive & Negative Automated Verification):** Every Slice ships with mandatory automated verification (including Store Contract C1–C9 positive/negative suites, protocol invariant I1–I16 model checks, compressed vs. forced-`Flat` differential checks, and tight-`QueryBudget` forced-Spill zero-OOM equivalence).
 4. **Contracts First (Traits / Schemas / Guardrails Before Logic):** Freeze `brew-common` foundational contracts (incl. pure logical `Schema`/`Field` and modular dotted config framework), `brew-vector` core data plane (11-`Form` `Vector` / schema-free hot-path `Chunk` / `Selection` / `BufferPin` borrowing / `DictIdentity`), shared Runtime/Pipeline foundations, Store Contract C1–C9 abstractions, and CI dependency guardrails in M0, and enforce "Contract-First PRs" at M1–M5 entry Slices to eliminate temporary placeholders and cross-layer rework.
 
@@ -32,44 +32,48 @@ This roadmap aligns strictly with Section 6 (Phase 1 Non-Goals and Future Evolut
 
 | Phase | Phase Name & Core Objective | Core Slices | End-to-End Phase Capability | Phase Exit Gate |
 | --- | --- | --- | --- | --- |
-| **M0** | **Engineering Foundation, Data Plane & Store Contracts:** Establish the 21-member Workspace, `brew-vector` core data plane, shared Runtime/Pipeline skeleton, and conditional-write store layer | `M0.1`–`M0.4` (4) | Compilable 5-layer Workspace, frozen `brew-vector` 11-`Form` data plane & `DictIdentity` contract, lost-wakeup-free Morsel skeleton compiled against real `Chunk`, hierarchical memory & S3-FIFO block cache, conditional-write store across S3/`file://`/`mem://` | Zero violations of all 8 dependency guardrails (incl. zero `brew-runtime` dep in `brew-vector`); `Buffer::Pinned` alignment & `DictIdentity` gates pass; 100k suspend/wake races with 0 lost wakeups; Store Contract **C1–C9** positive/negative pass; `file://` random `SIGKILL` recovery 100% pass |
-| **M1** | **Cellar Object-Native Metastore Core:** Build Head Log, lease fencing, incremental Checkpoint Packs, cross-table 2PC, and 3-part GC | `M1.1`–`M1.5` (5) | Payload-opaque Head Log + deterministic `TableState` + `catalog/` Name Registry + cross-table 2PC write atomicity + reader-write-nothing 3-part GC | Stateright-style model checking passes positive `holds` and negative `rule-required` counterexamples across all **I1–I16**; 100% trace replay pass; 2-RTT cold open & `READ_BACK_WAIT` convergence pass |
-| **M2** | **Vortex, Primary-Key Index & Table Storage Closure:** Complete in-house columnar format, 4 KiB PK LSM-SST, Mem-tier, DV, stats, TTL & Compaction | `M2.1`–`M2.5` (5) | Standalone object-native Cellar table engine supporting reads, writes, PK lookups, updates, compaction, and GC with zero SQL dependency | Strict-standard `brew-vortex` bidirectional cross-read/write 100% parity with official reference; 13-codec zero compression regression; PK Bloom miss rejection >99%; **I16** atomic shadow clear & manual `REWRITE` / independent Index Compaction pass |
+| **M0** | **Engineering Foundation, Data Plane & Store Contracts:** Establish the 22-member Workspace, `brew-vector` core data plane, shared Runtime/Pipeline skeleton, and conditional-write store layer | `M0.1`–`M0.4` (4) | Compilable 5-layer Workspace, frozen `brew-vector` 11-`Form` data plane & `DictIdentity` contract, lost-wakeup-free Morsel skeleton compiled against real `Chunk`, hierarchical memory & S3-FIFO block cache, conditional-write store across S3/`file://`/`mem://` | Zero violations of all 8 dependency guardrails (incl. zero `brew-runtime` dep in `brew-vector`); `Buffer::Pinned` alignment & `DictIdentity` gates pass; 100k suspend/wake races with 0 lost wakeups; Store Contract **C1–C9** positive/negative pass; `file://` random `SIGKILL` recovery 100% pass |
+| **M1** | **BrewDB Metastore and transactions** | `M1.1`–`M1.4` (4) | System metadata, conditional transactions, durable decisions and recovery | Concurrent conflicts, idempotence, process crashes and lost replies verified |
+| **M2** | **Managed Cellar, Vortex and table storage** | `M2.1`–`M2.8` (8) | BrewCatalog supports creation, reads, writes, point lookups, updates, compaction, GC and restart | Managed contract suite passes. Strict-standard `brew-vortex` bidirectional cross-read/write 100% parity with official reference; 13-codec zero compression regression; PK Bloom miss rejection >99%; **I16** atomic shadow clear & manual `REWRITE` / independent Index Compaction pass |
 | **M3** | **Vector Engine Kernels & Minimal SQL Closure (Walking Skeleton):** Complete `brew-vector` operator primitives, `brew-expr`, `brew-functions`, SQL frontend, and basic execution | `M3.1`–`M3.4` (4) | In-process `brew-engine` running end-to-end DDL, DML, scans, PK lookups, and basic analytical SQL across both `file://` and S3-compatible object storage | 11 `Form`s × `Selection` × `Validity` 100% equivalent to forced `Flat`; zero separate `FunctionRegistry`; Cellar Scan `S`/`G`/`T` & `QueryExpired` fault injection pass; dual-store end-to-end SQL suite green |
 | **M4** | **Full Optimizer, Spillable Heavy Operators & External Formats:** Add decorrelation, DPccp, full spillable operators, I12 DML & `brew-formats` | `M4.1`–`M4.5` (5) | Full analytical SQL capability (TPC-H / ClickBench / correlated subqueries / windows), bounded-memory spill, I12 serializable DML, and 5 external formats | 100% DuckDB differential equivalence on core analytical suites; DPccp 20-run byte-identical determinism; 5%–15% `QueryBudget` forced-Spill zero-OOM equivalence; zero heterogeneous dictionary mismerge; zero heavy-format leak in `brew-cellar` |
 | **M5** | **Server Layer, Dual Protocols & Observability Delivery:** Ship standalone `brewdb`, BrewTap V1, `brewtap` CLI, PG Wire v3, security & full acceptance | `M5.1`–`M5.4` (4) + opt `M5.5` | Deployable standalone single-node service with dual protocols, TLS/SCRAM/Token, two-tier authz, 18 `system.*` views, Ops HTTP & full benchmark verification | BrewTap single-in-flight / TCP backpressure / `< 100 ms` cancel release pass; `psql`/`tokio-postgres`/`psycopg`/JDBC green; fail-closed boot & graceful shutdown 0 leaks; begin L0/L1 DuckDB ≥10× & zero-regression vs. `main` benchmark gates |
+| **ON** | **Standalone Cellar catalog** | `ON.1`–`ON.5` (5) | Head Log, leases, checkpoint packs, 2PC and GC | M2.3 trace parity, two-RTT cold open, uncertain outcome resolution and I1–I16 positive and negative tests |
 
 ## 3. Parallel Development Topology (DAG & Convergence Points)
 
-Once `M0.1` freezes shared types, error taxonomy, directory layout, and CI dependency guardrails, `M0.2` immediately freezes the `brew-vector` core data-plane contracts (while verification harness `H1` kicks off in parallel); from there the team fans out against the real `Chunk` and 11 `Form` types into **4 decoupled parallel workstreams** ((1) Runtime & Metastore foundation, (2) columnar file & PK storage, (3) vector execution kernels & SQL frontend, (4) verification & model-checking harness), converging at four milestones: **M2 Storage Closure → M3 Walking Skeleton → M4 Analytical Engine → M5 Standalone Server**:
+M0.4 leads into M1. Vortex codecs in M2.4 and vector kernels in M3.1 may start early on their own prerequisites. M2.3 verifies managed metadata end to end. M2.8 integrates file-backed tables and M3.4 exercises them through SQL. Arrows indicate prerequisites.
 
 ```mermaid
 flowchart LR
     M01["M0.1 Workspace Skeleton & Dep Gates"]
     M02["M0.2 brew-vector Core Data-Plane Contracts"]
 
-    subgraph T1["Track 1 · Runtime & Object-Native Metastore Foundation"]
+    subgraph T1["Main path · Filesystem and managed metadata"]
         direction LR
         M03["M0.3 Runtime & Pipeline Skeleton"]
         M04["M0.4 Conditional Writes & Store C1–C9"]
-        M11["M1.1 Head Log & Write Protocol"]
-        M12["M1.2 Uncertain Writes & Lease Fencing"]
-        M13["M1.3 State Machine / Checkpoint Pack / Readers"]
-        M14["M1.4 catalog Registry & Cross-Table 2PC"]
-        M15["M1.5 3-Part GC & I1–I16 Model Checking"]
-        M03 --> M03d["M0.3d Managed allocation"] --> M03e["M0.3e Metrics"] --> M03f["M0.3f Process logging"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M15
+        M11["M1.1 Metastore contract"]
+        M12["M1.2 Durable metadata"]
+        M13["M1.3 Atomic decisions"]
+        M14["M1.4 Transactions and recovery"]
+        M21["M2.1 CellarCatalog and state"]
+        M03 --> M03d["M0.3d Managed allocation"] --> M03e["M0.3e Metrics"] --> M03f["M0.3f Process logging"] --> M04 --> M11 --> M12 --> M13 --> M14 --> M21
     end
 
     subgraph T2["Track 2 · Columnar Format & Table Storage"]
         direction LR
-        M21["M2.1 In-House brew-vortex (13 Codecs)"]
-        M22["M2.2 4 KiB PK LSM-SST (primary_key_lsm_v1)"]
-        M23["M2.3 Mem-tier / Inline Writes & I16"]
-        M24["M2.4 Deletion Vectors & Coverage"]
-        M25["M2.5 Stats / TTL / Compaction / REWRITE"]
-        M21 --> M22
-        M22 --> M23
-        M23 --> M24 --> M25
+        M24["M2.4 In-House brew-vortex (13 Codecs)"]
+        M25["M2.5 4 KiB PK LSM-SST (primary_key_lsm_v1)"]
+        M26["M2.6 Mem-tier / Inline Writes & I16"]
+        M27["M2.7 Deletion Vectors & Coverage"]
+        M28["M2.8 Stats / TTL / Compaction / REWRITE"]
+        M22["M2.2 BrewCatalog"]
+        M23["M2.3 Managed contract tests"]
+        M21 --> M22 --> M23 --> M25
+        M24 --> M25
+        M25 --> M26 --> M27 --> M28
+
     end
 
     subgraph T3["Track 3 · Vector Kernels & SQL Frontend"]
@@ -88,18 +92,19 @@ flowchart LR
 
     M01 --> M02
     M02 --> M03
-    M02 --> M21
-    M03d --> M21
+    M02 --> M24
+    M03 --> M24
     M02 --> M31
     M01 --> H1
 
     H1 -.->|"verifies"| M04
-    H2 -.->|"verifies"| M15
-    M13 --> M22
-    M15 --> M23
+    H2 -.->|"verifies"| ON5
+    M23 --> M32
+    M23 --> ON1["ON.1 Head Log"] --> ON2["ON.2 Lease"] --> ON3["ON.3 Replay"] --> ON4["ON.4 2PC"] --> ON5["ON.5 GC + I1–I16"]
+    M28 --> ON5
 
     G_M2(("Gate M2 · Cellar Storage Closure"))
-    M25 --> G_M2
+    M28 --> G_M2
 
     subgraph S3["M3 · Walking Skeleton Convergence"]
         direction LR
@@ -153,33 +158,34 @@ flowchart LR
 
 ## 4. Module Interface Freeze Stages and Contract-First Rules
 
-To prevent both "widespread rework from temporary placeholder types when foundational data planes lag" and "rigid signatures from locking high-level APIs before real downstream constraints surface", all 21 workspace members follow a **three-tier staged interface freeze policy**.
+To prevent both "widespread rework from temporary placeholder types when foundational data planes lag" and "rigid signatures from locking high-level APIs before real downstream constraints surface", all 22 workspace members follow a **three-tier staged interface freeze policy**.
 
 ### 4.1 Three-Tier Interface Freeze Policy
 
-1. **Document-Level Contracts (Completed):** The finalized L0/L1 architecture docs and all 7 L2 subsystem detailed designs already lock down the 21 members' responsibility boundaries, 5-layer unidirectional DAG, 15 typed IDs and `commit`/`seq` dual numbering, Store Contract (C1–C9), protocol invariants (I1–I16), and BrewTap V1 / PG Wire specifications as the single semantic baseline.
+1. **Design baseline.** Follow the [workspace](design/workspace.md) target graph and [catalog contract](design/metastore-txn.md). M1.1 reviews the persistence mechanism for managed commits.
 2. **Layer 0/1 Shared Cross-Track Code Interfaces (Frozen in M0):** Every foundational type, data-plane structure, and base trait shared directly across parallel tracks is frozen as real compilable Rust code in M0 with zero temporary placeholders:
    - **`M0.1` (`brew-common` & LCA boundary alignment):** Freezes pure-`std` zero-external-dep 10 cross-layer typed IDs, `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`), relocated LCA contracts in target crates, and all 8 CI dependency guardrails;
    - **`M0.2` (`brew-vector` data plane):** Freezes `VECTOR_SIZE = 8192`, 3-state `Buffer<T>` & `BufferPin` borrowing, `Validity`/`Live<'l>`, `Selection`, 16B `StringView`, all 11 `#[non_exhaustive] Form`s, physical `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `DictIdentity`, and minimal constructors—letting `brew-pipeline` and `brew-vortex` compile directly against real types from Day 1;
-   - **`M0.3` (`brew-runtime` / `brew-pipeline`):** Freezes `WorkerPool`/`MemoryManager`/`BufferManager`/`FileSystem`/`IoManager` resource traits and the `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` execution skeleton;
-   - **`M0.4` (`brew-metastore` Store C1–C9):** Freezes conditional-write store primitive traits (`put_immutable`/`If-Match` CAS/`probe_conditional_writes`) and the Store Contract (C1–C9) positive/negative conformance interface.
+   - **`M0.3` (`brew-runtime` / `brew-pipeline`):** Freezes `WorkerPool`/`MemoryManager`/`BufferManager`/`IoManager` resource traits and the `Source`/`Operator`/`Sink`/`PipelineSchedule`/`TaskState`/`CancelToken` execution skeleton;
+   - **`M0.4` (`brew-filesystem` Store C1–C9):** Freezes conditional-write store primitive traits (`put_immutable`/`If-Match` CAS/`probe_conditional_writes`) and the Store Contract (C1–C9) positive/negative conformance interface.
 3. **Subsystem External Boundary Interfaces (Frozen via "Contract-First PRs" at Entry Slices):** Upper subsystems in M1–M5 are intentionally NOT locked in M0; instead, upon entering each phase's entry Slice, teams enforce a strict **Contract-First PR** two-step workflow:
    - **Step 1 (Contract PR):** The first small PR introduces only the subsystem's public Rust traits, core struct/enum signatures, `prost` Protobuf schemas, wire frame definitions, and error-code mappings with minimal compile stubs and doc comments; once reviewed and merged, downstream parallel tracks immediately build against the stable signatures;
    - **Step 2 (Implementation & Gate PRs):** Subsequent PRs populate internal algorithms, fault injection, and automated acceptance gates atop the frozen signatures; any necessary breaking change to a frozen cross-crate signature must land via an explicit PR updating all affected callers and the corresponding L2 design doc in sync.
 
-### 4.2 Core Rust Interface Freeze Matrix Across All 21 Workspace Members
+### 4.2 Core Rust Interface Freeze Matrix Across All 22 Workspace Members
 
 | # | Member | Layer / Kind | Freeze Mechanism | Entry Freeze Slice | Frozen Public Interfaces (Traits / Types / Schemas / Protocols) |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `brew-common` | Layer 0 · `lib` | Frozen in M0 | `M0.1` | 10 cross-layer typed IDs (incl. `CommitNumber`/`SequenceNumber`), `LogicalType`, pure logical `Schema`/`Field`, `BrewError`/`ErrorKind` (unified `Fenced`), modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / `TableConfigOverrides`) |
 | 2 | `brew-vector` | Layer 0 · `lib` | Frozen in M0 + Extension | `M0.2` (data plane), `M3.1` (kernels) | `M0.2` freezes `Vector`, 11 `Form`s, `Data`, schema-free hot-path `Chunk` (with `validate_against(&brew_common::Schema)`), `Buffer<T>`, `BufferPin`, `validate_vector_chunk_size`, `Validity`/`Live<'l>`, `Selection`, `StringView`, `DictIdentity`; `M3.1` freezes `for_each_layout!` primitives & dictionary check kernels |
-| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`, `FileSystem`/`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`FileId`/`BlockId`/`CachedBlockPin`, `OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
+| 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
-| 5 | `brew-metastore` | Layer 1 · `lib` | Frozen in M0 + Contract PR | `M0.4` (Store), `M1.1` (Head Log) | `M0.4` freezes conditional-write store primitives & C1–C9 harness; `M1.1`–`M1.5` contract PRs freeze `head`/Record/`wal/` Protobuf schemas, `Writer`/`Reader`/`PreparedAttempt`, Lease JSON, Checkpoint Pack & `Collector` |
+| 5 | `brew-metastore` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Backend open. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
-| 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.1` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
-| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M1.3` (extended in `M2.2`–`M2.5`) | `M1.3` freezes `TableState`, Protobuf Actions, `apply(state, record)` & read views; `M1.4` freezes `catalog/` & 2PC schemas; `M2.2`–`M2.5` freeze `TableStorage` (`batch_lookup`/`batch_fetch`/Mem-tier/DV/`TtlSpec`/`ReplaceFiles`) |
-| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M1.4` (persistence), `M3.2` (SQL) | `M1.4` freezes `CatalogCommitParticipant` & `catalog/` Name Registry persistence contract; `M3.2` freezes `CatalogSet`, immutable `TableDefinition`, `ResolutionFingerprint` & built-in function catalog entries |
+| 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
+| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
+| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | Contract-First PR | `M3.2` | SQL `Parser` entry point, immutable statement/expression `AST` definitions, and lexical/syntax `Span` error contract |
@@ -193,9 +199,9 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 20 | `brewdb` | Layer 4 · `bin` | Contract-First PR | `M5.1` | Server CLI flags, 4-layer precedence config loading, `SIGTERM`/`SIGINT` graceful shutdown signal contract, and exit-code conventions |
 | 21 | `brewtap` | Layer 4 · `bin` | Contract-First PR | `M5.2` | Client CLI flags, REPL/script execution contract, `Ctrl-C` cross-connection `Cancel` semantics, streaming ingest CLI options, and `EXPLAIN ANALYZE` output formatting |
 
-## 5. Fine-Grained Slice Inventory (M0–M5: 27 Core Slices + 1 Optional Evolution Slice)
+## 5. Implementation plan (29 main slices, 5 standalone slices and 1 optional evolution slice)
 
-> Every crate referenced below matches the finalized **21 workspace members (19 libs + 2 bins)** in [workspace.md](design/workspace.md) 100%, with zero invented or deprecated names.
+> The current workspace has 19 libraries and two binaries. M0.4 adds `brew-filesystem` for a target of 20 libraries and two binaries, 22 product crates plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
 
 ---
 
@@ -207,7 +213,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** None (initial kickoff).
 - **Core Deliverables** (see [workspace.md](design/workspace.md) Sections 2–6):
   - Initialize `crates/` (19 libraries) and `bins/` (`brewdb`, `brewtap`) layout with shared root `Cargo.toml` dependency declarations;
-  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-metastore::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
+  - Freeze pure-`std` zero-external-dep cross-layer contracts in `brew-common`: 10 cross-layer IDs (`DatabaseId`, `SchemaId`, `TableId`, `ColumnId`, `UserId`, `QueryId`, `TxnId`, `AttemptId`, `CommitNumber`, `SequenceNumber`), core `LogicalType` rules, pure logical `Schema`/`Field` (no `ColumnId`, permits duplicate/derived columns), `BrewError`/`ErrorKind` (unified `Fenced`), and modular dotted config framework (`config_namespace!` / `ConfigField` / `ConfigExtension` / `ConfigOptions` / 6-level precedence / atomic validation / 4-layer snapshots / `TableConfigOverrides`); document LCA crate ownership boundaries for local contracts (`brew-vector::BufferPin`, `brew-runtime::{CachedBlockPin, OpenPurpose, CachePolicy, FileId, BlockId, MemoryManagerConfig}`, `brew-txn::ViewLag`, `brew-cellar::{TableReadView, ReadView, Visibility, DeleteKind, WriteId, FileSeq}`, `brew-cellar::LeaseGeneration`, `brew-formats::{FileFormat, FileSource}`), keeping unstarted downstream crates as minimal skeletons until their respective Slices;
   - Implement automated enforcement for all 8 architectural dependency guardrails in `xtask` and `deny.toml` (via `cargo metadata --format-version 1` and `cargo-deny`).
 - **Mandatory Automated Acceptance Gate:**
   - `cargo check --workspace --all-targets` passes with zero warnings;
@@ -244,83 +250,63 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 #### `M0.4` · Conditional-Write Store Primitives & Store Contract (C1–C9) Conformance Suite
 
-- **Crates:** `brew-metastore` (store primitives layer), `xtask` (fault-injection / conformance harness).
+- **Crates:** `brew-runtime`, `brew-filesystem` (store primitives layer), `xtask` (fault-injection / conformance harness).
 - **Prerequisites:** `M0.1`, `M0.3` through `M0.3f`.
 - **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 2):
+  - Extract the filesystem from Runtime, delete `runtime::fs` without forwarding and migrate callers, configuration, metrics and tests. Update Cargo and xtask membership and dependency rules. Remove the skeleton dependency from Cellar to Metastore.
   - Abstract unified conditional-write store primitives: `put_immutable` (Create-if-absent: S3 `If-None-Match: *`, GCS `ifGenerationMatch=0`, local `file://` staged file + `sync_all` + `link` + dir sync) and `If-Match` ETag CAS; mandatory open-time `probe_conditional_writes`;
-  - Implement all three backends: S3-compatible object store (covering S3/GCS/Azure semantics), durable local directory `file://` (with timestamp floor preventing ETag reuse and uncertain-write fd/dir sync barrier; **explicitly process crash/kill safe only—no OS-crash or power-loss guarantee**), and in-memory `mem://`;
+  - Implement all three backends: S3-compatible object store, durable local directory `file://` (with timestamp floor preventing ETag reuse and uncertain-write fd/dir sync barrier; **explicitly process crash/kill safe only—no OS-crash or power-loss guarantee**), and in-memory `mem://`;
   - Build reusable fault-injecting proxy store (dropped responses, duplicate deliveries, delayed CAS, condition-ignoring, ETag-reissuing, sync-dropping, clock skew).
 - **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 2.3 & Section 10.2 Item 1):
+  - Check old-handle identity, side-effect-free capability rejection, cache routing, direct I/O fallback, config keys and single metric registration. S3 compatibility tests give no GCS or Azure coverage.
   - S3-compatible store (local MinIO/S3 mock), durable `file://`, and `mem://` pass 100% of **Store Contract C1–C9** positive conformance tests;
   - Condition-ignoring, ETag-reissuing, and sync-dropping negative wrappers fail `probe_conditional_writes` or C1–C9 checks 100% of the time;
   - `file://` process-kill suite (100+ rounds of random `SIGKILL` between writes) preserves 100% of returned writes on reopen (C9).
 
 ---
 
-### Phase M1 · Cellar Object-Native Metastore Core (5 Slices)
+### M1 · BrewDB Metastore and transactions (4 slices)
 
-#### `M1.1` · Head Log Structure, Write Path, Copy Rule & Group Commit
+#### `M1.1` · Metadata contract and persistence selection
 
-- **Crates:** `brew-metastore`.
-- **Prerequisites:** `M0.4`.
-- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 3–4.4):
-  - Define `prost` Protobuf schemas for `head`, Record, and `wal/` Batch (no `map`, no floats, single-encode raw-byte copy, 20-digit zero-padded commit numbers, per-table `format` + `features` including `newest-payload`);
-  - Enforce fixed protocol constants and budget invariants: `H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` (`> 16 KiB` spills to `records/<commit>-<attempt>` with BLAKE3), `newest_payload <= 4 MiB`, batch index max `1,024`, `R <= B`, and `H >= B + R + M`;
-  - Implement payload-opaque `Writer`, `Reader`, `Writer::prepare_group` Group Commit, all 6 Copy Rule sub-rules, and background batch sealing (`wal/<first_commit>`), guaranteeing zero acknowledgement prior to Head CAS success (I1, I2).
-- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 2):
-  - Stress across `H`/`B`/`K`/`16 KiB` spill and `4 MiB` `newest_payload` concurrent uploads; concurrent sealers produce byte-identical batch objects; takeover writer materializes failed `newest_payload` uploads before publishing the next Head.
+- **Prerequisites:** `M0.4`. Separate system objects and managed records in `brew-metastore`. Specify stable identity, expected versions, atomic write sets, attempt IDs, decision lookup, durable acknowledgement and recovery scope. Higher layers interpret Cellar Actions.
+- **Acceptance:** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations. An in-memory implementation alone cannot pass M1.2 durability tests.
 
-#### `M1.2` · Uncertain Writes & Lease Fencing Protocol
+#### `M1.2` · Durable system metadata
 
-- **Crates:** `brew-metastore`.
-- **Prerequisites:** `M1.1`.
-- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 4.5 & 5):
-  - `AttemptId` and `PreparedAttempt` 3-way resolution (`accepted`/`rejected`/`unresolved`): 2 s parallel idempotent resend (max 3 copies), 5 s unreadable-Head bound, strict ban on fresh attempts before confirmed `rejected` (I5), `1 h` Evidence Horizon, background new-generation takeover convergence, and writer-side `READ_BACK_WAIT = 1 min` read barrier;
-  - JSON write-unit leases (`leases/writer.json`, `leases/consumer-<slot>-<digest>.json`) and `-request.json` polite handoff; `30 s` lease duration, `10 s` (`1/3`) renewal spanning slow loads, suspend-aware monotonic writer gate closing `2.5 s` (`1/12`) early; sole Head `lease` generation fencing (I3) and once-per-process-per-lease immediate same-identity restart takeover anti-flap.
-- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Items 3–4):
-  - Proxy injects disconnect/5xx/`412` on both landed and non-landed CASes verifying zero misclassifications, zero double-apply (I5), and `READ_BACK_WAIT` blocking;
-  - Slow load >30 s, immediate same-identity restart takeover, misconfigured live-duplicate anti-flap, and consumer-slot grouping mismatch protection all pass.
+- **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
+- **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
 
-#### `M1.3` · Table State Machine, Content-Defined Incremental Checkpoint Packs & Read Path
+#### `M1.3` · Conditional transactions, idempotence and decision lookup
 
-- **Crates:** `brew-metastore` (Checkpoint Pack container), `brew-cellar` (table state machine & read path core).
-- **Prerequisites:** `M1.2`.
-- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 6 & [cellar.md](design/cellar.md) Section 3):
-  - Implement `brew-cellar::TableState`, deterministic pure `apply(state, record)` (tightened validations placed on Writer build path, never breaking replay, Invariant I8), and strictly separated `CommitNumber` (`commit`) vs. `SequenceNumber` (`seq`) dual numbering (maintenance draws zero `seq`, Invariant I9);
-  - Implement single-object incremental Checkpoint Packs (`checkpoints/<commit>`): 16 KiB BLAKE3 content-defined chunking, persistent-tree diff, cadence every `8` sealed batches (backpressure at `32`), `MAX_PACKS = 16`, `< 50%` sparse rewrite, `floor`-only page reuse, and header/trailer magic + per-page BLAKE3 verification;
-  - Implement 2-RTT cold open, conditional GET warm polling (`If-None-Match` 304 zero-body, `S/2` refresh), send-time `S` (default `1 s` / linearizable `0`)/`G = 10 s`/`T = 1 h` timers, explicit missing-object errors (I4), and fail-closed unknown `format`/`features`/Action refusal (I11).
-- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 5 & [cellar.md](design/cellar.md) Section 8.2 Item 3):
-  - Chained hundreds of incremental updates verify `<= 16` Packs, `< 50%` rewrite, and 100% fail-closed refusal on 1-bit corruption or non-pack objects;
-  - Send-time `S`/`G`/`T` bounds, missing-object errors, and unknown `format`/`features`/Action refusal pass 100%.
+- **Prerequisites:** `M1.2`. Validate all expected versions and publish the write set and decision atomically. Bind an attempt ID to one request and resolve unknown outcomes by the original ID.
+- **Acceptance:** At most one writer wins a version race. A failed precondition leaves no partial write. Inject faults before persistence and after persistence but before acknowledgement. Check recovered outcomes, exactly one effect on retry and rejection of mismatched payloads under one ID.
 
-#### `M1.4` · `catalog/` Name Registry, Cross-Table 2PC & `brew-txn` Coordinator
+#### `M1.4` · Transaction coordination and recovery
 
-- **Crates:** `brew-txn`, `brew-cellar`, `brew-catalog` (core registry integration).
-- **Prerequisites:** `M1.3`.
-- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 7 & 9):
+- **Prerequisites:** `M1.3`. Define participant and session state boundaries in `brew-txn`. Verify the lifecycle with Metastore in integration tests while keeping the two libraries independent.
   - Implement `brew-txn` traits (`DatabaseTransactionManager`/`DatabaseTransaction`/`CommitParticipant`), `TransactionCoordinator` (on-demand DB enlistment enforcing multi-DB read / single persistent write DB), and two-layer `TransactionContext` (`Idle`/`InTransaction`/`Failed`) + `TxnState`;
-  - Implement `catalog/` isomorphic Name Registry Head Log in `brew-cellar` (relative DB/table registration, drop-recreate minting fresh `UUIDv7` and table folder) and 5-step cross-table 2PC (`transactions/<id>/intent` → per-table `Prepare` footprint reservation & Cutoff Cap → `create-if-absent` `decision` with `60 s` coordinator deadline → per-table `Resolve` copying decision into table log so readers never read `decision` → delete `intent` strictly before `decision`, returning `CommitOutcomeUnknown` if `intent` vanished);
-  - **Explicitly codify consistency boundary:** write-side atomic commits (I6) with **no cross-table atomic snapshot isolation**.
-- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 6):
-  - Crash/takeover injection across all 5 2PC steps (including `60 s` timeout to `Abort` and late `Commit` after `intent` deletion) confirms all-or-nothing atomicity (I6) and zero misreported commits;
-  - Second persistent write DB rejected with full rollback; `Failed` explicit transactions reclaim reservations promptly.
+- **M1 acceptance:** Test multi-database reads, one persistent write database, rejection and rollback on a second persistent write database, and cleanup of failed sessions. Recover from decisions after restart. Never report an unknown outcome as a rollback. This stage requires no object Heads, leases or 2PC files.
 
-#### `M1.5` · Three-Part Reader-Write-Nothing GC & Deterministic Model Checking (I1–I16)
+### M2 · Managed Cellar and table storage (8 slices)
 
-- **Crates:** `brew-metastore` (`Collector`), `brew-cellar` (retired/orphan GC), `xtask` (Stateright-style model checker & trace replay suite).
-- **Prerequisites:** `M1.4`.
-- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 10 & [cellar.md](design/cellar.md) Section 6.2):
-  - Implement 3-part reader-write-nothing GC: (1) log below `floor` after `10 min` (2-step store-clock stamp + `floor_checkpoint` BLAKE3 anti-resurrection check); (2) retired data/DV/SST/blobs deleted by exact name in batches (`<= 250` keys) after `T + T/12` then `ForgetRetired` + `ForgetSnapshots`, `commit`-pinned early local cache release, and `dropped` cleanup across restarts; (3) orphan sweep (`LIST` at most once per `15 min`/table) retiring `> 1 h` objects via lease-fenced `RetireFiles` only + aborting unfinished multiparts (10 s shutdown wait);
-  - Build finite-state model checker and trace replay harness covering all **I1–I16**.
-- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 & [cellar.md](design/cellar.md) Section 8.2 Item 8):
-  - **Positive runs (`holds`):** Zero violations of I1–I16 across writers, readers, remote maintenance, GC, crashes, takeovers, dropped responses, and clock skew;
-  - **Negative controls (`rule-required`):** Removing CAS, Copy Rule batch-before-drop, identical `PreparedAttempt` resend, Head `lease` fencing, 2PC `intent`-exists check, `Prepare` Cutoff Cap, `floor_checkpoint` check, unknown-Action refusal, or single-record I16 shadow clear **must each deterministically produce the target counterexample**, replayed 100% against real crates.
+#### `M2.1` · Cellar metadata model and catalog contract
 
----
+- **Prerequisites:** `M1.4`. Define [CellarCatalog](design/metastore-txn.md), Actions, read views, snapshots and logical checkpoints in `brew-cellar`. Cover directory operations, versioned loads, commit and decision lookup without exposing backend paths or ETags.
+  - Implement `brew-cellar::TableState`, deterministic pure `apply(state, record)` (tightened validations placed on Writer build path, never breaking replay, Invariant I8), and strictly separated `CommitNumber` (`commit`) vs. `SequenceNumber` (`seq`) dual numbering (maintenance draws zero `seq`, Invariant I9);
+- **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Metastore and SQL Catalog.
 
-### Phase M2 · Vortex, Primary-Key Index & Table Storage Closure (5 Slices)
+#### `M2.2` · Implement BrewCatalog in brew-catalog
 
-#### `M2.1` · In-House `brew-vortex`, 13 `main`-Parity Codecs & Official Interoperability
+- **Prerequisites:** `M2.1`. Persist namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Metastore. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
+- **Acceptance:** Without a standalone catalog, create namespaces and tables, evolve schemas, rename, load versions and drop and recreate tables. Reopen with empty caches and verify recovery without creating a parallel Head Log.
+
+#### `M2.3` · First managed acceptance and shared tests
+
+- **Prerequisites:** `M2.2`. Run the catalog suite on the real durable backend. Use immutable fixtures to test file reference publication here. Verify actual Vortex reads and writes in M2.5–M2.8.
+- **Acceptance:** Verify atomic directory and table changes and all-or-nothing multi-table writes without promising cross-table snapshot isolation. Cover version races, duplicates, restart after lost replies, protecting files during unresolved attempts and no fallback to object Heads when Metastore is unavailable. Save expected outcomes for ON.5 replay. Standalone implementation is independent of this gate.
+
+#### `M2.4` · In-House `brew-vortex`, 13 `main`-Parity Codecs & Official Interoperability
 
 - **Crates:** `brew-vortex` (Layer 1, zero `arrow`/`parquet`/`csv` dependencies).
 - **Prerequisites:** `M0.2`, `M0.3` (directly consumes the real 11 `Form` types of `brew-vector` frozen in `M0.2` and `brew-runtime` from `M0.3`; runs in parallel with M1).
@@ -333,46 +319,46 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Bidirectional cross-read/write with official Vortex reference under `vortex_interop_strict_standard = true` passes 100%;
   - Zero compression regression across all 13 codecs on ClickBench samples; `Sampled` within `< 2%` ratio of `Exhaustive`; no codec `> 5%` encode CPU with `< 1%` keep rate; zero projected bytes read for zero-hit Parts.
 
-#### `M2.2` · 4 KiB Full-Table Primary-Key LSM-SST (`primary_key_lsm_v1`) & Head Log Integration
+#### `M2.5` · 4 KiB Full-Table Primary-Key LSM-SST (`primary_key_lsm_v1`) & BrewCatalog Integration
 
 - **Crates:** `brew-cellar`.
-- **Prerequisites:** `M1.3`, `M2.1`.
+- **Prerequisites:** `M2.3`, `M2.4`.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Section 5.1):
   - Implement in-house 4 KiB-aligned immutable SSTable format (`data/<table_id>/index/pk/<file_id>.sst`): order-preserving composite key encoding, 16-key restart prefix compression, 10 bits/key Split-Block Bloom/Ribbon Filter, two-level sparse index, `"CPKS"` footer, and `PkLocatorValue(op, FileSeq, RowIdx, seq)`;
-  - Host L0/L1+ `SortedRun` metadata in Head Log Actions (`AddPkSst`/`ReplacePkSstRuns`/`RemovePkSst`) and incremental Checkpoint Packs, declaring `primary_key_lsm_v1` in Head `features`;
+  - Host L0/L1+ `SortedRun` metadata in Cellar Actions (`AddPkSst`/`ReplacePkSstRuns`/`RemovePkSst`) and managed checkpoints, declaring `primary_key_lsm_v1` in `features`;
   - Implement independent background Index Compaction (`pk_l0_compaction_trigger = 4`, zero `.vortex` rewrites, safe tombstone reclamation) and `batch_lookup` / `batch_fetch` (preserving input order/duplicates/misses, sorted `(FileSeq, RowIdx)` sequential reads, single-record cross-partition PK moves).
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Item 6 core):
   - 1M cross-partition keyed writes + multi-round Index Compaction: 10,000 missing-key lookups incur near-zero Data Block I/O (< 1% Bloom FP);
   - Cross-day duplicate insert returns `ConstraintViolation`; cross-day PK move commits atomically in 1 record with exact 1 visible row per view; Index Compaction writes `0` `.vortex` bytes and retires old SSTs via 3-part GC after `T`.
 
-#### `M2.3` · Native Mem-tier Hot Writes, Inline Small Writes & Atomic I16 Shadow Clear
+#### `M2.6` · Native Mem-tier Hot Writes, Inline Small Writes & Atomic I16 Shadow Clear
 
 - **Crates:** `brew-cellar`.
-- **Prerequisites:** `M1.5`, `M2.2`.
+- **Prerequisites:** `M2.5`.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Section 4.1 & [query-engine.md](design/query-engine.md) Section 6.3):
   - Implement writer-native Mem-tier in-memory write buffer (per-table monotonic `seq`, immediate local visibility) and acknowledgement-point Group Commit;
-  - Route `< 4 MiB` small writes to Mem-tier and inline tiny commits directly in Head Log records (within `R = 32 KiB`: 1 Head CAS, zero data-file PUT);
-  - Implement Mem-tier Seal (reserving Shadow `seq` under capture lock + committing Shadow, key tombstones, and streaming source positions I10 in one record) and Checkpoint flush (**registering `.vortex` snapshot AND clearing Shadow in the exact same atomic Head record — Invariant I16**).
+  - Route writes below `4 MiB` to the Mem-tier. Verify that tiny commits inline records in Metastore without a separate file PUT. Check standalone Head limits separately.
+  - Implement Mem-tier Seal (reserving Shadow `seq` under capture lock + committing Shadow, key tombstones, and streaming source positions I10 in one record) and Checkpoint flush (**registering `.vortex` snapshot AND clearing Shadow in the same Metastore transaction — Invariant I16**).
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Item 4):
   - `SIGKILL` injection between Seal and Checkpoint flush yields exact 1 copy per key on reopen (zero duplicates, zero loss);
   - Negative controls splitting shadow clear into two commits or reserving `seq` outside capture lock deterministically reproduce duplicate keys and deleted-key resurrection.
 
-#### `M2.4` · Deletion Vectors (Merged + Inline) & `seq` Visibility / Coverage Pruning
+#### `M2.7` · Deletion Vectors (Merged + Inline) & `seq` Visibility / Coverage Pruning
 
 - **Crates:** `brew-cellar`.
-- **Prerequisites:** `M2.3`.
+- **Prerequisites:** `M2.6`.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Section 4.2):
   - Implement per-Checkpoint/Seal merged `data/<table_id>/deletions/delete_<uuidv7>.arrow` (minimal self-contained IPC framing with `row_key`/`deleted_at`/`delete_sequence`, zero `parquet`/`csv` deps);
   - Implement `<= 4 KiB` (`INLINE_DELETES_MAX_BYTES`) inline sets via dedicated `AddInlineDeleteFiles` (sorted varint keys / varint-delta positions, `inline:<uuid>`, fail-closed on older builds);
-  - Implement concurrent cold-open external DV loading (64 object store / 8 local, failing explicitly on short reads), `64` key-DV full-rewrite trigger (`DELETION_VECTOR_RECLAIM_TRIGGER`), and strict coverage pruning (`inline_rows_floor`, pruned floor, cold files, unresolved `Prepare` Cutoff Cap).
+  - Implement concurrent cold-open external DV loading (64 object store / 8 local, failing explicitly on short reads), `64` key-DV full-rewrite trigger (`DELETION_VECTOR_RECLAIM_TRIGGER`), and strict coverage pruning (`inline_rows_floor`, pruned floor, cold files, protection for undecided transactions).
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Item 5):
   - Verify inline & merged paths, short-read hard errors, and 64-key-DV rewrite trigger;
-  - Coverage tests with inline rows, pruned floor, and unresolved `Prepare` pass; negative control omitting `inline_rows_floor` deterministically resurrects deleted inline rows.
+  - Coverage tests with inline rows, pruned floor, and undecided transactions pass; negative control omitting `inline_rows_floor` deterministically resurrects deleted inline rows.
 
-#### `M2.5` · Table Stats/HLL NDV, Explicit `TtlSpec`, Horizontal/Vertical Compaction & Manual `REWRITE`
+#### `M2.8` · Table Stats/HLL NDV, Explicit `TtlSpec`, Horizontal/Vertical Compaction & Manual `REWRITE`
 
 - **Crates:** `brew-cellar`, `brew-pipeline`.
-- **Prerequisites:** `M2.4`.
+- **Prerequisites:** `M2.7`.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Sections 5.2–5.3, 6.1 & 7):
   - Implement `ColumnId(u32)` Metadata-only Schema Evolution (frozen `initial_default`, mutable `write_default`, ID-preserving rename, fresh-ID drop-recreate, lossless widening), single-table `PartitionSpec` (atomic cross-partition writes), `SortOrderSpec`, optional `global_dictionary_v1`, and optional `3-gram` skipping segments;
   - Implement synchronous `FileEntry.stats`, `<= 8 KiB` inline table stats + 10%/10 min throttled NDV HLL Sketch blobs + `sketch_pending` background/reopen convergence;
@@ -381,6 +367,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Items 6, 7 & 9):
   - Racing in-place `ReplaceFiles` against appends/position deletes/key deletes/overwrites returns `ApplyError::Lost` cleanly without stopping the log; manual `REWRITE` migrates historical files cleanly;
   - TTL never deletes rescued or unselected late rows; `global_dictionary_v1` mixed with local dicts/Mem-tier/DVs matches full decode 100%; stats & `sketch_pending` converge across restarts.
+  - **M2 acceptance:** Write real Vortex, DV and SST files through BrewCatalog on local and S3-compatible storage. Verify scans and point lookups after restart. GC must protect files referenced by read views, snapshots and undecided commits and reclaim only unreachable files after the safety period.
 
 ---
 
@@ -400,7 +387,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M3.2` · SQL Parser, Binder, Logical Plan IR & Unified `system` Catalog Built-ins
 
 - **Crates:** `brew-parser`, `brew-catalog`, `brew-functions`, `brew-planner` (Binder & IR layer).
-- **Prerequisites:** `M0.1`, `M3.1` (aligns `brew-catalog` persistence hooks with `M1.4`).
+- **Prerequisites:** `M2.3`, `M3.1`.
 - **Core Deliverables** (see [vector-engine.md](design/vector-engine.md) Section 6, [metastore-txn.md](design/metastore-txn.md) Section 9 & [query-engine.md](design/query-engine.md) Section 2):
   - `brew-parser`: full analytical SQL, DML, DDL, `COPY`, `REWRITE`, and `EXPLAIN` lexer/parser and immutable AST;
   - `brew-catalog`: 6 `CatalogSet` namespace groups, 3-level name & `search_path` resolution, 2-part `x.t` ambiguity rejection, `ResolutionFingerprint` prepared-statement invalidation, reverse dependencies, and `CatalogCommitParticipant`;
@@ -413,14 +400,14 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M3.3` · Morsel-Driven Pipeline Scheduling & Deep Cellar Scan Integration
 
 - **Crates:** `brew-planner` (Physical Planner scan/slot remapping), `brew-exec` (scan operators).
-- **Prerequisites:** `M2.5` (Gate M2), `M3.2`.
+- **Prerequisites:** `M2.8` (Gate M2), `M3.2`.
 - **Core Deliverables** (see [query-engine.md](design/query-engine.md) Section 4):
   - Implement `PhysicalTableScan`, `PhysicalPkLookupScan`, and `PhysicalMetadataScan` (5-condition `exact == true` iron rule), plus bottom-up physical slot remapping and `validate_physical()` (blocking self-join column swaps);
   - Integrate Cellar confirmed views: session `S` (`S = 0` forced on write reads)/`G = 10 s`/`T = 1 h`, `commit` pin registration, explicit `ErrorKind::QueryExpired` past `T`, and `DataFileMissing`/`DataFileUnreadable`/`Corruption` on missing/corrupt objects (I4, I7);
   - Implement unified 3-source scans (`.vortex` + external/inline DVs + writer Mem-tier/inline small writes), Vortex Row Group/Part pruning & 2-layer late materialization, PK LSM-SST batch lookups, and optional `3-gram` skipping.
 - **Mandatory Automated Acceptance Gate** ([query-engine.md](design/query-engine.md) Section 8.3 Item 5 read path):
-  - Mixed `.vortex` + external/inline DV + Mem-tier + Head Log inline scan matches `PhysicalPkLookupScan` 100%;
-  - Fault-injected Head timeout `G`, expired clock past `T`, and missing data/DV/SST objects fail explicitly with zero silent partial results; unapplied DV/Mem-tier strictly disables metadata short-circuit.
+  - Mixed `.vortex` + external/inline DV + Mem-tier + BrewCatalog inline scan matches `PhysicalPkLookupScan` 100%;
+  - Fault-injected Metastore timeout `G`, expired clock past `T`, and missing data/DV/SST objects fail explicitly with zero silent partial results; unapplied DV/Mem-tier strictly disables metadata short-circuit.
 
 #### `M3.4` · Core Physical Operators & `brew-engine` Minimal End-to-End SQL Closure (Walking Skeleton)
 
@@ -429,6 +416,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Core Deliverables** (see [architecture.md](arch/architecture.md) Sections 1–3 & [query-engine.md](design/query-engine.md) Sections 4–6):
   - Implement core physical operators in `brew-exec` (`Filter`, `Projection`, `Limit`, `Values`, `UnionAll`, basic in-memory `HashJoin`/`HashAgg`/`Sort`, and basic single-table `INSERT`/`UPDATE`/`DELETE` write operators);
   - Assemble minimal standalone `Engine`, `DatabaseManager` (on-demand attach/reuse + reserved `system` placeholder), and `Session` (autocommit + explicit `BEGIN`/`COMMIT`/`ROLLBACK`) in `brew-engine`;
+  - Restore mounts from Metastore and inject `BrewCatalog` in the Engine. Both paths below vary only the data file backend and use the same managed metadata protocol.
   - Complete end-to-end `SQL -> Parser -> Binder -> PhysicalPlan -> Pipeline -> Cellar -> Chunk` execution over BOTH local `file://` and S3-compatible object storage.
 - **Mandatory Automated Acceptance Gate:**
   - Single-node order dashboard scenario ([architecture.md](arch/architecture.md) Section 3: snapshot read + PK correction + append + crash recovery verifying 80/50/20 totaling 150) passes automatically on both `file://` and S3-compatible storage;
@@ -492,7 +480,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Crates:** `brew-exec`, `brew-formats`.
 - **Prerequisites:** `M3.4` (runs in parallel with `M4.1`–`M4.4`, converging at Gate M4).
 - **Core Deliverables** (see [query-engine.md](design/query-engine.md) Sections 6–7):
-  - Complete SQL DML in `brew-exec` (`INSERT ... ON CONFLICT DO NOTHING/UPDATE`, predicated `UPDATE`/`DELETE`, cross-table 2PC DML, Cellar-reusing `REWRITE TABLE`) with Read/Write Footprint capture (including absent probed keys and before/after predicate images), `dml_conflict_max_retries = 3` bounded auto-retry, and I12 serializability;
+  - Complete SQL DML in `brew-exec` (`INSERT ... ON CONFLICT DO NOTHING/UPDATE`, predicated `UPDATE`/`DELETE`, cross-table atomic DML, Cellar-reusing `REWRITE TABLE`) with Read/Write Footprint capture (including absent probed keys and before/after predicate images), `dml_conflict_max_retries = 3` bounded auto-retry, and I12 serializability;
   - Implement `brew-formats` (sole crate permitted normal `parquet`/`csv`/JSON/`arrow` deps) with 5 external format table functions (`read_parquet`, `read_csv`, `read_json`/`read_ndjson`, `read_arrow`, `read_vortex`) and streaming `COPY (...) FROM/TO`, bypassing shared `BufferManager` under strict `QueryBudget` caps (Parquet Runtime Filter pushdown, parallel CSV/NDJSON chunking, explicit-txn `COPY TO` cancel rollback) plus standalone in-memory Arrow bidirectional conversion.
 - **Mandatory Automated Acceptance Gate** ([query-engine.md](design/query-engine.md) Section 8.3 Item 5 write path & Item 6):
   - Concurrent crossing `UPDATE ... WHERE` write-skew pairs are 100% caught by Read/Write Footprints and serialized per I12;
@@ -507,13 +495,13 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Crates:** `brew-engine`, `brew-server`, `brewdb`.
 - **Prerequisites:** `M4.2`, `M4.4`, `M4.5` (Gate M4).
 - **Core Deliverables** (see [server.md](design/server.md) Sections 1–2 & 7):
-  - Implement deterministic 8-step Fail-Closed `Engine::start` (`probe_conditional_writes`, `catalog/` fail-closed, startup 2PC convergence, on-demand attach, atomic `/readyz` flip) and 6-step graceful shutdown (immediate traffic shed, 30 s drain grace, abortable cancel, awaiting `Committing` resolution without ever falsely reporting rollback, polite lease handoff & 10 s multipart self-abort, zero-residue assertion);
+  - Implement deterministic 8-step Fail-Closed `Engine::start` (`probe_conditional_writes`, Metastore fail-closed, managed decision recovery, on-demand attach, atomic `/readyz` flip) and 6-step graceful shutdown (immediate traffic shed, 30 s drain grace, abortable cancel, awaiting `Committing` resolution without ever falsely reporting rollback, 10 s multipart self-abort, zero-residue assertion);
   - Implement `SessionRegistry`, 3-tier prepared-statement cache/invalidation, basic admission caps (zero Engine sessions/budget for unauthenticated sockets), 5-trigger end-to-end `< 100 ms` cancellation propagation, and terminal-decoupled `CancelRegistry`;
-  - Implement 6-level config precedence (`Default < ConfigFile < Env < DynamicSystem < Cli < Session`), 4 mutability scopes (`StartupFrozen` / `DynamicSystem` via `ALTER SYSTEM SET/RESET` into `catalog/` Head Log / `SessionOnly` / `DynamicSystemWithSessionOverride` via `SET`/`RESET`) with dotted keys and the `brewdb` server binary.
+  - Implement 6-level config precedence (`Default < ConfigFile < Env < DynamicSystem < Cli < Session`), 4 mutability scopes (`StartupFrozen` / `DynamicSystem` via `ALTER SYSTEM SET/RESET` into Metastore / `SessionOnly` / `DynamicSystemWithSessionOverride` via `SET`/`RESET`) with dotted keys and the `brewdb` server binary.
 - **Mandatory Automated Acceptance Gate** ([server.md](design/server.md) Section 8 Item 4):
-  - Broken conditional-write backend & corrupt `catalog/` fail startup closed; single-table corruption isolates only that table;
-  - `SIGTERM` during concurrent long reads, uncommitted writes, and active `Committing` 2PC flips `/readyz` to `503` immediately, completes committing txns before polite lease release, and leaves `0` `MemoryReservation`s and `0` Spill temp files;
-  - Injected `CommitOutcomeUnknown` returns `txn_id` with `retryable = false` and converges under `READ_BACK_WAIT`; end-to-end cancel release `< 100 ms`.
+  - Broken conditional-write backend & corrupt Metastore fail startup closed; single-table corruption isolates only that table;
+  - `SIGTERM` during concurrent long reads, uncommitted writes, and active `Committing` flips `/readyz` to `503` immediately, completes committing txns before exit, and leaves `0` `MemoryReservation`s and `0` Spill temp files;
+  - Injected `CommitOutcomeUnknown` returns `txn_id` with `retryable = false` and resolves through Metastore by original attempt ID; end-to-end cancel release `< 100 ms`.
 
 #### `M5.2` · `brew-tap` V1 Native Protocol & `brewtap` CLI Client
 
@@ -560,10 +548,73 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M5.4` (does not block Phase 1 trusted-team delivery; enabled on demand for multi-tenant deployments).
 - **Core Deliverables** (see [server.md](design/server.md) Section 5.3):
   - Implement `RbacPlanBAuthorizer` (`authz_mode = "rbac_b"`) behind the existing `Authorizer` trait with zero protocol or execution changes;
-  - Support dual-track grants (direct User grants + Role grants & multi-level Role inheritance + `SET ROLE`), `catalog/` Head CAS DAG cycle prevention (sync and concurrent cycles return `ConstraintViolation`), 6-level object hierarchy (`System` → `Database` → `Schema` → `Table` → `Column` / `Function`), and all admin/diagnostic privileges (`REWRITE`, `DIAGNOSE_READ`, `CANCEL_ANY`, `MANAGE_AUTH`, `MANAGE_CONFIG`);
+  - Support dual-track grants (direct User grants + Role grants & multi-level Role inheritance + `SET ROLE`), Metastore transaction DAG cycle prevention (sync and concurrent cycles return `ConstraintViolation`), 6-level object hierarchy (`System` → `Database` → `Schema` → `Table` → `Column` / `Function`), and all admin/diagnostic privileges (`REWRITE`, `DIAGNOSE_READ`, `CANCEL_ANY`, `MANAGE_AUTH`, `MANAGE_CONFIG`);
   - Implement `catalog_commit`-versioned `Arc<AuthzCatalogSnapshot>` immediate revocation (next statement across all sessions) and smooth `two_tier -> rbac_b` cutover (`brew_admin` & default team role).
 - **Mandatory Automated Acceptance Gate** ([server.md](design/server.md) Section 8 Item 3 RBAC matrix):
-  - Direct User + 4-level Role inheritance effective-grant unions match spec; self/indirect/concurrent cyclic `GRANT ROLE` 100% rejected; `catalog/` persistence survives restart; `REVOKE` takes immediate effect on the next statement across sessions; full security audit coverage verified.
+  - Direct User + 4-level Role inheritance effective-grant unions match spec; self/indirect/concurrent cyclic `GRANT ROLE` 100% rejected; Metastore persistence survives restart; `REVOKE` takes immediate effect on the next statement across sessions; full security audit coverage verified.
+
+### Standalone track ON · Cellar’s built-in ObjectNativeCatalog
+
+Start after M2.3. The five slices below preserve the previous standalone protocol gates. ON.5 requires file-backed table operations and must pass before shipping standalone support. Managed M3–M5 gates are independent of ON and cannot certify it. Replay identical traces against both catalogs and compare logical results, conflicts and recovery independently of physical log layout.
+
+#### `ON.1` · Head Log Structure, Write Path, Copy Rule & Group Commit
+
+- **Crates:** `brew-cellar`.
+- **Prerequisites:** `M0.4`, `M2.3`.
+- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 3–4.4):
+  - Define `prost` Protobuf schemas for `head`, Record, and `wal/` Batch (no `map`, no floats, single-encode raw-byte copy, 20-digit zero-padded commit numbers, per-table `format` + `features` including `newest-payload`);
+  - Enforce fixed protocol constants and budget invariants: `H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` (`> 16 KiB` spills to `records/<commit>-<attempt>` with BLAKE3), `newest_payload <= 4 MiB`, batch index max `1,024`, `R <= B`, and `H >= B + R + M`;
+  - Implement payload-opaque `Writer`, `Reader`, `Writer::prepare_group` Group Commit, all 6 Copy Rule sub-rules, and background batch sealing (`wal/<first_commit>`), guaranteeing zero acknowledgement prior to Head CAS success (I1, I2).
+- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 2):
+  - Stress across `H`/`B`/`K`/`16 KiB` spill and `4 MiB` `newest_payload` concurrent uploads; concurrent sealers produce byte-identical batch objects; takeover writer materializes failed `newest_payload` uploads before publishing the next Head.
+
+#### `ON.2` · Uncertain Writes & Lease Fencing Protocol
+
+- **Crates:** `brew-cellar`.
+- **Prerequisites:** `ON.1`.
+- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 4.5 & 5):
+  - `AttemptId` and `PreparedAttempt` 3-way resolution (`accepted`/`rejected`/`unresolved`): 2 s parallel idempotent resend (max 3 copies), 5 s unreadable-Head bound, strict ban on fresh attempts before confirmed `rejected` (I5), `1 h` Evidence Horizon, background new-generation takeover convergence, and writer-side `READ_BACK_WAIT = 1 min` read barrier;
+  - JSON write-unit leases (`leases/writer.json`, `leases/consumer-<slot>-<digest>.json`) and `-request.json` polite handoff; `30 s` lease duration, `10 s` (`1/3`) renewal spanning slow loads, suspend-aware monotonic writer gate closing `2.5 s` (`1/12`) early; sole Head `lease` generation fencing (I3) and once-per-process-per-lease immediate same-identity restart takeover anti-flap.
+- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Items 3–4):
+  - Proxy injects disconnect/5xx/`412` on both landed and non-landed CASes verifying zero misclassifications, zero double-apply (I5), and `READ_BACK_WAIT` blocking;
+  - Slow load >30 s, immediate same-identity restart takeover, misconfigured live-duplicate anti-flap, and consumer-slot grouping mismatch protection all pass.
+
+#### `ON.3` · Table State Machine, Content-Defined Incremental Checkpoint Packs & Read Path
+
+- **Crate** · `brew-cellar`
+- **Prerequisites:** `ON.2`.
+- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 6 & [cellar.md](design/cellar.md) Section 3):
+  - Reuse Actions, `TableState`, deterministic replay and dual numbering from M2.1. Verify I8 and I9 against the object-native log.
+  - Implement single-object incremental Checkpoint Packs (`checkpoints/<commit>`): 16 KiB BLAKE3 content-defined chunking, persistent-tree diff, cadence every `8` sealed batches (backpressure at `32`), `MAX_PACKS = 16`, `< 50%` sparse rewrite, `floor`-only page reuse, and header/trailer magic + per-page BLAKE3 verification;
+  - Implement 2-RTT cold open, conditional GET warm polling (`If-None-Match` 304 zero-body, `S/2` refresh), send-time `S` (default `1 s` / linearizable `0`)/`G = 10 s`/`T = 1 h` timers, explicit missing-object errors (I4), and fail-closed unknown `format`/`features`/Action refusal (I11).
+- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 5 & [cellar.md](design/cellar.md) Section 8.2 Item 3):
+  - Chained hundreds of incremental updates verify `<= 16` Packs, `< 50%` rewrite, and 100% fail-closed refusal on 1-bit corruption or non-pack objects;
+  - Send-time `S`/`G`/`T` bounds, missing-object errors, and unknown `format`/`features`/Action refusal pass 100%.
+
+#### `ON.4` · `catalog/` Name Registry, Cross-Table 2PC & `brew-txn` Coordinator
+
+- **Crates** · `brew-cellar`, `brew-txn`
+- **Prerequisites:** `ON.3`.
+- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Sections 7 & 9):
+  - Reuse the transaction contract. Exercise standalone operation without linking `brew-catalog` or `brew-metastore`.
+  - Implement `catalog/` isomorphic Name Registry Head Log in `brew-cellar` (relative DB/table registration, drop-recreate minting fresh `UUIDv7` and table folder) and 5-step cross-table 2PC (`transactions/<id>/intent` → per-table `Prepare` footprint reservation & Cutoff Cap → `create-if-absent` `decision` with `60 s` coordinator deadline → per-table `Resolve` copying decision into table log so readers never read `decision` → delete `intent` strictly before `decision`, returning `CommitOutcomeUnknown` if `intent` vanished);
+  - **Explicitly codify consistency boundary:** write-side atomic commits (I6) with **no cross-table atomic snapshot isolation**.
+- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 Item 6):
+  - Crash/takeover injection across all 5 2PC steps (including `60 s` timeout to `Abort` and late `Commit` after `intent` deletion) confirms all-or-nothing atomicity (I6) and zero misreported commits;
+  - Second persistent write DB rejected with full rollback; `Failed` explicit transactions reclaim reservations promptly.
+
+#### `ON.5` · Three-Part Reader-Write-Nothing GC & Deterministic Model Checking (I1–I16)
+
+- **Crates** · `brew-cellar`, `xtask`
+- **Prerequisites:** `ON.4`, `M2.8`.
+- **Core Deliverables** (see [metastore-txn.md](design/metastore-txn.md) Section 10 & [cellar.md](design/cellar.md) Section 6.2):
+  - Implement 3-part reader-write-nothing GC: (1) log below `floor` after `10 min` (2-step store-clock stamp + `floor_checkpoint` BLAKE3 anti-resurrection check); (2) retired data/DV/SST/blobs deleted by exact name in batches (`<= 250` keys) after `T + T/12` then `ForgetRetired` + `ForgetSnapshots`, `commit`-pinned early local cache release, and `dropped` cleanup across restarts; (3) orphan sweep (`LIST` at most once per `15 min`/table) retiring `> 1 h` objects via lease-fenced `RetireFiles` only + aborting unfinished multiparts (10 s shutdown wait);
+  - Build finite-state model checker and trace replay harness covering all **I1–I16**.
+- **Mandatory Automated Acceptance Gate** ([metastore-txn.md](design/metastore-txn.md) Section 10.2 & [cellar.md](design/cellar.md) Section 8.2 Item 8):
+  - **Positive runs (`holds`):** Zero violations of I1–I16 across writers, readers, remote maintenance, GC, crashes, takeovers, dropped responses, and clock skew;
+  - **Negative controls (`rule-required`):** Removing CAS, Copy Rule batch-before-drop, identical `PreparedAttempt` resend, Head `lease` fencing, 2PC `intent`-exists check, `Prepare` Cutoff Cap, `floor_checkpoint` check, unknown-Action refusal, or single-record I16 shadow clear **must each deterministically produce the target counterexample**, replayed 100% against real crates.
+  - Replay M2.3 and file-backed tests against the standalone implementation and compare visible results across catalogs. Verify one Head CAS and no data file PUT for standalone inline writes within `R = 32 KiB`.
+
 
 ## 6. M0 Kickoff Checklist and Risk Controls
 
@@ -581,7 +632,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | `M0.3` | `PR-0.3d` Managed allocation | `MemoryTracker`, `MemoryReservation`, `Allocator`, `Allocation`, `Arena`, I/O reuse, pin lifetime and host comparison | [runtime.md](design/runtime.md) Sections 4, 6, 8 |
 | `M0.3` | `PR-0.3e` Metrics | `brew-common::metrics`, Runtime registration, snapshot reconciliation and concurrent histogram comparison | [workspace.md](design/workspace.md) §4.5, [runtime.md](design/runtime.md) §7.2 |
 | `M0.3` | `PR-0.3f` Process logging | `brew-common::logging` facade, `brew-runtime::logging` backend, Runtime-owned CurrentThread and queue metrics | [workspace.md](design/workspace.md) §4.6, [runtime.md](design/runtime.md) §2.4, [server.md](design/server.md) §6.4 |
-| `M0.4` | `PR-0.4a` Conditional-Write Abstraction & 3 Backends | `brew-metastore` store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
+| `M0.4` | `PR-0.4a` Filesystem extraction and three backends | `brew-runtime` → `brew-filesystem`, `FileSystemConfig`, store traits, `probe_conditional_writes`, S3-compatible / durable `file://` (staged + `sync_all` + `link`/rename + dir sync + timestamp floor) / `mem://` | [metastore-txn.md](design/metastore-txn.md) Sections 2.1–2.2 |
 | `M0.4` | `PR-0.4b` C1–C9 Positive/Negative & `SIGKILL` Suite | Fault-injecting proxy wrappers (drop condition / reissue ETag / drop sync / delay), Store Contract **C1–C9** suite, and `file://` random `SIGKILL` recovery stress suite | [metastore-txn.md](design/metastore-txn.md) Sections 2.3 & 10.2 |
 
 ### 6.2 Mandatory M0 CI Gate Commands
@@ -627,17 +678,18 @@ cargo tree -p brewdb --edges normal,features
 cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/keg activation
 
 # 5. Store Contract C1–C9 positive/negative conformance & file:// SIGKILL recovery (mandatory from M0.4)
-cargo test -p brew-metastore --test store_contract_c1_c9      # Covers mem://, file://, S3-compatible store & all negative wrappers
-cargo test -p brew-metastore --test local_sigkill_recovery    # Random SIGKILL process-crash reopen verification (C9)
+cargo tree -p brew-filesystem --edges normal
+cargo test -p brew-filesystem --test store_contract_c1_c9      # Covers mem://, file://, S3-compatible store & all negative wrappers
+cargo test -p brew-filesystem --test local_sigkill_recovery    # Random SIGKILL process-crash reopen verification (C9)
 ```
 
 ### 6.3 Core Architectural Risks and Engineering Controls
 
 | Risk Category | Concrete Risk | Control Strategy & Enforcement Redline |
 | --- | --- | --- |
-| **Critical-Path Inversion** | Investing early in SQL sugar or protocol shells before locking down conditional writes, Head Log concurrency, and Vortex codecs | **Enforce M0–M2 first:** prove C1–C9 and I1–I16 on the SQL-free storage core before upper integration; `M2.1`/`M3.1` parallelize strictly against frozen `brew-common` and `M0.2` `brew-vector` contracts without hardcoding storage internals |
+| **Misordered dependencies** | Requiring standalone log protocols for managed SQL | Gate managed metadata at M2.3 and managed tables at M2.8. Gate standalone delivery at ON.5 |
 | **Layer Coupling & Dependency Drift** | Casually pulling `arrow`/`parquet` into `brew-cellar` or `brew-runtime` into `brew-vector`, bloating clients and breaking isolation | Enable `cargo xtask check-deps` and `cargo-deny` on Day 1 (`M0.1`) to block any prohibited edge or feature unification bleed at PR time |
-| **Dual-Write Split-Brain & Ghost State** | Bypassing Head CAS via local side-channels or splitting Mem-tier Shadow clear from Checkpoint registration, causing duplicate keys or data loss | Enforce **I1–I16** positive + negative model checks and trace replay; forbid commits spanning local disk and remote object storage; any PR touching `apply` or Head Log must re-run the full model-check suite |
+| **Dual writes and ghost state** | Two publication paths for a table or separate commits for shadow removal and snapshot registration | Rerun M2.3 and I16 fault cases for managed operation and ON.5 models I1–I16 for standalone operation. Exercise shared replay changes across both available implementations |
 | **Silent Cross-File Dictionary Mismerge** | Treating per-file Vortex `Dict`/`SHARED_DICT` (`is_stable == true`) as globally stable across files during grouping or joins | Freeze `DictIdentity` in `M0.2`, implement verification kernels in `M3.1`, and enforce dual-condition checks + heterogeneous dictionary mixed-batch regression tests in `M4.3`; reject any raw-code pass-through bypassing `DictIdentity` |
 | **Large-Query OOM & Spill Regression** | Heavy operators holding `BufferPin`/`CachedBlockPin` inside materialized state or bypassing `QueryBudget`/`SpillManager`, triggering OS OOM kills | Require all heavy operators to pass `5%–15%` tight-`QueryBudget` forced-Spill equivalence suites and assert `8% ReservedHeadroom` non-overdraw from `M0.3` onward |
 | **Late Performance Discovery** | Deferring TPC-H / ClickBench evaluation until the end, discovering excessive slow-path fallbacks or per-query regressions too late | Wire `tally` codec gates (`M2.1`) and 2-layer `Fallback` slow-path telemetry (`M3.1`) from Day 1; activate continuous `querybrew` TPC-H/ClickBench median & zero-regression tracking as soon as `M4.4` reaches correctness parity |

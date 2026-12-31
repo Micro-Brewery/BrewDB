@@ -2,7 +2,7 @@
 
 [中文](../../zh/arch/architecture.md) · English
 
-> **Architectural Baseline**　BrewDB Cellar adopts one unified Object-Native Metastore protocol aligned with the Cayenne design: a single protocol covers object storage (S3/GCS/Azure), durable local directories (`file://`), and memory (`mem://`) with zero external metadata database, completely removing dual-track catalogs and standalone hot-write tiers. Hot and small writes are handled natively by Cellar's Mem-tier (atomic Seal/Checkpoint coordination, Invariant I16) and small records inlined in the Head Log; primary-key indexing retains BrewDB's in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), hosted in Head Log actions and incremental Checkpoints. Single-table transactions commit as one atomic Head Record; cross-table transactions guarantee **write-side atomic commits (all-or-nothing)** via 2PC **without providing cross-table atomic snapshot isolation**.
+> **Target architecture.** Cellar defines one [Catalog contract](../design/metastore-txn.md). Standalone tables use the built-in `ObjectNativeCatalog`. For managed tables, `BrewCatalog` delegates all table metadata to `brew-metastore`. Head Log, lease, metadata object paths and object-store 2PC procedures below apply only to standalone tables.
 
 BrewDB is designed as a real-time columnar database for general-purpose OLAP and AI agent observability. The first phase focuses on running BrewDB as a standalone database service on a single node.
 
@@ -23,41 +23,41 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> Cellar Name Registry (catalog/ Head Log)
+    +--> DatabaseManager <---------> Catalog registrations (BrewDB Metastore)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
     |                                  |
-    +--> Transaction Coordinator ----> | Cellar (Object-Native Metastore: per-table Head Log,
-    |      (protocol & cross-db)       |         Checkpoint Packs, Mem-tier, 2PC, 3-Part GC)
+    +--> Transaction Coordinator ----> | Cellar (selected catalog, snapshots,
+    |      (protocol & cross-db)       |         Mem-tier, transactions, GC)
     |                                  |   ^   ^
     +--> Query Engine ---------------> | Catalog (SQL objects & CommitParticipant)
          |         |                   |   |   |
          |         | <== read/write => | Cellar TableStorage (.vortex / DV / PK LSM-SST)
-         |                             | brew-metastore (CAS / put_immutable / Lease JSON)
+         |                             | brew-filesystem (local, memory, S3)
          v                                 v
   Runtime (shared by all sessions, attached databases, and background maintenance)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager queries database names, stable IDs, and relative paths from the `cellar/v1/catalog/` Name Registry (an isomorphic Head Log), opening or reusing attached databases on demand. Startup requires neither opening every database nor deploying an external metadata database or coordination service. Each table owns an independent Head Log and data folder; cross-table transactions coordinate via `transactions/<id>/{intent,decision}`. Phase 1 retains the multi-database read / single persistent write-database constraint.
+DatabaseManager restores mounts from BrewDB Metastore and opens databases on demand. Each catalog selects standalone or managed operation. A transaction may read across databases and write persistently to one attached database.
 
 **Three-part names use `database.schema.table`.** For `sales.public.orders`, DatabaseManager opens or reuses `sales`, Cellar pins each table's confirmed `(table, commit)` view, and the SQL Catalog resolves `public.orders` in that view. Operators exchange batches directly with table storage.
 
 | Component | Responsibilities |
 | --- | --- |
-| Object-Native MetaStore (`brew-metastore`) | Payload-opaque object-native protocol foundation providing Store Contract (C1–C9) over `put_immutable` and `If-Match` CAS, open-time `probe_conditional_writes`, generic Head Log (`Writer`/`Reader`/`Collector`, Copy Rule, `PreparedAttempt` uncertain-write resolution, incremental Checkpoint Pack container), and JSON Lease fencing uniformly over S3/GCS/Azure, durable local directories (`file://`), and `mem://`; zero external metadata database. |
+| BrewDB Metastore (`brew-metastore`) | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. |
 | DatabaseManager | Manages the reserved `system` database and attached databases. Handles attachment and detachment, opens databases on demand, reuses handles, resolves database names, and keeps references valid while in use. |
 | Transaction Coordinator | Defines the generic per-database transaction protocol (`DatabaseTransaction`, `DatabaseTransactionManager`, `CommitParticipant`) and session `TransactionContext`, enlists databases on demand, enforces the multi-database read / single-durable-write-database boundary, and coordinates commit and rollback. |
 | Query Engine | Builds and executes physical plans for queries and writes. Its operators read and write storage directly. |
 | Runtime | Schedules tasks across sessions, attached databases, and background maintenance (Head Log batch sealing/checkpointing, Mem-tier Seal/Checkpoint, Data/Index Compaction, TTL, and 3-part GC), managing the shared Worker Pool, memory and I/O budgets, and profiling events. |
-| FileSystem | Selects a backend through a common entry point for paths and URIs, checks capabilities for the intended use, and performs local buffered/direct I/O and cache acceleration through bound file handles. |
-| Cellar (object-native columnar storage) | Builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC over `brew-metastore`: defines Protobuf Actions and deterministic `apply(state, record)`, content-defined incremental Checkpoint Packs, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
-| Catalog (SQL Catalog) | Manages SQL namespaces (`CatalogSet`), stable `UUIDv7` object IDs, constraints, and dependencies, builds versioned table definitions, and joins SQL DDL and catalog changes into Cellar’s `catalog/` Name Registry and per-table Head Log atomic commits via `CommitParticipant`. |
+| `brew-filesystem` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. |
+| Cellar | In standalone mode builds `catalog/` Name Registry, per-table Head Logs, and cross-table 2PC: defines Protobuf Actions and deterministic `apply(state, record)`, content-defined incremental Checkpoint Packs, dual numbering (`commit` vs `seq`), native Mem-tier (atomic Seal/Checkpoint and inline small writes), key/position Deletion Vectors (including `<= 4 KiB` inline), in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`), explicit time-column TTL, horizontal/vertical & in-place `ReplaceFiles` compaction, and 3-part reader-write-nothing GC. |
+| Catalog (SQL Catalog) | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. |
 
 **An attached database is a first-class unit of extension.** Each database owns or delegates its catalog, transaction protocol, and storage. Sharing a Runtime leaves each database’s commit boundary intact. The first release allows cross-database reads and limits persistent writes to one attached database per transaction.
 
-[Cellar](../design/cellar.md) defines one unified object-native table format and state-machine protocol operating uniformly across object storage, local directories, and memory, eliminating dual-track catalog complexity. In the future, the same Engine may attach a writable Iceberg database as a separate AttachedDatabase; external writers must follow the exact same conditional-write commit protocol without bypassing the Head Log. A data source alone suffices for scanning ordinary files without implementing a full attached database.
+[Cellar](../design/cellar.md) defines the table format and read/write semantics. The Engine binds one authoritative publication path per catalog. All writers must follow it. Future attached databases such as Iceberg can provide their own catalogs. Plain file scans only need a data source.
 
 ### Catalog and name resolution
 
@@ -77,11 +77,11 @@ For example, with `sales.reporting,archive.raw` as the path and only `archive.ra
 
 ### Object-native metastore, durability, and recovery boundaries
 
-Cellar's metastore relies solely on two conditional-write primitives from the target store (S3/GCS/Azure, local directory `file://`, or `mem://`)—`Create-if-absent` (`put_immutable`) and `CAS` (`If-Match` on ETag)—running `probe_conditional_writes` at open to enforce Store Contract (C1–C9) **with zero external metadata database or coordination service**; see [Object-Native MetaStore and Transaction Detailed Design](../design/metastore-txn.md) for the complete protocol and invariants (I1–I16). Data files, Deletion Vectors, primary-key LSM-SSTs, and metadata reside together in the target `location`; when targeting object storage, local disk is strictly a discardable cache, and no commit ever spans local disk and remote storage. All Head Log, Checkpoint Pack, and background sync memory/I/O counts against Runtime budgets and metrics.
+In standalone mode, Cellar's metastore relies solely on two conditional-write primitives from the target store (S3/GCS/Azure, local directory `file://`, or `mem://`)—`Create-if-absent` (`put_immutable`) and `CAS` (`If-Match` on ETag)—running `probe_conditional_writes` at open to enforce Store Contract (C1–C9) **with zero external metadata database or coordination service**; see [Object-Native MetaStore and Transaction Detailed Design](../design/metastore-txn.md) for the complete protocol and invariants (I1–I16). Data files, Deletion Vectors, primary-key LSM-SSTs, and metadata reside together in the target `location`; when targeting object storage, local disk is strictly a discardable cache, and no commit ever spans local disk and remote storage. All Head Log, Checkpoint Pack, and background sync memory/I/O counts against Runtime budgets and metrics.
 
 | Storage / data domain | Contents | Durability, corruption, and recovery semantics |
 | --- | --- | --- |
-| Authoritative store (`cellar/v1/`) | `catalog/` Name Registry Head Log (DB/table registry, auth credentials, SQL definitions & dependencies), per-table Head Logs (`head`/`wal/`/`records/`/`checkpoints/`), `leases/*.json`, and `transactions/<id>/{intent,decision}` | **Fail-Closed:** `catalog/` corruption blocks startup; missing/corrupt referenced objects or unknown `format`/`features`/Actions isolate that table while healthy tables continue serving. Object storage survives node and local-disk loss; local directories (`file://`) use staged file + `sync_all` + `link`/rename + directory sync + timestamp floor to guarantee **process crash/kill safety, with no promise for OS crashes or power loss** |
+| Authoritative store (`cellar/v1/`) | `catalog/` Name Registry Head Log (DB/table registry, SQL definitions & dependencies), per-table Head Logs (`head`/`wal/`/`records/`/`checkpoints/`), `leases/*.json`, and `transactions/<id>/{intent,decision}` | **Fail-Closed:** `catalog/` corruption blocks startup; missing/corrupt referenced objects or unknown `format`/`features`/Actions isolate that table while healthy tables continue serving. Object storage survives node and local-disk loss; local directories (`file://`) use staged file + `sync_all` + `link`/rename + directory sync + timestamp floor to guarantee **process crash/kill safety, with no promise for OS crashes or power loss** |
 | Local acceleration caches | In-memory `TableState`, shared `BufferManager` block cache (`.vortex` / PK LSM-SST / DV blocks), and derived table-definition caches | Acceleration only; may be dropped safely at any time and rebuilt losslessly from committed Head Logs and incremental Checkpoint Packs |
 
 Write-unit leases (`leases/writer.json` or multi-table consumer-slot leases) coordinate who writes, while safety depends exclusively on the monotonic `generation` recorded in `head.lease` (never host clocks). Readers write nothing, and 3-part GC (10 min log retention, `T = 1 h + T/12` retired data/DV/SST/blobs, orphan `RetireFiles`) reclaims obsolete objects safely.
@@ -171,7 +171,7 @@ External imports reuse normal `INSERT ... SELECT` write Pipelines, type conversi
 
 ## 3. Transaction management, read views, and atomic commit
 
-Cellar provides transaction semantics directly over the unified Object-Native Head Log protocol:
+The following transaction implementation applies to standalone mode. Managed mode provides the same commit and visibility guarantees through Metastore.
 - **Single-table transactions:** Fold into **one atomic record** on the target table's Head Log, strictly ordered by a single Head CAS with local guard validation, providing Read-Your-Writes and serializable read-dependent writes (Invariant I12).
 - **Cross-table multi-table transactions (2PC):** Coordinate across tables via `transactions/<id>/{intent,decision}` and per-table Head Log `Prepare`/`Resolve` records to guarantee **write-side atomic commits (all-or-nothing, Invariant I6)**.
 - **Explicit consistency boundary (No Cross-Table Atomic Snapshot Isolation):** Cross-table transactions **do NOT provide cross-table atomic snapshot isolation**—visibility takes effect independently as each participating table commits its `Resolve` record, so concurrent readers during the brief resolution window may observe one table updated while another still reflects its prior state. No document or API promises single-database cross-table snapshot isolation or atomic cross-table read snapshots (co-locating tables onto one shared Head Log or introducing a global `(table, commit)` frontier vector remains an explicit future trade-off).
@@ -336,7 +336,7 @@ First-release Spill coverage for core stateful operators is:
 
 ### File systems, object storage, and I/O paths
 
-Cellar's persistence layer covers object storage (S3/GCS/Azure), durable local directories (`file://`), and memory (`mem://`) through `brew-metastore`'s unified conditional-write store interface (Store Contract C1–C9). Local `FileSystem` accepts paths or URIs, binds backends to handles, and validates read/write/durability/`O_DIRECT` capabilities before side effects. When targeting object storage, local disk serves only block caching and operator Spill—never commits spanning local disk and remote storage.
+Cellar accesses files through [brew-filesystem](../design/runtime.md). Runtime manages admission, caching and scheduling. Managed tables publish references through Metastore and standalone tables through Head CAS.
 
 **A path only locates a file.** Cached blocks, file handles, and in-flight requests in a native database must bind to the database identity, file identity, and physical version. When a new file replaces an old one at the same path, existing queries and in-flight I/O retain access to the old version. New read views use the new version. Repeatable reads are not guaranteed for external files modified arbitrarily in place.
 
@@ -488,7 +488,7 @@ Single-node queries, writes, and recovery run independently of distributed infra
 - Physical plans remain separate from per-execution state. Stable database and object identifiers, table definition versions, and read views must be transferable across nodes without relying on process-local addresses.
 - Exchange can transport batches between nodes in a format independent of the in-process layout. Participating nodes must use a consistent read view and agree on a single commit or rollback outcome for writes across nodes. Retries must preserve the original read view and check the commit outcome before repeating a write to avoid duplicate publication.
 
-Cellar's storage and metadata layer uses the object-native protocol from Day 1 (uniformly across `s3://`/`gs://`/`az://`, `file://`, and `mem://`), while multi-node MPP query execution, shared read replicas, and multi-writer scale-out remain future phases. If cross-table consistent reads are needed later, co-locating tables onto a shared Head Log or adding a global `(table, commit)` frontier vector can be evaluated as explicit trade-offs.
+Both modes preserve per-table read views and atomic cross-table writes. Cross-table consistent reads, MPP, shared replicas and multi-writer scale-out remain future work.
 
 Future persistent user-defined functions (UDFs) will belong to the Catalog of their owning database and use the lookup, binding, execution, and plan invalidation rules in section 2. If overloads can be added or removed dynamically, dependency checks must cover candidates that could change resolution. For example, an `INTEGER` argument might initially bind to `f(BIGINT)` through an implicit cast. Adding `f(INTEGER)` requires rebinding even though the original definition is unchanged.
 
