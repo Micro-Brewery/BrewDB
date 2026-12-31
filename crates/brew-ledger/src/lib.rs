@@ -6,7 +6,7 @@ mod memory;
 pub use memory::MemoryLedger;
 
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
-use std::{collections::BTreeSet, num::NonZeroU64, pin::Pin};
+use std::{num::NonZeroU64, pin::Pin};
 
 brew_common::define_uuid_v7_id!(
     /// Stable identity of one record incarnation, independent of its value.
@@ -61,8 +61,19 @@ pub struct Version {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Record {
-    pub version: Version,
+    pub id: RecordId,
+    /// None only for a transaction's unpublished create or replacement.
+    pub revision: Option<Revision>,
     pub value: Vec<u8>,
+}
+
+impl Record {
+    pub fn version(&self) -> Option<Version> {
+        self.revision.map(|revision| Version {
+            id: self.id,
+            revision,
+        })
+    }
 }
 
 /// Read one page in a single namespace, in lexicographic byte order.
@@ -71,9 +82,7 @@ pub struct ScanOptions {
     pub namespace: Namespace,
     /// Empty selects every key in this namespace.
     pub prefix: Vec<u8>,
-    /// None selects the latest revision on the first page.
-    pub at: Option<Revision>,
-    /// Exclusive key bytes. Resume with the previous page's revision and prefix.
+    /// Exclusive key bytes. Resume on the same snapshot or transaction.
     pub after: Option<Vec<u8>>,
     pub limit: usize,
 }
@@ -85,7 +94,7 @@ impl ScanOptions {
             return Err(BrewError::invalid_input("zero scan limit"));
         }
         if let Some(after) = &self.after
-            && (self.at.is_none() || after.is_empty() || !after.starts_with(&self.prefix))
+            && (after.is_empty() || !after.starts_with(&self.prefix))
         {
             return Err(BrewError::invalid_input("invalid scan continuation"));
         }
@@ -102,7 +111,7 @@ pub struct ScanResult {
     pub next_after: Option<Vec<u8>>,
 }
 
-/// Preconditions always refer to the state before the entire batch.
+/// Preconditions always refer to the state before the transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WriteOp {
     /// Assert absence or an exact version without changing the referenced key.
@@ -119,55 +128,12 @@ pub enum WriteOp {
 }
 
 impl WriteOp {
-    pub fn expected(&self) -> Option<Version> {
+    fn expected(&self) -> Option<Version> {
         match self {
             Self::Check(v) => *v,
             Self::Create { .. } => None,
             Self::Replace { expected, .. } | Self::Delete(expected) => Some(*expected),
         }
-    }
-}
-
-/// A canonical batch binds the attempt to all conditions, identities and bytes.
-/// Operation ordering has no effect on retries. Duplicate keys are ambiguous.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WriteBatch {
-    attempt: AttemptId,
-    ops: Vec<(Key, WriteOp)>,
-}
-
-impl WriteBatch {
-    pub fn new(attempt: AttemptId, mut ops: Vec<(Key, WriteOp)>) -> BrewResult<Self> {
-        if attempt.is_nil() || ops.iter().all(|(_, op)| matches!(op, WriteOp::Check(_))) {
-            return Err(BrewError::invalid_input(
-                "a commit requires an attempt ID and a mutation",
-            ));
-        }
-        ops.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut created = BTreeSet::new();
-        for (i, (key, op)) in ops.iter().enumerate() {
-            key.validate()?;
-            if i > 0 && ops[i - 1].0 == *key {
-                return Err(BrewError::invalid_input("duplicate metadata key"));
-            }
-            if let WriteOp::Create { id, .. } = op
-                && (id.is_nil() || !created.insert(*id))
-            {
-                return Err(BrewError::invalid_input(
-                    "invalid or duplicate creation identity",
-                ));
-            }
-            if op.expected().is_some_and(|v| v.id.is_nil()) {
-                return Err(BrewError::invalid_input("invalid expected identity"));
-            }
-        }
-        Ok(Self { attempt, ops })
-    }
-    pub fn attempt(&self) -> AttemptId {
-        self.attempt
-    }
-    pub fn ops(&self) -> &[(Key, WriteOp)] {
-        &self.ops
     }
 }
 
@@ -181,30 +147,43 @@ pub enum Decision {
 /// Executor-independent, movable result of one dynamically dispatched Ledger operation.
 pub type LedgerFuture<'a, T> = Pin<Box<dyn Future<Output = BrewResult<T>> + Send + 'a>>;
 
-/// Serialize validation and publish the decision and mutations atomically.
-/// Reusing an attempt ID with a different batch is invalid.
-///
-/// Persistent backends must make both decision and mutations durable before
-/// acknowledgement. An I/O error can leave the outcome unknown.
-/// [`MemoryLedger`] guarantees visibility and idempotency only for the lifetime
-/// of that instance. It cannot recover decisions after restart.
-/// All operations are lazy. Dropping an unpolled write has no effect.
-/// Once polled, cancellation, timeout or a lost reply may leave the outcome
-/// unknown. Keep the original batch, attempt ID and file references. Consult
-/// [`Ledger::decision`] and retry only the identical batch with the same ID.
-pub trait Ledger: Send + Sync {
-    /// Latest committed revision across namespaces. None until the first success.
-    fn revision(&self) -> LedgerFuture<'_, Option<Revision>>;
-    /// Validate the key and reject future revisions.
-    /// Read the latest value or the last value visible at the supplied revision.
-    /// Missing and deleted bindings return None. Unavailable history is an error.
-    fn get<'a>(&'a self, key: &'a Key, at: Option<Revision>) -> LedgerFuture<'a, Option<Record>>;
-    /// Validate the options and return up to limit visible entries. Reject
-    /// future or unavailable revisions. Resume at the returned revision using
-    /// next_after and the same namespace and prefix. Scans add no range checks
-    /// to a later commit. Writers guarding membership must version it explicitly.
+/// Shared by live reads, fixed snapshots and transactions.
+pub trait LedgerRead: Send + Sync {
+    /// Missing and deleted keys return None.
+    fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>>;
+    /// Resume on the same fixed view. Live reads require snapshot(page.revision)
+    /// before supplying a continuation. A transaction tracks the entire prefix.
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult>;
-    fn write<'a>(&'a self, batch: &'a WriteBatch) -> LedgerFuture<'a, Decision>;
+}
+
+/// A short optimistic transaction. Reads observe the initial snapshot plus staged changes.
+/// Dropping without submitting a commit discards the changes.
+pub trait LedgerTransaction: LedgerRead {
+    /// Fixed snapshot bound, even when the ledger was initially empty.
+    fn revision(&self) -> Option<Revision>;
+    /// Stage one condition or mutation per key. Conditions refer to the original
+    /// state and are evaluated at commit. Any staging error prevents commit.
+    fn apply(&mut self, key: Key, op: WriteOp) -> BrewResult<()>;
+    /// Requires a mutation. Atomically check conditions and reject changes
+    /// since begin to any read or written key or scanned prefix, including phantoms.
+    /// Dropping before first poll has no effect. After polling, cancellation,
+    /// timeout or a lost reply may leave the outcome unknown. Keep file references
+    /// and resolve the original attempt before retrying the same operations.
+    fn commit(self: Box<Self>) -> LedgerFuture<'static, Decision>;
+    /// Discard all staged operations without recording a decision.
+    fn rollback(self: Box<Self>) -> LedgerFuture<'static, ()>;
+}
+
+/// Persistent backends must durably publish mutations and decision together
+/// before acknowledgement. MemoryLedger provides instance-lifetime visibility only.
+pub trait Ledger: LedgerRead {
+    fn revision(&self) -> LedgerFuture<'_, Option<Revision>>;
+    /// Freeze the latest state or the last state at or below a retained bound.
+    /// Future and unavailable bounds are errors.
+    fn snapshot(&self, at: Option<Revision>) -> LedgerFuture<'_, Box<dyn LedgerRead>>;
+    /// A retry must match the original keys, conditions, payloads and read
+    /// dependencies. Reuse with a different operation set is invalid.
+    fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>>;
     /// None means unresolved. Never infer rollback or release referenced files.
     fn decision(&self, attempt: AttemptId) -> LedgerFuture<'_, Option<Decision>>;
 }
