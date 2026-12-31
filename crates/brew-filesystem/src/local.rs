@@ -904,7 +904,7 @@ impl LocalFileSystem {
         Ok(())
     }
 
-    fn publish(&self, key: &str, expected: Option<&str>, data: &[u8]) -> std::io::Result<String> {
+    fn publish(&self, key: &str, mode: crate::Publish<'_>, data: &[u8]) -> std::io::Result<String> {
         let path = self.path(key)?;
         let control = path.parent().unwrap().join(".brew-fs");
         fs::create_dir_all(&control)?;
@@ -915,16 +915,18 @@ impl LocalFileSystem {
         stamp(&f, &control)?;
         f.sync_all()?;
         let version = meta(&f)?.version;
-        if let Some(expected) = expected {
+        if matches!(mode, crate::Publish::Create) {
+            fs::hard_link(&stage.0, &path)?;
+        } else {
             let _guard = publication_lock(&path)?;
-            match File::open(&path) {
-                Ok(current) if meta(&current)?.version == expected => {}
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-                _ => return Err(conflict()),
+            if let crate::Publish::Update(expected) = mode {
+                match File::open(&path) {
+                    Ok(current) if meta(&current)?.version == expected => {}
+                    Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                    _ => return Err(conflict()),
+                }
             }
             fs::rename(&stage.0, &path)?;
-        } else {
-            fs::hard_link(&stage.0, &path)?;
         }
         self.sync_dirs(&path)?;
         Ok(version)
@@ -950,11 +952,14 @@ impl FileSystem for LocalFileSystem {
         fs::rename(resolve(from)?, resolve(to)?)
     }
 
+    async fn overwrite(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
+        self.publish(k, crate::Publish::Overwrite, data)
+    }
     async fn put_immutable(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, None, data)
+        self.publish(k, crate::Publish::Create, data)
     }
     async fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, Some(v), data)
+        self.publish(k, crate::Publish::Update(v), data)
     }
     async fn get_if_changed(&self, k: &str, v: Option<&str>) -> std::io::Result<Option<Object>> {
         let path = self.path(k)?;
@@ -972,6 +977,14 @@ impl FileSystem for LocalFileSystem {
     }
     async fn metadata(&self, k: &str) -> std::io::Result<ObjectMeta> {
         meta(&File::open(self.path(k)?)?)
+    }
+    async fn get_range(&self, k: &str, r: Range<u64>) -> std::io::Result<Object> {
+        let mut f = File::open(self.path(k)?)?;
+        let meta = meta(&f)?;
+        let mut bytes = vec![0; range_len(&(r.start..r.end.min(meta.size)))?];
+        f.seek(SeekFrom::Start(r.start))?;
+        f.read_exact(&mut bytes)?;
+        Ok(Object { meta, bytes })
     }
     async fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> std::io::Result<()> {
         if range_len(&r)? != dst.len() {

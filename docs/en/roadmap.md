@@ -182,7 +182,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
 | 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Backend open. |
-| 23 | `brew-ledger-slate` | Layer 1 · `test` | M1.2c | `M1.2c-1` | Embedded backend checks without a production API. |
+| 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
 | 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
@@ -202,7 +202,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 ## 5. Implementation plan (29 main slices, 5 standalone slices and 1 optional evolution slice)
 
-> The workspace has 20 libraries, two binaries and one test-only backend package, 23 business members plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
+> The workspace has 21 libraries and two binaries, 23 business members plus the separate `xtask` tool. The five layers remain directional and same-layer edges must be acyclic.
 
 ---
 
@@ -280,7 +280,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2a** makes Ledger operations asynchronous and usable through `Arc<dyn Ledger>`. Verify `Send`, cancellation before polling and lost replies after publication with `cargo test -p brew-ledger`.
 - **M1.2b** Use conditional `Put` with revision checks and pin current snapshots from page one. Verify read-your-writes, conditions, skew, phantoms, rollback and retries.
 - **M1.2c-1** Raise the MSRV to Rust 1.91 and unify on `object_store` 0.14.2. Use SlateDB 0.19.0 with default features disabled only in `brew-ledger-slate` integration tests. Verify local transactions, durable acknowledgement and reopening.
-- **M1.2c-2** Implement `SlateLedger` and a private `SlateObjectStore` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
+- **M1.2c-2** Implement `SlateLedger` and a private `SlateFileSystem` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
 - **M1.2c-3** Complete filesystem capabilities required by actual calls and verify conditional writes, recovery, writer fencing and performance on local directories and object storage.
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
@@ -659,7 +659,7 @@ cargo deny check bans                                         # Blocks external 
 cargo tree -p brew-cellar --edges normal                      # Asserts zero SQL / brew-catalog / brew-formats / parquet / csv
 cargo tree -p brew-ledger --edges normal                   # Asserts zero brew-cellar / SQL / external metadata DB
 cargo +1.91.0 check --locked --workspace --all-targets --features brew-filesystem/s3
-cargo test --locked -p brew-ledger-slate --test slate_contract
+cargo test --locked -p brew-ledger-slate
 cargo tree -p brewtap --edges normal,features                 # Asserts brew-tap/client enabled & zero brew-engine / brew-server / brew-runtime
 cargo tree -p brew-server --edges normal,features             # Asserts brew-tap/client is NEVER enabled
 cargo tree -p brew-vector --edges normal                      # Asserts zero brew-runtime / arrow / parquet / networking crates
@@ -692,6 +692,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/
 cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # Set AWS_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and BREW_TEST_BUCKET for a disposable MinIO bucket. Use AWS_ALLOW_HTTP=true only for local HTTP.
+cargo test --locked -p brew-ledger-slate --features s3 --test s3
 cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
 cargo test -p brew-filesystem --test local_sigkill_recovery    # Random SIGKILL process-crash reopen verification (C9)

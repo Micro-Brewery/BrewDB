@@ -12,11 +12,17 @@ impl MemoryFileSystem {
         probe_conditional_writes(&store).await?;
         Ok(store)
     }
-    fn publish(&self, key: &str, expected: Option<&str>, data: &[u8]) -> std::io::Result<String> {
+    fn publish(&self, key: &str, mode: crate::Publish<'_>, data: &[u8]) -> std::io::Result<String> {
         validate(key)?;
         let bytes = data.to_vec();
         let mut map = self.0.write().unwrap();
-        if map.get(key).map(|o| o.meta.version.as_str()) != expected {
+        let current = map.get(key).map(|o| o.meta.version.as_str());
+        let allowed = match mode {
+            crate::Publish::Overwrite => true,
+            crate::Publish::Create => current.is_none(),
+            crate::Publish::Update(expected) => current == Some(expected),
+        };
+        if !allowed {
             return Err(conflict());
         }
         let version = FileId::new_v7().to_string();
@@ -44,11 +50,14 @@ impl FileSystem for MemoryFileSystem {
             .union(FsCapabilities::RANGE_READ)
             .union(FsCapabilities::CONDITIONAL)
     }
+    async fn overwrite(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
+        self.publish(k, crate::Publish::Overwrite, data)
+    }
     async fn put_immutable(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, None, data)
+        self.publish(k, crate::Publish::Create, data)
     }
     async fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, Some(v), data)
+        self.publish(k, crate::Publish::Update(v), data)
     }
     async fn get_if_changed(&self, k: &str, v: Option<&str>) -> std::io::Result<Option<Object>> {
         self.with_object(k, |o| {
