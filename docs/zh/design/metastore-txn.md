@@ -64,7 +64,7 @@
 本地目录与对象存储运行**完全相同的 Head Log、Lease Fencing、Copy Rule 与恢复协议**，专供开发、测试与单机部署，**仅承诺进程崩溃或强杀（`SIGKILL`）安全，明确不承诺操作系统崩溃或掉电安全**：
 
 - **不可变创建（`put_immutable`）**：写入临时 staged file → `sync_all`（macOS 下为 `F_FULLFSYNC`）→ `link` 至最终路径 → 对父目录执行 `sync_all`。绕过可变对象发布锁；字节相等的重试仍须先确保文件与目录持久后再返回。
-- **可变写与 CAS（`head` / `lease`）**：在短per-object 发布锁外并发执行 staged file `sync_all` 与 **时间戳 floor** 持久化（防止本地文件系统因 inode/mtime/size 复用产出重复 ETag）；随后在短发布锁内复核版本并原子 `rename`/`link`，再同步父目录。
+- **可变写与 CAS（`head` / `lease`）**在发布锁外依次持久化目录时间戳下界并同步暂存文件。在分片锁内复核版本并原子替换文件，发布后同步父目录及其祖先。
 - **不确定写读回屏障**：本地目录在解决不确定写而读回可见 `head` 时，先同步返回的文件描述符及其目录祖先后再采信结果。
 - **无跨介质提交**：当目标 `location` 为对象存储时，所有被 Head 或 Record 引用的数据文件、DV、Blob 必须在提交前上传至目标 `location`，本地磁盘仅作可随时丢弃的缓存。
 

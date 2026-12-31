@@ -64,7 +64,7 @@ Key operational invariants:
 Local directories execute the **exact same Head Log, Lease Fencing, Copy Rule, and recovery protocol** as object storage. Intended for development, testing, and single-node operation, a local directory promises **process crash/kill (`SIGKILL`) safety only—explicitly NO guarantee for OS crashes or power loss**:
 
 - **Immutable create (`put_immutable`):** Write staged file → `sync_all` (`F_FULLFSYNC` on macOS) → `link` to final key → `sync_all` on parent directory. Bypasses mutable publication locks; equal-byte retries still establish file and directory durability before succeeding.
-- **Mutable put / CAS (`head` / `lease`):** Runs staged-file `sync_all` and **timestamp-floor** persistence concurrently outside per-object publication locks (preventing native inode/mtime/size ETag reuse), then acquires the short per-object lock to recheck version and atomically `rename`/`link`, followed by directory sync.
+- **Mutable put / CAS (`head` / `lease`):** Persist the per-directory timestamp floor and sync the staged file before taking the publication lock. The lock stripe serializes version recheck and atomic rename. Sync the directory ancestry after publication.
 - **Uncertain-write read-back barrier:** Local reads used to resolve uncertain writes sync the returned file descriptor and its directory ancestry before accepting a visible `head`.
 - **No cross-medium commits:** When targeting object storage, every data file, DV, and blob referenced by a Head or Record is uploaded to the target `location` before commit; local disk is strictly a discardable cache.
 

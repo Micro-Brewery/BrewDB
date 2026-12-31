@@ -679,8 +679,10 @@ cargo tree -p brewdb -i brew-runtime --edges features         # No brew-runtime/
 
 # 5. Store Contract C1–C9 positive/negative conformance & file:// SIGKILL recovery (mandatory from M0.4)
 cargo tree -p brew-filesystem --edges normal
+cargo test -p brew-filesystem --test store_contract_c1_c9
+# Set AWS_ENDPOINT, AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and BREW_TEST_BUCKET for a disposable MinIO bucket. Use AWS_ALLOW_HTTP=true only for local HTTP.
+cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
-cargo test -p brew-filesystem --test store_contract_c1_c9      # Covers mem://, file://, S3-compatible store & all negative wrappers
 cargo test -p brew-filesystem --test local_sigkill_recovery    # Random SIGKILL process-crash reopen verification (C9)
 ```
 

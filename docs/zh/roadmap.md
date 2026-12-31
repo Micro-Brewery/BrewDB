@@ -679,8 +679,10 @@ cargo tree -p brewdb -i brew-runtime --edges features         # 不启用 brew-r
 
 # 5. Store Contract C1–C9 正/负例合规与 file:// SIGKILL 恢复测试（M0.4 起强制）
 cargo tree -p brew-filesystem --edges normal
+cargo test -p brew-filesystem --test store_contract_c1_c9
+# 为一次性 MinIO 测试桶设置 AWS_ENDPOINT、AWS_REGION、AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 和 BREW_TEST_BUCKET。仅在本机 HTTP 测试时设置 AWS_ALLOW_HTTP=true。
+cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
-cargo test -p brew-filesystem --test store_contract_c1_c9      # 覆盖 mem://、file://、S3 兼容后端及全部负例包装存储
 cargo test -p brew-filesystem --test local_sigkill_recovery    # 随机进程 SIGKILL 强杀重开恢复（C9）
 ```
 
