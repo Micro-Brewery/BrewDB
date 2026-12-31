@@ -1,6 +1,6 @@
 use crate::{
-    Decision, Key, Ledger, Record, RecordId, Revision, ScanOptions, ScanResult, Version,
-    WriteBatch, WriteOp,
+    Decision, Key, Ledger, LedgerFuture, Record, RecordId, Revision, ScanOptions, ScanResult,
+    Version, WriteBatch, WriteOp,
 };
 use brew_common::{AttemptId, BrewError, BrewResult};
 use std::{
@@ -115,64 +115,121 @@ impl State {
 }
 
 impl Ledger for MemoryLedger {
-    fn revision(&self) -> BrewResult<Option<Revision>> {
-        Ok(self.lock()?.revision())
+    fn revision(&self) -> LedgerFuture<'_, Option<Revision>> {
+        Box::pin(async move { Ok(self.lock()?.revision()) })
     }
 
-    fn scan(&self, options: &ScanOptions) -> BrewResult<ScanResult> {
-        options.validate()?;
-        let state = self.lock()?;
-        let revision = state.resolve(options.at)?;
-        let mut page = ScanResult {
-            revision,
-            entries: Vec::new(),
-            next_after: None,
-        };
-        let bound = Key {
-            namespace: options.namespace,
-            key: options.after.as_ref().unwrap_or(&options.prefix).clone(),
-        };
-        let start = if options.after.is_some() {
-            Excluded(bound)
-        } else {
-            Included(bound)
-        };
-        for (key, history) in state.history.range((start, Unbounded)) {
-            if key.namespace != options.namespace || !key.key.starts_with(&options.prefix) {
-                break;
-            }
-            let Some(record) = State::visible(history, revision) else {
-                continue;
+    fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
+        Box::pin(async move {
+            options.validate()?;
+            let state = self.lock()?;
+            let revision = state.resolve(options.at)?;
+            let mut page = ScanResult {
+                revision,
+                entries: Vec::new(),
+                next_after: None,
             };
-            if page.entries.len() == options.limit {
-                page.next_after = page.entries.last().map(|(k, _)| k.key.clone());
-                break;
+            let bound = Key {
+                namespace: options.namespace,
+                key: options.after.as_ref().unwrap_or(&options.prefix).clone(),
+            };
+            let start = if options.after.is_some() {
+                Excluded(bound)
+            } else {
+                Included(bound)
+            };
+            for (key, history) in state.history.range((start, Unbounded)) {
+                if key.namespace != options.namespace || !key.key.starts_with(&options.prefix) {
+                    break;
+                }
+                let Some(record) = State::visible(history, revision) else {
+                    continue;
+                };
+                if page.entries.len() == options.limit {
+                    page.next_after = page.entries.last().map(|(k, _)| k.key.clone());
+                    break;
+                }
+                page.entries.push((key.clone(), record.clone()));
             }
-            page.entries.push((key.clone(), record.clone()));
-        }
-        Ok(page)
+            Ok(page)
+        })
     }
 
-    fn write(&self, batch: &WriteBatch) -> BrewResult<Decision> {
-        let mut state = self.lock()?;
-        if let Some((original, decision)) = state.attempts.get(&batch.attempt()) {
-            if original != batch {
-                return Err(BrewError::invalid_input("attempt payload mismatch"));
+    fn write<'a>(&'a self, batch: &'a WriteBatch) -> LedgerFuture<'a, Decision> {
+        Box::pin(async move {
+            let mut state = self.lock()?;
+            if let Some((original, decision)) = state.attempts.get(&batch.attempt()) {
+                if original != batch {
+                    return Err(BrewError::invalid_input("attempt payload mismatch"));
+                }
+                return Ok(*decision);
             }
-            return Ok(*decision);
+            let decision = state.evaluate(batch)?;
+            state.apply(batch.clone(), decision);
+            Ok(decision)
+        })
+    }
+
+    fn decision(&self, id: AttemptId) -> LedgerFuture<'_, Option<Decision>> {
+        Box::pin(async move { Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d)) })
+    }
+
+    fn get<'a>(&'a self, key: &'a Key, at: Option<Revision>) -> LedgerFuture<'a, Option<Record>> {
+        Box::pin(async move {
+            key.validate()?;
+            let state = self.lock()?;
+            Ok(state.at(key, state.resolve(at)?).cloned())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Namespace;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn retained_gap_uses_the_previous_publication() {
+        let ledger = MemoryLedger::new();
+        let key = Key {
+            namespace: Namespace::System,
+            key: vec![1],
+        };
+        let rev = |n| Revision(NonZeroU64::new(n).unwrap());
+        let version = Version {
+            id: RecordId::from_u128(1),
+            revision: rev(1),
+        };
+        let record = Record {
+            version,
+            value: vec![1],
+        };
+        // Simulate a backend that skips revision 2 and deletes the key at 3.
+        {
+            let mut state = ledger.lock().unwrap();
+            state.revision = 3;
+            state.history.insert(
+                key.clone(),
+                vec![(rev(1), Some(record.clone())), (rev(3), None)],
+            );
         }
-        let decision = state.evaluate(batch)?;
-        state.apply(batch.clone(), decision);
-        Ok(decision)
-    }
-
-    fn decision(&self, id: AttemptId) -> BrewResult<Option<Decision>> {
-        Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d))
-    }
-
-    fn get(&self, key: &Key, at: Option<Revision>) -> BrewResult<Option<Record>> {
-        key.validate()?;
-        let state = self.lock()?;
-        Ok(state.at(key, state.resolve(at)?).cloned())
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(found)) = ledger.get(&key, Some(rev(2))).as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        assert_eq!(found, Some(record.clone()));
+        let options = ScanOptions {
+            namespace: Namespace::System,
+            prefix: vec![],
+            after: None,
+            at: Some(rev(2)),
+            limit: 1,
+        };
+        let Poll::Ready(Ok(page)) = ledger.scan(&options).as_mut().poll(&mut cx) else {
+            panic!()
+        };
+        assert_eq!(page.revision, Some(rev(2)));
+        assert_eq!(page.entries, vec![(key, record)]);
     }
 }

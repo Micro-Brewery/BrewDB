@@ -12,4 +12,3 @@ workspace = true
 
 [dependencies]
 brew-common.workspace = true
-brew-runtime.workspace = true

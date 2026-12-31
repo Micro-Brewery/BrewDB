@@ -15,7 +15,7 @@ In standalone mode, both data files and metadata reside together in the target `
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | `brew-runtime` |
-| `brew-ledger` | Layer 1 | `brew-common`, `brew-runtime` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
+| `brew-ledger` | Layer 1 | `brew-common` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-ledger`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
 | `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
@@ -42,7 +42,13 @@ In standalone mode, both data files and metadata reside together in the target `
 
 Storage engine, transaction mechanism, recovery log layout and service deployment remain open. Test identical operation sequences against both implementations, concurrent version conflicts, lost acknowledgements, restart, rollback, multi-table atomicity and absence of dual writes. Store C1–C9 alone cannot validate managed operation.
 
-#### M1.1 contract under review
+#### M1.1 contract and M1.2a async operations
+
+All five methods on `Arc<dyn Ledger>` return a boxed `Send` future borrowing the implementation and its inputs. This costs one allocation per call for the current in-memory backend. The contract depends only on `brew-common` and exposes no executor or storage types. Await operations outside compute workers. `MemoryLedger` does synchronous work under its mutex in one poll without suspending. Contention can block the polling thread.
+
+An unpolled write has no effect. After polling begins, cancellation, a timeout or a lost reply can leave the outcome unknown. Keep the original batch and referenced files. Query `decision` with its original `AttemptId`. If unresolved, retry only that identical batch and ID. Never infer rollback or release files from a missing decision.
+
+Successful publications strictly increase the revision and may skip numbers. Never predict the next version by arithmetic. For a retained bound in a gap, read the last state at or before it, including deletions. Paginate at that exact bound even if no transaction committed there.
 
 The [Ledger contract](../../../crates/brew-ledger/src/lib.rs) provides a versioned transactional key-value store. A `Key` consists of a `Namespace` and nonempty bytes. `System` holds Catalog registrations, mounts and other system objects. `Database(DatabaseId)` isolates metadata by non-nil database ID. Higher layers own typed interfaces, canonical names, domain IDs and key and value encoding. `RecordId` identifies a binding incarnation. Deletion followed by creation requires a fresh identity. `Version` combines it with a nonzero Ledger `Revision`. A successful batch assigns one revision to all changed records. Checked records retain their version. This order is independent of Cellar commit and sequence numbers.
 
@@ -52,7 +58,7 @@ The [Ledger contract](../../../crates/brew-ledger/src/lib.rs) provides a version
 
 Scans are read-only and register no range preconditions. DDL that requires unchanged membership must read a membership version key at the same revision and check it in the commit. Every membership change must conditionally update that key in its atomic batch.
 
-`get` reads a key at the latest state or as of a committed revision. An absent or deleted key yields no record. Reject unavailable history. A missing decision means unresolved. Preserve the same attempt and file references across errors. Persistent backends must restore versions, historical reads, retired identities and batch bindings before serving traffic.
+`get` reads a key at the latest state or as of a revision bound. An absent or deleted key yields no record. Reject unavailable history. A missing decision means unresolved. Preserve the same attempt and file references across errors. Persistent backends must restore versions, historical reads, retired identities and batch bindings before serving traffic.
 
 M1.1 exports [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs). Explicit construction with `MemoryLedger::new()` or `Default` creates an independent, empty instance. The Engine does not select it by default. A single mutex serializes operations. Ordered scans seek to a prefix or exclusive continuation key. Acknowledged writes, retries and decisions are valid only within the instance lifetime. Dropping it loses all state. There is no restart recovery. Capacity planning must include all historical values, retired identities, complete batches with payloads and decisions, including conflicts. History and batches keep separate copies of written values. No history is reclaimed before drop. The [contract tests](../../../crates/brew-ledger/tests/contract.rs) use this public implementation.
 
