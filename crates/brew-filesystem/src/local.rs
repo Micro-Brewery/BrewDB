@@ -1,5 +1,6 @@
 //! Atomic local publication on a trusted, exclusively store-managed directory.
 //! Process-crash safety only. All writers must use the same lock and clock protocol.
+use crate::metrics::{KeyMetrics, Op};
 use std::fs::{self, File};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -110,6 +111,7 @@ impl FsInner {
 /// validation, binds [`FileIdentity`] to every [`FileHandle`], and probes/degrades `O_DIRECT`.
 #[derive(Debug, Clone)]
 pub struct LocalFileSystem {
+    metrics: KeyMetrics,
     inner: Arc<FsInner>,
 }
 
@@ -125,6 +127,16 @@ impl Default for LocalFileSystem {
 }
 
 impl LocalFileSystem {
+    /// Register completed key operations for this backend once per registry.
+    /// Attach after startup probes and before sharing the mount.
+    pub fn with_metrics(
+        mut self,
+        registry: &mut brew_common::MetricsRegistry,
+    ) -> brew_common::BrewResult<Self> {
+        self.metrics = KeyMetrics::register(registry, "local", None)?;
+        Ok(self)
+    }
+
     /// Creates a local [`LocalFileSystem`] with explicit capabilities, default `O_DIRECT` setting,
     /// and minimum block alignment (`align_bytes` must be a power of 2 >= 4096).
     pub fn new(
@@ -146,6 +158,7 @@ impl LocalFileSystem {
             )));
         }
         Ok(Self {
+            metrics: KeyMetrics::default(),
             inner: Arc::new(FsInner {
                 root: None,
                 capabilities,
@@ -339,6 +352,7 @@ impl LocalFileSystem {
             move || {
                 let s = Self {
                     inner: weak.upgrade()?,
+                    metrics: KeyMetrics::default(),
                 }
                 .metrics_snapshot();
                 Some(vec![
@@ -963,106 +977,149 @@ impl FileSystem for LocalFileSystem {
     }
 
     async fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
-        if !self
-            .capabilities()
-            .contains(FsCapabilities::ATOMIC_RENAME.union(FsCapabilities::WRITE))
-        {
-            return Err(ErrorKind::Unsupported.into());
-        }
-        let resolve = |s: &str| resolve_local_path(s).map_err(|_| ErrorKind::InvalidInput);
-        fs::rename(resolve(from)?, resolve(to)?)
+        self.metrics
+            .measure(Op::Rename, |_| 0, async {
+                if !self
+                    .capabilities()
+                    .contains(FsCapabilities::ATOMIC_RENAME.union(FsCapabilities::WRITE))
+                {
+                    return Err(ErrorKind::Unsupported.into());
+                }
+                let resolve = |s: &str| resolve_local_path(s).map_err(|_| ErrorKind::InvalidInput);
+                fs::rename(resolve(from)?, resolve(to)?)
+            })
+            .await
     }
 
     async fn overwrite(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, crate::Publish::Overwrite, data)
+        self.metrics
+            .measure(Op::Overwrite, |_| data.len(), async {
+                self.publish(k, crate::Publish::Overwrite, data)
+            })
+            .await
     }
     async fn put_immutable(&self, k: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, crate::Publish::Create, data)
+        self.metrics
+            .measure(Op::Put, |_| data.len(), async {
+                self.publish(k, crate::Publish::Create, data)
+            })
+            .await
     }
     async fn compare_and_swap(&self, k: &str, v: &str, data: &[u8]) -> std::io::Result<String> {
-        self.publish(k, crate::Publish::Update(v), data)
+        self.metrics
+            .measure(Op::Cas, |_| data.len(), async {
+                self.publish(k, crate::Publish::Update(v), data)
+            })
+            .await
     }
     async fn get_if_changed(&self, k: &str, v: Option<&str>) -> std::io::Result<Option<Object>> {
-        let path = self.path(k)?;
-        let mut f = File::open(&path)?;
-        let meta = meta(&f)?;
-        if v == Some(&meta.version) {
-            return Ok(None);
-        }
-        // A previous process may have died between publication and directory sync.
-        f.sync_all()?;
-        self.sync_dirs(&path)?;
-        let mut bytes = Vec::new();
-        f.read_to_end(&mut bytes)?;
-        Ok(Some(Object { meta, bytes }))
+        self.metrics
+            .measure(
+                Op::Get,
+                |o: &Option<Object>| o.as_ref().map_or(0, |o| o.bytes.len()),
+                async {
+                    let path = self.path(k)?;
+                    let mut f = File::open(&path)?;
+                    let meta = meta(&f)?;
+                    if v == Some(&meta.version) {
+                        return Ok(None);
+                    }
+                    // A previous process may have died between publication and directory sync.
+                    f.sync_all()?;
+                    self.sync_dirs(&path)?;
+                    let mut bytes = Vec::new();
+                    f.read_to_end(&mut bytes)?;
+                    Ok(Some(Object { meta, bytes }))
+                },
+            )
+            .await
     }
     async fn metadata(&self, k: &str) -> std::io::Result<ObjectMeta> {
-        meta(&File::open(self.path(k)?)?)
+        self.metrics
+            .measure(Op::Head, |_| 0, async { meta(&File::open(self.path(k)?)?) })
+            .await
     }
     async fn get_range(&self, k: &str, r: Range<u64>) -> std::io::Result<Object> {
-        let mut f = File::open(self.path(k)?)?;
-        let meta = meta(&f)?;
-        let mut bytes = vec![0; range_len(&(r.start..r.end.min(meta.size)))?];
-        f.seek(SeekFrom::Start(r.start))?;
-        f.read_exact(&mut bytes)?;
-        Ok(Object { meta, bytes })
+        self.metrics
+            .measure(Op::RangeRead, |o: &Object| o.bytes.len(), async {
+                let mut f = File::open(self.path(k)?)?;
+                let meta = meta(&f)?;
+                let mut bytes = vec![0; range_len(&(r.start..r.end.min(meta.size)))?];
+                f.seek(SeekFrom::Start(r.start))?;
+                f.read_exact(&mut bytes)?;
+                Ok(Object { meta, bytes })
+            })
+            .await
     }
     async fn read_range_into(&self, k: &str, r: Range<u64>, dst: &mut [u8]) -> std::io::Result<()> {
-        if range_len(&r)? != dst.len() {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let mut f = File::open(self.path(k)?)?;
-        if r.end > f.metadata()?.len() {
-            return Err(ErrorKind::UnexpectedEof.into());
-        }
-        f.seek(SeekFrom::Start(r.start))?;
-        f.read_exact(dst)
+        let len = dst.len();
+        self.metrics
+            .measure(Op::RangeRead, |_| len, async {
+                if range_len(&r)? != dst.len() {
+                    return Err(ErrorKind::InvalidInput.into());
+                }
+                let mut f = File::open(self.path(k)?)?;
+                if r.end > f.metadata()?.len() {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
+                f.seek(SeekFrom::Start(r.start))?;
+                f.read_exact(dst)
+            })
+            .await
     }
     async fn list(&self, dir: &str) -> std::io::Result<Vec<String>> {
-        let mut todo = vec![if dir.is_empty() {
-            self.root()?.to_owned()
-        } else {
-            self.path(dir)?
-        }];
-        let mut keys = vec![];
-        while let Some(path) = todo.pop() {
-            let entries = match fs::read_dir(path) {
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                r => r?,
-            };
-            for entry in entries {
-                let entry = entry?;
-                if entry.file_name() == ".brew-fs" {
-                    continue;
+        self.metrics
+            .measure(Op::List, |_| 0, async {
+                let mut todo = vec![if dir.is_empty() {
+                    self.root()?.to_owned()
+                } else {
+                    self.path(dir)?
+                }];
+                let mut keys = vec![];
+                while let Some(path) = todo.pop() {
+                    let entries = match fs::read_dir(path) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        r => r?,
+                    };
+                    for entry in entries {
+                        let entry = entry?;
+                        if entry.file_name() == ".brew-fs" {
+                            continue;
+                        }
+                        let ty = entry.file_type()?;
+                        if ty.is_dir() {
+                            todo.push(entry.path())
+                        } else if ty.is_file() {
+                            let path = entry.path();
+                            keys.push(
+                                path.strip_prefix(self.root()?)
+                                    .unwrap()
+                                    .to_str()
+                                    .ok_or(ErrorKind::InvalidData)?
+                                    .to_owned(),
+                            );
+                        }
+                    }
                 }
-                let ty = entry.file_type()?;
-                if ty.is_dir() {
-                    todo.push(entry.path())
-                } else if ty.is_file() {
-                    let path = entry.path();
-                    keys.push(
-                        path.strip_prefix(self.root()?)
-                            .unwrap()
-                            .to_str()
-                            .ok_or(ErrorKind::InvalidData)?
-                            .to_owned(),
-                    );
-                }
-            }
-        }
-        keys.sort();
-        Ok(keys)
+                keys.sort();
+                Ok(keys)
+            })
+            .await
     }
     async fn delete(&self, k: &str) -> std::io::Result<()> {
-        let path = self.path(k)?;
-        if !path.try_exists()? {
-            return Ok(());
-        }
-        let _guard = publication_lock(&path)?;
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-            Ok(()) => self.sync_dirs(&path),
-        }
+        self.metrics
+            .measure(Op::Delete, |_| 0, async {
+                let path = self.path(k)?;
+                if !path.try_exists()? {
+                    return Ok(());
+                }
+                let _guard = publication_lock(&path)?;
+                match fs::remove_file(&path) {
+                    Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                    Ok(()) => self.sync_dirs(&path),
+                }
+            })
+            .await
     }
 }

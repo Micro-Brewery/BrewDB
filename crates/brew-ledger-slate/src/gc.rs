@@ -444,7 +444,16 @@ mod tests {
             .unwrap();
         wal.interval = Some(Duration::from_millis(100));
         wal.min_age = Duration::ZERO;
-        let db = SlateLedger::connect(fs.clone(), "compact", true, false, opts).await?;
+        let mut registry = brew_common::MetricsRegistry::new();
+        let db = SlateLedger::connect(
+            fs.clone(),
+            "compact",
+            true,
+            false,
+            opts,
+            Some(&mut registry),
+        )
+        .await?;
         let (fences, initial_wal): (Vec<_>, Vec<_>) = fs
             .list_with_metadata("compact/db/wal")
             .await
@@ -522,6 +531,21 @@ mod tests {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let samples = registry.collect()?.samples;
+        assert!(
+            samples
+                .iter()
+                .all(|s| !s.descriptor.labels.iter().any(|(k, _)| *k == "worker_id"))
+        );
+        for name in ["slatedb.compactor.ssts_written", "slatedb.gc.deleted_count"] {
+            assert!(
+                samples.iter().any(|s| s.descriptor.name == name
+                    && (s.descriptor.labels.is_empty()
+                        || s.descriptor.labels.contains(&("resource", "wal")))
+                    && matches!(s.value, brew_common::MetricValue::Counter(n) if n>0)),
+                "{name}"
+            );
         }
         let jobs = fs.list("compact/db/compactions").await.map_err(io)?;
         assert!(jobs.len() > 1);

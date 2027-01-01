@@ -548,7 +548,7 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
                     message: format!("brew-ledger may only depend on brew-common, found `{dep}`"),
                 });
             }
-            if dep == "slatedb" || is_banned_external_db(dep) {
+            if matches!(dep.as_str(), "slatedb" | "slatedb-common") || is_banned_external_db(dep) {
                 violations.push(Violation {
                     rule: "guardrail-3-ledger-no-external-db",
                     message: format!(
@@ -670,7 +670,9 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         .filter(|p| metadata.workspace_members.contains(&p.id))
     {
         for dep in &pkg.dependencies {
-            if dep.name == "slatedb" && (pkg.name != "brew-ledger-slate" || dep.kind.is_some()) {
+            if matches!(dep.name.as_str(), "slatedb" | "slatedb-common")
+                && (pkg.name != "brew-ledger-slate" || dep.kind.is_some())
+            {
                 violations.push(Violation {
                     rule: "guardrail-8-slate-isolation",
                     message: format!(
@@ -703,7 +705,8 @@ pub(crate) fn validate_metadata(metadata: &CargoMetadata) -> Vec<Violation> {
         // Transitive normal dependency checks.
         if let Some(reach) = reachable_by_member.get(member_name) {
             for dep in reach {
-                if (dep == "slatedb" && *member_name != "brew-ledger-slate")
+                if (matches!(dep.as_str(), "slatedb" | "slatedb-common")
+                    && *member_name != "brew-ledger-slate")
                     || is_banned_external_db(dep)
                 {
                     violations.push(Violation {
@@ -1332,38 +1335,40 @@ mod tests {
 
     #[test]
     fn confines_slate_to_backend() {
-        for (member, kind, allowed) in [
-            ("brew-ledger-slate", Some("dev"), false),
-            ("brew-ledger-slate", None, true),
-            ("brew-ledger-slate", Some("build"), false),
-            ("brew-common", Some("dev"), false),
-            ("brew-cellar", Some("build"), false),
-            ("brew-engine", None, false),
-        ] {
-            let mut meta = make_valid_metadata();
-            add_external_dep(&mut meta, member, "slatedb");
-            let pkg = meta.packages.iter_mut().find(|p| p.name == member).unwrap();
-            let dep = pkg.dependencies.last_mut().unwrap();
-            dep.kind = kind.map(str::to_owned);
-            dep.rename = Some("kv".into());
-            let node = meta
-                .resolve
-                .as_mut()
-                .unwrap()
-                .nodes
-                .iter_mut()
-                .find(|n| n.id == pkg.id)
-                .unwrap();
-            node.deps.last_mut().unwrap().dep_kinds[0].kind = kind.map(str::to_owned);
-            let violations = validate_metadata(&meta);
-            if allowed {
-                assert!(violations.is_empty(), "{violations:?}");
-            } else {
-                assert!(
-                    violations
-                        .iter()
-                        .any(|v| v.rule == "guardrail-8-slate-isolation")
-                );
+        for db in ["slatedb", "slatedb-common"] {
+            for (member, kind, allowed) in [
+                ("brew-ledger-slate", Some("dev"), false),
+                ("brew-ledger-slate", None, true),
+                ("brew-ledger-slate", Some("build"), false),
+                ("brew-common", Some("dev"), false),
+                ("brew-cellar", Some("build"), false),
+                ("brew-engine", None, false),
+            ] {
+                let mut meta = make_valid_metadata();
+                add_external_dep(&mut meta, member, db);
+                let pkg = meta.packages.iter_mut().find(|p| p.name == member).unwrap();
+                let dep = pkg.dependencies.last_mut().unwrap();
+                dep.kind = kind.map(str::to_owned);
+                dep.rename = Some("kv".into());
+                let node = meta
+                    .resolve
+                    .as_mut()
+                    .unwrap()
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.id == pkg.id)
+                    .unwrap();
+                node.deps.last_mut().unwrap().dep_kinds[0].kind = kind.map(str::to_owned);
+                let violations = validate_metadata(&meta);
+                if allowed {
+                    assert!(violations.is_empty(), "{violations:?}");
+                } else {
+                    assert!(
+                        violations
+                            .iter()
+                            .any(|v| v.rule == "guardrail-8-slate-isolation")
+                    );
+                }
             }
         }
     }

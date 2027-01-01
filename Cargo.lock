@@ -247,6 +247,7 @@ dependencies = [
  "futures-util",
  "object_store",
  "slatedb",
+ "slatedb-common",
  "tokio",
 ]
 

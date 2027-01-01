@@ -222,3 +222,27 @@ fn one_read_per_group_and_no_partial_output_on_callback_errors() {
         assert!(r.collect().is_err());
     }
 }
+
+#[test]
+fn prepared_group_is_atomic_and_can_be_abandoned() {
+    let mut registry = MetricsRegistry::new();
+    registry
+        .register_counter(events("test.existing"), &Counter::default())
+        .unwrap();
+    let group = || {
+        let mut group = MetricsRegistry::new();
+        group
+            .register_counter(events("test.new"), &Counter::default())
+            .unwrap();
+        group
+    };
+    let mut conflict = group();
+    conflict
+        .register_counter(events("test.existing"), &Counter::default())
+        .unwrap();
+    assert!(registry.prepare_merge(conflict).is_err());
+    drop(registry.prepare_merge(group()).unwrap());
+    assert_eq!(registry.descriptors().count(), 1);
+    registry.prepare_merge(group()).unwrap()();
+    assert_eq!(registry.collect().unwrap().samples.len(), 2);
+}

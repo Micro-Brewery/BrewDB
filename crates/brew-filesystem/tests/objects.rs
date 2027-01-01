@@ -1,3 +1,4 @@
+use brew_common::{MetricValue, MetricsRegistry};
 use brew_filesystem::{FileId, FileSystem, LocalFileSystem, MemoryFileSystem};
 use std::io::ErrorKind;
 
@@ -105,11 +106,21 @@ fn s3_objects() {
     rt.block_on(async {
         let bucket =
             std::env::var("BREW_TEST_BUCKET").expect("set BREW_TEST_BUCKET to a disposable bucket");
+        let mut registry = MetricsRegistry::new();
         let fs = brew_filesystem::S3FileSystem::from_env(&bucket)
             .await
             .unwrap();
+        let fs = fs.with_metrics(&mut registry).unwrap();
         let before = fs.http_attempts();
         assert!(before > 0);
+        check_metrics(&fs, &registry, "s3").await;
+        let snapshot = registry.collect().unwrap();
+        let http = snapshot
+            .samples
+            .iter()
+            .find(|s| s.descriptor.name == "filesystem.http.attempts")
+            .unwrap();
+        assert_eq!(http.value, MetricValue::Counter(fs.http_attempts()));
         exercise(&fs).await;
         assert!(fs.http_attempts() > before);
     });
@@ -147,5 +158,90 @@ fn scoped_mounts_and_capabilities() {
         ] {
             assert!(mounts.resolve("a", bad).is_err())
         }
+    });
+}
+
+async fn check_metrics(fs: &dyn FileSystem, registry: &MetricsRegistry, backend: &str) {
+    let key = FileId::new_v7().to_string();
+    let version = fs.put_immutable(&key, b"abc").await.unwrap();
+    assert!(fs.put_immutable(&key, b"failed").await.is_err());
+    assert!(
+        fs.get_if_changed(&key, Some(&version))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs.get(&key).await.unwrap().bytes, b"abc");
+    assert_eq!(fs.get_range(&key, 1..8).await.unwrap().bytes, b"bc");
+    assert!(fs.read_range_into(&key, 1..8, &mut [0; 7]).await.is_err());
+    drop(fs.get(&key)); // Not polled.
+    fs.delete(&key).await.unwrap();
+    let samples = registry.collect().unwrap().samples;
+    let count = |name: &str, op: Option<&str>| {
+        let sample = samples
+            .iter()
+            .find(|s| {
+                let d = &s.descriptor;
+                d.name == name
+                    && d.labels.contains(&("backend", backend))
+                    && d.labels
+                        .iter()
+                        .find(|(k, _)| *k == "operation")
+                        .map(|p| p.1)
+                        == op
+            })
+            .unwrap();
+        match &sample.value {
+            MetricValue::Counter(c) => *c,
+            MetricValue::Histogram(h) => h.count(),
+            _ => panic!(),
+        }
+    };
+    for (op, n, errors) in [
+        ("get", 2, 0),
+        ("range_read", 2, 1),
+        ("put", 2, 1),
+        ("delete", 1, 0),
+    ] {
+        assert_eq!(count("filesystem.operations", Some(op)), n);
+        assert_eq!(count("filesystem.duration", Some(op)), n);
+        assert_eq!(count("filesystem.errors", Some(op)), errors);
+    }
+    assert_eq!(count("filesystem.read_bytes", None), 5);
+    assert_eq!(count("filesystem.write_bytes", None), 3);
+}
+
+#[test]
+fn mount_metrics() {
+    futures_executor::block_on(async {
+        let mut registry = MetricsRegistry::new();
+        let memory = MemoryFileSystem::new()
+            .await
+            .unwrap()
+            .with_metrics(&mut registry)
+            .unwrap();
+        check_metrics(&memory, &registry, "memory").await;
+        let len = registry.descriptors().count();
+        assert!(
+            MemoryFileSystem::new()
+                .await
+                .unwrap()
+                .with_metrics(&mut registry)
+                .is_err()
+        );
+        assert_eq!(len, registry.descriptors().count());
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(FileId::new_v7().to_string());
+            let local = LocalFileSystem::at(&root)
+                .await
+                .unwrap()
+                .with_metrics(&mut registry)
+                .unwrap();
+            check_metrics(&local, &registry, "local").await;
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        drop(memory);
+        assert!(registry.collect().unwrap().samples.is_empty());
     });
 }
