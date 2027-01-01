@@ -108,6 +108,14 @@
 
 后端测试在独立前缀上缩短回收等待，验证本地目录和 MinIO 的 Manifest 回收与第二轮边界 CAS。本地子进程在首次实际删除后退出，父进程重开并继续回收。测试中的零最小年龄仅用于隔离的受控场景。此验证不涵盖断电、真实云服务或 Cellar 表数据 GC。
 
+#### M1.2c-3c · Ledger 可观测性
+
+启动时将服务注册表传给 `MemoryLedger::with_metrics` 或 `SlateLedger` 的 `create_with_metrics`、`open_with_metrics`、`takeover_with_metrics`。原入口默认关闭指标。同一注册表中每种后端注册一次，由宿主共享句柄。Slate 打开失败不会发布描述符。替换已注册实例时需更换注册表，当前不支持在原注册表中热替换。
+
+- 两个后端直接使用 [LedgerMetrics](../../../crates/brew-ledger/src/metrics.rs)。`ledger.operations`、`errors`、`duration` 按后端和操作统计已完成调用。耗时取整到微秒，上限 60 秒。失败同时计入完成和错误。活跃视图统计客户端持有的快照和事务。未轮询的提交没有结果。Slate 后台任务从开始执行时计时，调用方放弃等待后仍记录结果。`ledger.transactions` 区分提交、冲突、已验证的重放和错误，冲突属于正常决议。
+- `ledger.writer_verify` 记录操作期间的所有权校验，`ledger.fenced` 记录 OWNER 标签不匹配，`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、尝试 ID 或 Worker ID。
+- 本地、内存和 S3 挂载在共享前通过 `with_metrics` 启用[键操作指标](../../../crates/brew-filesystem/src/metrics.rs)。统计完成的原语、包含条件失败在内的错误、纳秒耗时及成功载荷字节。组合调用可能触发多次原语。S3 HTTP 计数包含探测和重试。在独立挂载上用区间差值估算放大，后台维护也可能计入同一窗口。见[性能报告](../../perf/6-ledger.md)。
+
 ### 1.4 独立模式的协议范围
 
 第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。

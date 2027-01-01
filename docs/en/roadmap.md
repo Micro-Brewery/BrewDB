@@ -283,7 +283,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2c-2** Implement `SlateLedger` and a private `SlateFileSystem` in `brew-ledger-slate` over BrewDB’s `FileSystem`. Review production dependencies separately.
 - **M1.2c-3a** Reject a second writer by default. Test local prefix exclusion, explicit object store takeover, stale views, stalled writes, lost replies and SIGKILL recovery.
 - **M1.2c-3b** Enable native GC with durable metadata boundaries. Verify compaction, resumed writers, interrupted collection and decision retention.
-- **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage.
+- **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage. [Release measurements](../perf/6-ledger.md).
 - **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
