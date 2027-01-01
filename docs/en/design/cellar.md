@@ -13,7 +13,7 @@ This document extends [Product Positioning and Design Goals (L0)](../arch/goal.m
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | In-house Vortex columnar codec and Reader/Writer: Row Group / Part physical layout, 13 `main`-parity integer/string encodings (official standard encodings + `brew.*` extension encoding IDs), sampled `Chooser` and `tally`, synchronous footer statistics and HLL/KMV sketches, predicate/Runtime Filter pruning and late materialization, compressed-form mapping to `brew-vector`; implements unified `FileFormat` contract | **Zero heavy third-party format dependencies (`arrow`/`parquet`/`csv` forbidden)**; zero SQL/Catalog/transaction/network dependencies; unaware of Head Logs or table state |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | The table engine builds `catalog/` Name Registry and per-table Head Logs in standalone mode, deterministic `apply(state, record)`, manifest roots and shared leaves, dual numbering (`commit`/`seq`), native Mem-tier (Seal & Checkpoint), key/position Deletion Vectors, in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics, explicit time-column TTL, in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), maintenance beside the writer, cross-table 2PC, and 3-part reader-write-nothing GC | Forbidden from depending on `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | The table engine builds `catalog/` Name Registry and per-table Head Logs in standalone mode, deterministic `state.apply(&commit)`, manifest roots and shared leaves, dual numbering (`commit`/`seq`), native Mem-tier (Seal & Checkpoint), key/position Deletion Vectors, in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics, explicit time-column TTL, in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), maintenance beside the writer, cross-table 2PC, and 3-part reader-write-nothing GC | Forbidden from depending on `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates |
 
 ### Catalog and table engine
 
@@ -43,7 +43,7 @@ flowchart LR
     BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>Schema · Stats · NDV HLL · Global Dict"]
     PKSST["data/&lt;table_id&gt;/index/pk/&lt;file_id&gt;.sst<br/>4 KiB-aligned Full-Table PK LSM-SST (primary_key_lsm_v1)"]
 
-    HEAD -->|"1 · GET head"| APPLY["Deterministic apply(state, record)"]
+    HEAD -->|"1 · GET head"| APPLY["Deterministic state.apply(&commit)"]
     HEAD -->|"2 · parallel GET"| CKPT
     HEAD -->|"2 · parallel GET"| WAL
     WAL -.->|"spilled ref"| REC
@@ -150,7 +150,7 @@ M2.1a implements [table definitions](../../../crates/brew-cellar/src/table_metad
 - `TableMetadata::try_new` validates a complete `TableMetadataParts`. Table-local schema versions use increasing `u32` values independent of the SQL namespace `SchemaId`. The last version is current. Primary key columns must exist and be non-null in every version. Supported changes include lossless integer widening, `Float32` to `Float64` and lossless decimal widening. Temporal and nested types must remain identical. TTL requires a current non-null timestamp column and positive retention in milliseconds.
 - `TableSchema` pairs each logical `Field` with a stable table-local `ColumnId`. Schema, partition and sort definitions have independent table-local versions. Resolve each file against its original versions. Changing defaults affects future writes. Retain historical definitions until reclamation can prove all references have expired.
 - `DataFile` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
-- In subsequent slices `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
+- `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
 
 <a id="manifest-root"></a>
 ### File numbers and manifest root
@@ -163,17 +163,23 @@ M2.1b-1 implements [file identity and range allocation](../../../crates/brew-cel
 - **Manifest.** `ManifestRoot` follows a two-level AMT layout. The root holds inline files and references immutable leaves clustered by partition spec version, partition values and file number. Versions share unchanged leaves. A root bitmap masks file entries by their original position in each leaf. Row DVs still address rows or keys. Reclustering collects only live entries and assigns fresh positions while preserving file numbers, data paths and PK SSTs. Older roots retain their original masks.
 - **Current API.** `with_changes` applies additions and removals. `recluster` regroups live files. `files_for_partition` matches spec version and encoded partition values by equality without assuming SQL order for opaque bytes. A root sees the current file set. The reservation protocol prevents historical reuse.
 
-### 3.1 `State = Checkpoint + Listed Batches + Window`
+<a id="table-state"></a>
+### 3.1 Single-table commits and deterministic replay
 
-Every table maintains one authoritative in-memory **`TableState`**, uniquely defined as:
+M2.1b-2 defines [Action and Commit](../../../crates/brew-cellar/src/commit.rs) together. An `Action` describes one logical change. A `Commit` binds a nonempty set of changes to a table ID, commit number, attempt ID and data sequence high-water mark. The caller supplies the attempt ID. The Catalog resolves uncertain outcomes and deduplicates attempts. Standalone log records may carry lease and encoding details. Managed tables use Ledger directly.
 
-```text
-TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. window_start-1) ++ Window(window_start .. n))
-```
+[TableState](../../../crates/brew-cellar/src/table_state.rs) starts with validated metadata, an initial generation, an empty manifest and both counters at zero. Each `state.apply(&commit)` accepts only the next commit number for the same table. It returns a new state without I/O. Failure leaves the original intact. The Catalog separately owns the file reservation high-water mark.
 
-- **Sole state mutator:** Deterministic pure function **`apply(state, record)`** (including guard checks) is shared by the writer post-commit, polling replicas, and cold-open recovery; nothing in storage is ever mutated in place (I8).
-- **Validation placement rule:** Newly tightened validation checks (such as verifying a position delete's target file is live) execute on the **Writer build path, NEVER inside `apply` replay**, guaranteeing older logs and checkpoints remain replayable across upgrades.
-- **Table compatibility (I11)**. M2.1a supports the base model of format 1 with no optional extensions. Reject unknown formats and unsupported required reader features on open. Writers must also call `validate_write()` to reject unsupported required writer features. Preserve writer-only requirements on read. Replay will reject unknown Actions except explicitly recognized historical no-ops.
+| Action | Rule |
+| --- | --- |
+| `SetMetadata` | Optional, once and first. Preserve table identity, primary key, schema history, partition specs and sort orders. Validate new files against the resulting definition. Metadata alone preserves the sequence bound. |
+| `AddFiles` | New files belong to the current generation. All row sequences exceed the old bound. The new bound equals the largest added sequence. |
+| `RemoveFiles` | Logical removal of live files advances the data sequence bound. Removed numbers cannot be reused. |
+| `ReplaceFiles` | Each replacement group inherits the aggregate minimum and maximum sequences of its own live inputs. Multiple groups may coexist. Exclude logical additions and removals. Maintenance preserves the bound (I9). |
+
+Writers use `apply_for_write` to check required writer features on both existing and proposed definitions. Publish the candidate to readers only after Catalog confirmation. Historical `apply` and `replay` enforce structural and transition rules while preserving unknown writer-only features. Decoders must reject unknown formats, required reader features and uninterpretable Actions (I11).
+
+`checkpoint()` returns a `TableState` at the same commit, sharing the metadata and manifest root. Explicit `recluster()` repacks only the live file metadata. For valid histories, replay from genesis through n must equal a logical checkpoint at k followed by commits k+1 through n (I8). Compare live metadata by file number independent of leaf boundaries, entry order and mask layout. Standalone suffixes come from listed batches and the Head window. The next section covers future durable storage.
 
 ### 3.2 Manifest checkpoints and recovery
 
@@ -181,7 +187,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 2. **Publication.** A standalone writer pins a committed version, writes new leaves under `manifests/<uuidv7>` and reuses leaves still referenced by that version. It then writes `checkpoints/<commit>` with the manifest root, remaining table state and attempt evidence. The root stores inline entries, leaf references, invalidation masks, partition summaries, lengths and digests. A lease-checked Head CAS publishes the floor and root digest while preserving later log records. Failed candidates stay invisible. Scattered removals can update only the masks. Each checkpoint still writes a root and reclustering may write new leaves.
 3. **Recovery.** The first two standalone cold-open rounds restore the root and deltas. Lazy reads must account for both committed deltas and root masks at the same version. Skip only leaves proven irrelevant and read conservatively when summaries are missing. Validate identity, length, checksum and mask bounds for the root and each accessed leaf. Fail on missing, corrupt or inconsistent references. GC must traverse all relevant leaves for reachability.
 
-### 3.3 Complete `TableState` mapping
+### 3.3 Target state including later milestones
 
 | State collection | Key fields & Actions | Semantics and invariants |
 | --- | --- | --- |

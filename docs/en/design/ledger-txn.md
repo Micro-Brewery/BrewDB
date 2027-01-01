@@ -332,7 +332,7 @@ sequenceDiagram
     W->>S: CAS PUT head (If-Match: V) with window + new record (+ concurrent newest_payload object if spilled <= 4 MiB)
     alt 200 OK (Accepted)
         S-->>W: new ETag
-        W->>M: apply(state, record) & mark committed
+        W->>M: state.apply(&commit) & mark committed
         W->>C: Acknowledge SQL COMMIT / source position
     else 412 or transport error (Ambiguous!)
         W->>S: GET head & resolve attempt_id via PreparedAttempt
