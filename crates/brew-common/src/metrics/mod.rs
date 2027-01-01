@@ -316,6 +316,18 @@ impl MetricsRegistry {
         Ok(())
     }
 
+    /// Validate a group before starting a fallible component. Call the returned
+    /// closure only on success. Errors and cancellation leave this registry
+    /// untouched, so a retry can register the same series.
+    pub fn prepare_merge(&mut self, group: Self) -> BrewResult<impl FnOnce() + '_> {
+        for descriptor in group.descriptors() {
+            for existing in self.descriptors() {
+                descriptor.check_family(existing)?;
+            }
+        }
+        Ok(move || self.batches.extend(group.batches))
+    }
+
     pub fn collect(&self) -> BrewResult<MetricsSnapshot> {
         let sampled_at = SystemTime::now();
         let mut samples = Vec::new();

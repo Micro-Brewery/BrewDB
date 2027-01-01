@@ -2,8 +2,11 @@
 mod codec;
 mod fs;
 mod gc;
+mod metrics;
 mod transaction;
 mod writer;
+use brew_common::metrics::MetricsRegistry;
+use brew_ledger::metrics::{LedgerMetrics, Operation};
 use writer::Writer;
 
 use brew_common::{AttemptId, BrewError, BrewResult};
@@ -37,6 +40,7 @@ fn io(e: impl std::fmt::Display) -> BrewError {
 pub struct SlateLedger(Arc<Inner>);
 
 struct Inner {
+    metrics: LedgerMetrics,
     db: Db,
     writer: Writer,
     // Concurrent commits share the barrier until durable. A new view takes
@@ -50,7 +54,9 @@ struct Inner {
 impl Inner {
     async fn verify(&self) -> BrewResult<()> {
         self.check()?;
-        self.writer.verify().await?;
+        self.metrics
+            .verify(self.writer.verify(&self.metrics))
+            .await?;
         self.check()
     }
     fn check(&self) -> BrewResult<()> {
@@ -66,16 +72,40 @@ impl Inner {
 impl SlateLedger {
     /// Initialize an empty prefix. Interrupted initialization requires explicit recovery.
     pub async fn create(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, true, false, settings()).await
+        Self::connect(fs, prefix, true, false, settings(), None).await
     }
     /// Open an initialized prefix without silently replacing missing storage.
     pub async fn open(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, false, false, settings()).await
+        Self::connect(fs, prefix, false, false, settings(), None).await
     }
     /// Explicitly fence a remote owner. Stop legacy writers before first migration.
     /// A local prefix lock cannot be stolen, even by this operation.
     pub async fn takeover(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
-        Self::connect(fs, prefix, false, true, settings()).await
+        Self::connect(fs, prefix, false, true, settings(), None).await
+    }
+    /// Like [Self::create], with Ledger observations in a fresh registry.
+    pub async fn create_with_metrics(
+        fs: Arc<dyn FileSystem>,
+        prefix: &str,
+        registry: &mut MetricsRegistry,
+    ) -> BrewResult<Self> {
+        Self::connect(fs, prefix, true, false, settings(), Some(registry)).await
+    }
+    /// Like [Self::open], with Ledger observations in a fresh registry.
+    pub async fn open_with_metrics(
+        fs: Arc<dyn FileSystem>,
+        prefix: &str,
+        registry: &mut MetricsRegistry,
+    ) -> BrewResult<Self> {
+        Self::connect(fs, prefix, false, false, settings(), Some(registry)).await
+    }
+    /// Like [Self::takeover], with Ledger observations in a fresh registry.
+    pub async fn takeover_with_metrics(
+        fs: Arc<dyn FileSystem>,
+        prefix: &str,
+        registry: &mut MetricsRegistry,
+    ) -> BrewResult<Self> {
+        Self::connect(fs, prefix, false, true, settings(), Some(registry)).await
     }
     async fn connect(
         fs: Arc<dyn FileSystem>,
@@ -83,7 +113,21 @@ impl SlateLedger {
         create: bool,
         takeover: bool,
         settings: Settings,
+        registry: Option<&mut MetricsRegistry>,
     ) -> BrewResult<Self> {
+        // Reject duplicate descriptors before touching IDENTITY or OWNER.
+        let (metrics, recorder, publish) = if let Some(registry) = registry {
+            let mut group = MetricsRegistry::new();
+            let metrics = LedgerMetrics::register_persistent(&mut group, "slate")?;
+            let recorder = metrics::register(&mut group)?;
+            (
+                metrics,
+                Some(recorder),
+                Some(registry.prepare_merge(group)?),
+            )
+        } else {
+            (LedgerMetrics::default(), None, None)
+        };
         let store: Arc<dyn ObjectStore> =
             Arc::new(fs::SlateFileSystem::new(fs.clone(), prefix).map_err(io)?);
         let lock = if fs
@@ -132,7 +176,11 @@ impl SlateLedger {
             id.to_vec()
         };
         let (mut writer, epoch) = Writer::claim(store.clone(), lock, create, takeover).await?;
-        let db = Db::builder("db", store)
+        let mut builder = Db::builder("db", store);
+        if let Some(recorder) = recorder {
+            builder = builder.with_metrics_recorder(recorder);
+        }
+        let db = builder
             .with_epoch_claim(epoch)
             .with_settings(settings)
             .build()
@@ -147,14 +195,18 @@ impl SlateLedger {
             } else if db.get(codec::ID).await.map_err(io)?.as_deref() != Some(identity.as_slice()) {
                 return Err(BrewError::corruption("Ledger identity mismatch"));
             }
-            writer.verify().await
+            writer.verify(&metrics).await
         }
         .await;
         if let Err(e) = init {
             let _ = db.close().await;
             return Err(e);
         }
+        if let Some(publish) = publish {
+            publish();
+        }
         Ok(Self(Arc::new(Inner {
+            metrics,
             db,
             writer,
             publication: RwLock::new(()),
@@ -215,7 +267,7 @@ impl SlateLedger {
 
 impl LedgerRead for SlateLedger {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
-        Box::pin(async move {
+        Box::pin(self.0.metrics.observe(Operation::Get, async move {
             codec::validate(key)?;
             self.pin(IsolationLevel::Snapshot)
                 .await?
@@ -224,21 +276,21 @@ impl LedgerRead for SlateLedger {
                 .map_err(io)?
                 .map(transaction::record)
                 .transpose()
-        })
+        }))
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
-        Box::pin(async move {
+        Box::pin(self.0.metrics.observe(Operation::Scan, async move {
             if options.after.is_some() {
                 return Err(BrewError::invalid_input("resume on a snapshot"));
             }
-            self.view(None).await?.scan(options).await
-        })
+            self.view(None).await?.page(options).await
+        }))
     }
 }
 
 impl Ledger for SlateLedger {
     fn revision(&self) -> LedgerFuture<'_, Option<Revision>> {
-        Box::pin(async move {
+        Box::pin(self.0.metrics.observe(Operation::Revision, async move {
             self.pin(IsolationLevel::Snapshot)
                 .await?
                 .get_key_value(codec::LATEST)
@@ -246,21 +298,27 @@ impl Ledger for SlateLedger {
                 .map_err(io)?
                 .map(|row| codec::revision(row.seq))
                 .transpose()
-        })
+        }))
     }
     fn snapshot(&self) -> LedgerFuture<'_, Box<dyn LedgerRead>> {
-        Box::pin(async move { Ok(Box::new(self.view(None).await?) as Box<dyn LedgerRead>) })
+        Box::pin(self.0.metrics.observe(Operation::Snapshot, async move {
+            let mut view = self.view(None).await?;
+            view.active = Some(self.0.metrics.active(false));
+            Ok(Box::new(view) as Box<dyn LedgerRead>)
+        }))
     }
     fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
-        Box::pin(async move {
+        Box::pin(self.0.metrics.observe(Operation::Begin, async move {
             if attempt.is_nil() {
                 return Err(BrewError::invalid_input("nil attempt"));
             }
-            Ok(Box::new(self.view(Some(attempt)).await?) as Box<dyn LedgerTransaction>)
-        })
+            let mut view = self.view(Some(attempt)).await?;
+            view.active = Some(self.0.metrics.active(true));
+            Ok(Box::new(view) as Box<dyn LedgerTransaction>)
+        }))
     }
     fn decision(&self, id: AttemptId) -> LedgerFuture<'_, Option<Decision>> {
-        Box::pin(async move {
+        Box::pin(self.0.metrics.observe(Operation::Decision, async move {
             self.pin(IsolationLevel::Snapshot)
                 .await?
                 .get_key_value(codec::attempt_key(id))
@@ -268,7 +326,7 @@ impl Ledger for SlateLedger {
                 .map_err(io)?
                 .map(|row| codec::outcome(row, None))
                 .transpose()
-        })
+        }))
     }
 }
 

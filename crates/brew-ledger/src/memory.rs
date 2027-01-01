@@ -1,7 +1,9 @@
+use crate::metrics::{ActiveView, LedgerMetrics, Operation};
 use crate::{
     Decision, Key, Ledger, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision,
     ScanOptions, ScanResult, WriteOp,
 };
+use brew_common::metrics::MetricsRegistry;
 use brew_common::{AttemptId, BrewError, BrewResult};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -15,7 +17,10 @@ use std::{
 /// and decisions remain resident for idempotency until the ledger and its
 /// transactions are dropped. There is no restart recovery.
 #[derive(Default)]
-pub struct MemoryLedger(Arc<Mutex<State>>);
+pub struct MemoryLedger {
+    state: Arc<Mutex<State>>,
+    metrics: LedgerMetrics,
+}
 
 impl std::fmt::Debug for MemoryLedger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -29,8 +34,13 @@ impl MemoryLedger {
         Self::default()
     }
 
+    /// Enable operation observations on this ledger before sharing it.
+    pub fn with_metrics(mut self, registry: &mut MetricsRegistry) -> BrewResult<Self> {
+        self.metrics = LedgerMetrics::register(registry, "memory", false)?;
+        Ok(self)
+    }
     fn lock(&self) -> BrewResult<MutexGuard<'_, State>> {
-        self.0
+        self.state
             .lock()
             .map_err(|_| BrewError::internal("memory ledger lock poisoned"))
     }
@@ -91,12 +101,12 @@ impl State {
         attempt: AttemptId,
         at: Option<Revision>,
         intent: Intent,
-    ) -> BrewResult<Decision> {
+    ) -> BrewResult<(Decision, bool)> {
         if let Some((original, decision)) = self.attempts.get(&attempt) {
             if original != &intent {
                 return Err(BrewError::invalid_input("attempt intent mismatch"));
             }
-            return Ok(*decision);
+            return Ok((*decision, true));
         }
         let outcome = self.evaluate(at, &intent)?;
         if let Decision::Committed(revision) = outcome {
@@ -123,7 +133,7 @@ impl State {
             }
         }
         self.attempts.insert(attempt, (intent, outcome));
-        Ok(outcome)
+        Ok((outcome, false))
     }
 }
 
@@ -214,6 +224,7 @@ struct Intent {
 
 // Kept alive through validation, including while an unpolled commit is held.
 struct Registration {
+    _active: ActiveView,
     ledger: MemoryLedger,
     at: Option<Revision>,
 }
@@ -249,18 +260,23 @@ struct Transaction {
     failed: bool,
 }
 
-impl LedgerRead for Snapshot {
+struct ReadView {
+    view: Snapshot,
+    metrics: LedgerMetrics,
+    _active: ActiveView,
+}
+impl LedgerRead for ReadView {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
-        Box::pin(async move {
+        Box::pin(self.metrics.observe(Operation::Get, async move {
             key.validate()?;
-            Ok(self.records.get(key).map(|v| (**v).clone()))
-        })
+            Ok(self.view.records.get(key).map(|v| (**v).clone()))
+        }))
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
-        Box::pin(async move {
+        Box::pin(self.metrics.observe(Operation::Scan, async move {
             options.validate()?;
-            Ok(self.scan(options, &BTreeMap::new()))
-        })
+            Ok(self.view.scan(options, &BTreeMap::new()))
+        }))
     }
 }
 
@@ -274,22 +290,32 @@ impl Transaction {
 
 impl LedgerRead for Transaction {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
-        Box::pin(async move {
-            key.validate()?;
-            self.reads()?.keys.insert(key.clone());
-            Ok(self.view.read(key, &self.ops))
-        })
+        Box::pin(
+            self.registration
+                .ledger
+                .metrics
+                .observe(Operation::Get, async move {
+                    key.validate()?;
+                    self.reads()?.keys.insert(key.clone());
+                    Ok(self.view.read(key, &self.ops))
+                }),
+        )
     }
 
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
-        Box::pin(async move {
-            options.validate()?;
-            self.reads()?.prefixes.insert(Key {
-                namespace: options.namespace,
-                key: options.prefix.clone(),
-            });
-            Ok(self.view.scan(options, &self.ops))
-        })
+        Box::pin(
+            self.registration
+                .ledger
+                .metrics
+                .observe(Operation::Scan, async move {
+                    options.validate()?;
+                    self.reads()?.prefixes.insert(Key {
+                        namespace: options.namespace,
+                        key: options.prefix.clone(),
+                    });
+                    Ok(self.view.scan(options, &self.ops))
+                }),
+        )
     }
 }
 
@@ -314,63 +340,82 @@ impl LedgerTransaction for Transaction {
 
     fn commit(self: Box<Self>) -> LedgerFuture<'static, Decision> {
         Box::pin(async move {
-            if self.failed || self.ops.values().all(|op| matches!(op, WriteOp::Check(_))) {
-                return Err(BrewError::invalid_input("commit requires a valid mutation"));
-            }
-            let reads = self
-                .reads
-                .into_inner()
-                .map_err(|_| BrewError::internal("ledger read set poisoned"))?;
-            // Release our snapshot before COW. The guard must drop before registration.
-            drop(self.view);
-            let mut state = self.registration.ledger.lock()?;
-            state.publish(
-                self.attempt,
-                self.registration.at,
-                Intent {
-                    reads,
-                    ops: self.ops,
-                },
-            )
+            let metrics = self.registration.ledger.metrics.clone();
+            metrics
+                .commit(async move {
+                    if self.failed || self.ops.values().all(|op| matches!(op, WriteOp::Check(_))) {
+                        return Err(BrewError::invalid_input("commit requires a valid mutation"));
+                    }
+                    let reads = self
+                        .reads
+                        .into_inner()
+                        .map_err(|_| BrewError::internal("ledger read set poisoned"))?;
+                    // Release our snapshot before COW. The guard must drop before registration.
+                    drop(self.view);
+                    let mut state = self.registration.ledger.lock()?;
+                    state.publish(
+                        self.attempt,
+                        self.registration.at,
+                        Intent {
+                            reads,
+                            ops: self.ops,
+                        },
+                    )
+                })
+                .await
         })
     }
     fn rollback(self: Box<Self>) -> LedgerFuture<'static, ()> {
         Box::pin(async move {
-            drop(self);
-            Ok(())
+            let metrics = self.registration.ledger.metrics.clone();
+            metrics
+                .observe(Operation::Rollback, async move {
+                    drop(self);
+                    Ok(())
+                })
+                .await
         })
     }
 }
 
 impl LedgerRead for MemoryLedger {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
-        Box::pin(async move {
+        Box::pin(self.metrics.observe(Operation::Get, async move {
             key.validate()?;
             let state = self.lock()?;
             Ok(state.current.records.get(key).map(|v| (**v).clone()))
-        })
+        }))
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
-        Box::pin(async move {
+        Box::pin(self.metrics.observe(Operation::Scan, async move {
             options.validate()?;
             if options.after.is_some() {
                 return Err(BrewError::invalid_input("resume on a snapshot"));
             }
             let state = self.lock()?;
             Ok(state.current.scan(options, &BTreeMap::new()))
-        })
+        }))
     }
 }
 
 impl Ledger for MemoryLedger {
     fn revision(&self) -> LedgerFuture<'_, Option<Revision>> {
-        Box::pin(async move { Ok(self.lock()?.current.at) })
+        Box::pin(self.metrics.observe(
+            Operation::Revision,
+            async move { Ok(self.lock()?.current.at) },
+        ))
     }
     fn snapshot(&self) -> LedgerFuture<'_, Box<dyn LedgerRead>> {
-        Box::pin(async move { Ok(Box::new(self.lock()?.current.clone()) as Box<dyn LedgerRead>) })
+        Box::pin(self.metrics.observe(Operation::Snapshot, async move {
+            Ok(Box::new(ReadView {
+                view: self.lock()?.current.clone(),
+                metrics: self.metrics.clone(),
+                _active: self.metrics.active(false),
+            }) as Box<dyn LedgerRead>)
+        }))
     }
     fn begin(&self, attempt: AttemptId) -> LedgerFuture<'_, Box<dyn LedgerTransaction>> {
-        Box::pin(async move {
+        Box::pin(self.metrics.observe(Operation::Begin, async move {
             if attempt.is_nil() {
                 return Err(BrewError::invalid_input("nil attempt"));
             }
@@ -379,7 +424,11 @@ impl Ledger for MemoryLedger {
             *state.active.entry(view.at).or_default() += 1;
             Ok(Box::new(Transaction {
                 registration: Registration {
-                    ledger: MemoryLedger(self.0.clone()),
+                    ledger: MemoryLedger {
+                        state: self.state.clone(),
+                        metrics: self.metrics.clone(),
+                    },
+                    _active: self.metrics.active(true),
                     at: view.at,
                 },
                 view,
@@ -388,10 +437,12 @@ impl Ledger for MemoryLedger {
                 ops: BTreeMap::new(),
                 failed: false,
             }) as Box<dyn LedgerTransaction>)
-        })
+        }))
     }
     fn decision(&self, id: AttemptId) -> LedgerFuture<'_, Option<Decision>> {
-        Box::pin(async move { Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d)) })
+        Box::pin(self.metrics.observe(Operation::Decision, async move {
+            Ok(self.lock()?.attempts.get(&id).map(|(_, d)| *d))
+        }))
     }
 }
 

@@ -3,6 +3,7 @@
 //! their owners. See docs/en/design/ledger-txn.md §1.3.
 
 mod memory;
+pub mod metrics;
 pub use memory::MemoryLedger;
 
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};

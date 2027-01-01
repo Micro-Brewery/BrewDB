@@ -153,7 +153,10 @@ impl Writer {
         Ok(())
     }
 
-    pub(super) async fn verify(&self) -> BrewResult<()> {
+    pub(super) async fn verify(
+        &self,
+        metrics: &brew_ledger::metrics::LedgerMetrics,
+    ) -> BrewResult<()> {
         if let Self::Remote { store, tag, .. } = self
             && store
                 .head(&Path::from("OWNER"))
@@ -163,6 +166,7 @@ impl Writer {
                 .as_ref()
                 != Some(tag)
         {
+            metrics.fenced();
             return Err(BrewError::io_error("Ledger writer fenced"));
         }
         Ok(())

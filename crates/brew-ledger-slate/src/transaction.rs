@@ -4,6 +4,7 @@ use super::{
     io,
 };
 use brew_common::{AttemptId, BrewError, BrewResult};
+use brew_ledger::metrics::{ActiveView, Operation};
 use brew_ledger::{
     Decision, Key, LedgerFuture, LedgerRead, LedgerTransaction, Record, Revision, ScanOptions,
     ScanResult, WriteOp,
@@ -22,6 +23,7 @@ pub(super) fn record(row: KeyValue) -> BrewResult<Record> {
 }
 
 pub(super) struct Transaction {
+    pub(super) active: Option<ActiveView>,
     inner: Arc<Inner>,
     txn: DbTransaction,
     attempt: Option<AttemptId>,
@@ -39,6 +41,7 @@ impl Transaction {
         at: Option<Revision>,
     ) -> Self {
         Self {
+            active: None,
             inner,
             txn,
             attempt,
@@ -55,7 +58,7 @@ impl Transaction {
             .map_err(|_| BrewError::internal("read set poisoned"))
     }
 
-    async fn page(&self, o: &ScanOptions) -> BrewResult<ScanResult> {
+    pub(super) async fn page(&self, o: &ScanOptions) -> BrewResult<ScanResult> {
         o.validate()?;
         codec::check_len(o.namespace, &o.prefix)?;
         if let Some(after) = &o.after {
@@ -143,8 +146,9 @@ impl Transaction {
         })
     }
 
-    async fn submit(self) -> BrewResult<Decision> {
+    async fn submit(self) -> BrewResult<(Decision, bool)> {
         let Self {
+            active: _active,
             inner,
             txn,
             attempt,
@@ -172,7 +176,7 @@ impl Transaction {
         let shared = inner.publication.read().await;
         inner.verify().await?;
         if let Some(row) = txn.get_key_value(&attempt).await.map_err(io)? {
-            return codec::outcome(row, Some(&intent));
+            return codec::outcome(row, Some(&intent)).map(|d| (d, true));
         }
         let mut valid = true;
         for (key, op) in &ops {
@@ -207,7 +211,10 @@ impl Transaction {
             intent.push(1);
             txn.put(attempt.as_slice(), intent.as_slice()).map_err(io)?;
             if let Some(handle) = inner.publish(txn).await? {
-                return Ok(Decision::Committed(codec::revision(handle.seqnum())?));
+                return Ok((
+                    Decision::Committed(codec::revision(handle.seqnum())?),
+                    false,
+                ));
             }
             intent.pop();
         } else {
@@ -225,7 +232,7 @@ impl Transaction {
                 .put(attempt.as_slice(), intent.as_slice())
                 .map_err(io)?;
             if inner.publish(reject).await?.is_some() {
-                return Ok(Decision::Conflict);
+                return Ok((Decision::Conflict, false));
             }
             intent.pop();
         }
@@ -242,7 +249,7 @@ impl Transaction {
             .await
             .map_err(io)?
             .ok_or_else(|| BrewError::io_error("attempt unresolved"))?;
-        codec::outcome(row, Some(&intent))
+        codec::outcome(row, Some(&intent)).map(|d| (d, true))
     }
 }
 
@@ -269,7 +276,10 @@ impl Inner {
             Ok(None) => return Err(BrewError::internal("missing commit handle")),
         };
 
-        result.await_durable().await.map_err(io)?;
+        self.metrics
+            .durable(result.await_durable())
+            .await
+            .map_err(io)?;
         pending.0 = None;
         Ok(Some(result))
     }
@@ -277,7 +287,7 @@ impl Inner {
 
 impl LedgerRead for Transaction {
     fn get<'a>(&'a self, key: &'a Key) -> LedgerFuture<'a, Option<Record>> {
-        Box::pin(async move {
+        Box::pin(self.inner.metrics.observe(Operation::Get, async move {
             self.inner.verify().await?;
             codec::validate(key)?;
             if self.attempt.is_some() {
@@ -297,10 +307,14 @@ impl LedgerRead for Transaction {
                     .map(record)
                     .transpose(),
             }
-        })
+        }))
     }
     fn scan<'a>(&'a self, options: &'a ScanOptions) -> LedgerFuture<'a, ScanResult> {
-        Box::pin(self.page(options))
+        Box::pin(
+            self.inner
+                .metrics
+                .observe(Operation::Scan, self.page(options)),
+        )
     }
 }
 
@@ -324,11 +338,22 @@ impl LedgerTransaction for Transaction {
     }
     fn rollback(self: Box<Self>) -> LedgerFuture<'static, ()> {
         Box::pin(async move {
-            self.txn.rollback();
-            Ok(())
+            self.inner
+                .metrics
+                .clone()
+                .observe(Operation::Rollback, async move {
+                    self.txn.rollback();
+                    Ok(())
+                })
+                .await
         })
     }
     fn commit(self: Box<Self>) -> LedgerFuture<'static, Decision> {
-        Box::pin(async move { tokio::spawn(self.submit()).await.map_err(io)? })
+        Box::pin(async move {
+            let metrics = self.inner.metrics.clone();
+            tokio::spawn(async move { metrics.commit(self.submit()).await })
+                .await
+                .map_err(io)?
+        })
     }
 }

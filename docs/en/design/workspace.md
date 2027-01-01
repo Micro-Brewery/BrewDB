@@ -210,6 +210,8 @@ A `MetricDescriptor` has a dotted name, description, kind, unit and up to eight 
 
 A detached `HistogramSnapshot` computes count from the copied slots. During writes the slots, extrema, clamp count and sum words can describe different instants, including a pending carry. Use a quiescent snapshot for exact statistics. Empty results are zero. Quantiles use nearest rank with floating-point rank calculation and report the inclusive slot high capped by the observed maximum. The slot error is below 1% of the clipped value. Nonpositive quantiles and NaN return the minimum, and values at or above one return the maximum. `buckets()` lists nonempty inclusive intervals with individual counts. Merge adds disjoint sample sets and rejects mismatched limits before mutation. Do not merge successive cumulative snapshots of one source. Counts saturate at `u64::MAX`. On overflow, `overflowed()` is true, sum reports `u128::MAX`, and consumers must disregard means and quantiles.
 
+For a fallible startup, build the component's batches in a temporary registry. `prepare_merge` checks compatibility with the service registry before any side effects. Invoke the returned closure once startup succeeds. Dropping it on failure or cancellation leaves the original descriptors unchanged.
+
 ### 4.6 Process logging
 
 [`brew-common::logging`](../../../crates/brew-common/src/logging/mod.rs) provides a std-only facade. The macros use `Level`, static callsite metadata and a generic `LogRecord` with typed `LogField` values. A `Logger: Send + Sync` implements `enabled`, `log` and `flush`. Common knows nothing about tasks, filters, output queues or metrics. All callers share the same registration.
@@ -246,7 +248,7 @@ The following 8 hard architectural prohibitions must be enforced in CI from repo
 | 7 | `brew-server` uses `brew-tap` without enabling `client` feature | `brew-server` enables only `brew-tap`'s default codec feature | `brew-tap/client` enabled anywhere in `brew-server`'s dependency tree | Pulls client connection SDK dependencies into the database server; CI `cargo metadata` / `cargo tree` feature assertion fails |
 | 8 | Heavy third-party format interop crates confined to `brew-formats` | `parquet`, `csv`, external JSON parsing, and general `arrow` ecosystem allowed as normal dependencies only in `brew-formats` (test helpers allowed in `dev-dependencies` only) | Any other library or binary pulling `parquet`, `csv`, or an external metadata DB in normal dependencies | Leaks external interop dependencies into core engine or storage; CI graph check & `cargo-deny` fail |
 
-Rule 8 allows SlateDB only as a normal dependency of `brew-ledger-slate`. All other business members exclude SlateDB from their production dependency trees.
+Rule 8 allows each of `slatedb` and `slatedb-common` only as a normal dependency of `brew-ledger-slate`. All other business members exclude SlateDB from their production dependency trees.
 
 ## 6. Recommended directory layout and verification checklist
 

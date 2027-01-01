@@ -210,6 +210,8 @@ Layer 0
 
 独立的 `HistogramSnapshot` 从已复制的桶计算样本数。并发写入时，各桶、极值、截断数和总和的两个字可能对应不同时刻，进位也可能尚未完成。精确统计应在写入静止后采集。空分布各结果为零。分位按浮点数计算秩并向上取整，报告所在槽的闭区间上界，最高不超过实测最大值。槽量化误差小于截断值的 1%。分位参数非正或为 NaN 时返回最小值，大于等于一时返回最大值。`buckets()` 依次列出非空闭区间及各自计数。合并用于互不重叠的样本集，上限不符时在修改前拒绝，不能叠加同一来源的连续累计快照。计数在 `u64::MAX` 饱和，溢出时 `overflowed()` 为真，总和报告 `u128::MAX`，此时不应使用均值或分位。
 
+对于可能失败的初始化，组件先在临时注册表中组装指标组。`prepare_merge` 在产生副作用前校验与服务注册表的兼容性。初始化成功后调用返回的闭包发布，失败或取消时丢弃闭包，原有描述符保持不变。
+
 ### 4.6 进程日志
 
 [`brew-common::logging`](../../../crates/brew-common/src/logging/mod.rs) 提供纯标准库门面。宏使用 `Level`、静态调用点元数据，以及带类型化 `LogField` 的通用 `LogRecord`。`Logger: Send + Sync` 提供 `enabled`、`log` 和 `flush`。common 无需了解任务、过滤规则、输出队列或指标。各调用方共用一次进程注册。
@@ -246,7 +248,7 @@ Layer 0
 | 7 | `brew-server` 使用 `brew-tap` 默认不开启 `client` feature | `brew-server` 仅启用 `brew-tap` 的协议编解码默认 feature | `brew-server` 的依赖树中启用 `brew-tap/client` | 将客户端连接 SDK 依赖引入数据库服务端；CI `cargo metadata` / `cargo tree` feature 断言失败 |
 | 8 | 第三方重格式互操作生态仅限 `brew-formats` | `parquet`、`csv`、外部 JSON 解析及通用 `arrow` 生态作为正式依赖仅允许出现在 `brew-formats`（测试辅助仅允许出现在 `dev-dependencies`） | 其他任意库或二进制的正常依赖树引入 `parquet`、`csv` 或外部元数据 DB 依赖 | 导致外部互操作依赖侵入内核或存储格式；CI 依赖图与 `cargo-deny` 直接失败 |
 
-规则 8 仅允许 `brew-ledger-slate` 在普通依赖中引入 `slatedb`，其他业务成员的生产依赖树禁止 SlateDB。
+规则 8 仅允许 `brew-ledger-slate` 在普通依赖中引入 `slatedb` 和 `slatedb-common`，其他业务成员的生产依赖树禁止 SlateDB。
 
 ## 6. 落地目录布局与验收清单
 

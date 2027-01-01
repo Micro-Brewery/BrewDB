@@ -460,7 +460,8 @@ fn invalid_identity_or_missing_manifest_cannot_reinitialize_a_ledger() -> Result
 fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
     run(async {
         let fs = Arc::new(MemoryFileSystem::new().await?);
-        let first = SlateLedger::create(fs.clone(), "ledger").await?;
+        let mut registry = brew_common::metrics::MetricsRegistry::new();
+        let first = SlateLedger::create_with_metrics(fs.clone(), "ledger", &mut registry).await?;
         assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
         // A failed ordinary open must leave the current writer operational.
         let rev = committed(
@@ -481,6 +482,16 @@ fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
         assert!(snapshot.get(&managed()).await.is_err());
         assert!(stale.get(&managed()).await.is_err());
         assert!(stale.commit().await.is_err());
+        assert_eq!(
+            registry
+                .collect()?
+                .samples
+                .into_iter()
+                .find(|s| s.descriptor.name == "ledger.fenced")
+                .unwrap()
+                .value,
+            brew_common::metrics::MetricValue::Counter(8)
+        );
         let _ = first.close().await;
         assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
         let next = committed(
@@ -574,6 +585,95 @@ fn legacy_prefix_needs_explicit_takeover_and_corruption_fails_closed() -> Result
         let unchanged = fs.get(owner).await?;
         assert_eq!(unchanged.bytes, damaged);
         assert_eq!(unchanged.meta.version, version);
+        Ok(())
+    })
+}
+
+#[test]
+fn ledger_metrics_cover_each_completed_operation_once() -> Result {
+    use brew_common::metrics::{MetricValue, MetricsRegistry};
+    use brew_ledger::MemoryLedger;
+    run(async {
+        let mut registry = MetricsRegistry::new();
+        let memory = MemoryLedger::new().with_metrics(&mut registry)?;
+        assert!(MemoryLedger::new().with_metrics(&mut registry).is_err());
+        let fs = Arc::new(MemoryFileSystem::new().await?);
+        let slate = SlateLedger::create_with_metrics(fs.clone(), "metrics", &mut registry).await?;
+        assert!(
+            SlateLedger::create_with_metrics(fs.clone(), "unused", &mut registry)
+                .await
+                .is_err()
+        );
+        SlateLedger::create(fs, "unused").await?.close().await?;
+        for (backend, db) in [
+            ("memory", &memory as &dyn Ledger),
+            ("slate", &slate as &dyn Ledger),
+        ] {
+            let count = |name: &str, label: &str| {
+                let sample = registry
+                    .collect()
+                    .unwrap()
+                    .samples
+                    .into_iter()
+                    .find(|s| {
+                        let labels = &s.descriptor.labels;
+                        s.descriptor.name == name
+                            && labels.contains(&("backend", backend))
+                            && (label.is_empty() || labels.iter().any(|(_, v)| *v == label))
+                    })
+                    .unwrap();
+                match sample.value {
+                    MetricValue::Counter(n) => n,
+                    MetricValue::Gauge(n) => n.try_into().unwrap(),
+                    MetricValue::Histogram(h) => h.count(),
+                }
+            };
+            drop(db.get(&managed()));
+            let view = db.snapshot().await?;
+            let pending = db.begin(AttemptId::from_u128(5)).await?.commit();
+            assert_eq!(count("ledger.active_transactions", ""), 1);
+            assert_eq!(count("ledger.active_snapshots", ""), 1);
+            drop(pending);
+            assert_eq!(count("ledger.active_transactions", ""), 0);
+            assert_eq!(count("ledger.operations", "commit"), 0);
+            assert!(view.get(&managed()).await?.is_none());
+            drop(view);
+            assert_eq!(count("ledger.active_snapshots", ""), 0);
+            assert!(db.get(&key(b"")).await.is_err());
+            db.scan(&ScanOptions {
+                namespace: Namespace::System,
+                prefix: vec![],
+                after: None,
+                limit: 1,
+            })
+            .await?;
+            for (id, value) in [(1, 1), (1, 1), (2, 2), (2, 2), (1, 3)] {
+                let result = stage(db, id, [(managed(), put(None, value))])
+                    .await?
+                    .commit()
+                    .await;
+                assert_eq!(result.is_err(), value == 3);
+            }
+            for (operation, n) in [("get", 2), ("scan", 1), ("begin", 6), ("commit", 5)] {
+                assert_eq!(count("ledger.operations", operation), n);
+                assert_eq!(count("ledger.duration", operation), n);
+            }
+            assert_eq!(count("ledger.errors", "get"), 1);
+            assert_eq!(count("ledger.errors", "commit"), 1);
+            for (result, n) in [
+                ("committed", 1),
+                ("conflict", 1),
+                ("replay", 2),
+                ("error", 1),
+            ] {
+                assert_eq!(count("ledger.transactions", result), n);
+            }
+            if backend == "slate" {
+                assert_eq!(count("ledger.durable_wait", ""), 2);
+                assert!(count("ledger.writer_verify", "") > 0);
+            }
+        }
+        slate.close().await?;
         Ok(())
     })
 }

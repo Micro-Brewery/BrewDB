@@ -96,7 +96,8 @@ async fn store(delay_owner: bool) -> Arc<DelayedStore> {
 
 async fn exercise() {
     let fs = store(false).await;
-    let db = SlateLedger::create(fs.clone(), "publication")
+    let mut registry = brew_common::metrics::MetricsRegistry::new();
+    let db = SlateLedger::create_with_metrics(fs.clone(), "publication", &mut registry)
         .await
         .unwrap();
     let prior = db.snapshot().await.unwrap();
@@ -134,6 +135,24 @@ async fn exercise() {
         Some(rev)
     );
     assert!(prior.get(&key).await.unwrap().is_none());
+    // The detached task may still be updating its counters after releasing
+    // the publication barrier. Wait within the test's outer timeout.
+    loop {
+        let sample = registry
+            .collect()
+            .unwrap()
+            .samples
+            .into_iter()
+            .find(|s| {
+                s.descriptor.name == "ledger.transactions"
+                    && s.descriptor.labels.contains(&("result", "committed"))
+            })
+            .unwrap();
+        if sample.value == brew_common::metrics::MetricValue::Counter(1) {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
     db.close().await.unwrap();
 }
 
