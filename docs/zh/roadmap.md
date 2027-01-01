@@ -307,7 +307,7 @@ flowchart LR
 #### `M2.1` · Cellar 元数据模型与 Catalog 契约
 
 - **前置依赖**为 `M1.4`。在 `brew-cellar` 内分三步完成。
-- **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 FileEntry](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
+- **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 DataFile](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
 - **M2.1b · 状态与回放**。实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
 - **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
@@ -379,7 +379,7 @@ flowchart LR
 - **前置依赖**：`M2.7`。
 - **核心交付内容**（依据 [cellar.md](design/cellar.md) 第 5.2–5.3 节、第 6.1 节与第 7 节）：
   - 实现基于 `ColumnId(u32)` 的 Metadata-only Schema Evolution（冻结 `initial_default`、可变 `write_default`、改名保 ID、删后重建新 ID、无损保序扩宽）、单表 `PartitionSpec`（跨分区单记录原子提交）、`SortOrderSpec` 演进、可选 `global_dictionary_v1` 与 `3-gram` 辅助跳过段；
-  - 实现 Per-File 同步统计录入 `FileEntry.stats`、Per-Table `<= 8 KiB` 内联统计 + 10%/10 min 节流 NDV HLL Sketch Blob + `sketch_pending` 后台/重启收敛；
+  - 实现 Per-File 同步统计录入 `DataFile.stats`、Per-Table `<= 8 KiB` 内联统计 + 10%/10 min 节流 NDV HLL Sketch Blob + `sketch_pending` 后台/重启收敛；
   - 实现显式时间列 `TtlSpec` 三级加速（分区/文件/行级 DV）分批原子清理（保护并发救回行与未选迟到行）；
   - 基于 `brew-pipeline`（`Background` 优先级 25% 配额）实现原地水平 `ReplaceFiles`（含 `ApplyError::Lost` 竞态处理、1 s Commit Joining、有主键表同步发 L0 位置迁移 SST）、垂直/全量 Compaction（单记录替换统计与 HLL）、旁路维护失竞四分类（[ledger-txn.md](design/ledger-txn.md) 第 8.1 节）及 100% 复用的手动 `REWRITE` 流水线。
 - **强制自动化验收门禁**（[cellar.md](design/cellar.md) 第 8.2 节第 6、7、9 项）：

@@ -1,5 +1,5 @@
 use brew_cellar::{
-    Column, FileEntry, FileSeq, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
+    Column, DataFile, FileSeq, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
     SortField, SortOrder, TableMetadata, TableMetadataParts, TableSchema,
 };
 use brew_common::{ColumnId, Field, LogicalType, SequenceNumber, TableId};
@@ -47,8 +47,8 @@ fn table() -> TableMetadata {
     .unwrap()
 }
 
-fn file() -> FileEntry {
-    FileEntry {
+fn file() -> DataFile {
+    DataFile {
         file_seq: FileSeq(NonZeroU64::MIN),
         generation_id: GenerationId(NonZeroU64::MIN),
         path: "data/file.vortex".into(),

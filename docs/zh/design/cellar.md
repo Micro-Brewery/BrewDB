@@ -79,7 +79,7 @@ flowchart LR
 +------------------------------------------------------------------------------+
 | Row Group 1 ... Row Group K-1                                                |
 +------------------------------------------------------------------------------+
-| Inline Statistics & Sketches Section (随写入同步生成，同步摘要进 FileEntry)   |
+| Inline Statistics & Sketches Section (随写入同步生成，同步摘要进 DataFile)   |
 |   ├── File-Level Stats: row_count, null_count, exact min/max, sum, uncomp_sz |
 |   ├── Part-Level Stats: per-col per-part [row_count, null_count, min, max]   |
 |   └── Sketches: HyperLogLog (12-bit / 4 KiB) NDV + KMV Bottom-k (k=4096)     |
@@ -90,7 +90,7 @@ flowchart LR
 +------------------------------------------------------------------------------+
 ```
 
-2. **单遍流式统计与 Sketch 生成**：Writer 写出 `.vortex` 时同步计算文件级与 Part 级精确统计（`row_count`、`null_count`、精确 `min`/`max`、NaN 标记、`sum`、未压缩字节数）以及 12-bit HLL（4 KiB）与 KMV Bottom-k（`k = 4096`，用于微秒级 Jaccard 相似度预筛 `SHARED_DICT`）。写完后直接将文件级 Footer 统计随 `FileEntry.stats` 写入 Cellar 提交记录，**读者永不回写统计**。
+2. **单遍流式统计与 Sketch 生成**：Writer 写出 `.vortex` 时同步计算文件级与 Part 级精确统计（`row_count`、`null_count`、精确 `min`/`max`、NaN 标记、`sum`、未压缩字节数）以及 12-bit HLL（4 KiB）与 KMV Bottom-k（`k = 4096`，用于微秒级 Jaccard 相似度预筛 `SHARED_DICT`）。写完后直接将文件级 Footer 统计随 `DataFile.stats` 写入 Cellar 提交记录，**读者永不回写统计**。
 
 ### 2.2 13 种 `main`-parity 整数/字符串编码与受限深度级联
 
@@ -143,12 +143,12 @@ flowchart LR
 <a id="cellar-metadata"></a>
 ### 表定义、状态与快照
 
-M2.1a 实现 [表定义](../../../crates/brew-cellar/src/metadata.rs) 与 [文件条目](../../../crates/brew-cellar/src/file.rs)。下文的回放、版本保护、文件统计和持久化布局属于后续阶段。
+M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 [文件条目](../../../crates/brew-cellar/src/data_file.rs)。下文的回放、版本保护、文件统计和持久化布局属于后续阶段。
 
 - `TableMetadata` 按稳定的 `TableId` 描述一版表定义。Catalog 维护命名空间和名称映射。运行时对象使用 `Table` 这个名称，负责后续读写操作。
 - `TableMetadata::try_new` 校验一份完整的 `TableMetadataParts`。表内 Schema 版本号使用递增的 `u32`，与 SQL 命名空间的 `SchemaId` 分开。当前版本排在最后，主键列必须在各版本中存在且非空。类型演进先允许无损整数扩宽、`Float32` 到 `Float64` 及同类无损 Decimal 扩宽。时间和嵌套类型须保持一致。TTL 必须引用当前非空时间戳列，保留毫秒数必须为正。
 - `TableSchema` 给每个逻辑 `Field` 配上表内稳定的 `ColumnId`。表内 Schema、分区规则和排序规则各有独立的版本号。读取旧文件时，按文件记录的版本解析，切换默认规则只影响新写入。保留历史定义，清理策略留到能证明所有引用已释放时再制定。
-- `FileEntry` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
+- `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
 - 后续 `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
 
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
@@ -200,7 +200,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 | 状态集合 | 关键字段与 Action | 语义与约束 |
 | --- | --- | --- |
 | **表定义与状态** | `table_id`、Schema Blob Ref、PK 与 `on_conflict` 配置、相对数据路径 `tables/<slug>-<uuidv7>/data`、当前代际 ID、`seq` 高水位、`PartitionSpec`、`SortOrder`、`TtlSpec`、全局字典清单（`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`） | 每项变更均带守卫；`AdvanceSeq` 只增不减；表级 `SetConfig` 直接复用 `brew-common::config` 的 `ConfigField`/`ConfigExtension`（仅接受 `table_overridable == true` 字段并持久化稀疏 `TableConfigOverrides`） |
-| **存活数据文件（Live Files）** | 按 `(generation, path)` 索引的 `FileEntry`：表内紧凑序号 `FileSeq`、表内相对路径、行数、字节数、`min_seq`/`max_seq`、`partition` 标签、`partition_spec_id`、`sort_order_id`、`schema_id`、摘要、可选写入 **ETag**（读时默认携带 `If-Match` 校验完整性）、写者直接录自 Vortex Footer 的统计（`FileEntry.stats`）及 `sketch_pending` 标志（`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`） | 统计随条目共存亡，读者不回写；维护 `FileSeq ↔ 相对路径` 映射供主键 LSM 定位 |
+| **存活数据文件（Live Files）** | 按 `(generation, path)` 索引的 `DataFile`：表内紧凑序号 `FileSeq`、表内相对路径、行数、字节数、`min_seq`/`max_seq`、`partition` 标签、`partition_spec_id`、`sort_order_id`、`schema_id`、摘要、可选写入 **ETag**（读时默认携带 `If-Match` 校验完整性）、写者直接录自 Vortex Footer 的统计（`DataFile.stats`）及 `sketch_pending` 标志（`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`） | 统计随条目共存亡，读者不回写；维护 `FileSeq ↔ 相对路径` 映射供主键 LSM 定位 |
 | **文件组（File Groups）** | 受保护代际及其各自的 delete fence（`SetGroup`/`RemoveGroups`） | 供键更新/Upsert 隔离，由 Bake 归并 |
 | **Deletion Vectors** | 路径（对象路径或 `inline:<uuid>`）、类型（Key 或 Position）、位置删除目标文件、`seq`、`reinsert_seq`、行数与字节数（`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`） | `AddInlineDeleteFiles` 专用于 `<= 4 KiB` 内联向量；有效行要求 `row_seq > 0`，多 DV 先按 `seq_high_water` 裁剪取最大有效 `del_seq`，`DeleteKind::Key`/`Position` 统一隐藏 `row_seq <= del_seq`（对齐 `query-engine.md`）；按覆盖率安全清理 |
 | **表级统计（Table Stats）** | 聚合列 Min/Max/Null 计数（`<= 8 KiB` 内联 `ObjRef.inline`，超限存 Blob）、NDV HLL Sketch Blob Ref、存活行数与 `exact` 精确标志（`SetTableStats`/`ClearTableStats`）+ `unsketched` 文件集合（`MarkUnsketched`） | Schema 破坏兼容时在同一记录中清空 |
@@ -290,7 +290,7 @@ Cellar 对齐 Cayenne Object-Native Metastore 时，**明确保留 BrewDB 自研
 ### 5.2 Metadata-only Schema、Partition 与 Sort Order 演进
 
 1. **Metadata-only Schema Evolution**：基于表内稳定 `ColumnId(u32)`；`ADD COLUMN` 冻结不可变 `initial_default`（仅补齐旧文件缺列，绝不覆盖旧文件显式 `NULL`）与可变 `write_default`（仅作用于新写）；改名与调序保留 `ColumnId`；删列后同名重建必分配新 `ColumnId`；仅接受数学证明无损且保序的类型扩宽，破坏兼容的变更拒绝 Metadata-only 演进。
-2. **单表分区演进（One Table, Tagged Files）**：声明 `partition_by` 的表在 Cellar 中仍是**单张表、单条 Head Log**（无分区子表概念）。写入按当前 `PartitionSpec` 拆文件并将分区键记在 `FileEntry.partition`（内联小写入可在下沉文件时再拆分）。**跨分区写入天然是单条原子 Head 记录（零跨表 2PC 开销）**，流式源位点与其覆盖的多分区行同记录提交；分区演进仅更新 `PartitionSpec`，查询逐文件按其写出时的规则安全裁剪。
+2. **单表分区演进（One Table, Tagged Files）**：声明 `partition_by` 的表在 Cellar 中仍是**单张表、单条 Head Log**（无分区子表概念）。写入按当前 `PartitionSpec` 拆文件并将分区键记在 `DataFile.partition`（内联小写入可在下沉文件时再拆分）。**跨分区写入天然是单条原子 Head 记录（零跨表 2PC 开销）**，流式源位点与其覆盖的多分区行同记录提交；分区演进仅更新 `PartitionSpec`，查询逐文件按其写出时的规则安全裁剪。
 3. **Sort Order 演进**：约束单个新 `.vortex` 文件内部行序；只有当 `TableStorage::prune` 严格证明全部候选存活文件均满足兼容排序且排序键 `[min, max]` 区间两两互斥时，执行器才可省略全局排序或改走有序归并。
 
 ### 5.3 显式时间列 TTL（`TtlSpec`，保留 BrewDB 正交特性）
@@ -302,11 +302,11 @@ Cellar 对齐 Cayenne Object-Native Metastore 时，**明确保留 BrewDB 自研
 
 ### 6.1 分层统计与 NDV HLL Sketch 收敛
 
-1. **Per-File 统计（零读侧写入）**：写 `.vortex` 时由 Footer 同步录入 `FileEntry.stats`（行数、字节数、列 Min/Max、Null 计数、NaN、Sum、未压缩大小），随 `FileEntry` 进出 Checkpoint；缺失统计的历史/外部文件直接读 Footer，读者永不回写。
+1. **Per-File 统计（零读侧写入）**：写 `.vortex` 时由 Footer 同步录入 `DataFile.stats`（行数、字节数、列 Min/Max、Null 计数、NaN、Sum、未压缩大小），随 `DataFile` 进出 Checkpoint；缺失统计的历史/外部文件直接读 Footer，读者永不回写。
 2. **Per-Table 统计（`<= 8 KiB` 内联 + NDV HLL Sketch Blob）**：
    - 列 Min/Max、Null 计数、存活行数与 `exact` 精确标志随几乎每次提交变化，因此在 **`<= 8 KiB`（`INLINE_TABLE_STATS_MAX_BYTES`）** 时直接内联进记录（`ObjRef.inline`，不留 Blob 垃圾），宽表超限时存 Blob；
    - 每列 4 KiB 的 NDV HyperLogLog Sketch 存为不可变 Blob，按节流策略发布：当任一列估算值变化 **`>= 10%`** 或最老未发布写满 **`10 min`** 时发布新 Sketch Blob（未达阈值则复用已发布 Blob 引用）；
-   - **`sketch_pending` 收敛机制**：新写文件标记 `FileEntry.sketch_pending = true`，待发布包含其行的 `SetTableStats` 时清除；写者后台维护周期（默认 30 s）或下次重启重开自动补绘所有未 Sketch 文件的 HLL（并先将可疑 `exact` 标为非精确），直至稳态；
+   - **`sketch_pending` 收敛机制**：新写文件标记 `DataFile.sketch_pending = true`，待发布包含其行的 `SetTableStats` 时清除；写者后台维护周期（默认 30 s）或下次重启重开自动补绘所有未 Sketch 文件的 HLL（并先将可疑 `exact` 标为非精确），直至稳态；
    - **全量 Compaction 单记录替换**：全量重写在提交新代际的**同一条记录**中原子替换表统计与 NDV Sketch，防止崩溃后遗留旧代际的陈旧统计；子集 Compaction 不重写表统计。
 
 ### 6.2 三段式 GC（Readers Write Nothing）

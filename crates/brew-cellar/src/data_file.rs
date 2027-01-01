@@ -15,7 +15,7 @@ pub struct GenerationId(pub NonZeroU64);
 
 /// Description of one immutable file. Its table is implicit in the enclosing metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileEntry {
+pub struct DataFile {
     pub file_seq: FileSeq,
     pub generation_id: GenerationId,
     pub path: String,
@@ -32,7 +32,7 @@ pub struct FileEntry {
     pub partition: Vec<Option<Vec<u8>>>,
 }
 
-impl FileEntry {
+impl DataFile {
     /// Resolve the exact definitions used at write time, even after evolution.
     pub fn validate(&self, metadata: &TableMetadata) -> BrewResult<()> {
         // Match the relative key grammar of brew-filesystem on every host.

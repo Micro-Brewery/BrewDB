@@ -90,7 +90,7 @@ flowchart LR
 +------------------------------------------------------------------------------+
 ```
 
-2. **Single-pass synchronous statistics & sketches:** During write, the writer produces exact file- and part-level statistics (`row_count`, `null_count`, exact `min`/`max`, NaN flags, `sum`, uncompressed size) plus 12-bit HLL (4 KiB) and KMV Bottom-k (`k = 4096`, for microsecond Jaccard similarity pre-screening of `SHARED_DICT`). File-level footer stats are immediately stored in Cellar's `FileEntry.stats` at commit—**readers never write statistics back**.
+2. **Single-pass synchronous statistics & sketches:** During write, the writer produces exact file- and part-level statistics (`row_count`, `null_count`, exact `min`/`max`, NaN flags, `sum`, uncompressed size) plus 12-bit HLL (4 KiB) and KMV Bottom-k (`k = 4096`, for microsecond Jaccard similarity pre-screening of `SHARED_DICT`). File-level footer stats are immediately stored in Cellar's `DataFile.stats` at commit—**readers never write statistics back**.
 
 ### 2.2 13 `main`-parity integer/string encodings and bounded cascading
 
@@ -143,12 +143,12 @@ Floating-point columns use lossless **`ALP`** (falling back to `Primitive`), nes
 <a id="cellar-metadata"></a>
 ### Table definitions, state and snapshots
 
-M2.1a implements [table definitions](../../../crates/brew-cellar/src/metadata.rs) and [file entries](../../../crates/brew-cellar/src/file.rs). Replay, version pins, file statistics and physical layouts below belong to later slices.
+M2.1a implements [table definitions](../../../crates/brew-cellar/src/table_metadata.rs) and [data file metadata](../../../crates/brew-cellar/src/data_file.rs). Replay, version pins, file statistics and physical layouts below belong to later slices.
 
 - `TableMetadata` describes one definition of a stable `TableId`. The catalog owns namespace and name bindings. The runtime object will use the name `Table` and provide read and write operations.
 - `TableMetadata::try_new` validates a complete `TableMetadataParts`. Table-local schema versions use increasing `u32` values independent of the SQL namespace `SchemaId`. The last version is current. Primary key columns must exist and be non-null in every version. Supported changes include lossless integer widening, `Float32` to `Float64` and lossless decimal widening. Temporal and nested types must remain identical. TTL requires a current non-null timestamp column and positive retention in milliseconds.
 - `TableSchema` pairs each logical `Field` with a stable table-local `ColumnId`. Schema, partition and sort definitions have independent table-local versions. Resolve each file against its original versions. Changing defaults affects future writes. Retain historical definitions until reclamation can prove all references have expired.
-- `FileEntry` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
+- `DataFile` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
 - In subsequent slices `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
 
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
@@ -200,7 +200,7 @@ To prevent Checkpoint size from scaling with total file count rather than delta 
 | State collection | Key fields & Actions | Semantics and invariants |
 | --- | --- | --- |
 | **Table definition and state** | `table_id`, Schema Blob Ref, PK & `on_conflict` config, relative data path `tables/<slug>-<uuidv7>/data`, current generation ID, `seq` high-water mark, `PartitionSpec`, `SortOrder`, `TtlSpec`, Global Dictionary manifest (`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`) | All mutations guarded; `AdvanceSeq` moves strictly forward; table-level `SetConfig` directly reuses `brew-common::config`'s `ConfigField`/`ConfigExtension` (accepting only `table_overridable == true` fields as sparse `TableConfigOverrides`) |
-| **Live Files** | `FileEntry` keyed by `(generation, path)`: compact intra-table `FileSeq`, table-relative path, rows, bytes, `min_seq`/`max_seq`, `partition` tag, `partition_spec_id`, `sort_order_id`, `schema_id`, digest, optional write **ETag** (verified via `If-Match` on reads by default), Vortex footer stats (`FileEntry.stats`), and `sketch_pending` flag (`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`) | Stats live and depart with `FileEntry`; readers write nothing; maintains `FileSeq ↔ relative path` map for PK LSM locators |
+| **Live Files** | `DataFile` keyed by `(generation, path)`: compact intra-table `FileSeq`, table-relative path, rows, bytes, `min_seq`/`max_seq`, `partition` tag, `partition_spec_id`, `sort_order_id`, `schema_id`, digest, optional write **ETag** (verified via `If-Match` on reads by default), Vortex footer stats (`DataFile.stats`), and `sketch_pending` flag (`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`) | Stats live and depart with `DataFile`; readers write nothing; maintains `FileSeq ↔ relative path` map for PK LSM locators |
 | **File Groups** | Protected generations with per-group delete fences (`SetGroup`/`RemoveGroups`) | Isolates keyed writes/upserts; merged by Bake |
 | **Deletion Vectors** | Path (object key or `inline:<uuid>`), kind (Key or Position), target file for position deletes, `seq`, `reinsert_seq`, count, bytes (`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`) | `AddInlineDeleteFiles` exclusively for `<= 4 KiB` inline sets; valid rows require `row_seq > 0`, multi-DV pruning selects max `del_seq <= seq_high_water`, and `DeleteKind::Key`/`Position` both hide `row_seq <= del_seq` (aligned with `query-engine.md`); pruned only under strict coverage |
 | **Table Stats** | Aggregated column min/max/null counts (inline `ObjRef.inline` up to `8 KiB`, else blob), NDV HLL Sketch blob ref, live row count, and `exact` flag (`SetTableStats`/`ClearTableStats`) + `unsketched` file set (`MarkUnsketched`) | Cleared in the same record as invalidating schema changes |
@@ -290,7 +290,7 @@ While aligning Cellar with Cayenne's Object-Native Metastore, BrewDB **explicitl
 ### 5.2 Metadata-only Schema, Partition, and Sort Order evolution
 
 1. **Metadata-only Schema Evolution:** Keyed by stable intra-table `ColumnId(u32)`. `ADD COLUMN` freezes an immutable `initial_default` (filling missing columns in older files only, never overriding explicit stored `NULL`s) separately from mutable `write_default` (for new writes). Rename/reorder retains `ColumnId`; drop-and-recreate mints a fresh `ColumnId`. Only mathematically lossless, order-preserving widenings are accepted metadata-only.
-2. **Single-table Partition Evolution (One Table, Tagged Files):** A `partition_by` table remains **one table with one Head Log** (no per-partition child tables). Writes split output files by current `PartitionSpec` and tag each file in `FileEntry.partition` (inline small writes split upon flush). **Cross-partition writes commit in one atomic Head record (zero 2PC overhead)** alongside source positions; evolving `PartitionSpec` updates metadata only and scans prune each file by its own recorded spec.
+2. **Single-table Partition Evolution (One Table, Tagged Files):** A `partition_by` table remains **one table with one Head Log** (no per-partition child tables). Writes split output files by current `PartitionSpec` and tag each file in `DataFile.partition` (inline small writes split upon flush). **Cross-partition writes commit in one atomic Head record (zero 2PC overhead)** alongside source positions; evolving `PartitionSpec` updates metadata only and scans prune each file by its own recorded spec.
 3. **Sort Order Evolution:** Governs intra-file order for newly written `.vortex` files. Global sort elimination or ordered merge is permitted only when `TableStorage::prune` proves all candidate live files share a compatible sort order with pairwise disjoint `[min, max]` ranges.
 
 ### 5.3 Explicit time-column TTL (`TtlSpec`, preserved BrewDB feature)
@@ -302,11 +302,11 @@ While aligning Cellar with Cayenne's Object-Native Metastore, BrewDB **explicitl
 
 ### 6.1 Hierarchical statistics and NDV HLL Sketch convergence
 
-1. **Per-file statistics (zero reader writes):** Copied from the Vortex footer into `FileEntry.stats` at commit (rows, bytes, per-column min/max, nulls, NaN, sum, uncompressed size) and retired with `FileEntry`. Files lacking stats read their footer directly without writing back.
+1. **Per-file statistics (zero reader writes):** Copied from the Vortex footer into `DataFile.stats` at commit (rows, bytes, per-column min/max, nulls, NaN, sum, uncompressed size) and retired with `DataFile`. Files lacking stats read their footer directly without writing back.
 2. **Per-table statistics (`<= 8 KiB` inline + NDV HLL Sketch blob):**
    - Aggregated column min/max, null counts, live row count, and `exact` flag ride inline in the record (`ObjRef.inline`) up to **`8 KiB` (`INLINE_TABLE_STATS_MAX_BYTES`)** (spilling to a blob only for very wide tables).
    - 4 KiB-per-column NDV HyperLogLog sketches live in an immutable blob, throttled so a new blob publishes only when any column's estimate shifts **`>= 10%`** or the oldest unpublished write reaches **`10 min`** (reusing the existing blob ref otherwise).
-   - **`sketch_pending` convergence:** Newly added files carry `FileEntry.sketch_pending = true` until named by a `SetTableStats` record. Background maintenance wakes (default 30 s) or reopen automatically sketches any remaining unsketched files (distrusting `exact` counts on reopen until authoritative) so statistics converge without extra writes.
+   - **`sketch_pending` convergence:** Newly added files carry `DataFile.sketch_pending = true` until named by a `SetTableStats` record. Background maintenance wakes (default 30 s) or reopen automatically sketches any remaining unsketched files (distrusting `exact` counts on reopen until authoritative) so statistics converge without extra writes.
    - **Full compaction single-record replacement:** Full rewrites replace table statistics and NDV sketches atomically inside the **same Head record** that commits the new generation; subset compaction leaves table statistics untouched.
 
 ### 6.2 Three-part GC (readers write nothing)

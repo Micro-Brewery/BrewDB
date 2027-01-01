@@ -307,7 +307,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 #### `M2.1` · Cellar metadata model and catalog contract
 
 - Requires `M1.4`. Implement three steps in `brew-cellar`.
-- **M2.1a · Table and file metadata**. Implement [TableMetadata and FileEntry](design/cellar.md#cellar-metadata). Validate format and feature requirements, stable column identity, primary keys, TTL, historical partition and sort references, and file generations. Run `cargo test -p brew-cellar`.
+- **M2.1a · Table and file metadata**. Implement [TableMetadata and DataFile](design/cellar.md#cellar-metadata). Validate format and feature requirements, stable column identity, primary keys, TTL, historical partition and sort references, and file generations. Run `cargo test -p brew-cellar`.
 - **M2.1b · State and replay**. Implement `TableState`, Actions, Records, deterministic `apply(state, record)` and logical checkpoints. Keep new writer checks off historical replay (I8). Separate `CommitNumber` from `SequenceNumber`. Maintenance allocates no new data sequences (I9).
 - **M2.1c · Catalog and snapshots**. Define [CellarCatalog](design/ledger-txn.md) namespace and table operations, versioned `Snapshot` loads, conditional publication and decision lookup. Keep backend paths and ETags private.
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Ledger and SQL Catalog.
@@ -379,7 +379,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M2.7`.
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Sections 5.2–5.3, 6.1 & 7):
   - Implement `ColumnId(u32)` Metadata-only Schema Evolution (frozen `initial_default`, mutable `write_default`, ID-preserving rename, fresh-ID drop-recreate, lossless widening), single-table `PartitionSpec` (atomic cross-partition writes), `SortOrderSpec`, optional `global_dictionary_v1`, and optional `3-gram` skipping segments;
-  - Implement synchronous `FileEntry.stats`, `<= 8 KiB` inline table stats + 10%/10 min throttled NDV HLL Sketch blobs + `sketch_pending` background/reopen convergence;
+  - Implement synchronous `DataFile.stats`, `<= 8 KiB` inline table stats + 10%/10 min throttled NDV HLL Sketch blobs + `sketch_pending` background/reopen convergence;
   - Implement explicit time-column `TtlSpec` 3-tier batched cleanup (partition/file/row DV) protecting concurrently rescued and valid late rows;
   - Build `brew-pipeline`-backed (`Background` 25% quota) horizontal in-place `ReplaceFiles` (`ApplyError::Lost` races, 1 s Commit Joining, companion PK L0 SST), vertical/full compaction (single-record stats + HLL swap), 4-class remote maintenance lost-race handling ([ledger-txn.md](design/ledger-txn.md) Section 8.1), and 100%-reused manual `REWRITE`.
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Items 6, 7 & 9):
