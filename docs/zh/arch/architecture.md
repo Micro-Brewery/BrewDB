@@ -23,7 +23,7 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> DatabaseRegistry (brew-catalog) --> Ledger
+    +--> DatabaseManager <---------> Database registrations (planned)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
@@ -40,20 +40,20 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager 通过 `brew-catalog` 的 `DatabaseRegistry` 从 Ledger 加载 `DatabaseEntry`，按需打开数据库。Cellar 根据库的属性选择托管或独立 Catalog。单个事务允许跨库读，持久写限定在一个挂载库内。
+DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数据库。Cellar 根据库的属性选择托管或独立 Catalog。单个事务允许跨库读，持久写限定在一个挂载库内。
 
 **三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器与 Cellar 固定对应表已确认的 `(table, commit)` 视图，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
 
 | 组件 | 职责 |
 | --- | --- |
-| BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、快照、原子提交与恢复。业务模型、编码和索引由调用方管理。嵌入式后端为 SlateDB。 |
+| BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、原子提交和恢复。嵌入式后端为 SlateDB。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
 | Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
-| Catalog（SQL 目录） | 维护 `DatabaseEntry` 和数据库注册索引，负责统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
+| Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
 
