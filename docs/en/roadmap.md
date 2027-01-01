@@ -181,12 +181,12 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 3 | `brew-runtime` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`, `MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`, `BufferManager`/`BlockId`/`CachedBlockPin`, `OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`, `FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | Frozen in M0 | `M0.3` | `Source`/`Operator`/`Sink`, `SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`, `Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`, `TaskState`/`WaitCause`/`CancelToken` |
-| 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Backend open. |
+| 5 | `brew-ledger` | Layer 1 · `lib` | Contract first | `M1.1`–`M1.4` | System metadata, managed versions and transaction recovery. Embedded storage uses SlateDB. |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`, `TransactionCoordinator`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
 | 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
-| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
+| 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M1.2d`, `M2.2`–`M2.3`, `M3.2` | `DatabaseEntry`, `DatabaseRegistry`, `BrewCatalog`, `CatalogCommitParticipant`, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
 | 12 | `brew-parser` | Layer 3 · `lib` | Contract-First PR | `M3.2` | SQL `Parser` entry point, immutable statement/expression `AST` definitions, and lexical/syntax `Span` error contract |
@@ -277,6 +277,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 #### `M1.2` · Embedded backend selection and durable system metadata
 
+- Requires `M1.1`.
 - **M1.2a** makes Ledger operations asynchronous and usable through `Arc<dyn Ledger>`. Verify `Send`, cancellation before polling and lost replies after publication with `cargo test -p brew-ledger`.
 - **M1.2b** Use conditional `Put` with revision checks and pin current snapshots from page one. Verify read-your-writes, conditions, skew, phantoms, rollback and retries.
 - **M1.2c-1** Raise the MSRV to Rust 1.91 and unify on `object_store` 0.14.2. Use SlateDB 0.19.0 with default features disabled only in `brew-ledger-slate` integration tests. Verify local transactions, durable acknowledgement and reopening.
@@ -285,7 +286,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **M1.2c-3b** Enable native GC with durable metadata boundaries. Verify compaction, resumed writers, interrupted collection and decision retention.
 - **M1.2c-3c** Register metrics and measure latency, throughput, recovery and request amplification on local and object storage. [Release measurements](../perf/6-ledger.md).
   - **TODO · WAL flushing and publication lock**. Keep durable acknowledgements and the current lock. Compare default, shorter and explicit flushes on local storage and S3 for commit p99, throughput and request amplification. Before shortening the critical section, verify that existing snapshots and transactions retain stable views as `durable_seq` advances, pending writes stay private and decisions survive lost replies and takeover.
-- **Prerequisites:** `M1.1`. Implement catalog registrations, mounts and versioned reads and writes on the selected backend. Define initialization, open and format validation. Account and system setting features reuse this mechanism when implemented.
+- **M1.2d** Register `DatabaseEntry` records in `brew-catalog`, look up by name and ID, and conditionally update or delete them. Verify explicit initialization and format checks on `MemoryLedger` and local `SlateLedger`. Run `cargo test -p brew-catalog --test database` and `cargo test -p brew-catalog --test database_slate`. Account and settings registration follow in their own slices.
 - **Selection.** Compare candidates on identical create, conditional update, batch conflict, crash and reopen traces. Record acknowledgement latency, recovery time, dependencies and failure guarantees. Review and document the choice and limitations.
 - **Acceptance:** Names, IDs and versions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID. Reject corrupt or unsupported state without initializing an empty database.
 
@@ -427,7 +428,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M3.3`.
 - **Core Deliverables** (see [architecture.md](arch/architecture.md) Sections 1–3 & [query-engine.md](design/query-engine.md) Sections 4–6):
   - Implement core physical operators in `brew-exec` (`Filter`, `Projection`, `Limit`, `Values`, `UnionAll`, basic in-memory `HashJoin`/`HashAgg`/`Sort`, and basic single-table `INSERT`/`UPDATE`/`DELETE` write operators);
-  - Assemble minimal standalone `Engine`, `DatabaseManager` (on-demand attach/reuse + reserved `system` placeholder), and `Session` (autocommit + explicit `BEGIN`/`COMMIT`/`ROLLBACK`) in `brew-engine`;
+  - Assemble minimal standalone `Engine`, `DatabaseManager` (open and reuse `AttachedDatabase` from `DatabaseEntry` on demand and manage the reserved `system` database), and `Session` (autocommit + explicit `BEGIN`/`COMMIT`/`ROLLBACK`) in `brew-engine`;
   - Restore mounts from Ledger and inject `BrewCatalog` in the Engine. Both paths below vary only the data file backend and use the same managed metadata protocol.
   - Complete end-to-end `SQL -> Parser -> Binder -> PhysicalPlan -> Pipeline -> Cellar -> Chunk` execution over BOTH local `file://` and S3-compatible object storage.
 - **Mandatory Automated Acceptance Gate:**

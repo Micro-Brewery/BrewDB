@@ -15,14 +15,14 @@ In standalone mode, both data files and metadata reside together in the target `
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | Paths and URIs, handles, capabilities, conditional writes and local direct I/O fallback. | `brew-runtime` |
-| `brew-ledger` | Layer 1 | `brew-common` | BrewDB’s durable metadata service manages catalog registrations, database mounts, system settings and accounts. It provides versioned metadata, atomic publication and recovery for managed tables. The persistence backend is open. | No dependencies on Cellar, SQL or external metadata databases |
+| `brew-ledger` | Layer 1 | `brew-common` | Provides versioned key-value storage, snapshots, atomic commits and recovery for system objects and managed tables. Callers own models, encoding and indexes. The embedded backend uses SlateDB. | No dependencies on Cellar, SQL or external metadata databases |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | Generic per-database transaction protocol traits (`DatabaseTransactionManager`, `DatabaseTransaction`, `CommitParticipant`), cross-database `TransactionCoordinator` (on-demand database enlistment enforcing multi-DB read / single persistent write DB), and session `TransactionContext` (`Idle`/`InTransaction`/`Failed` + `TxnState` two-layer state machine) | No dependency on specific storage formats or store backends; no SQL parsing or Catalog logic |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | Owns `CellarCatalog`, table metadata, replay and read/write semantics. Includes the object-native implementation and its transaction protocol. | No dependency on `brew-ledger`, `brew-catalog`, SQL parse/plan/exec layers, or heavy third-party format ecosystems |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | Owns `DatabaseEntry` and database registration indexes. Unified SQL catalogs, name resolution, object dependencies and DDL coordination. Implements `BrewCatalog` for Engine injection into Cellar. | Never bypass `brew-cellar` to publish table definitions independently; owns no physical data files |
 
 ### 1.2 One table contract, two metadata authorities
 
-`brew-catalog` resolves SQL names, checks dependencies and routes requests. The Engine binds the implementation from the catalog registration. For `warehouse.sales.orders`, BrewDB stores the registration of `warehouse`. The selected Cellar catalog owns the identity, versions and commits of `sales.orders`. SQL directory caches are disposable.
+`brew-catalog` resolves SQL names, checks dependencies and routes requests. The Engine binds the implementation from the `DatabaseEntry`. For `warehouse.sales.orders`, BrewDB stores the registration of `warehouse`. The selected Cellar catalog owns the identity, versions and commits of `sales.orders`. SQL directory caches are disposable.
 
 | Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `BrewCatalog` |
 | --- | --- | --- |
@@ -60,7 +60,7 @@ Validate all conditions atomically at commit. Any change since begin to a read o
 
 [`MemoryLedger`](../../../crates/brew-ledger/src/memory.rs) creates independent volatile instances. Views share an ordered index. The first write to a shared index copies keys and record pointers. Old views release their index on drop. Deletion revisions only protect active transactions against insert-delete races. For idempotency the ledger retains intents including payloads and terminal decisions including conflicts for its lifetime. This memory grows with attempts. [Contract tests](../../../crates/brew-ledger/tests/contract.rs) exercise the public implementation.
 
-Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 will select the local persistence backend and define format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
+Persistent backends must durably record decisions and any changes before acknowledgement. M1.2 uses SlateDB and covers format validation, exclusive writer ownership, durable initialization, bounded recovery and safe handling of damaged or missing data. M1.3 implements atomic publication and decision resolution in the selected backend.
 
 #### M1.2c-1 · SlateDB integration checks
 
@@ -117,6 +117,20 @@ During startup, pass the service registry to `MemoryLedger::with_metrics` or the
 - Both backends use [LedgerMetrics](../../../crates/brew-ledger/src/metrics.rs) directly. `ledger.operations`, `errors` and `duration` count completed API calls by backend and operation. Latency uses whole microseconds capped at 60 seconds. A failed operation contributes both a completion and an error. Active views count live client snapshots and transactions. An unpolled commit has no outcome. A submitted Slate task records its outcome even if its waiter disappears. Its timer starts inside the task. `ledger.transactions` separates committed, conflict, verified replay and error. Conflicts are valid decisions.
 - `ledger.fenced` records the first observation of native `Closed(Fenced)` per registered handle. An idle handle may only record it on the next call or close. `ledger.durable_wait` covers the native durability wait during publication. These intervals can overlap other calls. The [Slate adapter](../../../crates/brew-ledger-slate/src/metrics.rs) reads one native snapshot per collection and aggregates compactor workers. Fixed labels cover cache outcomes, entry kinds and GC resources. No keys, prefixes, attempts or worker IDs enter the registry.
 - Enable [key operations](../../../crates/brew-filesystem/src/metrics.rs) with `with_metrics` on a local, memory or S3 mount before sharing it. Count completed primitives, errors including failed conditions, latency in nanoseconds and successful payload bytes. A composite operation can issue several primitives. The S3 HTTP counter includes probes and retries. Use interval deltas on a dedicated mount to measure amplification. Background maintenance can contribute to the same window. See the [measurements](../../perf/6-ledger.md).
+
+#### M1.2d · Database registration
+
+[DatabaseRegistry](../../../crates/brew-catalog/src/database.rs) in `brew-catalog` stores one registration per database in `Namespace::System`. A `DatabaseEntry` contains a `DatabaseId`, name, engine name and ordered properties. Ledger supplies the `Revision`. Names match exact UTF-8 bytes. Engine owns the reserved `system` database. Each engine interprets its properties. Supply credentials by reference.
+
+V1 uses `database/format`, `database/name/<UTF-8 name>` and `database/id/<16-byte ID>`. A name maps to the raw ID. The ID value encodes version byte 1, ID, name, engine, property count and property pairs in ascending key order. Strings are length-prefixed UTF-8. Lengths and counts use big-endian u32. A single zero byte marks a retired ID. Physical integrity checks belong to the backend.
+
+- Initialize the format marker explicitly. Open validates the format, records and both index directions in one snapshot. If the marker is missing, the format is unknown or the registry is inconsistent, opening fails. Only explicit initialization creates the registry.
+- The name index points to an ID and the ID key holds the entry. Creation requires both keys to be absent. Update and delete require both keys to match the expected revision. Both keys publish in one transaction. Updates preserve name and ID. After a lost acknowledgement, look up the original `AttemptId` and reuse the entry, conditions and attempt ID on retry.
+- Removing a registration frees the name and retains one marker key per retired ID. This prevents a new database from accessing the old `Namespace::Database`. Enumeration skips retired IDs. Data cleanup is separate.
+
+The registry preserves database names, identities and revisions across restarts. The planned `CatalogSet` groups SQL objects by namespace for name conflicts and transaction visibility. Database registration uses Ledger snapshots and conditional writes directly, without a second version chain.
+
+**M3.4 assembly**. In `brew-engine`, `DatabaseManager` opens and reuses an `AttachedDatabase` on demand. Detach releases only the runtime attachment. A private constructor dispatches by engine name. Cellar starts with managed `BrewCatalog` and will select `ObjectNativeCatalog` by property when standalone mode lands. Both use the same Cellar engine. Opening an unknown engine fails. Defer a separate factory and extension registry.
 
 ### 1.4 Standalone protocol scope
 

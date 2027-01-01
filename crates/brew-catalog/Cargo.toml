@@ -15,3 +15,9 @@ brew-cellar.workspace = true
 brew-common.workspace = true
 brew-ledger.workspace = true
 brew-txn.workspace = true
+
+[dev-dependencies]
+brew-filesystem.workspace = true
+brew-ledger-slate.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
