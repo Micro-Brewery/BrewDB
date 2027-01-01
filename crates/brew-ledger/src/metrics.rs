@@ -9,7 +9,13 @@ use brew_common::{
         MetricUnit as Unit, MetricValue as Value, MetricsRegistry,
     },
 };
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 const LIMIT_US: u64 = 60_000_000;
 
@@ -35,8 +41,7 @@ struct Stats {
     outcomes: [Counter; RESULTS.len()],
     transactions: Gauge,
     snapshots: Gauge,
-    fenced: Counter,
-    verify: Histogram,
+    fenced: AtomicBool,
     durable: Histogram,
 }
 
@@ -81,8 +86,7 @@ impl LedgerMetrics {
             outcomes: Default::default(),
             transactions: Gauge::default(),
             snapshots: Gauge::default(),
-            fenced: Counter::default(),
-            verify: Histogram::new(LIMIT_US),
+            fenced: AtomicBool::new(false),
             durable: Histogram::new(LIMIT_US),
         });
         let counter = |name, help| {
@@ -125,10 +129,9 @@ impl LedgerMetrics {
 
         if persistent {
             descriptors.extend([
-                counter("ledger.fenced", "Writer ownership mismatches"),
-                duration(
-                    "ledger.writer_verify",
-                    "Writer ownership verification latency",
+                counter(
+                    "ledger.fenced",
+                    "Writer handles observed fenced by the storage engine",
                 ),
                 duration("ledger.durable_wait", "Transaction durability wait"),
             ]);
@@ -148,8 +151,7 @@ impl LedgerMetrics {
             values.push(Value::Gauge(s.snapshots.get().into()));
             if persistent {
                 values.extend([
-                    Value::Counter(s.fenced.get()),
-                    Value::Histogram(s.verify.snapshot()),
+                    Value::Counter(u64::from(s.fenced.load(Ordering::Relaxed))),
                     Value::Histogram(s.durable.snapshot()),
                 ]);
             }
@@ -205,17 +207,11 @@ impl LedgerMetrics {
         result.map(|(decision, _)| decision)
     }
 
+    /// A handle can be fenced only once, even if multiple callers observe it.
     pub fn fenced(&self) {
         if let Some(s) = &self.0 {
-            s.fenced.add(1);
+            s.fenced.store(true, Ordering::Relaxed);
         }
-    }
-    pub async fn verify<T>(&self, work: impl Future<Output = T>) -> T {
-        let Some(s) = &self.0 else { return work.await };
-        let start = Instant::now();
-        let result = work.await;
-        s.verify.record(start.elapsed().as_micros() as u64);
-        result
     }
     pub async fn durable<T>(&self, work: impl Future<Output = T>) -> T {
         let Some(s) = &self.0 else { return work.await };

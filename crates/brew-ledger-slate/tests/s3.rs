@@ -54,8 +54,10 @@ async fn round_trip() {
     let mut stale = db.begin(AttemptId::from_u128(2)).await.unwrap();
     stale.apply(key.clone(), WriteOp::Delete(revision)).unwrap();
     let second = SlateLedger::takeover(contender, &prefix).await.unwrap();
-    assert!(db.get(&key).await.is_err());
+    // An old reader can briefly serve its snapshot until SlateDB observes
+    // the new epoch. The stale mutation must fail and close admission.
     assert!(stale.commit().await.is_err());
+    assert!(db.get(&key).await.is_err());
     let _ = db.close().await;
     assert!(SlateLedger::open(fs.clone(), &prefix).await.is_err());
     assert_eq!(second.revision().await.unwrap(), Some(revision));
@@ -81,6 +83,7 @@ async fn round_trip() {
     assert!(fs.http_attempts() > before);
     let db = SlateLedger::open(fs.clone(), &prefix).await.unwrap();
     assert_eq!(db.revision().await.unwrap(), Some(latest));
+    assert_eq!(db.decision(AttemptId::from_u128(2)).await.unwrap(), None);
     let record = db.get(&key).await.unwrap().unwrap();
     assert_eq!(record.value, value);
     assert_eq!(record.revision, Some(latest));

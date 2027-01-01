@@ -130,11 +130,11 @@ struct Samples {
     elapsed: u128,
     latency: Vec<u128>,
     conflicts: usize,
-    counts: [u64; 7],
+    counts: [u64; 6],
 }
 
-fn counts(registry: &MetricsRegistry, http: &dyn Fn() -> u64) -> Result<[u64; 7]> {
-    let mut values = [http(), 0, 0, 0, 0, 0, 0];
+fn counts(registry: &MetricsRegistry, http: &dyn Fn() -> u64) -> Result<[u64; 6]> {
+    let mut values = [http(), 0, 0, 0, 0, 0];
     for sample in registry.collect()?.samples {
         let d = sample.descriptor;
         match (d.name, sample.value) {
@@ -146,8 +146,7 @@ fn counts(registry: &MetricsRegistry, http: &dyn Fn() -> u64) -> Result<[u64; 7]
             }
             ("filesystem.read_bytes", MetricValue::Counter(n)) => values[3] += n,
             ("filesystem.write_bytes", MetricValue::Counter(n)) => values[4] += n,
-            ("ledger.writer_verify", MetricValue::Histogram(h)) => values[5] += h.sum() as u64,
-            ("ledger.durable_wait", MetricValue::Histogram(h)) => values[6] += h.sum() as u64,
+            ("ledger.durable_wait", MetricValue::Histogram(h)) => values[5] += h.sum() as u64,
             _ => {}
         }
     }
@@ -155,7 +154,7 @@ fn counts(registry: &MetricsRegistry, http: &dyn Fn() -> u64) -> Result<[u64; 7]
 }
 
 impl Samples {
-    fn add(&mut self, before: [u64; 7], after: [u64; 7]) {
+    fn add(&mut self, before: [u64; 6], after: [u64; 6]) {
         for (total, (a, b)) in self.counts.iter_mut().zip(before.into_iter().zip(after)) {
             *total += b - a;
         }
@@ -165,7 +164,7 @@ impl Samples {
         let n = self.latency.len();
         let percentile = |q: usize| self.latency[(q * n).div_ceil(1000) - 1];
         println!(
-            "{},{},{},{},{},{},{n},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{n},{},{:.3},{},{},{},{},{},{},{},{},{},{},{}",
             r.backend,
             r.workload,
             r.concurrency,
@@ -185,7 +184,6 @@ impl Samples {
             self.counts[3],
             self.counts[4],
             self.counts[5],
-            self.counts[6]
         );
     }
 }
@@ -345,9 +343,7 @@ impl Run {
                 if i >= self.warmup {
                     samples.latency.push(elapsed);
                     samples.elapsed += elapsed;
-                    let mut after = counts(&registry, &http)?;
-                    after[5] = counts(&next, &|| 0)?[5];
-                    samples.add(before, after);
+                    samples.add(before, counts(&registry, &http)?);
                 }
                 assert_eq!(record.value, [42; 128]);
                 assert_eq!(
@@ -355,7 +351,13 @@ impl Run {
                     record.revision.map(Decision::Committed)
                 );
                 if takeover && let Some(old) = prev {
-                    assert!(old.get(&key(0)).await.is_err());
+                    // Detection is asynchronous. Keep it outside takeover latency.
+                    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                        while old.get(&key(0)).await.is_ok() {
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await?;
                     let _ = old.close().await;
                 }
                 slate = Some(Arc::new(db));

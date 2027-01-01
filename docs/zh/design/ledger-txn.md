@@ -91,7 +91,9 @@
 - 支持 `PREFIX_LOCK` 的本地挂载在阻塞线程上非阻塞独占锁定目录 inode。锁冲突立即失败，`takeover` 也不能抢锁。不得从外部移动、替换目录或混用不同挂载机制。进程退出释放锁。以 `ExpectCurrent` 校验 SlateDB Manifest 的写者代次。
 - 对象后端通过条件创建或 CAS 发布 `OWNER`。记录包含格式版本、预留的 SlateDB 写者代次、空闲/占用/初始化状态和随机标识，避免相同内容复用 ETag。初始化未完成时拒绝打开和接管。正常关闭先停库，再按原 ETag 释放所有权，保留代次。没有超时或心跳。异常退出、丢失关闭应答或仅丢弃句柄都不能证明所有权已释放。
 - 确认需要接管后显式调用 `SlateLedger::takeover(fs, prefix)`。从预留代次和 Manifest 当前代次的较大值递增，用 `AssignIfGreater` 交给 SlateDB 隔离旧写者及其 WAL。延迟的旧打开请求不能自动递增重抢。首次迁移没有 OWNER 的历史对象库前必须停掉所有旧版本写者，禁止新旧版本混跑。损坏的 OWNER 或未完成初始化需要人工恢复，禁止直接删除控制对象解锁。
-- 远程读视图、事务读取与提交在准入时校验 OWNER，版本不符或不可读即拒绝。此检查会增加元数据请求。在途操作可能与接管重叠，未确认的提交必须向新写者按原 AttemptId 查询。进程终止和暂停测试不能证明断电安全。
+- OWNER 协调前缀的打开和释放，连接初始化结束前执行最后一次所有权校验。预留 OWNER 不代表交接完成。在 SlateDB 隔离旧代次和 WAL 前，旧写者仍可能确认已持久化的事务，新写者必须恢复该事务和决议。以接管成功返回新句柄为交接完成点。提交结果不确定时，按原 AttemptId 向新写者查询。
+- 常规读取、扫描、事务操作和提交均不访问 OWNER。操作检查本地 Ledger 状态和 SlateDB 原生关闭通知。SlateDB 后台刷新写者 Manifest，默认周期为 1 秒，发布 WAL 时也可发现隔离。无额外心跳。新写入需通过原生隔离和持久化确认。重放已有决议不产生新写入。
+- 在观察到隔离前，旧实例可能返回过期元数据，包括尚未看到的决议。进程暂停或网络故障期间，此窗口没有确定上限。使用新实例前须将客户端流量从旧实例切走。观察到关闭后，已固定的快照及事务本地写集也拒绝新读取。在途调用可能与交接重叠。
 
 #### M1.2c-3b · 原生 GC 与压实
 
@@ -113,7 +115,7 @@
 启动时将服务注册表传给 `MemoryLedger::with_metrics` 或 `SlateLedger` 的 `create_with_metrics`、`open_with_metrics`、`takeover_with_metrics`。原入口默认关闭指标。同一注册表中每种后端注册一次，由宿主共享句柄。Slate 打开失败不会发布描述符。替换已注册实例时需更换注册表，当前不支持在原注册表中热替换。
 
 - 两个后端直接使用 [LedgerMetrics](../../../crates/brew-ledger/src/metrics.rs)。`ledger.operations`、`errors`、`duration` 按后端和操作统计已完成调用。耗时取整到微秒，上限 60 秒。失败同时计入完成和错误。活跃视图统计客户端持有的快照和事务。未轮询的提交没有结果。Slate 后台任务从开始执行时计时，调用方放弃等待后仍记录结果。`ledger.transactions` 区分提交、冲突、已验证的重放和错误，冲突属于正常决议。
-- `ledger.writer_verify` 记录操作期间的所有权校验，`ledger.fenced` 记录 OWNER 标签不匹配，`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、尝试 ID 或 Worker ID。
+- `ledger.fenced` 在每个已注册句柄首次观察到原生 `Closed(Fenced)` 时记一次。空闲句柄可能直到下次操作或关闭时才记录。`ledger.durable_wait` 记录发布时等待原生持久化的时间。不同调用的时间可能重叠。[Slate 适配层](../../../crates/brew-ledger-slate/src/metrics.rs) 每轮采集读取一次原生快照，跨压实 Worker 汇总。仅以固定标签区分缓存结果、条目类型和 GC 资源，不导出键、前缀、尝试 ID 或 Worker ID。
 - 本地、内存和 S3 挂载在共享前通过 `with_metrics` 启用[键操作指标](../../../crates/brew-filesystem/src/metrics.rs)。统计完成的原语、包含条件失败在内的错误、纳秒耗时及成功载荷字节。组合调用可能触发多次原语。S3 HTTP 计数包含探测和重试。在独立挂载上用区间差值估算放大，后台维护也可能计入同一窗口。见[性能报告](../../perf/6-ledger.md)。
 
 ### 1.4 独立模式的协议范围

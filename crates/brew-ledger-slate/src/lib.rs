@@ -17,12 +17,12 @@ use brew_ledger::{
 };
 use futures_util::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use slatedb::{Db, DbTransaction, IsolationLevel, config::Settings};
+use slatedb::{CloseReason, Db, DbStatus, DbTransaction, IsolationLevel, config::Settings};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
 use transaction::Transaction;
 
 fn settings() -> Settings {
@@ -42,6 +42,7 @@ pub struct SlateLedger(Arc<Inner>);
 struct Inner {
     metrics: LedgerMetrics,
     db: Db,
+    status: watch::Receiver<DbStatus>,
     writer: Writer,
     // Concurrent commits share the barrier until durable. A new view takes
     // exclusive access only while pinning its native sequence, never across I/O.
@@ -52,14 +53,20 @@ struct Inner {
 }
 
 impl Inner {
-    async fn verify(&self) -> BrewResult<()> {
-        self.check()?;
-        self.metrics
-            .verify(self.writer.verify(&self.metrics))
-            .await?;
-        self.check()
+    // SlateDB publishes the terminal reason once. Borrow only that field,
+    // never clone a manifest or hold a watch reference across I/O.
+    fn close_reason(&self) -> Option<CloseReason> {
+        let reason = self.status.borrow().close_reason;
+        if reason == Some(CloseReason::Fenced) {
+            self.metrics.fenced();
+        }
+        reason
     }
+
     fn check(&self) -> BrewResult<()> {
+        if let Some(reason) = self.close_reason() {
+            return Err(BrewError::io_error(format!("SlateDB closed: {reason:?}")));
+        }
         if self.failed.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Err(BrewError::io_error(
                 "Ledger unavailable, reopen to resolve pending decisions",
@@ -80,6 +87,10 @@ impl SlateLedger {
     }
     /// Explicitly fence a remote owner. Stop legacy writers before first migration.
     /// A local prefix lock cannot be stolen, even by this operation.
+    ///
+    /// Stop routing requests to the old instance before using the successor.
+    /// The old handle can serve stale reads until SlateDB observes the fence.
+    /// Resolve outstanding attempts on the returned handle.
     pub async fn takeover(fs: Arc<dyn FileSystem>, prefix: &str) -> BrewResult<Self> {
         Self::connect(fs, prefix, false, true, settings(), None).await
     }
@@ -195,7 +206,7 @@ impl SlateLedger {
             } else if db.get(codec::ID).await.map_err(io)?.as_deref() != Some(identity.as_slice()) {
                 return Err(BrewError::corruption("Ledger identity mismatch"));
             }
-            writer.verify(&metrics).await
+            writer.verify().await
         }
         .await;
         if let Err(e) = init {
@@ -207,6 +218,7 @@ impl SlateLedger {
         }
         Ok(Self(Arc::new(Inner {
             metrics,
+            status: db.subscribe(),
             db,
             writer,
             publication: RwLock::new(()),
@@ -226,21 +238,21 @@ impl SlateLedger {
                 Err(BrewError::io_error("Ledger release incomplete"))
             };
         }
-        self.0.db.close().await.map_err(io)?;
+        let result = self.0.db.close().await;
+        self.0.close_reason();
+        result.map_err(io)?;
         self.0.writer.release().await?;
         self.0.released.store(true, Ordering::Release);
         Ok(())
     }
 
     async fn pin(&self, isolation: IsolationLevel) -> BrewResult<DbTransaction> {
-        self.0.verify().await?;
         let _guard = self.0.publication.write().await;
         self.0.check()?;
         self.0.db.begin(isolation).map_err(io)
     }
 
     async fn view(&self, attempt: Option<AttemptId>) -> BrewResult<Transaction> {
-        self.0.verify().await?;
         let (txn, snapshot) = {
             let _guard = self.0.publication.write().await;
             self.0.check()?;

@@ -1,8 +1,68 @@
 # 6. Ledger observability, durability and request cost
 
-## Decision
+## Native fencing update
 
-Keep direct per-backend measurement opt-in. A cached point lookup on the dedicated MinIO mount still issued one OWNER HEAD per operation. A fresh snapshot followed by one read required two. Keep writer admission and durability unchanged. Future work on catalog latency should measure these two costs separately before changing either guarantee.
+Keep OWNER on the connection and release paths. SlateDB's writer epoch, WAL fencing and durability acknowledgement protect publication. The adapter checks the local native close notification during ordinary operations. A former writer may still answer reads until it observes the fence. Redirect traffic before serving requests from the successor. The [handoff contract](../en/design/ledger-txn.md) covers this interval.
+
+### Results
+
+- Matched serial MinIO get latency fell from 2,013 to 10.64 µs at p50. Across the three measured windows, HTTP attempts fell from 900 to zero. Snapshot-plus-get fell from 4,036 to 20.56 µs. An additional 30,000 warm gets used zero HTTP attempts. These tiny, cached workloads do not measure cold SST access.
+- Serial conditional put dropped from four attempts to one per operation. Median latency stayed near 101 ms with the same 100 ms WAL flush interval. Startup, explicit takeover, release and background maintenance still use storage. The delayed snapshot run included one HTTP attempt and no filesystem HEAD. Counters are window totals and do not identify the initiator. The controlled publication test counts accesses to the OWNER key directly.
+- SIGKILL recovery including first read took a median 27.09 ms locally and 96.79 ms on MinIO. The old reader's eventual rejection is verified outside the timed takeover window. Detection has no fixed deadline. The benchmark's 15-second timeout is a test guard.
+
+### Follow-up method
+
+The same host, release settings, affinity, datasets and [driver](../../crates/brew-ledger-slate/examples/ledger_bench.rs) protocol as the original study were used for 103 additional windows. Artifacts are under `target/querybrew/ledger/fence/`. The new binary SHA-256 is `757bd128f1767d793db0bac990538bf04829679367755de0b7c3fa387604db54`. The two prior binaries were reused. Base denotes the merge base, before denotes the instrumented PR at `c09f00cf` with admission checks, on and off denote the revised implementation with metrics enabled and disabled. The revised driver drops the obsolete verification column. It waits for native invalidation only after measuring the takeover. Compare identical modes across implementations.
+
+Matched runs rotate the order over three rounds. Get uses the original matched settings below. Scan and snapshot use 40 iterations with two warmups. Put uses five iterations with one warmup. Delay trials use 40 iterations with two warmups through the same relay. Matrix tests use 100 warmups for get, one for conflict and lifecycle checks, zero for recovery. Each cell shows median [Q1, Q3] when repeated. The final column sums all measured HTTP attempts and filesystem HEAD calls across rounds. A dash indicates an unregistered counter.
+
+| Workload | Variant | Runs × operations | Ops/s | p50 µs | Median p99 µs | HTTP / HEAD |
+|---|---|---:|---:|---:|---:|---:|
+| matched local get ×1 | base | 3 × 30000 | 262,467.16 [258,646.20, 264,543.16] | 3.33 [3.27, 3.34] | 9.90 | 0 / – |
+| matched local get ×1 | before | 3 × 30000 | 250,242.57 [243,730.50, 250,456.77] | 3.49 [3.46, 3.60] | 10.66 | 0 / 0 |
+| matched local get ×1 | on | 3 × 30000 | 246,224.02 [246,094.20, 249,979.27] | 3.54 [3.49, 3.57] | 10.65 | 0 / 0 |
+| matched local get ×1 | off | 3 × 30000 | 250,158.37 [248,789.50, 252,275.53] | 3.40 [3.37, 3.45] | 10.28 | 0 / – |
+| matched local get ×8 | base | 3 × 40000 | 189,619.17 [183,527.80, 191,540.21] | 36.41 [36.40, 36.85] | 127.57 | 0 / – |
+| matched local get ×8 | before | 3 × 40000 | 172,318.43 [171,554.05, 174,235.86] | 40.07 [40.06, 40.35] | 128.34 | 0 / 0 |
+| matched local get ×8 | on | 3 × 40000 | 176,597.65 [175,940.14, 179,689.70] | 38.61 [38.25, 39.06] | 127.39 | 0 / 0 |
+| matched local get ×8 | off | 3 × 40000 | 182,119.99 [176,049.70, 182,397.40] | 38.77 [38.41, 38.93] | 120.70 | 0 / – |
+| matched s3 get ×1 | base | 3 × 300 | 527.32 [498.26, 537.19] | 1,974.18 [1,876.99, 2,058.75] | 2,423.62 | 900 / – |
+| matched s3 get ×1 | before | 3 × 300 | 499.59 [486.80, 513.81] | 2,013.15 [2,000.56, 2,063.98] | 2,220.65 | 900 / 900 |
+| matched s3 get ×1 | on | 3 × 300 | 79,130.87 [76,701.29, 79,366.98] | 10.64 [10.60, 10.72] | 33.41 | 0 / 0 |
+| matched s3 get ×1 | off | 3 × 300 | 82,670.71 [82,430.73, 84,113.66] | 10.26 [10.16, 10.28] | 28.88 | 0 / – |
+| matched s3 get ×8 | base | 3 × 800 | 7,998.70 [7,914.60, 8,429.63] | 906.54 [873.88, 916.21] | 1,733.42 | 2400 / – |
+| matched s3 get ×8 | before | 3 × 800 | 7,933.40 [7,551.41, 8,096.79] | 912.90 [889.06, 941.98] | 3,291.83 | 2400 / 2400 |
+| matched s3 get ×8 | on | 3 × 800 | 68,435.03 [67,000.36, 70,754.36] | 108.11 [102.63, 108.75] | 233.67 | 0 / 0 |
+| matched s3 get ×8 | off | 3 × 800 | 73,580.78 [73,423.09, 73,706.26] | 107.78 [107.25, 109.45] | 195.27 | 0 / – |
+| matched s3 scan ×1 | before | 3 × 40 | 279.22 [264.52, 301.51] | 3,800.11 [3,383.20, 3,903.12] | 4,356.81 | 240 / 240 |
+| matched s3 scan ×1 | on | 3 × 40 | 7,565.11 [6,905.91, 7,678.81] | 119.41 [116.71, 126.09] | 219.46 | 0 / 0 |
+| matched s3 snapshot ×1 | before | 3 × 40 | 244.74 [242.03, 260.04] | 4,035.60 [3,866.73, 4,080.45] | 4,728.14 | 240 / 240 |
+| matched s3 snapshot ×1 | on | 3 × 40 | 33,289.22 [33,115.20, 36,203.31] | 20.56 [20.25, 20.57] | 92.25 | 0 / 0 |
+| matched s3 put ×1 | before | 3 × 5 | 9.91 [9.90, 9.93] | 101,097.15 [100,843.14, 101,216.46] | 101,593.20 | 60 / 45 |
+| matched s3 put ×1 | on | 3 × 5 | 9.89 [9.89, 9.90] | 101,067.45 [100,975.45, 101,085.11] | 102,042.27 | 15 / 0 |
+| matrix local get ×1 | on | 1 × 30000 | 243,846.82 | 3.54 | 10.97 | 0 / 0 |
+| matrix local conflict ×8 | on | 1 × 32 | 63.24 | 101,875.44 | 200,172.26 | 0 / 0 |
+| matrix local reopen ×1 | on | 1 × 3 | 35.74 | 27,440.25 | 29,812.76 | 0 / 148 |
+| matrix local recover ×1 | on | 3 × 1 | 36.92 [36.71, 36.94] | 27,085.93 [27,069.45, 27,244.29] | 27,085.93 | 0 / 77 |
+| matrix s3 get ×1 | on | 1 × 30000 | 245,108.52 | 3.49 | 10.82 | 0 / 0 |
+| matrix s3 conflict ×8 | on | 1 × 32 | 28.81 | 302,975.60 | 304,207.03 | 13 / 0 |
+| matrix s3 reopen ×1 | on | 1 × 3 | 9.57 | 105,263.82 | 107,765.11 | 184 / 38 |
+| matrix s3 takeover ×1 | on | 1 × 3 | 9.81 | 105,792.21 | 107,607.86 | 179 / 34 |
+| matrix s3 recover ×1 | on | 3 × 1 | 10.33 [10.20, 10.61] | 96,785.78 [94,316.32, 98,085.17] | 96,785.78 | 171 / 42 |
+| delay0 s3 get ×1 | before | 3 × 40 | 355.41 [350.24, 386.43] | 2,802.23 [2,588.45, 2,879.81] | 3,100.80 | 120 / 120 |
+| delay0 s3 get ×1 | on | 3 × 40 | 53,883.01 [53,825.94, 54,135.00] | 10.74 [10.58, 10.79] | 71.62 | 0 / 0 |
+| delay0 s3 snapshot ×1 | before | 3 × 40 | 184.64 [179.27, 213.62] | 5,523.36 [4,743.35, 5,615.28] | 6,340.87 | 240 / 240 |
+| delay0 s3 snapshot ×1 | on | 3 × 40 | 33,719.79 [32,693.67, 34,853.61] | 20.69 [20.53, 20.89] | 91.67 | 0 / 0 |
+| delay0.005 s3 get ×1 | before | 3 × 40 | 121.31 [120.69, 121.61] | 8,098.04 [8,086.01, 8,191.88] | 9,186.54 | 130 / 120 |
+| delay0.005 s3 get ×1 | on | 3 × 40 | 53,536.99 [52,907.88, 75,168.28] | 10.41 [8.20, 10.45] | 69.06 | 0 / 0 |
+| delay0.005 s3 snapshot ×1 | before | 3 × 40 | 60.61 [60.61, 61.28] | 16,445.90 [16,265.41, 16,497.55] | 16,885.83 | 243 / 240 |
+| delay0.005 s3 snapshot ×1 | on | 3 × 40 | 33,611.75 [33,601.10, 33,677.75] | 20.25 [20.06, 20.27] | 94.30 | 1 / 0 |
+
+## Original measurements before the fencing change
+
+The remaining sections preserve the initial PR comparison at [c09f00cf](https://github.com/Micro-Brewery/BrewDB/tree/c09f00cffcc43cf664fe2fa4885c6e13363c7ac1). They describe the earlier per-operation ownership check and its timing column. Use the driver at that revision to reproduce these historical results.
+
+The initial study used opt-in per-backend measurement. A cached point lookup on the dedicated MinIO mount still issued one OWNER HEAD per operation. A fresh snapshot followed by one read required two. This motivated the follow-up above.
 
 - With a loopback relay, adding 5 ms per response read moved the median serial point lookup from 2.18 to 8.28 ms and snapshot-plus-get from 5.44 to 16.64 ms. Background work also appeared in the window. A relay can split a response across reads, so this is a sensitivity experiment.
 - A serial conditional put (begin, read, compare, commit) took about 101 ms on both ext4 and MinIO. The default SlateDB flush interval was 100 ms. On MinIO the mean per operation included 6.13 ms verifying ownership and 94.53 ms awaiting durability. The workload sent four HTTP attempts per put including three HEAD operations. At eight clients it sent 100 attempts for 32 puts in each observed run, consistent with sharing WAL writes. These ratios include maintenance.
@@ -14,7 +74,7 @@ Keep direct per-backend measurement opt-in. A cached point lookup on the dedicat
 
 Linux x86-64, Xeon Platinum 8168, Rust 1.98.1, default release profile, Tokio eight workers pinned as a process to logical CPUs 8–15. Local temporary storage was ext4. The MinIO container used image ID `c99324820712` on the same host with a disposable bucket. Each child created a dedicated prefix. No other benchmark child ran concurrently. The machine was shared. All 283 measurement windows completed. Raw CSV, driver scripts, process counters, binaries and profiles are under the local ignored directory `target/querybrew/ledger/`.
 
-The merge base was `c5e28075`. The candidate used the production sources of `fc19efb0` and the [driver](../../crates/brew-ledger-slate/examples/ledger_bench.rs) with Git blob `6a1dbdd20e7c0aea463a956af628f0d641709cb9`. The subsequent extra checks on GC counters and registry composition are test-only. Binary SHA-256 values follow.
+The merge base was `c5e28075`. The candidate used the production sources of `fc19efb0` and the [original driver](https://github.com/Micro-Brewery/BrewDB/blob/c09f00cffcc43cf664fe2fa4885c6e13363c7ac1/crates/brew-ledger-slate/examples/ledger_bench.rs) with Git blob `6a1dbdd20e7c0aea463a956af628f0d641709cb9`. The subsequent extra checks on GC counters and registry composition are test-only. Binary SHA-256 values follow.
 
 ```text
 base       e8c8b923d3b5091f39a49dc88d545fceb700459549bfb45e9553927932678cc6

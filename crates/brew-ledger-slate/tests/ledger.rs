@@ -474,11 +474,25 @@ fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
         let snapshot = first.snapshot().await?;
         let second = SlateLedger::takeover(fs.clone(), "ledger").await?;
         assert_eq!(second.revision().await?, Some(rev));
+        // Ownership changes at takeover. Previously pinned handles can serve
+        // stale reads until native epoch refresh closes the original writer.
+        while let Ok(value) = stale.get(&managed()).await {
+            assert_eq!(value.unwrap().value, [2]);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert!(first.get(&managed()).await.is_err());
         assert!(first.revision().await.is_err());
         assert!(first.decision(AttemptId::from_u128(1)).await.is_err());
         assert!(first.begin(AttemptId::from_u128(3)).await.is_err());
         assert!(first.snapshot().await.is_err());
+        let empty = ScanOptions {
+            namespace: Namespace::System,
+            prefix: b"missing".to_vec(),
+            after: None,
+            limit: 1,
+        };
+        assert!(snapshot.scan(&empty).await.is_err());
+        assert!(stale.scan(&empty).await.is_err());
         assert!(snapshot.get(&managed()).await.is_err());
         assert!(stale.get(&managed()).await.is_err());
         assert!(stale.commit().await.is_err());
@@ -490,7 +504,7 @@ fn object_writer_requires_explicit_takeover_and_fences_stale_views() -> Result {
                 .find(|s| s.descriptor.name == "ledger.fenced")
                 .unwrap()
                 .value,
-            brew_common::metrics::MetricValue::Counter(8)
+            brew_common::metrics::MetricValue::Counter(1)
         );
         let _ = first.close().await;
         assert!(SlateLedger::open(fs.clone(), "ledger").await.is_err());
@@ -670,7 +684,6 @@ fn ledger_metrics_cover_each_completed_operation_once() -> Result {
             }
             if backend == "slate" {
                 assert_eq!(count("ledger.durable_wait", ""), 2);
-                assert!(count("ledger.writer_verify", "") > 0);
             }
         }
         slate.close().await?;
