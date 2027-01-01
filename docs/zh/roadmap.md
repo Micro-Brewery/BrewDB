@@ -181,7 +181,7 @@ flowchart LR
 | 3 | `brew-runtime` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `WorkerPool`/`RunnableTask`/`WorkerLease`/`TaskPriority`、`MemoryManager`/`MemoryTracker`/`Allocator`/`Allocation`/`Arena`/`MemoryManagerConfig`/`MemoryScope`/`MemoryPool`/`MemoryReservation`/`SpillHandle`、`BufferManager`/`BlockId`/`CachedBlockPin`、`OpenPurpose`/`CachePolicy`/`IoManager`/`IoBackend` |
 | 22 | `brew-filesystem` | Layer 0 · `lib` | M0.4 | `M0.4` | `FileSystem`, `FileId`、`FileHandle`, `FileSystemConfig`, `FileOpenOptions`, C1–C9 |
 | 4 | `brew-pipeline` | Layer 0 · `lib` | M0 冻结 | `M0.3` | `Source`/`Operator`/`Sink`、`SourceResult`/`OperatorResult`/`SinkResult`/`FinalizeResult`、`Pipeline`/`MetaPipeline`/`PipelineBuilder`/`PipelineSchedule`/`Event`、`TaskState`/`WaitCause`/`CancelToken` |
-| 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 系统元数据、托管表版本与事务恢复，后端待定 |
+| 5 | `brew-ledger` | Layer 1 · `lib` | 契约先行 | `M1.1`–`M1.4` | 系统元数据、托管表版本与事务恢复，嵌入式后端采用 SlateDB |
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`、`TransactionCoordinator`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
@@ -277,6 +277,7 @@ flowchart LR
 
 #### `M1.2` · 嵌入式后端选型与系统元数据持久化
 
+- 前置依赖为 `M1.1`。
 - **M1.2a** 将 Ledger 操作异步化，支持 `Arc<dyn Ledger>`。执行 `cargo test -p brew-ledger` 验证 `Send`、未轮询取消及发布后丢应答。
 - **M1.2b** 统一使用按 Revision 校验的条件 `Put`，分页从第一页起固定当前快照，验证读己写、条件冲突、写偏斜、幻读、回滚和重试。
 - **M1.2c-1** 将 MSRV 升至 Rust 1.91，统一 `object_store` 0.14.2。仅在 `brew-ledger-slate` 集成测试中引入 SlateDB 0.19.0，关闭默认特性。验证本地事务、持久确认和重开读取。
@@ -285,7 +286,7 @@ flowchart LR
 - **M1.2c-3b** 启用带元数据安全边界的原生 GC。验证压实、暂停写者恢复、回收中断及事务决议保留。
 - **M1.2c-3c** 接入指标并测量本地和对象存储的延迟、吞吐、恢复与请求放大。见[性能报告](../perf/6-ledger.md)。
   - **TODO · WAL 刷盘与发布锁优化**。保留当前持久确认和发布锁。后续在本地与 S3 对比默认刷盘间隔、短间隔和主动刷盘，记录提交 p99、吞吐和请求放大。缩短持锁时间前，验证 `durable_seq` 推进时已有快照和事务的读视图保持稳定，未持久化写入不可见，丢应答和接管后的决议可恢复。
-- **前置依赖**：`M1.1`。在选定的真实后端实现 Catalog 注册、数据库挂载和版本化读写，定义初始化、打开与格式校验。账号和系统设置在各自功能接入时复用相同机制。
+- **M1.2d** 在 `brew-ledger` 实现 `DatabaseEntry` 注册、按名称和 ID 查找、条件更新与删除。显式初始化并校验格式，用 `MemoryLedger` 和本地 `SlateLedger` 验证。运行 `cargo test -p brew-ledger --test database` 和 `cargo test -p brew-ledger-slate --test database`。账号和系统设置留到各自功能接入。
 - **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
 - **验收**：重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除再创建获得新 ID。损坏或版本不支持时拒绝打开，禁止静默初始化空库。
 
@@ -427,7 +428,7 @@ flowchart LR
 - **前置依赖**：`M3.3`。
 - **核心交付内容**（依据 [architecture.md](arch/architecture.md) 第 1–3 节与 [query-engine.md](design/query-engine.md) 第 4–6 节）：
   - 在 `brew-exec` 实现基础物理算子（`Filter`、`Projection`、`Limit`、`Values`、`UnionAll`、基础内存版 `HashJoin`/`HashAgg`/`Sort` 与单表 `INSERT`/`UPDATE`/`DELETE` 写算子）；
-  - 在 `brew-engine` 装配单机最小 `Engine`、`DatabaseManager`（按需开库/复用 + 保留 `system` 库占位）与 `Session`（自动提交 + 显式 `BEGIN`/`COMMIT`/`ROLLBACK`）；
+  - 在 `brew-engine` 装配单机最小 `Engine`、`DatabaseManager`（从 `DatabaseEntry` 按需构造并复用 `AttachedDatabase`，管理保留库 `system`）与 `Session`（自动提交 + 显式 `BEGIN`/`COMMIT`/`ROLLBACK`）；
   - Engine 从 Ledger 恢复挂载并注入 `BrewCatalog`。以下两条路径只切换数据文件后端，均使用同一托管元数据协议。
   - 打通 `SQL -> Parser -> Binder -> PhysicalPlan -> Pipeline -> Cellar -> Chunk` 完整链路，同时覆盖 `file://` 本地目录与 S3 兼容对象存储。
 - **强制自动化验收门禁**：

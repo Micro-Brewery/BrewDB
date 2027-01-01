@@ -23,7 +23,7 @@ Clients (SQL with optional external batch stream for writes)
 Engine (one per service process)
   Sessions (one per connection)
     |
-    +--> DatabaseManager <---------> Catalog registrations (BrewDB Ledger)
+    +--> DatabaseManager <---------> DatabaseEntry (BrewDB Ledger)
     |         |                        ^
     |         +-- manage ----------> system (read-only for users)
     |         +-- open or reuse ---> AttachedDatabase (native)
@@ -40,13 +40,13 @@ Engine (one per service process)
     Worker Pool, Memory Manager, Buffer Manager, I/O Manager, Profiler
 ```
 
-DatabaseManager 从 BrewDB Ledger 恢复挂载信息，按需打开数据库。每个 Catalog 选择独立或托管实现。单个事务允许跨库读，持久写限定在一个挂载库内。
+DatabaseManager 从 BrewDB Ledger 恢复 `DatabaseEntry`，按需打开数据库。Cellar 根据库的属性选择托管或独立 Catalog。单个事务允许跨库读，持久写限定在一个挂载库内。
 
 **三级名称 `database.schema.table`**。以 `sales.public.orders` 为例，DatabaseManager 打开或复用 `sales`，事务协调器与 Cellar 固定对应表已确认的 `(table, commit)` 视图，SQL Catalog 在该视图中解析 `public.orders`。执行算子直接向表存储读写批次。
 
 | 组件 | 职责 |
 | --- | --- |
-| BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。管理 Catalog 注册、数据库挂载、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。底层持久化方案待定。 |
+| BrewDB Ledger (`brew-ledger`) | BrewDB 级持久化元数据中心。管理 数据库注册信息（`DatabaseEntry`）、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。嵌入式后端为 SlateDB。 |
 | DatabaseManager | 管理保留的 `system` 库及各挂载库，负责挂载、卸载、按需开库和句柄复用，解析库名并保证在用引用有效。 |
 | Transaction Coordinator | 定义通用库级事务协议（`DatabaseTransaction`、`DatabaseTransactionManager`、`CommitParticipant`）与会话 `TransactionContext`，按需登记参与库，强制跨库多读与单持久写库约束，协调提交和回滚。 |
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
