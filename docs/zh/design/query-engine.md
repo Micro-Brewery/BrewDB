@@ -284,6 +284,7 @@ Physical Planner 将优化后的逻辑计划转为不可变物理计划 `Physica
    - Cellar 托管块经 `BufferManager` 获取 `CachedBlockPin` 并由 `brew-vortex` / `brew-cellar` 零拷贝桥接进 `brew-vector::Buffer::Pinned`（`BufferPin`，受每查询去重 `max_query_pin_bytes` 约束），并在进入物化算子前强制 `detach_pin()`。
 4. **4 KiB 全表主键 LSM-SST 点查与可选 `3-gram` 文本跳过**：
    - `PhysicalPkLookupScan` 将绑定后的主键批量送入 Cellar `TableStorage::batch_lookup`（依次探查事务私有缓冲 → Mem-tier → L0/L1+ 4 KiB 对齐 `primary_key_lsm_v1` SST，99%+ 缺失键被 10 bits/key Split-Block Bloom/Ribbon Filter 拦截，零 Data Block I/O）与 `batch_fetch`（按 `(FileSeq 升序, RowIdx 升序)` 归组顺序取列并还原输入顺序与重复键），物理坐标严格封装在 Cellar 内；
+   - 原生主键点查由固定快照的 PK Put/Delete 决定可见性，按已预留的 FileSeq 推导路径，读取 Footer 并按稳定列 ID 投影。所有删除与位置迁移同步更新 PK。扫描仍应用清单与行级 DV。
    - 对含 `LIKE '%substr%'` 或子串/正则的文本列过滤，若目标表在 `TableState` 挂载了可选 64-bit `3-gram` 辅助跳过段（`index/sec/<index_id>/<file_id>.idx`），扫描层先查询 `3-gram` 位图跳过不可能命中的文件/Row Group；若某新写文件尚未建段或表未启用该可选特性，透明回退至普通扫描。
 
 ### 4.4 字典身份与码空间安全契约（严格防误合并）
@@ -458,7 +459,7 @@ impl DictIdentity {
 | 写入形态 | 判定条件 | Cellar 落盘与发布机制 |
 | --- | --- | --- |
 | **小写入 / 热键微批** | 单笔写入行数/字节数低于阈值（默认 `< mem_tier_direct_vortex_bytes = 4 MiB`），或高并发点写/Upsert | 写入写节点原生 **Mem-tier** 内存写缓冲（按表分配单调 `seq`，本地立即可见），到达 SQL `COMMIT` 等确认点时经 `Writer::prepare_group` 组提交：极小载荷直接**内联进 Head Log 记录**（受 `R = 32 KiB` / `16 KiB` 溢出边界约束，仅 1 次 Head CAS 零独立数据文件 PUT），随后由后台 Checkpoint 按不变量 I16 单记录刷成 L0 `.vortex` 并清除 Shadow；小删除集 `<= 4 KiB` 经 `AddInlineDeleteFiles` 内联 |
-| **大批量写入** | `INSERT ... SELECT`、`COPY FROM` 或单批 `>= 4 MiB` 批量写入 | 绕过 Mem-tier 堆积，由写算子并行按当前 `PartitionSpec` 与 `SortOrderSpec` 直接流式编码写出不可变终态键文件 `data/<table_id>/<write_id>_<n>.vortex`（同步产出 Footer 统计与 HLL Sketch）、合并 `delete_<uuidv7>.arrow` 以及 4 KiB 对齐主键 L0 SST `index/pk/<file_id>.sst`；所有对象并发上传完毕后经单次 Head CAS 原子发布（仅在 CAS 成功后确认 `COMMIT`，严禁提前确认，不变量 I2） |
+| **大批量写入** | `INSERT ... SELECT`、`COPY FROM` 或单批 `>= 4 MiB` 批量写入 | 绕过 Mem-tier 堆积，由写算子并行按当前 `PartitionSpec` 与 `SortOrderSpec` 直接流式编码写出不可变终态键文件 `data/<shard>/<file_seq>.vortex`（同步产出 Footer 统计与 HLL Sketch）、合并 `delete_<uuidv7>.arrow` 以及 4 KiB 对齐主键 L0 SST `index/pk/<file_id>.sst`；所有对象并发上传完毕后经单次 Head CAS 原子发布（仅在 CAS 成功后确认 `COMMIT`，严禁提前确认，不变量 I2） |
 
 ### 6.4 单表事务、跨表 2PC 事务与会话状态机
 

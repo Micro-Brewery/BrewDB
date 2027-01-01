@@ -38,7 +38,7 @@ This roadmap aligns strictly with Section 6 (Phase 1 Non-Goals and Future Evolut
 | **M3** | **Vector Engine Kernels & Minimal SQL Closure (Walking Skeleton):** Complete `brew-vector` operator primitives, `brew-expr`, `brew-functions`, SQL frontend, and basic execution | `M3.1`–`M3.4` (4) | In-process `brew-engine` running end-to-end DDL, DML, scans, PK lookups, and basic analytical SQL across both `file://` and S3-compatible object storage | 11 `Form`s × `Selection` × `Validity` 100% equivalent to forced `Flat`; zero separate `FunctionRegistry`; Cellar Scan `S`/`G`/`T` & `QueryExpired` fault injection pass; dual-store end-to-end SQL suite green |
 | **M4** | **Full Optimizer, Spillable Heavy Operators & External Formats:** Add decorrelation, DPccp, full spillable operators, I12 DML & `brew-formats` | `M4.1`–`M4.5` (5) | Full analytical SQL capability (TPC-H / ClickBench / correlated subqueries / windows), bounded-memory spill, I12 serializable DML, and 5 external formats | 100% DuckDB differential equivalence on core analytical suites; DPccp 20-run byte-identical determinism; 5%–15% `QueryBudget` forced-Spill zero-OOM equivalence; zero heterogeneous dictionary mismerge; zero heavy-format leak in `brew-cellar` |
 | **M5** | **Server Layer, Dual Protocols & Observability Delivery:** Ship standalone `brewdb`, BrewTap V1, `brewtap` CLI, PG Wire v3, security & full acceptance | `M5.1`–`M5.4` (4) + opt `M5.5` | Deployable standalone single-node service with dual protocols, TLS/SCRAM/Token, two-tier authz, 18 `system.*` views, Ops HTTP & full benchmark verification | BrewTap single-in-flight / TCP backpressure / `< 100 ms` cancel release pass; `psql`/`tokio-postgres`/`psycopg`/JDBC green; fail-closed boot & graceful shutdown 0 leaks; begin L0/L1 DuckDB ≥10× & zero-regression vs. `main` benchmark gates |
-| **ON** | **Standalone Cellar catalog** | `ON.1`–`ON.5` (5) | Head Log, leases, checkpoint packs, 2PC and GC | M2.3 trace parity, two-RTT cold open, uncertain outcome resolution and I1–I16 positive and negative tests |
+| **ON** | **Standalone Cellar catalog** | `ON.1`–`ON.5` (5) | Head Log, leases, checkpoint, 2PC and GC | M2.3 trace parity, two-RTT cold open, uncertain outcome resolution and I1–I16 positive and negative tests |
 
 ## 3. Parallel Development Topology (DAG & Convergence Points)
 
@@ -185,7 +185,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | Persistent Ledger and private filesystem adapter. |
 | 6 | `brew-txn` | Layer 1 · `lib` | Contract-First PR | `M1.4` | `TransactionManager`, `Transaction`, `MetaTransaction`, `TransactionContext` (`Idle`/`InTransaction`/`Failed`), and `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | Contract-First PR | `M2.4` | `.vortex` Footer/Postscript layout, `vortex_core_v1`/`vortex_brew_ext_v1` codec ID registry, `VortexFileFormat` (implementing `FileFormat`), `VortexReader`/`VortexWriter`, `Chooser`/`tally` & HLL/KMV stats API |
-| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
+| 8 | `brew-cellar` | Layer 2 · `lib` | Contract-First PR | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, checkpoint, 2PC. |
 | 9 | `brew-catalog` | Layer 2 · `lib` | Contract-First PR | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, database-local DDL coordination, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, built-in function catalog |
 | 10 | `brew-expr` | Layer 3 · `lib` | Contract-First PR | `M3.1` | Shared `ExprArena`/`ExprId`, staged `ColumnRef::{Bound,Input}`, `ExprNode`, `validate_logical`/`validate_physical`, `ExpressionExecutor`/`ExpressionState`, and `KernelKind`/`FormTag` `Fallback` telemetry |
 | 11 | `brew-functions` | Layer 3 · `lib` | Contract-First PR | `M3.2` | `FunctionDescriptor` (`Volatility`/`NullBehavior`/`ErrorBehavior`), `ScalarFunction`, `AggregateFunction` (In-Place compact byte-state layout), `WindowFunction`, `TableFunction`/`TableBatchResult` & `register_builtins` |
@@ -308,15 +308,18 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 
 - Requires `M1.4`. Implement the following steps in `brew-cellar`.
 - **M2.1a · Table and file metadata**. Implement [TableMetadata and DataFile](design/cellar.md#cellar-metadata). Validate format and feature requirements, stable column identity, primary keys, TTL, historical partition and sort references, and file generations. Run `cargo test -p brew-cellar`.
-- **M2.1b-1 · Version sharing**. Implement a [private persistent B+ tree](design/cellar.md#persistent-btree) in `brew-cellar`. Cover node-level copy-on-write, ordered ranges and version diffs that skip shared subtrees. Compare against `BTreeMap` for correctness and [benchmark](../perf/7-persistent-btree.md) against `imbl::OrdMap` in an isolated program. Run `cargo test -p brew-cellar --lib btree`.
-- **M2.1b-2 · State and replay**. Integrate the tree into `DataFiles` and implement `TableState`, Actions, Records, deterministic `apply(state, record)` and logical checkpoints. Keep new writer checks off historical replay (I8). Separate `CommitNumber` from `SequenceNumber`. Maintenance allocates no new data sequences (I9).
+- **M2.1b-1 · File manifests and ranges**. Implement [ManifestRoot](design/cellar.md#manifest-root) with inline files, shared immutable leaves clustered by partition and entry invalidation bitmaps on the root. Test scattered removals, reclustering, retained snapshots and partition filtering. Derive paths from nonzero table-local `FileSeq` values and allocate concurrently from confirmed ranges. Simulate conflicts, lost acknowledgements, abandoned ranges on restart and exhaustion. Run `cargo test -p brew-cellar`.
+- **M2.1b-2 · State and replay**. Integrate `ManifestRoot` into table state and implement `TableState`, Actions, Records, deterministic `apply(state, record)` and logical checkpoints. Keep new writer checks off historical replay (I8). Separate `CommitNumber` from `SequenceNumber`. Maintenance allocates no new data sequences (I9).
+  - Replay file changes from Actions. Checkpoint the complete root with immutable leaf references. Verify that manifest maintenance preserves live files, FileSeq values and PK SSTs.
 - **M2.1c · Catalog and snapshots**. Define [CellarCatalog](design/ledger-txn.md) namespace and table operations, versioned `Snapshot` loads, conditional publication and decision lookup. Keep backend paths and ETags private.
+  - Define conditional per-table range reservation in the Catalog. Keep the high-water mark independent of snapshots and monotonic across replay, rollback and takeover.
 - **Acceptance:** Full replay and checkpoint plus suffix replay produce identical state. Reject unknown required features. Cellar builds independently of BrewDB Ledger and SQL Catalog.
 
 #### `M2.2` · Logical catalog models and BrewCatalog persistence
 
 - **M2.2a · Logical model review**. Requires `M2.1`. In `brew-catalog`, define identity, naming conflicts, lifecycle and transaction visibility for databases, schemas, tables and views. Separate durable registration from live attachments. Review these semantics before M2.2b.
 - **M2.2b · Persistence mapping**. Requires reviewed M2.2a semantics. Design records, indexes, encoding, compatibility and conditional updates. Persist registrations and managed namespaces, table definitions, schemas, Actions, snapshots, checkpoints, inline records and transaction decisions in Ledger. The filesystem holds immutable data files. Inject the adapter directly in tests and wire the Engine in M3.4.
+  - Advance the high-water mark in a Ledger transaction. Store managed roots and leaves in Ledger. Test concurrent reservations, lost replies, retained references and crash recovery.
 - **Registration acceptance**. Names, IDs and revisions survive restart. Concurrent creates of one name have one winner. Recreating a dropped object assigns a fresh ID and stale updates fail. Reject corrupt or unsupported registration formats.
 - **Acceptance:** Without a standalone catalog, create namespaces and tables, evolve schemas, rename, load versions and drop and recreate tables. Reopen with empty caches and verify recovery without creating a parallel Head Log.
 
@@ -331,6 +334,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
 - **Prerequisites:** `M0.2`, `M0.3` (directly consumes the real 11 `Form` types of `brew-vector` frozen in `M0.2` and `brew-runtime` from `M0.3`; runs in parallel with M1).
 - **Core Deliverables** (see [cellar.md](design/cellar.md) Section 2):
   - Implement 4 KiB-friendly `.vortex` physical layout (Row Group `122,880` rows = `15 × 8192`, Part `8,192` rows, `"VTXF"` magic & CRC32C postscript);
+  - Support stable field IDs, physical types and generic Footer metadata. Test tail reads and corruption handling. Cellar interprets `cellar.file_seq` and `cellar.schema_id`.
   - Implement all 13 `main`-parity encodings: 7 integer (`Constant`, FastLanes 1024 `BitPacked`, `Delta`, `Rle`, `Dict`, `Sparse`, `Strided`; `MAX_DEPTH = 3`) + 6 string (`Constant`, `Plain`, `Fsst`, `Dict`, `Front`, `Lz`; `MAX_DEPTH = 2`) + cross-column `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`;
   - Enforce clean separation between official standard encodings (`vortex_core_v1`), `brew.*` extensions (`vortex_brew_ext_v1`), and `vortex_interop_strict_standard = true`;
   - Implement `8,192`-row contiguous-window sampled `Chooser` (`CODED_SLACK = 64`), `tally` telemetry gate, synchronous footer stats + 12-bit HLL / KMV (`k = 4096`) sketches, predicate/Runtime Filter pruning, and 2-layer late column fetch.
@@ -346,6 +350,7 @@ To prevent both "widespread rework from temporary placeholder types when foundat
   - Implement in-house 4 KiB-aligned immutable SSTable format (`data/<table_id>/index/pk/<file_id>.sst`): order-preserving composite key encoding, 16-key restart prefix compression, 10 bits/key Split-Block Bloom/Ribbon Filter, two-level sparse index, `"CPKS"` footer, and `PkLocatorValue(op, FileSeq, RowIdx, seq)`;
   - Host L0/L1+ `SortedRun` metadata in Cellar Actions (`AddPkSst`/`ReplacePkSstRuns`/`RemovePkSst`) and managed checkpoints, declaring `primary_key_lsm_v1` in `features`;
   - Implement independent background Index Compaction (`pk_l0_compaction_trigger = 4`, zero `.vortex` rewrites, safe tombstone reclamation) and `batch_lookup` / `batch_fetch` (preserving input order/duplicates/misses, sorted `(FileSeq, RowIdx)` sequential reads, single-record cross-partition PK moves).
+  - Resolve point visibility through PK Put/Delete at the pinned snapshot. Derive paths from FileSeq and project by column ID using the Footer and schema history. Maintain PK entries atomically for predicate deletes, TTL, file replacement and concurrent relocation. Compare retained and current snapshots with DV-aware scans. Assert zero manifest leaf and DV reads on native lookups and reject file identity mismatches.
 - **Mandatory Automated Acceptance Gate** ([cellar.md](design/cellar.md) Section 8.2 Item 6 core):
   - 1M cross-partition keyed writes + multi-round Index Compaction: 10,000 missing-key lookups incur near-zero Data Block I/O (< 1% Bloom FP);
   - Cross-day duplicate insert returns `ConstraintViolation`; cross-day PK move commits atomically in 1 record with exact 1 visible row per view; Index Compaction writes `0` `.vortex` bytes and retires old SSTs via 3-part GC after `T`.
@@ -598,16 +603,16 @@ Start after M2.3. The five slices below preserve the previous standalone protoco
   - Proxy injects disconnect/5xx/`412` on both landed and non-landed CASes verifying zero misclassifications, zero double-apply (I5), and `READ_BACK_WAIT` blocking;
   - Slow load >30 s, immediate same-identity restart takeover, misconfigured live-duplicate anti-flap, and consumer-slot grouping mismatch protection all pass.
 
-#### `ON.3` · Table State Machine, Content-Defined Incremental Checkpoint Packs & Read Path
+#### `ON.3` · Table state, manifest checkpoints and reads
 
 - **Crate** · `brew-cellar`
 - **Prerequisites:** `ON.2`.
 - **Core Deliverables** (see [ledger-txn.md](design/ledger-txn.md) Section 6 & [cellar.md](design/cellar.md) Section 3):
   - Reuse Actions, `TableState`, deterministic replay and dual numbering from M2.1. Verify I8 and I9 against the object-native log.
-  - Implement single-object incremental Checkpoint Packs (`checkpoints/<commit>`): 16 KiB BLAKE3 content-defined chunking, persistent-tree diff, cadence every `8` sealed batches (backpressure at `32`), `MAX_PACKS = 16`, `< 50%` sparse rewrite, `floor`-only page reuse, and header/trailer magic + per-page BLAKE3 verification;
+  - Confirm ranges by fenced Head CAS. Checkpoint every `8` sealed batches with backpressure at `32`. Write new leaves at `manifests/<uuidv7>`, then the root in `checkpoints/<commit>`, then advance the floor by CAS. Two cold-open rounds recover the root and log suffix. Load leaves on demand.
   - Implement 2-RTT cold open, conditional GET warm polling (`If-None-Match` 304 zero-body, `S/2` refresh), send-time `S` (default `1 s` / linearizable `0`)/`G = 10 s`/`T = 1 h` timers, explicit missing-object errors (I4), and fail-closed unknown `format`/`features`/Action refusal (I11).
 - **Mandatory Automated Acceptance Gate** ([ledger-txn.md](design/ledger-txn.md) Section 10.2 Item 5 & [cellar.md](design/cellar.md) Section 8.2 Item 3):
-  - Chained hundreds of incremental updates verify `<= 16` Packs, `< 50%` rewrite, and 100% fail-closed refusal on 1-bit corruption or non-pack objects;
+  - Exercise hundreds of updates covering leaf reuse, snapshot retention, orphan collection, range takeover and retries. Reject single-bit root or leaf corruption and missing references.
   - Send-time `S`/`G`/`T` bounds, missing-object errors, and unknown `format`/`features`/Action refusal pass 100%.
 
 #### `ON.4` · `catalog/` Name Registry, Cross-Table 2PC & `brew-txn` Coordinator

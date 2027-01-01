@@ -52,7 +52,7 @@ DatabaseManager 从 BrewDB Ledger 恢复数据库注册信息，按需打开数�
 | Query Engine | 生成并执行查询和写入的物理计划，通过算子直接读写存储。 |
 | Runtime | 调度各会话、挂载库和后台维护任务（含 Head Log 封批/Checkpoint、Mem-tier Seal/Checkpoint、Data/Index Compaction、TTL 与三段式 GC），管理共享 Worker Pool、内存与 I/O 预算及执行剖析事件。 |
 | `brew-filesystem` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 |
-| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
+| Cellar | 独立模式管理 `catalog/` Name Registry、每表独立 Head Log 与跨表 2PC：定义 Protobuf Action 与确定性 `apply(state, record)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同与小写入内联）、键/位置 Deletion Vector（含 `<= 4 KiB` 内联）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`）、显式时间列 TTL、水平/垂直及原地 `ReplaceFiles` Compaction 与三段式无读侧写入 GC。 |
 | Catalog（SQL 目录） | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 |
 
 **挂载库是一级扩展单元。** 每个库拥有或委托自己的目录、事务协议和存储。共享 Runtime 不改变各库的提交边界。首版允许跨库读，每笔事务的持久写入限于一个挂载库。
@@ -77,12 +77,12 @@ Binder 在事务读视图内按下表解析已有表和视图。查询和 DML �
 
 ### 对象存储原生 Metastore、持久化与恢复边界
 
-在独立模式下，Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[Ledger、Cellar Catalog 与事务详细设计](../design/ledger-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、Checkpoint Pack 与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
+在独立模式下，Cellar Metastore 仅依赖目标存储（S3/GCS/Azure、本地目录 `file://` 或 `mem://`）提供的两个条件写原语——`Create-if-absent`（`put_immutable`）与 `CAS`（`If-Match` on ETag），在打开时执行 `probe_conditional_writes` 验证 Store Contract（C1–C9），**无需外部元数据数据库或分布式协调服务**；完整协议与不变量（I1–I16）见[Ledger、Cellar Catalog 与事务详细设计](../design/ledger-txn.md)。数据文件、Deletion Vector、主键 LSM-SST 与元数据统一存于目标 `location`，对象存储模式下本地磁盘仅作可丢弃缓存，严禁跨本地盘与远端对象存储提交。所有 Head Log、检查点与后台同步的内存与 I/O 开销均计入 Runtime 统一预算与观测体系。
 
 | 存储与数据域 | 内容 | 持久化、损坏与恢复语义 |
 | --- | --- | --- |
 | 权威存储面（`cellar/v1/`） | `catalog/` Name Registry Head Log（库/表注册、SQL 定义与依赖）、每表独立 Head Log（`head`/`wal/`/`records/`/`checkpoints/`）、`leases/*.json` 与 `transactions/<id>/{intent,decision}` | **Fail-Closed**：`catalog/` 损坏拒绝启动；单表引用对象缺失或校验失败（BLAKE3/CRC32C/未知 `format`/`features`/Action）精确拒绝该表，隔离其他健康表。对象存储下容忍节点及本地盘故障；本地目录（`file://`）经 staged file + `sync_all` + `link`/rename + 目录 sync + 时间戳 floor 承诺**进程崩溃/强杀安全，不承诺 OS 崩溃或掉电安全** |
-| 本地加速缓存 | 内存 `TableState`、共享 `BufferManager` 块缓存（`.vortex` / 主键 LSM-SST / DV 块）与表定义派生缓存 | 仅用于加速，可随时清空并在打开或轮询时从已提交 Head Log 与增量 Checkpoint Pack 无损重建 |
+| 本地加速缓存 | 内存 `TableState`、共享 `BufferManager` 块缓存（`.vortex` / 主键 LSM-SST / DV 块）与表定义派生缓存 | 仅用于加速，可随时清空并在打开或轮询时从已提交 Head Log 与检查点 无损重建 |
 
 每张表由写单元租约（`leases/writer.json` 或多表消费槽租约）协调写入权，安全性唯一依赖写入 `head.lease` 的单调 `generation`（绝不依赖主机时钟）。读者全程零写入，按三段式 GC 规则（日志 10 min、退役数据/DV/SST/Blob `T = 1 h + T/12`、孤儿 `RetireFiles`）回收空间。
 
@@ -218,7 +218,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 2. **Head CAS（单表）或 2PC（跨表）**：
    - 单表执行 `PUT head (If-Match: V)`（支持 `Writer::prepare_group` 组提交）；**CAS 成功即为接受**。
    - 跨表依次写 `intent` → 各表 `Prepare` → `create-if-absent` `decision`（60 s 协调者截止时限）→ 各表 `Resolve`（将决策写入表日志，读者永不读 `decision`）→ 先删 `intent` 后删 `decision`。
-3. **确认成功（I2）**：**仅在覆盖该变更的 Head CAS（或跨表 `intent` 尚存时确认的 `Commit` 决策）成功后**才向客户端确认 `COMMIT` 或确认流式源位点。后台异步封批并每 8 批写增量 Checkpoint Pack。
+3. **确认成功（I2）**：**仅在覆盖该变更的 Head CAS（或跨表 `intent` 尚存时确认的 `Commit` 决策）成功后**才向客户端确认 `COMMIT` 或确认流式源位点。后台异步封批并每 8 批写检查点。
 
 任何失败 CAS（含 `412`）均具歧义，必须经 `attempt_id` + `PreparedAttempt` 从 Head 裁决（`accepted`/`rejected`/`unresolved`），未确认 `rejected` 前严禁发送新 attempt；未知结果在后台以新租约代际接管收敛，并在写节点阻塞该表目录读最多 `READ_BACK_WAIT = 1 min`（详见 [ledger-txn.md](../design/ledger-txn.md) 第 4.5 节）。
 
@@ -253,7 +253,7 @@ Vortex、Parquet、CSV、JSON/NDJSON 与 Arrow IPC 在统一 `FileFormat` / `Fil
 - **提交决定前失败或取消生效。** 例如第三笔订单违反主键约束，协调器中止本次写入事务，清理未发布的变更。新查询仍应得到 2 笔、130 元。
 - **存储协议报错，无法判定是否已提交。** 返回“结果未知”（`CommitOutcomeUnknown`），严禁盲目发起新 attempt；受影响表暂停新写入并在后台通过新租约代际接管收敛结果，写节点目录读最多阻塞 `READ_BACK_WAIT = 1 min`。未受影响的表与库继续服务。
 - **已提交，应答丢失。** 即使客户端超时或发出取消，已落地 Head CAS 的提交仍然有效。客户端须先核实业务状态，不能盲目重跑。
-- **进程崩溃恢复。** 严格从 `catalog/` 与各表 Head Log（Checkpoint Pack + Batches + Window）及未决 `transactions/<id>/{intent,decision}` 确定性重放恢复，按需重建本地缓存。绝不以目录列表或修改时间判定提交。无法验证（缺失/损坏/未知 `format` 或 `features`）时 Fail-Closed 隔离受影响表。以上例最后一次确认后立即崩溃，恢复应得到 80、50、20 元三笔订单，共 150 元。
+- **进程崩溃恢复。** 严格从 `catalog/` 与各表 Head Log（检查点 + Batches + Window）及未决 `transactions/<id>/{intent,decision}` 确定性重放恢复，按需重建本地缓存。绝不以目录列表或修改时间判定提交。无法验证（缺失/损坏/未知 `format` 或 `features`）时 Fail-Closed 隔离受影响表。以上例最后一次确认后立即崩溃，恢复应得到 80、50、20 元三笔订单，共 150 元。
 
 ## 4. 类型与批次
 
@@ -301,7 +301,7 @@ Runtime 记录执行耗时、等待分类、内存占用与取消原因。即使
 
 ### 内存预算与块缓存
 
-**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、Cellar Metastore 内存状态与 Checkpoint Pack 编码缓冲、Cellar Mem-tier 写缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Mem-tier Seal/Checkpoint、Head CAS 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
+**Runtime 中的一个 Memory Manager 统一管理整个 Engine 的内存预算。** 所有挂载库的块缓存、Cellar Metastore 内存状态与 检查点编码缓冲、Cellar Mem-tier 写缓冲、查询执行和后台工作动态共享额度。Memory Manager 为提交、Mem-tier Seal/Checkpoint、Head CAS 同步和必要的回收操作保留工作空间。查询和算子的分层预算都受 Engine 总额度约束。该额度只覆盖受控内存，进程常驻内存（RSS）另行统计。
 
 Memory Manager 统一预留和记账。组件在获批额度内自行分配，扩容前须先获批所缺的额度。预留会减少可用额度，分配时将相应的预留转为实际占用。未用的预留及时归还。多个引用共享同一缓冲区时，底层分配只计一次，实际释放后才归还相应额度。
 
@@ -383,7 +383,7 @@ Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维�
 | 操作 | 职责 |
 | --- | --- |
 | Mem-tier Seal / Checkpoint | Mem-tier 将热写行以未发布内联 Shadow 持久化（Seal），或写出 `.vortex` 并在**同一条原子记录**中注册快照并清除 Shadow（Checkpoint，不变量 I16）。 |
-| Head Log 封批与增量 Checkpoint Pack | 后台按 Copy Rule 将 final 批封入 `wal/<first_commit>`，每 8 批生成内容切分增量 Checkpoint Pack（`checkpoints/<commit>`，`MAX_PACKS = 16`、利用率 `< 50%` 重写）并在下次 CAS 推进 `floor`。 |
+| Head Log 封批与清单检查点 | 按 Copy Rule 将 final 批封入 `wal/<first_commit>`。每 8 批复用未变叶，写入新叶与根检查点，CAS 推进 floor。 |
 | Data Compaction（水平/垂直与原地 `ReplaceFiles`） | 水平小文件合并走原地 `ReplaceFiles`；垂直/全量重写用于 64 个键 DV 回收、全局 Sort Order 聚类与死行消化；**同时承接手动 `REWRITE`**（按演进后的 Schema/分区/排序重写旧文件）。经 `brew-pipeline` 执行，无须经过 SQL 规划。 |
 | Index Compaction（索引整理） | 独立分层合并 4 KiB 对齐主键 LSM-SST（L0 → L1+）并在安全覆盖水位下清理 `Delete` 墓碑，经 `ReplacePkSstRuns` 原子替换 Head Log 引用，**不重写 `.vortex` 数据文件**。 |
 | TTL（过期清理） | 依据表显式时间列（`TtlSpec`）与保留时长定期判定到期行，经分区/文件/行级 DV 三级加速分批原子清理；独立于 Compaction 调度。 |
@@ -395,7 +395,7 @@ Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维�
 
 ### Head Log 状态机与表快照
 
-每张表拥有独立目录 `cellar/v1/tables/<slug>-<uuidv7>/` 与独立 Head Log，无全库单一 Head 或 Database Manifest。表内存状态由确定性函数 `apply(state, record)` 折叠增量 Checkpoint Pack、已列批对象 `wal/` 与 `head.window` 得到。单表变更经 1 次 Head CAS 原子发布；跨表事务经 `transactions/<id>/{intent,decision}` 2PC 保证写侧原子性（不提供跨表原子快照隔离）。
+每张表拥有独立目录 `cellar/v1/tables/<slug>-<uuidv7>/` 与独立 Head Log，无全库单一 Head 或 Database Manifest。表内存状态由确定性函数 `apply(state, record)` 折叠检查点、已列批对象 `wal/` 与 `head.window` 得到。单表变更经 1 次 Head CAS 原子发布；跨表事务经 `transactions/<id>/{intent,decision}` 2PC 保证写侧原子性（不提供跨表原子快照隔离）。
 
 ```text
 <location>/cellar/v1/
@@ -406,10 +406,11 @@ Cellar 与 `brew-ledger` 制定各自的维护策略。Runtime 统一调度维�
       +-- head (CAS only: format, features, commit, window, batches, floor, floor_checkpoint, newest_payload, lease)
       +-- wal/<first_commit> (20-digit zero-padded immutable batches)
       +-- records/<commit>-<attempt> (> 16 KiB spilled payloads, BLAKE3)
-      +-- checkpoints/<commit> (content-defined incremental Checkpoint Pack, MAX_PACKS = 16)
+      +-- checkpoints/<commit> (manifest root and table state)
+      +-- manifests/<uuidv7> (immutable leaf)
       +-- leases/writer.json (+ -request.json)
+      +-- data/<shard>/<file_seq>.vortex (immutable, table-relative)
       +-- data/<table_id>/
-          +-- <write_id>_<n>.vortex (flat immutable Vortex data files + footer stats in DataFile)
           +-- deletions/delete_<uuidv7>.arrow (merged key/pos DVs; <= 4 KiB inline via AddInlineDeleteFiles)
           +-- index/pk/<file_id>.sst (4 KiB-aligned full-table PK LSM-SST, hosted in Head Log & Checkpoint)
           +-- blobs/<uuidv7> (schema, table stats > 8 KiB, NDV HLL sketches, global dict blocks)
@@ -431,9 +432,11 @@ Cellar 的每个数据对象对应单表的一个不可变 `.vortex` 文件。Br
 | 主键定位 | `batch_lookup` 批量探测事务私有缓冲、Mem-tier 与 Head Log 托管的 4 KiB 对齐主键 LSM-SST（L0 → L1+，含 Split-Block Bloom/Ribbon Filter 零页读拦截），保留输入位置、重复键和未命中。 |
 | 按需取列 | `batch_fetch` 按 `(FileSeq 升序, RowIdx 升序)` 归组顺序读取 `.vortex` 块并还原输入顺序，物理坐标严格封装在 Cellar 内。 |
 
+原生主键点查由固定快照的 PK Put/Delete 决定可见性，按已预留的 FileSeq 推导路径，读取 Footer 并按稳定列 ID 投影。所有删除与位置迁移同步更新 PK。扫描仍应用清单与行级 DV。
+
 ### 全表主键 LSM-SST（`primary_key_lsm_v1`）与写入路径
 
-Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**（不替换为轻量主键集合 Blob 或可选 `_lookup_index`），其 L0/L1+ `SortedRun` 元数据托管于 Head Log Protobuf Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与增量 Checkpoint Pack 的 `TableState` 中。每层 L1+ SST 键范围严格互不重叠，按完整复合主键的保序字节编码切分，单 SST 内含 16 键重启点前缀压缩、10 bits/key Bloom/Ribbon Filter、两级稀疏索引与 `"CPKS"` 尾块；定位值记录 `(op, FileSeq, RowIdx, seq)` 并按表内 `seq` 判定可见性。可选二级加速段（如 `3-gram` 签名）存放在 `index/sec/` 并声明带回退路径的可选特性。
+Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**（不替换为轻量主键集合 Blob 或可选 `_lookup_index`），其 L0/L1+ `SortedRun` 元数据托管于 Head Log Protobuf Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与检查点的 `TableState` 中。每层 L1+ SST 键范围严格互不重叠，按完整复合主键的保序字节编码切分，单 SST 内含 16 键重启点前缀压缩、10 bits/key Bloom/Ribbon Filter、两级稀疏索引与 `"CPKS"` 尾块；定位值记录 `(op, FileSeq, RowIdx, seq)` 并按表内 `seq` 判定可见性。可选二级加速段（如 `3-gram` 签名）存放在 `index/sec/` 并声明带回退路径的可选特性。
 
 ### 分区、排序与显式时间列 TTL
 
@@ -531,7 +534,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 
 | 场景 | 操作与预期结果 |
 | --- | --- |
-| Store Contract（C1–C9）、Fail-Closed 与缓存重建 | 在 S3 兼容存储、耐久 `file://` 与 `mem://` 上运行 C1–C9 正/负例测试（`probe_conditional_writes` 拦截忽略条件后端，`file://` 随机 `SIGKILL` 保持已返回写）。清空本地缓存后重开表，确认内存 `TableState` 与定义从 Head Log + Checkpoint Pack 无损重建。破坏单表对象或注入未知 `format`/`features`/Action，仅隔离该表而不影响健康表与 `system` 实时视图；破坏 `catalog/` 注册表则拒绝启动。 |
+| Store Contract（C1–C9）、Fail-Closed 与缓存重建 | 在 S3 兼容存储、耐久 `file://` 与 `mem://` 上运行 C1–C9 正/负例测试（`probe_conditional_writes` 拦截忽略条件后端，`file://` 随机 `SIGKILL` 保持已返回写）。清空本地缓存后重开表，确认内存 `TableState` 与定义从 Head Log + 检查点 无损重建。破坏单表对象或注入未知 `format`/`features`/Action，仅隔离该表而不影响健康表与 `system` 实时视图；破坏 `catalog/` 注册表则拒绝启动。 |
 | 租约 Fencing、预算治理与三段式 GC | 验证 Head `lease` generation 绝对 Fencing 旧写者、慢加载持续续约与同身份重启防抖。验证 Head Log/Checkpoint/Mem-tier 内存与 I/O 计入 Runtime 预算。验证日志低于 `floor` 满 10 min 清理（配 `floor_checkpoint` BLAKE3 校验）、退役文件满 `T + T/12` 按名删（配 `commit` Pin 本地缓存提前释放）及孤儿经 `RetireFiles` 回收，且读者全程零写入。 |
 | 跨协议一致、并发模型与流控 | 分别经 BrewTap 和 PG Wire 对相同初始状态执行相同查询、预备语句和事务，核对结果、错误类别与状态机一致。验证 PG Wire 有序 Pipelining 正确保序返回，BrewTap 严格单在途并拒绝同连接并发请求；核对客户端指定与服务端生成的 `Query ID`、连接/会话同号但生命周期分离、`Query` 输入 Schema 与 `Execute` 契约复用、多语句与外部流式输入加 `RETURNING` 前置拒绝，以及单块上限和有界缓冲 TCP 背压（无协议 Credit 或逐块 ACK）。 |
 | 跨连接取消与失败事务提交 | 跨连接按权限精确取消指定 `Query ID`，确认取消受理与原请求终态分离。在 BrewTap 流式上传中途分别由客户端发 `Cancel` 和服务端发 `StopInput`，核对限时限量清理在途数据后保留连接与会话，边界不可判定时关闭连接。在显式事务 `Failed` 状态发送 `COMMIT`，核对 BrewTap 返回未提交错误与 `Idle`/`Aborted`，PG Wire 返回 `ROLLBACK` 标签。 |
@@ -559,7 +562,7 @@ Cellar 维持自研 **4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm
 | 批量主键写入 | 从相同初始状态分别用普通 SQL 和客户端批量 API（SQL 写入语句加外部批次流）执行相同的追加和按主键更正。更正批次混合已有和缺失的主键，不传物理位置。核对命中行的更正值，确认未命中时只有 Upsert 插入。比较类型转换结果、约束错误、冲突处理及提交或回滚后的表内容。让最后一批违反约束，确认先前批次也未发布。 |
 | 快照与回收 | 保留报表 A 的初始快照，将金额列改名并更正第一笔订单，提交后运行 GC。报表 A 仍按原列名读到 100、50 元，新查询按新列名读到 80、50 元。检查旧资源只在全部回收条件满足后释放。 |
 | 并发整理 | 在 Compaction 选定输入后、发布前，依次提交看板示例中的更正和追加。发布前后分别核对报表 A 和新查询。前者始终读到 100、50 元，后者均读到 80、50、20 元，每个主键只出现一次。 |
-| 崩溃恢复与 Mem-tier I16 | 同一事务建表并写入。在数据文件或 Mem-tier 缓冲写出但 Head CAS 尚未落地时终止进程，重开表无未提交数据、孤儿文件由后续扫描经 `RetireFiles` 回收。确认后立即终止则从 Head Log + Checkpoint Pack 精确恢复全部定义与数据。在 Mem-tier Seal/Checkpoint 下沉（单记录注册快照 + 清除 Shadow，不变量 I16）、原地 Compaction 与 Checkpoint Pack 生成期间注入崩溃，确认每笔已确认写入恰好出现一次。 |
+| 崩溃恢复与 Mem-tier I16 | 同一事务建表并写入。在数据文件或 Mem-tier 缓冲写出但 Head CAS 尚未落地时终止进程，重开表无未提交数据、孤儿文件由后续扫描经 `RetireFiles` 回收。确认后立即终止则从 Head Log + 检查点 精确恢复全部定义与数据。在 Mem-tier Seal/Checkpoint 下沉（单记录注册快照 + 清除 Shadow，不变量 I16）、原地 Compaction 与 检查点 生成期间注入崩溃，确认每笔已确认写入恰好出现一次。 |
 | 不确定写与提交结果未知 | 在 Head CAS 注入断连/5xx/`412` 故障（分别覆盖底层实际落地与未落地），核对经 `PreparedAttempt` 从 Head 裁决、未确认 `rejected` 前绝不发新 attempt；无法判定时返 `CommitOutcomeUnknown`，写节点阻塞目录读最多 `READ_BACK_WAIT = 1 min` 并在后台经新租约代际接管收敛，独立健康表继续服务。 |
 
 ### Cellar 表格式与演进验收场景

@@ -101,7 +101,7 @@ BrewDB separates the standalone service into three isolated execution domains so
 | --- | --- | --- | --- |
 | High | `TaskPriority::Interactive` | Primary-key point lookups, short interactive queries, explicit transaction commit finalization, critical Ledger metadata reads | Highest dequeue priority; enqueue sets the foreground-pressure signal and wakes idle cores, suppressing background core borrowing |
 | Medium | `TaskPriority::Analytical` | Large columnar scans, multi-table Hash Joins, high-cardinality grouped aggregations, global Sort/Window, and long reports | Prioritized over `Background`; scales across cores when `Interactive` is empty, bounded by per-Pipeline active parallelism caps |
-| Low | `TaskPriority::Background` | Cellar Data/Index Compaction, TTL expiry cleanup, 3-part GC, Head Log batch sealing & incremental Checkpoint Packs, and System Log Writer | Concurrency capped by `runtime.worker.background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
+| Low | `TaskPriority::Background` | Cellar Data/Index Compaction, TTL expiry cleanup, 3-part GC, Head Log batch sealing & checkpoint, and System Log Writer | Concurrency capped by `runtime.worker.background_max_workers_ratio` (25%) under foreground contention; elastically borrows idle cores and yields promptly at Morsel/Chunk boundaries when foreground work arrives |
 
 The scheduling queues combine **per-core local Chase-Lev Work-Stealing Deques** with **priority-partitioned Global Injection Queues**:
 

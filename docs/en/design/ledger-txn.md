@@ -27,7 +27,8 @@ In standalone mode, both data files and metadata reside together in the target `
 | Durable state | Standalone · `ObjectNativeCatalog` | Fully managed · `BrewCatalog` |
 | --- | --- | --- |
 | Namespaces, table names to UUIDs, schemas, constraints and properties | Cellar registry and table logs | BrewDB Ledger |
-| Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, checkpoint packs and transaction objects | BrewDB Ledger, including history needed for recovery |
+| Actions, snapshots, checkpoints, inline records and transaction decisions | Head logs, batches, root checkpoints, manifest leaves and transaction objects | BrewDB Ledger, including history needed for recovery |
+| FileSeq reservation high-water mark | Head CAS guarded by the writer generation | Conditional Ledger transaction per TableId |
 | Data files, external DVs, indexes and blobs | Immutable files at the table location | Same file format and table location, with references held by Ledger |
 | Publication point | Single-table head CAS or the cross-table 2PC decision below | Durable atomic decision in Ledger |
 
@@ -151,7 +152,7 @@ cargo test --locked -p brew-ledger-slate --lib transaction::recovery::crash_boun
 
 ### 1.4 Standalone protocol scope
 
-Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint pack, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Ledger.
+Section 2 specifies conditional writes in `brew-filesystem`. Subsequent Head Log, lease, registry layout, checkpoint, 2PC file and GC protocols and fault cases belong to `catalog::object_native` inside `brew-cellar`. Standalone callers can operate without BrewDB or its Ledger.
 
 ## 2. Storage primitives, local durability boundary, and Store Contract (C1–C9)
 
@@ -199,14 +200,14 @@ M0.4a defines asynchronous key operations on `FileSystem`. `LocalFileSystem::at`
 
 ### 3.1 Unified `cellar/v1/` storage layout
 
-All databases and tables live under `<location>/cellar/v1/` using flat, prefix-isolated, non-repeating object names:
+All databases and tables live under `<location>/cellar/v1/` using prefix-isolated, non-repeating object names:
 
 ```text
 <location>/cellar/v1/
 ├── catalog/                                   # Name Registry: isomorphic Head Log (namespaces, DB/table folder map, SQL definitions & deps)
 │   ├── head                                   # Mutable, CAS only
 │   ├── wal/<first_commit>                     # 20-digit zero-padded immutable batch objects
-│   └── checkpoints/<commit>                   # 20-digit zero-padded incremental Checkpoint Packs
+│   └── checkpoints/<commit>                   # 20-digit zero-padded checkpoint
 ├── leases/
 │   └── consumer-<slot>-<digest>.json          # Multi-table consumer-slot write-unit lease (and its -request.json handoff)
 ├── transactions/
@@ -218,15 +219,16 @@ All databases and tables live under `<location>/cellar/v1/` using flat, prefix-i
         ├── head                               # Mutable, CAS only: format, features, incarnation, commit, window, batches, floor, floor_checkpoint, newest_payload, lease
         ├── wal/<first_commit>                 # Immutable batch object (20-digit zero-padded, e.g., 00000000000000000041), raw record bytes in order
         ├── records/<commit>-<attempt>         # Spilled record payload (> 16 KiB), verified by BLAKE3 digest
-        ├── checkpoints/<commit>               # Single-object incremental Checkpoint Pack (magic + index + pages + checkpoint + trailer magic)
+        ├── checkpoints/<commit>               # Checkpoint with the complete manifest root
+        ├── manifests/<uuidv7>                 # Shared immutable leaf
         ├── objects/blobs/<blake3>             # Content-addressed blobs for tables whose data path sits outside location
         ├── leases/
         │   ├── writer.json                    # Per-table writer lease (JSON)
         │   └── writer.json-request.json       # Polite handoff request (JSON)
         ├── dropped                            # Table drop marker (its store timestamp starts drop retention)
         └── data/
+            ├── <shard>/<file_seq>.vortex      # Immutable file derived from FileSeq
             └── <table_id>/
-                ├── <write_id>_<n>.vortex      # Flat immutable Vortex data files (manifest stores table-relative paths)
                 ├── deletions/
                 │   └── delete_<uuidv7>.arrow  # Key/position Deletion Vectors (merged file with delete_sequence)
                 ├── blobs/
@@ -241,7 +243,7 @@ All databases and tables live under `<location>/cellar/v1/` using flat, prefix-i
 
 Naming invariants:
 - **20-digit zero-padded commit numbers:** Commit numbers in `wal/<first_commit>` and `checkpoints/<commit>` are zero-padded to 20 digits so lexical order equals numeric order.
-- **Non-repeating, host-agnostic names:** Object keys derive from commit numbers, `attempt_id`, `write_id`, or `uuidv7` and never embed hostnames, PIDs, or local paths.
+- **Non-repeating, host-agnostic names:** Object keys derive from commit numbers, `attempt_id`, `FileSeq`, or `uuidv7` and never embed hostnames, PIDs, or local paths.
 - **Future owner prefix for concurrent writers:** When multiple write units create objects concurrently on one table, names include `<kind><unit>.<generation>` so distinct units or generations never collide.
 - **Relative placement path:** Tables inside `location` store `tables/<slug>-<uuidv7>/data` relative to `location` and resolve against the open URL so copied or relocated storage remains self-contained.
 
@@ -273,6 +275,7 @@ Naming invariants:
 | `floor` | Commit number of the newest published Checkpoint | Cold-open starting point and GC log reclamation boundary, updated atomically with commits |
 | `floor_checkpoint` | BLAKE3 digest of `checkpoints/<floor>` | Defeats a fenced writer's delayed upload recreating a deleted checkpoint with different bytes |
 | `newest_payload` | Inline copy of the newest spilled record's payload (when `<= 4 MiB`, outside `H`) | Lets `records/<commit>-<attempt>` upload concurrently beside the Head CAS (saving 1 RTT); next Head must ensure the object exists first |
+| `file_seq_high_water` | Largest reserved file number on a table Head, initially zero | Fence by lease and CAS against the previous value. A reservation alone changes the Head version and bound without advancing commit or seq. Subsequent writes preserve the latest bound. |
 | `lease` | Generation (`LeaseGeneration`) of the primary writer lease | One takeover CAS bumps `lease` and fences every stale writer immediately; maintenance/concurrent-writer unit generations live in table state |
 
 Each record carries `attempt_id`, the writer's `lease` generation, and its payload (Cellar Protobuf Actions, Guards, and the relative key, length, and BLAKE3 digest of every referenced blob). Per-table `seq` high-water marks, unresolved `Prepare` reservations, and source positions live in table state rather than top-level Head fields so the Head does not grow with partitions or transactions.
@@ -289,7 +292,7 @@ All values below are internal protocol constants (not user-facing tuning knobs):
 | `Newest payload bound` | Largest spilled payload also carried inline in committing Head | **4 MiB** |
 | `M` | Head overhead outside `window` (fixed fields + batch index up to **1,024** entries) | Derived; config validation enforces **`R <= B`** and **`H >= B + R + M`** |
 | `Checkpoint cadence` | Sealed batches above `floor` before triggering background Checkpoint | **8 batches** (or half max batch index if smaller); backpressure if lagging **32 batches** |
-| `Checkpoint page uploads` | Concurrent checkpoint page uploads (multi-object mode; Packs upload as 1 object) | **32** (object store), **2** (local directory) |
+| Manifest leaf uploads | Concurrent new leaf writes before root publication | **32** (object store), **2** (local directory) |
 | `Log retention` | Retention of log objects (batches, spilled records, old checkpoints) past `floor` | **10 min** (on store `LastModified`) |
 | `T` | Retention of retired data files, Deletion Vectors, and blobs | **1 h** (GC waits **`T + T/12`** to cover clock-rate drift) |
 | `S` | Replica view lag: replica queries observe every commit acknowledged at least `S` earlier | Default **1 s** (`S = 0` for strict linearizable reads), counted from confirming GET's send time |
@@ -317,7 +320,11 @@ sequenceDiagram
         W->>M: publish locally (Mem-tier, deletion index, PK index)
     end
     Note over W: Acknowledgement point (SQL COMMIT / source checkpoint / threshold)
-    W->>S: Parallel PUT data/<table_id>/<write_id>_<n>.vortex, deletions/delete_<uuidv7>.arrow, blobs/<uuidv7>
+    opt Insufficient reserved file numbers
+        W->>S: Fenced Head CAS to reserve a fresh FileSeq range
+        S-->>W: Confirm new Head version before issuing IDs
+    end
+    W->>S: Parallel PUT data/<shard>/<file_seq>.vortex, deletions/delete_<uuidv7>.arrow, blobs/<uuidv7>
     W->>W: Evaluate guards locally against state at Head version V (incl. seq monotonicity)
     opt window exceeds H or count budget
         W->>S: Ensure oldest final batch wal/<first_commit> exists (put_immutable)
@@ -392,13 +399,13 @@ Five invariants:
 
 ### 6.1 Cold open, warm polling, and fail-closed error semantics
 
-- **Cold open in 2 dependent RTTs:** ① `GET head`; ② in parallel, `GET checkpoints/<floor>` (and its referenced older Packs) plus every batch listed in `head.batches`; ③ deterministically `apply` the Checkpoint root, Batches, and `window` into in-memory state. Queries never hit metastore storage—only data files and lazy blobs.
+- **Two dependent rounds on cold open.** Read the Head, then fetch the floor checkpoint and listed batches in parallel. Replay batches and the window to recover the root and pending changes. Queries fetch leaves and blobs on demand.
 - **Warm polling via conditional GET:** Replicas poll `head` with `If-None-Match`; unchanged heads return `304` with zero body, while changed heads return `200` with the new `window` (fetching any missed listed batches in parallel). Queried tables refresh in the background every **`S/2`**, costing ~2 Head GETs per `S` regardless of query QPS. The writer never polls its own tables.
 - **Timers always start at GET send time:** Replica view lag `S` (`brew-txn::ViewLag`, default `1 s`, canonicalizing `Duration::ZERO` to `Linearizable`; write-statement reads enforce `S = 0`), head-read deadline `G = 10 s`, and query data retention `T = 1 h` (`brew-cellar::Snapshot` enforces `T > max(S, G)` and expires at `now >= deadline`) are **strictly measured from when the confirming `GET head` was sent** (never from response arrival), preventing a stalled response from making an old Head appear fresh.
 - **Primary-Key LSM-SST switching and schema widening:**
   - When following a new version, replicas atomically adopt the committed L0/L1+ PK LSM-SST run list from `TableState` (updated via Head Log `AddPkSst`/`ReplacePkSstRuns` and Checkpoints) together with the file list, schema, and statistics; SST Filter/Index/Data blocks load lazily through the shared `BufferManager` S3-FIFO cache without blocking on full index preloading.
   - Replicas adopt widened schemas (added column, widened type, relaxed nullability) automatically and refuse incompatible changes until reload; already-planned queries project by column name with checked casts.
-- **Missing referenced objects are explicit errors (I4):** Any missing or unreadable Batch, Checkpoint, spilled payload, Data File, Deletion Vector, or Blob fails with a typed error (`DataFileError::Missing` / `DataFileError::Unreadable` / `Corruption`) and **never returns partial or empty rows silently**. A cold open that hits a log object reclaimed after `floor` moved restarts cleanly from the newer Head, never mixing generations.
+- **Missing referenced objects are explicit errors (I4):** Any missing or unreadable Batch, Checkpoint, manifest leaf, spilled payload, Data File, Deletion Vector, or Blob fails with a typed error (`DataFileError::Missing` / `DataFileError::Unreadable` / `Corruption`) and **never returns partial or empty rows silently**. A cold open that hits a log object reclaimed after `floor` moved restarts cleanly from the newer Head, never mixing generations.
 
 ### 6.2 Dual numbering separation (`commit` vs `seq`)
 

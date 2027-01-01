@@ -101,7 +101,7 @@ BrewDB 将单机服务划分为三类隔离的执行域，避免任一域的抖�
 | --- | --- | --- | --- |
 | 高 | `TaskPriority::Interactive` | 主键点查、短耗时交互式查询、显式事务提交收尾、Ledger 关键元数据读 | 最高出队权；入队即置位前台压力信号并唤醒空闲核，压制后台任务借用 |
 | 中 | `TaskPriority::Analytical` | 大规模列式扫描、多表 Hash Join、高基数分组聚合、全局 Sort/Window 与长报表 | 优先于 `Background`，在 `Interactive` 队列空时全速利用计算核；受活跃并行度上限约束 |
-| 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与增量 Checkpoint Pack、System Log Writer | 默认并发受 `runtime.worker.background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
+| 低 | `TaskPriority::Background` | Cellar Data/Index Compaction、TTL 过期清理、三段式 GC、Head Log 封批与检查点、System Log Writer | 默认并发受 `runtime.worker.background_max_workers_ratio`（25%）约束；前台空闲可弹性借用，前台到达时在 Morsel/Chunk 边界快速让出 |
 
 调度队列采用**每核本地 Chase-Lev Work-Stealing Deque + 按优先级分桶的全局注入队列（Global Injection Queues）**混合结构：
 

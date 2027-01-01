@@ -13,7 +13,7 @@ This document extends [Product Positioning and Design Goals (L0)](../arch/goal.m
 | Crate | Layer | Direct internal dependencies | Core responsibilities | Strictly forbidden |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | In-house Vortex columnar codec and Reader/Writer: Row Group / Part physical layout, 13 `main`-parity integer/string encodings (official standard encodings + `brew.*` extension encoding IDs), sampled `Chooser` and `tally`, synchronous footer statistics and HLL/KMV sketches, predicate/Runtime Filter pruning and late materialization, compressed-form mapping to `brew-vector`; implements unified `FileFormat` contract | **Zero heavy third-party format dependencies (`arrow`/`parquet`/`csv` forbidden)**; zero SQL/Catalog/transaction/network dependencies; unaware of Head Logs or table state |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | The table engine builds `catalog/` Name Registry and per-table Head Logs in standalone mode, deterministic `apply(state, record)`, content-defined incremental Checkpoint Packs, dual numbering (`commit`/`seq`), native Mem-tier (Seal & Checkpoint), key/position Deletion Vectors, in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics, explicit time-column TTL, in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), maintenance beside the writer, cross-table 2PC, and 3-part reader-write-nothing GC | Forbidden from depending on `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | The table engine builds `catalog/` Name Registry and per-table Head Logs in standalone mode, deterministic `apply(state, record)`, manifest roots and shared leaves, dual numbering (`commit`/`seq`), native Mem-tier (Seal & Checkpoint), key/position Deletion Vectors, in-house 4 KiB-aligned full-table primary-key LSM-SST (`primary_key_lsm_v1`, `batch_lookup`/`batch_fetch`, L0/L1+ & independent Index Compaction), table/file statistics, explicit time-column TTL, in-place `ReplaceFiles` and horizontal/vertical Data Compaction (reused by manual `REWRITE`), maintenance beside the writer, cross-table 2PC, and 3-part reader-write-nothing GC | Forbidden from depending on `brew-catalog`, Layer 3 SQL crates, `brew-formats` (`parquet`/`csv`), or Layer 4 crates |
 
 ### Catalog and table engine
 
@@ -23,9 +23,9 @@ BrewDB injects `BrewCatalog`. Table operations and maintenance consume confirmed
 
 Core storage contracts follow.
 1. **Per-table scoped storage handle (`TableStorage`):** Each table binds `{filesystem, prefix, local_root}` and refuses any path outside its prefix. Every read, write, delete, and list of data files, Deletion Vectors, primary-key LSM-SSTs, and blobs goes through `brew-filesystem` across S3/GCS/Azure, durable `file://`, and `mem://`. When targeting object storage, local disk acts strictly as a cache (accelerated by `BufferManager` S3-FIFO and Linux `io_uring + O_DIRECT`), and **no commit ever spans local disk and remote object storage**.
-2. **Direct final-key writes (zero `_staging/` or copies):** Every new `.vortex` file writes directly to its unique final key `data/<table_id>/<write_id>_<n>.vortex`, Deletion Vectors to `data/<table_id>/deletions/delete_<uuidv7>.arrow`, primary-key LSM-SSTs to `data/<table_id>/index/pk/<file_id>.sst` (table-relative path `index/pk/<file_id>.sst`), and blobs to `data/<table_id>/blobs/<uuidv7>`. Naming the key in a committed Head record publishes it atomically—zero copies, zero renames. Retries mint fresh `WriteId`/`UUIDv7` keys and never overwrite an existing key.
+2. **Final keys.** Obtain a table-local `FileSeq` before writing. Derive the immutable path as in §3 and create it exclusively. Publish references atomically at commit. Allocate a fresh number for rewritten bytes and resolve ambiguous commits using attempt evidence before retrying.
 3. **Committed state is the sole authority for the live set (never infer liveness by listing):** Scans, compaction file selection, sizing, and write manifests read **only committed table state or this process's `UncommittedFiles` record**. Corrupt state or missing objects fail explicitly and never fall back to `LIST` (listing would adopt crashed or fenced uploads). In normal operation, **only the orphan sweep calls `LIST`**.
-4. **Flat per-table directory and relative placement:** All generations share the flat directory `<table_id>/` (never a folder per generation); manifests store table-relative paths and table entries store `tables/<slug>-<uuidv7>/data` relative to `location` so copied or relocated storage stays self-contained.
+4. **Table-relative placement.** All generations share one table root. Relocation preserves its layout and allocation high-water mark.
 
 ### 1.2 `cellar/v1/` physical layout overview
 
@@ -33,11 +33,12 @@ See [ledger-txn.md](ledger-txn.md) Section 3.1 for the complete directory tree; 
 
 ```mermaid
 flowchart LR
-    HEAD["tables/&lt;slug&gt;-&lt;uuidv7&gt;/head<br/>format · features · commit · window · batches · floor · floor_checkpoint · lease"]
-    CKPT["checkpoints/&lt;commit&gt;<br/>Incremental Checkpoint Pack + Attempt Evidence"]
+    HEAD["tables/&lt;slug&gt;-&lt;uuidv7&gt;/head<br/>format · features · commit · window · batches · floor · floor_checkpoint · file_seq_high_water · lease"]
+    CKPT["checkpoints/&lt;commit&gt;<br/>Manifest root + table state + attempt evidence"]
+    CKPT --> LEAF["manifests/&lt;uuidv7&gt;<br/>Shared immutable leaf"]
     WAL["wal/&lt;first_commit&gt;<br/>20-digit zero-padded immutable batch"]
     REC["records/&lt;commit&gt;-&lt;attempt&gt;<br/>&gt; 16 KiB spilled payload (BLAKE3)"]
-    VX["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>Flat immutable Vortex data files"]
+    VX["data/&lt;shard&gt;/&lt;file_seq&gt;.vortex"]
     DV["data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow<br/>Key/Position Deletion Vectors"]
     BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>Schema · Stats · NDV HLL · Global Dict"]
     PKSST["data/&lt;table_id&gt;/index/pk/&lt;file_id&gt;.sst<br/>4 KiB-aligned Full-Table PK LSM-SST (primary_key_lsm_v1)"]
@@ -138,7 +139,7 @@ Floating-point columns use lossless **`ALP`** (falling back to `Primitive`), nes
 3. **Scan-boundary mapping to `brew-vector`'s 11 controlled `Form`s & 2-layer late materialization:** Maps `Constant` → `Form::Constant`, `Rle` (avg run `>= 3`) → `Form::Rle`, uniform `Strided` → `Form::Sequence`, `BitPacked` → `Form::BitPacked`, `Dict`/`SHARED_DICT` → `Form::Dictionary`, `Fsst`/`SHARED_TABLE` → `Form::Fsst`, `Plain` → `Form::StringView`, `Struct`/`List` → nested forms, and canonicalizes deep cascades to `Form::Flat`/`StringView` at the scan boundary. Scans prune files/parts using stats + static predicates + Runtime Filters, evaluate predicates first to form `Selection` masked by Deletion Vectors, and skip all remaining projected columns for zero-hit Parts.
 4. **Optional table-column Global Dictionary (`global_dictionary_v1`):** Preserves `main` Cask semantics for append-only `u32` cross-file dictionaries built during Data Compaction (degrading when distinct ratio `> 90%` on groups `>= 4,096` rows, capped at `512 MiB` subject to Runtime budget). Dictionary value blocks live as immutable blobs under `data/<table_id>/blobs/<uuidv7>`, tracked in Cellar `TableState` with Head `features` declaring `global_dictionary_v1` and `vortex_brew_ext_v1`, and reclaimed via Section 6's 3-part GC after `T = 1 h`.
 
-## 3. Table state machine, deterministic `apply`, and content-defined incremental Checkpoint Packs
+## 3. Table state machine, deterministic `apply` and manifest snapshots
 
 <a id="cellar-metadata"></a>
 ### Table definitions, state and snapshots
@@ -151,14 +152,16 @@ M2.1a implements [table definitions](../../../crates/brew-cellar/src/table_metad
 - `DataFile` identifies a file by table-local `FileSeq` and its physical generation by `GenerationId`. Multiple appends and small-file merges may share a generation. Partition values follow field order. The write path will define their encoding.
 - In subsequent slices `TableState` shares an `Arc<TableMetadata>` and tracks the commit, sequence high-water mark and file set. A query's `Snapshot` pins one `Arc<TableState>` identified by `(TableId, CommitNumber)`. It can include the current generation and protected file groups. The transaction coordinates pins across tables.
 
-<a id="persistent-btree"></a>
-### Cellar's private persistent B+ tree
+<a id="manifest-root"></a>
+### File numbers and manifest root
 
-M2.1b-1 implements `PersistentBTree<K, V>` privately in [btree.rs](../../../crates/brew-cellar/src/btree.rs). Persistence here means that multiple in-memory versions can coexist. The selected catalog handles durable recovery.
+M2.1b-1 implements [file identity and range allocation](../../../crates/brew-cellar/src/data_file.rs) and the [in-memory manifest](../../../crates/brew-cellar/src/manifest.rs). Catalog persistence, lazy leaf reads, checkpoint codecs, PK reads and Vortex footer integration belong to later slices.
 
-- Cloning shares the root. Updates take exclusive access to one version and copy shared nodes along the modified path. Splits, borrowing and merges affect only the involved nodes. Older versions remain readable. Each node holds up to 32 entries and each non-root node holds at least 16. The planned file map will share metadata through `Arc<DataFile>`.
-- Traversal and ranges follow key order. A diff skips subtrees with identical node pointers, compares remaining entries by key and reports additions, removals and changes in ascending order. Tree shape can differ after splits or merges without changing the logical result.
-- The [benchmark](../../perf/7-persistent-btree.md) uses `imbl` in an isolated program. M2.1b-1 compiles the module in crate unit tests and the standalone benchmark. M2.1b-2 will remove the module's test condition when integrating the tree into `DataFiles` and `TableState`.
+- **Allocation.** The Catalog stores each table’s greatest allocated number `h`, initially zero. `FileSeqRange::reserve` checks a positive `count` and addition overflow. The persistence callback advances the bound from `h` to `h + count` conditionally. Only after confirmed success may concurrent writers consume nonzero u64 values in `(h, h + count]` via `try_next()`. A range of 4096 is illustrative. Refresh and retry on conflict. Abandon ambiguous reservations because observing the new bound cannot prove ownership.
+- **Recovery.** Managed tables use a conditional Ledger transaction. Standalone tables use a lease-checked Head CAS. Reservation is independent of data transactions. Abort, snapshot rollback and generation changes must preserve the bound. Restart and takeover discard unused numbers and reserve anew. Fenced writers lose publication rights. Gaps and out-of-order commits are legal. Never recycle numbers. Fail on exhaustion.
+- **Path.** `FileSeq::relative_path()` resolves `format!("data/{:04x}/{:016x}.vortex", id >> 16, id)` under the table root. The shard has at least four hex digits. File identity is independent of row visibility `seq` and publication order `commit`. No persistent FileDirectory is required.
+- **Manifest.** `ManifestRoot` follows a two-level AMT layout. The root holds inline files and references immutable leaves clustered by partition spec version, partition values and file number. Versions share unchanged leaves. A root bitmap masks file entries by their original position in each leaf. Row DVs still address rows or keys. Reclustering collects only live entries and assigns fresh positions while preserving file numbers, data paths and PK SSTs. Older roots retain their original masks.
+- **Current API.** `with_changes` applies additions and removals. `recluster` regroups live files. `files_for_partition` matches spec version and encoded partition values by equality without assuming SQL order for opaque bytes. A root sees the current file set. The reservation protocol prevents historical reuse.
 
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
 
@@ -172,48 +175,22 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 - **Validation placement rule:** Newly tightened validation checks (such as verifying a position delete's target file is live) execute on the **Writer build path, NEVER inside `apply` replay**, guaranteeing older logs and checkpoints remain replayable across upgrades.
 - **Table compatibility (I11)**. M2.1a supports the base model of format 1 with no optional extensions. Reject unknown formats and unsupported required reader features on open. Writers must also call `validate_write()` to reject unsupported required writer features. Preserve writer-only requirements on read. Replay will reject unknown Actions except explicitly recognized historical no-ops.
 
-### 3.2 Content-defined incremental Checkpoint Pack format
+### 3.2 Manifest checkpoints and recovery
 
-To prevent Checkpoint size from scaling with total file count rather than delta size, Cellar splits the Checkpoint root into content-defined pages packed into a **single-object incremental Pack** (one `put_immutable` write per Checkpoint, avoiding per-page `sync_all` stalls on local directories):
-
-1. **Content-defined chunking:** The root expands into a deterministic sequence of Action items (table entry before files/index entries). A page boundary ends after an item with probability `item_bytes / 16 KiB` drawn deterministically from the item's **BLAKE3 hash**, so unchanged sequences cut identically and localized edits perturb only neighboring pages.
-2. **Persistent-tree incremental diff:** Using structural diffs from Cellar's private B+ tree, the writer skips shared subtrees and re-encodes only changed items and their containing pages; a failed upload or replaced `floor` resets to full encoding.
-3. **Single-object Pack layout (`checkpoints/<commit>`):**
-
-```text
-+------------------------------------------------------------------------------+
-| Incremental Checkpoint Pack Single-Object Layout (checkpoints/<20-digit>)    |
-+---------------+-------------------+------------------------------------------+
-| Magic (8B)    | Index Length (8B) | Page Index: [(BLAKE3: 32B, len: u32)] *  |
-| Header magic  | Little-Endian     | Ordered digests & lengths of new pages   |
-+---------------+-------------------+------------------------------------------+
-| New Pages Payload: contiguous bytes of new pages (1 ranged GET fetches pack) |
-+------------------------------------------------------------------------------+
-| Encoded Checkpoint Protobuf:                                                 |
-|   - incarnation, commit, attempt_evidence (1 h Evidence Horizon)             |
-|   - packs: [(commit, index_blake3, index_len, pages_len, RoaringBitmap)]     |
-|   - runs:  [(pack_slot, page_count)] (ascending positions per pack)          |
-+-----------------------------------+------------------------------------------+
-| Checkpoint Length (8B LE)         | Trailer Magic (8B; non-pack refused)     |
-+-----------------------------------+------------------------------------------+
-```
-
-4. **Reuse, rewrite, and verification rules:**
-   - **Reuse pages ONLY from `floor`:** A new Checkpoint may keep a page only if `floor`'s Checkpoint actively uses it; never reuse a page merely found present in storage (a collector may be deleting that older Pack).
-   - **Pack count and sparse rewrite bounds:** Total Packs listed (including self) must not exceed **`MAX_PACKS = 16`**. If an older Pack's utilization falls **`< 50%`** by page count (RoaringBitmap cardinality / index length) or by byte count, its surviving pages are merged into the new Pack (oldest first, fetched via ranged reads of live runs only), capping reader requests at `MAX_PACKS` and read amplification at ~2×.
-   - **Ascending page order:** Pages kept from the same older Pack must stay in ascending order; any out-of-order page is rewritten into the new Pack.
-   - **Full reader verification:** Readers fetch `checkpoints/<floor>` and parallel ranged reads of older Packs, verifying every index BLAKE3, every page BLAKE3 and length, and exact once-each run coverage across all used bitmap positions; any mismatch or non-pack checkpoint fails closed.
+1. **Deltas.** Committed Actions describe additions, removals and replacements directly. Standalone tables replay §3.1 and log small commits between checkpoints. BrewCatalog publishes the same logical state in Ledger for managed tables without a second object log.
+2. **Publication.** A standalone writer pins a committed version, writes new leaves under `manifests/<uuidv7>` and reuses leaves still referenced by that version. It then writes `checkpoints/<commit>` with the manifest root, remaining table state and attempt evidence. The root stores inline entries, leaf references, invalidation masks, partition summaries, lengths and digests. A lease-checked Head CAS publishes the floor and root digest while preserving later log records. Failed candidates stay invisible. Scattered removals can update only the masks. Each checkpoint still writes a root and reclustering may write new leaves.
+3. **Recovery.** The first two standalone cold-open rounds restore the root and deltas. Lazy reads must account for both committed deltas and root masks at the same version. Skip only leaves proven irrelevant and read conservatively when summaries are missing. Validate identity, length, checksum and mask bounds for the root and each accessed leaf. Fail on missing, corrupt or inconsistent references. GC must traverse all relevant leaves for reachability.
 
 ### 3.3 Complete `TableState` mapping
 
 | State collection | Key fields & Actions | Semantics and invariants |
 | --- | --- | --- |
-| **Table definition and state** | `table_id`, Schema Blob Ref, PK & `on_conflict` config, relative data path `tables/<slug>-<uuidv7>/data`, current generation ID, `seq` high-water mark, `PartitionSpec`, `SortOrder`, `TtlSpec`, Global Dictionary manifest (`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`) | All mutations guarded; `AdvanceSeq` moves strictly forward; table-level `SetConfig` directly reuses `brew-common::config`'s `ConfigField`/`ConfigExtension` (accepting only `table_overridable == true` fields as sparse `TableConfigOverrides`) |
-| **Live Files** | `DataFile` keyed by `(generation, path)`: compact intra-table `FileSeq`, table-relative path, rows, bytes, `min_seq`/`max_seq`, `partition` tag, `partition_spec_id`, `sort_order_id`, `schema_id`, digest, optional write **ETag** (verified via `If-Match` on reads by default), Vortex footer stats (`DataFile.stats`), and `sketch_pending` flag (`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`) | Stats live and depart with `DataFile`; readers write nothing; maintains `FileSeq ↔ relative path` map for PK LSM locators |
+| **Table definition and state** | `table_id`, Schema Blob Ref, PK & `on_conflict` config, relative table root `tables/<slug>-<uuidv7>`, current generation ID, `seq` high-water mark, `PartitionSpec`, `SortOrder`, `TtlSpec`, Global Dictionary manifest (`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`) | All mutations guarded; `AdvanceSeq` moves strictly forward; table-level `SetConfig` directly reuses `brew-common::config`'s `ConfigField`/`ConfigExtension` (accepting only `table_overridable == true` fields as sparse `TableConfigOverrides`) |
+| **Live Files** | `DataFile` in the manifest: compact intra-table `FileSeq`, generation, rows, bytes, `min_seq`/`max_seq`, `partition` tag, `partition_spec_id`, `sort_order_id`, `schema_id`, digest, optional write **ETag** (verified via `If-Match` on reads by default), Vortex footer stats (`DataFile.stats`), and `sketch_pending` flag (`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`) | Stats live and depart with `DataFile`; readers write nothing. Derive paths from file numbers |
 | **File Groups** | Protected generations with per-group delete fences (`SetGroup`/`RemoveGroups`) | Isolates keyed writes/upserts; merged by Bake |
 | **Deletion Vectors** | Path (object key or `inline:<uuid>`), kind (Key or Position), target file for position deletes, `seq`, `reinsert_seq`, count, bytes (`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`) | `AddInlineDeleteFiles` exclusively for `<= 4 KiB` inline sets; valid rows require `row_seq > 0`, multi-DV pruning selects max `del_seq <= seq_high_water`, and `DeleteKind::Key`/`Position` both hide `row_seq <= del_seq` (aligned with `query-engine.md`); pruned only under strict coverage |
 | **Table Stats** | Aggregated column min/max/null counts (inline `ObjRef.inline` up to `8 KiB`, else blob), NDV HLL Sketch blob ref, live row count, and `exact` flag (`SetTableStats`/`ClearTableStats`) + `unsketched` file set (`MarkUnsketched`) | Cleared in the same record as invalidating schema changes |
-| **Full-Table PK LSM-SST (`primary_key_lsm_v1`)** | L0/L1+ `SortedRun` lists and immutable SST entries (`file_id`, path `index/pk/<file_id>.sst`, `lsm_level`, `min_key`/`max_key`, `entry_count`, bytes, `max_seq`) hosted in Head Log & incremental Checkpoint Packs via `AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst` | **Retains in-house 4 KiB-aligned PK LSM-SST** (not replaced by lightweight PK blobs or `_lookup_index`); displaced SSTs auto-retire into `retired` for 3-part GC after `T` |
+| **Full-Table PK LSM-SST (`primary_key_lsm_v1`)** | L0/L1+ `SortedRun` lists and immutable SST entries (`file_id`, path `index/pk/<file_id>.sst`, `lsm_level`, `min_key`/`max_key`, `entry_count`, bytes, `max_seq`) hosted in Head Log & manifest checkpoints via `AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst` | **Retains in-house 4 KiB-aligned PK LSM-SST** (not replaced by lightweight PK blobs or `_lookup_index`); displaced SSTs auto-retire into `retired` for 3-part GC after `T` |
 | **Optional Secondary Index Segments** | `index/sec/<index_id>/<file_id>.idx` and covered `FileSeq` sets (e.g., 64-bit `3-gram` skipping segments, declared as optional acceleration with fallback via `AddSecIndexSegment`/`RemoveSecIndexSegment`) | Transparently falls back to full-file scans when absent or unsupported |
 | **Small-Write Inline State** | Mem-tier Seal shadow (unpublished inline rows), inline small-commit rows/deletes, and re-insert records | Flushed and cleared atomically at Checkpoint (I16) |
 | **Retired Files** | Keys and byte sizes of data files, DVs, PK LSM-SSTs, secondary index segments, and blobs that left the live set (`apply` auto-retirement + orphan sweep `RetireFiles` + post-delete `ForgetRetired`) | No record may ever resurrect a retired key |
@@ -257,7 +234,7 @@ To prevent Checkpoint size from scaling with total file count rather than delta 
 
 ### 5.1 Full-table primary-key LSM-SST (4 KiB-aligned in-house format, Head Log hosted)
 
-While aligning Cellar with Cayenne's Object-Native Metastore, BrewDB **explicitly retains its in-house 4 KiB-aligned full-table primary-key LSM-SST index (`primary_key_lsm_v1`)** rather than replacing it with Cayenne's lightweight PK keyset blob or optional `_lookup_index` runs. Only its metadata host migrates from the legacy manifest section into **Head Log Protobuf Actions (`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`) and content-defined incremental Checkpoint Pack `TableState`**, sharing the exact same atomic commits and 3-part GC pipeline with data files and Deletion Vectors. Keyed tables declare `primary_key_lsm_v1` in Head `features`.
+Keyed tables declare `primary_key_lsm_v1`. Cellar manages the 4 KiB-aligned full-table PK LSM-SST via `AddPkSst`, `ReplacePkSstRuns` and `RemovePkSst`. The index, manifest and row DVs share atomic publication and GC rules.
 
 1. **Full-table unique primary-key semantics and cross-partition update atomicity:**
    - Partitioning columns are independent of the primary key; uniqueness strictly spans the entire table and never degrades to per-partition uniqueness.
@@ -289,12 +266,18 @@ While aligning Cellar with Cayenne's Object-Native Metastore, BrewDB **explicitl
 
    - **Order-preserving composite key encoding:** Encodes multi-column primary keys into raw byte slices directly comparable via `memcmp` with zero SQL type deserialization during binary search or multi-way merge.
    - **16-key restart prefix compression & Split-Block Bloom / Ribbon Filter (`pk_sst_bloom_bits_per_key = 10`):** Rejects 99%+ of absent keys and uniqueness checks directly in cached Filter Blocks with zero Data Block disk I/O.
-   - **Compact `PkLocatorValue`:** `{ op: Put(1) | Delete(2), file_seq: FileSeq(u64), row_idx: u32, seq: SequenceNumber(i64) }`, driving snapshot visibility by per-table `seq` and resolving file paths through `TableState`'s `FileSeq ↔ relative path` map.
+   - **Compact `PkLocatorValue`:** `{ op: Put(1) | Delete(2), file_seq: FileSeq(u64), row_idx: u32, seq: SequenceNumber(i64) }`, driving snapshot visibility by per-table `seq`. Derive paths directly from file numbers.
 3. **L0 / L1+ levels, independent Index Compaction, and `batch_lookup` / `batch_fetch`:**
    - **L0 / L1+ structure:** L0 allows multiple key-overlapping `SortedRun`s (each keyed commit or Mem-tier Checkpoint appends an L0 SST via `AddPkSst` in the same record as its data files). Reaching `pk_l0_compaction_trigger` (default `4`) or L1+ level byte budgets triggers independent **Index Compaction**, merging target SSTs into non-overlapping L1+ SSTs published atomically via `ReplacePkSstRuns` (**zero `.vortex` data file rewrites**).
    - **Safe tombstone reclamation:** A `PkEntryOp::Delete` tombstone is physically dropped only when BOTH ① `tombstone.seq <= safe_prune_seq` (strictly respecting `inline_rows_floor`, pruned floor, and unresolved `Prepare` Cutoff Cap) AND ② the merge targets the bottommost level (or no deeper SST has an overlapping `[min_key, max_key]` range).
    - **`batch_lookup` & `batch_fetch`:** Accepts unsorted/duplicate/missing primary keys, deduplicates and sorts them, probes transaction private buffers and Mem-tier first, then searches `TableState`'s L0 → L1+ runs (at most 1 candidate SST per L1+ level via `min_key`/`max_key` binary search, taking the newest entry with `seq <= snapshot_seq`; `Delete` stops lookup). Groups hits by `(FileSeq ascending, RowIdx ascending)` for sequential `VortexReader` part/block fetches and restores input order/duplicates while keeping physical coordinates strictly encapsulated inside `brew-cellar`.
    - **Optional secondary skipping segments:** Accelerated skipping segments such as 64-bit `3-gram` text signatures live under `data/<table_id>/index/sec/<index_id>/<file_id>.idx` as optional `TableState` entries with full-scan fallback when absent.
+
+#### Consistency between PK lookup and scans
+
+- Pin one Snapshot for a full-key lookup. Resolve the private write set, Mem-tier and corresponding tombstones before consulting that version’s authoritative PK index. The latest visible `Delete` returns absent. A `Put` resolves directly to a path and row without reading manifests or row DVs. Ordinary scans still prune manifests and filter DVs. Only a complete index covering the pinned version qualifies.
+- Inserts and updates publish `Put` and invalidate superseded positions for scans. Predicate deletes, TTL and whole-file or partition removal must enumerate affected live keys, recheck concurrent changes and atomically publish tombstones with scan-side changes. Reject publication if this cannot be maintained. Data compaction relocates only keys still pointing at their original positions, preserves logical versions and gives relocated pointers precedence in the new snapshot. Older snapshots retain old SSTs and files.
+- Generic Vortex footer metadata carries `cellar.schema_id` and `cellar.file_seq`. The physical schema carries stable field IDs. Cellar resolves historical and target schemas in the pinned Snapshot by `ColumnId` and applies §5.2 defaults and widenings. Verify file identity, footer checksum, schema and row bounds. Missing, corrupt or mismatched data is an error and must never produce a key miss.
 
 ### 5.2 Metadata-only Schema, Partition, and Sort Order evolution
 
@@ -326,7 +309,7 @@ GC runs on the writer or a dedicated GC unit; **readers write nothing (zero read
 
 Executed by `brew-cellar` / `catalog::object_native::Collector` alongside checkpoints **without any durable pending-deletion list**:
 1. **Two-step store-clock stamping:** Records each newly observed `floor`'s commit and stamps it with the **`LastModified` of a subsequent higher-commit Head** (guaranteeing the timestamp post-dates floor publication). Once a still-later Head's `LastModified` advances **`10 min` (Log Retention)** past that stamp, reclamation proceeds (restarts re-stamp the current `floor`, only delaying deletion).
-2. **`floor_checkpoint` BLAKE3 anti-resurrection check:** Before deleting any checkpoint object, verifies `checkpoints/<floor>`'s BLAKE3 digest matches `head.floor_checkpoint` (defeating a fenced writer's delayed upload recreating a deleted checkpoint with different bytes). Deletes `wal/` batches and spilled `records/` at or below `floor`, plus older checkpoint objects **not referenced by `checkpoints/<floor>`'s Pack list**.
+2. **Protect shared leaves.** Verify the BLAKE3 digest of `checkpoints/<floor>` against `head.floor_checkpoint` before collection. Delete covered batches and spills only after the safety interval. Traverse the current root, retained versions, protected generations and unresolved prepares. Retire only unreachable older roots and leaves, rechecking concurrent publication. Stop on uncertain reachability. Ledger reclaims managed metadata under the same version retention rules.
 
 #### Part 2: Retired data files, Deletion Vectors, blobs, and replaced generation deltas
 
@@ -337,7 +320,7 @@ Executed by `brew-cellar` / `catalog::object_native::Collector` alongside checkp
 
 #### Part 3: Orphan sweep and unfinished multipart upload abort
 
-1. **Retire—never delete directly:** Periodically (once on open, then at most every **15 min** per table), the orphan sweep `LIST`s the table data prefix—the only listing in normal operation. An object is judged orphaned only if ① absent from live state and `retired`, ② absent from this process's `UncommittedFiles`, and ③ store-clock age **`head.LastModified - obj.LastModified > 1 h`**. The sweep **never deletes directly**; it commits a lease-fenced **`RetireFiles`** record (which fails harmlessly if this writer was fenced), handing deletion to Part 2 after `T`.
+1. **Retire—never delete directly:** Periodically (once on open, then at most every **15 min** per table), the orphan sweep `LIST`s the table data and manifest leaf prefixes—the only listing in normal operation. An object is judged orphaned only if ① absent from live state and `retired`, ② absent from this process's `UncommittedFiles`, and ③ store-clock age **`head.LastModified - obj.LastModified > 1 h`**. The sweep **never deletes directly**; it commits a lease-fenced **`RetireFiles`** record (which fails harmlessly if this writer was fenced), handing deletion to Part 2 after `T`.
 2. **Aborting unfinished multipart uploads:** After listing objects, pages through unfinished uploads (S3 `ListMultipartUploads`; locally `<key>#<n>` staging files with `n >= 1`, never the `#0` lock), aborting any upload not held open by this process and older than `1 h` on the store clock (after verifying the writer's gate is open and a Head read still shows this instance's lease generation). Graceful shutdown waits up to 10 s for in-flight aborts of cancelled local uploads.
 
 ## 7. Compaction (in-place `ReplaceFiles`, horizontal/vertical strategies, and manual `REWRITE`)
@@ -367,7 +350,7 @@ Maintenance beside the writer leases file sets with in-state generation fencing;
 
 ### 8.1 Protocol constants and tunable parameters
 
-Protocol constants (`H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` / `16 KiB` spill, `newest_payload <= 4 MiB`, batch index max `1,024`, checkpoint cadence `8` / backpressure `32`, log retention `10 min`, `T = 1 h`, `S = 1 s`, `G = 10 s`, Evidence Horizon `1 h`, Lease `30 s`, `MAX_PACKS = 16`, `INLINE_DELETES_MAX_BYTES = 4 KiB`, `INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`, `DELETION_VECTOR_RECLAIM_TRIGGER = 64`) are fixed protocol invariants (see [ledger-txn.md](ledger-txn.md) Section 4.2). Tunable parameters for `brew-vortex` and Cellar maintenance (table-scoped fields declare `table_overridable = true` in `brew-common::config` so table-level `SetConfig` Actions reuse sparse `TableConfigOverrides` directly and reject non-overridable fields):
+Protocol constants (`H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` / `16 KiB` spill, `newest_payload <= 4 MiB`, batch index max `1,024`, checkpoint cadence `8` / backpressure `32`, log retention `10 min`, `T = 1 h`, `S = 1 s`, `G = 10 s`, Evidence Horizon `1 h`, Lease `30 s`, `INLINE_DELETES_MAX_BYTES = 4 KiB`, `INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`, `DELETION_VECTOR_RECLAIM_TRIGGER = 64`) are fixed protocol invariants (see [ledger-txn.md](ledger-txn.md) Section 4.2). Tunable parameters for `brew-vortex` and Cellar maintenance (table-scoped fields declare `table_overridable = true` in `brew-common::config` so table-level `SetConfig` Actions reuse sparse `TableConfigOverrides` directly and reject non-overridable fields):
 
 | # | Parameter | Default | Scope | Role and tuning guidance |
 | --- | --- | --- | --- | --- |
@@ -393,7 +376,7 @@ Protocol constants (`H = 128 KiB`, `B = 64 KiB`, `K = 64`, `R = 32 KiB` / `16 Ki
 | --- | --- | --- | --- |
 | 1 | **Official Vortex cross-interop + 13 `main`-parity codecs & `Chooser`/`tally` gate** | Cross-read/write with official Vortex reference under `vortex_interop_strict_standard = true`; benchmark all 7 integer + 6 string codecs, `ALP`, `SHARED_TABLE`/`SHARED_DICT`, `Sampled` vs. `Exhaustive`, and `tally` on ClickBench samples | 100% exact standard interop; zero compression/scan regression vs. `main`; `Sampled` within `< 2%` ratio of `Exhaustive`; no codec `> 5%` time with `< 1%` keep rate; Head `features` declares `vortex_brew_ext_v1` |
 | 2 | **`brew-vector` compressed mapping & 2-layer late materialization** | Combine `Rle`/`BitPacked`/`Dictionary`/`Fsst`/`StringView` and deep-cascade `.vortex` columns with static predicates, Runtime Filters, and Deletion Vectors vs. forced `Flat` scan | 100% row and NULL parity; zero projected-column bytes read for zero-hit Parts; managed blocks zero-copy `Pinned` with zero pin leaks |
-| 3 | **Content-defined incremental Checkpoint Packs & integrity checks** | Chain hundreds of incremental Checkpoints verifying delta page encoding, `MAX_PACKS = 16`, `< 50%` sparse rewrite; flip 1 bit in a page/index or supply a non-pack checkpoint | Write amplification scales with delta size; cold open issues `<= 16` parallel Pack reads; any corruption or non-pack object fails closed; negative controls reusing non-`floor` pages or deleting `floor`-referenced Packs fail model checks |
+| 3 | **Ranges and manifest checkpoints** | Concurrent allocation, conflicts, ambiguity, restart, takeover, overflow, scattered deletes, reclustering, corrupt references, shared-leaf GC and PK lookup against scans | No reuse or overwrite. Preserve old versions and reject corruption. Count I/O to verify full-key probes skip manifests and DVs across TTL, concurrent relocation and schema changes |
 | 4 | **Mem-tier Seal & Checkpoint atomicity (Invariant I16)** | Inject process kills between Seal and Checkpoint flush comparing single-record (register generation + clear shadow) vs. two-commit negative control; test post-capture `seq` reservation control | Single-record recovery yields exact 1 copy per key (zero duplicates, zero loss); split-commit control reproduces duplicate keys; post-capture reservation control reproduces shadow resurrecting deleted key |
 | 5 | **Deletion Vector merging, `<= 4 KiB` inlining, concurrent load & coverage** | Verify `<= 4 KiB` sets emit `AddInlineDeleteFiles` (refused by older builds), multi-segment deletes merge into `delete_sequence` `delete_<uuidv7>.arrow`, parallel cold open (64/8), 64-DV rewrite trigger, and `inline_rows_floor`/pruned-floor/`Prepare` cutoff caps | All coverage bounds hold; short DV read fails explicitly; negative control omitting `inline_rows_floor` resurrects deleted inline rows |
 | 6 | **Full-table PK LSM-SST (4 KiB aligned + Bloom zero-page read + cross-partition update + independent Index Compaction), Schema/Partition/Sort evolution & explicit TTL** | Write 1M cross-day keyed rows triggering L0→L1+ Index Compaction: ① issue 10,000 missing-key lookups measuring Data Block I/O; ② test cross-day duplicate insert and cross-day PK migration; ③ verify `batch_lookup`/`batch_fetch` vs. full scan and old SST retirement after `T`; ④ test `initial_default`/`write_default`/drop-recreate/single-table multi-partition writes and batched TTL vs. rescuing updates and late inserts | All SSTs strictly 4 KiB aligned; near-zero Data Block I/O on misses (< 1% FP); cross-day duplicate insert fails with `ConstraintViolation`; cross-day migration commits in 1 record with exact 1 live row per view; Index Compaction writes `0` `.vortex` bytes; TTL never deletes rescued or unselected late rows |
