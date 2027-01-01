@@ -2,8 +2,10 @@
 //! the same publication revision. The ID key survives unregistering a name.
 mod codec;
 
-use crate::{Decision, Key, Ledger, LedgerRead, Namespace, Record, Revision, ScanOptions, WriteOp};
 use brew_common::{AttemptId, BrewError, BrewResult, DatabaseId};
+use brew_ledger::{
+    Decision, Key, Ledger, LedgerRead, Namespace, Record, Revision, ScanOptions, WriteOp,
+};
 use std::collections::BTreeMap;
 
 const SCAN_PAGE_SIZE: usize = 128;
@@ -233,7 +235,10 @@ impl<'a> DatabaseRegistry<'a> {
         index_op: WriteOp,
         value: Vec<u8>,
     ) -> BrewResult<Decision> {
-        let expected = index_op.expected();
+        let expected = match &index_op {
+            WriteOp::Put { expected, .. } | WriteOp::Check(expected) => *expected,
+            WriteOp::Delete(version) => Some(*version),
+        };
         let mut txn = self.ledger.begin(attempt).await?;
         let by_name = name_key(name);
         let by_id = id_key(id);

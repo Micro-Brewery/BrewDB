@@ -1,9 +1,7 @@
 //! Registry invariants through the public in-memory Ledger API.
+use brew_catalog::{DatabaseEntry, DatabaseRegistry};
 use brew_common::{AttemptId, BrewResult};
-use brew_ledger::{
-    DatabaseEntry, DatabaseRegistry, Decision, Key, Ledger, LedgerRead, MemoryLedger, Namespace,
-    Revision, WriteOp,
-};
+use brew_ledger::{Decision, Key, Ledger, LedgerRead, MemoryLedger, Namespace, Revision, WriteOp};
 use std::{
     sync::Barrier,
     task::{Context, Poll, Waker},

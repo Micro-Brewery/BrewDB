@@ -15,10 +15,10 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-filesystem` | Layer 0 | `brew-common` | 统一路径和 URI、文件句柄、能力探测、条件写与本地直通 I/O 降级。 | `brew-runtime` |
-| `brew-ledger` | Layer 1 | `brew-common` | BrewDB 级持久化元数据中心。管理 数据库注册信息（`DatabaseEntry`）、系统配置及账号等系统对象，并为托管表提供版本化元数据存储、原子提交与恢复。嵌入式后端为 SlateDB。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
+| `brew-ledger` | Layer 1 | `brew-common` | BrewDB 级持久化元数据中心。为系统对象与托管表提供版本化键值存储、快照、原子提交与恢复。业务模型、编码和索引由调用方管理。嵌入式后端为 SlateDB。 | 不依赖 Cellar、SQL 或外部元数据数据库 |
 | `brew-txn` | Layer 1 | `brew-common`, `brew-runtime` | 通用库级事务协议 Trait（`DatabaseTransactionManager`、`DatabaseTransaction`、`CommitParticipant`）、跨库 `TransactionCoordinator`（按需登记参与库，强制多库只读 / 单持久写库边界）与会话 `TransactionContext`（`Idle`/`InTransaction`/`Failed` + `TxnState` 双层状态机） | 不依赖具体存储格式或对象存储后端、不含 SQL 解析或 Catalog 逻辑 |
 | `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 定义 `CellarCatalog`、表元数据模型、状态回放和读写语义。内置对象原生实现及其事务协议。 | 不依赖 `brew-ledger`、 `brew-catalog`、SQL 解析/优化/执行层或重型第三方格式生态 |
-| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
+| `brew-catalog` | Layer 2 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` | 维护 `DatabaseEntry` 和数据库注册索引，负责统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 | 严禁绕过 `brew-cellar` 独立发布表定义；不持有物理数据文件所有权 |
 
 ### 1.2 一个表契约，两种元数据权威来源
 
@@ -120,13 +120,15 @@
 
 #### M1.2d · 数据库注册
 
-`brew-ledger` 的 [DatabaseRegistry](../../../crates/brew-ledger/src/database.rs) 在 `Namespace::System` 中维护一份持久化注册信息。`DatabaseEntry` 保存 `DatabaseId`、名称、引擎名和有序属性。版本取自 Ledger 的 `Revision`。名称按 UTF-8 字节精确匹配，保留库 `system` 由 Engine 管理。引擎解释属性，凭证应通过引用提供。
+`brew-catalog` 的 [DatabaseRegistry](../../../crates/brew-catalog/src/database.rs) 在 `Namespace::System` 中维护一份持久化注册信息。`DatabaseEntry` 保存 `DatabaseId`、名称、引擎名和有序属性。版本取自 Ledger 的 `Revision`。名称按 UTF-8 字节精确匹配，保留库 `system` 由 Engine 管理。引擎解释属性，凭证应通过引用提供。
 
 V1 使用 `database/format`、`database/name/<UTF-8 名称>` 和 `database/id/<16 字节 ID>`。名称索引值为原始 ID。ID 键的值依次为版本字节 1、ID、名称、引擎名、属性数量和按键升序排列的属性对。字符串为长度加 UTF-8 字节。数量和长度使用大端 u32。单字节 0 表示已删除。后端负责物理完整性校验。
 
 - 显式初始化格式标记。打开时在同一快照中核对格式、记录和双向映射。缺失标记、未知格式或损坏均导致打开失败，禁止自动建空库。
 - 名称索引指向 ID，ID 键保存条目。创建要求两键都不存在。更新与删除要求两键匹配同一预期版本。两键在同一事务发布。更新保留名称和 ID。丢应答后先按原 `AttemptId` 查询决议，重试复用原条目、条件和尝试 ID。
 - 删除注册时释放名称并保留 ID 标记，防止新库访问旧库的 `Namespace::Database`。每个已删除的 ID 占一个键，枚举时跳过。库内数据清理另行处理。
+
+注册表管理跨重启保留的数据库名称、身份和版本。规划中的 `CatalogSet` 按 SQL 命名空间组织对象，负责同组名称冲突和事务可见性。数据库注册直接复用 Ledger 快照和条件写，不维护第二套版本链。
 
 **M3.4 装配边界**。`brew-engine` 的 `DatabaseManager` 按需打开并复用 `AttachedDatabase`，卸载仅释放运行时挂载。私有构造方法按引擎名分派。Cellar 先接入托管 `BrewCatalog`，独立模式接入后按属性选择 `ObjectNativeCatalog`。两种模式共享 Cellar 引擎。未知引擎打开失败。暂不引入独立工厂或扩展注册接口。
 
