@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use brew_common::ConfigExtension;
-use brew_common::{BrewError, DatabaseId, QueryId};
+use brew_common::{BrewError, QueryId};
 
 use crate::config::BufferManagerConfig;
 use crate::io::{IoManager, IoPriority};
@@ -38,7 +38,7 @@ use crate::memory::{
     MemoryManager, MemoryPool, MemoryReservation, MemoryTracker, SoftReclaimGuard, SoftReclaimHook,
     SoftReclaimStage,
 };
-use brew_filesystem::{FileHandle, FileId, FileIdentity};
+use brew_filesystem::{FileHandle, FileIdentity};
 
 // S3-FIFO uses a saturating two-bit reuse counter and distinct queue state tags.
 const MAX_S3FIFO_FREQ: u8 = 3;
@@ -48,52 +48,23 @@ const QUEUE_EVICTED: u8 = 2;
 
 /// Globally unique shared block cache identifier (`docs/zh/design/runtime.md` §5.1).
 ///
-/// Combines `(db_id, file_id, file_version, block_index)` so cross-database, cross-file,
-/// and same-path file-replacement collisions are impossible.
+/// The file owner assigns a stable block layout to each immutable file version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BlockId {
-    /// Owning database identifier.
-    pub db_id: DatabaseId,
-    /// Immutable physical file identifier.
-    pub file_id: FileId,
-    /// Monotonic physical version tag guarding against same-path replacement.
-    pub file_version: u64,
-    /// Logical block index within the physical file.
+    pub file: FileIdentity,
     pub block_index: u32,
 }
 
 impl BlockId {
-    /// Constructs a new [`BlockId`].
     #[inline]
-    pub const fn new(
-        db_id: DatabaseId,
-        file_id: FileId,
-        file_version: u64,
-        block_index: u32,
-    ) -> Self {
-        Self {
-            db_id,
-            file_id,
-            file_version,
-            block_index,
-        }
-    }
-
-    /// Constructs a [`BlockId`] from a bound [`FileIdentity`] and `block_index`.
-    #[inline]
-    pub const fn from_file_identity(identity: FileIdentity, block_index: u32) -> Self {
-        Self {
-            db_id: identity.db_id,
-            file_id: identity.file_id,
-            file_version: identity.file_version,
-            block_index,
-        }
+    pub const fn new(file: FileIdentity, block_index: u32) -> Self {
+        Self { file, block_index }
     }
 
     /// Returns the physical version tag (`file_version`).
     #[inline]
     pub const fn version_tag(self) -> u64 {
-        self.file_version
+        self.file.file_version
     }
 }
 
@@ -101,8 +72,8 @@ impl fmt::Display for BlockId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}:{}:v{}#{}",
-            self.db_id, self.file_id, self.file_version, self.block_index
+            "{}:v{}#{}",
+            self.file.file_id, self.file.file_version, self.block_index
         )
     }
 }
@@ -821,6 +792,9 @@ impl BufferManagerInner {
         block_id: BlockId,
         count_hit: bool,
     ) -> Result<Option<CachedBlockPin>, BrewError> {
+        if block_id.file.file_id.is_nil() {
+            return Err(BrewError::invalid_input("nil physical file ID"));
+        }
         let maybe_entry = {
             let shard = self.shards[shard_idx]
                 .read()
@@ -1286,6 +1260,12 @@ impl BufferManager {
             )));
         }
 
+        if block_id.file != handle.identity() {
+            return Err(BrewError::invalid_input(
+                "block and file handle identities differ",
+            ));
+        }
+
         // Fast-path check before estimating or issuing I/O.
         if let Some(pin) = self.pin(query_id, block_id)? {
             return Ok(pin);
@@ -1490,11 +1470,9 @@ fn mix64(mut z: u64) -> u64 {
 
 #[inline]
 fn hash_block_id(id: BlockId) -> u64 {
-    let db = id.db_id.as_u128();
-    let file = id.file_id.as_u128();
-    let mut h = mix64(db as u64 ^ ((db >> 64) as u64).rotate_left(17));
-    h ^= mix64(file as u64 ^ ((file >> 64) as u64).rotate_left(29));
-    h ^= mix64(id.file_version.wrapping_add(0x9E37_79B9_7F4A_7C15));
+    let file = id.file.file_id.as_u128();
+    let mut h = mix64(file as u64 ^ ((file >> 64) as u64).rotate_left(29));
+    h ^= mix64(id.file.file_version.wrapping_add(0x9E37_79B9_7F4A_7C15));
     h ^= mix64((id.block_index as u64).wrapping_mul(0x517C_C1B7_2722_0A95));
     mix64(h)
 }

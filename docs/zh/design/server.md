@@ -174,6 +174,8 @@ pub struct SessionState {
 | **批量 API vs 显式 SQL 事务** | BrewTap 结构化批量流单次请求固定对应**一笔独立原子事务**，不跨请求加入显式 `BEGIN` 事务；普通 SQL 会话可跨多条请求共享显式事务 | 显式事务下任一已受理 SQL（含 `COPY TO`）失败或取消即进入 `Failed`，拒绝后续普通 SQL 直至 `ROLLBACK` 或 `COMMIT`（后者明确回报未提交） |
 | **提交结果未知（`CommitOutcomeUnknown`）** | 当 Head CAS 遇存储超时/断连陷入 `unresolved`，或跨表 2PC 读回 `decision` 时 `intent` 已消失，**严禁伪报已回滚或静默重发新 attempt** | 返回结构化错误：`ErrorKind::CommitOutcomeUnknown`（`retryable = false`），必须附带 **`txn_id`**、受影响 `table_ids`、`attempt_id` 与核查指引；写节点对受影响表目录读最多阻塞 **`READ_BACK_WAIT = 1 min`** 并在后台经新租约代际接管收敛，客户端必须通过业务主键/幂等查询核实后再决定是否重试 |
 
+协议的 `table_ids` 由事务参与者提供。通用错误通过上下文携带诊断信息，协议层不得从错误文本解析身份。
+
 ## 3. BrewTap V1 原生客户端协议（`brew-tap` 与 `brewtap` CLI）
 
 > **命名与 L1 边界声明**：协议唯一正式名称为 **BrewTap**（小写 `brewtap`）。严格遵守 L1（[architecture.md](../arch/architecture.md) 第 1 节）已裁定边界：BrewTap V1 实行**单会话严格单在途请求**（不做 SQL Pipelining 或单连接多路复用），且流控采用**单块大小上限 + 纳入 `MemoryManager` 预算的有界缓冲 + TCP 背压**（**不引入协议级 Credit 或逐块 ACK**）。
@@ -382,7 +384,7 @@ pub trait Authorizer: Send + Sync {
         principal: &AuthenticatedPrincipal,
         action: PrivilegeAction,
         object: &AuthzObject,
-        catalog_commit: CommitNumber,
+        catalog_commit: brew_ledger::Revision,
     ) -> Result<(), BrewError>;
 
     /// 返回当前主体在 system 诊断视图中是否可见目标账号的敏感行（SQL 文本、参数、详细 Profile）。
@@ -390,7 +392,7 @@ pub trait Authorizer: Send + Sync {
         &self,
         principal: &AuthenticatedPrincipal,
         target_owner: UserId,
-        catalog_commit: CommitNumber,
+        catalog_commit: brew_ledger::Revision,
     ) -> bool;
 }
 ```

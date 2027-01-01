@@ -139,9 +139,9 @@ dependencies = [
  "brew-filesystem",
  "brew-pipeline",
  "brew-runtime",
- "brew-txn",
  "brew-vector",
  "brew-vortex",
+ "libc",
 ]
 
 [[package]]

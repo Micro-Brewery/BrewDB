@@ -218,6 +218,9 @@ impl LocalFileSystem {
                 "rooted filesystems only allow key operations",
             ));
         }
+        if opts.identity.file_id.is_nil() {
+            return Err(BrewError::invalid_input("nil physical file ID"));
+        }
         let path = resolve_local_path(path_or_uri)?;
 
         // Upfront capability check BEFORE touching the filesystem (zero side effects on failure).
@@ -523,7 +526,7 @@ impl FileHandle {
         &self.path
     }
 
-    /// Returns the bound [`FileIdentity`] (`db_id`, `file_id`, `file_version`).
+    /// Returns the bound [`FileIdentity`] (`file_id`, `file_version`).
     #[inline]
     pub const fn identity(&self) -> FileIdentity {
         self.identity

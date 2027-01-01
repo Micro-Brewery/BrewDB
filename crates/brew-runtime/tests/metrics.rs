@@ -3,7 +3,7 @@ use std::alloc::Layout;
 use std::sync::Arc;
 
 use brew_common::{
-    Counter, DatabaseId, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
+    Counter, MetricDescriptor, MetricKind, MetricUnit, MetricValue, MetricsRegistry,
     MetricsSnapshot, QueryId,
 };
 use brew_filesystem::{FileId, FileIdentity, LocalFileSystem};
@@ -105,9 +105,8 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
     pool.submit_fn(query, TaskPriority::Interactive, |_| {})
         .unwrap();
     pool.shutdown_graceful();
-    let db = DatabaseId::new_v7();
     let file = FileId::new_v7();
-    let block = BlockId::new(db, file, 1, 0);
+    let block = BlockId::new(FileIdentity::new(file, 1), 0);
     let pin = cache.insert_and_pin(query, block, vec![5; 4096]).unwrap();
     let second = cache.pin(query, block).unwrap().unwrap();
     let path = std::env::temp_dir().join(format!("brew-metrics-{file}"));
@@ -115,7 +114,7 @@ fn service_registry_samples_the_shared_runtime_without_retaining_managers() {
         .open(
             path.to_str().unwrap(),
             brew_runtime::OpenPurpose::TempSpill
-                .options(FileIdentity::new(db, file, 1))
+                .options(FileIdentity::new(file, 1))
                 .with_direct_io(false),
         )
         .unwrap();

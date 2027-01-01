@@ -1,9 +1,75 @@
 //! Checked table metadata. Version numbers are local to the table and independent
 //! of SQL schema identities, commit numbers and row sequence numbers.
-use brew_common::{
-    BrewError, BrewResult, ColumnId, Field, LogicalType, TableConfigOverrides, TableId,
-};
+use brew_common::{BrewError, BrewResult, Field, LogicalType, TableConfigOverrides};
 use std::collections::{BTreeMap, BTreeSet};
+use std::{fmt, str::FromStr};
+
+brew_common::define_uuid_v7_id!(
+    /// Stable identity of a Cellar table across renames and metadata revisions.
+    TableId,
+    ordered = true
+);
+
+/// Stable per-table column identifier (aligned with Iceberg Field ID).
+///
+/// Preserved across column renames and reorders; never reused after drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+#[repr(transparent)]
+pub struct ColumnId(u32);
+
+impl ColumnId {
+    /// Zero sentinel column identifier.
+    pub const ZERO: Self = Self(0);
+    /// Maximum representable column identifier.
+    pub const MAX: Self = Self(u32::MAX);
+
+    #[inline]
+    pub const fn new(value: u32) -> Self {
+        Self(value)
+    }
+
+    #[inline]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn next_checked(self) -> Option<Self> {
+        self.checked_add(1)
+    }
+
+    #[inline]
+    pub const fn checked_add(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_add(rhs) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+
+    #[inline]
+    pub const fn checked_sub(self, rhs: u32) -> Option<Self> {
+        match self.0.checked_sub(rhs) {
+            Some(v) => Some(Self(v)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Display for ColumnId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for ColumnId {
+    type Err = BrewError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        s.parse::<u32>()
+            .map(Self)
+            .map_err(|e| BrewError::invalid_input(format!("invalid ColumnId `{s}`: {e}")))
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableFeatures {

@@ -1,6 +1,9 @@
 //! Deterministic transitions and logical checkpoints for one table.
-use crate::{Action, Commit, DataFile, GenerationId, ManifestRoot, TableMetadata};
-use brew_common::{BrewError, BrewResult, CommitNumber, SequenceNumber};
+use crate::{
+    Action, Commit, CommitNumber, DataFile, GenerationId, ManifestRoot, SequenceNumber,
+    TableMetadata,
+};
+use brew_common::{BrewError, BrewResult};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;

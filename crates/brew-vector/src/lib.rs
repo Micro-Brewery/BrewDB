@@ -83,7 +83,7 @@ pub use brew_common::{Field, Schema};
 pub use buffer::{Buffer, BufferPin, ErasedBufferPin, Pod};
 pub use chunk::Chunk;
 pub use data::{Data, ListOffsets};
-pub use dict::{DictCodes, DictIdentity, SharedDictValuesId};
+pub use dict::{DictCodes, DictId, DictIdentity, SharedDictValuesId};
 pub use form::{
     BitPackLayout, Form, FormKind, FsstSymbolTable, SequenceValue, fastlanes_u64_lane_and_step,
     pack_fastlanes_1024_block, rle_run_index_for_row, unpack_bit_packed_row,

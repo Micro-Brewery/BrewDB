@@ -8,16 +8,28 @@
 
 ## 1. Cellar 模块边界、统一存储路径与终态键直写
 
+<a id="catalog-contract"></a>
+### 多级目录、表句柄与快照
+
+M2.1c 在 [catalog.rs](../../../crates/brew-cellar/src/catalog.rs) 定义可动态分发的异步 `CellarCatalog`。测试使用私有内存适配器。真实持久化与崩溃恢复分别由后续托管和独立实现验收。
+
+- **分段身份**。`NamespaceIdent` 是非空名称段序列。`["a.b"]` 与 `["a", "b"]` 不同。根枚举使用 `None`，每次只返回直接子级。`TableIdent` 另存表名。SQL 解析、大小写和托管层级限制归 BrewDB。首版仅允许重命名或删除空命名空间。
+- **表句柄**。[Table](../../../crates/brew-cellar/src/table.rs) 保存打开时的名称、稳定 `TableId` 和共享 Catalog。创建和打开先解析身份，后续按 ID 访问。改名不会使句柄转向其他表。同名重建必须分配新 ID，按名删除和改名须同时匹配预期 ID。 托管模式由 `BrewCatalog` 显式映射 SQL 表和列身份到 Cellar。原生建表可以复用 UUID 值，两侧保留独立类型。
+- **版本**。[Snapshot](../../../crates/brew-cellar/src/snapshot.rs) 固定一份 `Arc<TableState>`。最新读取按 Catalog 一致性策略选取版本，指定提交号只能返回该版本。不可用时返回错误。读取旧版本不能从当前时间重新开始计算保留期，后端须证明原文件仍受保护。克隆共享本地 Pin，最后一个引用释放时解除。远端 GC 仍由保留期约束。
+- **事务读取**。`SnapshotSet` 按表固定一次，禁止覆盖第一次选择的版本。各表独立选取快照，共用一个单调时钟域。Linux 默认使用 `CLOCK_BOOTTIME`，其他平台须通过 `Snapshot::with_clock` 注入休眠时仍前进的共享时钟。同一次启动的计时值不能持久化后跨重启复用。缓存最早截止时间，读新 Morsel 前可常数时间检查。详见第 4 节。
+- **提交**。`commit_many` 要求非空、每表一次、同一尝试 ID。用每张表的下一提交号校验版本，在同一决议中发布所有变更，按输入顺序返回快照。单表提交复用这一入口。已确认冲突不得部分生效。应答丢失时保留原尝试 ID，调用 `CellarCatalog::resolve` 获取 `CommitStatus`。目录按尝试 ID 核实整批提交，表句柄不提供决议查询。`Committed` 表示已提交，只有 `Aborted` 允许换新尝试 ID。`Unknown` 表示查询成功但结果未定，查询失败返回 `Err`。后两种情况都必须保留原 ID 与文件引用。相同尝试 ID 不能绑定另一组变更。跨表原子写不提供跨表快照隔离。
+- **文件号段**。`reserve_file_seq` 按表独立确认分配，不改变提交号和行序列。禁止根据历史快照回退分配上界。
+
 ### 1.1 Crate 职责与 Catalog 边界
 
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | 自研 Vortex 列式文件编解码器与 Reader/Writer：Row Group / Part 物理布局、13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、同步 Footer 统计与 HLL/KMV Sketch、谓词/Runtime Filter 裁剪与延迟取列、到 `brew-vector` 压缩态直映；实现统一 `FileFormat` 契约 | **零重第三方格式依赖（严禁引入 `arrow`/`parquet`/`csv`）**、零 SQL/Catalog/事务/网络依赖；不感知 Head Log 或表状态 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `state.apply(&commit)`、清单根与共享叶、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `state.apply(&commit)`、清单根与共享叶、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-txn`, `brew-ledger`, `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
 
 ### Catalog 与表引擎
 
-`brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，其 `object_native` 子模块实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
+`brew-cellar` 自包含表格式、Action、`TableState`、快照、读写、主键索引与维护。内部 `catalog` 模块定义 `CellarCatalog`，后续 `object_native` 子模块将实现 `ObjectNativeCatalog`，包含 Registry、Head Log、Lease、Checkpoint 和跨表 2PC。它们随 Cellar 交付，不拆分额外的日志或原生 Catalog crate。
 
 BrewDB 从外部注入 `BrewCatalog`。表读写及维护只消费已确认读视图、版本和提交结果。GC 以选定 Catalog 的可达集为准。托管模式不扫描独立模式的日志目录。两种模式的元数据归属及失败恢复见 [Catalog 契约](ledger-txn.md)。
 
@@ -137,7 +149,7 @@ flowchart LR
 1. **连续窗口采样 `Chooser`**：默认 `ChooserMode::Sampled` 在 `122,880` 行 Row Group 上抽取 **`8,192` 行连续窗口样本**（严禁纯随机逐行抽样以保留相邻局部性）定型最优编码树并整组重放；比较 `Plain` 时留 **`CODED_SLACK = 64` 字节**防尾段抖动；保留 `ChooserMode::Exhaustive` 离线对照（目标压缩比差距 `< 2%`）。
 2. **`tally` 观测门禁**：轻原子统计各编码 `offers`/`kept`/`encode_nanos`，导出至 `system` 指标；门禁要求任何消耗 **`> 5%`** 总编码耗时且采纳率 **`< 1%`** 的候选编码必须收紧预筛。
 3. **扫描边界至 `brew-vector` 11 种受控 `Form` 直映与两层延迟物化**：`Constant` → `Form::Constant`、`Rle`（平均游程 `>= 3`）→ `Form::Rle`、等差 `Strided` → `Form::Sequence`、`BitPacked` → `Form::BitPacked`、`Dict`/`SHARED_DICT` → `Form::Dictionary`、`Fsst`/`SHARED_TABLE` → `Form::Fsst`、`Plain` → `Form::StringView`、`Struct`/`List` → 同构嵌套，过深级联在扫描边界向量化规整为 `Form::Flat`/`StringView`。扫描时先凭 File/Part 统计叠加静态谓词与 Runtime Filter 裁剪，再仅读谓词列求 `Selection` 并叠加 Deletion Vector，零命中 Part 零读取其余投影列。
-4. **可选表列级全局字典（`global_dictionary_v1`）**：沿用 `main` Cask 语义，允许在 Data Compaction 期间按列跨文件共享追加式 `u32` 全局字典（单组 `>= 4,096` 行时去重率 `> 90%` 自动降级，表内构建预算上限 `512 MiB` 且受 Runtime 约束）。字典值块作为不可变 Blob 存放在 `data/<table_id>/blobs/<uuidv7>`，其代际与版本范围记录在 Cellar 表状态中并声明 Head `features` 包含 `global_dictionary_v1` 与 `vortex_brew_ext_v1`；旧字典对象按第 6 节三段式 GC 保留 `T = 1 h`。
+4. **可选表列级全局字典（`global_dictionary_v1`）**：沿用 `main` Cask 语义，允许在 Data Compaction 期间按列跨文件共享追加式 `u32` 全局字典（单组 `>= 4,096` 行时去重率 `> 90%` 自动降级，表内构建预算上限 `512 MiB` 且受 Runtime 约束）。字典值块作为不可变 Blob 存放在 `data/<table_id>/blobs/<uuidv7>`，其代际与版本范围记录在 Cellar 表状态中并声明 Head `features` 包含 `global_dictionary_v1` 与 `vortex_brew_ext_v1`；旧字典对象按第 6 节三段式 GC 保留 `T = 1 h`。 存储层为每个表列的字典代际分配并持久化独立的 `DictId`。只追加时保留 ID，重建、重编码或独立可写分叉时换新 ID。
 
 ## 3. 表状态机、确定性 `apply` 与清单快照
 

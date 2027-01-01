@@ -11,9 +11,9 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use brew_common::{ColumnId, ErrorKind, Field, LogicalType, Schema, StructField, TableId};
+use brew_common::{ErrorKind, Field, LogicalType, Schema, StructField};
 use brew_vector::{
-    BitPackLayout, Bitmap, Buffer, BufferPin, Chunk, Data, DictCodes, DictIdentity,
+    BitPackLayout, Bitmap, Buffer, BufferPin, Chunk, Data, DictCodes, DictId, DictIdentity,
     ErasedBufferPin, FASTLANES_BLOCK_ROWS, Form, FormKind, FsstSymbolTable, Interval, ListOffsets,
     MAX_VECTOR_CHUNK_SIZE, MIN_VECTOR_CHUNK_SIZE, PAGE_ALIGN, ScalarValue, Selection,
     SequenceValue, SharedDictValuesId, StringView, VECTOR_SIZE, Validity, Vector,
@@ -916,19 +916,22 @@ fn p1_2_dict_identity_aba_immunity_cross_file_and_mem_tier_safety() {
     .unwrap();
     assert!(!sb1.is_dict_code_space_compatible_with(&sb_unstable));
 
-    // 4. CellarGlobal + Mem-tier mixed read guard.
-    let t1 = TableId::new_v7();
-    let t2 = TableId::new_v7();
-    let c1 = ColumnId::new(7);
-    let g_v1 = DictIdentity::cellar_global(t1, c1, 1, 1);
-    let g_v5 = DictIdentity::cellar_global(t1, c1, 1, 5);
-    let g_gen2 = DictIdentity::cellar_global(t1, c1, 2, 1);
-    let g_other_tbl = DictIdentity::cellar_global(t2, c1, 1, 1);
-    assert!(g_v1.is_code_space_compatible(&g_v5));
-    assert!(!g_v1.is_code_space_compatible(&g_gen2));
-    assert!(!g_v1.is_code_space_compatible(&g_other_tbl));
+    // 4. Only stable versions of one append-only generation can merge codes.
+    let id = DictId::new_v7();
+    let g_v1 = DictIdentity::global(id, 1);
+    let g_v5 = DictIdentity::global(id.to_string().parse().unwrap(), 5);
+    let rebuilt = DictIdentity::global(DictId::new_v7(), 1);
+    let unknown = DictIdentity::global(DictId::nil(), 1);
+    assert!(g_v1.can_merge_codes(&g_v5, true, true));
+    assert!(!g_v1.can_merge_codes(&g_v5, false, true));
+    assert!(!g_v1.can_merge_codes(&g_v5, true, false));
+    assert!(!g_v1.is_code_space_compatible(&rebuilt));
+    assert!(!unknown.is_code_space_compatible(&unknown));
+    assert!(!g_v1.is_code_space_compatible(&unknown));
+    assert!(!g_v1.is_code_space_compatible(&DictIdentity::local(1)));
+    assert!(!g_v1.is_code_space_compatible(&DictIdentity::from_shared_values(&dict_vals_a)));
 
-    let cellar_b1 = Vector::new_dictionary(
+    let global_batch = Vector::new_dictionary(
         DictCodes::UInt32(Buffer::from_vec(vec![0u32, 1])),
         Arc::clone(&dict_vals_a),
         Validity::AllValid,
@@ -939,7 +942,7 @@ fn p1_2_dict_identity_aba_immunity_cross_file_and_mem_tier_safety() {
     let (mv, ma) = build_string_view_vec(&[b"us-east", b"eu-west"]);
     let mem_tier_batch =
         Vector::new_string_view(LogicalType::Utf8, mv, ma, Validity::AllValid).unwrap();
-    assert!(!cellar_b1.is_dict_code_space_compatible_with(&mem_tier_batch));
+    assert!(!global_batch.is_dict_code_space_compatible_with(&mem_tier_batch));
 }
 
 #[test]

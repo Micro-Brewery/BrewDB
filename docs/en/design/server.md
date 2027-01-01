@@ -174,6 +174,8 @@ The server layer exposes and enforces four explicit consistency contracts across
 | **Batch API vs. explicit SQL transaction** | Each BrewTap structured batch-stream request commits or rolls back atomically as **one standalone transaction** and never joins an explicit `BEGIN` transaction; ordinary SQL sessions share explicit transactions across requests | Any accepted SQL error or cancellation (including `COPY TO`) inside an explicit transaction moves the session to `Failed`, rejecting ordinary SQL until `ROLLBACK` or `COMMIT` (the latter explicitly reports uncommitted) |
 | **Uncertain commit outcome (`CommitOutcomeUnknown`)** | When Head CAS times out/disconnects into `unresolved`, or 2PC reads a `decision` after `intent` disappeared, **never misreport as rolled back and never blindly resend a fresh attempt** | Return structured `ErrorKind::CommitOutcomeUnknown` (`retryable = false`) carrying **`txn_id`**, affected `table_ids`, `attempt_id`, and verification instructions; writer blocks catalog reads on affected tables up to **`READ_BACK_WAIT = 1 min`** while converging via new-generation takeover, and clients must verify business state before retrying |
 
+Transaction participants supply protocol `table_ids`. Common errors carry diagnostic context. Protocol encoders must never parse IDs from error text.
+
 ## 3. BrewTap V1 Native Client Protocol (`brew-tap` and `brewtap` CLI)
 
 > **Naming & L1 Boundary Statement:** The sole official protocol name is **BrewTap** (lowercase `brewtap`). Strictly honoring L1 ([architecture.md](../arch/architecture.md) Section 1), BrewTap V1 enforces a **single in-flight request per session** (no SQL pipelining and no connection multiplexing) and performs flow control via **per-chunk size limits + bounded buffers counted in `MemoryManager` + TCP backpressure** (**no protocol-level credits or per-chunk ACKs**).
@@ -382,7 +384,7 @@ pub trait Authorizer: Send + Sync {
         principal: &AuthenticatedPrincipal,
         action: PrivilegeAction,
         object: &AuthzObject,
-        catalog_commit: CommitNumber,
+        catalog_commit: brew_ledger::Revision,
     ) -> Result<(), BrewError>;
 
     /// Determines whether the principal may view sensitive diagnostic fields (SQL text, params, detailed Profile) owned by target_owner.
@@ -390,7 +392,7 @@ pub trait Authorizer: Send + Sync {
         &self,
         principal: &AuthenticatedPrincipal,
         target_owner: UserId,
-        catalog_commit: CommitNumber,
+        catalog_commit: brew_ledger::Revision,
     ) -> bool;
 }
 ```

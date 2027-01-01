@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
-use brew_common::{ByteSize, DatabaseId, ErrorKind, Ratio};
+use brew_common::{ByteSize, ErrorKind, Ratio};
 use brew_filesystem::{FileId, FileIdentity, FsCapabilities, LocalFileSystem, resolve_local_path};
 use brew_runtime::{
     CachePolicy, IoManager, IoManagerConfig, IoPriority, MemoryManager, MemoryManagerConfig,
@@ -49,7 +49,7 @@ fn run_unaligned_and_tail_roundtrip(
 ) {
     let file_path = dir.join(format!("{label}_data.bin"));
     let path_str = file_path.to_str().unwrap();
-    let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+    let id = FileIdentity::new(FileId::new_v7(), 1);
 
     // 1. Sequential write ending in a non-4 KiB tail (`8192 + 37 = 8229` bytes, `runtime.md` §8 #7).
     let expected = deterministic_bytes(8192 + 37, 7);
@@ -195,7 +195,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
 
     // Read-only LocalFileSystem rejects PrivateDurableWrite upfront with ZERO file creation side effects.
     let ro_fs = LocalFileSystem::new(FsCapabilities::READ, false, 4096).unwrap();
-    let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+    let id = FileIdentity::new(FileId::new_v7(), 1);
     let err = ro_fs
         .open(missing_str, OpenPurpose::PrivateDurableWrite.options(id))
         .expect_err("read-only FS must reject PrivateDurableWrite upfront");
@@ -212,7 +212,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     let staged = dir.path().join("replaced.tmp");
     std::fs::write(&target, b"version-1-payload").unwrap();
 
-    let id_v1 = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+    let id_v1 = FileIdentity::new(FileId::new_v7(), 1);
     let uri = format!("file://{}", target.to_str().unwrap());
     let h_v1 = fs
         .open(&uri, OpenPurpose::ReadOnlyBlock.options(id_v1))
@@ -223,7 +223,7 @@ fn filesystem_capabilities_uri_routing_and_inode_identity_isolation() {
     let backend: &dyn brew_filesystem::FileSystem = &fs;
     futures_executor::block_on(backend.rename(staged.to_str().unwrap(), &uri)).unwrap();
 
-    let id_v2 = FileIdentity::new(id_v1.db_id, FileId::new_v7(), 2);
+    let id_v2 = FileIdentity::new(FileId::new_v7(), 2);
     let h_v2 = fs
         .open(&uri, OpenPurpose::ReadOnlyBlock.options(id_v2))
         .unwrap();
@@ -266,11 +266,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
     let probe_h = fs
         .open(
             probe_path.to_str().unwrap(),
-            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
-                DatabaseId::new_v7(),
-                FileId::new_v7(),
-                1,
-            )),
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(FileId::new_v7(), 1)),
         )
         .unwrap();
     let host_supports_direct = probe_h.is_direct_io_active();
@@ -332,11 +328,7 @@ fn o_direct_unaligned_and_tail_exactness_on_posix_and_linux_io_uring() {
             let rh = fs
                 .open(
                     async_file.to_str().unwrap(),
-                    OpenPurpose::ReadOnlyBlock.options(FileIdentity::new(
-                        DatabaseId::new_v7(),
-                        FileId::new_v7(),
-                        2,
-                    )),
+                    OpenPurpose::ReadOnlyBlock.options(FileIdentity::new(FileId::new_v7(), 2)),
                 )
                 .unwrap();
 
@@ -387,7 +379,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
         let dir = TempDirGuard::in_base(dev_shm, "brew_rt_tmpfs");
         let fs = LocalFileSystem::local(true, 4096).unwrap();
         let file_path = dir.path().join("spill_tmpfs.bin");
-        let id = FileIdentity::new(DatabaseId::new_v7(), FileId::new_v7(), 1);
+        let id = FileIdentity::new(FileId::new_v7(), 1);
 
         let handle = fs
             .open(
@@ -436,11 +428,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let h1 = no_dio_fs
         .open(
             f1.to_str().unwrap(),
-            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
-                DatabaseId::new_v7(),
-                FileId::new_v7(),
-                1,
-            )),
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(FileId::new_v7(), 1)),
         )
         .unwrap();
     assert!(!h1.is_direct_io_active());
@@ -458,11 +446,7 @@ fn tmpfs_and_simulated_direct_io_fallback_degrade_safely_to_buffered_io() {
     let h2 = live_fs
         .open(
             f2.to_str().unwrap(),
-            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
-                DatabaseId::new_v7(),
-                FileId::new_v7(),
-                1,
-            )),
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(FileId::new_v7(), 1)),
         )
         .unwrap();
     io.write_at(&h2, 0, &data, IoPriority::Normal).unwrap();
@@ -535,11 +519,7 @@ fn dual_resource_admission_reserved_15pct_commit_slots_and_readahead_shrink() {
     let fh = fs
         .open(
             fpath.to_str().unwrap(),
-            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(
-                DatabaseId::new_v7(),
-                FileId::new_v7(),
-                1,
-            )),
+            OpenPurpose::PrivateDurableWrite.options(FileIdentity::new(FileId::new_v7(), 1)),
         )
         .unwrap();
     io.fdatasync(&fh, IoPriority::CommitReserved)

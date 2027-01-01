@@ -295,44 +295,13 @@ Every physical operator lowers through `brew-pipeline::PipelineBuilder` into lin
 
 To eliminate any possibility of corrupt grouping, misjoined keys, or silent wrong answers across multi-file or mixed batches, every dictionary pass-through operator (Hash Aggregation, Hash Join, `DISTINCT`, equality comparison) MUST enforce the **`DictIdentity` code-space contract**:
 
-```rust
-/// Global identity proof for a dictionary code space, propagated alongside Form::Dictionary metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DictIdentity {
-    /// Local / single-file / RowGroup dictionary (including intra-file SHARED_DICT): never merge raw codes across instances.
-    Local { instance_id: u64 },
-    /// Same immutable Arc<Vector> value-vector pointer within this process (clones/slices of one dictionary).
-    SharedValuesArc { values_ptr: usize },
-    /// Cellar table-column global dictionary (global_dictionary_v1): code-space compatible across files
-    /// ONLY within the same (TableId, ColumnId, dict_generation) under strict append-only version progression.
-    CellarGlobal {
-        table_id: TableId,
-        column_id: ColumnId,
-        dict_generation: u64,
-        append_only_version: u64,
-    },
-}
-
-impl DictIdentity {
-    /// Returns true iff raw integer codes from two dictionary batches may be grouped/hashed/joined directly.
-    pub fn is_code_space_compatible(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::SharedValuesArc { values_ptr: a }, Self::SharedValuesArc { values_ptr: b }) => a == b,
-            (
-                Self::CellarGlobal { table_id: t1, column_id: c1, dict_generation: g1, .. },
-                Self::CellarGlobal { table_id: t2, column_id: c2, dict_generation: g2, .. },
-            ) => t1 == t2 && c1 == c2 && g1 == g2,
-            _ => false,
-        }
-    }
-}
-```
+See [DictIdentity](../../../crates/brew-vector/src/dict.rs). Local dictionaries cannot merge across batches. Shared dictionaries must reference the same live value vector. Global dictionaries use `Global { dict_id: DictId, append_only_version: u64 }`. Compatible versions share one non-nil ID and preserve every earlier code mapping.
 
 Four mandatory runtime guardrails:
 
 1. **Strictly forbidden to merge solely by `is_stable == true`:** `Form::Dictionary { codes, values, is_stable }`'s `is_stable` flag guarantees only intra-dictionary code uniqueness; operators are **strictly prohibited** from grouping, hashing, or joining raw codes across batches based on `is_stable` alone without verifying `DictIdentity`.
 2. **Dual condition required for pass-through:** Direct integer-code grouping/hashing/equi-join across multiple files or batches is allowed ONLY when ① `DictIdentity::is_code_space_compatible` holds (identical `Arc<Vector>` values or Cellar-proven same-table, same-column, same-generation append-only `global_dictionary_v1`) AND ② SQL equality matches code equality exactly (e.g., no case-insensitive/custom collation breaking code uniqueness, with `NULL` handled per operator semantics).
-3. **Automatic safe fallback on heterogeneous or mixed batches:** Whenever batches combine different `.vortex` files' local `Dict`/`SHARED_DICT`, different `dict_generation`s, or Mem-tier / Head Log inline `StringView`/`Flat` batches, the operator MUST automatically fall back before hash-table insertion to either:
+3. **Automatic safe fallback on heterogeneous or mixed batches:** Whenever batches combine different `.vortex` files' local `Dict`/`SHARED_DICT`, different `DictId`s, or Mem-tier / Head Log inline `StringView`/`Flat` batches, the operator MUST automatically fall back before hash-table insertion to either:
    - **Standard value decoding:** Decode to `StringView`/`Flat` and hash/compare actual values; or
    - **Unified re-encoding:** For high-repetition multi-file local dictionaries, map each file's distinct dictionary value vector once into an operator-private unified dictionary table and group/join on the unified codes.
 4. **Never compare raw codes for ordering:** Dictionary code assignment order does not represent value sort order; `ORDER BY`, `MIN`/`MAX` (unless sorted values are proven), and range joins must never compare raw codes.

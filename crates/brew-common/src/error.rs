@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::id::{AttemptId, QueryId, TableId, TxnId};
+use crate::id::{AttemptId, QueryId, TxnId};
 
 /// Result alias using [`BrewError`].
 pub type BrewResult<T> = Result<T, BrewError>;
@@ -228,7 +228,6 @@ pub struct ErrorMetadata {
     pub txn_id: Option<TxnId>,
     pub attempt_id: Option<AttemptId>,
     pub query_id: Option<QueryId>,
-    pub table_ids: Vec<TableId>,
     pub object_key: Option<String>,
     pub context: Vec<String>,
 }
@@ -320,8 +319,8 @@ impl BrewError {
         err
     }
 
-    pub fn query_expired(table_id: TableId, msg: impl Into<String>) -> Self {
-        Self::new(ErrorKind::QueryExpired, msg).with_table_id(table_id)
+    pub fn query_expired(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::QueryExpired, msg)
     }
 
     pub fn data_file_missing(object_key: impl Into<String>, msg: impl Into<String>) -> Self {
@@ -477,11 +476,6 @@ impl BrewError {
         self
     }
 
-    pub fn with_table_id(mut self, table_id: TableId) -> Self {
-        self.0.metadata.table_ids.push(table_id);
-        self
-    }
-
     pub fn with_object_key(mut self, key: impl Into<String>) -> Self {
         self.0.metadata.object_key = Some(key.into());
         self
@@ -508,16 +502,6 @@ impl fmt::Display for BrewError {
         }
         if let Some(attempt_id) = self.0.metadata.attempt_id {
             write!(f, " (attempt_id={attempt_id})")?;
-        }
-        if !self.0.metadata.table_ids.is_empty() {
-            write!(f, " (tables=")?;
-            for (i, table_id) in self.0.metadata.table_ids.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ",")?;
-                }
-                write!(f, "{table_id}")?;
-            }
-            write!(f, ")")?;
         }
         if let Some(key) = &self.0.metadata.object_key {
             write!(f, " (object={key})")?;
