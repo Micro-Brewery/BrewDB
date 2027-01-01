@@ -282,7 +282,7 @@ flowchart LR
 - **M1.2c-1** 将 MSRV 升至 Rust 1.91，统一 `object_store` 0.14.2。仅在 `brew-ledger-slate` 集成测试中引入 SlateDB 0.19.0，关闭默认特性。验证本地事务、持久确认和重开读取。
 - **M1.2c-2** 在 `brew-ledger-slate` 实现 `SlateLedger` 和私有 `SlateFileSystem`，通过 BrewDB `FileSystem` 访问存储。单独评审生产依赖边界。
 - **M1.2c-3a** 默认拒绝第二写者，支持本地前缀独占锁和对象存储显式接管。验证旧视图失效、暂停写入、丢应答及 SIGKILL 恢复。
-- **M1.2c-3b** 验证原生 GC 安全边界、Compaction、暂停写者恢复与历史决议保留策略。
+- **M1.2c-3b** 启用带元数据安全边界的原生 GC。验证压实、暂停写者恢复、回收中断及事务决议保留。
 - **M1.2c-3c** 接入指标并测量本地和对象存储的延迟、吞吐、恢复与请求放大。
 - **前置依赖**：`M1.1`。在选定的真实后端实现 Catalog 注册、数据库挂载和版本化读写，定义初始化、打开与格式校验。账号和系统设置在各自功能接入时复用相同机制。
 - **选型**：用同一组创建、条件更新、批量冲突、崩溃和重开轨迹评估候选后端，记录确认延迟、恢复时间、依赖和故障保证。评审后记录选型与限制。
@@ -694,6 +694,7 @@ cargo tree -p brewdb -i brew-runtime --edges features         # 不启用 brew-r
 cargo tree -p brew-filesystem --edges normal
 cargo test -p brew-filesystem --test store_contract_c1_c9
 # 为一次性 MinIO 测试桶设置 AWS_ENDPOINT、AWS_REGION、AWS_ACCESS_KEY_ID、AWS_SECRET_ACCESS_KEY 和 BREW_TEST_BUCKET。仅在本机 HTTP 测试时设置 AWS_ALLOW_HTTP=true。
+cargo test --locked -p brew-ledger-slate --features s3 --lib gc_tests::s3
 cargo test --locked -p brew-ledger-slate --features s3 --test s3
 cargo test -p brew-filesystem --features s3
 cargo test -p brew-runtime --features s3 --test fs_and_io    # MinIO (BREW_TEST_BUCKET)
