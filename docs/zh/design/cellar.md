@@ -13,7 +13,7 @@
 | Crate | 层级 | 直接内部依赖 | 核心职责边界 | 严禁越界行为 |
 | --- | --- | --- | --- | --- |
 | `brew-vortex` | Layer 1 | `brew-common`, `brew-vector`, `brew-runtime` | 自研 Vortex 列式文件编解码器与 Reader/Writer：Row Group / Part 物理布局、13 种 `main`-parity 整数/字符串编码（官方标准编码 + `brew.*` 扩展编码 ID）、采样 `Chooser` 与 `tally`、同步 Footer 统计与 HLL/KMV Sketch、谓词/Runtime Filter 裁剪与延迟取列、到 `brew-vector` 压缩态直映；实现统一 `FileFormat` 契约 | **零重第三方格式依赖（严禁引入 `arrow`/`parquet`/`csv`）**、零 SQL/Catalog/事务/网络依赖；不感知 Head Log 或表状态 |
-| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
+| `brew-cellar` | Layer 2 | `brew-common`, `brew-vector`, `brew-runtime`, `brew-pipeline`, `brew-filesystem`, `brew-txn`, `brew-vortex` | 表引擎在独立模式构建 `catalog/` Name Registry 与每表 Head Log、确定性 `apply(state, record)`、清单根与共享叶、双重编号（`commit`/`seq`）、原生 Mem-tier（Seal & Checkpoint）、键/位置 Deletion Vector、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计、显式时间列 TTL、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、旁路维护、跨表 2PC 与三段式无读侧写入 GC | 禁止依赖 `brew-catalog`、SQL 解析/优化/执行层（Layer 3）、`brew-formats`（`parquet`/`csv`）或 Layer 4 crate |
 
 ### Catalog 与表引擎
 
@@ -23,9 +23,9 @@ BrewDB 从外部注入 `BrewCatalog`。表读写及维护只消费已确认读�
 
 核心存储契约如下。
 1. **一表一作用域存储句柄（`TableStorage`）**：每张表绑定 `{filesystem, prefix, local_root}`，拒绝越界路径；所有数据文件、Deletion Vector、主键 LSM-SST 与 Blob 的读写删列全部经`brew-filesystem`执行（对象存储、耐久 `file://` 与 `mem://` 同码运行）。对象存储模式下本地磁盘仅作缓存（经 `BufferManager` S3-FIFO 与 Linux `io_uring + O_DIRECT` 加速），**严禁任何提交横跨本地盘与远端对象存储**。
-2. **终态键直写（彻底移除 `_staging/` 与拷贝）**：每个新 `.vortex` 文件直接写入终态唯一键 `data/<table_id>/<write_id>_<n>.vortex`，Deletion Vector 直接写入 `data/<table_id>/deletions/delete_<uuidv7>.arrow`，主键 LSM-SST 直接写入 `data/<table_id>/index/pk/<file_id>.sst`（表内相对路径 `index/pk/<file_id>.sst`），Blob 直接写入 `data/<table_id>/blobs/<uuidv7>`。提交记录命名该键即原子生效，写后零拷贝、零重命名；失败重试必须铸造新 `WriteId`/`UUIDv7`，绝不覆盖旧键。
+2. **终态键直写**。在写入前取得表内唯一的 `FileSeq`，按第 3 节推导不可变文件路径并执行仅创建写入。提交时原子发布元数据引用。重写文件必须分配新号，提交结果不明时先按提交凭证消歧。
 3. **已提交状态是存活集的唯一权威（严禁列表推断存活）**：扫描、Compaction 选文件、容量统计与写前校验**只能读取已提交表状态或本进程未提交文件登记表（`UncommittedFiles`）**。状态损坏或对象缺失必须直接报错，绝不回退 `LIST`（`LIST` 会错误采纳崩溃或被 Fence 写者的孤儿上传）。正常运行时**仅有孤儿清理（Orphan Sweep）执行 `LIST`**。
-4. **扁平表目录与相对路径定位**：表内所有代际共享扁平目录 `<table_id>/`（不按代际建子目录），Manifest 记录表内相对路径，表条目记录相对 `location` 的路径 `tables/<slug>-<uuidv7>/data`，使复制或迁移的 `location` 完全自包含。
+4. **表内相对路径**。各代际共享一个表根，迁移时保留表内布局和分配高水位。
 
 ### 1.2 `cellar/v1/` 物理布局速览
 
@@ -33,11 +33,12 @@ BrewDB 从外部注入 `BrewCatalog`。表读写及维护只消费已确认读�
 
 ```mermaid
 flowchart LR
-    HEAD["tables/&lt;slug&gt;-&lt;uuidv7&gt;/head<br/>format · features · commit · window · batches · floor · floor_checkpoint · lease"]
-    CKPT["checkpoints/&lt;commit&gt;<br/>增量 Checkpoint Pack + Attempt Evidence"]
+    HEAD["tables/&lt;slug&gt;-&lt;uuidv7&gt;/head<br/>format · features · commit · window · batches · floor · floor_checkpoint · file_seq_high_water · lease"]
+    CKPT["checkpoints/&lt;commit&gt;<br/>Manifest root + table state + attempt evidence"]
+    CKPT --> LEAF["manifests/&lt;uuidv7&gt;<br/>Shared immutable leaf"]
     WAL["wal/&lt;first_commit&gt;<br/>20 位零填充不可变批对象"]
     REC["records/&lt;commit&gt;-&lt;attempt&gt;<br/>&gt; 16 KiB 溢出记录载荷 (BLAKE3)"]
-    VX["data/&lt;table_id&gt;/&lt;write_id&gt;_&lt;n&gt;.vortex<br/>扁平不可变 Vortex 数据文件"]
+    VX["data/&lt;shard&gt;/&lt;file_seq&gt;.vortex"]
     DV["data/&lt;table_id&gt;/deletions/delete_&lt;uuidv7&gt;.arrow<br/>键/位置 Deletion Vector"]
     BLOB["data/&lt;table_id&gt;/blobs/&lt;uuidv7&gt;<br/>Schema · 统计 · NDV HLL · 全局字典"]
     PKSST["data/&lt;table_id&gt;/index/pk/&lt;file_id&gt;.sst<br/>4 KiB 对齐全表主键 LSM-SST (primary_key_lsm_v1)"]
@@ -138,7 +139,7 @@ flowchart LR
 3. **扫描边界至 `brew-vector` 11 种受控 `Form` 直映与两层延迟物化**：`Constant` → `Form::Constant`、`Rle`（平均游程 `>= 3`）→ `Form::Rle`、等差 `Strided` → `Form::Sequence`、`BitPacked` → `Form::BitPacked`、`Dict`/`SHARED_DICT` → `Form::Dictionary`、`Fsst`/`SHARED_TABLE` → `Form::Fsst`、`Plain` → `Form::StringView`、`Struct`/`List` → 同构嵌套，过深级联在扫描边界向量化规整为 `Form::Flat`/`StringView`。扫描时先凭 File/Part 统计叠加静态谓词与 Runtime Filter 裁剪，再仅读谓词列求 `Selection` 并叠加 Deletion Vector，零命中 Part 零读取其余投影列。
 4. **可选表列级全局字典（`global_dictionary_v1`）**：沿用 `main` Cask 语义，允许在 Data Compaction 期间按列跨文件共享追加式 `u32` 全局字典（单组 `>= 4,096` 行时去重率 `> 90%` 自动降级，表内构建预算上限 `512 MiB` 且受 Runtime 约束）。字典值块作为不可变 Blob 存放在 `data/<table_id>/blobs/<uuidv7>`，其代际与版本范围记录在 Cellar 表状态中并声明 Head `features` 包含 `global_dictionary_v1` 与 `vortex_brew_ext_v1`；旧字典对象按第 6 节三段式 GC 保留 `T = 1 h`。
 
-## 3. 表状态机、确定性 `apply` 与内容切分增量 Checkpoint Pack
+## 3. 表状态机、确定性 `apply` 与清单快照
 
 <a id="cellar-metadata"></a>
 ### 表定义、状态与快照
@@ -150,6 +151,17 @@ M2.1a 实现 [表定义](../../../crates/brew-cellar/src/table_metadata.rs) 与 
 - `TableSchema` 给每个逻辑 `Field` 配上表内稳定的 `ColumnId`。表内 Schema、分区规则和排序规则各有独立的版本号。读取旧文件时，按文件记录的版本解析，切换默认规则只影响新写入。保留历史定义，清理策略留到能证明所有引用已释放时再制定。
 - `DataFile` 用 `FileSeq` 标识表内文件，用 `GenerationId` 标识物理文件代际。同一代际可以经历多次追加和小文件合并。分区值按规则字段顺序保存，编码由后续写入路径确定。
 - 后续 `TableState` 持有共享的 `Arc<TableMetadata>`、提交号、序列号高水位和文件集合。查询持有的 `Snapshot` 固定一份 `Arc<TableState>`，按 `(TableId, CommitNumber)` 标识，可同时读取当前代际和受保护的文件组。跨表固定各表版本由事务协调。
+
+<a id="manifest-root"></a>
+### 文件号段与清单根
+
+M2.1b-1 落地 [文件标识与号段](../../../crates/brew-cellar/src/data_file.rs) 和 [内存清单](../../../crates/brew-cellar/src/manifest.rs)。Catalog 持久化、按需读叶、检查点编解码、主键读取和 Vortex Footer 接入由后续阶段实现。
+
+- **分配**。Catalog 为每张表保存已分配最大编号 `h`，初始为 0。`FileSeqRange::reserve` 先检查正数 `count` 和加法溢出，再由持久化回调以 `h` 为条件推进到 `h + count`。只有确认成功后，并发写者才能通过 `try_next()` 消费 `(h, h + count]` 中的非零 u64。4096 只是号段大小示例。冲突后重读并重试，结果不明时放弃该次号段，禁止靠读取新高水位猜测归属。
+- **恢复**。托管表使用 Ledger 条件事务，独立表使用带写者租约校验的 Head CAS。号段预留独立于数据事务，不能随事务回滚、恢复旧 Snapshot 或切换代际回退。重启或接管时丢弃余号并重新申请，旧写者丧失发布权。编号允许空洞、乱序提交，永不复用。耗尽即报错。
+- **路径**。`FileSeq::relative_path()` 按 `format!("data/{:04x}/{:016x}.vortex", id >> 16, id)` 从表根定位文件。分片宽度至少四位。文件号与行可见性 `seq`、提交号 `commit` 独立，无需持久化 FileDirectory。
+- **清单**。`ManifestRoot` 借鉴 AMT 的两层结构。根可直接内联文件，也可引用按分区规则版本、分区值、文件号聚簇的不可变叶。各版本共享未变叶。根中的失效位图按原叶内位置屏蔽文件条目，行级 DV 仍按数据行或键生效。重聚簇只收集存活条目并重新确定位置，保留文件号、数据路径与主键 SST，旧根仍按原位图读取。
+- **当前接口**。`with_changes` 合并增删，`recluster` 重新聚簇。`files_for_partition` 按规则版本和分区编码做等值筛选，不对编码字节假设 SQL 顺序。根仅掌握当前文件集合，历史编号永不复用由分配协议保证。
 
 ### 3.1 `State = Checkpoint + Listed Batches + Window`
 
@@ -163,44 +175,18 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 - **校验分层原则**：新版本引入的更严格校验规则（如位置删除目标文件存活校验）放在 **Writer 构建记录期**执行，**绝不放在 `apply` 回放期**，确保旧日志与 Checkpoint 永不因软件升级无法打开。
 - **表级兼容性（I11）**。M2.1a 支持格式 1 的基础模型，尚未实现可选扩展。打开时拒绝未知格式和未知必需读特性。写入前还须调用 `validate_write()`，拒绝未知必需写特性。只读客户端保留仅写端需要的特性标记。后续回放拒绝未知 Action，仅允许显式兼容的历史空操作。
 
-### 3.2 内容切分增量 Checkpoint Pack 格式
+### 3.2 清单检查点与恢复
 
-为避免每次 Checkpoint 重写整表元数据（随文件数线性膨胀），Cellar 将 Checkpoint Root 切分为内容定义页并打包成**单对象增量 Pack**（每次 Checkpoint 仅 1 次 `put_immutable` 写，不放大本地目录 `sync_all` 次数）：
-
-1. **内容切分（Content-Defined Chunking）**：将 Root 展开为确定顺序的 Action Item 序列（先表定义后文件/索引条目）；每个 Item 后以概率 `item_bytes / 16 KiB`（由该 Item 的 **BLAKE3 哈希**确定性抽取）切页，使相同子序列稳定落入相同页边界，局部变更仅扰动邻近少数页。
-2. **持久化树增量编码**：写者基于持久化树（`imbl` 风格）做增量 diff，跳过未变子树，仅重编码发生变更的 Item 及其所在页；若上次上传失败或 `floor` 被替换则回退全量重编码。
-3. **单对象 Pack 物理格式（`checkpoints/<commit>`）**：
-
-```text
-+------------------------------------------------------------------------------+
-| 增量 Checkpoint Pack 单对象布局 (checkpoints/<20-digit-commit>)               |
-+---------------+-------------------+------------------------------------------+
-| Magic (8B)    | Index Length (8B) | Page Index: [(BLAKE3: 32B, len: u32)] *  |
-| 固定头魔数     | Little-Endian     | 按页序记录本对象内含全部新页的摘要与长度  |
-+---------------+-------------------+------------------------------------------+
-| New Pages Payload: 本次新写页的连续字节流（单次 ranged GET 即可读回 index+pages）|
-+------------------------------------------------------------------------------+
-| Encoded Checkpoint Protobuf:                                                 |
-|   - incarnation, commit, attempt_evidence (1 h Evidence Horizon)             |
-|   - packs: [(commit, index_blake3, index_len, pages_len, RoaringBitmap)]     |
-|   - runs:  [(pack_slot, page_count)]（按升序消费各 Pack 的有效页位）           |
-+-----------------------------------+------------------------------------------+
-| Checkpoint Length (8B LE)         | Trailer Magic (8B，无头尾魔数立即拒绝)    |
-+-----------------------------------+------------------------------------------+
-```
-
-4. **复用、重写与校验硬规则**：
-   - **仅复用 `floor` 正在使用的页**：新 Checkpoint 只能复用当前 `floor` Checkpoint 活跃引用的旧页；绝不复用“在存储中偶然存在但 `floor` 未引用”的页（防止 GC 正在删除该旧 Pack）。
-   - **Pack 数量与稀疏重写上限**：单个 Checkpoint 引用的旧 Pack 总数（含自身）不得超过 **`MAX_PACKS = 16`**；若新 Checkpoint 对某个旧 Pack 的页数利用率（RoaringBitmap 基数 / 索引页数）或字节利用率 **`< 50%`**，则按从老到新顺序将该旧 Pack 的有效页合并重写进当前新 Pack（仅用 ranged GET 读取存活页段，不读死页），确保读者冷开至多发起 `MAX_PACKS` 次并行读且总读放大不超过约 2×。
-   - **页序严格递增**：从同一旧 Pack 复用的页必须保持相对升序，若次序反转则直接重写进新 Pack。
-   - **读侧全量校验**：读者加载 `checkpoints/<floor>` 及并发拉取引用的旧 Pack 时，逐一校验每个 Index 的 BLAKE3、每页的 BLAKE3 与长度以及 `runs` 对全部有效页位的精确单次覆盖；任何校验失败或缺少 Pack 头尾魔数的非 Pack 对象立即 Fail-Closed 拒绝。
+1. **增量来源**。已提交 Action 直接描述文件增删和替换。独立模式按 §3.1 回放，检查点之间的小提交只更新日志。托管模式由 BrewCatalog 在 Ledger 内发布同一逻辑状态，元数据不另写对象日志。
+2. **发布**。独立写者固定已提交版本，将新增叶写入 `manifests/<uuidv7>`，复用该版本仍引用的旧叶。再写 `checkpoints/<commit>`，包含清单根、其他表状态和提交尝试凭证。根保存内联条目、叶引用、失效位图、分区摘要、长度和摘要校验值。最后以受租约保护的 Head CAS 发布 `floor` 和根摘要，保留之后的日志。失败候选不可见。离散删除可以只更新根位图。每次落盘仍需写根，重聚簇也会产生新叶。
+3. **恢复**。独立模式冷开前两轮读取恢复根和增量。按需读叶之前，必须先把日志中的增删与根的失效位图合并到同一版本的可见性判断中。裁剪只能跳过确定不匹配的叶，摘要缺失时保守读取。验证根与所读叶的身份、长度、校验值和位图边界。缺失、损坏或引用不一致即报错。GC 做可达性判定时要遍历所有相关叶。
 
 ### 3.3 `TableState` 完整内容映射
 
 | 状态集合 | 关键字段与 Action | 语义与约束 |
 | --- | --- | --- |
-| **表定义与状态** | `table_id`、Schema Blob Ref、PK 与 `on_conflict` 配置、相对数据路径 `tables/<slug>-<uuidv7>/data`、当前代际 ID、`seq` 高水位、`PartitionSpec`、`SortOrder`、`TtlSpec`、全局字典清单（`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`） | 每项变更均带守卫；`AdvanceSeq` 只增不减；表级 `SetConfig` 直接复用 `brew-common::config` 的 `ConfigField`/`ConfigExtension`（仅接受 `table_overridable == true` 字段并持久化稀疏 `TableConfigOverrides`） |
-| **存活数据文件（Live Files）** | 按 `(generation, path)` 索引的 `DataFile`：表内紧凑序号 `FileSeq`、表内相对路径、行数、字节数、`min_seq`/`max_seq`、`partition` 标签、`partition_spec_id`、`sort_order_id`、`schema_id`、摘要、可选写入 **ETag**（读时默认携带 `If-Match` 校验完整性）、写者直接录自 Vortex Footer 的统计（`DataFile.stats`）及 `sketch_pending` 标志（`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`） | 统计随条目共存亡，读者不回写；维护 `FileSeq ↔ 相对路径` 映射供主键 LSM 定位 |
+| **表定义与状态** | `table_id`、Schema Blob Ref、PK 与 `on_conflict` 配置、相对表根 `tables/<slug>-<uuidv7>`、当前代际 ID、`seq` 高水位、`PartitionSpec`、`SortOrder`、`TtlSpec`、全局字典清单（`CreateTable`/`SetSchema`/`SetConfig`/`SetCurrentGeneration`/`DropTable`/`AdvanceSeq`） | 每项变更均带守卫；`AdvanceSeq` 只增不减；表级 `SetConfig` 直接复用 `brew-common::config` 的 `ConfigField`/`ConfigExtension`（仅接受 `table_overridable == true` 字段并持久化稀疏 `TableConfigOverrides`） |
+| **存活数据文件（Live Files）** | 清单中的 `DataFile`：表内紧凑序号 `FileSeq`、代际、行数、字节数、`min_seq`/`max_seq`、`partition` 标签、`partition_spec_id`、`sort_order_id`、`schema_id`、摘要、可选写入 **ETag**（读时默认携带 `If-Match` 校验完整性）、写者直接录自 Vortex Footer 的统计（`DataFile.stats`）及 `sketch_pending` 标志（`AddFiles`/`AddFilesFrom`/`RemoveFiles`/`ReplaceFiles`） | 统计随条目共存亡，读者不回写，路径由文件号推导 |
 | **文件组（File Groups）** | 受保护代际及其各自的 delete fence（`SetGroup`/`RemoveGroups`） | 供键更新/Upsert 隔离，由 Bake 归并 |
 | **Deletion Vectors** | 路径（对象路径或 `inline:<uuid>`）、类型（Key 或 Position）、位置删除目标文件、`seq`、`reinsert_seq`、行数与字节数（`AddDeleteFiles`/`AddInlineDeleteFiles`/`RemoveDeleteFiles`） | `AddInlineDeleteFiles` 专用于 `<= 4 KiB` 内联向量；有效行要求 `row_seq > 0`，多 DV 先按 `seq_high_water` 裁剪取最大有效 `del_seq`，`DeleteKind::Key`/`Position` 统一隐藏 `row_seq <= del_seq`（对齐 `query-engine.md`）；按覆盖率安全清理 |
 | **表级统计（Table Stats）** | 聚合列 Min/Max/Null 计数（`<= 8 KiB` 内联 `ObjRef.inline`，超限存 Blob）、NDV HLL Sketch Blob Ref、存活行数与 `exact` 精确标志（`SetTableStats`/`ClearTableStats`）+ `unsketched` 文件集合（`MarkUnsketched`） | Schema 破坏兼容时在同一记录中清空 |
@@ -248,7 +234,7 @@ TableState(commit = n) = fold(apply, Checkpoint(floor), Batches(floor+1 .. windo
 
 ### 5.1 全表主键 LSM-SST（4 KiB 对齐自研格式，Head Log 托管）
 
-Cellar 对齐 Cayenne Object-Native Metastore 时，**明确保留 BrewDB 自研 4 KiB 对齐全表主键 LSM-SST 索引（`primary_key_lsm_v1`）**，不替换为 Cayenne 的轻量主键集合 Blob 或可选 `_lookup_index` 方案；仅将其元数据宿主从旧设计迁移至 **Head Log Protobuf Action（`AddPkSst` / `ReplacePkSstRuns` / `RemovePkSst`）与内容切分增量 Checkpoint Pack 的 `TableState`** 中托管，并与数据文件、Deletion Vector 共享同一原子提交与三段式 GC 流水线。有主键表在 Head `features` 中声明 `primary_key_lsm_v1`。
+有主键表声明 `primary_key_lsm_v1`。Cellar 通过 `AddPkSst`、`ReplacePkSstRuns`、`RemovePkSst` 管理 4 KiB 对齐的全表主键 LSM-SST，遵循与文件清单和行级 DV 相同的原子发布及 GC 规则。
 
 1. **全表唯一主键语义与跨分区更新原子性**：
    - 分区列完全独立于主键；主键唯一性约束始终覆盖整张表，绝不因按时间分区而退化为“分区内唯一”；
@@ -280,12 +266,18 @@ Cellar 对齐 Cayenne Object-Native Metastore 时，**明确保留 BrewDB 自研
 
    - **保序复合主键编码**：多列复合主键编码为可直接 `memcmp` 比较的字节串，SST 内二分查找与多路归并零 SQL 类型反序列化；
    - **重启点前缀压缩（每 16 键 1 重启点）** 与 **Split-Block Bloom / Ribbon Filter（默认 `pk_sst_bloom_bits_per_key = 10`）**：缺失键点查与判重 99%+ 在缓存驻留的 Filter Block 拦截，零 Data Block I/O；
-   - **紧凑定位值 `PkLocatorValue`**：`{ op: Put(1) | Delete(2), file_seq: FileSeq(u64), row_idx: u32, seq: SequenceNumber(i64) }`，以表内 `seq` 驱动精确快照可见性判定，与 `TableState` 中的 `FileSeq ↔ 相对路径` 映射配合。
+   - **紧凑定位值 `PkLocatorValue`**：`{ op: Put(1) | Delete(2), file_seq: FileSeq(u64), row_idx: u32, seq: SequenceNumber(i64) }`，以表内 `seq` 驱动精确快照可见性判定。路径直接由文件号推导。
 3. **L0 / L1+ 分层、独立 Index Compaction 与 `batch_lookup` / `batch_fetch`**：
    - **L0 / L1+ 结构**：L0 允许多个键范围重叠的 `SortedRun`（每次含主键变更的提交或 Mem-tier Checkpoint 追加 1 个 L0 SST，经 `AddPkSst` 与数据文件同记录发布）；当 L0 Run 数达到 `pk_l0_compaction_trigger`（默认 `4`）或 L1+ 层超容时触发独立 **Index Compaction**，将目标 SST 多路保序归并为 L1+ 严格互不重叠的新 SST，经 `ReplacePkSstRuns` 原子替换引用（**全程零重写 `.vortex` 数据文件**）。
    - **墓碑安全消除**：`PkEntryOp::Delete` 墓碑仅在同时满足 ① `tombstone.seq <= safe_prune_seq`（严格遵守 `inline_rows_floor`、已裁剪 floor 与未决 `Prepare` Cutoff Cap）且 ② 归并输出落入最底层（或证明更深层无 `[min_key, max_key]` 重叠 SST）时才可物理消除。
    - **批量定位（`batch_lookup`）与聚合取列（`batch_fetch`）**：接收乱序/含重复/含缺失键的批量主键，去重排序后先查事务私有写缓冲与 Mem-tier，再按 `TableState` 中 L0 → L1+ 顺序探测（每层 L1+ 凭 `min_key`/`max_key` 二分至多查 1 个 SST，取 `seq <= snapshot_seq` 的最新项；`Delete` 立即终止）；将命中坐标按 `(FileSeq 升序, RowIdx 升序)` 聚合交由 `VortexReader` 顺序取列，最后按输入映射还原顺序与重复项。物理坐标 `(FileSeq, RowIdx)` 严禁泄露给上层 SQL 算子。
    - **可选辅助跳过段**：如面向长文本 `LIKE` 的 64-bit `3-gram` 签名段，存放于 `data/<table_id>/index/sec/<index_id>/<file_id>.idx` 并作为带回退路径的可选加速能力托管于 `TableState`，缺失时透明回退全文件扫描。
+
+#### 主键点查与扫描的一致性
+
+- 完整主键点查固定同一个 Snapshot，先合并事务写集、Mem-tier 与相应删除标记，再使用该版本的权威 PK 索引。最新可见 `Delete` 返回不存在。`Put` 直接推导文件路径并按行号读取，跳过文件清单和行级 DV。普通扫描仍执行清单裁剪与 DV 过滤。只有索引完整且覆盖该版本才允许走此路径。
+- 插入与更新写 `Put`，旧位置对扫描失效。按条件删除、TTL、整文件或整分区移除也必须枚举受影响的存活主键，复核并发变更，原子提交墓碑与扫描侧变更。无法维护时拒绝发布。数据合并仅迁移仍指向原位置的键，保留逻辑版本，在新快照内优先使用迁移后的定位。旧快照保留旧 SST 和数据文件。
+- Vortex Footer 的通用元数据携带 `cellar.schema_id`、`cellar.file_seq`，物理 Schema 携带稳定字段编号。Cellar 按 Snapshot 中的历史 Schema 及目标 Schema 以 `ColumnId` 映射、补列和扩宽，遵循 §5.2。读取时校验文件身份、Footer 校验值、Schema 和行号边界。缺失、损坏或不匹配必须报错，禁止将错误当作主键缺失。
 
 ### 5.2 Metadata-only Schema、Partition 与 Sort Order 演进
 
@@ -317,7 +309,7 @@ GC 在写者或独立 GC 单元中运行，**读者全程零写入（无读者�
 
 由 `brew-cellar` / `catalog::object_native::Collector` 伴随每次 Checkpoint 后台执行，**无需持久化待删清单**：
 1. **两阶段存储时钟戳**：首次观测到新 `floor` 记下其 `commit`，并采用**更高 `commit` 的后续 Head 的 `LastModified`** 作为该 `floor` 的基准时间戳（确保该时刻一定晚于 `floor` 发布）；当更晚 Head 的 `LastModified` 超过基准时间 **`10 min`（Log Retention）** 后执行清理（重启后对当前 `floor` 重新打戳，仅延迟绝不提前）。
-2. **`floor_checkpoint` BLAKE3 防复生校验**：清理前核对 `checkpoints/<floor>` 的 BLAKE3 摘要必须匹配 `head.floor_checkpoint`（抵御被 Fence 写者的延迟上传在旧 Checkpoint 被删后重新创建出不同字节）；校验通过后按名删除 `<= floor` 的批对象 `wal/`、溢出载荷 `records/`，以及**未被 `checkpoints/<floor>` Pack 列表引用的旧 Checkpoint 对象**。
+2. **保护共享叶**。回收前核对 `checkpoints/<floor>` 的 BLAKE3 与 `head.floor_checkpoint`。到达安全时限后才可删除已覆盖的批次与溢出记录。遍历当前根、保留版本、受保护代际及未决 Prepare。仅退休不可达的旧根与叶，复核并发发布，任一引用不明则停止清理。托管模式由 Ledger 依据相同的版本保留边界回收元数据。
 
 #### 第二段：退役数据文件、Deletion Vector、Blob 与被替代代际增量
 
@@ -328,7 +320,7 @@ GC 在写者或独立 GC 单元中运行，**读者全程零写入（无读者�
 
 #### 第三段：孤儿上传清理与未完成分片中止（Orphan Sweep）
 
-1. **仅退休不直删（经 Head Log 授权）**：孤儿扫描定期（开表一次，此后每表至多每 **15 min** 一次）`LIST` 表数据前缀——这是正常运行时唯一需要 `LIST` 的路径。对象同时满足：① 不在已提交存活集与 `retired` 中；② 不在本进程 `UncommittedFiles` 登记表中；③ 存储时钟年龄 **`head.LastModified - obj.LastModified > 1 h`**，即判定为孤儿。**孤儿扫描绝不直接删除对象**，而是提交一条受当前租约代际保护的 **`RetireFiles`** 记录（若本写者已被 Fence 则 CAS 拒绝、零误删），由第二段退役流水线满 `T` 后统一按名删除。
+1. **仅退休不直删（经 Head Log 授权）**：孤儿扫描定期（开表一次，此后每表至多每 **15 min** 一次）`LIST` 表数据与清单叶前缀——这是正常运行时唯一需要 `LIST` 的路径。对象同时满足：① 不在已提交存活集与 `retired` 中；② 不在本进程 `UncommittedFiles` 登记表中；③ 存储时钟年龄 **`head.LastModified - obj.LastModified > 1 h`**，即判定为孤儿。**孤儿扫描绝不直接删除对象**，而是提交一条受当前租约代际保护的 **`RetireFiles`** 记录（若本写者已被 Fence 则 CAS 拒绝、零误删），由第二段退役流水线满 `T` 后统一按名删除。
 2. **中止未完成分片上传**：列举对象后继续分批枚举未完成上传（S3 `ListMultipartUploads`；本地目录枚举 `<key>#<n>` 临时文件，`n >= 1`，严禁触碰 `#0` 锁文件），对不在本进程活跃句柄表且存储时钟年龄超过 `1 h` 的上传执行 Abort（先验证写者 Gate 开启且重读 Head 仍为当前租约代际）；进程优雅停机最多等待 10 s 让自身取消的分片完成自中止。
 
 ## 7. Compaction（原地 `ReplaceFiles`、水平/垂直策略与手动 `REWRITE`）
@@ -358,7 +350,7 @@ Cellar 的 Compaction 统一基于 `brew-pipeline`（Layer 0）的 Morsel 并行
 
 ### 8.1 协议常量与可配置参数表
 
-协议底层常量（`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB` / `16 KiB` 溢出、`newest_payload <= 4 MiB`、批索引上限 `1,024`、Checkpoint 间隔 `8` 批 / 反压 `32` 批、Log 保留 `10 min`、`T = 1 h`、`S = 1 s`、`G = 10 s`、Evidence Horizon `1 h`、Lease `30 s`、`MAX_PACKS = 16`、`INLINE_DELETES_MAX_BYTES = 4 KiB`、`INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`、`DELETION_VECTOR_RECLAIM_TRIGGER = 64`）为固定协议不变量，详见 [ledger-txn.md](ledger-txn.md) 第 4.2 节。下表汇总 `brew-vortex` 与 Cellar 维护层核心可调参数（其中标为表级的字段在 `brew-common::config` 中声明 `table_overridable = true`，供表级 `SetConfig` Action 以稀疏 `TableConfigOverrides` 直接复用并拒绝非表级字段）：
+协议底层常量（`H = 128 KiB`、`B = 64 KiB`、`K = 64`、`R = 32 KiB` / `16 KiB` 溢出、`newest_payload <= 4 MiB`、批索引上限 `1,024`、Checkpoint 间隔 `8` 批 / 反压 `32` 批、Log 保留 `10 min`、`T = 1 h`、`S = 1 s`、`G = 10 s`、Evidence Horizon `1 h`、Lease `30 s`、`INLINE_DELETES_MAX_BYTES = 4 KiB`、`INLINE_TABLE_STATS_MAX_BYTES = 8 KiB`、`DELETION_VECTOR_RECLAIM_TRIGGER = 64`）为固定协议不变量，详见 [ledger-txn.md](ledger-txn.md) 第 4.2 节。下表汇总 `brew-vortex` 与 Cellar 维护层核心可调参数（其中标为表级的字段在 `brew-common::config` 中声明 `table_overridable = true`，供表级 `SetConfig` Action 以稀疏 `TableConfigOverrides` 直接复用并拒绝非表级字段）：
 
 | 序号 | 参数名 | 默认值 | 生效级别 | 作用与调优边界 |
 | --- | --- | --- | --- | --- |
@@ -384,7 +376,7 @@ Cellar 的 Compaction 统一基于 `brew-pipeline`（Layer 0）的 Morsel 并行
 | --- | --- | --- | --- |
 | 1 | **官方 Vortex 双向交叉读写 + 13 种 `main`-parity 编码与 `Chooser`/`tally` 门禁** | 开启 `vortex_interop_strict_standard = true` 与官方 Vortex 参考实现交叉读写；开启扩展编码在 ClickBench 样本上验证全部 7 整型 + 6 字符串编码、`ALP`、`SHARED_TABLE`/`SHARED_DICT`、采样 vs. 穷举对比及 `tally` | 标准交叉读写 100% 一致；13 种编码压缩率与扫描吞吐零回归；`Sampled` 压缩比落后 `< 2%`；无编码耗时 `> 5%` 且采纳率 `< 1%`；Head `features` 正确声明 `vortex_brew_ext_v1` |
 | 2 | **`brew-vector` 压缩态直映与两层延迟取列** | 对含 `Rle`/`BitPacked`/`Dictionary`/`Fsst`/`StringView` 与过深级联列的 `.vortex` 叠加静态谓词、Runtime Filter 与 Deletion Vector，对比压缩穿透与全解 `Flat` | 逐行与 NULL 100% 等价；零命中 Part 投影列读字节为 `0`；托管块正确经 `BufferManager` 零拷贝 `Pinned` 且零泄漏 |
-| 3 | **内容切分增量 Checkpoint Pack 与校验** | 连续执行数百次小更新生成链式 Checkpoint，验证仅重编码变更页、Pack 数量上限 `MAX_PACKS = 16`、旧 Pack 利用率 `< 50%` 自动重写；篡改任一页或 Index 1 bit 或写入无魔数非 Pack 对象 | 写放大随变更量而非总文件数；读侧并发拉取 `<= 16` Pack；任意 1 bit 篡改或非 Pack 对象 100% Fail-Closed；负例允许复用非 `floor` 页或早删 `floor` 引用 Pack 必被模型检验捕获 |
+| 3 | **号段和清单检查点** | 并发取号、冲突、未知结果、重启与接管、溢出，离散删除与重聚簇，损坏叶引用与共享叶 GC，主键点查对照扫描 | 无复用或覆盖，旧版本稳定，损坏报错。用 I/O 计数验证完整主键点查不读清单和 DV，覆盖 TTL、并发迁移和跨 Schema 读取 |
 | 4 | **Mem-tier Seal 与 Checkpoint 原子协同（不变量 I16）** | 持续写入中在 Seal 提交后、Checkpoint 下沉前后注入进程强杀，验证负例“拆分为两次提交”与正例“单记录注册代际 + 清除 Shadow”；另测捕获锁外预留 `seq` 负例 | 正例重启后每键精确 1 份（零重复、零丢失）；负例拆分提交确定性复现重复键，负例捕获后预留 `seq` 确定性复现删除被旧 Shadow 覆盖 |
 | 5 | **Deletion Vector 合并、内联（`<= 4 KiB`）、并发加载与 Coverage 保护** | 验证小删集走 `AddInlineDeleteFiles`（旧版本拒绝未知 Action）、多段键删合并为含 `delete_sequence` 的 `delete_<uuidv7>.arrow`、冷开并发读（64/8）、64 个 Key DV 触发全量 Rewrite；构造含内联行、已裁剪 floor 与未决 `Prepare` 的清理场景 | 满足全部 `inline_rows_floor` / Pruned Floor / `Prepare` Cutoff Cap 规则；删除返回文件数不足必报硬错误；负例忽略 `inline_rows_floor` 必复现内联行复活 |
 | 6 | **全表主键 LSM-SST（4 KiB 对齐 + Bloom 零页读 + 跨分区更新 + 独立 Index Compaction）、Schema/Partition/Sort 演进与显式 TTL** | 写入百万级跨时间分区主键记录触发多轮 L0→L1+ Index Compaction：① 发起 10,000 次缺失键点查统计 Data Block I/O；② 跨天重复插入与仅凭主键跨天迁移；③ 验证 `batch_lookup`/`batch_fetch` 与全扫一致且旧 SST 经三段式 GC 满 `T` 回收；④ 测试 `initial_default`/`write_default`/删列重建/多代分区单表写入及分批 TTL 并发救回行与迟到行 | 所有 SST 严格 4 KiB 对齐；缺失键 Data Block I/O 接近 0（误判率 `< 1%`）；跨分区重复插入报 `ConstraintViolation`；跨分区迁移单记录原子提交且新旧视图精确各见 1 行；Index Compaction 的 `.vortex` 写字节为 `0`；TTL 绝不误删救回行与未选迟到行 |

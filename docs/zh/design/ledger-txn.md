@@ -27,7 +27,8 @@
 | 持久化内容 | 独立模式 · `ObjectNativeCatalog` | 完全托管模式 · `BrewCatalog` |
 | --- | --- | --- |
 | Namespace、表名到 UUID 的映射、Schema、约束与属性 | Cellar 目录和表日志 | BrewDB Ledger |
-| Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、Checkpoint Pack 与事务对象 | BrewDB Ledger，包含完整恢复所需的历史 |
+| Action、快照、Checkpoint、内联记录和事务决议 | Head Log、Batch、根检查点、清单叶与事务对象 | BrewDB Ledger，包含完整恢复所需的历史 |
+| 表内 FileSeq 预留上界 | 校验租约代际后通过 Head CAS 推进 | 按 TableId 以 Ledger 事务条件推进 |
 | 数据文件、外置 DV、索引和 Blob | 表位置下的不可变文件 | 同一文件格式，文件仍在表位置，引用由 Ledger 管理 |
 | 提交生效点 | 单表 Head CAS，跨表按下文 2PC 决议 | Ledger 持久化的原子提交决议 |
 
@@ -151,7 +152,7 @@ cargo test --locked -p brew-ledger-slate --lib transaction::recovery::crash_boun
 
 ### 1.4 独立模式的协议范围
 
-第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、Checkpoint Pack、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。
+第 2 节定义 `brew-filesystem` 的条件写要求。其后涉及 Head Log、租约、目录布局、检查点、2PC 文件和 GC 的协议与故障用例归 `brew-cellar` 内置的 `catalog::object_native`。独立调用方无需启动 BrewDB 或依赖其 Ledger。
 
 ## 2. 存储原语、本地耐久边界与 Store Contract（C1–C9）
 
@@ -199,14 +200,14 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 
 ### 3.1 `cellar/v1/` 统一存储布局
 
-所有数据库与表均在同一 `location` 根路径 `<location>/cellar/v1/` 下按扁平、前缀隔离、名称永不复用的规则组织：
+所有数据库与表均在同一 `location` 根路径 `<location>/cellar/v1/` 下按前缀隔离、名称永不复用的规则组织：
 
 ```text
 <location>/cellar/v1/
 ├── catalog/                                   # Name Registry：同构 Head Log（命名空间、库/表目录映射、SQL 对象定义与依赖）
 │   ├── head                                   # 可变，仅 CAS 替换
 │   ├── wal/<first_commit>                     # 20 位零填充不可变批对象
-│   └── checkpoints/<commit>                   # 20 位零填充增量 Checkpoint Pack
+│   └── checkpoints/<commit>                   # 20 位零填充检查点
 ├── leases/
 │   └── consumer-<slot>-<digest>.json          # 多表共享消费槽写单元租约（及其 -request.json 礼让交接请求）
 ├── transactions/
@@ -218,15 +219,16 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
         ├── head                               # 可变，仅 CAS：format, features, incarnation, commit, window, batches, floor, floor_checkpoint, newest_payload, lease
         ├── wal/<first_commit>                 # 不可变批对象（20 位零填充，如 00000000000000000041），按序存放原始记录字节
         ├── records/<commit>-<attempt>         # 超过溢出阈值（16 KiB）的记录载荷对象，带 BLAKE3 校验
-        ├── checkpoints/<commit>               # 单对象增量 Checkpoint Pack（魔数 + index + pages + checkpoint + 尾魔数）
+        ├── checkpoints/<commit>               # 含完整清单根的检查点
+        ├── manifests/<uuidv7>                 # 共享不可变叶
         ├── objects/blobs/<blake3>             # 非 location 数据路径表的按内容哈希 Blob（兼容外置数据路径）
         ├── leases/
         │   ├── writer.json                    # 单表写者租约（JSON）
         │   └── writer.json-request.json       # 礼让交接请求（JSON）
         ├── dropped                            # 删表标记（写入时刻作为保留计时起点）
         └── data/
+            ├── <shard>/<file_seq>.vortex      # 由 FileSeq 推导的不可变文件
             └── <table_id>/
-                ├── <write_id>_<n>.vortex      # 扁平不可变 Vortex 数据文件（Manifest 存表内相对路径）
                 ├── deletions/
                 │   └── delete_<uuidv7>.arrow  # 键/位置 Deletion Vector（含 delete_sequence 合并文件）
                 ├── blobs/
@@ -241,7 +243,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 
 命名不变量：
 - **20 位零填充提交号**：`wal/<first_commit>` 与 `checkpoints/<commit>` 中提交号统一零填充为 20 位十进制数，使字典序与数值序完全一致。
-- **名称永不复用、不含节点标识**：每个路径名由提交号、`attempt_id`、`write_id` 或 `uuidv7` 唯一决定，永不嵌入主机名、进程号或盘符。
+- **名称永不复用、不含节点标识**：每个路径名由提交号、`attempt_id`、`FileSeq` 或 `uuidv7` 唯一决定，永不嵌入主机名、进程号或盘符。
 - **未来多写者所有者前缀**：多写者并发向同一表创建对象时，对象名携带 `<kind><unit>.<generation>` 归属标识，确保不同写单元或不同代际永不撞名。
 - **相对路径定位**：表条目在 `location` 内以相对路径 `tables/<slug>-<uuidv7>/data` 记录数据目录，打开时相对当前 `location` 解析，保证复制或迁移后的 `location` 完全自包含。
 
@@ -273,6 +275,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 | `floor` | 最新已发布 Checkpoint 的提交号 | 读者冷开起点与 GC 日志清理边界，随提交原子发布 |
 | `floor_checkpoint` | `checkpoints/<floor>` 对象的 BLAKE3 摘要 | 防止旧 Checkpoint 被 GC 清理后，被 Fence 写者的延迟上传重新创建出不同字节 |
 | `newest_payload` | 最新记录溢出载荷的内联副本（当载荷 `<= 4 MiB` 时设置，计于 `H` 之外） | 允许最新溢出记录的 `records/<commit>-<attempt>` 与 Head CAS 并发上传省去 1 次 RTT；下一次 Head CAS 前必须确保对象已落盘 |
+| `file_seq_high_water` | 表级 Head 已预留的最大文件号，初始为 0 | 校验租约并以当前值为条件执行 CAS。单独预留只改变 Head 版本和上界，不推进 commit 或 seq。后续写入必须保留最新上界。 |
 | `lease` | 本日志主写者的租约代际号（`LeaseGeneration`） | 接管时单次 CAS 提升 `lease` 立即使全部旧写者后续 CAS 失败并停止；旁路维护/多写者子单元代际存于表状态内 |
 
 每条 Record 携带 `attempt_id`、写者 `lease` generation 及载荷（Cellar Protobuf Actions、Guards、以及所引用每个 Blob 的相对键、长度与 BLAKE3 摘要）。每表 `seq` 高水位、未决 `Prepare` 预留与源位点均存于表状态而非 Head 顶层字段，避免 Head 随分区或事务数膨胀。
@@ -289,7 +292,7 @@ M0.4a 在 `FileSystem` 上统一异步键操作。`LocalFileSystem::at` 要求�
 | `Newest payload bound` | 溢出载荷允许随当前 Head 内联以并发上传的最大体积 | **4 MiB** |
 | `M` | `window` 之外的 Head 固定与批索引开销（批索引上限 **1,024** 条） | 由上述参数推导，必须满足 **`R <= B`** 且 **`H >= B + R + M`** |
 | `Checkpoint cadence` | 超过 `floor` 多少个已封批后触发后台 Checkpoint | **8 batches**（或批索引上限的一半取较小者）；最多滞后 **32 batches** 触发写反压 |
-| `Checkpoint page uploads` | 单次 Checkpoint 并发上传页数上限（仅多对象模式；Pack 模式下单对象一次写入） | 对象存储 **32**，本地目录 **2** |
+| 清单叶上传 | 发布根前并发写入新叶 | 对象存储 **32**，本地目录 **2** |
 | `Log retention` | `floor` 越过后日志对象（Batch / 溢出载荷 / 旧 Checkpoint）保留时长 | **10 min**（基于存储端 `LastModified`） |
 | `T` | 已退役数据文件、Deletion Vector 与 Blob 保留时长 | **1 h**（GC 实际等待 **`T + T/12`** 覆盖跨机时钟率差） |
 | `S` | 副本视图滞后（View Lag）：副本查询必见开始前至少 `S` 已确认的所有提交 | 默认 **1 s**（`S = 0` 为严格线性读），自发出确认 GET 起算 |
@@ -317,7 +320,11 @@ sequenceDiagram
         W->>M: publish locally (Mem-tier, deletion index, PK index)
     end
     Note over W: Acknowledgement point (SQL COMMIT / source checkpoint / threshold)
-    W->>S: Parallel PUT data/<table_id>/<write_id>_<n>.vortex, deletions/delete_<uuidv7>.arrow, blobs/<uuidv7>
+    opt Insufficient reserved file numbers
+        W->>S: Fenced Head CAS to reserve a fresh FileSeq range
+        S-->>W: Confirm new Head version before issuing IDs
+    end
+    W->>S: Parallel PUT data/<shard>/<file_seq>.vortex, deletions/delete_<uuidv7>.arrow, blobs/<uuidv7>
     W->>W: Evaluate guards locally against state at Head version V (incl. seq monotonicity)
     opt window exceeds H or count budget
         W->>S: Ensure oldest final batch wal/<first_commit> exists (put_immutable)
@@ -392,13 +399,13 @@ sequenceDiagram
 
 ### 6.1 冷开、热轮询与严格失败语义
 
-- **冷开 2 次依赖 RTT**：① `GET head`；② 按 `head.floor` 与 `head.batches` 并发 `GET checkpoints/<floor>`（及其引用的旧 Pack）与所有列出的 `wal/<first_commit>`；③ 依次 `apply` Checkpoint Root、Batches 与 `window` 构建内存状态。查询期间不再访问 Metastore 存储，仅读数据文件与按需读 Blob。
+- **冷开两轮依赖 RTT**。先读取 Head，再并发读取 floor 检查点与列出的批。回放批与窗口得到根和增量，查询按需读取叶与 Blob。
 - **热轮询（条件 GET）**：副本通过 `If-None-Match` 轮询 `head`；未变更返回 `304` 零 body，变更返回 `200` 及新 `window`（若落后超过 `window` 则并发拉取缺失批）。被查询表在后台每 **`S/2`** 自动刷新，使每张热表每 `S` 仅耗约 2 次 Head 读，与查询 QPS 无关。写者自身不轮询自己持有的表。
 - **严格以发出时刻计时**：副本视图滞后 `S`（`brew-txn::ViewLag`，默认 `1 s`，`Duration::ZERO` 规范化等价于 `Linearizable`；写语句读路径强制 `S = 0`）、Head 确认超时 `G = 10 s` 以及查询数据保留上限 `T = 1 h`（`brew-cellar::Snapshot` 强制校验 `T > max(S, G)` 且 `now >= deadline` 即过期），**全部自确认 `GET head` 发出时刻起算（绝不以收到应答时刻起算）**，防止阻塞应答把陈旧 Head 伪装成新鲜状态。
 - **主键 LSM-SST 切换与 Schema 演进**：
   - 副本跟进新版本时直接从 `TableState` 获取已提交的 L0/L1+ 主键 LSM-SST 列表（经 Head Log 的 `AddPkSst`/`ReplacePkSstRuns` 与 Checkpoint 原子切换），连同文件列表、Schema 与统计一起生效；SST 块按需经共享 `BufferManager` S3-FIFO 缓存与 Filter Block 探测，无需全量阻塞加载独立索引文件。
   - 副本自动接受 Schema 拓宽（新增列、安全类型扩宽、放宽可空性），对破坏兼容变更拒绝查询直至重载；已规划查询按列名与受检转换回答。
-- **缺失对象严格报错（I4）**：凡已提交状态引用的 Batch、Checkpoint、溢出载荷、Data File、Deletion Vector 或 Blob 无法读取，必须返回明确类型错误（`DataFileError::Missing` / `DataFileError::Unreadable` / `Corruption`），**严禁静默返回空集或部分行**；冷开遇 `floor` 前移导致旧批被清时，整表从最新 Head 重开，绝不混拼两代状态。
+- **缺失对象严格报错（I4）**：凡已提交状态引用的 Batch、Checkpoint、清单叶、溢出载荷、Data File、Deletion Vector 或 Blob 无法读取，必须返回明确类型错误（`DataFileError::Missing` / `DataFileError::Unreadable` / `Corruption`），**严禁静默返回空集或部分行**；冷开遇 `floor` 前移导致旧批被清时，整表从最新 Head 重开，绝不混拼两代状态。
 
 ### 6.2 双重编号分离（`commit` vs `seq`）
 

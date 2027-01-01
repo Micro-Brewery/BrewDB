@@ -38,7 +38,7 @@
 | **M3** | **向量引擎内核与最小 SQL 闭环（Walking Skeleton）**：补齐 `brew-vector` 完整算子原语、`brew-expr`、`brew-functions`、SQL 前端与基础执行 | `M3.1`–`M3.4`（4 个） | 进程内可通过 `brew-engine` 在 `file://` 与 S3 兼容存储双路径端到端执行基础建表、写入、扫描、主键点查与简单分析 SQL | 11 种 `Form` × `Selection` × `Validity` 与强制 `Flat` 100% 等价；零独立 `FunctionRegistry`；Cellar Scan `S`/`G`/`T` 与 `QueryExpired` 故障注入通过；双存储路径端到端 SQL 用例全绿 |
 | **M4** | **完整优化器、可控 Spill 重算子与外部格式**：补齐去相关、DPccp、全套 Spill 重算子、I12 DML 与 `brew-formats` | `M4.1`–`M4.5`（5 个） | 具备完整分析 SQL 能力（TPC-H / ClickBench / 关联子查询 / 窗口）、紧缩内存稳定落盘、I12 可串行化 DML 与 5 类外部格式互操作 | DuckDB 差分测试核心分析集 100% 等价；DPccp 20 次重复规划字节一致；5%–15% `QueryBudget` 强制 Spill 零 OOM 等价；异构字典混合分组 0 错并；`brew-cellar` 静态依赖零重格式污染 |
 | **M5** | **服务层、双协议与可观测性交付**：交付独立 `brewdb` 服务、BrewTap V1、`brewtap` CLI、PG Wire v3、安全治理与整机验收 | `M5.1`–`M5.4`（4 个）+ 可选 `M5.5` | 可独立部署的单机数据库服务，支持双协议接入、TLS/SCRAM/Token、两级授权、18 张 `system.*` 视图、Ops HTTP 与完整整机/基准验证 | BrewTap 单在途/TCP 背压/`< 100 ms` 取消释放达标；`psql`/`tokio-postgres`/`psycopg`/JDBC 全绿；冷启 Fail-Closed 与优雅停机 0 泄露；启动 L0/L1 DuckDB ≥10× 与 `main` 零回归基准实测验收 |
-| **ON** | **Cellar 内置独立 Catalog** | `ON.1`–`ON.5`（5 个） | Head Log、Lease、Checkpoint Pack、2PC 与 GC | M2.3 轨迹对照、冷开 2 RTT、不确定写收敛和 I1–I16 正负例通过 |
+| **ON** | **Cellar 内置独立 Catalog** | `ON.1`–`ON.5`（5 个） | Head Log、Lease、检查点、2PC 与 GC | M2.3 轨迹对照、冷开 2 RTT、不确定写收敛和 I1–I16 正负例通过 |
 
 ## 3. 并行开发拓扑（DAG 与汇合点）
 
@@ -185,7 +185,7 @@ flowchart LR
 | 23 | `brew-ledger-slate` | Layer 1 · `lib` | M1.2c | `M1.2c-2` | 持久化 Ledger 与私有文件系统适配器。 |
 | 6 | `brew-txn` | Layer 1 · `lib` | 契约 PR 先行 | `M1.4` | `TransactionManager`、`Transaction`、`MetaTransaction`、`TransactionContext`（`Idle`/`InTransaction`/`Failed`）与 `TxnState` |
 | 7 | `brew-vortex` | Layer 1 · `lib` | 契约 PR 先行 | `M2.4` | `.vortex` Footer/Postscript 布局、`vortex_core_v1`/`vortex_brew_ext_v1` 编码 ID 注册、`VortexFileFormat`（实现 `FileFormat`）、`VortexReader`/`VortexWriter`、`Chooser`/`tally` 与 HLL/KMV 统计接口 |
-| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, Checkpoint Pack, 2PC. |
+| 8 | `brew-cellar` | Layer 2 · `lib` | 契约 PR 先行 | `M2.1`, `M2.5`–`M2.8`, `ON.1`–`ON.5` | `CellarCatalog`, `TableState`, Action, `apply`, `TableStorage`, `batch_lookup` / `batch_fetch`, Mem-tier, DV, `TtlSpec`, `ReplaceFiles`. ON → `ObjectNativeCatalog`, Head Log, Lease, 检查点, 2PC. |
 | 9 | `brew-catalog` | Layer 2 · `lib` | 契约 PR 先行 | `M2.2`–`M2.3`, `M3.2` | `BrewCatalog`, 库内 DDL 协调, `CatalogSet`, `TableDefinition`, `ResolutionFingerprint`, 内置函数目录 |
 | 10 | `brew-expr` | Layer 3 · `lib` | 契约 PR 先行 | `M3.1` | 共享 `ExprArena`/`ExprId`、分阶段 `ColumnRef::{Bound,Input}`、`ExprNode`、`validate_logical`/`validate_physical`、`ExpressionExecutor`/`ExpressionState` 与 `KernelKind`/`FormTag` `Fallback` 观测接口 |
 | 11 | `brew-functions` | Layer 3 · `lib` | 契约 PR 先行 | `M3.2` | `FunctionDescriptor`（`Volatility`/`NullBehavior`/`ErrorBehavior`）、`ScalarFunction`、`AggregateFunction`（In-Place 紧凑字节态布局）、`WindowFunction`、`TableFunction`/`TableBatchResult` 与 `register_builtins` |
@@ -306,16 +306,20 @@ flowchart LR
 
 #### `M2.1` · Cellar 元数据模型与 Catalog 契约
 
-- **前置依赖**为 `M1.4`。在 `brew-cellar` 内分三步完成。
+- **前置依赖**为 `M1.4`。在 `brew-cellar` 内分步完成。
 - **M2.1a · 表定义与文件元数据**。实现 [TableMetadata 与 DataFile](design/cellar.md#cellar-metadata)。验证格式与读写特性、稳定列身份、主键、TTL、分区和排序规则的历史引用及文件代际。运行 `cargo test -p brew-cellar`。
-- **M2.1b · 状态与回放**。实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
+- **M2.1b-1 · 文件清单与号段**。实现 [ManifestRoot](design/cellar.md#manifest-root) 的内联文件、按分区聚簇的共享不可变叶与根上的条目失效位图。验证离散删除、重排、旧快照与分区过滤。实现表内非零 `FileSeq` 的路径推导和已确认号段并发分配，模拟冲突、确认丢失、重启弃号与耗尽。运行 `cargo test -p brew-cellar`。
+- **M2.1b-2 · 状态与回放**。将 `ManifestRoot` 接入表状态，实现 `TableState`、Action、Record、确定性 `apply(state, record)` 与逻辑 Checkpoint。新增写入校验不得破坏回放（I8）。区分提交号 `CommitNumber` 与数据序列号 `SequenceNumber`，维护不分配新序列号（I9）。
+  - 按 Action 重放文件变更，检查点保存完整根与不可变叶引用。验证清单整理保持存活集合、FileSeq 与 PK SST 不变。
 - **M2.1c · 目录与快照**。定义 [CellarCatalog](design/ledger-txn.md) 的命名空间与表操作、按版本加载 `Snapshot`、条件提交与决议查询。接口不暴露后端路径或 ETag。
+  - Catalog 提供按表条件预留号段的接口。已分配上界独立于快照，禁止通过回放、回滚或接管降低上界。
 - **验收**：完整回放与 Checkpoint 加后续 Action 回放得到相同状态。未知必需特性拒绝加载。Cellar 无需依赖 BrewDB Ledger 或 SQL Catalog。
 
 #### `M2.2` · Catalog 逻辑模型与 BrewCatalog 持久化映射
 
 - **M2.2a · 逻辑模型评审**。依赖 `M2.1`。在 `brew-catalog` 明确数据库、Schema、表和视图的身份、命名冲突、生命周期与事务可见性，区分持久注册和运行时挂载。先评审这些语义，再进入 M2.2b。
 - **M2.2b · 持久化映射**。依赖已评审的 M2.2a。设计注册记录、索引、编码、兼容性与条件更新。通过 Ledger 保存注册信息及托管 Namespace、表定义、Schema、Action、快照、Checkpoint、内联记录和事务决议。不可变数据文件仍由文件系统保存。测试直接注入适配器，M3.4 接入 Engine。
+  - Ledger 事务推进号段上界。托管清单根和叶由 Ledger 保存，验证并发预留、响应丢失、旧快照引用和崩溃恢复。
 - **注册验收**。重启后名称、ID 和版本一致。同名并发创建仅一方成功，删除重建获得新 ID，旧版本写入失败。拒绝损坏或不支持的注册格式。
 - **验收**：不启动独立 Catalog 即可创建库内命名空间、建表、演进 Schema、重命名、按版本加载和删除重建。重启并清空缓存后可恢复，不创建平行的 Head Log。
 
@@ -330,6 +334,7 @@ flowchart LR
 - **前置依赖**：`M0.2`、`M0.3`（直接消费 `M0.2` 冻结的真实 `brew-vector` 11 种 `Form` 类型与 `M0.3` `brew-runtime`，可与 M1 并行开发）。
 - **核心交付内容**（依据 [cellar.md](design/cellar.md) 第 2 节）：
   - 实现 `.vortex` 4 KiB 块友好物理布局（Row Group `122,880` 行 = `15 × 8192`、Part `8,192` 行、`"VTXF"` 魔数与 CRC32C Postscript）；
+  - 支持稳定字段 ID、物理类型和通用 Footer 键值元数据，验证尾读与损坏检测。Cellar 负责解释 `cellar.file_seq` 和 `cellar.schema_id`。
   - 实现 13 种 `main`-parity 编码：7 种整数（`Constant`、`BitPacked` FastLanes 1024、`Delta`、`Rle`、`Dict`、`Sparse`、`Strided`，`MAX_DEPTH = 3`）+ 6 种字符串（`Constant`、`Plain`、`Fsst`、`Dict`、`Front`、`Lz`，`MAX_DEPTH = 2`）+ 跨列 `SHARED_TABLE`/`SHARED_DICT` + `ALP`/`Struct`/`List`/`LZ4`/`Zstd`；
   - 严格隔离官方标准编码（`vortex_core_v1`）与 `brew.*` 扩展编码（`vortex_brew_ext_v1`）及 `vortex_interop_strict_standard = true` 纯标准模式；
   - 实现 `8,192` 行连续窗口采样 `Chooser`（`CODED_SLACK = 64`）、`tally` 观测门禁、同步 Footer 统计 + 12-bit HLL / KMV（`k = 4096`）Sketch、谓词/Runtime Filter 裁剪与两层延迟取列。
@@ -345,6 +350,7 @@ flowchart LR
   - 实现自研 4 KiB 对齐不可变 SSTable 格式（`data/<table_id>/index/pk/<file_id>.sst`）：保序复合主键字节编码、16 键重启点前缀压缩、10 bits/key Split-Block Bloom / Ribbon Filter、两级稀疏索引、`"CPKS"` Footer 与 `PkLocatorValue(op, FileSeq, RowIdx, seq)`；
   - 将 L0/L1+ `SortedRun` 托管至 Cellar Action（`AddPkSst`/`ReplacePkSstRuns`/`RemovePkSst`）与托管 Checkpoint，有主键表在 `features` 声明 `primary_key_lsm_v1`；
   - 实现独立后台 Index Compaction（触发阈值 `pk_l0_compaction_trigger = 4`，全程 0 `.vortex` 重写、遵守安全墓碑消除规则）以及 `batch_lookup` / `batch_fetch`（支持重复键/缺失键、按 `(FileSeq, RowIdx)` 顺序聚合并还原输入序、跨分区单记录原子主键迁移）。
+  - 点查按固定快照的 PK Put/Delete 判可见性，按 FileSeq 推导路径，以 Footer 和历史 Schema 按列 ID 投影。条件删除、TTL、文件替换与并发迁移须原子维护 PK。对照 DV 扫描验证新旧快照结果，断言原生点查不读取清单叶或 DV，文件身份错误必须报错。
 - **强制自动化验收门禁**（[cellar.md](design/cellar.md) 第 8.2 节第 6 项核心）：
   - 百万级跨分区主键写入 + 多轮 Index Compaction：10,000 次缺失键点查 Data Block I/O 接近 0（Bloom 假阳性 `< 1%`）；
   - 跨天重复插入确定报 `ConstraintViolation`，跨天主键迁移单记录原子生效且新旧快照各见 1 行；Index Compaction `.vortex` 写字节为 `0`，旧 SST 经三段式 GC 满 `T` 回收。
@@ -597,16 +603,16 @@ M2.3 通过后可以启动。以下五项沿用原有的独立协议验收。ON.
   - 代理在 CAS 已落地与未落地两种情形注入断连/5xx/`412`，验证零误判、零双应用（I5）及 `READ_BACK_WAIT` 行为；
   - 模拟慢加载 >30 s、同身份重启立即接管、同身份误配双活防抖及消费槽分组不一致防双写，全部通过。
 
-#### `ON.3` · 表状态机、内容切分增量 Checkpoint Pack 与读路径
+#### `ON.3` · 表状态机、清单检查点与读路径
 
 - **Crate** · `brew-cellar`
 - **前置依赖**：`ON.2`。
 - **核心交付内容**（依据 [ledger-txn.md](design/ledger-txn.md) 第 6 节与 [cellar.md](design/cellar.md) 第 3 节）：
   - 复用 M2.1 的 Action、`TableState`、确定性回放与双重编号，在对象原生日志上验证 I8 和 I9。
-  - 实现单对象增量 Checkpoint Pack（`checkpoints/<commit>`）：16 KiB BLAKE3 内容切分页、持久化树 diff、每 `8` 批触发（滞后 `32` 批写反压）、`MAX_PACKS = 16`、旧 Pack `< 50%` 利用率重写、仅复用 `floor` 活跃页与头尾魔数/页级 BLAKE3 全量校验；
+  - 使用带租约校验的 Head CAS 确认号段。每 `8` 个封批触发检查点（滞后 `32` 批反压），先写变更新叶 `manifests/<uuidv7>`，再写含清单根的 `checkpoints/<commit>`，最后 CAS 推进 floor。两轮冷开只恢复根与日志增量，按需加载叶。
   - 实现冷开 2 次依赖 RTT、热轮询条件 GET（`If-None-Match` 304 零 body、`S/2` 刷新）、以 GET 发出时刻计时的 `S`（默认 `1 s` / 线性读 `0`）/`G = 10 s`/`T = 1 h` 边界，以及缺失对象硬报错（I4）与未知 `format`/`features`/Action 的 Fail-Closed 拒绝（I11）。
 - **强制自动化验收门禁**（[ledger-txn.md](design/ledger-txn.md) 第 10.2 节第 5 项与 [cellar.md](design/cellar.md) 第 8.2 节第 3 项）：
-  - 数百次增量更新验证 Pack 上限 `<= 16`、`< 50%` 自动合并重写、任意 1 bit 篡改或非 Pack 对象 100% Fail-Closed；
+  - 数百轮更新验证未变叶复用、旧快照保护、孤儿回收、号段接管和重试。根或叶单比特损坏与引用缺失必须报错。
   - `S`/`G`/`T` 计时边界、缺失对象报错与未知 `format`/`features`/Action 拒绝 100% 通过。
 
 #### `ON.4` · `catalog/` Name Registry、跨表 2PC 与 `brew-txn` 协调层

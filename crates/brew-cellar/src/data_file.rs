@@ -1,12 +1,79 @@
 //! Table-relative metadata of immutable data files.
 use crate::TableMetadata;
-use brew_common::{BrewError, BrewResult, SequenceNumber};
+use brew_common::{BrewError, BrewResult, SequenceNumber, TableId};
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Compact table-local file number used by row locators.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(transparent)]
 pub struct FileSeq(pub NonZeroU64);
+
+impl FileSeq {
+    /// Canonical native file key under the immutable table root. Each directory
+    /// covers 2^16 numbers. Directory width expands for large numbers.
+    pub fn relative_path(self) -> String {
+        let id = self.0.get();
+        format!("data/{:04x}/{id:016x}.vortex", id >> 16)
+    }
+}
+
+/// One durably reserved table-local interval, shared by the writer's workers.
+/// Drop abandons every unused number. Neither recovery nor snapshot rollback
+/// may decrease the catalog high-water mark or reconstruct a partly used range.
+#[derive(Debug)]
+pub struct FileSeqRange {
+    table_id: TableId,
+    last_issued: AtomicU64,
+    high_water: u64,
+}
+
+impl FileSeqRange {
+    /// Reserve (previous, previous + count]. The initial high-water mark is zero.
+    ///
+    /// The catalog callback must fence the writer and atomically compare and
+    /// advance this table's durable high-water mark from the second argument to
+    /// the third. Only a confirmed, newly successful advance may return Ok.
+    /// A conflict, cancellation or ambiguous result yields no usable range.
+    /// Retry from a fresh catalog read, never by claiming an earlier advance.
+    pub async fn reserve<F: Future<Output = BrewResult<()>>>(
+        table_id: TableId,
+        previous: u64,
+        count: u64,
+        persist: impl FnOnce(TableId, u64, u64) -> F,
+    ) -> BrewResult<Self> {
+        if count == 0 {
+            return Err(BrewError::invalid_input("empty file sequence reservation"));
+        }
+        let high_water = previous.checked_add(count).ok_or_else(|| {
+            BrewError::resource_exhausted("file sequence reservation exceeds u64")
+        })?;
+        persist(table_id, previous, high_water).await?;
+        Ok(Self {
+            table_id,
+            last_issued: AtomicU64::new(previous),
+            high_water,
+        })
+    }
+
+    /// Table whose catalog owns this reservation.
+    pub fn table_id(&self) -> TableId {
+        self.table_id
+    }
+
+    /// Issue one number or return None when the writer needs a new range.
+    pub fn try_next(&self) -> Option<FileSeq> {
+        // Only uniqueness is synchronized here. The range itself is published
+        // after durable confirmation. Store the last issued value so MAX fits.
+        self.last_issued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+                (last < self.high_water).then(|| last + 1)
+            })
+            .ok()
+            .and_then(|last| NonZeroU64::new(last + 1))
+            .map(FileSeq)
+    }
+}
 
 /// Identity of a physical generation of files, independent of commit order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -18,7 +85,6 @@ pub struct GenerationId(pub NonZeroU64);
 pub struct DataFile {
     pub file_seq: FileSeq,
     pub generation_id: GenerationId,
-    pub path: String,
     pub row_count: u64,
     pub byte_size: u64,
     pub min_seq: SequenceNumber,
@@ -35,15 +101,6 @@ pub struct DataFile {
 impl DataFile {
     /// Resolve the exact definitions used at write time, even after evolution.
     pub fn validate(&self, metadata: &TableMetadata) -> BrewResult<()> {
-        // Match the relative key grammar of brew-filesystem on every host.
-        if self.path.contains(['\\', '\0', ':'])
-            || self
-                .path
-                .split('/')
-                .any(|part| matches!(part, "" | "." | ".." | ".brew-fs"))
-        {
-            return Err(BrewError::invalid_input("invalid table-relative file path"));
-        }
         // Row locators address the last row by a zero-based u32 index.
         if self.row_count == 0 || self.row_count > u64::from(u32::MAX) + 1 || self.byte_size == 0 {
             return Err(BrewError::invalid_input(

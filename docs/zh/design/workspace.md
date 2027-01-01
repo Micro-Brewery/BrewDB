@@ -22,7 +22,7 @@
 | 2 | [runtime.md](runtime.md) | 已定稿 | Runtime、内存管理、块缓存、FileSystem 与 I/O 引擎 |
 | 3 | [vector-engine.md](vector-engine.md) | 已定稿 | `brew-vector` 内存模型、压缩态执行内核与函数分派 |
 | 4 | [ledger-txn.md](ledger-txn.md) | 已定稿 | BrewDB Ledger、Cellar Catalog、独立模式 Head Log 与事务协议 |
-| 5 | [cellar.md](cellar.md) | 已定稿 | Cellar `cellar/v1/` 布局、自研 `brew-vortex`、状态机与增量 Checkpoint Pack、Mem-tier、Deletion Vector、统计、TTL、Compaction 与三段式 GC |
+| 5 | [cellar.md](cellar.md) | 已定稿 | Cellar `cellar/v1/` 布局、自研 `brew-vortex`、状态机与检查点、Mem-tier、Deletion Vector、统计、TTL、Compaction 与三段式 GC |
 | 6 | [query-engine.md](query-engine.md) | 已定稿 | SQL 前端、逻辑优化与有预算 DPccp、Cellar 深度扫描与字典安全、重算子并行与 Spill、DML/2PC 与外部格式（`brew-formats`） |
 | 7 | [server.md](server.md) | 已定稿 | 服务层、BrewTap V1 / PG Wire、认证授权（两级策略与 RBAC 方案 B）与 `system` 可观测性 |
 | 8 | [roadmap.md](../roadmap.md) | 已定稿 | 第一阶段 M0–M5 工程实施路线图、29 个核心 Slice、5 个独立模式 Slice（+ 可选 `M5.5`）、并行 DAG、接口冻结矩阵与 M0 开工门禁 |
@@ -54,7 +54,7 @@
 
 | 序号 | Crate | 类型 | 核心职责 | 直接内部依赖 |
 | --- | --- | --- | --- | --- |
-| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`Snapshot`/`GenerationId`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、内容切分增量 Checkpoint Pack、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
+| 8 | `brew-cellar` | `lib` | 对象存储原生表存储与 Catalog（对齐 Cayenne `cayenne-metastore-actions` + `ObjectNativeCatalog`）：独立模式构建 `catalog/` Name Registry Head Log、每表独立 Head Log 与 `transactions/<id>/{intent,decision}` 跨表 2PC；定义 `WriteId`/`FileSeq`、`Snapshot`/`GenerationId`/`Visibility`/`DeleteKind`、含 DV 感知 `exact` 语义的表文件统计、Protobuf Action（表级 `SetConfig` 复用 `brew-common::config`）与确定性 `apply(state, record)`、清单检查点、双重编号（`commit` vs `seq`）、原生 Mem-tier（Seal/Checkpoint 原子协同，不变量 I16）与小写入内联、键/位置 Deletion Vector（含 `delete_sequence` 合并文件与 `<= 4 KiB` 内联 `AddInlineDeleteFiles`）、自研 4 KiB 对齐全表主键 LSM-SST（`primary_key_lsm_v1`、`batch_lookup`/`batch_fetch`、L0/L1+ 与独立 Index Compaction）、表/文件统计与 NDV HLL Sketch、显式时间列 TTL（`TtlSpec`）、原地 `ReplaceFiles` 与水平/垂直 Data Compaction（兼供手动 `REWRITE`）、将 `CachedBlockPin` 桥接进 `Buffer::Pinned`、旁路维护与并发写者协调、三段式无读侧写入 GC | `brew-common`, `brew-vector`, `brew-runtime`, `brew-filesystem`, `brew-pipeline`, `brew-txn`, `brew-vortex` |
 | 9 | `brew-catalog` | `lib` | 统一 SQL 目录、名称解析、对象依赖与 DDL 协调。实现 `BrewCatalog`，由 Engine 注入 Cellar。 保留 `CatalogSet`、版本化 `TableDefinition` / `TableSchema`、稳定 UUIDv7、搜索路径与函数签名。 | `brew-common`, `brew-ledger`, `brew-txn`, `brew-cellar` |
 
 ### Layer 3 · 表达式、函数、解析、优化、执行与文件格式互操作
@@ -158,8 +158,8 @@ Layer 0
 | `FileId` | `brew-filesystem` | `u128`（UUIDv7） | 不可变物理文件/对象标识，供 `BufferManager` 缓存键与 `FileHandle` 物理身份使用 |
 | `BlockId` | `brew-runtime` | `(DatabaseId, FileId, u64, u32)` | 联合库标识、文件标识、物理版本代号与文件内块序号构成共享块缓存全局唯一身份（与 [runtime.md](runtime.md) 第 5.1 节一致） |
 | `LeaseGeneration` | `brew-cellar` | `u64` | 写单元/维护单元租约单调代际号，写入 Head（及状态内每单元表）作为唯一安全性 Fencing 依据 |
-| `WriteId` | `brew-cellar` | `u128`（UUIDv7） | 单次数据文件写批次唯一标识，用于直接以终态键 `data/<table_id>/<write_id>_<n>.vortex` 落盘，重试生成新 `WriteId` |
-| `FileSeq` | `brew-cellar` | `u64` | 文件随记录原子提交进入表状态时分配的表内紧凑文件序号，供 4 KiB 对齐主键 LSM-SST 定位值 `(FileSeq, RowIdx, seq)` 与 `TableState` 的 `FileSeq ↔ 相对路径` 映射使用 |
+| `WriteId` | `brew-cellar` | `u128`（UUIDv7） | 写入批次标识，文件路径由 FileSeq 决定 |
+| `FileSeq` | `brew-cellar` | `NonZeroU64` | 写文件前从 Catalog 已确认的表内号段分配，永不复用。PK 定位值与清单使用同一编号，路径由编号推导。 |
 
 ### 4.2 统一错误分类（`BrewError` / `ErrorKind`）
 

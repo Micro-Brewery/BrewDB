@@ -1,8 +1,8 @@
 use brew_cellar::{
-    Column, DataFile, FileSeq, GenerationId, PartitionField, PartitionSpec, PartitionTransform,
-    SortField, SortOrder, TableMetadata, TableMetadataParts, TableSchema,
+    Column, DataFile, FileSeq, FileSeqRange, GenerationId, PartitionField, PartitionSpec,
+    PartitionTransform, SortField, SortOrder, TableMetadata, TableMetadataParts, TableSchema,
 };
-use brew_common::{ColumnId, Field, LogicalType, SequenceNumber, TableId};
+use brew_common::{BrewError, ColumnId, Field, LogicalType, SequenceNumber, TableId};
 use std::num::NonZeroU64;
 
 fn table() -> TableMetadata {
@@ -51,7 +51,6 @@ fn file() -> DataFile {
     DataFile {
         file_seq: FileSeq(NonZeroU64::MIN),
         generation_id: GenerationId(NonZeroU64::MIN),
-        path: "data/file.vortex".into(),
         row_count: 1,
         byte_size: 1024,
         min_seq: SequenceNumber::new(3),
@@ -94,25 +93,8 @@ fn files_resolve_historical_layouts_and_preserve_null_tags() {
 }
 
 #[test]
-fn rejects_invalid_relative_keys_and_out_of_range_locators() {
+fn rejects_out_of_range_locators() {
     let table = table();
-    for path in [
-        "",
-        "/f",
-        "d/",
-        "./f",
-        "../f",
-        "d/../f",
-        "d//f",
-        "d/.brew-fs/f",
-        "a\0b",
-        "s3://bucket/f",
-        "C:\\file",
-    ] {
-        let mut bad = file();
-        bad.path = path.into();
-        assert!(bad.validate(&table).is_err(), "{path:?}");
-    }
     let mut entry = file();
     entry.row_count = u64::from(u32::MAX) + 1;
     entry.validate(&table).unwrap();
@@ -127,5 +109,199 @@ fn rejects_invalid_relative_keys_and_out_of_range_locators() {
         let mut bad = file();
         bad.min_seq = SequenceNumber::new(min);
         assert!(bad.validate(&table).is_err());
+    }
+}
+
+#[test]
+fn native_paths_are_stable_across_directory_boundaries() {
+    for (id, expected) in [
+        (1, "data/0000/0000000000000001.vortex"),
+        (65535, "data/0000/000000000000ffff.vortex"),
+        (65536, "data/0001/0000000000010000.vortex"),
+        (u64::MAX, "data/ffffffffffff/ffffffffffffffff.vortex"),
+    ] {
+        assert_eq!(
+            FileSeq(NonZeroU64::new(id).unwrap()).relative_path(),
+            expected
+        );
+    }
+}
+
+fn complete<F: Future>(future: F) -> F::Output {
+    use std::task::{Context, Poll, Waker};
+    let Poll::Ready(output) = std::pin::pin!(future).poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("expected synchronous test catalog");
+    };
+    output
+}
+
+#[test]
+fn only_confirmed_advances_can_issue_numbers() {
+    use std::future::ready;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let table_id = TableId::new_v7();
+    let durable = AtomicU64::new(0);
+    let advance = |id, old, new| {
+        assert_eq!(id, table_id);
+        durable
+            .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
+            .map(|_| ())
+            .map_err(|_| BrewError::write_conflict("stale high-water mark"))
+    };
+    let reserve = |old| {
+        complete(FileSeqRange::reserve(table_id, old, 4, |id, old, new| {
+            ready(advance(id, old, new))
+        }))
+    };
+    {
+        let range = reserve(0).unwrap();
+        assert_eq!(range.table_id(), table_id);
+        assert_eq!(range.try_next(), Some(FileSeq(NonZeroU64::MIN)));
+        // Simulate a crash with three unused numbers.
+    }
+    assert!(reserve(0).is_err());
+    let lost = complete(FileSeqRange::reserve(
+        table_id,
+        4,
+        4,
+        |id, old, new| async move {
+            advance(id, old, new)?;
+            Err(BrewError::timeout("lost confirmation"))
+        },
+    ));
+    assert!(lost.is_err());
+    assert!(reserve(4).is_err());
+    let next = reserve(durable.load(Ordering::SeqCst)).unwrap();
+    assert_eq!(next.try_next().unwrap().0.get(), 9);
+}
+
+#[test]
+fn concurrent_allocation_exhausts_without_wrapping() {
+    use std::future::ready;
+    let id = TableId::new_v7();
+    for (old, count) in [(0, 0), (u64::MAX, 1), (u64::MAX - 1, 2)] {
+        assert!(
+            complete(FileSeqRange::reserve(id, old, count, |_, _, _| async {
+                panic!("invalid range must not reach the catalog")
+            }))
+            .is_err()
+        );
+    }
+    let start = u64::MAX - 4096;
+    let range = complete(FileSeqRange::reserve(id, start, 4096, |_, old, new| {
+        assert_eq!((old, new), (start, u64::MAX));
+        ready(Ok(()))
+    }))
+    .unwrap();
+    let barrier = std::sync::Barrier::new(8);
+    let mut numbers = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    std::iter::from_fn(|| range.try_next().map(|id| id.0.get())).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    numbers.sort_unstable();
+    assert_eq!(numbers, (start + 1..=u64::MAX).collect::<Vec<_>>());
+    assert!(range.try_next().is_none());
+}
+
+#[test]
+fn cancelling_after_persistence_abandons_the_range() {
+    use std::cell::Cell;
+    use std::task::{Context, Waker};
+    let durable = Cell::new(0);
+    let id = TableId::new_v7();
+    {
+        let reservation = FileSeqRange::reserve(id, 0, 8, |_, _, new| {
+            let durable = &durable;
+            async move {
+                durable.set(new);
+                std::future::pending().await
+            }
+        });
+        let mut reservation = std::pin::pin!(reservation);
+        assert!(
+            reservation
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    }
+    assert_eq!(durable.get(), 8);
+    let restarted = complete(FileSeqRange::reserve(
+        id,
+        durable.get(),
+        8,
+        |_, old, new| {
+            assert_eq!(durable.replace(new), old);
+            std::future::ready(Ok(()))
+        },
+    ))
+    .unwrap();
+    assert_eq!(restarted.try_next().unwrap().0.get(), 9);
+}
+
+#[test]
+fn out_of_order_ranges_survive_manifest_rewrites_and_scattered_removals() {
+    use brew_cellar::ManifestRoot;
+    use std::collections::BTreeSet;
+    use std::num::NonZeroUsize;
+
+    let metadata = table();
+    let mut root = ManifestRoot::new(metadata.table_id(), NonZeroUsize::new(17).unwrap());
+    let mut expected = BTreeSet::new();
+    let mut snapshots = Vec::new();
+    // Publish the upper half of each pair first. Clustering interleaves spec
+    // versions, leaving overlapping file-number intervals across leaves.
+    for step in 0..128_u64 {
+        let base = (step ^ 1) * 13;
+        let added = (base + 1..=base + 13)
+            .map(|n| {
+                let mut entry = file();
+                entry.file_seq = FileSeq(NonZeroU64::new(n).unwrap());
+                if n % 2 == 0 {
+                    entry.schema_id = 2;
+                    entry.partition_spec_id = 2;
+                    entry.sort_order_id = 2;
+                }
+                entry
+            })
+            .collect::<Vec<_>>();
+        let removed = expected
+            .iter()
+            .copied()
+            .skip((step % 11) as usize)
+            .step_by(41)
+            .collect::<Vec<_>>();
+        for id in &removed {
+            assert!(expected.remove(id));
+        }
+        expected.extend(added.iter().map(|f| f.file_seq));
+        root = root.with_changes(&metadata, added, &removed).unwrap();
+        if step % 7 == 0 {
+            snapshots.push((root.clone(), expected.clone()));
+            root = root.recluster();
+        }
+        assert_eq!(root.len(), expected.len());
+        assert_eq!(
+            root.files().map(|f| f.file_seq).collect::<BTreeSet<_>>(),
+            expected
+        );
+    }
+    for (old, ids) in snapshots {
+        assert_eq!(
+            old.files().map(|f| f.file_seq).collect::<BTreeSet<_>>(),
+            ids
+        );
     }
 }
